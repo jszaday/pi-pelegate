@@ -596,8 +596,11 @@ function ownerMessageRecord(n: number) {
 function retentionWorkspace(
   logger?: ConstructorParameters<typeof FileMailboxStore>[0]["logger"],
   probe?: () => void,
+  issueLimit?: number,
 ) {
-  const settings = settingsWith({ mailbox: { processedIdLimit: 64 } });
+  const settings = settingsWith({
+    mailbox: { processedIdLimit: 64, ...(issueLimit === undefined ? {} : { issueLimit }) },
+  });
   const w = storeWorkspace(settings);
   const store = new FileMailboxStore({
     mailboxRoot: w.mailboxRoot,
@@ -672,6 +675,32 @@ test("collect keeps a mailbox with an unprocessed result and says why, once", ()
     assert.deepEqual(second.issues, [], "no repeated notice on the next sweep");
     store.markProcessed(mb, "owner", uuid(71));
     assert.deepEqual(store.collect(w.clock.now()).removed, [mb]);
+  } finally {
+    w.cleanup();
+  }
+});
+
+test("a kept mailbox whose notice hit the issue limit is reported on a later sweep", () => {
+  const { w, store, mb } = retentionWorkspace(undefined, undefined, 1);
+  try {
+    const other = store.locate("scope-session", "worker-two");
+    store.writeState(other, agentState({ lifecycle: "settled", updatedAt: 1 }));
+    for (const box of [mb, other]) {
+      for (let n = 1; n <= 70; n++) {
+        store.append(box, "ownerMessage", ownerMessageRecord(n));
+        store.markProcessed(box, "owner", uuid(n));
+      }
+      store.append(box, "result", result(71, uuid(900)));
+    }
+    const first = store.collect(w.clock.now());
+    const second = store.collect(w.clock.now());
+    assert.equal(first.issues.length, 1, "the second notice was dropped at the limit");
+    assert.equal(second.issues.length, 1, "the dropped notice is reported on the next sweep");
+    assert.deepEqual(
+      [first.issues[0]!.mailbox, second.issues[0]!.mailbox].sort(),
+      [mb, other].sort(),
+    );
+    assert.deepEqual(store.collect(w.clock.now()).issues, [], "each is reported once");
   } finally {
     w.cleanup();
   }

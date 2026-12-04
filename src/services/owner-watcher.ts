@@ -24,6 +24,9 @@
 //   one unreadable record holds back the later records of its mailbox until the file is removed.
 //   Proposed store change: `list(mailbox, kinds, { onInvalid })` that reports and skips, plus a
 //   `quarantine(mailbox, file)` that moves it to `rejected/`.
+//   The fix must quarantine a bad record out of to-owner rather than skip it in place, because
+//   retention (`#hasUnprocessedResult` in the store) assumes a later record is never marked
+//   while an earlier result is undelivered.
 // - After a Notifier that buffers (the CoalescingNotifier) returns, the notice is only in memory
 //   until its window closes; a crash inside that window loses it (see owner-notices.ts).
 // - A fenced child (its owner is stopping it, shared/reap.ts) delivers nothing; see #drainMailbox.

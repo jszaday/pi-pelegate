@@ -38,6 +38,7 @@ Deferred items only. Priority: P2 important, P3 later.
 
 - Current behavior: the store has no per-record skip or `rejected/` quarantine, so one unreadable record holds back the later records of its mailbox until the file is removed.
 - Trigger: an unreadable record blocks an owner's mailbox in practice. The proposed fix is an `onInvalid` option on `list` plus a `quarantine` method on the store.
+- Constraint: the fix must quarantine a bad record out of to-owner rather than skip it in place, because retention (`#hasUnprocessedResult` in `src/store/mailbox.ts`) assumes a later record is never marked while an earlier result is undelivered.
 - Pointer: the header comment of `src/services/owner-watcher.ts`, and `OwnerWatcher.#drainMailbox`.
 
 ## P2: `startup-echo`

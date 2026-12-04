@@ -714,11 +714,12 @@ export class FileMailboxStore implements MailboxStore {
   /** Reports a mailbox kept for an unprocessed result once per store instance, not on every sweep. */
   #noticeKept(mailbox: MailboxId, report: MailboxGcReport): void {
     if (this.#kept.has(mailbox)) return;
-    this.#kept.add(mailbox);
-    pushIssue(report.issues, this.#o.settings().mailbox.issueLimit, {
+    // Remembered only once the notice was recorded: one dropped at the issue limit is retried next sweep.
+    const pushed = pushIssue(report.issues, this.#o.settings().mailbox.issueLimit, {
       mailbox,
       message: `${mailbox} is past retention but holds a result its owner has not processed, so it was kept; resume the owner session to deliver it, or delete the mailbox by hand if the result is unwanted`,
     });
+    if (pushed) this.#kept.add(mailbox);
   }
 
   /**
@@ -728,6 +729,7 @@ export class FileMailboxStore implements MailboxStore {
    * processed record's in the same directory is taken as forgotten, not unprocessed (the owner
    * delivers in sequence order).
    */
+  // Invariant: the owner never marks a later record while an earlier result is undelivered; see TODO(owner-poison-record).
   #hasUnprocessedResult(mailbox: MailboxId): boolean {
     const path = this.#assertManaged(mailbox);
     const owned = [...this.#kinds.values()].filter((def) => def.delivery.recipient === "owner");
@@ -802,8 +804,11 @@ function unlinkIfPresent(path: string): void {
   }
 }
 
-function pushIssue(issues: MailboxIssue[], limit: number, issue: MailboxIssue): void {
-  if (issues.length < limit) issues.push(issue);
+/** Appends the issue unless the list is at its limit; returns whether it was appended. */
+function pushIssue(issues: MailboxIssue[], limit: number, issue: MailboxIssue): boolean {
+  if (issues.length >= limit) return false;
+  issues.push(issue);
+  return true;
 }
 
 function describe(path: string, error: unknown): string {
