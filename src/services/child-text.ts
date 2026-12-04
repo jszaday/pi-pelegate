@@ -21,15 +21,6 @@ export function displayIdentity(definition: string, label: string): string {
 }
 
 /**
- * The scope-qualified form of a result ref, `<scopeId>/<label>#<n>`. Services may not import the
- * store, so this repeats store/result-refs.ts `canonicalResultRef`; child-runtime.test.ts pins the
- * two together.
- */
-export function canonicalResultRef(scopeId: string, label: string, seq: number): string {
-  return `${scopeId}/${label}#${seq}`;
-}
-
-/**
  * Cuts `text` to at most `maxBytes` UTF-8 bytes without splitting a character. Returns the text
  * unchanged, with `truncated: false`, when it already fits.
  */

@@ -22,7 +22,7 @@
 import { kindIndex, planDelivery, type DeliveryState, type KindIndex } from "../core/delivery.ts";
 import { checkDepthConsistency } from "../core/depth.ts";
 import { utf8Bytes } from "../core/fan-in.ts";
-import { parseResultRef } from "../kinds/result-ref.ts";
+import { canonicalResultRef, parseResultRef } from "../kinds/result-ref.ts";
 import { KINDS } from "../kinds/registry.ts";
 import type { AnyKindDef } from "../kinds/contract.ts";
 import type {
@@ -65,7 +65,6 @@ import type { CommonDeps } from "./shared/deps.ts";
 import { buildResult, failedTooLarge, type ResultDraft } from "./child-result.ts";
 import {
   boundText,
-  canonicalResultRef,
   displayIdentity,
   injectedText,
   type OwnerToChildRecord,
