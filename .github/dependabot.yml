@@ -1,0 +1,33 @@
+# Keeps the commit-SHA pins of the actions in .github/workflows/ci.yml current (each pin carries its version in a trailing comment).
+# Grouped so each ecosystem arrives in one PR: one PR means one CI run.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns:
+          - "*"
+
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: monthly
+    # devDependencies are pinned exactly; Dependabot keeps them exact and bumps package-lock.json with them.
+    groups:
+      # The pi packages are peer dependencies and must move together.
+      pi:
+        patterns:
+          - "@earendil-works/*"
+      dev-tooling:
+        dependency-type: development
+        exclude-patterns:
+          - "@earendil-works/*"
+    ignore:
+      # Formatter and linter majors change output repo-wide; take them as deliberate, reviewed changes.
+      - dependency-name: oxfmt
+        update-types: ["version-update:semver-major"]
+      - dependency-name: oxlint
+        update-types: ["version-update:semver-major"]

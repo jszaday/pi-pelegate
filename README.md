@@ -49,7 +49,7 @@ npm ci
 npm run validate
 ```
 
-`npm run validate` runs the format check, typecheck, lint, the architecture checks (`npm run check`) and the tests, in an environment isolated from any real `hc` core. After changing the settings schema run `npm run docs:settings`.
+`npm run validate` runs the format check, typecheck, lint, the architecture checks (`npm run check`) and the tests, in an environment isolated from any real `hc` core. After changing the settings schema run `npm run docs:settings`. CI runs `npm run validate` on Node 22.19.0 and 24 for every pull request and push to `main`.
 
 ## License
 

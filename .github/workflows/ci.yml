@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# One live run per PR or ref; a newer push cancels the older run.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # engines.node floor (>=22.19.0) and the Node line the maintainer runs.
+        node-version: [22.19.0, 24]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+      - run: npm ci
+        timeout-minutes: 5
+      # Format check, typecheck, lint (warnings denied), architecture/literal/TODO checks, unit tests.
+      # The opt-in smoke test (PELEGATE_SMOKE=1, needs the `pi` and `hc` binaries) is deliberately not run here.
+      - run: npm run validate
+        timeout-minutes: 10
