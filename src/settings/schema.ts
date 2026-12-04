@@ -8,6 +8,7 @@ import { launchSection } from "./sections/launch.ts";
 import { lockSection } from "./sections/lock.ts";
 import { mailboxSection } from "./sections/mailbox.ts";
 import { peersSection } from "./sections/peers.ts";
+import { toolsSection } from "./sections/tools.ts";
 import { transcriptSection } from "./sections/transcript.ts";
 import { uiSection } from "./sections/ui.ts";
 
@@ -28,6 +29,7 @@ export const SettingsSchema = Type.Object(
     peers: peersSection,
     ui: uiSection,
     lock: lockSection,
+    tools: toolsSection,
   },
   { additionalProperties: false },
 );
