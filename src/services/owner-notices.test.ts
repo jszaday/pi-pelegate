@@ -1,0 +1,182 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { OwnerNotice } from "../ports/runtime.ts";
+import { serviceWorld, type ServiceWorld } from "../../test/support/service-harness.ts";
+import { settingsWith } from "../../test/support/store-fixtures.ts";
+import { CoalescingNotifier, mergeNotices } from "./owner-notices.ts";
+
+function build(t: { after(fn: () => unknown): void }, patch?: Parameters<typeof settingsWith>[0]) {
+  const w: ServiceWorld = serviceWorld({ settings: settingsWith(patch) });
+  t.after(w.cleanup);
+  const notifier = new CoalescingNotifier({
+    inner: w.notifier,
+    clock: w.clock,
+    logger: w.logger,
+    settings: () => w.settings,
+  });
+  t.after(() => notifier.stop());
+  return { w, notifier, windowMs: w.settings.mailbox.noticeCoalesceMs };
+}
+
+const notice = (patch: Partial<OwnerNotice> = {}): OwnerNotice => ({
+  kind: "result",
+  content: "c",
+  from: "a",
+  ...patch,
+});
+
+test("notices inside the window become one message, delivered when the window closes", (t) => {
+  const { w, notifier, windowMs } = build(t);
+  notifier.deliver(notice({ content: "one", from: "a" }));
+  notifier.deliver(notice({ content: "two", from: "b", kind: "ownerMessage", wake: false }));
+  notifier.deliver(notice({ content: "three", from: "a" }));
+  assert.equal(w.notifier.delivered.length, 0, "nothing before the window closes");
+  w.clock.advance(windowMs - 1);
+  assert.equal(w.notifier.delivered.length, 0);
+  w.clock.advance(1);
+  assert.equal(w.notifier.delivered.length, 1);
+  const merged = w.notifier.delivered[0]!;
+  assert.equal(merged.content, "one\n\ntwo\n\nthree", "arrival order, each notice's own text kept");
+  assert.equal(merged.from, undefined, "several senders have no single sender");
+  assert.equal(merged.details?.count, 3);
+  const parts = (merged.details?.merged ?? []) as { kind: string; from?: string }[];
+  assert.deepEqual(
+    parts.map((m) => `${m.kind}:${m.from}`),
+    ["result:a", "ownerMessage:b", "result:a"],
+  );
+});
+
+test("negative control: with coalescing off the same three notices arrive as three", (t) => {
+  const { w, notifier } = build(t, { mailbox: { noticeCoalesceMs: 0 } });
+  notifier.deliver(notice({ content: "one" }));
+  notifier.deliver(notice({ content: "two" }));
+  notifier.deliver(notice({ content: "three" }));
+  assert.deepEqual(
+    w.notifier.delivered.map((n) => n.content),
+    ["one", "two", "three"],
+  );
+  assert.equal(w.clock.pending, 0, "no timer when disabled");
+});
+
+test("the window is fixed from the first notice, not extended by later ones", (t) => {
+  const { w, notifier, windowMs } = build(t);
+  notifier.deliver(notice({ content: "first" }));
+  w.clock.advance(windowMs - 10);
+  notifier.deliver(notice({ content: "second" }));
+  w.clock.advance(10);
+  assert.equal(w.notifier.delivered.length, 1);
+  assert.equal(w.notifier.delivered[0]!.content, "first\n\nsecond");
+  notifier.deliver(notice({ content: "third" }));
+  w.clock.advance(windowMs);
+  assert.equal(w.notifier.delivered.length, 2, "a later notice opens a new window");
+});
+
+test("FM-32: the merged message wakes when any notice wakes, and not when none does", (t) => {
+  assert.equal(mergeNotices([notice({ wake: false }), notice({ wake: true })]).wake, true);
+  assert.equal(
+    mergeNotices([notice({ wake: false }), notice({ kind: "result" })]).wake,
+    true,
+    "absent wake means true",
+  );
+  assert.equal(mergeNotices([notice({ wake: false }), notice({ wake: false })]).wake, false);
+  const { w, notifier, windowMs } = build(t);
+  notifier.deliver(notice({ kind: "ownerMessage", wake: false }));
+  notifier.deliver(notice({ kind: "result" }));
+  w.clock.advance(windowMs);
+  assert.equal(w.notifier.delivered[0]!.wake, true, "a result in the window wakes an idle owner");
+});
+
+test("the merged kind is the most urgent; one sender keeps its name; one notice is unchanged", () => {
+  assert.equal(
+    mergeNotices([
+      notice({ kind: "attention" }),
+      notice({ kind: "ownerMessage" }),
+      notice({ kind: "ask" }),
+    ]).kind,
+    "ask",
+  );
+  assert.equal(
+    mergeNotices([notice({ kind: "attention" }), notice({ kind: "result" })]).kind,
+    "result",
+  );
+  assert.equal(mergeNotices([notice({ from: "a" }), notice({ from: "a" })]).from, "a");
+  const single = notice();
+  assert.equal(mergeNotices([single]), single);
+});
+
+test("alert passes straight through and does not flush the queue", (t) => {
+  const { w, notifier } = build(t);
+  notifier.deliver(notice());
+  notifier.alert("hc went away", "warning");
+  assert.deepEqual(w.notifier.alerts, [{ text: "hc went away", level: "warning" }]);
+  assert.equal(w.notifier.delivered.length, 0);
+});
+
+test("stop flushes the queue and cancels the timer; later notices pass straight through until start", async (t) => {
+  const { w, notifier, windowMs } = build(t);
+  notifier.deliver(notice({ content: "queued" }));
+  await notifier.stop();
+  assert.equal(w.notifier.delivered.length, 1, "flushed on stop");
+  assert.equal(w.clock.pending, 0, "R1: no timer survives stop");
+  w.clock.advance(windowMs * 2);
+  assert.equal(w.notifier.delivered.length, 1, "the cancelled window does not deliver twice");
+  notifier.deliver(notice({ content: "late" }));
+  assert.equal(w.notifier.delivered.length, 2, "after stop a notice is not held back");
+  await notifier.start();
+  notifier.deliver(notice({ content: "again" }));
+  assert.equal(w.notifier.delivered.length, 2);
+  w.clock.advance(windowMs);
+  assert.equal(w.notifier.delivered.length, 3, "start re-enables coalescing");
+});
+
+test("a flush that the wrapped notifier rejects is retried and delivered once", (t) => {
+  const { w, notifier, windowMs } = build(t);
+  w.notifier.failDeliveryWith = new Error("pi rejected");
+  notifier.deliver(notice({ content: "kept" }));
+  w.clock.advance(windowMs);
+  assert.equal(w.notifier.delivered.length, 0);
+  w.notifier.failDeliveryWith = undefined;
+  w.clock.advance(w.settings.mailbox.deliveryRetryMs);
+  assert.deepEqual(
+    w.notifier.delivered.map((n) => n.content),
+    ["kept"],
+  );
+  w.clock.advance(w.settings.mailbox.deliveryRetryMs * 5);
+  assert.equal(w.notifier.delivered.length, 1);
+});
+
+test("retries are bounded: one alert, then the queue waits for the next notice", (t) => {
+  const { w, notifier, windowMs } = build(t, { mailbox: { deliveryMaxAttempts: 2 } });
+  w.notifier.failDeliveryWith = new Error("pi rejected");
+  notifier.deliver(notice({ content: "kept" }));
+  w.clock.advance(windowMs);
+  for (let i = 0; i < 5; i++) w.clock.advance(w.settings.mailbox.deliveryRetryMs);
+  assert.equal(w.notifier.alerts.length, 1);
+  assert.match(w.notifier.alerts[0]!.text, /pi rejected/);
+  assert.equal(w.clock.pending, 0, "the retry timer stopped");
+  w.notifier.failDeliveryWith = undefined;
+  notifier.deliver(notice({ content: "next" }));
+  w.clock.advance(windowMs);
+  assert.equal(w.notifier.delivered[0]!.content, "kept\n\nnext", "nothing queued was lost");
+});
+
+test("with coalescing off a rejected notice reaches the caller and is not queued twice", (t) => {
+  const { w, notifier } = build(t, { mailbox: { noticeCoalesceMs: 0 } });
+  w.notifier.failDeliveryWith = new Error("pi rejected");
+  assert.throws(() => notifier.deliver(notice({ content: "x" })), /pi rejected/);
+  w.notifier.failDeliveryWith = undefined;
+  notifier.deliver(notice({ content: "retry by the caller" }));
+  assert.deepEqual(
+    w.notifier.delivered.map((n) => n.content),
+    ["retry by the caller"],
+  );
+});
+
+test("stop with a failing wrapped notifier alerts instead of throwing", async (t) => {
+  const { w, notifier } = build(t);
+  w.notifier.failDeliveryWith = new Error("pi is gone");
+  notifier.deliver(notice());
+  await notifier.stop();
+  assert.equal(w.notifier.alerts.length, 1);
+  assert.match(w.notifier.alerts[0]!.text, /pi is gone/);
+});

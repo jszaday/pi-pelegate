@@ -1,0 +1,233 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { FakeClock } from "../../test/support/fake-clock.ts";
+import { CapturingLogger } from "../../test/support/service-harness.ts";
+import { settingsWith } from "../../test/support/store-fixtures.ts";
+import type { OwnerNotice } from "../ports/runtime.ts";
+import { PiNotifier, type PiNotifierHost } from "./pi-notifier.ts";
+
+type Handler = (event: unknown, ctx: ExtensionContext) => void;
+
+interface Sent {
+  message: { customType: string; content: unknown; display: boolean; details?: unknown };
+  options: { triggerTurn?: boolean; deliverAs?: string } | undefined;
+}
+
+/** A fake pi: records sendMessage, keeps event handlers, and can reject a message. */
+class FakePi {
+  readonly sent: Sent[] = [];
+  readonly handlers = new Map<string, Set<Handler>>();
+  rejectWith?: Error;
+  asyncReject?: Error;
+
+  sendMessage = (message: Sent["message"], options?: Sent["options"]): unknown => {
+    if (this.rejectWith) throw this.rejectWith;
+    this.sent.push({ message, options });
+    if (this.asyncReject) return Promise.reject(this.asyncReject);
+    return undefined;
+  };
+
+  on = (event: string, handler: Handler): (() => void) => {
+    const set = this.handlers.get(event) ?? new Set();
+    this.handlers.set(event, set);
+    set.add(handler);
+    return () => set.delete(handler);
+  };
+
+  emit(event: string, ctx: ExtensionContext): void {
+    for (const handler of this.handlers.get(event) ?? []) handler({ type: event }, ctx);
+  }
+
+  get listenerCount(): number {
+    return [...this.handlers.values()].reduce((n, set) => n + set.size, 0);
+  }
+}
+
+class FakeContext {
+  idle = true;
+  readonly notes: { text: string; level: string }[] = [];
+  throwOnUse = false;
+  ui = {
+    notify: (text: string, level?: string) => {
+      if (this.throwOnUse) throw new Error("This extension ctx is stale");
+      this.notes.push({ text, level: level ?? "info" });
+    },
+  };
+  isIdle = (): boolean => {
+    if (this.throwOnUse) throw new Error("This extension ctx is stale");
+    return this.idle;
+  };
+  asContext(): ExtensionContext {
+    return this as unknown as ExtensionContext;
+  }
+}
+
+function build(t: { after(fn: () => unknown): void }) {
+  const pi = new FakePi();
+  const clock = new FakeClock(0);
+  const logger = new CapturingLogger();
+  const settings = settingsWith();
+  const notifier = new PiNotifier({
+    pi: pi as unknown as PiNotifierHost,
+    clock,
+    logger,
+    settings: () => settings,
+  });
+  const detach = notifier.attach();
+  t.after(detach);
+  const ctx = new FakeContext();
+  return { pi, clock, logger, notifier, ctx, settings };
+}
+
+const notice = (patch: Partial<OwnerNotice> = {}): OwnerNotice => ({
+  kind: "result",
+  content: "<pelegate>done</pelegate>",
+  from: "worker",
+  details: { ref: "result:worker#1" },
+  ...patch,
+});
+
+test("an idle owner is woken: customType pelegate-<kind>, triggerTurn true, no deliverAs (FM-32)", (t) => {
+  const { pi, notifier, ctx } = build(t);
+  pi.emit("session_start", ctx.asContext());
+  notifier.deliver(notice());
+  assert.equal(pi.sent.length, 1);
+  const { message, options } = pi.sent[0]!;
+  assert.equal(message.customType, "pelegate-result");
+  assert.equal(message.content, "<pelegate>done</pelegate>");
+  assert.equal(message.display, true);
+  assert.deepEqual(message.details, { ref: "result:worker#1", from: "worker" });
+  assert.deepEqual(options, { triggerTurn: true });
+});
+
+test("a streaming owner always gets deliverAs (F3); wake false never triggers a turn", (t) => {
+  const { pi, notifier, ctx } = build(t);
+  ctx.idle = false;
+  pi.emit("agent_start", ctx.asContext());
+  notifier.deliver(notice());
+  notifier.deliver(notice({ kind: "ownerMessage", wake: false }));
+  assert.deepEqual(pi.sent[0]!.options, { triggerTurn: true, deliverAs: "steer" });
+  assert.equal(pi.sent[1]!.message.customType, "pelegate-ownerMessage");
+  assert.deepEqual(pi.sent[1]!.options, { triggerTurn: false, deliverAs: "followUp" });
+  // Negative control: the same notice to an idle owner carries no deliverAs.
+  ctx.idle = true;
+  pi.emit("agent_end", ctx.asContext());
+  notifier.deliver(notice());
+  assert.deepEqual(pi.sent[2]!.options, { triggerTurn: true });
+});
+
+test("before any context was captured the adapter assumes streaming, which is safe when idle", (t) => {
+  const { pi, notifier } = build(t);
+  notifier.deliver(notice());
+  assert.deepEqual(pi.sent[0]!.options, { triggerTurn: true, deliverAs: "steer" });
+});
+
+test("the newest context wins, and a stale one is dropped instead of crashing delivery", (t) => {
+  const { pi, notifier, ctx } = build(t);
+  const first = new FakeContext();
+  first.idle = false;
+  pi.emit("session_start", first.asContext());
+  pi.emit("turn_end", ctx.asContext());
+  notifier.deliver(notice());
+  assert.deepEqual(pi.sent[0]!.options, { triggerTurn: true }, "the later (idle) context is used");
+  ctx.throwOnUse = true;
+  notifier.deliver(notice());
+  assert.deepEqual(pi.sent[1]!.options, { triggerTurn: true, deliverAs: "steer" });
+});
+
+test("FM-35: notices are held while a dialog is open and sent in order when it closes", (t) => {
+  const { pi, notifier, ctx } = build(t);
+  pi.emit("session_start", ctx.asContext());
+  pi.emit("ui_prompt_start", ctx.asContext());
+  notifier.deliver(notice({ content: "one" }));
+  notifier.deliver(notice({ content: "two", kind: "ask" }));
+  assert.equal(pi.sent.length, 0, "nothing is injected into a pending question");
+  pi.emit("ui_prompt_start", ctx.asContext());
+  pi.emit("ui_prompt_end", ctx.asContext());
+  assert.equal(pi.sent.length, 0, "still one dialog open");
+  pi.emit("ui_prompt_end", ctx.asContext());
+  assert.deepEqual(
+    pi.sent.map((s) => s.message.content),
+    ["one", "two"],
+  );
+  notifier.deliver(notice({ content: "three" }));
+  assert.equal(pi.sent.length, 3, "delivery is direct again");
+});
+
+test("FM-35: a lost dialog-closed event does not hold notices forever", (t) => {
+  const { pi, notifier, ctx, clock, settings } = build(t);
+  pi.emit("session_start", ctx.asContext());
+  pi.emit("ui_prompt_start", ctx.asContext());
+  notifier.deliver(notice({ content: "held" }));
+  clock.advance(settings.mailbox.dialogDeferMaxMs - 1);
+  assert.equal(pi.sent.length, 0);
+  clock.advance(1);
+  assert.deepEqual(
+    pi.sent.map((s) => s.message.content),
+    ["held"],
+  );
+  assert.equal(clock.pending, 0);
+});
+
+test("alerts go to ctx.ui.notify even while a dialog is open; without a context they are logged", (t) => {
+  const { pi, notifier, ctx, logger } = build(t);
+  notifier.alert("before any event", "warning");
+  assert.equal(logger.at("warn").length, 1);
+  pi.emit("session_start", ctx.asContext());
+  pi.emit("ui_prompt_start", ctx.asContext());
+  notifier.alert("hc is down", "error");
+  assert.deepEqual(ctx.notes, [{ text: "hc is down", level: "error" }]);
+  ctx.throwOnUse = true;
+  notifier.alert("second", "info");
+  assert.equal(logger.at("info").length >= 1, true, "a stale context falls back to the log");
+});
+
+test("a synchronous pi rejection reaches the caller; an asynchronous one is logged, not unhandled", async (t) => {
+  const { pi, notifier, ctx, logger } = build(t);
+  pi.emit("session_start", ctx.asContext());
+  pi.rejectWith = new Error("pi rejected the message");
+  assert.throws(() => notifier.deliver(notice()), /pi rejected the message/);
+  pi.rejectWith = undefined;
+  pi.asyncReject = new Error("late rejection");
+  notifier.deliver(notice());
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(logger.at("error").some((l) => /late rejection/.test(String(l.fields?.error))));
+});
+
+test("a held notice that pi rejects on release is alerted, and the rest still go out", (t) => {
+  const { pi, notifier, ctx } = build(t);
+  pi.emit("session_start", ctx.asContext());
+  pi.emit("ui_prompt_start", ctx.asContext());
+  notifier.deliver(notice({ content: "a" }));
+  notifier.deliver(notice({ content: "b" }));
+  const original = pi.sendMessage;
+  let calls = 0;
+  pi.sendMessage = (message, options) => {
+    if (calls++ === 0) throw new Error("rejected");
+    return original(message, options);
+  };
+  pi.emit("ui_prompt_end", ctx.asContext());
+  assert.deepEqual(
+    pi.sent.map((s) => s.message.content),
+    ["b"],
+  );
+  assert.equal(ctx.notes.length, 1);
+  assert.match(ctx.notes[0]!.text, /could not deliver a held result notice/);
+});
+
+test("detach (session_shutdown) removes every handler, flushes held notices, and rejects later deliveries", (t) => {
+  const { pi, notifier, ctx } = build(t);
+  pi.emit("session_start", ctx.asContext());
+  assert.ok(pi.listenerCount > 0);
+  pi.emit("ui_prompt_start", ctx.asContext());
+  notifier.deliver(notice({ content: "held at shutdown" }));
+  pi.emit("session_shutdown", ctx.asContext());
+  assert.equal(pi.listenerCount, 0, "R1: /reload leaves no stale handler behind");
+  assert.deepEqual(
+    pi.sent.map((s) => s.message.content),
+    ["held at shutdown"],
+  );
+  assert.throws(() => notifier.deliver(notice()), /shut down with the session/);
+  notifier.dispose();
+});
