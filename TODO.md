@@ -160,11 +160,11 @@ Deferred items only. Priority: P2 important, P3 later.
 - Trigger: a running agent is seen shown as removed after a partial snapshot.
 - Pointer: `StatusTrackerService.#onItem` in `src/services/status-tracker.ts`.
 
-## P3: `status-waiting-children`
+## P3: `stop-fence-race`
 
-- Current behavior: an agent blocked on its own children shows its `hc` activity. `hc` supports `waitingForChildren`, but the owner does not scan grandchildren.
-- Trigger: users need to see the waiting-for-children state, or grandchild scanning is approved.
-- Pointer: the comment block after `describe` in `src/services/status-tracker.ts`.
+- Current behavior: a stop fences each agent by re-reading its mailbox state and writing it back with `stoppingAt`. A state write by the child between that read and write is lost. The window is one synchronous step, and the next child write restores its fields, but a lost write can also drop the fence, so that agent could start a child mid-stop. The top-down re-walk still reaps that child, bounded by `delegation.stopMaxRounds`.
+- Trigger: a lost state write or an agent started under a fenced owner is seen, or the MailboxStore port gains a compare-and-swap or lock.
+- Pointer: `TODO(stop-fence-race)` at `fence` in `src/services/shared/reap.ts`.
 
 ## P3: `status-progress-file`
 
