@@ -3,11 +3,6 @@ import type { ToolContext, ToolDef, ToolResult } from "../ports/tool.ts";
 
 const parameters = Type.Object({}, { additionalProperties: false });
 
-// Known gap (the coordinator ledgers it as `whoami-leaf`, P2): whoami is registered with the owner
-// tools, so a child at `delegation.maxAgentDepth` (which registers only CHILD_TOOLS, see runtime/child-root.ts) does
-// not get it until the child root adds it for leaves. Current behavior: owners and delegating
-// children have it; the startup line in the request (child-text.ts) still gives a leaf its label.
-
 /** Own identity, in the form other sessions use to address this one. Reads only `ctx.identity`. */
 export function describeSelf(ctx: ToolContext): ToolResult {
   const { identity, settings } = ctx;

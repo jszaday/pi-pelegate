@@ -326,6 +326,13 @@ test("start: is idempotent and returns the same outcome", async (t) => {
   assert.equal(fx.session.listenerCount, 1);
 });
 
+test("start: the injected request opens with the child's label and depth", async (t) => {
+  const fx = await fixture(t, { identity: { depth: 1 } });
+  const first = fx.session.injections[0];
+  assert.ok(first);
+  assert.match(first.text, /You are agent "[^"]+" at depth 1;/);
+});
+
 test("start FM-51: a terminal carrying another run's label is refused and the mailbox is untouched", async (t) => {
   const fx = await fixture(t, {
     start: false,

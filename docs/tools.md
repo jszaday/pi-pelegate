@@ -170,16 +170,6 @@ Result: a confirmation naming the peer, its session id and the record id. Delive
 
 Failure cases: an empty `peer` or `message`, this session's own id, or a name shared by several live peers, in which case the candidates are listed (`invalid_request`); a message over `peers.messageMaxBytes` (`too_large`); an unknown peer (`not_found`); peers off, outside `hc`, or in a delegated agent (`peers_unavailable`, top-level only as for `list_peers`); `hc` not running (`hc_unavailable`); a failed inbox write (`io`).
 
-### `whoami`
-
-Purpose: report the caller's own identity in the form other sessions use to address it, so it never has to describe itself by task or directory. Available to a top-level session and to any delegating child; a child at `delegation.maxAgentDepth` (a leaf) does not have it yet, but its first message states its label and depth. It reads data pelegate already holds and makes no `hc` call.
-
-Parameters: none.
-
-Result: the role and depth; for a child, its label, definition, run id and owner session; for a top-level session with peers on and a trusted `hc` terminal, its peer id (the exact value `message_peer` takes); its `hc` terminal, pi session id and file, scope id and working directory; and one line on how others reach it ("Your owner addresses you as `<label>`", or "Peers message you with message_peer peer=`<id>`", or why peers cannot).
-
-Failure cases: none; the tool only reads the session's own identity.
-
 ## Child tools
 
 Child tools are registered only inside a child session (one launched by `delegate_agent` or `resume_agent`). They talk to the child's owner through the mailbox.
@@ -221,6 +211,20 @@ Parameters:
 Result: the number of refs selected, or a note that the selection was cleared.
 
 Failure cases: a ref that is not an exact result ref, or a duplicate (`invalid_request`); a ref the child may not hand off (`not_found`).
+
+## Common tools
+
+Common tools are available to every agent at every depth.
+
+### `whoami`
+
+Purpose: report the caller's own identity in the form other sessions use to address it, so it never has to describe itself by task or directory. Available to every agent at every depth: a top-level session, a delegating child and a child at `delegation.maxAgentDepth`. A child's first message also states its label and depth. It reads data pelegate already holds and makes no `hc` call.
+
+Parameters: none.
+
+Result: the role and depth; for a child, its label, definition, run id and owner session; for a top-level session with peers on and a trusted `hc` terminal, its peer id (the exact value `message_peer` takes); its `hc` terminal, pi session id and file, scope id and working directory; and one line on how others reach it ("Your owner addresses you as `<label>`", or "Peers message you with message_peer peer=`<id>`", or why peers cannot).
+
+Failure cases: none; the tool only reads the session's own identity.
 
 ## Commands
 

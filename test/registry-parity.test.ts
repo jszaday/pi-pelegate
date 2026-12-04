@@ -14,6 +14,7 @@ import { CHILD_TOOLS } from "../src/child-tools/registry.ts";
 import { COMMANDS } from "../src/commands/registry.ts";
 import { KINDS } from "../src/kinds/registry.ts";
 import type { KindName } from "../src/ports/records.ts";
+import { COMMON_TOOLS } from "../src/tools/common-registry.ts";
 import { TOOLS } from "../src/tools/registry.ts";
 import { rootWorld } from "./support/root-world.ts";
 
@@ -37,7 +38,13 @@ async function discover(dir: string, marker: "execute" | "run"): Promise<string[
   const root = new URL(`../src/${dir}/`, import.meta.url);
   const names: string[] = [];
   for (const file of readdirSync(root).sort()) {
-    if (!file.endsWith(".ts") || file.endsWith(".test.ts") || file === "registry.ts") continue;
+    if (
+      !file.endsWith(".ts") ||
+      file.endsWith(".test.ts") ||
+      file === "registry.ts" ||
+      file === "common-registry.ts"
+    )
+      continue;
     const mod = (await import(new URL(file, root).href)) as Record<string, unknown>;
     for (const value of Object.values(mod)) {
       const def = value as { name?: unknown } & Record<string, unknown>;
@@ -58,7 +65,7 @@ function assertCovers(actual: readonly string[], expected: readonly string[], wh
 
 test("registries list every tool, child tool and command module", async () => {
   assertCovers(
-    TOOLS.map((t) => t.name),
+    [...TOOLS, ...COMMON_TOOLS].map((t) => t.name),
     await discover("tools", "execute"),
     "tools/registry.ts",
   );
@@ -101,9 +108,10 @@ test("each root registers exactly its registries with pi", async (t) => {
   };
   const owner = await world.startOwner();
   const ownerTools = TOOLS.map((d) => d.name);
+  const commonTools = COMMON_TOOLS.map((d) => d.name);
   const childTools = CHILD_TOOLS.map((d) => d.name);
   const commands = COMMANDS.map((c) => c.name);
-  assert.deepEqual([...owner.pi.tools.keys()], ownerTools, "owner root tools");
+  assert.deepEqual([...owner.pi.tools.keys()], [...ownerTools, ...commonTools], "owner root tools");
   assert.deepEqual([...owner.pi.commands.keys()], commands, "owner root commands");
 
   const out = await world.drive(
@@ -121,14 +129,25 @@ test("each root registers exactly its registries with pi", async (t) => {
   );
   assert.deepEqual(
     [...mid.pi.tools.keys()],
-    [...childTools, ...childOwnerTools],
+    [...childTools, ...commonTools, ...childOwnerTools],
     "child below max: owner tools without the peer tools",
   );
   assert.deepEqual([...mid.pi.commands.keys()], commands, "child commands");
-  assert.ok(ownerTools.includes("whoami"), "the owner root registers whoami");
-  assert.ok(mid.pi.tools.has("whoami"), "a delegating child registers whoami");
+  assert.deepEqual(commonTools, ["whoami"]);
+  for (const [who, pi] of [
+    ["owner", owner.pi],
+    ["delegating child", mid.pi],
+    ["leaf child", leaf.pi],
+  ] as const)
+    assert.ok(pi.tools.has("whoami"), `${who} registers whoami`);
+  // Negative control: a leaf's own tool list without the common registry would lack whoami.
+  assert.equal(childTools.includes("whoami"), false);
   assert.equal(leaf.depth, 2);
-  assert.deepEqual([...leaf.pi.tools.keys()], childTools, "child at max depth");
+  assert.deepEqual(
+    [...leaf.pi.tools.keys()],
+    [...childTools, ...commonTools],
+    "child at max depth: child tools and common tools only",
+  );
   assert.deepEqual(world.failures, []);
 });
 
@@ -138,6 +157,6 @@ test("tools.namePrefix renames every tool a root registers", async (t) => {
   const owner = await world.startOwner();
   assert.deepEqual(
     [...owner.pi.tools.keys()],
-    TOOLS.map((d) => `pg_${d.name}`),
+    [...TOOLS, ...COMMON_TOOLS].map((d) => `pg_${d.name}`),
   );
 });

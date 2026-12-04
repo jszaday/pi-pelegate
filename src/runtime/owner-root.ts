@@ -75,6 +75,7 @@ import { FilePeerInboxCollector } from "../store/peer-gc.ts";
 import { FileSessionReader } from "../store/session-reader.ts";
 import { listPeers } from "../tools/list-peers.ts";
 import { messagePeer } from "../tools/message-peer.ts";
+import { COMMON_TOOLS } from "../tools/common-registry.ts";
 import { TOOLS } from "../tools/registry.ts";
 import { createOwnerStatusWidget, type StatusWidgetController } from "../ui/index.ts";
 import { registerAll as registerCommands } from "../adapters/pi-commands.ts";
@@ -305,7 +306,7 @@ export const prefixed = (settings: Settings, name: string): string =>
  * unprefixed; these are the registered (prefixed) names.
  */
 export function requiredToolsFor(settings: Settings, definition: AgentDefinition): string[] {
-  const own = CHILD_TOOLS.map((t) => prefixed(settings, t.name));
+  const own = [...CHILD_TOOLS, ...COMMON_TOOLS].map((t) => prefixed(settings, t.name));
   if (!definitionDelegationEnabled(definition)) return own;
   const owner = TOOLS.filter((t) => !PEER_TOOL_NAMES.has(t.name));
   return [...own, ...owner.map((t) => prefixed(settings, t.name))];
@@ -883,7 +884,7 @@ export function installOwnerRoot(pi: PiRootHost, deps: RootDeps): void {
       const gate = (): GateInput => ({ settings, scope });
       const tools = registerToolSet(
         pi,
-        TOOLS,
+        [...TOOLS, ...COMMON_TOOLS],
         (info) => {
           if (!session || session.side !== side) throw new Error(NOT_STARTED);
           latestCtx = info.pi;

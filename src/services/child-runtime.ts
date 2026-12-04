@@ -947,7 +947,7 @@ export class ChildRuntime implements ChildRuntimeService {
 
   #inject(record: OwnerToChildRecord, mode: "prompt" | "steer"): void {
     if (this.#injected.has(record.id)) return;
-    this.#deps.session.sendUserMessage(injectedText(record), mode);
+    this.#deps.session.sendUserMessage(injectedText(record, this.#deps.identity.depth), mode);
     this.#injected.add(record.id);
   }
 

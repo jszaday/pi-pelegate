@@ -40,6 +40,7 @@ import { ChildRuntime, type RetirementHost } from "../services/child-runtime.ts"
 import type { CommonDeps } from "../services/shared/deps.ts";
 import { fail } from "../services/shared/outcome.ts";
 import { listOwnedAgents } from "../services/shared/owned-agents.ts";
+import { COMMON_TOOLS } from "../tools/common-registry.ts";
 import { TOOLS } from "../tools/registry.ts";
 import { createChildStatusWidget, type StatusWidgetController } from "../ui/index.ts";
 import { parseChildIdentity } from "../adapters/env-reader.ts";
@@ -304,6 +305,7 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
         const services = parts.side?.services ?? depthLimited();
         const defs = [
           ...CHILD_TOOLS,
+          ...(COMMON_TOOLS as readonly ToolDef<TSchema, ChildToolContext>[]),
           ...(delegates
             ? (TOOLS as readonly ToolDef<TSchema, ChildToolContext>[]).filter(
                 (t) => !PEER_TOOL_NAMES.has(t.name),

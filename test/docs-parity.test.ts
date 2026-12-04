@@ -8,6 +8,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { CHILD_TOOLS } from "../src/child-tools/registry.ts";
 import { COMMANDS } from "../src/commands/registry.ts";
+import { COMMON_TOOLS } from "../src/tools/common-registry.ts";
 import { TOOLS } from "../src/tools/registry.ts";
 
 const read = (relative: string): string =>
@@ -78,6 +79,14 @@ test("docs/tools.md child tool entries equal the child tool registry", () => {
   );
 });
 
+test("docs/tools.md common tool entries equal the common tool registry", () => {
+  assertSameSet(
+    entryNames(toolsDoc, "Common tools"),
+    COMMON_TOOLS.map((tool) => tool.name),
+    "docs/tools.md ## Common tools",
+  );
+});
+
 test("docs/tools.md command entries equal the command registry, with the leading slash", () => {
   assertSameSet(
     entryNames(toolsDoc, "Commands"),
@@ -89,13 +98,13 @@ test("docs/tools.md command entries equal the command registry, with the leading
 test("the skill's tool reference equals owner tools plus child tools", () => {
   assertSameSet(
     skillToolNames(skillDoc),
-    [...TOOLS, ...CHILD_TOOLS].map((tool) => tool.name),
+    [...TOOLS, ...CHILD_TOOLS, ...COMMON_TOOLS].map((tool) => tool.name),
     "skills/pelegate-guide/SKILL.md ## Tool reference",
   );
 });
 
 test("the registries have no duplicate names across owner and child tools", () => {
-  const names = [...TOOLS, ...CHILD_TOOLS].map((tool) => tool.name);
+  const names = [...TOOLS, ...CHILD_TOOLS, ...COMMON_TOOLS].map((tool) => tool.name);
   assert.equal(new Set(names).size, names.length);
 });
 

@@ -11,6 +11,9 @@ First release: a pi extension that ports agent delegation and messaging from pi-
 - Delegation tools (`list_agents`, `delegate_agent` and related) that start bounded work in child pi sessions, each in its own `hc` terminal, and deliver their questions and results to the owner as messages.
 - Peer tools (`list_peers`, `message_peer`) for top-level sessions.
 - Seven bundled agent definitions (generalist, implementer, researcher, reviewer, scout, ship, validator), and support for user-defined definitions.
+- A nested footer tree: every descendant of the session is shown under its parent, hidden per parent once that parent has consumed its result.
+- Per-agent and per-tree token and cost usage in the footer (`ui.usageDisplay`) and in `list_agents` and `inspect_agent`.
+- `whoami`, available to every agent at every depth, reports its own id, label, depth and how others address it; `list_peers` states the caller's own peer id.
 - `/pelegate` to list delegated agents and `/pelegate-settings` to show effective settings and their sources.
 - A typed, bounded settings schema under the `pelegate` key of pi's `settings.json`, with generated reference docs.
 - The `pelegate-guide` skill, which teaches a pi agent to use the tools.
