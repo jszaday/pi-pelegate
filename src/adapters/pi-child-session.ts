@@ -12,12 +12,14 @@
 //   for a prompt. An idle session takes it as a new turn.
 // - The model is reported as `provider/id`, as pi's `--model` flag spells it.
 
-import type {
-  ContextEvent,
-  ExtensionAPI,
-  ExtensionContext,
-  SessionBeforeCompactEvent,
-  SessionCompactFailedEvent,
+import {
+  buildSessionProjection,
+  type ContextEvent,
+  type ExtensionAPI,
+  type ExtensionContext,
+  type SessionBeforeCompactEvent,
+  type SessionCompactFailedEvent,
+  type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import type {
   ChildSession,
@@ -243,29 +245,15 @@ export class PiChildSession implements ChildSession {
 
   /** Whether a hidden message of `customType` for `sessionId` is in the session's visible history. */
   guidanceVisible(customType: string, sessionId: string): boolean {
-    const branch = (this.#ctx?.sessionManager.getBranch() ?? []) as {
-      id?: string;
-      type?: string;
-      customType?: string;
-      firstKeptEntryId?: string;
-      details?: { sessionId?: string };
-    }[];
-    // Entries before the latest compaction's first kept entry are summarized away.
-    let from = 0;
-    for (let i = branch.length - 1; i >= 0; i--)
-      if (branch[i]!.type === "compaction") {
-        const kept = branch.findIndex((e) => e.id === branch[i]!.firstKeptEntryId);
-        from = kept >= 0 ? kept : i + 1;
-        break;
-      }
-    return branch
-      .slice(from)
-      .some(
-        (e) =>
-          e.type === "custom_message" &&
-          e.customType === customType &&
-          e.details?.sessionId === sessionId,
-      );
+    // pi's own projection: it drops entries a compaction summarized away and applies context edits.
+    const branch = this.#ctx?.sessionManager.getBranch() ?? [];
+    return buildSessionProjection(branch as SessionEntry[]).entries.some(
+      ({ sourceEntry, messages }) =>
+        sourceEntry.type === "custom_message" &&
+        sourceEntry.customType === customType &&
+        (sourceEntry.details as { sessionId?: string } | undefined)?.sessionId === sessionId &&
+        messages.length > 0,
+    );
   }
 
   /** The retirement policy's view of this adapter (see the child runtime's `RetirementHost`). */

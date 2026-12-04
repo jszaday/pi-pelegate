@@ -395,9 +395,15 @@ test("collect sweeps stale temp files from kept snapshots but not fresh ones", a
   assert.equal(existsSync(join(directory, "content")), true);
 });
 
-const plan = (keep: string[] = [], settledAt: [string, number][] = []) => ({
+// `keepNewerThan` defaults to an infinite cutoff, so nothing counts as young and tests of the removal order see every snapshot.
+const plan = (
+  keep: string[] = [],
+  settledAt: [string, number][] = [],
+  keepNewerThan = Number.POSITIVE_INFINITY,
+) => ({
   protected: new Set(keep),
   settledAt: new Map(settledAt),
+  keepNewerThan,
 });
 
 test("trim removes the oldest unreferenced snapshots until the total fits, and reports what is left", async () => {
@@ -434,7 +440,26 @@ test("trim of a missing evidence root removes nothing", async () => {
   assert.deepEqual(await evidence().trim(0, plan()), { removed: [], bytes: 0 });
 });
 
-test("trim removes unreferenced snapshots first, then referenced ones by settle time, createdAt breaking ties", async () => {
+test("trim keeps an unreferenced snapshot younger than keepNewerThan, since its record may be about to land", async () => {
+  const store = evidence();
+  const old = await store.putText("old", "x".repeat(1000));
+  ws.clock.advance(10);
+  const young = await store.putText("young", "x".repeat(1000));
+  const cutoff = ws.clock.now() - 5; // old is before it, young after
+  const trimmed = await store.trim(1, plan([], [], cutoff));
+  assert.deepEqual(trimmed.removed, [old.id], "only the one older than the cutoff goes");
+  assert.ok(await store.get(young.id), "the young unnamed one survives even over the cap");
+  assert.ok(trimmed.bytes > 1);
+});
+
+test("trim removes a young snapshot once a record names it and its mailbox settled", async () => {
+  const store = evidence();
+  const settled = await store.putText("s", "x".repeat(1000));
+  const trimmed = await store.trim(1, plan([], [[settled.id, 5]], ws.clock.now() - 1000));
+  assert.deepEqual(trimmed.removed, [settled.id], "referenced snapshots are not protected by age");
+});
+
+test("trim removes unreferenced snapshots older than the cutoff first, then referenced ones by settle time, createdAt breaking ties", async () => {
   const store = evidence();
   const put = async (name: string) => {
     const item = await store.putText(name, "x".repeat(1000));

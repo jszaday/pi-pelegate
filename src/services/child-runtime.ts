@@ -697,8 +697,8 @@ export class ChildRuntime implements ChildRuntimeService {
    * cancelled, so the session keeps its history and the model is told to hand off; an overflow
    * compaction must run, so it is left alone and the guidance (or a reminder) follows. Guidance is
    * stored as a hidden message and also bridged into the next request, which may already be
-   * assembled when the message arrives. A throw here is contained by the lifecycle guard in the
-   * adapter's caller; pi then compacts as usual.
+   * assembled when the message arrives. A throw here is not wrapped by the lifecycle guard: pi's
+   * ExtensionRunner.emit catches it and reports an extension error, and pi then compacts as usual.
    */
   // TODO(child-retired-delegation-block): herdsman blocks delegate_agent and resume_agent in a retired child; pelegate does not.
   #onBeforeCompact(

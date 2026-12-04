@@ -30,6 +30,6 @@ export const evidenceSection = section({
     minimum: 4096,
     maximum: 4294967296,
     description:
-      "Most bytes all evidence snapshots may add up to. Each cleanup removes the oldest snapshots no mailbox references until the total fits, and reports when referenced snapshots alone exceed it. Never below snapshotMaxBytes.",
+      "Most bytes all evidence snapshots may add up to. Besides the normal retention cleanup, each cleanup removes snapshots of settled or exited mailboxes whose records were delivered, oldest-settled first, until the total fits. Snapshots of running mailboxes, of undelivered records, or unnamed and younger than mailbox.retentionMs are never removed; it reports once when they alone exceed the cap. Never below snapshotMaxBytes.",
   }),
 });

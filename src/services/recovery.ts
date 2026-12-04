@@ -86,6 +86,8 @@ export class RecoveryService implements Recovery {
   readonly #d: RecoveryDeps;
   /** Fences older than this were set before this process started: their stop died with it. */
   readonly #startedAt: number;
+  /** The evidence cap was exceeded by protected snapshots on the last sweep and already reported. */
+  #overCapReported = false;
 
   constructor(deps: RecoveryDeps) {
     this.#d = deps;
@@ -344,14 +346,21 @@ export class RecoveryService implements Recovery {
         const removed = await evidence.collect(cutoff, referenced);
         report.removedEvidence = removed.removed.length;
         // The cap never removes a snapshot a record still awaiting its recipient names, nor one of a
-        // mailbox that is not settled or exited (`usage.protected`).
+        // mailbox that is not settled or exited (`usage.protected`), nor an unnamed one younger than
+        // the retention cutoff (its record may be about to be written).
         const cap = settings.evidence.totalMaxBytes;
-        const trimmed = await evidence.trim(cap, usage);
+        // `keepNewerThan` is not yet in the port's plan type (see EvidenceTrimPlan), so pass it by variable.
+        const plan = { ...usage, keepNewerThan: cutoff };
+        const trimmed = await evidence.trim(cap, plan);
         report.removedEvidence += trimmed.removed.length;
-        if (trimmed.bytes > cap)
-          report.issues.push(
-            `Evidence is ${trimmed.bytes} bytes, over the evidence.totalMaxBytes cap of ${cap}, and every remaining snapshot is still needed by an agent that is running or has an undelivered record, so nothing more could be removed. Stop or remove the agents that hold the attachments, or raise evidence.totalMaxBytes.`,
-          );
+        // Reported once per condition: again only after the total has fit.
+        if (trimmed.bytes > cap) {
+          if (!this.#overCapReported)
+            report.issues.push(
+              `Evidence is ${trimmed.bytes} bytes, over the evidence.totalMaxBytes cap of ${cap}, and every remaining snapshot is still needed (an agent is running, a record is undelivered, or the snapshot is newer than mailbox.retentionMs), so nothing more could be removed. Stop or remove the agents that hold the attachments, wait for the retention window, or raise evidence.totalMaxBytes.`,
+            );
+          this.#overCapReported = true;
+        } else this.#overCapReported = false;
       }
     } catch (error) {
       if (isAbortError(error) || signal?.aborted) throw error;

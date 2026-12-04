@@ -169,14 +169,44 @@ async function capWorld(t: test.TestContext) {
   return { w, put, sweep };
 }
 
-test("retention: over the evidence cap, the oldest unreferenced snapshots are removed first", async (t) => {
+test("retention: over the evidence cap, a snapshot no record names yet is kept until it is older than the retention window", async (t) => {
   const { w, put, sweep } = await capWorld(t);
   const [a, b, c] = [await put("a"), await put("b"), await put("c")];
   await sweep();
+  for (const item of [a, b, c])
+    assert.ok(await w.evidence.get(item.id), "young and unnamed: its record may be about to land");
+  assert.equal(w.notifier.alerts.length, 1, "still over the cap, so it is reported");
+  // Past the retention window the ordinary collection removes them, cap or no cap.
+  await w.clock.advanceAsync(w.settings.mailbox.retentionMs + w.settings.mailbox.gcIntervalMs);
   assert.equal(await w.evidence.get(a.id), undefined);
-  assert.equal(await w.evidence.get(b.id), undefined);
-  assert.ok(await w.evidence.get(c.id), "the newest is kept once the total fits");
-  assert.deepEqual(w.notifier.alerts, []);
+});
+
+test("retention: a sweep over the cap does not delete a snapshot whose record is written just afterwards", async (t) => {
+  const { w, put, sweep } = await capWorld(t);
+  const [a, b] = [await put("a"), await put("b")]; // together over the cap
+  await sweep();
+  const agent = await launchAgent(w);
+  attach(w, agent, a, false);
+  attach(w, agent, b, false);
+  assert.ok(await w.evidence.get(a.id), "the snapshot a record then names is still there");
+  assert.ok(await w.evidence.get(b.id));
+});
+
+test("retention: the over-cap alert is raised once until the total fits again", async (t) => {
+  const { w, put, sweep } = await capWorld(t);
+  await put("a");
+  await put("b");
+  await sweep();
+  assert.equal(w.notifier.alerts.length, 1);
+  await w.clock.advanceAsync(w.settings.mailbox.gcIntervalMs);
+  assert.equal(w.notifier.alerts.length, 1, "the same condition is not alerted again");
+  // Age the snapshots out so the total fits, then exceed the cap again: a new condition.
+  await w.clock.advanceAsync(w.settings.mailbox.retentionMs);
+  assert.equal(w.notifier.alerts.length, 1);
+  await put("c");
+  await put("d");
+  await w.clock.advanceAsync(w.settings.mailbox.gcIntervalMs);
+  assert.equal(w.notifier.alerts.length, 2, "alerted again after the total had fit");
 });
 
 test("retention: under the cap nothing is removed (negative control)", async (t) => {
@@ -213,7 +243,7 @@ test("retention: a snapshot a mailbox record references survives the cap; unreac
     attachments: [attach(kept), attach(other)],
   });
   await sweep();
-  assert.equal(await w.evidence.get(dropped.id), undefined, "the unreferenced one went");
+  assert.ok(await w.evidence.get(dropped.id), "young and unnamed: kept, its record may be coming");
   assert.ok(await w.evidence.get(kept.id), "referenced snapshots are never removed");
   assert.ok(await w.evidence.get(other.id));
   assert.equal(w.notifier.alerts.length, 1, "reported once per round");

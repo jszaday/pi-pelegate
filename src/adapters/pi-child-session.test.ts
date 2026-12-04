@@ -291,18 +291,28 @@ test("child session: sendHidden stores a hidden message without a turn, and a co
 
 test("child session: guidance is visible only from the latest compaction's first kept entry on", () => {
   const { pi, session, state } = setup();
-  const entry = (id: string, extra: Record<string, unknown> = {}) => ({
-    id,
-    type: "message",
-    ...extra,
-  });
-  const guided = {
-    id: "g",
-    type: "custom_message",
-    customType: GUIDANCE.customType,
-    details: GUIDANCE.details,
+  let parent: string | null = null;
+  const link = <T extends { id: string }>(e: T) => {
+    const linked = { ...e, parentId: parent, timestamp: "2026-01-01T00:00:00.000Z" };
+    parent = e.id;
+    return linked;
   };
-  const branch: unknown[] = [entry("a"), guided, entry("b")];
+  const entry = (id: string) =>
+    link({ id, type: "message", message: { role: "user", content: "hi", timestamp: 1 } });
+  const guided = (parentId: string | null) => {
+    parent = parentId;
+    return link({
+      id: "g",
+      type: "custom_message",
+      customType: GUIDANCE.customType,
+      content: "retire",
+      display: false,
+      details: GUIDANCE.details,
+    });
+  };
+  const compaction = (id: string, firstKeptEntryId: string) =>
+    link({ id, type: "compaction", summary: "s", firstKeptEntryId, tokensBefore: 1 });
+  const branch: unknown[] = [entry("a"), guided("a"), entry("b")];
   const ctx = fakeCtx(state, {
     sessionManager: {
       getSessionId: () => "sess-1",
@@ -313,17 +323,21 @@ test("child session: guidance is visible only from the latest compaction's first
   pi.emit("session_start", {}, ctx);
   assert.equal(session.guidanceVisible(GUIDANCE.customType, "sess-1"), true);
   assert.equal(session.guidanceVisible(GUIDANCE.customType, "other"), false, "another session");
-  branch.push({ id: "c", type: "compaction", firstKeptEntryId: "b" });
+  branch.push(compaction("c", "b"));
   assert.equal(session.guidanceVisible(GUIDANCE.customType, "sess-1"), false, "summarized away");
-  branch.splice(0, branch.length, entry("a"), guided, {
-    id: "c",
-    type: "compaction",
-    firstKeptEntryId: "g",
-  });
+  parent = null;
+  branch.splice(0, branch.length, entry("a"), guided("a"), compaction("c", "g"));
   assert.equal(
     session.guidanceVisible(GUIDANCE.customType, "sess-1"),
     true,
     "kept by the compaction",
+  );
+  // A context edit that omits the guidance from the model's context makes it invisible (pi applies it).
+  branch.push(link({ id: "e", type: "context_edit", targetId: "g", replacement: null }));
+  assert.equal(
+    session.guidanceVisible(GUIDANCE.customType, "sess-1"),
+    false,
+    "edited out of the model's context",
   );
 });
 
