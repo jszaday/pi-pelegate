@@ -12,13 +12,6 @@ export const peersSection = section({
     maximum: 1048576,
     description: "Largest peer message text. Must not exceed recordMaxBytes.",
   }),
-  bodyMaxBytes: bytes({
-    default: 1048576,
-    minimum: 4096,
-    maximum: 16777216,
-    description:
-      "Largest peer message body including attachments. Must not exceed mailbox.protocolLimitBytes.",
-  }),
   recordMaxBytes: bytes({
     default: 32768,
     minimum: 1024,

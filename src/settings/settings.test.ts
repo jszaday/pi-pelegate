@@ -150,7 +150,6 @@ test("cross-field violations are reported and both keys reset to defaults", () =
       { launch: { startupTimeoutMs: 1000, startDiagnosticTimeoutMs: 1000 } },
       "launch.startDiagnosticTimeoutMs",
     ],
-    [{ peers: { bodyMaxBytes: 2000000 } }, "peers.bodyMaxBytes"],
     [{ peers: { messageMaxBytes: 40000 } }, "peers.messageMaxBytes"],
     [{ hc: { eventReconnectMs: 50000, eventReconnectMaxMs: 2000 } }, "hc.eventReconnectMs"],
     [{ delegation: { stopGraceMs: 90000 } }, "delegation.stopGraceMs"],

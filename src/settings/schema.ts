@@ -97,7 +97,6 @@ export const CONSTRAINTS: readonly Constraint[] = [
   { lesser: "mailbox.payloadLimitBytes", greater: "mailbox.protocolLimitBytes" },
   { lesser: "health.attentionRepeatMinMs", greater: "health.attentionFirstRepeatMs" },
   { lesser: "launch.startDiagnosticTimeoutMs", greater: "launch.startupTimeoutMs", strict: true },
-  { lesser: "peers.bodyMaxBytes", greater: "mailbox.protocolLimitBytes" },
   { lesser: "peers.messageMaxBytes", greater: "peers.recordMaxBytes" },
   { lesser: "hc.eventReconnectMs", greater: "hc.eventReconnectMaxMs" },
   { lesser: "delegation.stopGraceMs", greater: "delegation.interruptRecoveryGraceMs" },
