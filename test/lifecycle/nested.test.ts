@@ -38,6 +38,8 @@ test("stop on the child stops its grandchild first; terminals go, session files 
   }
   assert.equal(world.w.store.readState(leadProc.mailbox)!.lifecycle, "exited");
   assert.equal(world.w.store.readState(grandProc.mailbox)!.lifecycle, "exited");
+  await world.flush(6);
+  assert.equal(world.w.store.readState(leadProc.mailbox)!.activeRequestId, undefined, "closed");
   // The killed child had an unanswered request, so the owner is told once (outcome exited);
   // the grandchild's owner is the dead child, so nobody is told about it.
   await world.flush(6);

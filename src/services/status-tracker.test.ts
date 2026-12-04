@@ -306,6 +306,57 @@ test("status: a launch inside the startup window is left to its launcher; later 
   assert.equal(kinds(w, a.mailbox).length, 1);
 });
 
+test("status: a stopped agent (exited, request still active) is told to the owner once and its request closed", async (t) => {
+  const { w, tracker } = setup(t);
+  const a = await launchAgent(w);
+  // What delegation's stop leaves behind: exited, the active request not cleared.
+  w.store.writeState(a.mailbox, { ...w.store.readState(a.mailbox)!, lifecycle: "exited" });
+  w.hc.exit(a.term!.address, { exit_code: 1 });
+  await started(tracker);
+  await tracker.refresh();
+  await settle();
+  assert.equal(kinds(w, a.mailbox).length, 1, "one synthetic result");
+  const state = w.store.readState(a.mailbox)!;
+  assert.equal(state.activeRequestId, undefined);
+  assert.equal(state.completedRequestId, a.requestId);
+  await tracker.refresh();
+  await settle();
+  assert.equal(kinds(w, a.mailbox).length, 1, "not revisited");
+});
+
+test("status: an exited agent that already has its result still names the request; a scan closes it", async (t) => {
+  const { w, tracker } = setup(t);
+  const a = await launchAgent(w);
+  w.store.append(a.mailbox, "result", {
+    version: 1,
+    kind: "result",
+    id: w.ids.uuid(),
+    runId: a.runId,
+    ownerSessionId: w.identity.sessionId,
+    scopeId: w.identity.scopeId,
+    label: "worker",
+    createdAt: w.clock.now(),
+    requestId: a.requestId!,
+    piSessionId: "p",
+    outcome: "completed",
+    completedAt: w.clock.now(),
+  });
+  w.store.writeState(a.mailbox, {
+    ...w.store.readState(a.mailbox)!,
+    lifecycle: "exited",
+    pendingAskId: w.ids.uuid(),
+  });
+  w.hc.exit(a.term!.address);
+  await started(tracker);
+  await tracker.refresh();
+  await settle();
+  const state = w.store.readState(a.mailbox)!;
+  assert.equal(state.activeRequestId, undefined);
+  assert.equal(state.pendingAskId, undefined);
+  assert.equal(state.completedRequestId, a.requestId);
+  assert.equal(kinds(w, a.mailbox).length, 1, "no second result");
+});
+
 test("status (R17): another hc core makes liveness unknown, alerts once, and touches nothing", async (t) => {
   const { w, tracker } = setup(t, undefined, { coreId: "core-2" });
   const a = await launchAgent(w, { coreId: "core-1" });

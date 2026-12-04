@@ -100,6 +100,28 @@ async function lastScreen(
 }
 
 /**
+ * An exited agent keeps no active request, pending ask or interrupt: delegation's stop marks it
+ * exited without clearing them, which would make every scan revisit it. The request becomes the
+ * completed one. Re-reads the state; leaves another run's mailbox alone.
+ */
+function clearExitedLeftovers(deps: SettleDeps, mailbox: MailboxId, runId: string): void {
+  const state = deps.store.readState(mailbox);
+  if (!state || state.runId !== runId || state.lifecycle !== "exited") return;
+  if (
+    state.activeRequestId === undefined &&
+    state.pendingAskId === undefined &&
+    state.pendingInterrupt === undefined
+  )
+    return;
+  const next: AgentState = { ...state, updatedAt: deps.clock.now() };
+  if (state.activeRequestId !== undefined) next.completedRequestId = state.activeRequestId;
+  delete next.activeRequestId;
+  delete next.pendingAskId;
+  delete next.pendingInterrupt;
+  deps.store.writeState(mailbox, next);
+}
+
+/**
  * Marks the run `runId` in `mailbox` exited. A mailbox now owned by another run is left alone
  * (FM-18), as is one already `exited` without an unanswered request.
  */
@@ -119,8 +141,10 @@ export async function settleDeadAgent(
   if (
     before.lifecycle === "exited" &&
     unansweredRequestId(deps.store, mailbox, before) === undefined
-  )
+  ) {
+    clearExitedLeftovers(deps, mailbox, runId);
     return { marked: false, skipped: "already_exited" };
+  }
 
   // The only await sits before the check-and-append below, which is synchronous, so two settlers
   // in this process cannot both append for one request.
@@ -167,7 +191,9 @@ export async function settleDeadAgent(
     syntheticRecordId = record.id;
   }
   if (state.lifecycle === "exited") {
-    // A crash between the append and the state write left the state exited already.
+    // A crash between the append and the state write, or a stop that marked it exited and left
+    // the request active: the state is exited already, only its leftovers need clearing.
+    clearExitedLeftovers(deps, mailbox, runId);
     return { marked: false, ...optional({ syntheticRecordId, requestId }) };
   }
   const next: AgentState = { ...state, lifecycle: "exited", updatedAt: now };
