@@ -154,6 +154,8 @@ test("cross-field violations are reported and both keys reset to defaults", () =
     [{ peers: { messageMaxBytes: 40000 } }, "peers.messageMaxBytes"],
     [{ hc: { eventReconnectMs: 50000, eventReconnectMaxMs: 2000 } }, "hc.eventReconnectMs"],
     [{ delegation: { stopGraceMs: 90000 } }, "delegation.stopGraceMs"],
+    [{ delegation: { maxConcurrentChildren: 30 } }, "delegation.maxConcurrentChildren"],
+    [{ mailbox: { resultInlineMaxBytes: 200000 } }, "mailbox.resultInlineMaxBytes"],
   ];
   for (const [raw, key] of cases) {
     const r = resolveSettings(raw, undefined, false);

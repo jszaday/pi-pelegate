@@ -101,4 +101,6 @@ export const CONSTRAINTS: readonly Constraint[] = [
   { lesser: "peers.messageMaxBytes", greater: "peers.recordMaxBytes" },
   { lesser: "hc.eventReconnectMs", greater: "hc.eventReconnectMaxMs" },
   { lesser: "delegation.stopGraceMs", greater: "delegation.interruptRecoveryGraceMs" },
+  { lesser: "delegation.maxConcurrentChildren", greater: "delegation.maxScopeAgents" },
+  { lesser: "mailbox.resultInlineMaxBytes", greater: "mailbox.payloadLimitBytes" },
 ];
