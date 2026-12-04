@@ -23,7 +23,9 @@ interface Job {
   count?: number;
 }
 
-const job = JSON.parse(process.argv[2]!) as Job;
+// `node --test` with no file arguments loads this helper directly with no job: do nothing then.
+if (process.argv[2] === undefined) process.exit(0);
+const job = JSON.parse(process.argv[2]) as Job;
 const pause = new Int32Array(new SharedArrayBuffer(4));
 while (!existsSync(job.gate)) Atomics.wait(pause, 0, 0, 1);
 
