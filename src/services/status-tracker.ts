@@ -1,0 +1,941 @@
+// Merges hc events with this owner's mailboxes into AgentStatus and the AgentView read model, and
+// raises owner attention (design section 3 "Status sources", amendments R5, R9, R10, R17, FM-22).
+//
+// Decisions:
+// - The mailbox is authoritative for the assignment; hc for the process. Completion is never
+//   derived from hc status (FM-25/26): a child that never reports OSC 7501 still works, and an
+//   `idle` report before the request is acknowledged is ignored by core's presentation rules.
+// - Liveness is `unknown` whenever hc cannot be read or reports another core than the one the
+//   agent was launched under (R17); nothing here kills, removes or marks exited across cores.
+// - An agent whose terminal hc reports finished or removed is settled through `settleDeadAgent`
+//   (synthetic `exited` result, state `exited`), except while its launch is still inside
+//   `launch.startupTimeoutMs`: the launching call owns that rollback.
+// - Attention reminders live in memory, so after a /reload an unresolved condition is announced
+//   again (TODO(attention-restart-dedupe) below).
+// - Only this owner's own children appear (R13). Grandchildren are not listed.
+
+import type { HcFacts } from "../core/agent-state.ts";
+import { mergeStatus, toViewRow } from "../core/agent-state.ts";
+import {
+  type AttentionReminder,
+  assessHealth,
+  attentionDue,
+  type HealthInput,
+  nextAttentionInterval,
+  recordAttention,
+} from "../core/health.ts";
+import type { HcBackend, HcEvent, HcStreamItem, HcTerminal, TerminalId } from "../ports/hc.ts";
+import type { AgentState } from "../ports/records.ts";
+import type { Notifier } from "../ports/runtime.ts";
+import type { MailboxStore, SessionReader } from "../ports/store.ts";
+import type {
+  AgentStatus,
+  AgentViewRow,
+  AgentViewSnapshot,
+  LocalActivity,
+  StatusTracker,
+} from "../ports/services.ts";
+import type { Unsubscribe } from "../ports/runtime.ts";
+import { isAbortError } from "./shared/abort.ts";
+import type { CommonDeps } from "./shared/deps.ts";
+import { isHcError } from "./shared/hc-errors.ts";
+import { LABEL_OWNER, LABEL_RUN } from "./shared/hc-labels.ts";
+import { LifecycleGuard } from "./shared/lifecycle-guard.ts";
+import { listOwnedAgents } from "./shared/owned-agents.ts";
+import { traced } from "./shared/trace.ts";
+import { tailBytes } from "./screen-excerpt.ts";
+import {
+  blockedNotice,
+  healthNotice,
+  holderLossNotice,
+  type ResumableAgent,
+  spendNotice,
+} from "./status-attention.ts";
+import { type DeadFacts, settleDeadAgent } from "./status-exit.ts";
+import { type MailboxView, readMailboxView } from "./status-facts.ts";
+
+/** hc finish reasons that mean the holder (or the whole core) went away, not the program. */
+const HOLDER_LOSS_REASONS: readonly string[] = [
+  "holder_lost",
+  "server_stop",
+  "host_shutdown",
+  "stopped_by_restart",
+];
+
+const STARTING_LIFECYCLES: readonly string[] = ["starting", "accepted"];
+
+/**
+ * What the root must pass: CommonDeps plus
+ * - `hc`: the shared HcBackend (the tracker opens its own subscriptions on it);
+ * - `store`: the owner's MailboxStore;
+ * - `sessions`: to confirm a session file exists before a notice offers `resume_agent`;
+ * - `notifier`: the coalescing Notifier (attention notices and R17 alerts).
+ */
+export interface StatusTrackerDeps extends CommonDeps {
+  hc: HcBackend;
+  store: MailboxStore;
+  sessions: SessionReader;
+  notifier: Notifier;
+}
+
+interface Agent {
+  status: AgentStatus;
+  row: AgentViewRow;
+}
+
+export class StatusTrackerService implements StatusTracker {
+  readonly #d: StatusTrackerDeps;
+  #guard: LifecycleGuard | undefined;
+  #views = new Map<string, MailboxView>();
+  #agents = new Map<string, Agent>();
+  #terms = new Map<TerminalId, HcTerminal>();
+  #own: HcTerminal | undefined;
+  #goneRuns = new Set<string>();
+  /** An authoritative terminal list has arrived since start. */
+  #listed = false;
+  #unavailable = false;
+  #stale = false;
+  #coreId: string | undefined;
+  #refreshedAt: number | undefined;
+  #runStartedAt: number | undefined;
+  readonly #coreAlerted = new Set<string>();
+  readonly #lastProgress = new Map<string, number>();
+  readonly #blockedSince = new Map<string, number>();
+  readonly #reminders = new Map<string, AttentionReminder>();
+  readonly #interrupted = new Set<string>();
+  readonly #turnBaseline = new Map<string, number>();
+  readonly #settling = new Set<string>();
+  readonly #lossBatch = new Map<string, { agent: ResumableAgent; reason: string }>();
+  #lossTimer: { cancel(): void } | undefined;
+  #scanning = false;
+  readonly #listeners = new Set<() => void>();
+
+  constructor(deps: StatusTrackerDeps) {
+    this.#d = deps;
+  }
+
+  // -- Lifecycle ------------------------------------------------------------------------------
+
+  async start(signal?: AbortSignal): Promise<void> {
+    if (this.#guard !== undefined && !this.#guard.disposed) return;
+    if (signal?.aborted) return;
+    const { clock, logger, identity, hc, store, settings } = this.#d;
+    const guard = new LifecycleGuard("status-tracker", clock, logger);
+    this.#guard = guard;
+    this.#runStartedAt = clock.now();
+    this.#terms = new Map();
+    this.#own = undefined;
+    this.#goneRuns.clear();
+    this.#listed = false;
+    this.#unavailable = false;
+    this.#load();
+    this.#project();
+    guard.own(store.watchAll(guard.callback(() => this.#onStoreChange())));
+    const subscription = hc.subscribe(
+      { labels: { [LABEL_OWNER]: identity.sessionId } },
+      guard.callback((item: HcStreamItem) => this.#onItem(item)),
+    );
+    guard.own(() => subscription.close());
+    if (identity.terminalId !== undefined) {
+      const own = hc.subscribe(
+        { terminal: identity.terminalId },
+        guard.callback((item: HcStreamItem) => this.#onOwnItem(item)),
+      );
+      guard.own(() => own.close());
+    }
+    guard.setInterval(() => this.#scan(), settings.health.staleScanMs);
+    try {
+      await this.#checkCore(guard.signal);
+    } catch (error) {
+      if (!isAbortError(error)) this.#markUnavailable(error);
+    }
+    if (!guard.disposed) guard.callback(() => this.#scan())();
+  }
+
+  async stop(): Promise<void> {
+    const guard = this.#guard;
+    if (guard === undefined) return;
+    guard.dispose();
+    this.#lossTimer = undefined;
+    this.#lossBatch.clear();
+    this.#listeners.clear();
+  }
+
+  // -- AgentView ------------------------------------------------------------------------------
+
+  snapshot(): AgentViewSnapshot {
+    const agents = [...this.#agents.values()]
+      .map((a) => a.row)
+      .sort(
+        (a, b) =>
+          (a.startedAt ?? Number.MAX_SAFE_INTEGER) - (b.startedAt ?? Number.MAX_SAFE_INTEGER) ||
+          a.label.localeCompare(b.label),
+      );
+    return {
+      agents,
+      stale: this.#stale,
+      unavailable: this.#unavailable,
+      ...(this.#runStartedAt !== undefined ? { runStartedAt: this.#runStartedAt } : {}),
+      ...(this.#refreshedAt !== undefined ? { refreshedAt: this.#refreshedAt } : {}),
+    };
+  }
+
+  /** This session's own activity, from its own terminal's OSC 7501 status when it runs inside hc. */
+  localActivity(): LocalActivity {
+    const state = this.#own?.status?.state;
+    if (state === "working") return "working";
+    if (state === "blocked") return "blocked";
+    if (state === "idle" || state === "done" || state === "error") return "idle";
+    return "unknown";
+  }
+
+  onChange(listener: () => void): Unsubscribe {
+    this.#listeners.add(listener);
+    return () => {
+      this.#listeners.delete(listener);
+    };
+  }
+
+  // -- StatusTracker --------------------------------------------------------------------------
+
+  status(label: string): AgentStatus | undefined {
+    return this.#agents.get(label)?.status;
+  }
+
+  all(): AgentStatus[] {
+    return [...this.#agents.values()].map((a) => a.status);
+  }
+
+  async refresh(signal?: AbortSignal): Promise<void> {
+    await traced(this.#d, "status", "refresh", async () => {
+      await this.#checkCore(signal);
+      await this.#relist(signal);
+    });
+  }
+
+  // -- hc input -------------------------------------------------------------------------------
+
+  #onItem(item: HcStreamItem): void {
+    switch (item.kind) {
+      case "snapshot":
+        this.#terms = new Map(item.terminals.map((t) => [t.address, t]));
+        this.#listed = true;
+        this.#unavailable = false;
+        this.#load();
+        this.#project();
+        // The subscribe snapshot may omit finished terminals, and `missed` means events were
+        // lost: ask for the authoritative list (all: true) and re-check the core after a reconnect.
+        void this.#guarded(async () => {
+          if (item.reason === "reconnect") await this.#checkCore(this.#guard?.signal);
+          await this.#relist(this.#guard?.signal);
+        });
+        return;
+      case "disconnected":
+        this.#markUnavailable(item.error);
+        return;
+      case "event":
+        this.#applyEvent(item.event);
+        return;
+    }
+  }
+
+  #onOwnItem(item: HcStreamItem): void {
+    if (item.kind === "snapshot") {
+      this.#own = item.terminals[0];
+    } else if (item.kind === "event" && item.event.type === "status" && this.#own !== undefined) {
+      this.#own = { ...this.#own, status: item.event.data.status };
+    } else return;
+    this.#emit();
+  }
+
+  #applyEvent(event: HcEvent): void {
+    const now = this.#d.clock.now();
+    const term = this.#terms.get(event.terminal);
+    if (term === undefined) {
+      // Created, or an event for a terminal the snapshot did not carry: fetch it.
+      void this.#guarded(() => this.#fetch(event.terminal));
+      return;
+    }
+    const run = term.labels[LABEL_RUN];
+    switch (event.type) {
+      case "status": {
+        const status = event.data.status;
+        this.#terms.set(term.address, { ...term, status, status_ms: now });
+        if (run !== undefined && status?.state === "working") this.#lastProgress.set(run, now);
+        break;
+      }
+      case "turn":
+        this.#terms.set(term.address, { ...term, turn: event.data.turn });
+        if (run !== undefined) this.#lastProgress.set(run, now);
+        break;
+      case "finished": {
+        const finished: HcTerminal = {
+          ...term,
+          state: "finished",
+          reason: event.data.reason ?? null,
+          exit_code: event.data.exit_code ?? null,
+          signal: event.data.signal ?? null,
+          finished_ms: now,
+        };
+        this.#terms.set(term.address, finished);
+        this.#project();
+        if (run !== undefined) void this.#guarded(() => this.#reconcile(new Set([run])));
+        return;
+      }
+      case "removed":
+        this.#terms.delete(term.address);
+        if (run !== undefined) {
+          this.#goneRuns.add(run);
+          this.#project();
+          void this.#guarded(() => this.#reconcile(new Set([run])));
+        }
+        return;
+      case "labels":
+        if (event.data.labels !== undefined)
+          this.#terms.set(term.address, { ...term, labels: event.data.labels });
+        break;
+      default:
+        // created, restarted, lost, keep, title, size, foreground: re-read the record.
+        void this.#guarded(() => this.#fetch(event.terminal));
+        return;
+    }
+    this.#project();
+  }
+
+  async #fetch(address: TerminalId): Promise<void> {
+    const signal = this.#guard?.signal;
+    const term = await this.#d.hc.get(address, signal);
+    if (term === undefined) {
+      this.#terms.delete(address);
+    } else if (term.labels[LABEL_OWNER] === this.#d.identity.sessionId) {
+      this.#terms.set(address, term);
+      this.#goneRuns.delete(term.labels[LABEL_RUN] ?? "");
+    }
+    this.#project();
+    const run = term?.labels[LABEL_RUN];
+    if (run !== undefined && term?.state === "finished") await this.#reconcile(new Set([run]));
+  }
+
+  /** `terminal.list {all: true}` for this owner's terminals; replaces the cached set. */
+  async #relist(signal?: AbortSignal): Promise<void> {
+    try {
+      const listed = await this.#d.hc.list(
+        { all: true, labels: { [LABEL_OWNER]: this.#d.identity.sessionId } },
+        signal,
+      );
+      this.#terms = new Map(listed.terminals.map((t) => [t.address, t]));
+      for (const t of listed.terminals) this.#goneRuns.delete(t.labels[LABEL_RUN] ?? "");
+      this.#listed = true;
+      this.#unavailable = false;
+      this.#stale = false;
+      this.#refreshedAt = this.#d.clock.now();
+    } catch (error) {
+      if (isAbortError(error) || signal?.aborted) throw error;
+      this.#markUnavailable(error);
+      return;
+    }
+    this.#load();
+    this.#project();
+    await this.#reconcile();
+  }
+
+  /** Records hc's core id and re-projects: a core other than the launch core makes liveness unknown (R17). */
+  async #checkCore(signal?: AbortSignal): Promise<void> {
+    try {
+      const status = await this.#d.hc.serverStatus(signal);
+      this.#coreId = status.core.id;
+      this.#unavailable = false;
+    } catch (error) {
+      if (isAbortError(error) || signal?.aborted) throw error;
+      this.#markUnavailable(error);
+      return;
+    }
+    this.#project();
+  }
+
+  #markUnavailable(error: unknown): void {
+    this.#unavailable = true;
+    this.#stale = true;
+    this.#d.logger.warn("hc unreachable; agent liveness is unknown until it returns", {
+      error: describe(error),
+    });
+    this.#project();
+  }
+
+  // -- mailbox input --------------------------------------------------------------------------
+
+  #onStoreChange(): void {
+    this.#load();
+    this.#project();
+  }
+
+  #load(): void {
+    const { store, identity, settings, logger } = this.#d;
+    let entries;
+    try {
+      entries = listOwnedAgents(store, identity).entries;
+    } catch (error) {
+      this.#stale = true;
+      logger.warn("could not scan mailboxes", { error: describe(error) });
+      return;
+    }
+    const next = new Map<string, MailboxView>();
+    for (const entry of entries) {
+      try {
+        next.set(entry.state.label, readMailboxView(store, settings, entry.mailbox, entry.state));
+      } catch (error) {
+        const previous = this.#views.get(entry.state.label);
+        if (previous !== undefined) next.set(entry.state.label, previous);
+        logger.warn("could not read an agent's mailbox", {
+          label: entry.state.label,
+          error: describe(error),
+        });
+      }
+    }
+    this.#views = next;
+    const runs = new Set([...next.values()].map((v) => v.state.runId));
+    for (const map of [this.#lastProgress, this.#blockedSince]) {
+      for (const run of map.keys()) if (!runs.has(run)) map.delete(run);
+    }
+    for (const key of this.#reminders.keys()) {
+      if (!runs.has(key.slice(0, key.indexOf(":")))) this.#reminders.delete(key);
+    }
+  }
+
+  // -- projection -----------------------------------------------------------------------------
+
+  #byRun(): Map<string, HcTerminal> {
+    const byRun = new Map<string, HcTerminal>();
+    for (const term of this.#terms.values()) {
+      const run = term.labels[LABEL_RUN];
+      if (run !== undefined) byRun.set(run, term);
+    }
+    return byRun;
+  }
+
+  #coreMismatch(state: AgentState): boolean {
+    return (
+      this.#coreId !== undefined && state.coreId !== undefined && state.coreId !== this.#coreId
+    );
+  }
+
+  #hcFacts(state: AgentState, byRun: Map<string, HcTerminal>): HcFacts {
+    const recorded = state.terminalId !== undefined ? { terminalId: state.terminalId } : {};
+    if (this.#unavailable || !this.#listed || this.#coreMismatch(state))
+      return { liveness: "unknown", activity: "unknown", ...recorded };
+    const term = byRun.get(state.runId);
+    if (term !== undefined) {
+      const live = term.state === "live";
+      const status = term.status;
+      return {
+        liveness: live ? "live" : "finished",
+        activity: live ? (status?.state ?? "unknown") : "unknown",
+        ...(live && status?.state === "blocked" && typeof status.kind === "string"
+          ? { blockedKind: status.kind }
+          : {}),
+        terminalId: term.address,
+      };
+    }
+    if (this.#goneRuns.has(state.runId))
+      return { liveness: "removed", activity: "unknown", ...recorded };
+    // Absent from an authoritative list. A launch still inside its startup window has no terminal
+    // yet; anything else has none left.
+    return this.#launching(state)
+      ? { liveness: "unknown", activity: "unknown", ...recorded }
+      : { liveness: "removed", activity: "unknown", ...recorded };
+  }
+
+  /** The launching call still owns this agent's startup and rollback. */
+  #launching(state: AgentState): boolean {
+    return (
+      state.lifecycle === "starting" &&
+      this.#d.clock.now() - state.updatedAt < this.#d.settings.launch.startupTimeoutMs
+    );
+  }
+
+  #project(): void {
+    const guard = this.#guard;
+    if (guard?.disposed) return;
+    const { settings, clock } = this.#d;
+    const now = clock.now();
+    const byRun = this.#byRun();
+    const rowSettings = {
+      interruptRecoveryGraceMs: settings.delegation.interruptRecoveryGraceMs,
+      inactivityMs: settings.health.inactivityMs,
+    };
+    const next = new Map<string, Agent>();
+    for (const [label, view] of this.#views) {
+      const { state } = view;
+      const facts = this.#hcFacts(state, byRun);
+      const merged = mergeStatus(view.facts, facts);
+      const progress = this.#lastProgress.get(state.runId);
+      const lastActivityAt = Math.max(merged.lastActivityAt ?? 0, progress ?? 0);
+      const status: AgentStatus = lastActivityAt > 0 ? { ...merged, lastActivityAt } : merged;
+      const row = toViewRow(status, view.facts, now, rowSettings, {
+        sessionId: state.piSessionId,
+        ...(state.model !== undefined ? { model: state.model } : {}),
+        ...(state.thinking !== undefined ? { thinking: state.thinking } : {}),
+        ...(state.contextPercent !== undefined ? { contextPercent: state.contextPercent } : {}),
+        ...(status.lifecycle === "starting"
+          ? {
+              startupTransition: {
+                runId: state.runId,
+                ...(state.activeRequestId !== undefined
+                  ? { activeRequestId: state.activeRequestId }
+                  : {}),
+              },
+            }
+          : {}),
+      });
+      next.set(label, { status, row });
+      this.#trackBlocked(status, now);
+      this.#trackTurns(status, byRun);
+    }
+    this.#agents = next;
+    this.#alertCoreMismatch();
+    this.#emit();
+  }
+
+  #trackBlocked(status: AgentStatus, now: number): void {
+    const run = status.runId;
+    if (status.liveness === "live" && status.activity === "blocked") {
+      if (this.#blockedSince.has(run)) return;
+      this.#blockedSince.set(run, now);
+      // Do not wait for the next periodic scan to report a prompt that has been open long enough.
+      this.#guard?.setTimeout(() => this.#scan(), this.#d.settings.health.blockedAttentionMs);
+    } else {
+      this.#blockedSince.delete(run);
+      this.#reminders.delete(`${run}:blocked`);
+    }
+  }
+
+  #trackTurns(status: AgentStatus, byRun: Map<string, HcTerminal>): void {
+    const requestId = status.activeRequestId;
+    if (requestId === undefined || this.#turnBaseline.has(requestId)) return;
+    const term = byRun.get(status.runId);
+    if (term === undefined || term.state !== "live") return;
+    // A fresh launch starts at turn 0; a request first seen mid-run counts from now on.
+    this.#turnBaseline.set(
+      requestId,
+      STARTING_LIFECYCLES.includes(status.lifecycle) ? 0 : (term.turn ?? 0),
+    );
+  }
+
+  #alertCoreMismatch(): void {
+    if (this.#coreId === undefined) return;
+    const affected: string[] = [];
+    for (const { state } of this.#views.values()) {
+      if (!this.#coreMismatch(state)) continue;
+      const key = `${state.runId}:${this.#coreId}`;
+      if (this.#coreAlerted.has(key)) continue;
+      this.#coreAlerted.add(key);
+      affected.push(`${state.label} (launched under core ${state.coreId})`);
+    }
+    if (affected.length === 0) return;
+    try {
+      this.#d.notifier.alert(
+        `hc is now core ${this.#coreId}, but these agents were launched under another core: ${affected.join(", ")}. Their terminals cannot be checked here, so their state is unknown and nothing was stopped or removed. Reconnect to the original core (check HC_SOCKET and HC_SESSION), or stop them there.`,
+        "error",
+      );
+    } catch (error) {
+      this.#d.logger.warn("alert about a core change failed", { error: describe(error) });
+    }
+  }
+
+  #emit(): void {
+    if (this.#guard?.disposed) return;
+    for (const listener of Array.from(this.#listeners)) {
+      try {
+        listener();
+      } catch (error) {
+        this.#d.logger.warn("a status listener threw", { error: describe(error) });
+      }
+    }
+  }
+
+  // -- dead terminals -------------------------------------------------------------------------
+
+  /** Settles every agent (or those of `runs`) whose terminal is provably dead. */
+  async #reconcile(runs?: ReadonlySet<string>): Promise<void> {
+    if (!this.#listed || this.#unavailable) return;
+    const byRun = this.#byRun();
+    // #views is replaced, never mutated, so this iteration is stable across awaits.
+    for (const view of this.#views.values()) {
+      const { state } = view;
+      if (runs !== undefined && !runs.has(state.runId)) continue;
+      if (this.#guard?.disposed) return;
+      if (this.#coreMismatch(state) || this.#launching(state)) continue;
+      // An exited state with no leftover active request is settled; one that still names a request
+      // is a crash between the synthetic result and the state write, which settleDeadAgent repairs.
+      if (state.lifecycle === "exited" && state.activeRequestId === undefined && runs === undefined)
+        continue;
+      const term = byRun.get(state.runId);
+      let dead: DeadFacts | undefined;
+      if (term !== undefined) {
+        if (term.state === "finished")
+          dead = {
+            terminalId: term.address,
+            reason: term.reason ?? null,
+            exitCode: term.exit_code ?? null,
+            signal: term.signal ?? null,
+            gone: false,
+          };
+      } else if (this.#goneRuns.has(state.runId)) {
+        // hc said `removed`: no need to ask again.
+        dead = {
+          ...(state.terminalId !== undefined ? { terminalId: state.terminalId } : {}),
+          gone: true,
+        };
+      } else dead = await this.#verifyAbsent(state);
+      if (dead !== undefined) await this.#settle(view, dead);
+    }
+  }
+
+  /** The terminal is not in the list: confirm with hc before treating it as gone. */
+  async #verifyAbsent(state: AgentState): Promise<DeadFacts | undefined> {
+    const gone: DeadFacts = {
+      ...(state.terminalId !== undefined ? { terminalId: state.terminalId } : {}),
+      gone: true,
+    };
+    if (state.terminalId === undefined) return gone;
+    try {
+      const found = await this.#d.hc.get(state.terminalId, this.#guard?.signal);
+      if (found === undefined) return gone;
+      if (found.labels[LABEL_RUN] !== state.runId) {
+        // Reused or relabelled: it is not this run's terminal, so this run's process is gone.
+        return gone;
+      }
+      this.#terms.set(found.address, found);
+      this.#project();
+      return found.state === "finished"
+        ? {
+            terminalId: found.address,
+            reason: found.reason ?? null,
+            exitCode: found.exit_code ?? null,
+            signal: found.signal ?? null,
+            gone: false,
+          }
+        : undefined;
+    } catch (error) {
+      if (isAbortError(error)) throw error;
+      this.#d.logger.warn("could not confirm a missing terminal; leaving the agent as it is", {
+        label: state.label,
+        error: describe(error),
+      });
+      return undefined;
+    }
+  }
+
+  async #settle(view: MailboxView, dead: DeadFacts): Promise<void> {
+    const { state } = view;
+    if (this.#settling.has(state.runId)) return;
+    this.#settling.add(state.runId);
+    try {
+      const outcome = await settleDeadAgent(
+        { ...this.#d, hc: this.#d.hc, store: this.#d.store },
+        view.mailbox,
+        state.runId,
+        dead,
+        this.#guard?.signal,
+      );
+      this.#load();
+      this.#project();
+      if (outcome.marked && dead.reason != null && HOLDER_LOSS_REASONS.includes(dead.reason))
+        this.#addToLossBatch(state, dead.reason);
+    } finally {
+      this.#settling.delete(state.runId);
+    }
+  }
+
+  // -- holder loss (FM-22) --------------------------------------------------------------------
+
+  #addToLossBatch(state: AgentState, reason: string): void {
+    this.#lossBatch.set(state.runId, {
+      agent: {
+        label: state.label,
+        definition: state.definition,
+        ...(state.piSessionFile !== undefined ? { sessionFile: state.piSessionFile } : {}),
+      },
+      reason,
+    });
+    if (this.#lossTimer !== undefined) return;
+    this.#lossTimer = this.#guard?.setTimeout(
+      () => this.#flushLossBatch(),
+      this.#d.settings.health.holderLossBurstMs,
+    );
+  }
+
+  async #flushLossBatch(): Promise<void> {
+    this.#lossTimer = undefined;
+    const batch = [...this.#lossBatch.values()];
+    this.#lossBatch.clear();
+    if (batch.length === 0) return;
+    const agents: ResumableAgent[] = [];
+    for (const { agent } of batch) agents.push(await this.#withExistingSession(agent));
+    if (this.#guard?.disposed) return;
+    const reasons = [...new Set(batch.map((b) => b.reason))];
+    this.#deliver(holderLossNotice(agents, reasons, this.#d.settings.health.attentionMaxListed));
+  }
+
+  async #withExistingSession(agent: ResumableAgent): Promise<ResumableAgent> {
+    if (agent.sessionFile === undefined) return agent;
+    try {
+      const found = await this.#d.sessions.locate({ path: agent.sessionFile }, this.#guard?.signal);
+      if (found !== undefined) return { ...agent, sessionFile: found.path };
+    } catch (error) {
+      if (isAbortError(error)) throw error;
+    }
+    return { label: agent.label, definition: agent.definition };
+  }
+
+  // -- attention ------------------------------------------------------------------------------
+
+  async #scan(): Promise<void> {
+    if (this.#scanning || this.#guard?.disposed) return;
+    this.#scanning = true;
+    try {
+      await traced(this.#d, "status", "scan", async () => {
+        this.#load();
+        this.#project();
+        await this.#reconcile();
+        const active = new Set<string>();
+        for (const agent of this.#agents.values()) {
+          if (this.#guard?.disposed) return;
+          if (agent.status.activeRequestId !== undefined) active.add(agent.status.activeRequestId);
+          await this.#attend(agent);
+        }
+        for (const id of this.#turnBaseline.keys())
+          if (!active.has(id)) this.#turnBaseline.delete(id);
+        for (const key of this.#interrupted) {
+          if (!active.has(key.slice(0, key.indexOf(":")))) this.#interrupted.delete(key);
+        }
+      });
+    } finally {
+      this.#scanning = false;
+    }
+  }
+
+  async #attend(agent: Agent): Promise<void> {
+    const { status } = agent;
+    const view = this.#views.get(status.label);
+    if (view === undefined || view.state.runId !== status.runId) return;
+    if (status.liveness !== "live") {
+      this.#clearReminders(status.runId);
+      return;
+    }
+    const now = this.#d.clock.now();
+    this.#attendHealth(view, agent, now);
+    await this.#attendBlocked(view, agent, now);
+    await this.#attendSpend(view, agent, now);
+  }
+
+  #clearReminders(runId: string): void {
+    for (const key of this.#reminders.keys())
+      if (key.startsWith(`${runId}:`)) this.#reminders.delete(key);
+  }
+
+  #attendHealth(view: MailboxView, { status, row }: Agent, now: number): void {
+    const { state, facts } = view;
+    const input: HealthInput = {
+      liveness: status.liveness,
+      presentation: row.state,
+      ...(status.activeRequestId !== undefined ? { activeRequestId: status.activeRequestId } : {}),
+      ...(status.lastActivityAt !== undefined ? { lastActivityAt: status.lastActivityAt } : {}),
+      ...(status.pendingAskId !== undefined ? { pendingAskId: status.pendingAskId } : {}),
+      interruptPending: row.interruptRecovery !== undefined || state.pendingInterrupt !== undefined,
+      resultPending: facts.completionPending,
+      ...(row.interruptRecovery !== undefined ? { interruptRecovery: row.interruptRecovery } : {}),
+      ...(facts.unacknowledged !== undefined
+        ? {
+            unacknowledged: {
+              id: facts.unacknowledged.id,
+              kind: facts.unacknowledged.kind,
+              createdAt: facts.unacknowledged.createdAt,
+            },
+          }
+        : {}),
+    };
+    const key = `${state.runId}:health`;
+    const assessment = assessHealth(input, this.#reminders.get(key), now, this.#d.settings.health);
+    if (assessment.condition === "none") {
+      this.#reminders.delete(key);
+      return;
+    }
+    if (!assessment.due) return;
+    const sent = this.#deliver(
+      healthNotice({
+        label: state.label,
+        runId: state.runId,
+        ...(status.activeRequestId !== undefined ? { requestId: status.activeRequestId } : {}),
+        condition: assessment.condition,
+        pendingMs: assessment.pendingMs,
+        nextMs: assessment.intervalMs,
+        ...(row.interruptRecovery !== undefined ? { recovery: row.interruptRecovery } : {}),
+        ...(facts.unacknowledged !== undefined ? { recordKind: facts.unacknowledged.kind } : {}),
+      }),
+    );
+    // A failed delivery is retried at the next scan: the reminder is only recorded on success.
+    if (sent)
+      this.#reminders.set(key, recordAttention(now, assessment.episode, assessment.intervalMs));
+  }
+
+  async #attendBlocked(view: MailboxView, { status }: Agent, now: number): Promise<void> {
+    const { state } = view;
+    const since = this.#blockedSince.get(state.runId);
+    const requestId = status.activeRequestId;
+    if (
+      since === undefined ||
+      requestId === undefined ||
+      status.pendingAskId !== undefined ||
+      status.terminalId === undefined ||
+      now - since < this.#d.settings.health.blockedAttentionMs
+    )
+      return;
+    const key = `${state.runId}:blocked`;
+    const episode = `blocked:${requestId}`;
+    const reminder = this.#reminders.get(key);
+    if (!attentionDue(reminder, episode, now)) return;
+    const intervalMs = nextAttentionInterval(reminder, episode, this.#d.settings.health);
+    let excerpt: string | undefined;
+    let truncated = false;
+    try {
+      const read = await this.#d.hc.read(
+        status.terminalId,
+        { lines: this.#d.settings.inspect.lines },
+        this.#guard?.signal,
+      );
+      const cut = tailBytes(read.text.trimEnd(), this.#d.settings.inspect.maxBytes);
+      excerpt = cut.text;
+      truncated = cut.truncated || !read.complete;
+    } catch (error) {
+      if (isAbortError(error)) throw error;
+      this.#d.logger.warn("could not read a blocked agent's screen", {
+        label: state.label,
+        error: describe(error),
+      });
+    }
+    // The read took time: only announce a prompt that is still the same one.
+    const current = this.#agents.get(state.label)?.status;
+    if (
+      this.#guard?.disposed ||
+      current?.runId !== state.runId ||
+      current.activity !== "blocked" ||
+      current.activeRequestId !== requestId
+    )
+      return;
+    const sent = this.#deliver(
+      blockedNotice({
+        label: state.label,
+        runId: state.runId,
+        requestId,
+        ...(status.blockedKind !== undefined ? { blockedKind: status.blockedKind } : {}),
+        blockedMs: now - since,
+        nextMs: intervalMs,
+        ...(excerpt !== undefined ? { excerpt, excerptTruncated: truncated } : {}),
+      }),
+    );
+    if (sent) this.#reminders.set(key, recordAttention(now, episode, intervalMs));
+  }
+
+  async #attendSpend(view: MailboxView, { status }: Agent, now: number): Promise<void> {
+    const { state } = view;
+    const requestId = status.activeRequestId;
+    const terminalId = status.terminalId;
+    if (requestId === undefined || terminalId === undefined) return;
+    const { delegation } = this.#d.settings;
+    const term = this.#terms.get(terminalId);
+    const turns = (term?.turn ?? 0) - (this.#turnBaseline.get(requestId) ?? term?.turn ?? 0);
+    const wallClock = view.requestCreatedAt === undefined ? 0 : now - view.requestCreatedAt;
+    const checks = [
+      { ceiling: "turns" as const, actual: turns, limit: delegation.maxTurnsPerAssignment },
+      {
+        ceiling: "wallClock" as const,
+        actual: wallClock,
+        limit: delegation.maxAssignmentWallClockMs,
+      },
+    ];
+    for (const { ceiling, actual, limit } of checks) {
+      if (limit === 0 || actual < limit) continue;
+      const key = `${state.runId}:spend-${ceiling}`;
+      const episode = `spend:${ceiling}:${requestId}`;
+      const reminder = this.#reminders.get(key);
+      if (!attentionDue(reminder, episode, now)) continue;
+      const intervalMs = nextAttentionInterval(reminder, episode, this.#d.settings.health);
+      const interruptKey = `${requestId}:${ceiling}`;
+      let interrupted = this.#interrupted.has(interruptKey);
+      let interruptError: string | undefined;
+      if (!interrupted) {
+        try {
+          // Interrupt, never kill (R9): the owner decides what happens to the work.
+          await this.#d.hc.interrupt(terminalId, {}, this.#guard?.signal);
+          this.#interrupted.add(interruptKey);
+          interrupted = true;
+        } catch (error) {
+          if (isAbortError(error)) throw error;
+          interruptError = describe(error);
+        }
+      }
+      if (this.#guard?.disposed) return;
+      const sent = this.#deliver(
+        spendNotice({
+          label: state.label,
+          runId: state.runId,
+          requestId,
+          ceiling,
+          actual,
+          limit,
+          interrupted,
+          ...(interruptError !== undefined ? { interruptError } : {}),
+          nextMs: intervalMs,
+        }),
+      );
+      if (sent) this.#reminders.set(key, recordAttention(now, episode, intervalMs));
+    }
+  }
+
+  /** True when the Notifier accepted the notice. */
+  #deliver(notice: Parameters<Notifier["deliver"]>[0]): boolean {
+    try {
+      this.#d.notifier.deliver(notice);
+      return true;
+    } catch (error) {
+      this.#d.logger.warn("owner notice was rejected; it is retried at the next scan", {
+        error: describe(error),
+      });
+      return false;
+    }
+  }
+
+  // -- plumbing -------------------------------------------------------------------------------
+
+  /** Runs `fn` in the background: a no-op after dispose, failures logged, never unhandled. */
+  #guarded(fn: () => Promise<void>): Promise<void> {
+    const guard = this.#guard;
+    if (guard === undefined || guard.disposed) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      guard.callback(async () => {
+        try {
+          await fn();
+        } finally {
+          resolve();
+        }
+      })();
+      if (guard.disposed) resolve();
+    });
+  }
+}
+
+function describe(error: unknown): string {
+  if (isHcError(error)) return `${error.kind}: ${error.message}`;
+  return error instanceof Error ? error.message : String(error);
+}
+
+// TODO(attention-restart-dedupe) P3: reminders are in memory, so a /reload re-announces an
+// unresolved condition once; persisting them needs a store location the owner may write.
+// TODO(status-waiting-children) P3: an agent blocked on its own children shows its hc activity;
+// core supports `waitingForChildren` but the owner does not scan grandchildren (R13).
+// TODO(status-progress-file) P3 (FM-30): progress is the last hc turn/working report or state
+// write; growth of the session file needs a stat port.
+// TODO(status-usage) P2 (FM-40): per-child and per-tree token or cost usage needs a usage field
+// in AgentState; rows carry contextPercent only.
+// TODO(status-load-log-bound) P3: a mailbox that stays unreadable logs one warning per store change.

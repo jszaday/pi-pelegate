@@ -1,0 +1,305 @@
+// The read-only view of agents for the owner's tools: list_agents, inspect_agent,
+// read_agent_transcript and read_evidence (design section 2.2, FM-65).
+//
+// Decisions:
+// - `inspect` makes exactly one `terminal.read` per call and no periodic read exists anywhere
+//   (FM-65); the screen is cut to `inspect.maxBytes` from the bottom, and `complete: false` from hc
+//   is passed on so a partial read is never presented as the whole screen.
+// - It refuses a terminal that is not provably the agent's: the `pelegate.run` label must equal
+//   the agent's run id (FM-18) and hc's core must be the one the agent was launched under (R17).
+// - `listAgents` hides disabled definitions, and for a child shows only the definitions it may
+//   delegate to; mailbox problems and an unreachable hc are warnings, not failures.
+// - Evidence refs are resolved by the evidence store, which also serves `result:<label>#<n>`.
+
+import type { HcBackend } from "../ports/hc.ts";
+import type { DefinitionCatalog, DefinitionSummary } from "../ports/definitions.ts";
+import type { EvidencePage, EvidenceStore, MailboxStore, SessionReader } from "../ports/store.ts";
+import type {
+  AgentListing,
+  EvidenceReadRequest,
+  InspectionService,
+  InspectResult,
+  Outcome,
+  StatusTracker,
+  TranscriptResult,
+} from "../ports/services.ts";
+import { isAbortError } from "./shared/abort.ts";
+import type { CommonDeps } from "./shared/deps.ts";
+import { isHcError } from "./shared/hc-errors.ts";
+import { LABEL_RUN } from "./shared/hc-labels.ts";
+import { fail, ok } from "./shared/outcome.ts";
+import { findOwnedAgent, listOwnedAgents } from "./shared/owned-agents.ts";
+import { traced } from "./shared/trace.ts";
+import { tailBytes } from "./screen-excerpt.ts";
+
+/**
+ * What the root must pass: CommonDeps plus `hc`, the owner's `store`, `evidence` and `sessions`
+ * (the SessionReader), the definition `catalog`, and the `status` tracker (for the merged view).
+ */
+export interface InspectionDeps extends CommonDeps {
+  hc: HcBackend;
+  store: Pick<MailboxStore, "scan">;
+  evidence: EvidenceStore;
+  sessions: SessionReader;
+  catalog: DefinitionCatalog;
+  status: Pick<StatusTracker, "all" | "status" | "refresh" | "snapshot">;
+}
+
+export class AgentInspectionService implements InspectionService {
+  readonly #d: InspectionDeps;
+
+  constructor(deps: InspectionDeps) {
+    this.#d = deps;
+  }
+
+  listAgents(signal?: AbortSignal): Promise<Outcome<AgentListing>> {
+    return traced(this.#d, "inspection", "listAgents", () => this.#list(signal));
+  }
+
+  inspect(label: string, signal?: AbortSignal): Promise<Outcome<InspectResult>> {
+    return traced(this.#d, "inspection", "inspect", () => this.#inspect(label, signal), { label });
+  }
+
+  transcript(label: string, signal?: AbortSignal): Promise<Outcome<TranscriptResult>> {
+    return traced(this.#d, "inspection", "transcript", () => this.#transcript(label, signal), {
+      label,
+    });
+  }
+
+  readEvidence(request: EvidenceReadRequest, signal?: AbortSignal): Promise<Outcome<EvidencePage>> {
+    return traced(this.#d, "inspection", "readEvidence", () => this.#readEvidence(request, signal));
+  }
+
+  // -- list_agents ----------------------------------------------------------------------------
+
+  async #list(signal?: AbortSignal): Promise<Outcome<AgentListing>> {
+    const { status, catalog, identity, settings, store } = this.#d;
+    const warnings: string[] = [];
+    try {
+      await status.refresh(signal);
+    } catch (error) {
+      if (isAbortError(error) || signal?.aborted) return aborted("list_agents");
+      warnings.push(
+        `Agent states could not be refreshed (${describe(error)}); the list may be out of date. Retry list_agents once hc is reachable.`,
+      );
+    }
+    if (status.snapshot().unavailable)
+      warnings.push(
+        "hc is unreachable, so liveness and activity show as unknown. Start hc (`hc server start`) and call list_agents again.",
+      );
+    for (const issue of listOwnedAgents(store, identity).issues)
+      warnings.push(`${issue.message} The agent in that mailbox is not listed.`);
+
+    let definitions: DefinitionSummary[] = [];
+    try {
+      const listing = await catalog.list(identity.cwd, signal);
+      warnings.push(...listing.warnings);
+      const allowed = identity.child?.allowedDefinitions;
+      definitions = listing.definitions
+        .filter((d) => d.frontmatter.enabled !== false)
+        .filter((d) => allowed === undefined || allowed.includes(d.name))
+        .map((d) => ({
+          name: d.name,
+          ...(d.frontmatter.description !== undefined
+            ? { description: d.frontmatter.description }
+            : {}),
+          origin: d.origin,
+          enabled: true,
+          ...(d.frontmatter.model !== undefined ? { model: d.frontmatter.model } : {}),
+        }));
+    } catch (error) {
+      if (isAbortError(error) || signal?.aborted) return aborted("list_agents");
+      warnings.push(
+        `Agent definitions could not be read (${describe(error)}); the definition list is empty. Check the definition directories and retry.`,
+      );
+    }
+    return ok({
+      agents: status.all(),
+      definitions,
+      ...(settings.delegation.allowAgentModelOverrides
+        ? { models: [...settings.delegation.allowedAgentModels] }
+        : {}),
+      warnings,
+    });
+  }
+
+  // -- inspect_agent --------------------------------------------------------------------------
+
+  async #inspect(label: string, signal?: AbortSignal): Promise<Outcome<InspectResult>> {
+    const { hc, store, identity, status, settings } = this.#d;
+    const found = findOwnedAgent(store, identity, label);
+    if (!found.ok) return found;
+    const { state } = found.value;
+    const merged = status.status(label);
+    const terminalId = merged?.terminalId ?? state.terminalId;
+    if (terminalId === undefined)
+      return fail(
+        "not_live",
+        `Agent "${label}" has no terminal recorded; it may still be starting or it never started.`,
+        `Call list_agents to see its state, or read_agent_transcript "${label}" for what it did.`,
+        { label },
+      );
+    try {
+      if (state.coreId !== undefined) {
+        const core = (await hc.serverStatus(signal)).core.id;
+        if (core !== state.coreId)
+          return fail(
+            "hc_unavailable",
+            `Agent "${label}" was launched under hc core ${state.coreId} but hc is now core ${core}, so terminal ${terminalId} is not its terminal and was not read.`,
+            "Reconnect to the original core (check HC_SOCKET and HC_SESSION), or use read_agent_transcript.",
+            { label, terminalId },
+          );
+      }
+      const terminal = await hc.get(terminalId, signal);
+      if (terminal === undefined)
+        return fail(
+          "not_live",
+          `Terminal ${terminalId} of agent "${label}" no longer exists in hc.`,
+          `Use read_agent_transcript "${label}" for what it did, or resume_agent to continue its session.`,
+          { label, terminalId },
+        );
+      const run = terminal.labels[LABEL_RUN];
+      if (run !== state.runId)
+        return fail(
+          "not_live",
+          `Terminal ${terminalId} now carries ${LABEL_RUN}=${run ?? "(none)"}, not this agent's run ${state.runId}, so it was not read.`,
+          `Use read_agent_transcript "${label}", or stop_agent "${label}" to clear the stale record.`,
+          { label, terminalId },
+        );
+      const read = await hc.read(terminalId, { lines: settings.inspect.lines }, signal);
+      const cut = tailBytes(read.text, settings.inspect.maxBytes);
+      return ok({
+        label,
+        terminalId,
+        liveness: merged?.liveness ?? (terminal.state === "live" ? "live" : "finished"),
+        activity: merged?.activity ?? terminal.status?.state ?? "unknown",
+        screen: cut.text,
+        complete: read.complete,
+        truncated: cut.truncated || !read.complete,
+        ...(terminal.foreground
+          ? {
+              foreground: {
+                pid: terminal.foreground.pid,
+                name: terminal.foreground.name,
+                argv: terminal.foreground.argv,
+              },
+            }
+          : {}),
+      });
+    } catch (error) {
+      if (isAbortError(error) || signal?.aborted) return aborted("inspect_agent");
+      if (isHcError(error)) {
+        if (error.kind === "not_found" || error.kind === "finished")
+          return fail(
+            "not_live",
+            `Terminal ${terminalId} of agent "${label}" is gone (${error.message}).`,
+            `Use read_agent_transcript "${label}" for what it did.`,
+            { label, terminalId },
+          );
+        return hcFailure(error, "inspect_agent");
+      }
+      throw error;
+    }
+  }
+
+  // -- read_agent_transcript ------------------------------------------------------------------
+
+  async #transcript(label: string, signal?: AbortSignal): Promise<Outcome<TranscriptResult>> {
+    const { sessions, store, identity } = this.#d;
+    const found = findOwnedAgent(store, identity, label);
+    if (!found.ok) return found;
+    const { state } = found.value;
+    try {
+      const info = await sessions.locate(
+        state.piSessionFile !== undefined
+          ? { path: state.piSessionFile }
+          : { sessionId: state.piSessionId },
+        signal,
+      );
+      if (info === undefined)
+        return fail(
+          "not_found",
+          `Agent "${label}" has no readable session file${state.piSessionFile ? ` at ${state.piSessionFile}` : " yet"}.`,
+          "Wait until the agent has started working, or check list_agents for its state.",
+          { label },
+        );
+      const transcript = await sessions.read(info.path, signal);
+      return ok({
+        label,
+        sessionFile: info.path,
+        entries: transcript.entries,
+        truncated: transcript.truncated,
+      });
+    } catch (error) {
+      if (isAbortError(error) || signal?.aborted) return aborted("read_agent_transcript");
+      return fail(
+        "io",
+        `The session of agent "${label}" could not be read (${describe(error)}).`,
+        "Check that the session file is intact and readable, then retry.",
+        { label },
+      );
+    }
+  }
+
+  // -- read_evidence --------------------------------------------------------------------------
+
+  async #readEvidence(
+    request: EvidenceReadRequest,
+    signal?: AbortSignal,
+  ): Promise<Outcome<EvidencePage>> {
+    const { evidence } = this.#d;
+    const { ref, ...page } = request;
+    if (typeof ref !== "string" || ref.trim() === "")
+      return fail(
+        "invalid_request",
+        "read_evidence needs a reference, and none was given.",
+        "Pass `result:<label>#<n>` or the evidence id of an attachment.",
+      );
+    try {
+      if ((await evidence.get(ref)) === undefined)
+        return fail(
+          "not_found",
+          `No evidence matches ${JSON.stringify(ref)}; it may have been collected or never existed.`,
+          "Ask the sender to attach it again, or check the reference spelling (`result:<label>#<n>` or an evidence id).",
+          { ref },
+        );
+      return ok(await evidence.readPage(ref, page, signal));
+    } catch (error) {
+      if (isAbortError(error) || signal?.aborted) return aborted("read_evidence");
+      const message = describe(error);
+      if (/^(limit|offset|byteOffset)\b/.test(message))
+        return fail("invalid_request", message, "Fix that parameter and retry.", { ref });
+      return fail(
+        "io",
+        `Evidence ${JSON.stringify(ref)} could not be read: ${message}`,
+        "Retry; if it keeps failing, ask the sender to attach the file again.",
+        { ref },
+      );
+    }
+  }
+}
+
+function aborted(operation: string): Outcome<never> {
+  return fail(
+    "aborted",
+    `${operation} was cancelled before it finished.`,
+    "Nothing was changed; call it again if you still need the result.",
+  );
+}
+
+function hcFailure(error: unknown, operation: string): Outcome<never> {
+  return fail(
+    "hc_unavailable",
+    `${operation} could not reach hc (${describe(error)}).`,
+    "Check that hc is running (`hc server start`) and retry; read_agent_transcript works without it.",
+    isHcError(error) ? { kind: error.kind } : undefined,
+  );
+}
+
+function describe(error: unknown): string {
+  if (isHcError(error)) return `${error.kind}: ${error.message}`;
+  return error instanceof Error ? error.message : String(error);
+}
+
+// TODO(list-issue-scope) P3: mailbox warnings in list_agents include unreadable mailboxes of other
+// owners in the scope, because an unreadable state.json cannot be attributed to an owner.

@@ -48,4 +48,18 @@ export const healthSection = section({
     description:
       "Each repeat of an unresolved attention alert comes after the previous interval divided by this, but never sooner than attentionRepeatMinMs. 1 keeps the interval constant.",
   }),
+  holderLossBurstMs: ms({
+    default: 2000,
+    minimum: 100,
+    maximum: 60000,
+    description:
+      "Children whose terminals finish with a holder-loss reason (holder lost, server stop, host shutdown, stopped by restart) within this window are reported to the owner as one notice.",
+  }),
+  attentionMaxListed: count({
+    default: 10,
+    minimum: 1,
+    maximum: 100,
+    description:
+      "Most agents or session files listed in one attention or recovery notice; the rest are counted.",
+  }),
 });

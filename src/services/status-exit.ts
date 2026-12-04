@@ -1,0 +1,185 @@
+// Settling an agent whose terminal is proven dead (amendment R5, FM-15/16/19). The owner is the
+// only writer allowed to touch an agent's state once the child cannot: it appends a synthetic
+// `result` with `outcome: "exited"` for the unanswered request and marks the state `exited`, so the
+// owner is always told and the slot frees. Shared by StatusTracker (hc `finished`/`removed`),
+// Recovery (owner start) and orphan GC; idempotent across restarts and duplicate events.
+
+import type { HcBackend } from "../ports/hc.ts";
+import type { Clock, IdGen, Logger } from "../ports/runtime.ts";
+import type { AgentState, ResultRecord } from "../ports/records.ts";
+import type { MailboxId, MailboxStore } from "../ports/store.ts";
+import type { Settings } from "../settings/schema.ts";
+import { isAbortError } from "./shared/abort.ts";
+import { fenceScreen, tailBytes } from "./screen-excerpt.ts";
+
+export interface SettleDeps {
+  clock: Clock;
+  ids: IdGen;
+  logger: Logger;
+  settings: Pick<Settings, "inspect">;
+  hc: Pick<HcBackend, "read">;
+  store: Pick<MailboxStore, "readState" | "writeState" | "list" | "append">;
+}
+
+/** What is known about how the terminal ended. */
+export interface DeadFacts {
+  terminalId?: string;
+  /** hc's finish reason, when it reported one. */
+  reason?: string | null;
+  exitCode?: number | null;
+  signal?: number | null;
+  /** hc no longer knows the terminal (removed, or never existed): there is no screen to read. */
+  gone: boolean;
+}
+
+export interface SettleResult {
+  /** The state was rewritten as `exited` by this call. */
+  marked: boolean;
+  /** Id of the synthetic result this call appended. */
+  syntheticRecordId?: string;
+  /** The request the synthetic result answers. */
+  requestId?: string;
+  /** Why nothing was done: another run owns the mailbox, or the agent was already settled. */
+  skipped?: "superseded" | "already_exited" | "missing";
+}
+
+const RUNNING_LIFECYCLES = ["starting", "accepted", "running", "awaiting-owner"];
+
+/** The request that has no answer yet, if any. */
+export function unansweredRequestId(
+  store: Pick<MailboxStore, "list">,
+  mailbox: MailboxId,
+  state: AgentState,
+): string | undefined {
+  const candidate =
+    state.activeRequestId ??
+    // The child never claimed the assignment (crash before startup): the latest request.
+    (RUNNING_LIFECYCLES.includes(state.lifecycle)
+      ? store.list(mailbox, ["request"]).at(-1)?.record.id
+      : undefined);
+  if (candidate === undefined) return undefined;
+  const answered = store.list(mailbox, ["result"]).some((r) => r.record.requestId === candidate);
+  return answered ? undefined : candidate;
+}
+
+export function describeExit(facts: DeadFacts): string {
+  if (facts.gone) return "hc no longer lists the terminal (removed or never started)";
+  const parts = [`reason ${facts.reason ?? "unknown"}`];
+  if (facts.exitCode !== null && facts.exitCode !== undefined)
+    parts.push(`exit code ${facts.exitCode}`);
+  if (facts.signal !== null && facts.signal !== undefined) parts.push(`signal ${facts.signal}`);
+  return `hc reported ${parts.join(", ")}`;
+}
+
+async function lastScreen(
+  deps: SettleDeps,
+  facts: DeadFacts,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  if (facts.gone || facts.terminalId === undefined) return undefined;
+  try {
+    const read = await deps.hc.read(
+      facts.terminalId,
+      { lines: deps.settings.inspect.lines },
+      signal,
+    );
+    const text = tailBytes(read.text.trimEnd(), deps.settings.inspect.maxBytes).text;
+    return text === "" ? undefined : text;
+  } catch (error) {
+    if (isAbortError(error) || signal?.aborted) throw error;
+    // The screen is a courtesy; a finished terminal may already have dropped it.
+    return undefined;
+  }
+}
+
+/**
+ * Marks the run `runId` in `mailbox` exited. A mailbox now owned by another run is left alone
+ * (FM-18), as is one already `exited` without an unanswered request.
+ */
+export async function settleDeadAgent(
+  deps: SettleDeps,
+  mailbox: MailboxId,
+  runId: string,
+  facts: DeadFacts,
+  signal?: AbortSignal,
+): Promise<SettleResult> {
+  const before = deps.store.readState(mailbox);
+  if (!before) return { marked: false, skipped: "missing" };
+  if (before.runId !== runId) return { marked: false, skipped: "superseded" };
+  if (
+    before.lifecycle === "exited" &&
+    unansweredRequestId(deps.store, mailbox, before) === undefined
+  )
+    return { marked: false, skipped: "already_exited" };
+
+  // The only await sits before the check-and-append below, which is synchronous, so two settlers
+  // in this process cannot both append for one request.
+  const screen = await lastScreen(deps, facts, signal);
+
+  const state = deps.store.readState(mailbox);
+  if (!state) return { marked: false, skipped: "missing" };
+  if (state.runId !== runId) return { marked: false, skipped: "superseded" };
+  const now = deps.clock.now();
+  const requestId = unansweredRequestId(deps.store, mailbox, state);
+  let syntheticRecordId: string | undefined;
+  if (requestId !== undefined) {
+    const lines = [
+      `Agent "${state.label}" exited before it reported a result for request ${requestId}; the assignment did not finish.`,
+      `${describeExit(facts)}.`,
+    ];
+    if (state.piSessionFile !== undefined)
+      lines.push(
+        `Its session file is kept at ${state.piSessionFile}; continue it with resume_agent if the work should go on.`,
+      );
+    if (screen !== undefined) lines.push("", fenceScreen(screen));
+    const record: ResultRecord = {
+      version: 1,
+      id: deps.ids.uuid(),
+      runId,
+      ownerSessionId: state.ownerSessionId,
+      scopeId: state.scopeId,
+      label: state.label,
+      ...(facts.terminalId !== undefined ? { terminalId: facts.terminalId } : {}),
+      createdAt: now,
+      kind: "result",
+      requestId,
+      piSessionId: state.piSessionId,
+      outcome: "exited",
+      text: lines.join("\n"),
+      error: { code: "execution_error", message: `${describeExit(facts)}.` },
+      completedAt: now,
+    };
+    deps.store.append(mailbox, "result", record);
+    syntheticRecordId = record.id;
+  }
+  if (state.lifecycle === "exited") {
+    // A crash between the append and the state write left the state exited already.
+    return { marked: false, ...optional({ syntheticRecordId, requestId }) };
+  }
+  const next: AgentState = { ...state, lifecycle: "exited", updatedAt: now };
+  if (facts.terminalId !== undefined && next.terminalId === undefined)
+    next.terminalId = facts.terminalId;
+  if (requestId !== undefined) next.completedRequestId = requestId;
+  delete next.activeRequestId;
+  delete next.pendingAskId;
+  delete next.pendingInterrupt;
+  deps.store.writeState(mailbox, next);
+  deps.logger.info("agent marked exited", {
+    label: state.label,
+    runId,
+    ...(requestId !== undefined ? { requestId } : {}),
+  });
+  return { marked: true, ...optional({ syntheticRecordId, requestId }) };
+}
+
+function optional(values: {
+  syntheticRecordId?: string | undefined;
+  requestId?: string | undefined;
+}) {
+  return {
+    ...(values.syntheticRecordId !== undefined
+      ? { syntheticRecordId: values.syntheticRecordId }
+      : {}),
+    ...(values.requestId !== undefined ? { requestId: values.requestId } : {}),
+  };
+}

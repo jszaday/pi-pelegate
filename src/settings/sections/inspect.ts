@@ -1,4 +1,4 @@
-import { bytes, lines, section } from "../fields.ts";
+import { bytes, count, lines, section } from "../fields.ts";
 
 export const inspectSection = section({
   lines: lines({
@@ -12,5 +12,12 @@ export const inspectSection = section({
     minimum: 1024,
     maximum: 1048576,
     description: "Most bytes inspect_agent returns.",
+  }),
+  taskSummaryChars: count({
+    default: 200,
+    minimum: 20,
+    maximum: 2000,
+    description:
+      "Characters of an agent's active task kept as its one-line summary in status rows.",
   }),
 });

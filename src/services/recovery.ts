@@ -1,0 +1,422 @@
+// Owner start-up reconciliation and retention (design section 4.6, amendments S1, F7, R3, R13,
+// R17, R18, FM-18/19/21/23/27/59).
+//
+// Decisions:
+// - Recovery reconciles by the pelegate.* labels via `terminal.list {all: true}`, never by `parent`
+//   (S1). A terminal carrying this owner's labels is the identity proof; no repeated observation.
+// - It never relaunches or resumes anything (FM-23, FM-37): it marks what died as exited, writes the
+//   synthetic result (R5) and tells the owner how to resume, once.
+// - Another core id, or an hc that cannot be read, means nothing is marked and nothing is killed
+//   (R17): the report says why.
+// - Garbage collection never deletes a file itself. Mailboxes and evidence go through the stores,
+//   which resolve real paths and refuse symlinks and anything outside the data root (R3, R18);
+//   orphan children go through the shared `terminate`, which re-checks the run label and core id.
+// - An orphan is a child whose owning session is not this one (R13), whose chain of owners does not
+//   lead to this session, that has been silent for `delegation.orphanTtlMs`, and whose owner does
+//   not demonstrably live on: a live `parent` terminal that is not ours means another pi process
+//   still owns it. The owner's liveness cannot be proven otherwise; reopen if orphans are reclaimed
+//   under a live owner.
+
+import type { HcBackend, HcTerminal } from "../ports/hc.ts";
+import type { AgentState } from "../ports/records.ts";
+import type { Notifier } from "../ports/runtime.ts";
+import type { EvidenceStore, MailboxEntry, MailboxStore, SessionReader } from "../ports/store.ts";
+import type { GcReport, Recovery, RecoveryReport, StatusTracker } from "../ports/services.ts";
+import { isAbortError } from "./shared/abort.ts";
+import type { CommonDeps } from "./shared/deps.ts";
+import { isHcError } from "./shared/hc-errors.ts";
+import { LABEL_OWNER, LABEL_RUN } from "./shared/hc-labels.ts";
+import { listOwnedAgents } from "./shared/owned-agents.ts";
+import { isTerminated, terminate } from "./shared/terminate.ts";
+import { traced } from "./shared/trace.ts";
+import { type ResumableAgent, recoveryNotice } from "./status-attention.ts";
+import { type DeadFacts, settleDeadAgent, unansweredRequestId } from "./status-exit.ts";
+
+const ATTACHMENT_KINDS = [
+  "request",
+  "steer",
+  "interrupt",
+  "reply",
+  "ask",
+  "ownerMessage",
+  "result",
+] as const;
+
+/**
+ * What the root must pass: CommonDeps plus `hc`, the owner's `store` and `evidence` stores,
+ * `sessions` (to confirm a session file exists before offering resume), the `notifier`, and
+ * optionally `status` (refreshed after recovery so the view reflects it).
+ */
+export interface RecoveryDeps extends CommonDeps {
+  hc: HcBackend;
+  store: MailboxStore;
+  evidence: EvidenceStore;
+  sessions: SessionReader;
+  notifier: Notifier;
+  status?: Pick<StatusTracker, "refresh">;
+}
+
+export class RecoveryService implements Recovery {
+  readonly #d: RecoveryDeps;
+
+  constructor(deps: RecoveryDeps) {
+    this.#d = deps;
+  }
+
+  recover(signal?: AbortSignal): Promise<RecoveryReport> {
+    return traced(this.#d, "recovery", "recover", () => this.#recover(signal));
+  }
+
+  collectGarbage(signal?: AbortSignal): Promise<GcReport> {
+    return traced(this.#d, "recovery", "collectGarbage", () => this.#collect(signal));
+  }
+
+  // -- recover --------------------------------------------------------------------------------
+
+  async #recover(signal?: AbortSignal): Promise<RecoveryReport> {
+    const { hc, store, identity, logger, settings } = this.#d;
+    const report: RecoveryReport = { reattached: [], exited: [], unknownTerminals: [], issues: [] };
+    const owned = listOwnedAgents(store, identity);
+    for (const issue of owned.issues) report.issues.push(issue.message);
+
+    let terminals: HcTerminal[];
+    let coreId: string;
+    try {
+      coreId = (await hc.serverStatus(signal)).core.id;
+      terminals = (
+        await hc.list({ all: true, labels: { [LABEL_OWNER]: identity.sessionId } }, signal)
+      ).terminals;
+    } catch (error) {
+      if (isAbortError(error) || signal?.aborted) throw error;
+      report.issues.push(
+        `Recovery could not read hc (${describe(error)}), so ${owned.entries.length} agent${owned.entries.length === 1 ? "" : "s"} were left exactly as they were. Start hc (\`hc server start\`) and restart pi or run list_agents to retry.`,
+      );
+      return this.#finish(report, [], signal);
+    }
+
+    const byRun = new Map<string, HcTerminal>();
+    for (const term of terminals) {
+      const run = term.labels[LABEL_RUN];
+      if (run !== undefined) byRun.set(run, term);
+    }
+    const knownRuns = new Set(owned.entries.map((e) => e.state.runId));
+    const died: ResumableAgent[] = [];
+
+    for (const entry of [...owned.entries].sort((a, b) =>
+      a.state.label.localeCompare(b.state.label),
+    )) {
+      const { state, mailbox } = entry;
+      if (signal?.aborted) throw signal.reason ?? new DOMException("aborted", "AbortError");
+      if (state.coreId !== undefined && state.coreId !== coreId) {
+        report.issues.push(
+          `Agent "${state.label}" was launched under hc core ${state.coreId} but hc is now core ${coreId}, so its terminal cannot be checked and it was left alone (nothing was stopped or removed). Reconnect to the original core, or stop it there.`,
+        );
+        continue;
+      }
+      try {
+        let term = byRun.get(state.runId);
+        if (term === undefined && state.terminalId !== undefined)
+          term = await this.#confirmByTerminalId(state, signal);
+        if (term?.state === "live") {
+          report.reattached.push(state.label);
+          const stuck = this.#stuckLaunch(entry);
+          if (stuck !== undefined) report.issues.push(stuck);
+          continue;
+        }
+        if (
+          state.lifecycle === "exited" &&
+          unansweredRequestId(store, mailbox, state) === undefined
+        )
+          continue;
+        const dead: DeadFacts =
+          term === undefined
+            ? {
+                ...(state.terminalId !== undefined ? { terminalId: state.terminalId } : {}),
+                gone: true,
+              }
+            : {
+                terminalId: term.address,
+                reason: term.reason ?? null,
+                exitCode: term.exit_code ?? null,
+                signal: term.signal ?? null,
+                gone: false,
+              };
+        const settled = await settleDeadAgent(this.#d, mailbox, state.runId, dead, signal);
+        if (settled.marked) {
+          report.exited.push(state.label);
+          died.push({
+            label: state.label,
+            definition: state.definition,
+            ...(state.piSessionFile !== undefined ? { sessionFile: state.piSessionFile } : {}),
+          });
+        }
+      } catch (error) {
+        if (isAbortError(error) || signal?.aborted) throw error;
+        // One failed agent must not clear its valid siblings.
+        logger.warn("recovery of one agent failed", { label: state.label, error: describe(error) });
+        report.issues.push(
+          `Recovery of agent "${state.label}" failed (${describe(error)}); it was left as it was. Check its mailbox, then restart pi to retry.`,
+        );
+      }
+    }
+
+    for (const term of terminals) {
+      const run = term.labels[LABEL_RUN];
+      if (run === undefined || knownRuns.has(run) || term.state !== "live") continue;
+      report.unknownTerminals.push(term.address);
+    }
+    if (report.unknownTerminals.length > 0)
+      report.issues.push(
+        `hc has ${report.unknownTerminals.length} live terminal${report.unknownTerminals.length === 1 ? "" : "s"} labelled for this session but no mailbox state (${report.unknownTerminals.slice(0, settings.health.attentionMaxListed).join(", ")}); they were left running. Inspect them with \`hc list\` and remove them by hand if they are not yours.`,
+      );
+
+    return this.#finish(report, died, signal);
+  }
+
+  /** A terminal the labels missed (relabelled, or labels removed): trust it only if it still carries our run. */
+  async #confirmByTerminalId(
+    state: AgentState,
+    signal?: AbortSignal,
+  ): Promise<HcTerminal | undefined> {
+    const found = await this.#d.hc.get(state.terminalId!, signal);
+    return found?.labels[LABEL_RUN] === state.runId ? found : undefined;
+  }
+
+  /** FM-19: a live terminal whose child never reported startup within the startup window. */
+  #stuckLaunch(entry: MailboxEntry): string | undefined {
+    const { state, mailbox } = entry;
+    if (state.lifecycle !== "starting") return undefined;
+    if (this.#d.clock.now() - state.updatedAt < this.#d.settings.launch.startupTimeoutMs)
+      return undefined;
+    try {
+      if (this.#d.store.readStartup(mailbox) !== undefined) return undefined;
+    } catch {
+      // An unreadable startup file counts as no outcome.
+    }
+    return `Agent "${state.label}" has a live terminal but never reported that it started (the owner probably ended mid-launch). It was left running; stop it with stop_agent "${state.label}" and delegate again.`;
+  }
+
+  async #finish(
+    report: RecoveryReport,
+    died: readonly ResumableAgent[],
+    signal?: AbortSignal,
+  ): Promise<RecoveryReport> {
+    const { notifier, logger, settings } = this.#d;
+    if (died.length > 0) {
+      const withFiles: ResumableAgent[] = [];
+      for (const agent of died) withFiles.push(await this.#existingSession(agent, signal));
+      try {
+        notifier.deliver(recoveryNotice(withFiles, settings.health.attentionMaxListed));
+      } catch (error) {
+        logger.warn("recovery notice was rejected", { error: describe(error) });
+      }
+    }
+    for (const issue of report.issues.slice(0, settings.health.attentionMaxListed)) {
+      try {
+        notifier.alert(issue, "warning");
+      } catch (error) {
+        logger.warn("recovery alert failed", { error: describe(error) });
+      }
+    }
+    if (this.#d.status !== undefined) {
+      try {
+        await this.#d.status.refresh(signal);
+      } catch (error) {
+        if (isAbortError(error) || signal?.aborted) throw error;
+        logger.warn("status refresh after recovery failed", { error: describe(error) });
+      }
+    }
+    logger.info("recovery finished", {
+      reattached: report.reattached.length,
+      exited: report.exited.length,
+      unknownTerminals: report.unknownTerminals.length,
+      issues: report.issues.length,
+    });
+    return report;
+  }
+
+  async #existingSession(agent: ResumableAgent, signal?: AbortSignal): Promise<ResumableAgent> {
+    if (agent.sessionFile === undefined) return agent;
+    try {
+      const found = await this.#d.sessions.locate({ path: agent.sessionFile }, signal);
+      if (found !== undefined) return { ...agent, sessionFile: found.path };
+    } catch (error) {
+      if (isAbortError(error) || signal?.aborted) throw error;
+    }
+    return { label: agent.label, definition: agent.definition };
+  }
+
+  // -- garbage collection ---------------------------------------------------------------------
+
+  async #collect(signal?: AbortSignal): Promise<GcReport> {
+    const { store, evidence, clock, settings, logger } = this.#d;
+    const report: GcReport = {
+      removedMailboxes: 0,
+      removedEvidence: 0,
+      reclaimedOrphans: [],
+      issues: [],
+    };
+    const cutoff = clock.now() - settings.mailbox.retentionMs;
+
+    try {
+      const collected = store.collect(cutoff);
+      report.removedMailboxes = collected.removed.length;
+      for (const issue of collected.issues) report.issues.push(issue.message);
+    } catch (error) {
+      report.issues.push(
+        `Mailbox cleanup failed (${describe(error)}); nothing more was removed from the mailbox store. Check the data directory and run again.`,
+      );
+    }
+
+    try {
+      await this.#reclaimOrphans(report, signal);
+    } catch (error) {
+      if (isAbortError(error) || signal?.aborted) throw error;
+      report.issues.push(
+        `Orphan cleanup failed (${describe(error)}); no further orphans were stopped this round. Check hc and run again.`,
+      );
+    }
+
+    try {
+      const referenced = this.#referencedEvidence();
+      if (referenced === undefined) {
+        report.issues.push(
+          "Evidence cleanup was skipped because a mailbox could not be read, so its attachments might still be needed. Fix or remove the unreadable mailbox (see the other issues) and run again.",
+        );
+      } else {
+        const removed = await evidence.collect(cutoff, referenced);
+        report.removedEvidence = removed.removed.length;
+      }
+    } catch (error) {
+      if (isAbortError(error) || signal?.aborted) throw error;
+      report.issues.push(
+        `Evidence cleanup failed (${describe(error)}); no evidence was removed. Check the data directory and run again.`,
+      );
+    }
+    logger.info("garbage collection finished", {
+      removedMailboxes: report.removedMailboxes,
+      removedEvidence: report.removedEvidence,
+      reclaimedOrphans: report.reclaimedOrphans.length,
+      issues: report.issues.length,
+    });
+    return report;
+  }
+
+  /** Evidence ids named by any readable mailbox record, or undefined when the set may be incomplete. */
+  #referencedEvidence(): Set<string> | undefined {
+    const { store } = this.#d;
+    const { entries, issues } = store.scan();
+    if (issues.length > 0) return undefined;
+    const referenced = new Set<string>();
+    for (const { mailbox } of entries) {
+      for (const { record } of store.list(mailbox, ATTACHMENT_KINDS)) {
+        const attachments = record.attachments;
+        for (const attachment of attachments ?? [])
+          if (attachment.type === "file") referenced.add(attachment.evidenceId);
+      }
+    }
+    return referenced;
+  }
+
+  async #reclaimOrphans(report: GcReport, signal?: AbortSignal): Promise<void> {
+    const { store, hc, identity, clock, settings, logger } = this.#d;
+    const ttl = settings.delegation.orphanTtlMs;
+    if (ttl === 0) return;
+    const { entries } = store.scan();
+    const byPiSession = new Map(entries.map((e) => [e.state.piSessionId, e]));
+    const rootOwner = (entry: MailboxEntry): string => {
+      let current = entry;
+      const seen = new Set<string>();
+      while (!seen.has(current.state.runId)) {
+        seen.add(current.state.runId);
+        const parent = byPiSession.get(current.state.ownerSessionId);
+        if (parent === undefined) break;
+        current = parent;
+      }
+      return current.state.ownerSessionId;
+    };
+    for (const entry of entries) {
+      const { state, mailbox } = entry;
+      if (state.lifecycle === "exited") continue;
+      if (rootOwner(entry) === identity.sessionId) continue;
+      const lastSeen = Math.max(state.updatedAt, state.lastActivityAt ?? 0);
+      if (clock.now() - lastSeen < ttl) continue;
+      signal?.throwIfAborted();
+      try {
+        const listed = await hc.list({ all: true, labels: { [LABEL_RUN]: state.runId } }, signal);
+        const term = listed.terminals.find((t) => t.labels[LABEL_RUN] === state.runId);
+        if (term === undefined || term.state !== "live") {
+          // Nothing is running: just record it, so retention can collect the mailbox later.
+          await settleDeadAgent(
+            this.#d,
+            mailbox,
+            state.runId,
+            term === undefined
+              ? { gone: true }
+              : {
+                  terminalId: term.address,
+                  reason: term.reason ?? null,
+                  exitCode: term.exit_code ?? null,
+                  signal: term.signal ?? null,
+                  gone: false,
+                },
+            signal,
+          );
+          continue;
+        }
+        if (await this.#ownerLives(term, signal)) continue;
+        // Re-check just before acting (FM-18/27): the child must still be the same run, idle for
+        // the whole TTL.
+        const fresh = store.readState(mailbox);
+        if (
+          fresh === undefined ||
+          fresh.runId !== state.runId ||
+          fresh.updatedAt !== state.updatedAt
+        )
+          continue;
+        const result = await terminate(
+          { hc, clock, logger, settings },
+          {
+            terminal: term.address,
+            runId: state.runId,
+            ...(state.coreId !== undefined ? { expectedCoreId: state.coreId } : {}),
+            interrupt: true,
+            ...(signal !== undefined ? { signal } : {}),
+          },
+        );
+        if (!isTerminated(result)) {
+          for (const warning of result.warnings) report.issues.push(warning);
+          continue;
+        }
+        await settleDeadAgent(this.#d, mailbox, state.runId, { gone: true }, signal);
+        report.reclaimedOrphans.push(state.label);
+        logger.info("orphaned agent stopped", { label: state.label, runId: state.runId });
+      } catch (error) {
+        if (isAbortError(error) || signal?.aborted) throw error;
+        report.issues.push(
+          `Orphaned agent "${state.label}" could not be checked (${describe(error)}); it was left running. Check hc and run cleanup again.`,
+        );
+      }
+    }
+  }
+
+  /** The child's `parent` terminal is alive and is not this session's own: another pi process owns it. */
+  async #ownerLives(term: HcTerminal, signal?: AbortSignal): Promise<boolean> {
+    const parent = term.parent;
+    if (parent === null || parent === undefined || parent === this.#d.identity.terminalId)
+      return false;
+    const found = await this.#d.hc.get(parent, signal);
+    return found !== undefined && found.state === "live";
+  }
+}
+
+function describe(error: unknown): string {
+  if (isHcError(error)) return `${error.kind}: ${error.message}`;
+  return error instanceof Error ? error.message : String(error);
+}
+
+// TODO(gc-evidence-cap) P2 (FM-59): total evidence size is unbounded between retention sweeps;
+// a cap needs an `evidence` setting and a store method that reports sizes.
+// TODO(claim-break-port) P3 (FM-21): a startup claim held by a dead process is broken by the store's
+// own process check; breaking one whose terminal hc reports finished while the holder pid lives
+// needs a MailboxStore method (not in the frozen port).
