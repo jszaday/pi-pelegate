@@ -155,3 +155,26 @@ test("height pressure: rows without a depth keep herdsman's order (tail cut)", (
   const kept = boundedWidgetRows([{ text: "header" }], rows, 4, 80).map((r) => r.text);
   assert.deepEqual(kept, ["header", "a", "b", "… more"]);
 });
+
+test("height pressure: connectors are drawn for the cut tree, not the full one", () => {
+  const agents = [
+    row({ label: "a", task: "a" }),
+    row({ label: "a1", parentLabel: "a", task: "a1" }),
+    row({ label: "a2", parentLabel: "a", task: "a2" }),
+    row({ label: "a3", parentLabel: "a", task: "a3" }),
+    row({ label: "b", task: "b" }),
+  ];
+  // Three agent rows fit: a, b and a1; a2 and a3 are cut, so a1 is now a's last child.
+  const lines = draw(snap(agents), { maxRows: 5 });
+  const line = (label: string) => lines.find((l) => new RegExp(`scout {2}${label}\\b`).test(l));
+  assert.equal(line("a2"), undefined);
+  assert.match(line("a1")!, /^│ {2}└─ /, lines.join("\n"));
+  // The "… more" line follows at the top level, so the last shown root keeps herdsman's ├─.
+  assert.match(line("b")!, /^├─ /);
+  assert.equal(lines.at(-1), "… more");
+  // Negative control: uncut, a1 is followed by its sibling a2.
+  assert.match(
+    draw(snap(agents)).find((l) => /scout {2}a1\b/.test(l))!,
+    /^│ {2}├─ /,
+  );
+});

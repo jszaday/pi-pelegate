@@ -117,7 +117,7 @@ export function renderStatusWidget(input: StatusRenderInput): string[] {
       : builtHeader;
   const header = truncateToWidth(compactStaleHeader, availableWidth, "…");
   if (s.identityOnly) return [header];
-  const rows = renderStatusRows(s.agents, {
+  const rowOptions = {
     now: observedNow,
     frame: input.frame ?? 0,
     animate: !s.stale && !s.unavailable,
@@ -126,8 +126,19 @@ export function renderStatusWidget(input: StatusRenderInput): string[] {
     taskMaxChars: settings.taskMaxChars,
     minTaskCols: settings.minTaskCols,
     usageDisplay: settings.usageDisplay,
-  });
-  return boundedWidgetRows<{ text: string }>([{ text: header }], rows, maxRows, input.width).map(
-    ({ text }) => text,
+  };
+  const rows = renderStatusRows(s.agents, rowOptions);
+  const bounded = boundedWidgetRows<{ text: string; label?: string }>(
+    [{ text: header }],
+    rows,
+    maxRows,
+    input.width,
   );
+  if (bounded.length - 1 >= rows.length) return bounded.map(({ text }) => text);
+  // Rows were cut: draw the kept rows again from the cut tree, so connectors describe what is
+  // shown (no `│` or `├─` leading to a row that is gone).
+  if (bounded.length === 1) return [header];
+  const kept = new Set(bounded.flatMap((row) => (row.label !== undefined ? [row.label] : [])));
+  const redrawn = renderStatusRows(s.agents, { ...rowOptions, keep: kept });
+  return [header, ...redrawn.map(({ text }) => text), bounded.at(-1)!.text];
 }

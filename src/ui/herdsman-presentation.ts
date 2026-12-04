@@ -173,7 +173,11 @@ export function sanitizeSnapshot<
 
 export type StatusTreeRow = { agent: AgentViewRow; tree: string };
 
-export function buildStatusTree(agents: readonly AgentViewRow[]): StatusTreeRow[] {
+/** `moreFollows`: a "… more" line follows, so no top-level row is the last one. */
+export function buildStatusTree(
+  agents: readonly AgentViewRow[],
+  moreFollows = false,
+): StatusTreeRow[] {
   const byLabel = new Map(agents.map((agent) => [agent.label, agent]));
   const children = new Map<string, AgentViewRow[]>();
   const roots: AgentViewRow[] = [];
@@ -201,7 +205,7 @@ export function buildStatusTree(agents: readonly AgentViewRow[]): StatusTreeRow[
     });
   };
   roots.forEach((root, index) =>
-    visit(root, index === roots.length - 1 ? "└─ " : "├─ ", new Set()),
+    visit(root, index === roots.length - 1 && !moreFollows ? "└─ " : "├─ ", new Set()),
   );
   // Cyclic ancestry cannot be safely attached. Keep every such agent visible
   // as an explicit unresolved root instead of guessing its parent.
@@ -411,9 +415,9 @@ function renderStatusLine(
 function layoutStatusRows(
   rows: readonly StatusRow[],
   width: number | undefined,
-  options: { theme?: UiTheme; minTaskCols: number },
+  options: { theme?: UiTheme; minTaskCols: number; columnsFrom?: readonly StatusRow[] },
 ): StatusDisplayRow[] {
-  const columns = statusColumns(rows);
+  const columns = statusColumns(options.columnsFrom ?? rows);
   const available = width === undefined ? Number.MAX_SAFE_INTEGER : Math.max(0, width);
   const layout =
     STATUS_LAYOUTS.find((candidate) => {
@@ -440,12 +444,28 @@ export function renderStatusRows(
     animate?: boolean;
     width?: number;
     theme?: UiTheme;
+    /**
+     * Height cut: draw only these labels (a kept row's ancestors are kept too). Their connectors
+     * come from the cut tree, with the "… more" line after it counted as a last top-level row;
+     * column widths still come from every row, so the layout matches herdsman's.
+     */
+    keep?: ReadonlySet<string>;
   },
 ): StatusDisplayRow[] {
-  return layoutStatusRows(buildStatusRows(agents, options), options.width, {
-    theme: options.theme,
-    minTaskCols: options.minTaskCols,
-  });
+  const all = buildStatusRows(agents, options);
+  const layoutOptions = { theme: options.theme, minTaskCols: options.minTaskCols };
+  const { keep } = options;
+  if (keep === undefined) return layoutStatusRows(all, options.width, layoutOptions);
+  const trees = new Map(
+    buildStatusTree(
+      agents.filter((agent) => keep.has(agent.label)),
+      true,
+    ).map(({ agent, tree }) => [agent.label, tree]),
+  );
+  const shown = all
+    .filter((row) => keep.has(row.label))
+    .map((row) => ({ ...row, tree: trees.get(row.label) ?? row.tree }));
+  return layoutStatusRows(shown, options.width, { ...layoutOptions, columnsFrom: all });
 }
 
 export function formatAmbientStatusCounts(agents: readonly AgentViewRow[]): string {
