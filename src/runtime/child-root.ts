@@ -180,10 +180,7 @@ async function closeChild(parts: ChildParts, key: object, logger: Logger, clock:
       [
         "wait for the background start",
         async () => {
-          if (started && base && !(await boundedWait(started, clock, base.resolved.settings)))
-            logger.error(
-              "shutdown: the background start did not stop within hc.callTimeoutMs; continuing without it",
-            );
+          if (started && base) await boundedWait(started, clock, base.resolved.settings, logger);
         },
       ],
       ["dispose the widget", () => widget?.dispose()],

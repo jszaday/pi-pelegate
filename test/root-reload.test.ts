@@ -175,8 +175,9 @@ test("a failing shutdown step does not skip the later ones", async (t) => {
   await owner.pi.shutdown();
 });
 
-test("shutdown does not hang on a background start stuck in an hc call", async (t) => {
+test("shutdown waits for a stuck background start at most runtime.shutdownTimeoutMs", async (t) => {
   const world = rootWorld(t);
+  world.writeSettings({ runtime: { shutdownTimeoutMs: 2000 }, hc: { callTimeoutMs: 60000 } });
   const never = () => new Promise<never>(() => undefined);
   world.makeView = (hc) => {
     const view = new HcView(hc);
@@ -187,12 +188,17 @@ test("shutdown does not hang on a background start stuck in an hc call", async (
   };
   const owner = await world.startOwner();
   let done = false;
+  const from = world.clock.now();
   const stopped = owner.pi.shutdown().then(() => (done = true));
   await world.until(() => done);
   await stopped;
-  assert.ok(
-    owner.logger.at("error").some((l) => /did not stop within hc\.callTimeoutMs/.test(l.message)),
-  );
+  const waited = world.clock.now() - from;
+  assert.ok(waited >= 2000 && waited < 60000, `waited ${waited} ms, bounded by the new setting`);
+  const alert = owner.logger
+    .at("error")
+    .find((l) => /still running after runtime\.shutdownTimeoutMs \(2000 ms\)/.test(l.message));
+  assert.ok(alert, "the expiry alert names the setting");
+  assert.match(alert.message, /check that herdr-core is responsive or raise/, "and the action");
   assertStopped(world, owner, "stuck start");
 });
 

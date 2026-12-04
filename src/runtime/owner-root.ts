@@ -607,24 +607,29 @@ export const modelToken = (ctx: ExtensionContext | undefined): string | undefine
 // Fail-safe start and stop, shared by both roots
 
 /**
- * Waits for the background start to unwind after its abort, at most `hc.callTimeoutMs`: every
- * step of it is an hc call or a store read, and a well-behaved hc call ends within that bound
- * whether or not it honours the abort. Returns false when the bound was hit.
+ * Waits for the background start to unwind after its abort, at most `runtime.shutdownTimeoutMs`.
+ * On expiry it alerts with the cause and the action and returns, so teardown always goes on: a
+ * start stuck in an hc call that ignores the abort must not keep the session from closing.
  */
 export async function boundedWait(
   started: Promise<void>,
   clock: Clock,
   settings: Settings,
-): Promise<boolean> {
+  logger: Logger,
+): Promise<void> {
   const timer = new AbortController();
   let finished = false;
   const done = started.then(() => {
     finished = true;
   });
-  const timeout = clock.sleep(settings.hc.callTimeoutMs, timer.signal).catch(() => undefined);
+  const limit = settings.runtime.shutdownTimeoutMs;
+  const timeout = clock.sleep(limit, timer.signal).catch(() => undefined);
   await Promise.race([done, timeout]);
   timer.abort();
-  return finished;
+  if (!finished)
+    logger.error(
+      `shutdown: the background start was still running after runtime.shutdownTimeoutMs (${limit} ms), probably stuck in an hc call; shutting down without it. If this repeats, check that herdr-core is responsive or raise runtime.shutdownTimeoutMs.`,
+    );
 }
 
 /**
@@ -684,10 +689,7 @@ async function closeOwner(parts: OwnerParts, key: object, logger: Logger, clock:
       [
         "wait for the background start",
         async () => {
-          if (started && base && !(await boundedWait(started, clock, base.resolved.settings)))
-            logger.error(
-              "shutdown: the background start did not stop within hc.callTimeoutMs; continuing without it",
-            );
+          if (started && base) await boundedWait(started, clock, base.resolved.settings, logger);
         },
       ],
       ["dispose the widget", () => widget?.dispose()],
