@@ -606,3 +606,36 @@ test("assignment locks for different mailboxes are independent", () => {
     rmSync(locks, { recursive: true, force: true });
   }
 });
+
+test("stale recovery restores a live claim published between the re-verify and the quarantine rename", (t) => {
+  const path = temporaryPath();
+  const id = randomUUID();
+  const originalRename = fs.renameSync;
+  let live: ReturnType<typeof acquireProcessLock> | undefined;
+  try {
+    mkdirSync(path, 0o700);
+    writeFileSync(join(path, `2147483647-${id}`), JSON.stringify({ pid: 2147483647, id }));
+    t.mock.method(fs, "renameSync", (from: string, to: string) => {
+      if (from === path && to.endsWith(".stale") && !live) {
+        // A concurrent recovery finishes and publishes its live claim in the window.
+        rmSync(path, { recursive: true, force: true });
+        live = acquireProcessLock(path);
+      }
+      return originalRename(from, to);
+    });
+    syncBuiltinESMExports();
+    throws(
+      () => claimProcessLock(path),
+      (error: unknown) => error instanceof ProcessLockOccupiedError,
+    );
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    deepEqual(readLiveProcessLock(path), live!.claim);
+    live!.release();
+    throws(() => readdirSync(path), { code: "ENOENT" });
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    rmSync(path, { recursive: true, force: true });
+  }
+});

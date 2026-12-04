@@ -230,6 +230,9 @@ function lockOwnerEntry(
 }
 
 function processExists(pid: number): boolean {
+  // TODO(lock-pid-namespace): liveness is kill(pid, 0) plus boot id and start ticks, so a lock
+  // held by a process in another PID namespace (containers sharing a locks directory) looks dead
+  // and can be recovered as stale while its holder is alive. Current behavior: same-namespace only.
   try {
     process.kill(pid, 0);
     return true;
@@ -400,22 +403,35 @@ export function acquireProcessLock(
       throw new Error(recoverMessage, { cause: removeError });
     }
 
-    // A concurrent claimant may have won the canonical name while it was
-    // absent. Never clean up a quarantined directory unless it is still the
-    // exact stale claim that was verified above.
+    // A claim published between the re-verify and the rename above is now in quarantine.
+    // Anything that is not exactly the stale claim verified above goes back to the canonical
+    // name before we report, so a live holder keeps its lock. If the name was taken meanwhile
+    // the restore fails and the displaced claim stays in quarantine for inspection.
+    const restoreQuarantine = (): void => {
+      try {
+        fs.renameSync(quarantine, claimDir);
+      } catch {
+        // The canonical name is occupied or the quarantine is gone; nothing more is safe to do.
+      }
+    };
     let quarantinedOwner: string;
     let metadata: string[];
     try {
       ({ owner: quarantinedOwner, metadata } = lockOwnerEntry(quarantine, verifyIntegrity));
     } catch (error) {
+      restoreQuarantine();
       throw new Error(recoverMessage, { cause: error });
     }
-    if (quarantinedOwner !== observedOwner) throw new ProcessLockOccupiedError(occupiedMessage);
+    if (quarantinedOwner !== observedOwner) {
+      restoreQuarantine();
+      throw new ProcessLockOccupiedError(occupiedMessage);
+    }
     try {
       const quarantinedClaim = readProcessLockOwner(quarantine, observedOwner, verifyIntegrity);
       if (JSON.stringify(quarantinedClaim) !== JSON.stringify(staleOwner))
         throw new ProcessLockOccupiedError(occupiedMessage);
     } catch (error) {
+      restoreQuarantine();
       if (error instanceof ProcessLockOccupiedError) throw error;
       throw new Error(verifyMessage, { cause: error });
     }
