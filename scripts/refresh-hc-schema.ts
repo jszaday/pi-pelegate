@@ -57,7 +57,7 @@ function isolatedEnv(env: NodeJS.ProcessEnv): { env: NodeJS.ProcessEnv; cleanup:
   };
 }
 
-function alive(pid: number): boolean {
+export function isAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
@@ -66,9 +66,42 @@ function alive(pid: number): boolean {
   }
 }
 
+/** Read the core pid from `hc server status` output (JSON of schema `StatusResult`). Fails closed. */
+export function parseCorePid(statusJson: string): number {
+  let pid: unknown;
+  try {
+    pid = (JSON.parse(statusJson) as { pid?: unknown }).pid;
+  } catch {
+    pid = undefined;
+  }
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
+    throw new Error(
+      "could not read an integer `pid` from `hc server status` output, so the isolated core cannot be verified stopped; find and stop the core for this HC_SESSION by hand",
+    );
+  }
+  return pid;
+}
+
+/** Throws unless `pid` is gone, polling up to `attempts` times, `intervalMs` apart. */
+export function assertCoreStopped(
+  pid: number,
+  alive: (pid: number) => boolean = isAlive,
+  attempts = 20,
+  intervalMs = 100,
+): void {
+  for (let i = 0; i < attempts; i++) {
+    if (!alive(pid)) return;
+    if (i < attempts - 1) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, intervalMs);
+  }
+  throw new Error(
+    `the isolated hc core (pid ${pid}) is still running after \`hc server stop\`; kill it by that pid (kill ${pid})`,
+  );
+}
+
 /**
- * Run `hc schema` in an isolated session and return its stdout. Records the auto-started core's
- * pid, stops it with `hc server stop` under the same env, and throws if it is still alive.
+ * Run `hc schema` in an isolated session and return its stdout. Reads the auto-started core's pid
+ * from `hc server status`, stops it with `hc server stop` under the same env, and throws unless
+ * the pid is gone. A pid that cannot be read is also a failure.
  */
 export function captureHcSchema(env: NodeJS.ProcessEnv = process.env, hc = "hc"): string {
   const iso = isolatedEnv(env);
@@ -79,33 +112,20 @@ export function captureHcSchema(env: NodeJS.ProcessEnv = process.env, hc = "hc")
   let failure: unknown;
   try {
     schema = run(["schema"]);
-    // TODO(hc-schema-pid): the `hc server status` output format was not probed (no more live hc
-    // runs); this reads the first `pid` number. Confirm against hc 0.1.23 before relying on it.
-    const status = run(["server", "status"]);
-    const match = /pid\D{0,8}(\d+)/i.exec(status);
-    if (match) corePid = Number(match[1]);
+    corePid = parseCorePid(run(["server", "status"]));
   } catch (err) {
     failure = err;
   }
   try {
     run(["server", "stop"]);
   } catch (err) {
-    process.stderr.write(
-      `hc server stop failed (${(err as Error).message}); stop the core for HC_SESSION=${env.HC_SESSION} by hand\n`,
+    failure ??= new Error(
+      `hc server stop failed (${(err as Error).message}); stop the core for HC_SESSION=${env.HC_SESSION}${corePid === undefined ? "" : ` by pid ${corePid}`}`,
     );
   }
   iso.cleanup();
+  if (corePid !== undefined) assertCoreStopped(corePid);
   if (failure) throw failure;
-  if (corePid !== undefined && alive(corePid)) {
-    throw new Error(
-      `the isolated hc core (pid ${corePid}) is still running after \`hc server stop\`; kill that pid by hand`,
-    );
-  }
-  if (corePid === undefined) {
-    process.stderr.write(
-      "could not read the core pid from `hc server status`; verify no core remains for this HC_SESSION\n",
-    );
-  }
   return schema!;
 }
 

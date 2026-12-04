@@ -6,7 +6,13 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import test from "node:test";
-import { FIXTURE_PATH, assertIsolated, captureHcSchema } from "../../scripts/refresh-hc-schema.ts";
+import {
+  FIXTURE_PATH,
+  assertCoreStopped,
+  assertIsolated,
+  captureHcSchema,
+  parseCorePid,
+} from "../../scripts/refresh-hc-schema.ts";
 
 const live = process.env.PELEGATE_LIVE_HC === "1";
 
@@ -46,4 +52,28 @@ test("negative control: the isolation guard refuses a real or unset session", ()
     /outside/,
   );
   assert.doesNotThrow(() => assertIsolated({ HC_SESSION: "s", XDG_RUNTIME_DIR: `${tmpdir()}/x` }));
+});
+
+test("parseCorePid reads the integer pid from StatusResult JSON and fails closed otherwise", () => {
+  assert.equal(parseCorePid(JSON.stringify({ core: { id: "c", name: "n" }, pid: 4242 })), 4242);
+  for (const bad of [
+    '{"version":"0.1.23"}',
+    '{"pid":"4242"}',
+    '{"pid":0}',
+    '{"pid":1.5}',
+    "not json",
+    "",
+  ]) {
+    assert.throws(() => parseCorePid(bad), /pid.*hc server status/s, bad);
+  }
+});
+
+test("assertCoreStopped passes once the pid is gone and names the pid when it is not", () => {
+  let probes = 0;
+  assert.doesNotThrow(() => assertCoreStopped(77, () => ++probes < 3, 5, 0));
+  assert.equal(probes, 3, "polls until the process is gone");
+  assert.throws(
+    () => assertCoreStopped(77, () => true, 3, 0),
+    /pid 77.*still running.*kill it by that pid/s,
+  );
 });
