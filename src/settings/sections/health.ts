@@ -1,4 +1,4 @@
-import { ms, section } from "../fields.ts";
+import { count, ms, section } from "../fields.ts";
 
 export const healthSection = section({
   inactivityMs: ms({
@@ -33,5 +33,12 @@ export const healthSection = section({
     minimum: 1000,
     maximum: 3600000,
     description: "Delay before the first repeat of an attention alert.",
+  }),
+  attentionRepeatDivisor: count({
+    default: 2,
+    minimum: 1,
+    maximum: 16,
+    description:
+      "Each repeat of an unresolved attention alert comes after the previous interval divided by this, but never sooner than attentionRepeatMinMs. 1 keeps the interval constant.",
   }),
 });
