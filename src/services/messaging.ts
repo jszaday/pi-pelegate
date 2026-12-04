@@ -40,7 +40,7 @@ import { prepareAttachments, type AttachmentOptions } from "./shared/attachments
 import { findOwnedAgent } from "./shared/owned-agents.ts";
 import { fail, ok } from "./shared/outcome.ts";
 import { traced } from "./shared/trace.ts";
-import { OwnerWatcher } from "./owner-watcher.ts";
+import { OwnerWatcher, type OwnerWatcherDeps } from "./owner-watcher.ts";
 
 /** Owner messages may cite any agent's result in scope, store embedded files inline, and fail on abort. */
 const OWNER_ATTACHMENTS: AttachmentOptions = {
@@ -56,6 +56,7 @@ const OWNER_ATTACHMENTS: AttachmentOptions = {
  * - `notifier`: where child-to-owner notices go; the root passes the CoalescingNotifier wrapped
  *   around the pi notifier (owner-notices.ts).
  * - `kinds`: optional kind registry for the watcher (default: the shipped KINDS).
+ * - `claimDelivery`: optional cross-process delivery lock for the watcher.
  */
 export interface MessagingDeps extends CommonDeps {
   store: MailboxStore;
@@ -63,6 +64,8 @@ export interface MessagingDeps extends CommonDeps {
   hc: Pick<HcBackend, "hello" | "get" | "interrupt">;
   notifier: Notifier;
   kinds?: readonly AnyKindDef[];
+  /** Cross-process delivery lock for the watcher (see OwnerWatcherDeps); the owner root passes it. */
+  claimDelivery?: OwnerWatcherDeps["claimDelivery"];
 }
 
 type OwnerToChildKind = "steer" | "interrupt" | "reply";

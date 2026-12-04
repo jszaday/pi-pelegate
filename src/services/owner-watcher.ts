@@ -32,10 +32,6 @@
 //   after the lock is taken, so the second process sees the first's mark and skips the record. A
 //   crash between deliver and mark still repeats the record (at-least-once). When the lock is held
 //   elsewhere the pass is retried after `mailbox.deliveryRetryMs`.
-//   TODO(faults-two-owner-wiring): P2. No root passes `claimDelivery` yet (MessagingDeps in
-//   services/messaging.ts and runtime/owner-root.ts must forward a `claimProcessLock` on a path
-//   under locksDir that returns undefined on ProcessLockOccupiedError), so the window stays open
-//   in production until it is wired.
 
 import { correlate } from "../core/correlation.ts";
 import { inSequence, kindIndex, planDelivery } from "../core/delivery.ts";

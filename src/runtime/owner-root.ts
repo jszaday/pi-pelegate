@@ -24,6 +24,7 @@
 //   since the notifier logs when it has no context). TODO(root-logging): P3. No persistent log;
 //   warnings are not visible anywhere. Current behavior: only errors reach the user.
 
+import { createHash } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resolveHcEndpoint, type HcEndpointFs } from "../backend/hc-endpoint.ts";
 import { hcError } from "../backend/hc-rpc.ts";
@@ -67,6 +68,7 @@ import { StatusTrackerService } from "../services/status-tracker.ts";
 import type { CommonDeps } from "../services/shared/deps.ts";
 import { fail } from "../services/shared/outcome.ts";
 import { FileEvidenceStore } from "../store/evidence.ts";
+import { claimProcessLock, ProcessLockOccupiedError } from "../store/lock.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
 import { resolveResultRef } from "../store/result-refs.ts";
 import { FilePeerInboxCollector } from "../store/peer-gc.ts";
@@ -343,6 +345,33 @@ export function peersForChildren(): PeerService {
   return { start: async () => undefined, stop: async () => undefined, list: out, message: out };
 }
 
+export function deliveryLockPath(locksDir: string, mailbox: string): string {
+  return join(locksDir, `delivery-${createHash("sha256").update(mailbox).digest("hex")}`);
+}
+
+/**
+ * The cross-process delivery lock of the owner watcher: one lock directory per mailbox under
+ * `locksDir`, so two pi processes on one owner session id deliver a record once. Returns
+ * undefined while another process holds it (the watcher retries); any other failure throws with
+ * its cause and the action.
+ */
+export function deliveryClaimer(locksDir: string): (mailbox: string) => (() => void) | undefined {
+  return (mailbox) => {
+    const path = join(locksDir, `delivery-${createHash("sha256").update(mailbox).digest("hex")}`);
+    try {
+      return claimProcessLock(path, { name: "owner delivery" });
+    } catch (error) {
+      if (error instanceof ProcessLockOccupiedError) return undefined;
+      const cause = error instanceof Error ? error.message : String(error);
+      throw new Error(
+        `Cannot take the delivery lock for mailbox ${mailbox} at ${path}: ${cause}. ` +
+          `Check that ${locksDir} is writable and remove a stale lock directory there if the holder is gone; deliveries to this owner pause until then.`,
+        { cause: error },
+      );
+    }
+  };
+}
+
 // ---------------------------------------------------------------------------------------------
 // The owner side: what a top-level owner runs, and what a child below the depth limit runs too
 
@@ -410,7 +439,14 @@ export class OwnerSide {
       closeFinished: (label, runId, signal) => delegation.closeAfterResult(label, runId, signal),
       ...(input.localIdle ? { localIdle: input.localIdle } : {}),
     });
-    this.messaging = new MessagingServiceImpl({ ...common, store, evidence, hc, notifier });
+    this.messaging = new MessagingServiceImpl({
+      ...common,
+      store,
+      evidence,
+      hc,
+      notifier,
+      claimDelivery: deliveryClaimer(join(stores.dataRoot, "locks")),
+    });
     this.recovery = new RecoveryService({
       ...common,
       hc,
