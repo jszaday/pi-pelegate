@@ -25,4 +25,11 @@ export const peersSection = section({
     description:
       "How long the inbox of a session with no live labelled terminal is kept after its last write before cleanup removes it. Covers a peer that is starting up or was briefly unlabelled.",
   }),
+  futureTimestampToleranceMs: ms({
+    default: 604800000,
+    minimum: 0,
+    maximum: 31536000000,
+    description:
+      "How far ahead of this machine's clock a peer message's createdAt or an inbox's file mtime may be and still be trusted by cleanup. A timestamp further ahead (a sender or backup with a broken clock) is ignored, so it can neither keep a processed message nor a dead inbox forever. Within the tolerance it counts as written, so a modest clock skew never collects early.",
+  }),
 });

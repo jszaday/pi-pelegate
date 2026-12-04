@@ -27,6 +27,15 @@
 // - After a Notifier that buffers (the CoalescingNotifier) returns, the notice is only in memory
 //   until its window closes; a crash inside that window loses it (see owner-notices.ts).
 // - A fenced child (its owner is stopping it, shared/reap.ts) delivers nothing; see #drainMailbox.
+// - Two pi processes may run on one owner session id. Deliver plus mark is done under
+//   `claimDelivery(mailbox)` (a cross-process lock supplied by the root) with the processed set read
+//   after the lock is taken, so the second process sees the first's mark and skips the record. A
+//   crash between deliver and mark still repeats the record (at-least-once). When the lock is held
+//   elsewhere the pass is retried after `mailbox.deliveryRetryMs`.
+//   TODO(faults-two-owner-wiring): P2. No root passes `claimDelivery` yet (MessagingDeps in
+//   services/messaging.ts and runtime/owner-root.ts must forward a `claimProcessLock` on a path
+//   under locksDir that returns undefined on ProcessLockOccupiedError), so the window stays open
+//   in production until it is wired.
 
 import { correlate } from "../core/correlation.ts";
 import { inSequence, kindIndex, planDelivery } from "../core/delivery.ts";
@@ -47,6 +56,11 @@ export interface OwnerWatcherDeps extends CommonDeps {
   notifier: Notifier;
   /** Kind registry; default: the shipped KINDS. */
   kinds?: readonly AnyKindDef[];
+  /**
+   * Takes the cross-process delivery lock of one mailbox and returns its release, or undefined
+   * when another process holds it. Absent: deliveries are not serialized across processes.
+   */
+  claimDelivery?: (mailbox: MailboxId) => (() => void) | undefined;
 }
 
 const errorText = (error: unknown): string =>
@@ -63,6 +77,8 @@ class Run {
    * visible before a higher one; if that changes, list from 0 and rely on the processed ids.
    */
   readonly cursor = new Map<MailboxId, number>();
+  /** Run id of the state each cursor belongs to; a different run restarts the sequence at 1. */
+  readonly runIds = new Map<MailboxId, string>();
   readonly labels = new Map<MailboxId, string>();
   /** Failed delivery attempts per record id. */
   readonly attempts = new Map<string, number>();
@@ -129,6 +145,7 @@ export class OwnerWatcher implements Lifecycle {
       unsubscribe();
       run.subscriptions.delete(mailbox);
       run.cursor.delete(mailbox);
+      run.runIds.delete(mailbox);
       run.labels.delete(mailbox);
       run.problems.delete(mailbox);
     }
@@ -164,7 +181,7 @@ export class OwnerWatcher implements Lifecycle {
   }
 
   #drainMailbox(run: Run, mailbox: MailboxId): void {
-    const { store, identity, settings } = this.#deps;
+    const { store, identity } = this.#deps;
     // Our owner is stopping us and our subtree (the stop fence): hold our children's records, so
     // a "child exited" result cannot wake us into respawning it. A resume starts a fresh process
     // without the fence, and the held records are delivered then.
@@ -175,6 +192,12 @@ export class OwnerWatcher implements Lifecycle {
     if (!state || state.ownerSessionId !== identity.sessionId) return;
     const label = state.label;
     run.labels.set(mailbox, label);
+    // The mailbox was removed and recreated for a new run between two passes: its sequence numbers
+    // start again at 1, so the old cursor would skip them.
+    if (run.runIds.get(mailbox) !== state.runId) {
+      if (run.runIds.has(mailbox)) run.cursor.delete(mailbox);
+      run.runIds.set(mailbox, state.runId);
+    }
 
     let records: StoredRecord[];
     try {
@@ -186,6 +209,22 @@ export class OwnerWatcher implements Lifecycle {
     run.problems.delete(mailbox);
     if (records.length === 0) return;
 
+    // Held across the processed read, the deliveries and their marks, so a second process on this
+    // session id waits for our marks instead of delivering the same records.
+    const release = this.#deps.claimDelivery?.(mailbox);
+    if (this.#deps.claimDelivery && !release) {
+      this.#scheduleRetry(run);
+      return;
+    }
+    try {
+      this.#deliverRecords(run, mailbox, label, records);
+    } finally {
+      release?.();
+    }
+  }
+
+  #deliverRecords(run: Run, mailbox: MailboxId, label: string, records: StoredRecord[]): void {
+    const { store, settings } = this.#deps;
     const index = kindIndex(this.#kinds);
     const processed = new Set(
       records
@@ -280,13 +319,16 @@ export class OwnerWatcher implements Lifecycle {
         id,
         error: errorText(error),
       });
-      if (!run.retry) {
-        run.retry = run.guard.setTimeout(() => {
-          run.retry = undefined;
-          this.#sync(run);
-        }, this.#deps.settings.mailbox.deliveryRetryMs);
-      }
+      this.#scheduleRetry(run);
     }
+  }
+
+  #scheduleRetry(run: Run): void {
+    if (run.retry) return;
+    run.retry = run.guard.setTimeout(() => {
+      run.retry = undefined;
+      this.#sync(run);
+    }, this.#deps.settings.mailbox.deliveryRetryMs);
   }
 
   #retryMarks(run: Run, mailbox: MailboxId): void {

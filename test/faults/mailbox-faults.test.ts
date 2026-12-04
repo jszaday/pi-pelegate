@@ -221,11 +221,10 @@ test("a garbage or empty .seq counter falls back to the directory scan instead o
   }
 });
 
-// TODO(faults-cursor-reset): P3. The owner watcher keeps its per-mailbox cursor across a remove
-// and recreate of the same label that happens between two watcher passes, so the new run's
-// low-numbered records are skipped. Found by the test below; expected to pass once the cursor is
-// dropped when the mailbox's run changes (state.runId) or a lower seq than the cursor appears.
-test.todo("TODO(faults-cursor-reset): a mailbox removed and recreated between watcher passes still delivers its new records", async (t) => {
+// The owner watcher drops its per-mailbox cursor when the mailbox's run (state.runId) changes, so a
+// remove and recreate of the same label between two watcher passes does not skip the new run's
+// low-numbered records. The next test is the control where a pass happens in between.
+test("a mailbox removed and recreated between watcher passes still delivers its new records", async (t) => {
   // Source: owner-watcher.ts `cursor`; sequence numbers restart at 1 in a new mailbox. Models the
   // saved-offset-longer-than-the-file case (the file shrank under the reader).
   const w = world(t);
@@ -316,10 +315,9 @@ test("a duplicate id written by hand into a second file is delivered once, from 
   // Negative control: a different id with the same text would be delivered separately (duplicates.test.ts).
 });
 
-// TODO(faults-append-retry-record): P3. A retry of a known id returns the caller's record, not the
-// stored one, so a different-content retry looks stored when the file kept the first content.
-test.todo("TODO(faults-append-retry-record): re-appending a known id with different content returns the stored record", () => {
-  // Source: mailbox.ts append: the retry path returns the passed record, not the stored one.
+// A retry of a known id returns the stored record, not the caller's.
+test("re-appending a known id with different content returns the stored record", () => {
+  // Source: mailbox.ts append: the retry path returns the stored record.
   const ws = storeWorkspace();
   try {
     const box = ws.store.locate("scope-session", "worker");

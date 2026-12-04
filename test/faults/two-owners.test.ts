@@ -4,12 +4,13 @@
 
 import assert from "node:assert/strict";
 import { readdirSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import test from "node:test";
 import { KINDS } from "../../src/kinds/registry.ts";
 import type { OwnerNotice } from "../../src/ports/runtime.ts";
 import { OwnerWatcher } from "../../src/services/owner-watcher.ts";
 import { findOwnedAgent } from "../../src/services/shared/owned-agents.ts";
+import { claimProcessLock, ProcessLockOccupiedError } from "../../src/store/lock.ts";
 import { FileMailboxStore } from "../../src/store/mailbox.ts";
 import { addAgent, pollWatchers, writeResult } from "../support/messaging-world.ts";
 import {
@@ -59,36 +60,64 @@ test("two owner processes on one session id: a later one starts after the first 
   // Negative control: the next test shows the window where the mark is not yet visible.
 });
 
-// TODO(faults-two-owner-window): P2. Two pi processes on the same owner session id both pass the
-// ownerSessionId check, and nothing serializes "inject notice" with "save processed mark" across
-// processes. If the second reads the processed set between the first's inject and its mark, the
-// same record reaches the conversation twice. Modelled by starting the second watcher from inside
-// the first's deliver call (the instant after inject, before mark). Proposed fix: hold a
-// per-mailbox claimProcessLock around deliver + mark in OwnerWatcher.#drainMailbox, or recheck
-// isProcessed immediately before deliver under that lock.
-test.todo("TODO(faults-two-owner-window): two owners on one session id never both inject the same record", async (t) => {
-  const w = world(t);
-  const agent = addAgent(w, "worker");
-  writeResult(w, agent, { text: "only once" });
-  const a = new RecordingNotifier();
-  const b = new RecordingNotifier();
-  const second = watcher(w, b);
-  const first = watcher(w, a);
-  const real = a.deliver.bind(a);
-  let secondDone: Promise<void> | undefined;
-  a.deliver = (notice: OwnerNotice) => {
-    real(notice);
-    // the other process drains now: A injected, has not marked yet
-    secondDone ??= second.start();
+// Two pi processes on the same owner session id both pass the ownerSessionId check; deliver plus
+// mark runs under a per-mailbox cross-process lock, with the processed set read after the lock is
+// taken. Modelled by starting the second watcher from inside the first's deliver call (the instant
+// after inject, before mark). `lock` false is the negative control: no lock, same record twice.
+function lockFor(w: ServiceWorld): (mailbox: string) => (() => void) | undefined {
+  return (mailbox) => {
+    try {
+      return claimProcessLock(join(w.dir, "locks", `delivery-${basename(mailbox)}`));
+    } catch (error) {
+      if (error instanceof ProcessLockOccupiedError) return undefined;
+      throw error;
+    }
   };
-  await first.start();
-  t.after(() => first.stop());
-  t.after(() => second.stop());
-  assert.ok(secondDone, "the first owner delivered, which started the second");
-  await secondDone;
-  assert.equal(results(a).length, 1, "the first owner injected the record");
-  assert.equal(results(a).length + results(b).length, 1, "the record is injected exactly once");
-});
+}
+
+for (const lock of [true, false]) {
+  test(`two owners on one session id inject a record ${lock ? "once" : "twice without the lock (negative control)"}`, async (t) => {
+    const w = world(t);
+    const agent = addAgent(w, "worker");
+    writeResult(w, agent, { text: "only once" });
+    const a = new RecordingNotifier();
+    const b = new RecordingNotifier();
+    const claimDelivery = lock ? lockFor(w) : undefined;
+    const second = new OwnerWatcher({
+      ...w.deps,
+      store: w.store,
+      notifier: b,
+      kinds: KINDS,
+      claimDelivery,
+    });
+    const first = new OwnerWatcher({
+      ...w.deps,
+      store: w.store,
+      notifier: a,
+      kinds: KINDS,
+      claimDelivery,
+    });
+    const real = a.deliver.bind(a);
+    let secondDone: Promise<void> | undefined;
+    a.deliver = (notice: OwnerNotice) => {
+      real(notice);
+      // the other process drains now: A injected, has not marked yet
+      secondDone ??= second.start();
+    };
+    await first.start();
+    t.after(() => first.stop());
+    t.after(() => second.stop());
+    assert.ok(secondDone, "the first owner delivered, which started the second");
+    await secondDone;
+    assert.equal(results(a).length, 1, "the first owner injected the record");
+    assert.equal(results(a).length + results(b).length, lock ? 1 : 2);
+    if (lock) {
+      // The second owner retries after the first marked and finds nothing left to deliver.
+      await w.clock.advanceAsync(w.settings.mailbox.deliveryRetryMs);
+      assert.equal(results(b).length, 0, "the retry skips the marked record");
+    }
+  });
+}
 
 test("two owner sessions in one scope: each delivers only its own children and the other cannot address them", async (t) => {
   // Source: R13 (a mailbox belongs to the owner session that launched it).

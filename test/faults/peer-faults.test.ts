@@ -147,21 +147,17 @@ test("damaged peer record: deleting the file as the alert says resumes delivery 
   // Negative control: before the delete nothing was delivered (alert only).
 });
 
-test(
-  "damaged peer record: the alert does not point at stop_agent, which cannot remove a peer inbox",
-  {
-    todo: "TODO(faults-peer-stop-agent-hint): P3. FILE_CORRUPT text ends in 'remove the mailbox with stop_agent'; peers.ts appends 'Delete the file it names', so the alert gives two contradictory actions",
-  },
-  async (t) => {
-    const p = peerWorld(t);
-    const alice = await p.session(ALICE, "alice");
-    const bob = await p.session(BOB, "bob");
-    const ids = await queue(p, alice, bob, 1);
-    writeFileSync(recordFile(p, ids[0]!), "");
-    await bob.svc.start();
-    assert.doesNotMatch(bob.notifier.alerts[0]!.text, /stop_agent/);
-  },
-);
+test("damaged peer record: the alert does not point at stop_agent, which cannot remove a peer inbox", async (t) => {
+  // Negative control: the second assertion shows the alert still names the one right action.
+  const p = peerWorld(t);
+  const alice = await p.session(ALICE, "alice");
+  const bob = await p.session(BOB, "bob");
+  const ids = await queue(p, alice, bob, 1);
+  writeFileSync(recordFile(p, ids[0]!), "");
+  await bob.svc.start();
+  assert.doesNotMatch(bob.notifier.alerts[0]!.text, /stop_agent/);
+  assert.match(bob.notifier.alerts[0]!.text, /Delete the file it names/, "the one action stays");
+});
 
 test("torn write: a temp file left by a sender that died before rename is invisible and the inbox keeps delivering", async (t) => {
   // Source: writeFileAtomically tmp + rename; FM-01.
@@ -189,25 +185,20 @@ test("torn write: a temp file left by a sender that died before rename is invisi
   assert.equal(bob.notifier.alerts.length, 1);
 });
 
-test(
-  "damaged processed list at start: start() resolves and the operator is told which file to delete",
-  {
-    todo: "TODO(faults-peer-processed-corrupt): P2. A corrupt processed-peer.json makes store.isProcessed throw outside the try in PeerServiceImpl.#drain, so start() rejects (session start fails) and later drains only log; no alert names the file",
-  },
-  async (t) => {
-    // Source: mailbox FILE_CORRUPT on the dedupe file; reload safety (amendment R1).
-    const p = peerWorld(t);
-    const alice = await p.session(ALICE, "alice");
-    const bob = await p.session(BOB, "bob");
-    await queue(p, alice, bob, 2);
-    writeFileSync(join(p.inbox(BOB), "processed-peer.json"), "{not json");
-    await bob.svc.start();
-    assert.ok(
-      bob.notifier.alerts.some((a) => /processed-peer\.json/.test(a.text)),
-      "the operator is told which file is damaged",
-    );
-  },
-);
+test("damaged processed list at start: start() resolves and the operator is told which file to delete", async (t) => {
+  // Source: mailbox FILE_CORRUPT on the dedupe file; reload safety (amendment R1).
+  // Negative control: the next test shows delivery resuming once the file is deleted.
+  const p = peerWorld(t);
+  const alice = await p.session(ALICE, "alice");
+  const bob = await p.session(BOB, "bob");
+  await queue(p, alice, bob, 2);
+  writeFileSync(join(p.inbox(BOB), "processed-peer.json"), "{not json");
+  await bob.svc.start();
+  const alert = bob.notifier.alerts.find((a) => /processed-peer\.json/.test(a.text));
+  assert.ok(alert, "the operator is told which file is damaged");
+  assert.match(alert.text, /Delete the file it names/);
+  assert.deepEqual(texts(bob), [], "nothing is delivered unmarked");
+});
 
 test("damaged processed list while running: no throw escapes a poll, nothing is delivered unmarked, and delivery resumes once the file is deleted", async (t) => {
   // Source: mailbox FILE_CORRUPT on the dedupe file; reload safety (amendment R1).
@@ -412,57 +403,50 @@ test("send to a peer whose label carries a path-like session id: refused with ca
   expectOk(await alice.svc.message({ peer: "carol", message: "x" }));
 });
 
-test(
-  "send to a path-like peer id: the action says what is wrong with the peer, not 'permissions or disk space'",
-  {
-    todo: "TODO(faults-peer-bad-id-action): P3. A PATH_UNMANAGED failure from peerInbox() gets the generic io action 'Fix ... permissions or disk space', which does not help the sender; it should say the peer's label is malformed and to ask its user to restart it",
-  },
-  async (t) => {
-    const p = peerWorld(t);
-    const alice = await p.session(ALICE, "alice");
-    await alice.svc.start();
-    await p.w.hc.run({
-      argv: ["pi"],
-      cwd: "/work/evil",
-      env: {},
-      labels: { [LABEL_PEER]: "../escape", [LABEL_PEER_NAME]: "evil" },
-      outlive_parent: false,
-      no_notify: true,
-    });
-    const outcome = await alice.svc.message({ peer: "evil", message: "x" });
-    assert.equal(outcome.ok, false);
-    if (!outcome.ok) assert.doesNotMatch(outcome.error.action, /permissions or disk space/);
-  },
-);
+test("send to a path-like peer id: the action says what is wrong with the peer, not 'permissions or disk space'", async (t) => {
+  // Negative control: a real write failure keeps the permissions action (asserted earlier in this
+  // file); only the malformed label gets the restart action.
+  const p = peerWorld(t);
+  const alice = await p.session(ALICE, "alice");
+  await alice.svc.start();
+  await p.w.hc.run({
+    argv: ["pi"],
+    cwd: "/work/evil",
+    env: {},
+    labels: { [LABEL_PEER]: "../escape", [LABEL_PEER_NAME]: "evil" },
+    outlive_parent: false,
+    no_notify: true,
+  });
+  const outcome = await alice.svc.message({ peer: "evil", message: "x" });
+  assert.equal(outcome.ok, false);
+  if (!outcome.ok) {
+    assert.doesNotMatch(outcome.error.action, /permissions or disk space/);
+    assert.match(outcome.error.action, /restart pi/);
+  }
+});
 
-test(
-  "unreadable inbox directory on the recipient: a poll tick survives it and delivery recovers when permissions return",
-  {
-    todo: "TODO(faults-watch-poll-throws): P2. FileMailboxStore.#observe runs signature() outside any try inside its poll interval, so an EACCES (or other fs error) on the watched directory escapes the timer callback: an uncaught exception in pi's process with the real Clock",
-  },
-  async (t) => {
-    // Source: FM-12 (permission loss under a running service).
-    const p = peerWorld(t);
-    const alice = await p.session(ALICE, "alice");
-    const bob = await p.session(BOB, "bob");
-    await alice.svc.start();
-    await bob.svc.start();
-    expectOk(await alice.svc.message({ peer: BOB, message: "one" }));
-    p.poll();
-    const dir = join(p.inbox(BOB), "inbox");
-    chmodSync(dir, 0o000);
-    // t.after hooks run in registration order and the world's cleanup was registered first, so the
-    // permission is restored in a finally, before any hook, or a failure would leak the temp dir.
-    try {
-      assert.doesNotThrow(() => p.poll(), "the watcher's poll tick must not throw");
-    } finally {
-      chmodSync(dir, 0o700);
-    }
-    expectOk(await alice.svc.message({ peer: BOB, message: "two" }));
-    p.poll();
-    assert.deepEqual(texts(bob), ["one", "two"], "nothing lost or doubled across the outage");
-  },
-);
+test("unreadable inbox directory on the recipient: a poll tick survives it and delivery recovers when permissions return", async (t) => {
+  // Source: FM-12 (permission loss under a running service).
+  const p = peerWorld(t);
+  const alice = await p.session(ALICE, "alice");
+  const bob = await p.session(BOB, "bob");
+  await alice.svc.start();
+  await bob.svc.start();
+  expectOk(await alice.svc.message({ peer: BOB, message: "one" }));
+  p.poll();
+  const dir = join(p.inbox(BOB), "inbox");
+  chmodSync(dir, 0o000);
+  // t.after hooks run in registration order and the world's cleanup was registered first, so the
+  // permission is restored in a finally, before any hook, or a failure would leak the temp dir.
+  try {
+    assert.doesNotThrow(() => p.poll(), "the watcher's poll tick must not throw");
+  } finally {
+    chmodSync(dir, 0o700);
+  }
+  expectOk(await alice.svc.message({ peer: BOB, message: "two" }));
+  p.poll();
+  assert.deepEqual(texts(bob), ["one", "two"], "nothing lost or doubled across the outage");
+});
 
 // -- concurrent senders -------------------------------------------------------------------------
 

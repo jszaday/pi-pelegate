@@ -130,7 +130,11 @@ test("peer GC: negative control, a dead inbox newer than deadBefore is kept", (t
 test("peer GC: a missing peers root is an empty report", (t) => {
   const ws = workspace(t);
   assert.deepEqual(
-    ws.collector.collect({ liveSessionIds: new Set(), olderThan: 0, deadBefore: 0 }),
+    ws.collector.collect({
+      liveSessionIds: new Set(),
+      olderThan: 0,
+      deadBefore: 0,
+    }),
     { removedInboxes: [], removedMessages: 0, issues: [] },
   );
 });

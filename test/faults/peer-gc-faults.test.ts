@@ -147,21 +147,17 @@ test("a sender clock ahead of the receiver: its processed message waits until th
   // throwaway copy with trimLive made a no-op); the middle sweep is the control for the last one.
 });
 
-test(
-  "a processed message dated absurdly far in the future is eventually reclaimed",
-  {
-    todo: "TODO(faults-peer-gc-future-created): P3. trimLive compares the sender-supplied createdAt to the cutoff, so a processed record with createdAt at the schema maximum is never collected and a bad sender clock leaks storage in the receiver's inbox forever",
-  },
-  async (t) => {
-    const p = peerWorld(t);
-    const alice = await p.session(ALICE, "alice");
-    await alice.svc.start();
-    fill(p, ALICE, 1, 1, Number.MAX_SAFE_INTEGER);
-    p.clock.skew = 50 * YEAR;
-    expectOk(await alice.svc.collectGarbage());
-    assert.deepEqual(remaining(p, ALICE), []);
-  },
-);
+test("a processed message dated absurdly far in the future is eventually reclaimed", async (t) => {
+  // Negative control: the +1 day sender above stays within peers.futureTimestampToleranceMs and is
+  // kept; only a createdAt past the tolerance is ignored.
+  const p = peerWorld(t);
+  const alice = await p.session(ALICE, "alice");
+  await alice.svc.start();
+  fill(p, ALICE, 1, 1, Number.MAX_SAFE_INTEGER);
+  p.clock.skew = 50 * YEAR;
+  expectOk(await alice.svc.collectGarbage());
+  assert.deepEqual(remaining(p, ALICE), []);
+});
 
 test("a dead inbox with an mtime slightly in the future is kept, then collected once the clock passes it plus the grace", async (t) => {
   // Source: filesystem mtime from a machine clock that was ahead (shared home, restored backup).
@@ -176,21 +172,27 @@ test("a dead inbox with an mtime slightly in the future is kept, then collected 
   // Negative control: the second sweep, with the clock past the mtime, removes it.
 });
 
-test(
-  "a dead inbox with an mtime decades in the future is eventually reclaimed",
-  {
-    todo: "TODO(faults-peer-gc-future-mtime): P3. #removeDead keeps an inbox while its newest mtime is >= deadBefore with no upper bound against now, so one mtime set far ahead (clock skew when it was written, a restored backup) pins the dead inbox until that date; clamp an mtime beyond now to now",
-  },
-  async (t) => {
-    const p = peerWorld(t);
-    const alice = await p.session(ALICE, "alice");
-    await alice.svc.start();
-    const inbox = deadInbox(p, DEAD, 0);
-    for (const path of [join(inbox, "inbox"), inbox]) setMtime(path, Date.now() + 30 * YEAR);
-    p.clock.skew = 2 * p.settings.peers.deadInboxGraceMs;
-    assert.deepEqual(expectOk(await alice.svc.collectGarbage()).removedInboxes, [DEAD]);
-  },
-);
+test("a dead inbox with an mtime decades in the future is eventually reclaimed", async (t) => {
+  const p = peerWorld(t);
+  const alice = await p.session(ALICE, "alice");
+  await alice.svc.start();
+  const inbox = deadInbox(p, DEAD, 0);
+  for (const path of [join(inbox, "inbox"), inbox]) setMtime(path, Date.now() + 30 * YEAR);
+  p.clock.skew = 2 * p.settings.peers.deadInboxGraceMs;
+  assert.deepEqual(expectOk(await alice.svc.collectGarbage()).removedInboxes, [DEAD]);
+  // Negative control: the slightly-future test above keeps its inbox; and a far-future directory
+  // mtime does not hide a genuinely recent write, which still protects the inbox.
+});
+
+test("a dead inbox with a far-future directory mtime but a recent write is still protected by the grace", async (t) => {
+  const p = peerWorld(t);
+  const alice = await p.session(ALICE, "alice");
+  await alice.svc.start();
+  const inbox = deadInbox(p, DEAD, 0);
+  setMtime(inbox, Date.now() + 30 * YEAR);
+  assert.deepEqual(expectOk(await alice.svc.collectGarbage()).removedInboxes, []);
+  assert.ok(existsSync(inbox));
+});
 
 // -- liveness: never reclaim a live peer ------------------------------------------------------
 
@@ -465,27 +467,23 @@ test(
   },
 );
 
-test(
-  "a peer whose labels were cleared behind its back is listed again at the next sweep",
-  {
-    todo: "TODO(faults-peer-label-lost): P3 SUSPECTED. #sweep re-labels only while run.labelled is false; after a user `hc label` clears the peer labels (the test does exactly that) they are not re-applied by the next sweep, so the peer is not listed. Not checked: whether an hc core restart clears labels, and the inbox then becoming collectable",
-  },
-  async (t) => {
-    const p = peerWorld(t);
-    const alice = await p.session(ALICE, "alice");
-    const bob = await p.session(BOB, "bob");
-    await alice.svc.start();
-    await bob.svc.start();
-    // An empty value removes a label key (port contract, fake-hc and the real client alike).
-    await p.w.hc.label(bob.terminal!, {
-      [LABEL_PEER]: "",
-      [LABEL_PEER_NAME]: "",
-      [LABEL_PEER_CWD]: "",
-    });
-    await p.w.clock.advanceAsync(p.settings.mailbox.gcIntervalMs);
-    assert.deepEqual(
-      expectOk(await alice.svc.list()).peers.map((x) => x.sessionId),
-      [BOB],
-    );
-  },
-);
+test("a peer whose labels were cleared behind its back is listed again at the next sweep", async (t) => {
+  const p = peerWorld(t);
+  const alice = await p.session(ALICE, "alice");
+  const bob = await p.session(BOB, "bob");
+  await alice.svc.start();
+  await bob.svc.start();
+  // An empty value removes a label key (port contract, fake-hc and the real client alike).
+  await p.w.hc.label(bob.terminal!, {
+    [LABEL_PEER]: "",
+    [LABEL_PEER_NAME]: "",
+    [LABEL_PEER_CWD]: "",
+  });
+  // Negative control: before the sweep the cleared peer is not listed.
+  assert.deepEqual(expectOk(await alice.svc.list()).peers, []);
+  await p.w.clock.advanceAsync(p.settings.mailbox.gcIntervalMs);
+  assert.deepEqual(
+    expectOk(await alice.svc.list()).peers.map((x) => x.sessionId),
+    [BOB],
+  );
+});

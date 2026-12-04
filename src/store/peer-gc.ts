@@ -12,6 +12,10 @@
 //   decides), and an entry whose realpath leaves the peers root is refused.
 // - Removal goes through `MailboxStore.remove`/`delete`, which re-check that the path sits directly
 //   under the peers root and is not a link, so the check is made twice, right before acting.
+// - A timestamp more than `peers.futureTimestampToleranceMs` ahead of the wall clock (a sender's createdAt,
+//   an mtime from a broken clock or a restored backup) is ignored: a processed message with such a
+//   createdAt counts as old, and such an mtime does not count as a recent write. Without this one
+//   bad clock pins the message or the dead inbox forever.
 // - The dead-inbox grace uses the newest mtime of the inbox and its record directory, so a message
 //   written to a peer that is still starting (not yet labelled) is not removed under it.
 
@@ -46,6 +50,11 @@ export interface FilePeerInboxCollectorOptions {
   dataRoot: string;
   store: MailboxStore;
   settings: () => Settings;
+  /**
+   * Wall-clock epoch ms, the clock file mtimes and sender timestamps are compared against (not the
+   * injected policy clock, which a test or a skew may move). Default: `Date.now`.
+   */
+  wallClock?: () => number;
 }
 
 const describe = (error: unknown): string =>
@@ -98,8 +107,8 @@ export class FilePeerInboxCollector {
           );
           continue;
         }
-        if (input.liveSessionIds.has(name)) this.#trimLive(name, input.olderThan, report, issue);
-        else this.#removeDead(name, path, input.deadBefore, report);
+        if (input.liveSessionIds.has(name)) this.#trimLive(name, input, report, issue);
+        else this.#removeDead(name, path, input, report);
       } catch (error) {
         if (!isNotFound(error))
           issue(
@@ -142,9 +151,15 @@ export class FilePeerInboxCollector {
     return root;
   }
 
+  /** The newest timestamp (epoch ms) still trusted: the wall clock plus the future tolerance. */
+  #latest(): number {
+    const now = (this.#o.wallClock ?? Date.now)();
+    return now + this.#o.settings().peers.futureTimestampToleranceMs;
+  }
+
   #trimLive(
     sessionId: string,
-    olderThan: number,
+    input: PeerGcInput,
     report: PeerGcReport,
     issue: (message: string) => void,
   ): void {
@@ -159,27 +174,30 @@ export class FilePeerInboxCollector {
       );
       return;
     }
+    const latest = this.#latest();
     for (const { record } of records) {
-      if (record.createdAt >= olderThan) continue;
+      if (record.createdAt >= input.olderThan && record.createdAt <= latest) continue;
       if (!store.isProcessed(inbox, "peer", record.id)) continue;
       store.delete(inbox, peerMessage.name, record.id);
       report.removedMessages += 1;
     }
   }
 
-  #removeDead(sessionId: string, path: string, deadBefore: number, report: PeerGcReport): void {
-    if (newestMtime([path, join(path, peerMessage.storage.directory)]) >= deadBefore) return;
+  #removeDead(sessionId: string, path: string, input: PeerGcInput, report: PeerGcReport): void {
+    const newest = newestMtime([path, join(path, peerMessage.storage.directory)], this.#latest());
+    if (newest >= input.deadBefore) return;
     this.#o.store.remove(this.#o.store.peerInbox(sessionId));
     report.removedInboxes.push(sessionId);
   }
 }
 
-/** Newest mtime (epoch ms) of the existing paths, read without following links. */
-function newestMtime(paths: readonly string[]): number {
+/** Newest mtime (epoch ms) of the existing paths at or before `latest`, read without following links. */
+function newestMtime(paths: readonly string[], latest: number): number {
   let newest = 0;
   for (const path of paths) {
     try {
-      newest = Math.max(newest, lstatSync(path).mtimeMs);
+      const mtime = lstatSync(path).mtimeMs;
+      if (mtime <= latest) newest = Math.max(newest, mtime);
     } catch (error) {
       if (!isNotFound(error)) throw error;
     }

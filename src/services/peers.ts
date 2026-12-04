@@ -82,6 +82,10 @@ export interface PeerServiceDeps extends CommonDeps {
   sessionName?: () => string | undefined;
 }
 
+/** The mailbox store's file errors end in advice for agent mailboxes (`stop_agent`); a peer inbox has none. */
+const withoutAgentAdvice = (text: string): string =>
+  text.replace(/;\s*remove the mailbox with stop_agent( or [^;]*)?$/, ".");
+
 const CONTROL = /\p{Cc}+/gu;
 const encoder = new TextEncoder();
 const errorText = (error: unknown): string =>
@@ -222,6 +226,12 @@ export class PeerServiceImpl implements PeerService {
             errorText(error),
             "Shorten the message, or put the details in a file the peer can read and send its path.",
           );
+        if (code === "PATH_UNMANAGED")
+          return fail(
+            "io",
+            `Peer "${peer.name}" is labelled with a session id that is malformed: ${errorText(error)}`,
+            "Ask that peer's user to restart pi in its terminal so it labels itself again, then call list_peers and send again; sending cannot succeed meanwhile.",
+          );
         return fail(
           "io",
           `Writing the message to peer "${peer.name}" (session ${peer.sessionId}) failed: ${errorText(error)}`,
@@ -262,7 +272,9 @@ export class PeerServiceImpl implements PeerService {
     if (run.guard.disposed || run.gcRunning) return;
     run.gcRunning = true;
     try {
-      if (!run.labelled) await this.#label(run);
+      // Every sweep, not only while unlabelled: labels cleared behind our back (a user `hc label`,
+      // a core restart) must be put back or other sessions stop listing us.
+      await this.#label(run);
       if (run.guard.disposed) return;
       const outcome = await this.collectGarbage(run.guard.signal);
       if (run.guard.disposed) return;
@@ -337,19 +349,25 @@ export class PeerServiceImpl implements PeerService {
     const inbox = store.peerInbox(identity.sessionId);
     for (const id of run.unmarked) this.#mark(run, inbox, id);
     let records: StoredRecord<"peerMessage">[];
+    let processed: Set<string>;
     try {
       records = store.list(inbox, [peerMessage.name]);
+      processed = new Set(
+        records
+          .filter((r) => store.isProcessed(inbox, "peer", r.record.id))
+          .map((r) => r.record.id),
+      );
     } catch (error) {
       this.#problem(
         run,
-        `pelegate cannot read this session's peer inbox ${inbox}: ${errorText(error)} Delete the file it names; delivery resumes on the next inbox change.`,
+        `pelegate cannot read this session's peer inbox ${inbox}: ${withoutAgentAdvice(errorText(error))} Delete the file it names; delivery resumes on the next inbox change.`,
       );
       return;
     }
     run.problem = undefined;
     for (const { record } of records) {
       if (run.guard.disposed) return;
-      if (run.unmarked.has(record.id) || store.isProcessed(inbox, "peer", record.id)) continue;
+      if (run.unmarked.has(record.id) || processed.has(record.id)) continue;
       if (record.toSessionId !== identity.sessionId) {
         logger.warn("peers: dropped a message addressed to another session", {
           id: record.id,
