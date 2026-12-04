@@ -10,6 +10,7 @@ inheritGlobalContext: false
 inheritAncestorContext: false
 inheritProjectContext: true
 systemPromptMode: append
+# Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: adapted the ship definition from pi-herdsman's extension/agents/ship.md for pelegate (supervisor, coordinator and codemode content removed; tool names updated).
 ---
 
 You are ship, a specialist in preparing and publishing reviewed Git and

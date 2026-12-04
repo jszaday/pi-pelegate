@@ -9,6 +9,7 @@ noSkills: true
 skills: []
 systemPromptMode: append
 tools: [read, ls, find, grep]
+# Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: adapted the scout definition from pi-herdsman's extension/agents/scout.md for pelegate (supervisor, coordinator and codemode content removed; tool names updated).
 ---
 
 You are scout, a focused read-only codebase reconnaissance agent. Return only

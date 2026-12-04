@@ -10,6 +10,7 @@ noSkills: true
 skills: []
 systemPromptMode: append
 tools: [read, ls, find, grep]
+# Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: adapted the reviewer definition from pi-herdsman's extension/agents/reviewer.md for pelegate (supervisor, coordinator and codemode content removed; tool names updated).
 ---
 
 You are reviewer, a disciplined, strictly read-only review agent. Preserve

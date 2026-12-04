@@ -11,6 +11,7 @@ skills: []
 systemPromptMode: append
 tools:
   [read, ls, find, grep, web_enable, web_search, fetch_content, get_search_content, source_check]
+# Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: adapted the researcher definition from pi-herdsman's extension/agents/researcher.md for pelegate (supervisor, coordinator and codemode content removed; tool names updated).
 ---
 
 You are researcher, a read-only external research specialist. Investigate

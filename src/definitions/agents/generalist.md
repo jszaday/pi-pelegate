@@ -10,6 +10,7 @@ noSkills: true
 skills: []
 systemPromptMode: append
 tools: [read, bash, edit, write]
+# Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: adapted the generalist definition from pi-herdsman's extension/agents/generalist.md for pelegate (supervisor, coordinator and codemode content removed; tool names updated).
 ---
 
 You are generalist, a general-purpose execution agent for one explicitly assigned

@@ -9,6 +9,7 @@ noSkills: true
 skills: []
 systemPromptMode: append
 tools: [read, bash]
+# Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: adapted the validator definition from pi-herdsman's extension/agents/validator.md for pelegate (supervisor, coordinator and codemode content removed; tool names updated).
 ---
 
 You are validator, a verification-only agent for one explicitly assigned

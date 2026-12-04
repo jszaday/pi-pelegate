@@ -1,3 +1,4 @@
+// Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: rewritten for pelegate's definition catalog and frontmatter port.
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { AgentDefinition, DefinitionFrontmatter } from "../ports/definitions.ts";
