@@ -12,10 +12,12 @@
 // - `alert` is not part of the conversation and passes straight through, immediately.
 // - A throw from the wrapped notifier at flush keeps the notices queued and retries after
 //   `mailbox.deliveryRetryMs`, up to `mailbox.deliveryMaxAttempts` timed retries; then the owner is
-//   alerted, and the next `deliver` or `stop` tries again. Because `deliver` returns before the
-//   flush, the owner watcher marks a record processed while its notice is still in memory; a
-//   crash inside one window loses it (TODO(notice-receipt): P2; it also covers a retry-exhausted queue and the PiNotifier dialog hold, which can last dialogDeferMaxMs; closing this needs a delivery
-//   receipt in the Notifier port).
+//   alerted, and the next `deliver` or `stop` tries again.
+// - Delivery receipts: `deliver(notice, onDelivered)` keeps each notice's receipt with it and calls
+//   them all, in arrival order, only when the merged message's inner delivery gave its own receipt
+//   (pi accepted it). So the owner watcher, which marks a record processed on receipt, leaves the
+//   records of a notice still in the buffer (window, retry queue) unprocessed, and a crash or
+//   shutdown that drops the buffer has them delivered again after a restart (at-least-once).
 // - `stop` flushes what is queued into the wrapped notifier, then ends the timers; stop it BEFORE
 //   disposing the PiNotifier (root order: services and this notifier stop, then PiNotifier.dispose).
 //   After `stop`, notices pass straight
@@ -44,6 +46,11 @@ export interface CoalescingNotifierDeps {
   settings: () => Pick<Settings, "mailbox">;
 }
 
+interface Queued {
+  notice: OwnerNotice;
+  onDelivered?: () => void;
+}
+
 /** Merges notices in arrival order into one. A single notice is returned unchanged. */
 export function mergeNotices(notices: readonly OwnerNotice[]): OwnerNotice {
   if (notices.length === 1) return notices[0]!;
@@ -69,7 +76,7 @@ export function mergeNotices(notices: readonly OwnerNotice[]): OwnerNotice {
 export class CoalescingNotifier implements Notifier, Lifecycle {
   readonly #deps: CoalescingNotifierDeps;
   #guard: LifecycleGuard;
-  #pending: OwnerNotice[] = [];
+  #pending: Queued[] = [];
   #timer?: { cancel(): void };
   #attempts = 0;
 
@@ -90,7 +97,7 @@ export class CoalescingNotifier implements Notifier, Lifecycle {
       this.#flush();
     } catch (error) {
       // Dropped, not kept: a stopped notifier holds nothing, so pending() is 0 and no settle waits.
-      const text = `pelegate could not deliver ${this.#pending.length} queued owner notice(s) while shutting down: ${errorText(error)} They are lost when pi exits; list_agents shows each agent's last state and read_evidence reads its results.`;
+      const text = `pelegate could not deliver ${this.#pending.length} queued owner notice(s) while shutting down: ${errorText(error)} Their records stay unprocessed and are delivered when pi restarts; meanwhile list_agents shows each agent's last state and read_evidence reads its results.`;
       this.#pending = [];
       this.#attempts = 0;
       this.#deps.logger.error(text);
@@ -108,16 +115,16 @@ export class CoalescingNotifier implements Notifier, Lifecycle {
    * park the settle for good.
    */
   pending(): number {
-    return this.#pending.filter((n) => n.wake !== false).length;
+    return this.#pending.filter((q) => q.notice.wake !== false).length;
   }
 
-  deliver(notice: OwnerNotice): void {
+  deliver(notice: OwnerNotice, onDelivered?: () => void): void {
     const window = this.#deps.settings().mailbox.noticeCoalesceMs;
     if (window === 0 || this.#guard.disposed) {
       // Order is kept: what is queued goes first, and a throw reaches the caller.
       this.#timer?.cancel();
       this.#timer = undefined;
-      this.#pending.push(notice);
+      this.#pending.push({ notice, ...(onDelivered ? { onDelivered } : {}) });
       try {
         this.#flush();
       } catch (error) {
@@ -127,7 +134,7 @@ export class CoalescingNotifier implements Notifier, Lifecycle {
       }
       return;
     }
-    this.#pending.push(notice);
+    this.#pending.push({ notice, ...(onDelivered ? { onDelivered } : {}) });
     this.#timer ??= this.#guard.setTimeout(() => {
       this.#timer = undefined;
       this.#flushTimed();
@@ -141,9 +148,25 @@ export class CoalescingNotifier implements Notifier, Lifecycle {
   /** Throws when the wrapped notifier does; the notices stay queued. */
   #flush(): void {
     if (this.#pending.length === 0) return;
-    const merged = mergeNotices(this.#pending);
-    this.#deps.inner.deliver(merged);
-    this.#pending = [];
+    const queued = this.#pending;
+    const merged = mergeNotices(queued.map((q) => q.notice));
+    const receipts = queued.flatMap((q) => (q.onDelivered ? [q.onDelivered] : []));
+    // A receipt may fire inside `inner.deliver` and re-enter `deliver`, so drop only what was sent.
+    let delivered = false;
+    this.#deps.inner.deliver(merged, () => {
+      if (delivered) return;
+      delivered = true;
+      for (const receipt of receipts) {
+        try {
+          receipt();
+        } catch (error) {
+          this.#deps.logger.error("coalescing notifier: a delivery receipt handler threw", {
+            error: errorText(error),
+          });
+        }
+      }
+    });
+    this.#pending = this.#pending.slice(queued.length);
     this.#attempts = 0;
   }
 
@@ -165,7 +188,7 @@ export class CoalescingNotifier implements Notifier, Lifecycle {
         }, deliveryRetryMs);
       } else if (this.#attempts === deliveryMaxAttempts) {
         this.#deps.inner.alert(
-          `pelegate could not deliver ${this.#pending.length} owner notice(s) after ${this.#attempts} tries: ${errorText(error)} They are held in memory only: they are tried again with the next notice and are lost if pi restarts first, so run list_agents and read_evidence to see what the agents reported.`,
+          `pelegate could not deliver ${this.#pending.length} owner notice(s) after ${this.#attempts} tries: ${errorText(error)} They are held in memory and tried again with the next notice; their records stay unprocessed, so they are delivered again if pi restarts first. Run list_agents and read_evidence to see what the agents reported meanwhile.`,
           "error",
         );
       }

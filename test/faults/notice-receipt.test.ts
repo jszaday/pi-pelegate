@@ -1,0 +1,178 @@
+// Fault injection for owner-notice delivery receipts: a record is marked processed only once pi has
+// its notice. Real OwnerWatcher, CoalescingNotifier and PiNotifier over a fake pi; the "crash" is
+// dropping the buffers without a flush, and the "restart" is a fresh watcher and notifiers on the
+// same store.
+
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { PiNotifier, type PiNotifierHost } from "../../src/adapters/pi-notifier.ts";
+import { CoalescingNotifier } from "../../src/services/owner-notices.ts";
+import { OwnerWatcher } from "../../src/services/owner-watcher.ts";
+import { addAgent, pollWatchers, writeResult } from "../support/messaging-world.ts";
+import { serviceWorld, type ServiceWorld } from "../support/service-harness.ts";
+
+type After = { after(fn: () => unknown): void };
+type Handler = (event: unknown, ctx: ExtensionContext) => void;
+
+/** A fake pi that keeps what it was sent and its event handlers. */
+class FakePi {
+  readonly sent: string[] = [];
+  readonly handlers = new Map<string, Set<Handler>>();
+  sendMessage = (message: { content: unknown }): void => {
+    this.sent.push(String(message.content));
+  };
+  on = (event: string, handler: Handler): (() => void) => {
+    const set = this.handlers.get(event) ?? new Set();
+    this.handlers.set(event, set);
+    set.add(handler);
+    return () => set.delete(handler);
+  };
+  emit(event: string): void {
+    const ctx = {
+      isIdle: () => true,
+      ui: { notify: () => undefined },
+    } as unknown as ExtensionContext;
+    for (const handler of this.handlers.get(event) ?? []) handler({ type: event }, ctx);
+  }
+}
+
+/** One pi process: fake pi, PiNotifier, CoalescingNotifier and an OwnerWatcher on `w`'s store. */
+async function ownerProcess(t: After, w: ServiceWorld, coalesce: boolean) {
+  const pi = new FakePi();
+  const settings = coalesce
+    ? w.settings
+    : { ...w.settings, mailbox: { ...w.settings.mailbox, noticeCoalesceMs: 0 } };
+  const piNotifier = new PiNotifier({
+    pi: pi as unknown as PiNotifierHost,
+    clock: w.clock,
+    logger: w.logger,
+    settings: () => settings,
+  });
+  const detach = piNotifier.attach();
+  t.after(detach);
+  pi.emit("session_start");
+  const coalescer = new CoalescingNotifier({
+    inner: piNotifier,
+    clock: w.clock,
+    logger: w.logger,
+    settings: () => settings,
+  });
+  const watcher = new OwnerWatcher({
+    ...w.deps,
+    settings,
+    store: w.store,
+    notifier: coalescer,
+  });
+  await watcher.start();
+  t.after(() => watcher.stop());
+  return { pi, piNotifier, coalescer, watcher };
+}
+
+const world = (t: After): ServiceWorld => {
+  const w = serviceWorld();
+  t.after(w.cleanup);
+  return w;
+};
+
+test("pi exits while a notice is held for a dialog: the record stays unprocessed and a fresh watcher redelivers it", async (t) => {
+  const w = world(t);
+  const agent = addAgent(w, "worker");
+  const stored = writeResult(w, agent, { text: "held behind a dialog" });
+  const dying = await ownerProcess(t, w, false);
+  dying.pi.emit("ui_prompt_start");
+  // The dialog opened after the watcher's first pass, so deliver again through a new record.
+  const second = writeResult(w, agent, {
+    text: "arrives during the dialog",
+    requestId: w.ids.uuid(),
+  });
+  pollWatchers(w);
+  assert.equal(dying.pi.sent.length, 1, "the first notice reached pi before the dialog opened");
+  assert.equal(w.store.isProcessed(agent.mailbox, "owner", stored.record.id), true);
+  assert.equal(
+    w.store.isProcessed(agent.mailbox, "owner", second.record.id),
+    false,
+    "held for the dialog: pi does not have it, so it is not processed",
+  );
+  await dying.watcher.stop();
+  await dying.coalescer.stop();
+  dying.piNotifier.dispose(); // pi exits with the dialog still open
+  assert.equal(w.store.isProcessed(agent.mailbox, "owner", second.record.id), false);
+
+  const fresh = await ownerProcess(t, w, false);
+  assert.equal(fresh.pi.sent.length, 1, "redelivered to the restarted pi");
+  assert.match(fresh.pi.sent[0]!, /arrives during the dialog/);
+  assert.equal(w.store.isProcessed(agent.mailbox, "owner", second.record.id), true);
+});
+
+test("a dialog that closes marks the held record once pi has it", async (t) => {
+  const w = world(t);
+  const agent = addAgent(w, "worker");
+  const proc = await ownerProcess(t, w, false);
+  proc.pi.emit("ui_prompt_start");
+  const stored = writeResult(w, agent, { text: "during the dialog" });
+  pollWatchers(w);
+  assert.equal(proc.pi.sent.length, 0);
+  assert.equal(w.store.isProcessed(agent.mailbox, "owner", stored.record.id), false);
+  proc.pi.emit("ui_prompt_end");
+  assert.equal(proc.pi.sent.length, 1);
+  assert.equal(w.store.isProcessed(agent.mailbox, "owner", stored.record.id), true);
+});
+
+test("a crash inside the coalescing window leaves the records unprocessed and a fresh watcher redelivers them", async (t) => {
+  const w = world(t);
+  const agent = addAgent(w, "worker");
+  const one = writeResult(w, agent, { text: "first", requestId: w.ids.uuid() });
+  const two = writeResult(w, agent, { text: "second", requestId: w.ids.uuid() });
+  const dying = await ownerProcess(t, w, true);
+  assert.equal(dying.pi.sent.length, 0, "buffered in the window");
+  assert.equal(dying.coalescer.pending(), 2);
+  assert.equal(w.store.isProcessed(agent.mailbox, "owner", one.record.id), false);
+  assert.equal(w.store.isProcessed(agent.mailbox, "owner", two.record.id), false);
+  // Crash: no stop, no flush; the window never closes for this process.
+  await dying.watcher.stop();
+
+  const fresh = await ownerProcess(t, w, true);
+  w.clock.advance(w.settings.mailbox.noticeCoalesceMs);
+  assert.equal(fresh.pi.sent.length, 1, "one merged message with both records");
+  assert.match(fresh.pi.sent[0]!, /first/);
+  assert.match(fresh.pi.sent[0]!, /second/);
+  assert.equal(w.store.isProcessed(agent.mailbox, "owner", one.record.id), true);
+  assert.equal(w.store.isProcessed(agent.mailbox, "owner", two.record.id), true);
+});
+
+test("disposing the pi notifier inside the window leaves the records unprocessed", async (t) => {
+  const w = world(t);
+  const agent = addAgent(w, "worker");
+  const stored = writeResult(w, agent, { text: "buffered" });
+  const proc = await ownerProcess(t, w, true);
+  proc.piNotifier.dispose(); // out of the documented order: the coalescer's flush now throws
+  await proc.coalescer.stop();
+  assert.equal(proc.pi.sent.length, 0);
+  assert.equal(w.store.isProcessed(agent.mailbox, "owner", stored.record.id), false);
+});
+
+test("the happy path marks after the window closes and pi accepted the merged message", async (t) => {
+  const w = world(t);
+  const agent = addAgent(w, "worker");
+  const stored = writeResult(w, agent, { text: "normal" });
+  const proc = await ownerProcess(t, w, true);
+  assert.equal(w.store.isProcessed(agent.mailbox, "owner", stored.record.id), false);
+  w.clock.advance(w.settings.mailbox.noticeCoalesceMs);
+  assert.equal(proc.pi.sent.length, 1);
+  assert.equal(w.store.isProcessed(agent.mailbox, "owner", stored.record.id), true);
+  pollWatchers(w);
+  assert.equal(proc.pi.sent.length, 1, "delivered once");
+});
+
+test("a clean shutdown (watcher stop, coalescer stop, then dispose) still marks the buffered records", async (t) => {
+  const w = world(t);
+  const agent = addAgent(w, "worker");
+  const stored = writeResult(w, agent, { text: "buffered at shutdown" });
+  const proc = await ownerProcess(t, w, true);
+  await proc.watcher.stop();
+  await proc.coalescer.stop();
+  proc.piNotifier.dispose();
+  assert.equal(proc.pi.sent.length, 1);
+  assert.equal(w.store.isProcessed(agent.mailbox, "owner", stored.record.id), true);
+});

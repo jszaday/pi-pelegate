@@ -8,6 +8,7 @@ import { ENVELOPE_NOTICE } from "./shared/envelope.ts";
 import {
   childIdentity,
   OWNER_SESSION_ID,
+  RecordingNotifier,
   ownerIdentity,
   serviceWorld,
   type ServiceWorld,
@@ -563,4 +564,132 @@ test("a delivery lock that throws once is retried on the timer without a new mai
   assert.equal(tries, 6, "one attempt per retry delay, no spin");
   assert.equal(w2.notifier.alerts.filter((a) => /delivery lock/.test(a.text)).length, 1);
   assert.equal(w2.notifier.delivered.filter((n) => n.kind === "result").length, 0);
+});
+
+const processed = (w: ServiceWorld, mailbox: string, stored: { record: { id: string } }) =>
+  w.store.isProcessed(mailbox, "owner", stored.record.id);
+
+test("receipt: a record is marked processed on the notifier's receipt, not when deliver returns", async (t) => {
+  const w = world(t);
+  const agent = addAgent(w, "worker");
+  const stored = writeResult(w, agent, { text: "held for a dialog" });
+  w.notifier.holdReceipts = true;
+  await started(t, w);
+  assert.equal(w.notifier.delivered.length, 1);
+  assert.equal(processed(w, agent.mailbox, stored), false, "pi has no receipt yet");
+  pollWatchers(w);
+  assert.equal(w.notifier.delivered.length, 1, "a pending receipt is not delivered twice");
+  w.notifier.releaseReceipts();
+  assert.equal(processed(w, agent.mailbox, stored), true);
+  pollWatchers(w);
+  assert.equal(w.notifier.delivered.length, 1);
+});
+
+test("receipt: an unreceipted record is delivered again by a fresh watcher after a restart", async (t) => {
+  const w = world(t);
+  const agent = addAgent(w, "worker");
+  const stored = writeResult(w, agent, { text: "never reached pi" });
+  w.notifier.holdReceipts = true;
+  const first = await started(t, w);
+  await first.stop();
+  assert.equal(processed(w, agent.mailbox, stored), false);
+  w.notifier.holdReceipts = false;
+  await started(t, w);
+  assert.equal(w.notifier.delivered.length, 2, "the same record is delivered again");
+  assert.equal(w.notifier.delivered[0]!.content, w.notifier.delivered[1]!.content);
+  assert.equal(processed(w, agent.mailbox, stored), true);
+});
+
+test("receipt: marks land in sequence order even when receipts arrive out of order", async (t) => {
+  const w = world(t);
+  const agent = addAgent(w, "worker");
+  const first = writeResult(w, agent, { text: "first", requestId: w.ids.uuid() });
+  const second = writeOwnerMessage(w, agent, { text: "second note" });
+  w.notifier.holdReceipts = true;
+  await started(t, w);
+  assert.equal(w.notifier.heldReceipts.length, 2);
+  w.notifier.heldReceipts[1]!();
+  assert.equal(processed(w, agent.mailbox, second), false, "waits for the earlier result");
+  assert.equal(processed(w, agent.mailbox, first), false);
+  w.notifier.heldReceipts[0]!();
+  assert.equal(processed(w, agent.mailbox, first), true);
+  assert.equal(processed(w, agent.mailbox, second), true);
+});
+
+test("receipt: a stale ask behind an unreceipted result is not marked before it", async (t) => {
+  const w = world(t);
+  const agent = addAgent(w, "worker");
+  const result = writeResult(w, agent, { text: "pending", requestId: w.ids.uuid() });
+  const ask = writeAsk(w, agent, { question: "answered by the settled request" });
+  writeResult(w, agent, { text: "settles the ask", outcome: "interrupted" });
+  w.notifier.holdReceipts = true;
+  await started(t, w);
+  assert.equal(processed(w, agent.mailbox, ask), false, "the stale ask waits behind the result");
+  assert.equal(processed(w, agent.mailbox, result), false);
+  w.notifier.releaseReceipts();
+  assert.equal(processed(w, agent.mailbox, result), true);
+  assert.equal(processed(w, agent.mailbox, ask), true);
+});
+
+test("receipt: a receipt that arrives after stop still marks (the coalescer's shutdown flush)", async (t) => {
+  const w = world(t);
+  const agent = addAgent(w, "worker");
+  const stored = writeResult(w, agent);
+  w.notifier.holdReceipts = true;
+  const watcher = await started(t, w);
+  await watcher.stop();
+  w.notifier.releaseReceipts();
+  assert.equal(processed(w, agent.mailbox, stored), true);
+});
+
+test("receipt: the delivery lock is kept until the mark lands, so a second process cannot deliver the record", async (t) => {
+  const w = world(t);
+  const agent = addAgent(w, "worker");
+  const stored = writeResult(w, agent);
+  const held = new Set<string>();
+  const claimDelivery = (mailbox: string) => {
+    if (held.has(mailbox)) return undefined;
+    held.add(mailbox);
+    return () => void held.delete(mailbox);
+  };
+  const other = new RecordingNotifier();
+  w.notifier.holdReceipts = true;
+  const a = new OwnerWatcher({ ...w.deps, store: w.store, notifier: w.notifier, claimDelivery });
+  await a.start();
+  t.after(() => a.stop());
+  assert.equal(w.notifier.delivered.length, 1);
+  assert.deepEqual([...held], [agent.mailbox], "lock still held: the mark is pending");
+  const b = new OwnerWatcher({ ...w.deps, store: w.store, notifier: other, claimDelivery });
+  await b.start();
+  t.after(() => b.stop());
+  pollWatchers(w);
+  assert.equal(other.delivered.length, 0, "the second process waits for the first's mark");
+  w.notifier.releaseReceipts();
+  assert.equal(processed(w, agent.mailbox, stored), true);
+  assert.equal(held.size, 0, "released once the last mark landed");
+  pollWatchers(w);
+  assert.equal(other.delivered.length, 0, "and then it sees the mark and skips the record");
+});
+
+test("receipt: a rejected notice leaves no pending entry and holds no lock", async (t) => {
+  const w = world(t);
+  const agent = addAgent(w, "worker");
+  writeResult(w, agent);
+  const held = new Set<string>();
+  w.notifier.failDeliveryWith = new Error("pi rejected the message");
+  const watcher = new OwnerWatcher({
+    ...w.deps,
+    store: w.store,
+    notifier: w.notifier,
+    claimDelivery: (mailbox) => {
+      held.add(mailbox);
+      return () => void held.delete(mailbox);
+    },
+  });
+  await watcher.start();
+  t.after(() => watcher.stop());
+  assert.equal(held.size, 0);
+  w.notifier.failDeliveryWith = undefined;
+  w.clock.advance(w.settings.mailbox.deliveryRetryMs);
+  assert.equal(w.notifier.delivered.length, 1, "retried and delivered");
 });

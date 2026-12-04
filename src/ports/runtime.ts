@@ -158,8 +158,17 @@ export interface OwnerNotice {
  * session is streaming.
  */
 export interface Notifier {
-  /** Inject `notice` into the conversation. Throws only if pi rejects the message. */
-  deliver(notice: OwnerNotice): void;
+  /**
+   * Inject `notice` into the conversation. Throws only if pi rejects the message.
+   *
+   * `onDelivered` is the delivery receipt: called at most once, only after pi has accepted the
+   * message, which may be before `deliver` returns or much later (a notice held for an open dialog
+   * or a coalescing window). It is never called for a notice that is dropped, rejected or still
+   * held when the notifier shuts down. A caller that must not lose the notice (the owner watcher
+   * marking a mailbox record processed) waits for it; an implementer that has no later stage may
+   * call it before returning, and callers that pass no receipt are unaffected.
+   */
+  deliver(notice: OwnerNotice, onDelivered?: () => void): void;
   /** A user-visible toast that is not part of the conversation (settings issues, failed cleanup). */
   alert(text: string, level: "info" | "warning" | "error"): void;
 }

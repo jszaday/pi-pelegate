@@ -3,7 +3,11 @@
 //
 // Decisions:
 // - Delivery is at-least-once with dedupe by record id (amendments A9, R4). A record is marked
-//   processed (side "owner") only after `Notifier.deliver` returned. A throw leaves it unprocessed,
+//   processed (side "owner") only on the notifier's delivery receipt (`deliver(notice, onDelivered)`),
+//   i.e. once pi has the message, not when `deliver` returns: a notice held for a dialog or a
+//   coalescing window is still only in memory then. A crash, or a notifier that is shut down
+//   while holding it, leaves the record unprocessed and it is delivered again after a restart.
+//   A notifier passed here must call the receipt, or its records are never marked. A throw leaves it unprocessed,
 //   holds every later record of that mailbox (sequence order is kept), and retries on the next
 //   mailbox change or after `mailbox.deliveryRetryMs`, up to `mailbox.deliveryMaxAttempts` timed
 //   retries; then the owner is alerted and only a change or a restart retries again.
@@ -27,13 +31,20 @@
 //   The fix must quarantine a bad record out of to-owner rather than skip it in place, because
 //   retention (`#hasUnprocessedResult` in the store) assumes a later record is never marked
 //   while an earlier result is undelivered.
-// - After a Notifier that buffers (the CoalescingNotifier) returns, the notice is only in memory
-//   until its window closes; a crash inside that window loses it (see owner-notices.ts).
+// - Marks land in sequence order per mailbox: each delivered record joins that mailbox's queue and
+//   only the head of the queue is marked once it has its receipt, so a later receipt waits for the
+//   earlier ones. Retention (`#hasUnprocessedResult` in the store) relies on this: it assumes a
+//   later record is never marked while an earlier result is not. A stale ask joins the queue
+//   already received. Records in the queue count as processed for the delivery plan, so a record
+//   whose receipt is pending is not delivered twice in this process. A receipt that arrives after
+//   `stop` (the shutdown flush of the coalescer) still marks.
 // - A fenced child (its owner is stopping it, shared/reap.ts) delivers nothing; see #drainMailbox.
 // - Two pi processes may run on one owner session id. Deliver plus mark is done under
 //   `claimDelivery(mailbox)` (a cross-process lock supplied by the root) with the processed set read
-//   after the lock is taken, so the second process sees the first's mark and skips the record. A
-//   crash between deliver and mark still repeats the record (at-least-once). When the lock is held
+//   after the lock is taken, so the second process sees the first's mark and skips the record. The
+//   mark can now come after the pass ends, so the lock is kept while the mailbox's queue is not
+//   empty (reused by later passes) and released when its last mark lands, or at `stop`. A crash
+//   between deliver and mark still repeats the record (at-least-once). When the lock is held
 //   elsewhere the pass is retried after `mailbox.deliveryRetryMs`.
 
 import { correlate } from "../core/correlation.ts";
@@ -65,6 +76,12 @@ export interface OwnerWatcherDeps extends CommonDeps {
 const errorText = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
+/** A delivered record; `received` once the notifier gave its receipt. */
+interface Pending {
+  id: string;
+  received: boolean;
+}
+
 /** One started run of the watcher; a restart builds a new one, so stale callbacks stay dead. */
 class Run {
   readonly guard: LifecycleGuard;
@@ -81,8 +98,12 @@ class Run {
   readonly labels = new Map<MailboxId, string>();
   /** Failed delivery attempts per record id. */
   readonly attempts = new Map<string, number>();
-  /** Records delivered whose processed mark could not be saved yet: id -> mailbox. */
-  readonly unmarked = new Map<string, MailboxId>();
+  /** Per mailbox, delivered records in sequence order that are not marked processed yet. */
+  readonly queues = new Map<MailboxId, Pending[]>();
+  /** Delivery locks held across passes, released when a mailbox's queue empties or at stop. */
+  readonly claims = new Map<MailboxId, () => void>();
+  /** Mailboxes in the middle of a pass: their lock is released at the end of it, not before. */
+  readonly passing = new Set<MailboxId>();
   /** Open problem per mailbox, so a repeated failure is reported once. */
   readonly problems = new Map<MailboxId, string>();
   retry?: TimerHandle;
@@ -114,6 +135,9 @@ export class OwnerWatcher implements Lifecycle {
     run.guard.own(() => {
       for (const unsubscribe of run.subscriptions.values()) unsubscribe();
       run.subscriptions.clear();
+      // Marks that still arrive after stop run without the lock; see the header.
+      for (const release of run.claims.values()) release();
+      run.claims.clear();
     });
     try {
       this.#sync(run);
@@ -147,6 +171,9 @@ export class OwnerWatcher implements Lifecycle {
       run.runIds.delete(mailbox);
       run.labels.delete(mailbox);
       run.problems.delete(mailbox);
+      run.queues.delete(mailbox);
+      run.claims.get(mailbox)?.();
+      run.claims.delete(mailbox);
     }
     for (const mailbox of live) {
       if (run.subscriptions.has(mailbox)) continue;
@@ -212,9 +239,10 @@ export class OwnerWatcher implements Lifecycle {
 
     // Held across the processed read, the deliveries and their marks, so a second process on this
     // session id waits for our marks instead of delivering the same records.
-    let release: (() => void) | undefined;
+    // A lock from an earlier pass still guards this mailbox while its marks are pending.
+    let release: (() => void) | undefined = run.claims.get(mailbox);
     try {
-      release = this.#deps.claimDelivery?.(mailbox);
+      release ??= this.#deps.claimDelivery?.(mailbox);
     } catch (error) {
       // The claimer's message names the lock and the action; retry on the timer (one report per
       // distinct message, one timer pending) so a lone final record is not stranded.
@@ -233,10 +261,13 @@ export class OwnerWatcher implements Lifecycle {
     }
     // Cleared only once the lock is taken, so a lock failure retried on the timer reports once.
     run.problems.delete(mailbox);
+    if (release) run.claims.set(mailbox, release);
+    run.passing.add(mailbox);
     try {
       this.#deliverRecords(run, mailbox, label, records);
     } finally {
-      release?.();
+      run.passing.delete(mailbox);
+      this.#releaseIfIdle(run, mailbox);
     }
   }
 
@@ -248,7 +279,7 @@ export class OwnerWatcher implements Lifecycle {
         .filter((r) => store.isProcessed(mailbox, "owner", r.record.id))
         .map((r) => r.record.id),
     );
-    for (const id of run.unmarked.keys()) processed.add(id);
+    for (const pending of run.queues.get(mailbox) ?? []) processed.add(pending.id);
     const plan = planDelivery(
       records,
       "owner",
@@ -263,7 +294,8 @@ export class OwnerWatcher implements Lifecycle {
       if (run.guard.disposed) return;
       const record = stored.record;
       if (record.kind === "ask" && this.#askIsStale(record, records, replies())) {
-        this.#mark(run, mailbox, record.id);
+        this.#enqueue(run, mailbox, record.id, true);
+        this.#flushMarks(run, mailbox);
         run.cursor.set(mailbox, stored.seq);
         continue;
       }
@@ -285,8 +317,18 @@ export class OwnerWatcher implements Lifecycle {
         );
         return;
       }
-      if (!this.#deliver(run, notice, record.id)) return;
-      this.#mark(run, mailbox, record.id);
+      const pending = this.#enqueue(run, mailbox, record.id, false);
+      if (
+        !this.#deliver(run, notice, record.id, () => {
+          pending.received = true;
+          this.#flushMarks(run, mailbox);
+        })
+      ) {
+        // Rejected: not delivered, so it is not waiting for a receipt either (it is the queue's tail).
+        const queue = run.queues.get(mailbox);
+        queue?.splice(queue.indexOf(pending), 1);
+        return;
+      }
       run.attempts.delete(record.id);
       run.cursor.set(mailbox, stored.seq);
     }
@@ -294,10 +336,10 @@ export class OwnerWatcher implements Lifecycle {
   }
 
   /** Returns false when the notifier threw; a retry is scheduled (bounded). */
-  #deliver(run: Run, notice: OwnerNotice, id: string): boolean {
+  #deliver(run: Run, notice: OwnerNotice, id: string, onDelivered: () => void): boolean {
     const { notifier, logger, settings } = this.#deps;
     try {
-      notifier.deliver(notice);
+      notifier.deliver(notice, onDelivered);
       return true;
     } catch (error) {
       const attempts = (run.attempts.get(id) ?? 0) + 1;
@@ -325,19 +367,43 @@ export class OwnerWatcher implements Lifecycle {
     }
   }
 
-  /** Persist the processed mark; when that fails remember it in memory and retry on the next pass. */
-  #mark(run: Run, mailbox: MailboxId, id: string): void {
-    try {
-      this.#deps.store.markProcessed(mailbox, "owner", id);
-      run.unmarked.delete(id);
-    } catch (error) {
-      run.unmarked.set(id, mailbox);
-      this.#deps.logger.error("owner watcher: could not save the processed mark", {
-        id,
-        error: errorText(error),
-      });
-      this.#scheduleRetry(run);
+  #enqueue(run: Run, mailbox: MailboxId, id: string, received: boolean): Pending {
+    const pending: Pending = { id, received };
+    const queue = run.queues.get(mailbox);
+    if (queue) queue.push(pending);
+    else run.queues.set(mailbox, [pending]);
+    return pending;
+  }
+
+  /**
+   * Mark the received records at the head of the mailbox's queue, in order. A failed save stops the
+   * flush and retries on the next pass, so a later record is never marked before an earlier one.
+   */
+  #flushMarks(run: Run, mailbox: MailboxId): void {
+    const queue = run.queues.get(mailbox);
+    if (!queue) return;
+    while (queue[0]?.received) {
+      try {
+        this.#deps.store.markProcessed(mailbox, "owner", queue[0].id);
+      } catch (error) {
+        this.#deps.logger.error("owner watcher: could not save the processed mark", {
+          id: queue[0].id,
+          error: errorText(error),
+        });
+        this.#scheduleRetry(run);
+        return;
+      }
+      queue.shift();
     }
+    if (queue.length === 0) run.queues.delete(mailbox);
+    this.#releaseIfIdle(run, mailbox);
+  }
+
+  /** Release the mailbox's delivery lock once nothing of it waits for a mark. */
+  #releaseIfIdle(run: Run, mailbox: MailboxId): void {
+    if (run.passing.has(mailbox) || (run.queues.get(mailbox)?.length ?? 0) > 0) return;
+    run.claims.get(mailbox)?.();
+    run.claims.delete(mailbox);
   }
 
   #scheduleRetry(run: Run): void {
@@ -349,9 +415,7 @@ export class OwnerWatcher implements Lifecycle {
   }
 
   #retryMarks(run: Run, mailbox: MailboxId): void {
-    for (const [id, owner] of run.unmarked) {
-      if (owner === mailbox) this.#mark(run, mailbox, id);
-    }
+    this.#flushMarks(run, mailbox);
   }
 
   #askIsStale(

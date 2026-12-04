@@ -82,9 +82,21 @@ export class RecordingNotifier implements Notifier {
   /** Set to make `deliver` throw, as pi does when it rejects a message. */
   failDeliveryWith?: Error;
 
-  deliver(notice: OwnerNotice): void {
+  /** Receipts held back by `holdReceipts`, fired by `releaseReceipts`. */
+  holdReceipts = false;
+  readonly heldReceipts: (() => void)[] = [];
+
+  deliver(notice: OwnerNotice, onDelivered?: () => void): void {
     if (this.failDeliveryWith) throw this.failDeliveryWith;
     this.delivered.push(notice);
+    if (!onDelivered) return;
+    if (this.holdReceipts) this.heldReceipts.push(onDelivered);
+    else onDelivered();
+  }
+
+  /** Fire every held receipt in order, as pi accepting held notices would. */
+  releaseReceipts(): void {
+    for (const receipt of this.heldReceipts.splice(0)) receipt();
   }
 
   alert(text: string, level: "info" | "warning" | "error"): void {

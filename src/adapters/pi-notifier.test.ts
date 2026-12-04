@@ -251,3 +251,84 @@ test("dispose flushes notices held for a dialog", (t) => {
     ["held at shutdown"],
   );
 });
+
+test("receipt: fires once pi accepted a direct notice, and not when pi rejects it", (t) => {
+  const { pi, notifier, ctx } = build(t);
+  pi.emit("session_start", ctx.asContext());
+  let receipts = 0;
+  notifier.deliver(notice(), () => receipts++);
+  assert.equal(receipts, 1);
+  pi.rejectWith = new Error("pi rejected the message");
+  assert.throws(() => notifier.deliver(notice(), () => receipts++), /pi rejected the message/);
+  assert.equal(receipts, 1, "a rejected notice gets no receipt");
+  pi.rejectWith = undefined;
+  notifier.deliver(notice());
+  assert.equal(pi.sent.length, 2, "a caller that passes no receipt is unaffected");
+});
+
+test("receipt: an asynchronous pi acceptance fires it late, an asynchronous rejection never", async (t) => {
+  const { pi, notifier, ctx } = build(t);
+  pi.emit("session_start", ctx.asContext());
+  let receipts = 0;
+  pi.asyncReject = new Error("late rejection");
+  notifier.deliver(notice(), () => receipts++);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(receipts, 0);
+  let accept = (): void => undefined;
+  pi.sendMessage = () => new Promise<void>((resolve) => (accept = resolve));
+  notifier.deliver(notice(), () => receipts++);
+  assert.equal(receipts, 0, "pi has not accepted it yet");
+  accept();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(receipts, 1);
+});
+
+test("receipt: a held notice gets its receipt only after the dialog closed and pi has it", (t) => {
+  const { pi, notifier, ctx } = build(t);
+  pi.emit("session_start", ctx.asContext());
+  pi.emit("ui_prompt_start", ctx.asContext());
+  const order: string[] = [];
+  notifier.deliver(notice({ content: "one" }), () => order.push("one"));
+  notifier.deliver(notice({ content: "two" }), () => order.push("two"));
+  assert.deepEqual(order, [], "held: pi does not have it, so no receipt (negative control)");
+  pi.emit("ui_prompt_end", ctx.asContext());
+  assert.deepEqual(order, ["one", "two"]);
+  assert.equal(pi.sent.length, 2);
+});
+
+test("receipt: a held notice that pi rejects on release gets none; the next one still does", (t) => {
+  const { pi, notifier, ctx } = build(t);
+  pi.emit("session_start", ctx.asContext());
+  pi.emit("ui_prompt_start", ctx.asContext());
+  const order: string[] = [];
+  notifier.deliver(notice({ content: "a" }), () => order.push("a"));
+  notifier.deliver(notice({ content: "b" }), () => order.push("b"));
+  const original = pi.sendMessage;
+  let calls = 0;
+  pi.sendMessage = (message, options) => {
+    if (calls++ === 0) throw new Error("rejected");
+    return original(message, options);
+  };
+  pi.emit("ui_prompt_end", ctx.asContext());
+  assert.deepEqual(order, ["b"]);
+});
+
+test("receipt: dispose with notices held sends them but gives no receipt, so their records are redelivered", (t) => {
+  const { pi, notifier, ctx } = build(t);
+  pi.emit("session_start", ctx.asContext());
+  pi.emit("ui_prompt_start", ctx.asContext());
+  let receipts = 0;
+  notifier.deliver(notice({ content: "held at shutdown" }), () => receipts++);
+  notifier.dispose();
+  assert.equal(pi.sent.length, 1, "best effort: pi may keep it");
+  assert.equal(receipts, 0, "pi is shutting down: not trusted as acceptance");
+});
+
+test("receipt: a receipt handler that throws is logged and does not fail the delivery", (t) => {
+  const { pi, notifier, ctx, logger } = build(t);
+  pi.emit("session_start", ctx.asContext());
+  notifier.deliver(notice(), () => {
+    throw new Error("mark failed");
+  });
+  assert.ok(logger.at("error").some((l) => /mark failed/.test(String(l.fields?.error))));
+});

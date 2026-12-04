@@ -17,8 +17,12 @@
 // (their flush needs this notifier) and only then calls the returned function (or `dispose`).
 // The adapter deliberately does not dispose itself on pi's `session_shutdown`: that would run
 // before the coalescer's flush and lose buffered notices already marked processed.
-// Known gap, TODO(notice-receipt) P2: notices held for an open dialog (up to dialogDeferMaxMs)
-// are marked processed before pi has them and are lost if pi exits meanwhile.
+// Delivery receipt: `deliver(notice, onDelivered)` calls `onDelivered` only once pi accepted the
+// message (`sendMessage` returned, or its promise resolved), so for a held notice that is after the
+// dialog closed. A notice that is rejected, or still held when `dispose` runs, gets no receipt: the
+// owner watcher then leaves its record unprocessed and it is delivered again after a restart
+// (at-least-once). `dispose` still sends what it holds, best effort, because pi may keep it, but
+// pi is shutting down so that send cannot be trusted and counts as no receipt.
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type {
@@ -50,7 +54,7 @@ export class PiNotifier implements Notifier {
   readonly #deps: PiNotifierDeps;
   #ctx?: ExtensionContext;
   #openDialogs = 0;
-  #held: OwnerNotice[] = [];
+  #held: { notice: OwnerNotice; onDelivered?: () => void }[] = [];
   #deferTimer?: TimerHandle;
   #unsubscribe: Unsubscribe[] = [];
   #disposed = false;
@@ -87,14 +91,14 @@ export class PiNotifier implements Notifier {
     return () => this.dispose();
   }
 
-  deliver(notice: OwnerNotice): void {
+  deliver(notice: OwnerNotice, onDelivered?: () => void): void {
     if (this.#disposed) {
       throw new Error(
         "The pi notifier was shut down with the session, so the notice was not delivered; it is tried again when the session restarts.",
       );
     }
     if (this.#openDialogs > 0 || this.#held.length > 0) {
-      this.#held.push(notice);
+      this.#held.push({ notice, ...(onDelivered ? { onDelivered } : {}) });
       this.#deferTimer ??= this.#deps.clock.setTimeout(() => {
         this.#deferTimer = undefined;
         this.#openDialogs = 0;
@@ -102,7 +106,7 @@ export class PiNotifier implements Notifier {
       }, this.#deps.settings().mailbox.dialogDeferMaxMs);
       return;
     }
-    this.#send(notice);
+    this.#send(notice, onDelivered);
   }
 
   alert(text: string, level: "info" | "warning" | "error"): void {
@@ -123,7 +127,7 @@ export class PiNotifier implements Notifier {
   /** Detach from pi and send what is still held. Idempotent. */
   dispose(): void {
     if (this.#disposed) return;
-    this.#releaseHeld();
+    this.#releaseHeld(false);
     this.#disposed = true;
     this.#deferTimer?.cancel();
     this.#deferTimer = undefined;
@@ -139,14 +143,15 @@ export class PiNotifier implements Notifier {
     this.#ctx = undefined;
   }
 
-  #releaseHeld(): void {
+  /** `receipts` false: send what is held but give no receipt (shutdown; see the header). */
+  #releaseHeld(receipts = true): void {
     this.#deferTimer?.cancel();
     this.#deferTimer = undefined;
     const held = this.#held;
     this.#held = [];
-    for (const notice of held) {
+    for (const { notice, onDelivered } of held) {
       try {
-        this.#send(notice);
+        this.#send(notice, receipts ? onDelivered : undefined);
       } catch (error) {
         this.#deps.logger.error("pi notifier: a held notice was rejected by pi", {
           error: errorText(error),
@@ -160,7 +165,7 @@ export class PiNotifier implements Notifier {
     }
   }
 
-  #send(notice: OwnerNotice): void {
+  #send(notice: OwnerNotice, onDelivered?: () => void): void {
     const wake = notice.wake !== false;
     const streaming = this.#streaming();
     const result: unknown = this.#deps.pi.sendMessage(
@@ -174,9 +179,26 @@ export class PiNotifier implements Notifier {
     );
     // pi's sendMessage is synchronous, but a host may return a promise; never leave it unhandled.
     if (result instanceof Promise) {
-      result.catch((error: unknown) =>
-        this.#deps.logger.error("pi notifier: pi rejected a notice", { error: errorText(error) }),
+      result.then(
+        () => this.#receipt(onDelivered),
+        (error: unknown) =>
+          this.#deps.logger.error("pi notifier: pi rejected a notice", {
+            error: errorText(error),
+          }),
       );
+      return;
+    }
+    this.#receipt(onDelivered);
+  }
+
+  /** A receipt that throws must not turn an accepted notice into a failed one. */
+  #receipt(onDelivered: (() => void) | undefined): void {
+    try {
+      onDelivered?.();
+    } catch (error) {
+      this.#deps.logger.error("pi notifier: a delivery receipt handler threw", {
+        error: errorText(error),
+      });
     }
   }
 

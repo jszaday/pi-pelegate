@@ -219,3 +219,54 @@ test("stop drops what it could not flush: pending is 0, and the loss is logged a
   );
   assert.match(w.notifier.alerts[0]!.text, /2 queued owner notice\(s\).*list_agents/);
 });
+
+test("receipt: every merged notice's receipt fires, in order, only when the inner delivery got its own", (t) => {
+  const { w, notifier, windowMs } = build(t);
+  w.notifier.holdReceipts = true;
+  const order: string[] = [];
+  notifier.deliver(notice({ content: "one" }), () => order.push("one"));
+  notifier.deliver(notice({ content: "two" }), () => order.push("two"));
+  w.clock.advance(windowMs - 1);
+  assert.deepEqual(order, [], "still in the window: no receipt");
+  w.clock.advance(1);
+  assert.equal(w.notifier.delivered.length, 1);
+  assert.deepEqual(
+    order,
+    [],
+    "handed on but pi has not accepted it: no receipt (negative control)",
+  );
+  w.notifier.releaseReceipts();
+  assert.deepEqual(order, ["one", "two"]);
+  w.notifier.releaseReceipts();
+  assert.deepEqual(order, ["one", "two"], "once each");
+});
+
+test("receipt: a rejected flush gives none until the retry is accepted; coalescing off passes the receipt through", (t) => {
+  const { w, notifier, windowMs } = build(t);
+  const order: string[] = [];
+  w.notifier.failDeliveryWith = new Error("pi rejected it");
+  notifier.deliver(notice({ content: "one" }), () => order.push("one"));
+  w.clock.advance(windowMs);
+  assert.equal(order.length, 0);
+  w.notifier.failDeliveryWith = undefined;
+  w.clock.advance(w.settings.mailbox.deliveryRetryMs);
+  assert.deepEqual(order, ["one"]);
+
+  const off = build(t, { mailbox: { noticeCoalesceMs: 0 } });
+  off.notifier.deliver(notice(), () => order.push("direct"));
+  assert.deepEqual(order, ["one", "direct"]);
+  off.w.notifier.failDeliveryWith = new Error("pi rejected it");
+  assert.throws(() => off.notifier.deliver(notice(), () => order.push("rejected")), /rejected/);
+  assert.deepEqual(order, ["one", "direct"], "a throw to the caller gives no receipt");
+});
+
+test("receipt: a stop that cannot flush, or a crash inside the window, gives no receipt", async (t) => {
+  const { w, notifier, windowMs } = build(t);
+  const order: string[] = [];
+  notifier.deliver(notice({ content: "lost" }), () => order.push("lost"));
+  w.clock.advance(windowMs - 1);
+  assert.deepEqual(order, [], "a crash here drops the buffer without any receipt");
+  w.notifier.failDeliveryWith = new Error("pi is gone");
+  await notifier.stop();
+  assert.deepEqual(order, []);
+});
