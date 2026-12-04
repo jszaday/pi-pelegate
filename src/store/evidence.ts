@@ -204,7 +204,7 @@ export class FileEvidenceStore implements EvidenceStore {
 
   async trim(
     maxBytes: number,
-    referenced: ReadonlySet<string>,
+    plan: { protected: ReadonlySet<string>; settledAt: ReadonlyMap<string, number> },
   ): Promise<{ removed: string[]; bytes: number }> {
     const removed: string[] = [];
     let names: string[];
@@ -233,9 +233,16 @@ export class FileEvidenceStore implements EvidenceStore {
         bytes = directoryBytes(directory);
       }
       total += bytes;
-      if (!referenced.has(name)) snapshots.push({ name, bytes, createdAt });
+      if (!plan.protected.has(name)) snapshots.push({ name, bytes, createdAt });
     }
-    snapshots.sort((a, b) => a.createdAt - b.createdAt || a.name.localeCompare(b.name));
+    // Unreferenced snapshots (no settle time) go first; the rest by when their newest mailbox settled.
+    const settled = (name: string) => plan.settledAt.get(name) ?? Number.MIN_SAFE_INTEGER;
+    snapshots.sort(
+      (a, b) =>
+        settled(a.name) - settled(b.name) ||
+        a.createdAt - b.createdAt ||
+        a.name.localeCompare(b.name),
+    );
     for (const snapshot of snapshots) {
       if (total <= maxBytes) break;
       rmSync(join(this.#root, snapshot.name), { recursive: true, force: true });

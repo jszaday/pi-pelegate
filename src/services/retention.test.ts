@@ -223,3 +223,89 @@ test("retention: a snapshot a mailbox record references survives the cap; unreac
     /Stop or remove the agents|raise evidence\.totalMaxBytes/,
   );
 });
+
+// -- which snapshots the cap may take: settled and delivered ones, oldest-settled first ------------
+
+type World = Awaited<ReturnType<typeof capWorld>>["w"];
+
+/** Appends a steer record carrying `item` to the agent's mailbox; `processed` marks it delivered. */
+function attach(
+  w: World,
+  agent: { mailbox: string; runId: string; requestId?: string },
+  item: { id: string; name: string; sha256: string; bytes: number },
+  processed: boolean,
+) {
+  const stored = w.store.append(agent.mailbox, "steer", {
+    version: 1,
+    id: w.ids.uuid(),
+    runId: agent.runId,
+    ownerSessionId: w.identity.sessionId,
+    scopeId: w.identity.scopeId,
+    label: "worker",
+    createdAt: w.clock.now(),
+    kind: "steer",
+    requestId: agent.requestId ?? w.ids.uuid(),
+    text: "see file",
+    attachments: [
+      {
+        type: "file",
+        evidenceId: item.id,
+        name: item.name,
+        sha256: item.sha256,
+        bytes: item.bytes,
+      },
+    ],
+  });
+  if (processed) w.store.markProcessed(agent.mailbox, "child", stored.record.id);
+}
+
+test("retention: evidence of settled mailboxes whose records were delivered is trimmed oldest-settled first", async (t) => {
+  const { w, put, sweep } = await capWorld(t);
+  const [s1, s2, s3] = [await put("s1"), await put("s2"), await put("s3")];
+  const now = w.clock.now();
+  const settle = (label: string, updatedAt: number) =>
+    launchAgent(w, {
+      label,
+      lifecycle: "settled",
+      withTerminal: false,
+      state: { updatedAt, activeRequestId: undefined },
+    });
+  // Settle order is B (s2), A (s1), C (s3); creation order is s1, s2, s3.
+  const a = await settle("a", now - 100);
+  const b = await settle("b", now - 500);
+  const c = await settle("c", now - 50);
+  attach(w, a, s1, true);
+  attach(w, b, s2, true);
+  attach(w, c, s3, true);
+  await sweep();
+  assert.equal(await w.evidence.get(s2.id), undefined, "settled earliest goes first");
+  assert.equal(await w.evidence.get(s1.id), undefined);
+  assert.ok(await w.evidence.get(s3.id), "settled last is kept once the total fits");
+});
+
+test("retention: evidence of an undelivered result or of a running mailbox is never trimmed", async (t) => {
+  const { w, put, sweep } = await capWorld(t);
+  const [undelivered, running, free] = [await put("u"), await put("r"), await put("f")];
+  const now = w.clock.now();
+  const settled = await launchAgent(w, {
+    label: "done",
+    lifecycle: "settled",
+    withTerminal: false,
+    state: { updatedAt: now - 10, activeRequestId: undefined },
+  });
+  const busy = await launchAgent(w, { label: "busy" });
+  // A settled mailbox whose record the recipient has not processed yet, and a running one whose
+  // record was processed: both protect their evidence.
+  attach(w, settled, undelivered, false);
+  attach(w, busy, running, true);
+  attach(w, settled, free, true);
+  await sweep();
+  assert.ok(await w.evidence.get(undelivered.id), "undelivered record: kept");
+  assert.ok(await w.evidence.get(running.id), "running mailbox: kept");
+  assert.equal(
+    await w.evidence.get(free.id),
+    undefined,
+    "negative control: delivered and settled goes",
+  );
+  assert.equal(w.notifier.alerts.length, 1, "still over the cap, reported once");
+});

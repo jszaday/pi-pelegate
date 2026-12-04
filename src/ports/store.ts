@@ -183,13 +183,14 @@ export interface EvidenceStore {
   collect(olderThan: number, referenced: ReadonlySet<string>): Promise<{ removed: string[] }>;
   /**
    * Enforce a total size cap: while the snapshots on disk add up to more than `maxBytes`, remove
-   * the oldest one that is not in `referenced`. Returns the ids removed and the bytes left, which
-   * is above `maxBytes` when the referenced snapshots alone exceed it (nothing referenced is ever
-   * removed).
+   * eligible snapshots, never one in `plan.protected`. Order: snapshots without a `plan.settledAt`
+   * entry first (oldest `createdAt` first), then the others by ascending `settledAt` (`createdAt`
+   * breaks ties). Returns the ids removed and the bytes left, which is above `maxBytes` when the
+   * protected snapshots alone exceed it.
    */
   trim(
     maxBytes: number,
-    referenced: ReadonlySet<string>,
+    plan: { protected: ReadonlySet<string>; settledAt: ReadonlyMap<string, number> },
   ): Promise<{ removed: string[]; bytes: number }>;
 }
 

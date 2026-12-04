@@ -30,10 +30,17 @@
 //   service was built count: a newer one belongs to a stop or close this process is running now,
 //   and reaping it twice would race that stop.
 
+import { KINDS } from "../kinds/registry.ts";
 import type { HcBackend, HcTerminal } from "../ports/hc.ts";
 import type { AgentState } from "../ports/records.ts";
 import type { Notifier } from "../ports/runtime.ts";
-import type { EvidenceStore, MailboxEntry, MailboxStore, SessionReader } from "../ports/store.ts";
+import type {
+  EvidenceStore,
+  MailboxEntry,
+  MailboxStore,
+  RecipientSide,
+  SessionReader,
+} from "../ports/store.ts";
 import type { GcReport, Recovery, RecoveryReport, StatusTracker } from "../ports/services.ts";
 import { isAbortError } from "./shared/abort.ts";
 import type { CommonDeps } from "./shared/deps.ts";
@@ -55,6 +62,11 @@ const ATTACHMENT_KINDS = [
   "ownerMessage",
   "result",
 ] as const;
+
+/** Which side consumes each kind, to tell a record still awaiting delivery from a processed one. */
+const RECIPIENT_OF = new Map<string, RecipientSide>(
+  KINDS.map((def) => [def.name, def.delivery.recipient]),
+);
 
 /**
  * What the root must pass: CommonDeps plus `hc`, the owner's `store` and `evidence` stores,
@@ -322,22 +334,23 @@ export class RecoveryService implements Recovery {
     }
 
     try {
-      const referenced = this.#referencedEvidence();
-      if (referenced === undefined) {
+      const usage = this.#evidenceUsage();
+      const referenced = usage?.referenced;
+      if (usage === undefined || referenced === undefined) {
         report.issues.push(
           "Evidence cleanup was skipped because a mailbox could not be read, so its attachments might still be needed. Fix or remove the unreadable mailbox (see the other issues) and run again.",
         );
       } else {
         const removed = await evidence.collect(cutoff, referenced);
         report.removedEvidence = removed.removed.length;
-        // The cap only ever removes snapshots no readable mailbox record references (`referenced`
-        // covers every record of every mailbox, so unprocessed results and unsettled agents are safe).
+        // The cap never removes a snapshot a record still awaiting its recipient names, nor one of a
+        // mailbox that is not settled or exited (`usage.protected`).
         const cap = settings.evidence.totalMaxBytes;
-        const trimmed = await evidence.trim(cap, referenced);
+        const trimmed = await evidence.trim(cap, usage);
         report.removedEvidence += trimmed.removed.length;
         if (trimmed.bytes > cap)
           report.issues.push(
-            `Evidence is ${trimmed.bytes} bytes, over the evidence.totalMaxBytes cap of ${cap}, and every remaining snapshot is still referenced by a mailbox, so nothing more could be removed. Stop or remove the agents that hold the attachments, or raise evidence.totalMaxBytes.`,
+            `Evidence is ${trimmed.bytes} bytes, over the evidence.totalMaxBytes cap of ${cap}, and every remaining snapshot is still needed by an agent that is running or has an undelivered record, so nothing more could be removed. Stop or remove the agents that hold the attachments, or raise evidence.totalMaxBytes.`,
           );
       }
     } catch (error) {
@@ -355,20 +368,41 @@ export class RecoveryService implements Recovery {
     return report;
   }
 
-  /** Evidence ids named by any readable mailbox record, or undefined when the set may be incomplete. */
-  #referencedEvidence(): Set<string> | undefined {
+  /**
+   * What the evidence sweep needs from the mailboxes, or undefined when one could not be read and
+   * the sets may be incomplete. `referenced`: ids named by any record. `protected`: ids named by a
+   * record its recipient side has not processed, or by a mailbox that is not settled or exited.
+   * `settledAt`: per referenced id, the newest `updatedAt` (the mailbox's settle or exit time; the
+   * state has no separate settle timestamp) among the mailboxes naming it.
+   */
+  #evidenceUsage():
+    | {
+        referenced: Set<string>;
+        protected: Set<string>;
+        settledAt: Map<string, number>;
+      }
+    | undefined {
     const { store } = this.#d;
     const { entries, issues } = store.scan();
     if (issues.length > 0) return undefined;
     const referenced = new Set<string>();
-    for (const { mailbox } of entries) {
+    const protectedIds = new Set<string>();
+    const settledAt = new Map<string, number>();
+    for (const { mailbox, state } of entries) {
+      const done = state.lifecycle === "settled" || state.lifecycle === "exited";
       for (const { record } of store.list(mailbox, ATTACHMENT_KINDS)) {
-        const attachments = record.attachments;
-        for (const attachment of attachments ?? [])
-          if (attachment.type === "file") referenced.add(attachment.evidenceId);
+        const side = RECIPIENT_OF.get(record.kind);
+        const pending = side === undefined || !store.isProcessed(mailbox, side, record.id);
+        for (const attachment of record.attachments ?? []) {
+          if (attachment.type !== "file") continue;
+          const id = attachment.evidenceId;
+          referenced.add(id);
+          if (!done || pending) protectedIds.add(id);
+          settledAt.set(id, Math.max(settledAt.get(id) ?? 0, state.updatedAt));
+        }
       }
     }
-    return referenced;
+    return { referenced, protected: protectedIds, settledAt };
   }
 
   async #reclaimOrphans(report: GcReport, signal?: AbortSignal): Promise<void> {
