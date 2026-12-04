@@ -1,0 +1,513 @@
+// Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: only the row, header and breadcrumb helpers the two status widgets call, with paneId renamed terminalId, pi-tui measuring replaced by ./text-width.ts, numeric literals moved to settings, and focus, git, execution and mouse-hit code removed.
+
+/* oxlint-disable no-control-regex -- terminal escape and control-character handling is the point of this file */
+import type {
+  AgentViewRow,
+  BreadcrumbSegment,
+  InterruptRecovery,
+  LocalActivity,
+  PresentationState,
+} from "../ports/services.ts";
+import { truncateToWidth, visibleWidth } from "./text-width.ts";
+
+/** The theme calls the widgets use; pi's `Theme` satisfies it. */
+export interface UiTheme {
+  fg(color: string, text: string): string;
+  bold(text: string): string;
+}
+
+/** The two ui settings the row layout reads. */
+export interface RowLayoutSettings {
+  taskMaxChars: number;
+  minTaskCols: number;
+}
+
+const MS_PER_SECOND = 1000; // pelegate-protocol: unit conversion
+const SECONDS_PER_MINUTE = 60; // pelegate-protocol: unit conversion
+const MINUTES_PER_HOUR = 60; // pelegate-protocol: unit conversion
+const COLUMN_GAP = "  ";
+// Row-cap layout of herdsman's boundedWidgetRows: lines reserved for the header and the "… more" line, and the caps from which one or two agent rows are kept ahead of extra header lines.
+const CAP_FRAME_ROWS = 2; // pelegate-protocol: header line plus "… more" line
+const CAP_KEEP_TWO_FROM = 5; // pelegate-protocol: herdsman layout threshold
+const CAP_KEEP_ONE_FROM = 4; // pelegate-protocol: herdsman layout threshold
+const KEPT_TWO = 2; // pelegate-protocol: herdsman layout constant
+const PENULTIMATE_FROM_END = 2; // pelegate-protocol: index offset of the segment before the last
+const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const SPINNER_LENGTH = SPINNER.length;
+
+type LifecyclePresentationState = PresentationState | "idle" | "done";
+
+const LIFECYCLE = {
+  idle: ["○", "idle"],
+  working: ["●", "working"],
+  blocked: ["◐", "blocked"],
+  settling: ["◌", "settling"],
+  starting: ["◌", "starting"],
+  done: ["○", "done"],
+  unknown: ["?", "unknown"],
+  lost: ["×", "lost"],
+} as const;
+
+function lifecycleLabel(state: LifecyclePresentationState): string {
+  const [marker, label] = LIFECYCLE[state];
+  return `${marker} ${label}`;
+}
+
+function lifecycleMarker(state: LifecyclePresentationState): string {
+  return LIFECYCLE[state][0];
+}
+
+function attentionLabel(state: LifecyclePresentationState): string {
+  return state === "blocked" || state === "unknown" || state === "lost" ? state : "";
+}
+
+export const animates = (state: PresentationState) => state === "working" || state === "starting";
+
+const STATE_COLOR: Record<string, string> = {
+  [lifecycleLabel("working")]: "success",
+  [lifecycleLabel("blocked")]: "warning",
+  [lifecycleLabel("settling")]: "accent",
+  [lifecycleLabel("starting")]: "accent",
+  [lifecycleLabel("unknown")]: "warning",
+  [lifecycleLabel("lost")]: "error",
+};
+
+function lifecycleColor(state: LifecyclePresentationState): string {
+  return STATE_COLOR[lifecycleLabel(state)] ?? "muted";
+}
+
+function interruptRecoveryLabel(recovery: Pick<InterruptRecovery, "phase" | "overdue">): string {
+  const phase =
+    recovery.phase === "awaiting_ack"
+      ? "acknowledgement"
+      : recovery.phase === "awaiting_settlement"
+        ? "settlement"
+        : "continuation";
+  return `interrupt ${recovery.overdue ? "overdue" : "pending"}: ${phase}`;
+}
+
+export function formatElapsed(startedAt: number | undefined, now: number): string | undefined {
+  if (
+    !Number.isFinite(startedAt) ||
+    !Number.isFinite(now) ||
+    startedAt === undefined ||
+    startedAt < 0 ||
+    now < startedAt
+  )
+    return undefined;
+  const seconds = Math.floor((now - startedAt) / MS_PER_SECOND);
+  if (seconds < SECONDS_PER_MINUTE) return `${seconds}s`;
+  const minutes = Math.floor(seconds / SECONDS_PER_MINUTE);
+  if (minutes < MINUTES_PER_HOUR) return `${minutes}m ${seconds % SECONDS_PER_MINUTE}s`;
+  return `${Math.floor(minutes / MINUTES_PER_HOUR)}h ${minutes % MINUTES_PER_HOUR}m`;
+}
+
+function formatDuration(milliseconds: number): string {
+  const seconds = Math.floor(Math.max(0, milliseconds) / MS_PER_SECOND);
+  if (seconds < SECONDS_PER_MINUTE) return `${seconds}s`;
+  const minutes = Math.floor(seconds / SECONDS_PER_MINUTE);
+  if (minutes < MINUTES_PER_HOUR) return `${minutes}m`;
+  return `${Math.floor(minutes / MINUTES_PER_HOUR)}h ${minutes % MINUTES_PER_HOUR}m`;
+}
+
+/** Collapses control characters and whitespace; cuts to `maxCharacters` with an ellipsis. */
+export function collapseDisplayText(
+  value: string | undefined,
+  maxCharacters: number,
+): string | undefined {
+  if (value === undefined) return undefined;
+  const normalized = value
+    .replace(/[\u0000-\u001f\u007f]/gu, " ")
+    .replace(/\s+/gu, " ")
+    .trim();
+  if (!normalized) return undefined;
+  const characters = Array.from(normalized);
+  return characters.length <= maxCharacters
+    ? normalized
+    : `${characters.slice(0, Math.max(0, maxCharacters - 1)).join("")}…`;
+}
+
+export type StatusTreeRow = { agent: AgentViewRow; tree: string };
+
+export function buildStatusTree(agents: readonly AgentViewRow[]): StatusTreeRow[] {
+  const byLabel = new Map(agents.map((agent) => [agent.label, agent]));
+  const children = new Map<string, AgentViewRow[]>();
+  const roots: AgentViewRow[] = [];
+  for (const agent of agents) {
+    if (!agent.parentLabel || !byLabel.has(agent.parentLabel)) roots.push(agent);
+    else children.set(agent.parentLabel, [...(children.get(agent.parentLabel) ?? []), agent]);
+  }
+  const sort = (left: AgentViewRow, right: AgentViewRow) => left.label.localeCompare(right.label);
+  roots.sort(sort);
+  for (const siblings of children.values()) siblings.sort(sort);
+  const rows: StatusTreeRow[] = [];
+  const treeMarkLength = "└─ ".length;
+  const visit = (agent: AgentViewRow, tree: string, ancestors: ReadonlySet<string>): void => {
+    rows.push({ agent, tree });
+    if (ancestors.has(agent.label)) return;
+    const nextAncestors = new Set(ancestors).add(agent.label);
+    const nested = children.get(agent.label) ?? [];
+    nested.forEach((child, index) => {
+      const last = index === nested.length - 1;
+      visit(
+        child,
+        `${tree.slice(0, -treeMarkLength)}${tree.endsWith("└─ ") ? "   " : "│  "}${last ? "└─ " : "├─ "}`,
+        nextAncestors,
+      );
+    });
+  };
+  roots.forEach((root, index) =>
+    visit(root, index === roots.length - 1 ? "└─ " : "├─ ", new Set()),
+  );
+  // Cyclic ancestry cannot be safely attached. Keep every such agent visible
+  // as an explicit unresolved root instead of guessing its parent.
+  const rendered = new Set(rows.map(({ agent }) => agent.label));
+  agents
+    .filter((agent) => !rendered.has(agent.label))
+    .sort(sort)
+    .forEach((agent) => rows.push({ agent, tree: "├─ " }));
+  return rows;
+}
+
+function compactModelToken(model: string | undefined): string {
+  return model?.split("/").at(-1) ?? "";
+}
+
+function activityIndicator(state: PresentationState, frame: number, animate = true): string {
+  return animate && animates(state) ? SPINNER[frame % SPINNER_LENGTH]! : lifecycleMarker(state);
+}
+
+function padVisible(text: string, width: number): string {
+  return text + " ".repeat(Math.max(0, width - visibleWidth(text)));
+}
+
+export type StatusRow = {
+  label: string;
+  terminalId?: string;
+  sessionId?: string;
+  tree: string;
+  indicator: string;
+  definition: string;
+  agentLabel: string;
+  state: string;
+  ambientState: string;
+  elapsed: string;
+  model: string;
+  thinking: string;
+  context: string;
+  inactivity: string;
+  task: string;
+};
+
+export function buildStatusRows(
+  agents: readonly AgentViewRow[],
+  options: { now?: number; frame?: number; animate?: boolean; taskMaxChars: number },
+): StatusRow[] {
+  return buildStatusTree(agents).map(({ agent, tree }) => {
+    const inactivity =
+      !agent.interruptRecovery && agent.stale && agent.inactiveMs !== undefined
+        ? `inactive ${formatDuration(agent.inactiveMs)}`
+        : "";
+    return {
+      label: agent.label,
+      ...(agent.terminalId ? { terminalId: agent.terminalId } : {}),
+      ...(agent.sessionId ? { sessionId: agent.sessionId } : {}),
+      tree,
+      indicator: activityIndicator(agent.state, options.frame ?? 0, options.animate),
+      definition: agent.definition || "?",
+      agentLabel: agent.label,
+      state: lifecycleLabel(agent.state),
+      ambientState: agent.interruptRecovery
+        ? interruptRecoveryLabel(agent.interruptRecovery)
+        : attentionLabel(agent.state),
+      elapsed: options.now === undefined ? "" : (formatElapsed(agent.startedAt, options.now) ?? ""),
+      model: compactModelToken(agent.model),
+      thinking: agent.thinking ?? "",
+      context: Number.isInteger(agent.contextPercent) ? `${agent.contextPercent}%` : "",
+      inactivity,
+      task: collapseDisplayText(agent.task, options.taskMaxChars) ?? "",
+    };
+  });
+}
+
+export type StatusDisplayRow = Pick<StatusRow, "label" | "terminalId" | "sessionId"> & {
+  text: string;
+};
+
+const STATUS_LAYOUTS = [
+  { task: true, elapsed: true, context: true },
+  { task: false, elapsed: true, context: true },
+  { task: false, elapsed: false, context: true },
+  { task: false, elapsed: false, context: false },
+] as const;
+
+type StatusLayout = (typeof STATUS_LAYOUTS)[number];
+
+function themed(theme: UiTheme | undefined, color: string, text: string): string {
+  return theme?.fg?.(color, text) ?? text;
+}
+
+function statusColumns(rows: readonly StatusRow[]) {
+  const definitionWidth = Math.max(0, ...rows.map((row) => visibleWidth(row.definition)));
+  const identities = rows.map(
+    (row) =>
+      `${row.tree}${row.indicator} ${padVisible(row.definition, definitionWidth)}${COLUMN_GAP}${row.agentLabel}`,
+  );
+  const identityWidth = Math.max(0, ...identities.map(visibleWidth));
+  const widths = {
+    identity: identityWidth,
+    state: Math.max(0, ...rows.map((row) => visibleWidth(row.ambientState))),
+    elapsed: Math.max(0, ...rows.map((row) => visibleWidth(row.elapsed))),
+    model: Math.max(0, ...rows.map((row) => visibleWidth(row.model))),
+    thinking: Math.max(0, ...rows.map((row) => visibleWidth(row.thinking))),
+    context: Math.max(0, ...rows.map((row) => visibleWidth(row.context))),
+    inactivity: Math.max(0, ...rows.map((row) => visibleWidth(row.inactivity))),
+  };
+  return { definitionWidth, widths };
+}
+
+function layoutWidth(columns: ReturnType<typeof statusColumns>, layout: StatusLayout): number {
+  const widths = columns.widths;
+  const values = [
+    widths.identity,
+    ...(widths.state ? [widths.state] : []),
+    ...(layout.elapsed && widths.elapsed ? [widths.elapsed] : []),
+    ...(widths.model ? [widths.model] : []),
+    ...(widths.thinking ? [widths.thinking] : []),
+    ...(layout.context && widths.context ? [widths.context] : []),
+    ...(widths.inactivity ? [widths.inactivity] : []),
+  ];
+  return (
+    values.reduce((total, width) => total + width, 0) +
+    Math.max(0, values.length - 1) * COLUMN_GAP.length
+  );
+}
+
+function renderIdentity(
+  row: StatusRow,
+  definitionWidth: number,
+  identityWidth: number,
+  theme: UiTheme | undefined,
+): string {
+  const definition = padVisible(row.definition, definitionWidth);
+  const raw = `${row.tree}${row.indicator} ${definition}${COLUMN_GAP}${row.agentLabel}`;
+  return (
+    themed(theme, "muted", row.tree) +
+    themed(theme, STATE_COLOR[row.state] ?? "muted", `${row.indicator} `) +
+    (theme?.bold?.(definition) ?? definition) +
+    themed(theme, "muted", `${COLUMN_GAP}${row.agentLabel}`) +
+    " ".repeat(Math.max(0, identityWidth - visibleWidth(raw)))
+  );
+}
+
+function renderStatusLine(
+  row: StatusRow,
+  columns: ReturnType<typeof statusColumns>,
+  layout: StatusLayout,
+  width: number,
+  theme: UiTheme | undefined,
+  minTaskCols: number,
+): string {
+  const { definitionWidth, widths } = columns;
+  const cells = [
+    renderIdentity(row, definitionWidth, widths.identity, theme),
+    ...(widths.state
+      ? [
+          themed(
+            theme,
+            STATE_COLOR[row.state] ?? "muted",
+            padVisible(row.ambientState, widths.state),
+          ),
+        ]
+      : []),
+    ...(layout.elapsed && widths.elapsed
+      ? [themed(theme, "muted", padVisible(row.elapsed, widths.elapsed))]
+      : []),
+    ...(widths.model ? [themed(theme, "muted", padVisible(row.model, widths.model))] : []),
+    ...(widths.thinking ? [themed(theme, "muted", padVisible(row.thinking, widths.thinking))] : []),
+    ...(layout.context && widths.context
+      ? [themed(theme, "muted", padVisible(row.context, widths.context))]
+      : []),
+    ...(widths.inactivity
+      ? [themed(theme, "muted", padVisible(row.inactivity, widths.inactivity))]
+      : []),
+  ];
+  const fixed = cells.join(COLUMN_GAP);
+  const task = layout.task && row.task ? `${COLUMN_GAP}${row.task}` : "";
+  const availableTask = Math.max(0, width - visibleWidth(fixed) - COLUMN_GAP.length);
+  const taskText =
+    task && availableTask >= minTaskCols
+      ? themed(theme, "muted", truncateToWidth(row.task, availableTask, "…"))
+      : "";
+  return truncateToWidth(
+    `${taskText ? fixed : fixed.trimEnd()}${taskText ? `${COLUMN_GAP}${taskText}` : ""}`,
+    Math.max(0, width),
+    "…",
+  );
+}
+
+function layoutStatusRows(
+  rows: readonly StatusRow[],
+  width: number | undefined,
+  options: { theme?: UiTheme; minTaskCols: number },
+): StatusDisplayRow[] {
+  const columns = statusColumns(rows);
+  const available = width === undefined ? Number.MAX_SAFE_INTEGER : Math.max(0, width);
+  const layout =
+    STATUS_LAYOUTS.find((candidate) => {
+      const fixed = layoutWidth(columns, candidate);
+      return (
+        fixed <= available &&
+        (!candidate.task || available - fixed >= options.minTaskCols + COLUMN_GAP.length)
+      );
+    }) ?? STATUS_LAYOUTS.at(-1)!;
+  return rows.map((row) => ({
+    label: row.label,
+    ...(row.terminalId ? { terminalId: row.terminalId } : {}),
+    ...(row.sessionId ? { sessionId: row.sessionId } : {}),
+    text: renderStatusLine(row, columns, layout, available, options.theme, options.minTaskCols),
+  }));
+}
+
+export function renderStatusRows(
+  agents: readonly AgentViewRow[],
+  options: RowLayoutSettings & {
+    now?: number;
+    frame?: number;
+    animate?: boolean;
+    width?: number;
+    theme?: UiTheme;
+  },
+): StatusDisplayRow[] {
+  return layoutStatusRows(buildStatusRows(agents, options), options.width, {
+    theme: options.theme,
+    minTaskCols: options.minTaskCols,
+  });
+}
+
+export function formatAmbientStatusCounts(agents: readonly AgentViewRow[]): string {
+  return ["●", "◐", "◌", "?", "×"]
+    .map(
+      (marker) =>
+        [marker, agents.filter((agent) => lifecycleMarker(agent.state) === marker).length] as const,
+    )
+    .filter(([, count]) => count > 0)
+    .map(([marker, count]) => `${marker} ${count}`)
+    .join("  ");
+}
+
+function activityMarker(
+  state: LifecyclePresentationState | LocalActivity,
+  activeAgents: number,
+): string {
+  return (state === "idle" || state === "done") && activeAgents > 0 ? "◉" : lifecycleMarker(state);
+}
+
+export function headerActivity(local: LocalActivity, active: boolean) {
+  const marker = activityMarker(local, active ? 1 : 0);
+  return {
+    marker,
+    color: marker === "◉" ? "accent" : lifecycleColor(local),
+  };
+}
+
+function safeLine(text: string, width: number): string {
+  return truncateToWidth(text, Math.max(0, width), "…");
+}
+
+/** Header first, then agent rows; over `maxRows` the agents are cut and a "… more" line closes it. */
+export function boundedWidgetRows<T extends { text: string }>(
+  header: T[],
+  agents: T[],
+  maxRows: number,
+  width: number,
+): T[] {
+  if (header.length + agents.length <= maxRows) return [...header, ...agents];
+  if (maxRows === 1) return header.slice(0, 1);
+  const capacity = maxRows - CAP_FRAME_ROWS;
+  const reserve = agents.length
+    ? Math.min(
+        agents.length,
+        maxRows >= CAP_KEEP_TWO_FROM ? KEPT_TWO : maxRows >= CAP_KEEP_ONE_FROM ? 1 : 0,
+      )
+    : 0;
+  const headerCount = Math.min(header.length - 1, capacity - reserve);
+  const agentCount = Math.min(agents.length, capacity - headerCount);
+  return [
+    header[0],
+    ...header.slice(1, 1 + headerCount),
+    ...agents.slice(0, agentCount),
+    { text: safeLine("… more", width) } as T,
+  ] as T[];
+}
+
+function tailTruncate(value: string, width: number): string {
+  if (width <= 0) return "";
+  if (visibleWidth(value) <= width) return value;
+  const ellipsis = "…";
+  if (visibleWidth(ellipsis) >= width) return truncateToWidth(ellipsis, width, "");
+  const characters = Array.from(value);
+  for (let start = 0; start < characters.length; start++) {
+    const candidate = ellipsis + characters.slice(start).join("");
+    if (visibleWidth(candidate) <= width) return candidate;
+  }
+  return truncateToWidth(value, width, "");
+}
+
+/** Strips terminal escape sequences and control characters from untrusted segment text. */
+function safeDisplaySegment(value: string): string {
+  return value
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/gu, "")
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/gu, "")
+    .replace(/[\u0000-\u001f\u007f]/gu, " ")
+    .replace(/\s+/gu, " ")
+    .trim();
+}
+
+export function renderBreadcrumb(
+  segments: BreadcrumbSegment[],
+  width: number,
+  marker = "?",
+  theme?: UiTheme,
+): string {
+  if (width <= 0) return "";
+  const visible = segments
+    .map((segment) => ({ ...segment, text: safeDisplaySegment(segment.text) }))
+    .filter((segment) => segment.text);
+  const current = visible.at(-1) ?? { text: "?" };
+  if (width <= visibleWidth(marker)) return truncateToWidth(marker, width, "");
+  const prefix = `${marker}${themed(theme, "muted", " ")}`;
+  const available = width - visibleWidth(prefix);
+  if (available <= 0) return marker;
+  const currentText = tailTruncate(current.text, available);
+  const included: BreadcrumbSegment[] = [{ ...current, text: currentText }];
+  for (let index = visible.length - PENULTIMATE_FROM_END; index >= 0; index--) {
+    const candidate = [visible[index]!, ...included];
+    const candidateText = `${prefix}${candidate.map(({ text }) => text).join(" → ")}`;
+    if (visibleWidth(candidateText) <= width) included.unshift(visible[index]!);
+    else break;
+  }
+  return `${prefix}${included
+    .map((segment, index) => {
+      const role =
+        index === included.length - 1 && segment.role && segment.text.startsWith(segment.role)
+          ? segment.role
+          : undefined;
+      return role
+        ? `${themed(theme, "text", theme?.bold?.(role) ?? role)}${themed(theme, "muted", segment.text.slice(role.length))}`
+        : themed(theme, "muted", segment.text);
+    })
+    .join(" → ")}`;
+}
+
+export function renderToolMetadata(tools: readonly string[] | undefined, width: number): string {
+  if (!tools?.length || width <= 0) return "";
+  const tokens = [...tools];
+  const full = `  [${tokens.join(", ")}]`;
+  if (visibleWidth(full) <= width) return full;
+  for (let count = tokens.length - 1; count > 0; count--) {
+    const candidate = `  [${tokens.slice(0, count).join(", ")}, …]`;
+    if (visibleWidth(candidate) <= width) return candidate;
+  }
+  return "";
+}

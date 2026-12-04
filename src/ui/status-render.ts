@@ -1,0 +1,120 @@
+// Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: the render path of herdsman's StatusWidget as a pure function of snapshot, settings, time and width, without focus, git, execution and mouse-hit handling.
+
+import type { AgentViewSnapshot, LocalActivity } from "../ports/services.ts";
+import type { Settings } from "../settings/schema.ts";
+import {
+  boundedWidgetRows,
+  formatAmbientStatusCounts,
+  formatElapsed,
+  headerActivity,
+  renderBreadcrumb,
+  renderStatusRows,
+  renderToolMetadata,
+  type UiTheme,
+} from "./herdsman-presentation.ts";
+import { truncateToWidth, visibleWidth } from "./text-width.ts";
+
+export interface StatusRenderInput {
+  snapshot: AgentViewSnapshot;
+  local: LocalActivity;
+  settings: Settings["ui"];
+  /** `Clock.now()` for this redraw. */
+  now: number;
+  width: number;
+  /** Spinner frame; advances once per redraw. */
+  frame?: number;
+  theme?: UiTheme;
+}
+
+/**
+ * The widget lines: a header (breadcrumb, tools, run time, counts, freshness) followed by one row
+ * per agent, cut to `settings.statusWidgetMaxRows` lines with a "… more" line when rows are left
+ * out. A cap of 0 gives no lines. An `identityOnly` snapshot gives the header alone.
+ */
+export function renderStatusWidget(input: StatusRenderInput): string[] {
+  const { snapshot: s, local, settings, theme } = input;
+  const maxRows = settings.statusWidgetMaxRows;
+  if (maxRows <= 0) return [];
+  const availableWidth = Math.max(0, input.width);
+  const marker = headerActivity(
+    local,
+    !s.stale &&
+      !s.unavailable &&
+      s.agents.some((agent) => ["working", "starting", "settling"].includes(agent.state)),
+  ).marker;
+  const observedNow = s.stale ? s.refreshedAt : input.now;
+  const elapsed =
+    observedNow === undefined ? undefined : formatElapsed(s.runStartedAt, observedNow);
+  let run = !s.identityOnly && elapsed ? ` · ${elapsed}` : "";
+  const counts = s.identityOnly || s.unavailable ? "" : formatAmbientStatusCounts(s.agents);
+  const freshness = s.unavailable ? "unavailable" : s.stale ? "stale" : "";
+  const freshnessSuffix = freshness ? `  ${freshness}` : "";
+  const fullSuffix = s.unavailable
+    ? freshnessSuffix
+    : counts
+      ? `  ${counts}${s.stale ? " · stale" : ""}`
+      : freshnessSuffix;
+  const fullSuffixWidth = visibleWidth(fullSuffix);
+  const freshnessSuffixWidth = visibleWidth(freshnessSuffix);
+  const breadcrumbSegments = s.breadcrumb ?? [{ text: "?" }];
+  const fullIdentityWidth = visibleWidth(
+    renderBreadcrumb(breadcrumbSegments, Number.MAX_SAFE_INTEGER, marker, theme),
+  );
+  const reservedSuffixWidth =
+    freshness && fullSuffixWidth + fullIdentityWidth <= availableWidth
+      ? fullSuffixWidth
+      : freshnessSuffixWidth ||
+        (fullSuffixWidth + fullIdentityWidth <= availableWidth ? fullSuffixWidth : 0);
+  const breadcrumb = renderBreadcrumb(
+    breadcrumbSegments,
+    Math.max(0, availableWidth - reservedSuffixWidth),
+    marker,
+    theme,
+  );
+  const remainingWidth = Math.max(0, availableWidth - visibleWidth(breadcrumb));
+  const includeCounts = !!counts && visibleWidth(fullSuffix) <= remainingWidth;
+  const suffixBody = includeCounts ? `${counts}${s.stale ? " · stale" : ""}` : freshness;
+  const suffixText = suffixBody ? `${breadcrumb ? "  " : ""}${suffixBody}` : "";
+  const tools = renderToolMetadata(
+    s.ownTools,
+    Math.max(0, remainingWidth - visibleWidth(suffixText)),
+  );
+  if (
+    visibleWidth(breadcrumb) + visibleWidth(tools) + visibleWidth(run) + visibleWidth(suffixText) >
+    availableWidth
+  )
+    run = "";
+  const markerColor = headerActivity(local, marker === "◉").color;
+  const fg = (color: string, text: string) => theme?.fg(color, text) ?? text;
+  const styledBreadcrumb = breadcrumb.startsWith(marker)
+    ? `${fg(markerColor, marker)}${breadcrumb.slice(marker.length)}`
+    : breadcrumb;
+  const styledTools = tools ? fg("muted", tools) : "";
+  const styledRun = run ? fg("accent", run) : "";
+  const styledSuffix = !suffixText
+    ? ""
+    : s.unavailable
+      ? fg("warning", suffixText)
+      : s.stale
+        ? `${includeCounts ? fg("muted", `${breadcrumb ? "  " : ""}${counts} · `) : breadcrumb ? "  " : ""}${fg("warning", "stale")}`
+        : fg("muted", suffixText);
+  const builtHeader = `${styledBreadcrumb}${styledTools}${styledRun}${styledSuffix}`;
+  const compactStaleHeader =
+    s.stale && !s.unavailable && !breadcrumb && visibleWidth(`${marker} stale`) <= availableWidth
+      ? `${fg(markerColor, marker)} ${fg("warning", "stale")}`
+      : builtHeader;
+  const header = truncateToWidth(compactStaleHeader, availableWidth, "…");
+  if (s.identityOnly) return [header];
+  const rows = renderStatusRows(s.agents, {
+    now: observedNow,
+    frame: input.frame ?? 0,
+    animate: !s.stale && !s.unavailable,
+    width: availableWidth,
+    theme,
+    taskMaxChars: settings.taskMaxChars,
+    minTaskCols: settings.minTaskCols,
+  });
+  return boundedWidgetRows<{ text: string }>([{ text: header }], rows, maxRows, input.width).map(
+    ({ text }) => text,
+  );
+}

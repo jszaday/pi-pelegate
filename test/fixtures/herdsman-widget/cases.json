@@ -1,0 +1,1114 @@
+{
+  "source": "pi-herdsman StatusWidget.render",
+  "cases": [
+    {
+      "settings": {
+        "statusWidgetMaxRows": 8,
+        "taskMaxChars": 80,
+        "minTaskCols": 16
+      },
+      "now": 1800000000000,
+      "name": "working",
+      "width": 120,
+      "local": "working",
+      "snapshot": {
+        "agents": [
+          {
+            "label": "alpha",
+            "state": "working",
+            "definition": "worker",
+            "sessionId": "session-alpha",
+            "startedAt": 1799999700000,
+            "model": "anthropic/claude-sonnet-5-5",
+            "thinking": "high",
+            "contextPercent": 42,
+            "task": "refactor the parser and keep the public API stable"
+          }
+        ],
+        "stale": false,
+        "unavailable": false,
+        "runStartedAt": 1799994600000,
+        "breadcrumb": [
+          {
+            "text": "owner",
+            "role": "owner"
+          }
+        ]
+      },
+      "expected": [
+        "\u001b[32m●\u001b[39m\u001b[90m \u001b[39m\u001b[37m\u001b[1mowner\u001b[22m\u001b[39m\u001b[90m\u001b[39m\u001b[36m · 1h 30m\u001b[39m\u001b[90m  ● 1\u001b[39m",
+        "\u001b[90m└─ \u001b[39m\u001b[32m⠋ \u001b[39m\u001b[1mworker\u001b[22m\u001b[90m  alpha\u001b[39m  \u001b[90m5m 0s\u001b[39m  \u001b[90mclaude-sonnet-5-5\u001b[39m  \u001b[90mhigh\u001b[39m  \u001b[90m42%\u001b[39m  \u001b[90mrefactor the parser and keep the public API stable\u001b[39m"
+      ]
+    },
+    {
+      "settings": {
+        "statusWidgetMaxRows": 8,
+        "taskMaxChars": 80,
+        "minTaskCols": 16
+      },
+      "now": 1800000000000,
+      "name": "blocked",
+      "width": 120,
+      "local": "blocked",
+      "snapshot": {
+        "agents": [
+          {
+            "label": "alpha",
+            "state": "blocked",
+            "definition": "worker",
+            "sessionId": "session-alpha",
+            "startedAt": 1799999700000,
+            "model": "anthropic/claude-sonnet-5-5",
+            "thinking": "high",
+            "contextPercent": 42,
+            "task": "refactor the parser and keep the public API stable",
+            "activeRequestId": "req-1"
+          }
+        ],
+        "stale": false,
+        "unavailable": false,
+        "runStartedAt": 1799994600000,
+        "breadcrumb": [
+          {
+            "text": "owner",
+            "role": "owner"
+          }
+        ]
+      },
+      "expected": [
+        "\u001b[33m◐\u001b[39m\u001b[90m \u001b[39m\u001b[37m\u001b[1mowner\u001b[22m\u001b[39m\u001b[90m\u001b[39m\u001b[36m · 1h 30m\u001b[39m\u001b[90m  ◐ 1\u001b[39m",
+        "\u001b[90m└─ \u001b[39m\u001b[33m◐ \u001b[39m\u001b[1mworker\u001b[22m\u001b[90m  alpha\u001b[39m  \u001b[33mblocked\u001b[39m  \u001b[90m5m 0s\u001b[39m  \u001b[90mclaude-sonnet-5-5\u001b[39m  \u001b[90mhigh\u001b[39m  \u001b[90m42%\u001b[39m  \u001b[90mrefactor the parser and keep the public API stable\u001b[39m"
+      ]
+    },
+    {
+      "settings": {
+        "statusWidgetMaxRows": 8,
+        "taskMaxChars": 80,
+        "minTaskCols": 16
+      },
+      "now": 1800000000000,
+      "name": "settling",
+      "width": 120,
+      "local": "idle",
+      "snapshot": {
+        "agents": [
+          {
+            "label": "alpha",
+            "state": "settling",
+            "definition": "worker",
+            "sessionId": "session-alpha",
+            "startedAt": 1799999700000,
+            "model": "anthropic/claude-sonnet-5-5",
+            "thinking": "high",
+            "contextPercent": 42,
+            "task": "refactor the parser and keep the public API stable"
+          }
+        ],
+        "stale": false,
+        "unavailable": false,
+        "runStartedAt": 1799994600000,
+        "breadcrumb": [
+          {
+            "text": "owner",
+            "role": "owner"
+          }
+        ]
+      },
+      "expected": [
+        "\u001b[36m◉\u001b[39m\u001b[90m \u001b[39m\u001b[37m\u001b[1mowner\u001b[22m\u001b[39m\u001b[90m\u001b[39m\u001b[36m · 1h 30m\u001b[39m\u001b[90m  ◌ 1\u001b[39m",
+        "\u001b[90m└─ \u001b[39m\u001b[36m◌ \u001b[39m\u001b[1mworker\u001b[22m\u001b[90m  alpha\u001b[39m  \u001b[90m5m 0s\u001b[39m  \u001b[90mclaude-sonnet-5-5\u001b[39m  \u001b[90mhigh\u001b[39m  \u001b[90m42%\u001b[39m  \u001b[90mrefactor the parser and keep the public API stable\u001b[39m"
+      ]
+    },
+    {
+      "settings": {
+        "statusWidgetMaxRows": 8,
+        "taskMaxChars": 80,
+        "minTaskCols": 16
+      },
+      "now": 1800000000000,
+      "name": "starting",
+      "width": 120,
+      "local": "unknown",
+      "snapshot": {
+        "agents": [
+          {
+            "label": "alpha",
+            "state": "starting",
+            "definition": "worker",
+            "sessionId": "session-alpha",
+            "startedAt": 1799999700000
+          }
+        ],
+        "stale": false,
+        "unavailable": false,
+        "runStartedAt": 1799994600000,
+        "breadcrumb": [
+          {
+            "text": "owner",
+            "role": "owner"
+          }
+        ]
+      },
+      "expected": [
+        "\u001b[33m?\u001b[39m\u001b[90m \u001b[39m\u001b[37m\u001b[1mowner\u001b[22m\u001b[39m\u001b[90m\u001b[39m\u001b[36m · 1h 30m\u001b[39m\u001b[90m  ◌ 1\u001b[39m",
+        "\u001b[90m└─ \u001b[39m\u001b[36m⠋ \u001b[39m\u001b[1mworker\u001b[22m\u001b[90m  alpha\u001b[39m  \u001b[90m5m 0s\u001b[39m"
+      ]
+    },
+    {
+      "settings": {
+        "statusWidgetMaxRows": 8,
+        "taskMaxChars": 80,
+        "minTaskCols": 16
+      },
+      "now": 1800000000000,
+      "name": "lost",
+      "width": 120,
+      "local": "idle",
+      "snapshot": {
+        "agents": [
+          {
+            "label": "alpha",
+            "state": "lost",
+            "definition": "worker",
+            "sessionId": "session-alpha",
+            "startedAt": 1799999700000,
+            "model": "anthropic/claude-sonnet-5-5",
+            "thinking": "high",
+            "contextPercent": 42,
+            "task": "refactor the parser and keep the public API stable"
+          }
+        ],
+        "stale": false,
+        "unavailable": false,
+        "runStartedAt": 1799994600000,
+        "breadcrumb": [
+          {
+            "text": "owner",
+            "role": "owner"
+          }
+        ]
+      },
+      "expected": [
+        "\u001b[90m○\u001b[39m\u001b[90m \u001b[39m\u001b[37m\u001b[1mowner\u001b[22m\u001b[39m\u001b[90m\u001b[39m\u001b[36m · 1h 30m\u001b[39m\u001b[90m  × 1\u001b[39m",
+        "\u001b[90m└─ \u001b[39m\u001b[31m× \u001b[39m\u001b[1mworker\u001b[22m\u001b[90m  alpha\u001b[39m  \u001b[31mlost\u001b[39m  \u001b[90m5m 0s\u001b[39m  \u001b[90mclaude-sonnet-5-5\u001b[39m  \u001b[90mhigh\u001b[39m  \u001b[90m42%\u001b[39m  \u001b[90mrefactor the parser and keep the public API stable\u001b[39m"
+      ]
+    },
+    {
+      "settings": {
+        "statusWidgetMaxRows": 8,
+        "taskMaxChars": 80,
+        "minTaskCols": 16
+      },
+      "now": 1800000000000,
+      "name": "unknown",
+      "width": 120,
+      "local": "idle",
+      "snapshot": {
+        "agents": [
+          {
+            "label": "alpha",
+            "state": "unknown",
+            "definition": "worker",
+            "sessionId": "session-alpha",
+            "startedAt": 1799999700000,
+            "model": "anthropic/claude-sonnet-5-5",
+            "thinking": "high",
+            "contextPercent": 42,
+            "task": "refactor the parser and keep the public API stable"
+          }
+        ],
+        "stale": false,
+        "unavailable": false,
+        "runStartedAt": 1799994600000,
+        "breadcrumb": [
+          {
+            "text": "owner",
+            "role": "owner"
+          }
+        ]
+      },
+      "expected": [
+        "\u001b[90m○\u001b[39m\u001b[90m \u001b[39m\u001b[37m\u001b[1mowner\u001b[22m\u001b[39m\u001b[90m\u001b[39m\u001b[36m · 1h 30m\u001b[39m\u001b[90m  ? 1\u001b[39m",
+        "\u001b[90m└─ \u001b[39m\u001b[33m? \u001b[39m\u001b[1mworker\u001b[22m\u001b[90m  alpha\u001b[39m  \u001b[33munknown\u001b[39m  \u001b[90m5m 0s\u001b[39m  \u001b[90mclaude-sonnet-5-5\u001b[39m  \u001b[90mhigh\u001b[39m  \u001b[90m42%\u001b[39m  \u001b[90mrefactor the parser and keep the public API stable\u001b[39m"
+      ]
+    },
+    {
+      "settings": {
+        "statusWidgetMaxRows": 8,
+        "taskMaxChars": 80,
+        "minTaskCols": 16
+      },
+      "now": 1800000000000,
+      "name": "stale snapshot",
+      "width": 120,
+      "local": "idle",
+      "snapshot": {
+        "agents": [
+          {
+            "label": "alpha",
+            "state": "working",
+            "definition": "worker",
+            "sessionId": "session-alpha",
+            "startedAt": 1799999700000,
+            "model": "anthropic/claude-sonnet-5-5",
+            "thinking": "high",
+            "contextPercent": 42,
+            "task": "refactor the parser and keep the public API stable"
+          },
+          {
+            "label": "beta",
+            "state": "blocked",
+            "definition": "worker",
+            "sessionId": "session-beta",
+            "startedAt": 1799999700000,
+            "model": "anthropic/claude-sonnet-5-5",
+            "thinking": "high",
+            "contextPercent": 42,
+            "task": "refactor the parser and keep the public API stable"
+          }
+        ],
+        "stale": true,
+        "unavailable": false,
+        "runStartedAt": 1799994600000,
+        "breadcrumb": [
+          {
+            "text": "owner",
+            "role": "owner"
+          }
+        ],
+        "refreshedAt": 1799999820000
+      },
+      "expected": [
+        "\u001b[90m○\u001b[39m\u001b[90m \u001b[39m\u001b[37m\u001b[1mowner\u001b[22m\u001b[39m\u001b[90m\u001b[39m\u001b[36m · 1h 27m\u001b[39m\u001b[90m  ● 1  ◐ 1 · \u001b[39m\u001b[33mstale\u001b[39m",
+        "\u001b[90m├─ \u001b[39m\u001b[32m● \u001b[39m\u001b[1mworker\u001b[22m\u001b[90m  alpha\u001b[39m  \u001b[32m       \u001b[39m  \u001b[90m2m 0s\u001b[39m  \u001b[90mclaude-sonnet-5-5\u001b[39m  \u001b[90mhigh\u001b[39m  \u001b[90m42%\u001b[39m  \u001b[90mrefactor the parser and keep the public API stable\u001b[39m",
+        "\u001b[90m└─ \u001b[39m\u001b[33m◐ \u001b[39m\u001b[1mworker\u001b[22m\u001b[90m  beta\u001b[39m   \u001b[33mblocked\u001b[39m  \u001b[90m2m 0s\u001b[39m  \u001b[90mclaude-sonnet-5-5\u001b[39m  \u001b[90mhigh\u001b[39m  \u001b[90m42%\u001b[39m  \u001b[90mrefactor the parser and keep the public API stable\u001b[39m"
+      ]
+    },
+    {
+      "settings": {
+        "statusWidgetMaxRows": 8,
+        "taskMaxChars": 80,
+        "minTaskCols": 16
+      },
+      "now": 1800000000000,
+      "name": "unavailable",
+      "width": 120,
+      "local": "unknown",
+      "snapshot": {
+        "agents": [],
+        "stale": false,
+        "unavailable": true
+      },
+      "expected": [
+        "\u001b[33m?\u001b[39m\u001b[90m \u001b[39m\u001b[90m?\u001b[39m\u001b[33m  unavailable\u001b[39m"
+      ]
+    },
+    {
+      "settings": {
+        "statusWidgetMaxRows": 8,
+        "taskMaxChars": 80,
+        "minTaskCols": 16
+      },
+      "now": 1800000000000,
+      "name": "stale row with inactivity",
+      "width": 120,
+      "local": "working",
+      "snapshot": {
+        "agents": [
+          {
+            "label": "alpha",
+            "state": "working",
+            "definition": "worker",
+            "sessionId": "session-alpha",
+            "startedAt": 1799999700000,
+            "model": "anthropic/claude-sonnet-5-5",
+            "thinking": "high",
+            "contextPercent": 42,
+            "task": "refactor the parser and keep the public API stable",
+            "stale": true,
+            "inactiveMs": 420000
+          }
+        ],
+        "stale": false,
+        "unavailable": false,
+        "runStartedAt": 1799994600000,
+        "breadcrumb": [
+          {
+            "text": "owner",
+            "role": "owner"
+          }
+        ]
+      },
+      "expected": [
+        "\u001b[32m●\u001b[39m\u001b[90m \u001b[39m\u001b[37m\u001b[1mowner\u001b[22m\u001b[39m\u001b[90m\u001b[39m\u001b[36m · 1h 30m\u001b[39m\u001b[90m  ● 1\u001b[39m",
+        "\u001b[90m└─ \u001b[39m\u001b[32m⠋ \u001b[39m\u001b[1mworker\u001b[22m\u001b[90m  alpha\u001b[39m  \u001b[90m5m 0s\u001b[39m  \u001b[90mclaude-sonnet-5-5\u001b[39m  \u001b[90mhigh\u001b[39m  \u001b[90m42%\u001b[39m  \u001b[90minactive 7m\u001b[39m  \u001b[90mrefactor the parser and keep the public API stable\u001b[39m"
+      ]
+    },
+    {
+      "settings": {
+        "statusWidgetMaxRows": 8,
+        "taskMaxChars": 80,
+        "minTaskCols": 16
+      },
+      "now": 1800000000000,
+      "name": "interrupt recovery overdue",
+      "width": 120,
+      "local": "working",
+      "snapshot": {
+        "agents": [
+          {
+            "label": "alpha",
+            "state": "working",
+            "definition": "worker",
+            "sessionId": "session-alpha",
+            "startedAt": 1799999700000,
+            "model": "anthropic/claude-sonnet-5-5",
+            "thinking": "high",
+            "contextPercent": 42,
+            "task": "refactor the parser and keep the public API stable",
+            "interruptRecovery": {
+              "request_id": "req-9",
+              "phase": "awaiting_settlement",
+              "pending_ms": 120000,
+              "overdue": true
+            }
+          },
+          {
+            "label": "beta",
+            "state": "working",
+            "definition": "worker",
+            "sessionId": "session-beta",
+            "startedAt": 1799999700000,
+            "model": "anthropic/claude-sonnet-5-5",
+            "thinking": "high",
+            "contextPercent": 42,
+            "task": "refactor the parser and keep the public API stable",
+            "interruptRecovery": {
+              "request_id": "req-10",
+              "phase": "awaiting_ack",
+              "pending_ms": 5000,
+              "overdue": false
+            }
+          }
+        ],
+        "stale": false,
+        "unavailable": false,
+        "runStartedAt": 1799994600000,
+        "breadcrumb": [
+          {
+            "text": "owner",
+            "role": "owner"
+          }
+        ]
+      },
+      "expected": [
+        "\u001b[32m●\u001b[39m\u001b[90m \u001b[39m\u001b[37m\u001b[1mowner\u001b[22m\u001b[39m\u001b[90m\u001b[39m\u001b[36m · 1h 30m\u001b[39m\u001b[90m  ● 2\u001b[39m",
+        "\u001b[90m├─ \u001b[39m\u001b[32m⠋ \u001b[39m\u001b[1mworker\u001b[22m\u001b[90m  alpha\u001b[39m  \u001b[32minterrupt overdue: settlement     \u001b[39m  \u001b[90m5m 0s\u001b[39m  \u001b[90mclaude-sonnet-5-5\u001b[39m  \u001b[90mhigh\u001b[39m  \u001b[90m42%\u001b[39m  \u001b[90mrefactor the parser and ke\u001b[0m…\u001b[0m\u001b[39m",
+        "\u001b[90m└─ \u001b[39m\u001b[32m⠋ \u001b[39m\u001b[1mworker\u001b[22m\u001b[90m  beta\u001b[39m   \u001b[32minterrupt pending: acknowledgement\u001b[39m  \u001b[90m5m 0s\u001b[39m  \u001b[90mclaude-sonnet-5-5\u001b[39m  \u001b[90mhigh\u001b[39m  \u001b[90m42%\u001b[39m  \u001b[90mrefactor the parser and ke\u001b[0m…\u001b[0m\u001b[39m"
+      ]
+    },
+    {
+      "settings": {
+        "statusWidgetMaxRows": 8,
+        "taskMaxChars": 80,
+        "minTaskCols": 16
+      },
+      "now": 1800000000000,
+      "name": "idle owner with active agents",
+      "width": 120,
+      "local": "idle",
+      "snapshot": {
+        "agents": [
+          {
+            "label": "alpha",
+            "state": "working",
+            "definition": "worker",
+            "sessionId": "session-alpha",
+            "startedAt": 1799999700000,
+            "model": "anthropic/claude-sonnet-5-5",
+            "thinking": "high",
+            "contextPercent": 42,
+            "task": "refactor the parser and keep the public API stable"
+          },
+          {
+            "label": "beta",
+            "state": "settling",
+            "definition": "worker",
+            "sessionId": "session-beta",
+            "startedAt": 1799999700000,
+            "model": "anthropic/claude-sonnet-5-5",
+            "thinking": "high",
+            "contextPercent": 42,
+            "task": "refactor the parser and keep the public API stable"
+          }
+        ],
+        "stale": false,
+        "unavailable": false,
+        "runStartedAt": 1799994600000,
+        "breadcrumb": [
+          {
+            "text": "owner",
+            "role": "owner"
+          }
+        ]
+      },
+      "expected": [
+        "\u001b[36m◉\u001b[39m\u001b[90m \u001b[39m\u001b[37m\u001b[1mowner\u001b[22m\u001b[39m\u001b[90m\u001b[39m\u001b[36m · 1h 30m\u001b[39m\u001b[90m  ● 1  ◌ 1\u001b[39m",
+        "\u001b[90m├─ \u001b[39m\u001b[32m⠋ \u001b[39m\u001b[1mworker\u001b[22m\u001b[90m  alpha\u001b[39m  \u001b[90m5m 0s\u001b[39m  \u001b[90mclaude-sonnet-5-5\u001b[39m  \u001b[90mhigh\u001b[39m  \u001b[90m42%\u001b[39m  \u001b[90mrefactor the parser and keep the public API stable\u001b[39m",
+        "\u001b[90m└─ \u001b[39m\u001b[36m◌ \u001b[39m\u001b[1mworker\u001b[22m\u001b[90m  beta\u001b[39m   \u001b[90m5m 0s\u001b[39m  \u001b[90mclaude-sonnet-5-5\u001b[39m  \u001b[90mhigh\u001b[39m  \u001b[90m42%\u001b[39m  \u001b[90mrefactor the parser and keep the public API stable\u001b[39m"
+      ]
+    },
+    {
+      "settings": {
+        "statusWidgetMaxRows": 8,
+        "taskMaxChars": 80,
+        "minTaskCols": 16
+      },
+      "now": 1800000000000,
+      "name": "parent and child tree",
+      "width": 120,
+      "local": "working",
+      "snapshot": {
+        "agents": [
+          {
+            "label": "root",
+            "state": "working",
+            "definition": "lead",
+            "sessionId": "session-root",
+            "startedAt": 1799999700000
+          },
+          {
+            "label": "kid-a",
+            "state": "working",
+            "definition": "scout",
+            "sessionId": "session-kid-a",
+            "startedAt": 1799999700000,
+            "parentLabel": "root"
+          },
+          {
+            "label": "kid-b",
+            "state": "working",
+            "definition": "scout",
+            "sessionId": "session-kid-b",
+            "startedAt": 1799999700000,
+            "parentLabel": "root"
+          },
+          {
+            "label": "grandkid",
+            "state": "blocked",
+            "definition": "reviewer",
+            "sessionId": "session-grandkid",
+            "startedAt": 1799999700000,
+            "parentLabel": "kid-a"
+          },
+          {
+            "label": "cycle-a",
+            "state": "working",
+            "definition": "worker",
+            "sessionId": "session-cycle-a",
+            "startedAt": 1799999700000,
+            "parentLabel": "cycle-b"
+          },
+          {
+            "label": "cycle-b",
+            "state": "working",
+            "definition": "worker",
+            "sessionId": "session-cycle-b",
+            "startedAt": 1799999700000,
+            "parentLabel": "cycle-a"
+          }
+        ],
+        "stale": false,
+        "unavailable": false,
+        "runStartedAt": 1799994600000,
+        "breadcrumb": [
+          {
+            "text": "owner",
+            "role": "owner"
+          }
+        ]
+      },
+      "expected": [
+        "\u001b[32m●\u001b[39m\u001b[90m \u001b[39m\u001b[37m\u001b[1mowner\u001b[22m\u001b[39m\u001b[90m\u001b[39m\u001b[36m · 1h 30m\u001b[39m\u001b[90m  ● 5  ◐ 1\u001b[39m",
+        "\u001b[90m└─ \u001b[39m\u001b[32m⠋ \u001b[39m\u001b[1mlead    \u001b[22m\u001b[90m  root\u001b[39m            \u001b[32m       \u001b[39m  \u001b[90m5m 0s\u001b[39m",
+        "\u001b[90m   ├─ \u001b[39m\u001b[32m⠋ \u001b[39m\u001b[1mscout   \u001b[22m\u001b[90m  kid-a\u001b[39m        \u001b[32m       \u001b[39m  \u001b[90m5m 0s\u001b[39m",
+        "\u001b[90m   │  └─ \u001b[39m\u001b[33m◐ \u001b[39m\u001b[1mreviewer\u001b[22m\u001b[90m  grandkid\u001b[39m  \u001b[33mblocked\u001b[39m  \u001b[90m5m 0s\u001b[39m",
+        "\u001b[90m   └─ \u001b[39m\u001b[32m⠋ \u001b[39m\u001b[1mscout   \u001b[22m\u001b[90m  kid-b\u001b[39m        \u001b[32m       \u001b[39m  \u001b[90m5m 0s\u001b[39m",
+        "\u001b[90m├─ \u001b[39m\u001b[32m⠋ \u001b[39m\u001b[1mworker  \u001b[22m\u001b[90m  cycle-a\u001b[39m         \u001b[32m       \u001b[39m  \u001b[90m5m 0s\u001b[39m",
+        "\u001b[90m├─ \u001b[39m\u001b[32m⠋ \u001b[39m\u001b[1mworker  \u001b[22m\u001b[90m  cycle-b\u001b[39m         \u001b[32m       \u001b[39m  \u001b[90m5m 0s\u001b[39m"
+      ]
+    },
+    {
+      "settings": {
+        "statusWidgetMaxRows": 5,
+        "taskMaxChars": 80,
+        "minTaskCols": 16
+      },
+      "now": 1800000000000,
+      "name": "many agents beyond the row cap",
+      "width": 100,
+      "local": "working",
+      "snapshot": {
+        "agents": [
+          {
+            "label": "agent-00",
+            "state": "working",
+            "definition": "worker",
+            "sessionId": "session-agent-00",
+            "startedAt": 1799999700000,
+            "task": "task number 0"
+          },
+          {
+            "label": "agent-01",
+            "state": "blocked",
+            "definition": "worker",
+            "sessionId": "session-agent-01",
+            "startedAt": 1799999700000,
+            "task": "task number 1"
+          },
+          {
+            "label": "agent-02",
+            "state": "settling",
+            "definition": "worker",
+            "sessionId": "session-agent-02",
+            "startedAt": 1799999700000,
+            "task": "task number 2"
+          },
+          {
+            "label": "agent-03",
+            "state": "starting",
+            "definition": "worker",
+            "sessionId": "session-agent-03",
+            "startedAt": 1799999700000,
+            "task": "task number 3"
+          },
+          {
+            "label": "agent-04",
+            "state": "working",
+            "definition": "worker",
+            "sessionId": "session-agent-04",
+            "startedAt": 1799999700000,
+            "task": "task number 4"
+          },
+          {
+            "label": "agent-05",
+            "state": "blocked",
+            "definition": "worker",
+            "sessionId": "session-agent-05",
+            "startedAt": 1799999700000,
+            "task": "task number 5"
+          },
+          {
+            "label": "agent-06",
+            "state": "settling",
+            "definition": "worker",
+            "sessionId": "session-agent-06",
+            "startedAt": 1799999700000,
+            "task": "task number 6"
+          },
+          {
+            "label": "agent-07",
+            "state": "starting",
+            "definition": "worker",
+            "sessionId": "session-agent-07",
+            "startedAt": 1799999700000,
+            "task": "task number 7"
+          },
+          {
+            "label": "agent-08",
+            "state": "working",
+            "definition": "worker",
+            "sessionId": "session-agent-08",
+            "startedAt": 1799999700000,
+            "task": "task number 8"
+          },
+          {
+            "label": "agent-09",
+            "state": "blocked",
+            "definition": "worker",
+            "sessionId": "session-agent-09",
+            "startedAt": 1799999700000,
+            "task": "task number 9"
+          },
+          {
+            "label": "agent-10",
+            "state": "settling",
+            "definition": "worker",
+            "sessionId": "session-agent-10",
+            "startedAt": 1799999700000,
+            "task": "task number 10"
+          },
+          {
+            "label": "agent-11",
+            "state": "starting",
+            "definition": "worker",
+            "sessionId": "session-agent-11",
+            "startedAt": 1799999700000,
+            "task": "task number 11"
+          }
+        ],
+        "stale": false,
+        "unavailable": false,
+        "runStartedAt": 1799994600000,
+        "breadcrumb": [
+          {
+            "text": "owner",
+            "role": "owner"
+          }
+        ]
+      },
+      "expected": [
+        "\u001b[32m●\u001b[39m\u001b[90m \u001b[39m\u001b[37m\u001b[1mowner\u001b[22m\u001b[39m\u001b[90m\u001b[39m\u001b[36m · 1h 30m\u001b[39m\u001b[90m  ● 3  ◐ 3  ◌ 6\u001b[39m",
+        "\u001b[90m├─ \u001b[39m\u001b[32m⠋ \u001b[39m\u001b[1mworker\u001b[22m\u001b[90m  agent-00\u001b[39m  \u001b[32m       \u001b[39m  \u001b[90m5m 0s\u001b[39m  \u001b[90mtask number 0\u001b[39m",
+        "\u001b[90m├─ \u001b[39m\u001b[33m◐ \u001b[39m\u001b[1mworker\u001b[22m\u001b[90m  agent-01\u001b[39m  \u001b[33mblocked\u001b[39m  \u001b[90m5m 0s\u001b[39m  \u001b[90mtask number 1\u001b[39m",
+        "\u001b[90m├─ \u001b[39m\u001b[36m◌ \u001b[39m\u001b[1mworker\u001b[22m\u001b[90m  agent-02\u001b[39m  \u001b[36m       \u001b[39m  \u001b[90m5m 0s\u001b[39m  \u001b[90mtask number 2\u001b[39m",
+        "… more"
+      ]
+    },
+    {
+      "settings": {
+        "statusWidgetMaxRows": 1,
+        "taskMaxChars": 80,
+        "minTaskCols": 16
+      },
+      "now": 1800000000000,
+      "name": "row cap of one",
+      "width": 100,
+      "local": "working",
+      "snapshot": {
+        "agents": [
+          {
+            "label": "agent-00",
+            "state": "working",
+            "definition": "worker",
+            "sessionId": "session-agent-00",
+            "startedAt": 1799999700000,
+            "task": "task number 0"
+          },
+          {
+            "label": "agent-01",
+            "state": "blocked",
+            "definition": "worker",
+            "sessionId": "session-agent-01",
+            "startedAt": 1799999700000,
+            "task": "task number 1"
+          },
+          {
+            "label": "agent-02",
+            "state": "settling",
+            "definition": "worker",
+            "sessionId": "session-agent-02",
+            "startedAt": 1799999700000,
+            "task": "task number 2"
+          },
+          {
+            "label": "agent-03",
+            "state": "starting",
+            "definition": "worker",
+            "sessionId": "session-agent-03",
+            "startedAt": 1799999700000,
+            "task": "task number 3"
+          },
+          {
+            "label": "agent-04",
+            "state": "working",
+            "definition": "worker",
+            "sessionId": "session-agent-04",
+            "startedAt": 1799999700000,
+            "task": "task number 4"
+          },
+          {
+            "label": "agent-05",
+            "state": "blocked",
+            "definition": "worker",
+            "sessionId": "session-agent-05",
+            "startedAt": 1799999700000,
+            "task": "task number 5"
+          },
+          {
+            "label": "agent-06",
+            "state": "settling",
+            "definition": "worker",
+            "sessionId": "session-agent-06",
+            "startedAt": 1799999700000,
+            "task": "task number 6"
+          },
+          {
+            "label": "agent-07",
+            "state": "starting",
+            "definition": "worker",
+            "sessionId": "session-agent-07",
+            "startedAt": 1799999700000,
+            "task": "task number 7"
+          },
+          {
+            "label": "agent-08",
+            "state": "working",
+            "definition": "worker",
+            "sessionId": "session-agent-08",
+            "startedAt": 1799999700000,
+            "task": "task number 8"
+          },
+          {
+            "label": "agent-09",
+            "state": "blocked",
+            "definition": "worker",
+            "sessionId": "session-agent-09",
+            "startedAt": 1799999700000,
+            "task": "task number 9"
+          },
+          {
+            "label": "agent-10",
+            "state": "settling",
+            "definition": "worker",
+            "sessionId": "session-agent-10",
+            "startedAt": 1799999700000,
+            "task": "task number 10"
+          },
+          {
+            "label": "agent-11",
+            "state": "starting",
+            "definition": "worker",
+            "sessionId": "session-agent-11",
+            "startedAt": 1799999700000,
+            "task": "task number 11"
+          }
+        ],
+        "stale": false,
+        "unavailable": false,
+        "runStartedAt": 1799994600000,
+        "breadcrumb": [
+          {
+            "text": "owner",
+            "role": "owner"
+          }
+        ]
+      },
+      "expected": [
+        "\u001b[32m●\u001b[39m\u001b[90m \u001b[39m\u001b[37m\u001b[1mowner\u001b[22m\u001b[39m\u001b[90m\u001b[39m\u001b[36m · 1h 30m\u001b[39m\u001b[90m  ● 3  ◐ 3  ◌ 6\u001b[39m"
+      ]
+    },
+    {
+      "settings": {
+        "statusWidgetMaxRows": 4,
+        "taskMaxChars": 80,
+        "minTaskCols": 16
+      },
+      "now": 1800000000000,
+      "name": "row cap of four",
+      "width": 100,
+      "local": "working",
+      "snapshot": {
+        "agents": [
+          {
+            "label": "agent-00",
+            "state": "working",
+            "definition": "worker",
+            "sessionId": "session-agent-00",
+            "startedAt": 1799999700000,
+            "task": "task number 0"
+          },
+          {
+            "label": "agent-01",
+            "state": "blocked",
+            "definition": "worker",
+            "sessionId": "session-agent-01",
+            "startedAt": 1799999700000,
+            "task": "task number 1"
+          },
+          {
+            "label": "agent-02",
+            "state": "settling",
+            "definition": "worker",
+            "sessionId": "session-agent-02",
+            "startedAt": 1799999700000,
+            "task": "task number 2"
+          },
+          {
+            "label": "agent-03",
+            "state": "starting",
+            "definition": "worker",
+            "sessionId": "session-agent-03",
+            "startedAt": 1799999700000,
+            "task": "task number 3"
+          },
+          {
+            "label": "agent-04",
+            "state": "working",
+            "definition": "worker",
+            "sessionId": "session-agent-04",
+            "startedAt": 1799999700000,
+            "task": "task number 4"
+          },
+          {
+            "label": "agent-05",
+            "state": "blocked",
+            "definition": "worker",
+            "sessionId": "session-agent-05",
+            "startedAt": 1799999700000,
+            "task": "task number 5"
+          },
+          {
+            "label": "agent-06",
+            "state": "settling",
+            "definition": "worker",
+            "sessionId": "session-agent-06",
+            "startedAt": 1799999700000,
+            "task": "task number 6"
+          },
+          {
+            "label": "agent-07",
+            "state": "starting",
+            "definition": "worker",
+            "sessionId": "session-agent-07",
+            "startedAt": 1799999700000,
+            "task": "task number 7"
+          },
+          {
+            "label": "agent-08",
+            "state": "working",
+            "definition": "worker",
+            "sessionId": "session-agent-08",
+            "startedAt": 1799999700000,
+            "task": "task number 8"
+          },
+          {
+            "label": "agent-09",
+            "state": "blocked",
+            "definition": "worker",
+            "sessionId": "session-agent-09",
+            "startedAt": 1799999700000,
+            "task": "task number 9"
+          },
+          {
+            "label": "agent-10",
+            "state": "settling",
+            "definition": "worker",
+            "sessionId": "session-agent-10",
+            "startedAt": 1799999700000,
+            "task": "task number 10"
+          },
+          {
+            "label": "agent-11",
+            "state": "starting",
+            "definition": "worker",
+            "sessionId": "session-agent-11",
+            "startedAt": 1799999700000,
+            "task": "task number 11"
+          }
+        ],
+        "stale": false,
+        "unavailable": false,
+        "runStartedAt": 1799994600000,
+        "breadcrumb": [
+          {
+            "text": "owner",
+            "role": "owner"
+          }
+        ]
+      },
+      "expected": [
+        "\u001b[32m●\u001b[39m\u001b[90m \u001b[39m\u001b[37m\u001b[1mowner\u001b[22m\u001b[39m\u001b[90m\u001b[39m\u001b[36m · 1h 30m\u001b[39m\u001b[90m  ● 3  ◐ 3  ◌ 6\u001b[39m",
+        "\u001b[90m├─ \u001b[39m\u001b[32m⠋ \u001b[39m\u001b[1mworker\u001b[22m\u001b[90m  agent-00\u001b[39m  \u001b[32m       \u001b[39m  \u001b[90m5m 0s\u001b[39m  \u001b[90mtask number 0\u001b[39m",
+        "\u001b[90m├─ \u001b[39m\u001b[33m◐ \u001b[39m\u001b[1mworker\u001b[22m\u001b[90m  agent-01\u001b[39m  \u001b[33mblocked\u001b[39m  \u001b[90m5m 0s\u001b[39m  \u001b[90mtask number 1\u001b[39m",
+        "… more"
+      ]
+    },
+    {
+      "settings": {
+        "statusWidgetMaxRows": 8,
+        "taskMaxChars": 80,
+        "minTaskCols": 16
+      },
+      "now": 1800000000000,
+      "name": "narrow width",
+      "width": 44,
+      "local": "working",
+      "snapshot": {
+        "agents": [
+          {
+            "label": "alpha",
+            "state": "working",
+            "definition": "worker",
+            "sessionId": "session-alpha",
+            "startedAt": 1799999700000,
+            "model": "anthropic/claude-sonnet-5-5",
+            "thinking": "high",
+            "contextPercent": 42,
+            "task": "refactor the parser and keep the public API stable"
+          },
+          {
+            "label": "beta",
+            "state": "lost",
+            "definition": "worker",
+            "sessionId": "session-beta",
+            "startedAt": 1799999700000,
+            "model": "anthropic/claude-sonnet-5-5",
+            "thinking": "high",
+            "contextPercent": 42,
+            "task": "refactor the parser and keep the public API stable"
+          }
+        ],
+        "stale": false,
+        "unavailable": false,
+        "runStartedAt": 1799994600000,
+        "breadcrumb": [
+          {
+            "text": "owner",
+            "role": "owner"
+          }
+        ]
+      },
+      "expected": [
+        "\u001b[32m●\u001b[39m\u001b[90m \u001b[39m\u001b[37m\u001b[1mowner\u001b[22m\u001b[39m\u001b[90m\u001b[39m\u001b[36m · 1h 30m\u001b[39m\u001b[90m  ● 1  × 1\u001b[39m",
+        "\u001b[90m├─ \u001b[39m\u001b[32m⠋ \u001b[39m\u001b[1mworker\u001b[22m\u001b[90m  alpha\u001b[39m  \u001b[32m    \u001b[39m  \u001b[90mclaude-sonnet-5-5\u001b[0m…\u001b[0m",
+        "\u001b[90m└─ \u001b[39m\u001b[31m× \u001b[39m\u001b[1mworker\u001b[22m\u001b[90m  beta\u001b[39m   \u001b[31mlost\u001b[39m  \u001b[90mclaude-sonnet-5-5\u001b[0m…\u001b[0m"
+      ]
+    },
+    {
+      "settings": {
+        "statusWidgetMaxRows": 8,
+        "taskMaxChars": 80,
+        "minTaskCols": 16
+      },
+      "now": 1800000000000,
+      "name": "wide characters and control text",
+      "width": 90,
+      "local": "working",
+      "snapshot": {
+        "agents": [
+          {
+            "label": "日本語",
+            "state": "working",
+            "definition": "ワーカー",
+            "sessionId": "session-日本語",
+            "startedAt": 1799999700000,
+            "task": "調査\u0007して\n報告する"
+          },
+          {
+            "label": "plain",
+            "state": "working",
+            "definition": "worker",
+            "sessionId": "session-plain",
+            "startedAt": 1799999700000,
+            "task": "line one\ttab\u001b[31mred\u001b[0m"
+          }
+        ],
+        "stale": false,
+        "unavailable": false,
+        "runStartedAt": 1799994600000,
+        "breadcrumb": [
+          {
+            "text": "owner",
+            "role": "owner"
+          }
+        ]
+      },
+      "expected": [
+        "\u001b[32m●\u001b[39m\u001b[90m \u001b[39m\u001b[37m\u001b[1mowner\u001b[22m\u001b[39m\u001b[90m\u001b[39m\u001b[36m · 1h 30m\u001b[39m\u001b[90m  ● 2\u001b[39m",
+        "\u001b[90m├─ \u001b[39m\u001b[32m⠋ \u001b[39m\u001b[1mworker  \u001b[22m\u001b[90m  plain\u001b[39m   \u001b[90m5m 0s\u001b[39m  \u001b[90mline one tab [31mred [0m\u001b[39m",
+        "\u001b[90m└─ \u001b[39m\u001b[32m⠋ \u001b[39m\u001b[1mワーカー\u001b[22m\u001b[90m  日本語\u001b[39m  \u001b[90m5m 0s\u001b[39m  \u001b[90m調査 して 報告する\u001b[39m"
+      ]
+    },
+    {
+      "settings": {
+        "statusWidgetMaxRows": 8,
+        "taskMaxChars": 80,
+        "minTaskCols": 16
+      },
+      "now": 1800000000000,
+      "name": "child breadcrumb with tools",
+      "width": 120,
+      "local": "working",
+      "snapshot": {
+        "agents": [],
+        "stale": false,
+        "unavailable": false,
+        "identityOnly": true,
+        "breadcrumb": [
+          {
+            "text": "owner",
+            "role": "owner"
+          },
+          {
+            "text": "lead alpha",
+            "role": "lead"
+          },
+          {
+            "text": "scout beta",
+            "role": "scout"
+          }
+        ],
+        "ownTools": ["read", "grep", "delegate_agent", "await_owner"]
+      },
+      "expected": [
+        "\u001b[32m●\u001b[39m\u001b[90m \u001b[39m\u001b[90mowner\u001b[39m → \u001b[90mlead alpha\u001b[39m → \u001b[37m\u001b[1mscout\u001b[22m\u001b[39m\u001b[90m beta\u001b[39m\u001b[90m  [read, grep, delegate_agent, await_owner]\u001b[39m"
+      ]
+    },
+    {
+      "settings": {
+        "statusWidgetMaxRows": 8,
+        "taskMaxChars": 80,
+        "minTaskCols": 16
+      },
+      "now": 1800000000000,
+      "name": "child breadcrumb narrow and tool list cut",
+      "width": 52,
+      "local": "idle",
+      "snapshot": {
+        "agents": [],
+        "stale": false,
+        "unavailable": false,
+        "identityOnly": true,
+        "breadcrumb": [
+          {
+            "text": "owner",
+            "role": "owner"
+          },
+          {
+            "text": "lead alpha",
+            "role": "lead"
+          },
+          {
+            "text": "scout beta with a long name",
+            "role": "scout"
+          }
+        ],
+        "ownTools": ["read", "grep", "delegate_agent", "await_owner"]
+      },
+      "expected": [
+        "\u001b[90m○\u001b[39m\u001b[90m \u001b[39m\u001b[90mowner\u001b[39m → \u001b[90mlead alpha\u001b[39m → \u001b[37m\u001b[1mscout\u001b[22m\u001b[39m\u001b[90m beta with a long name\u001b[39m"
+      ]
+    },
+    {
+      "settings": {
+        "statusWidgetMaxRows": 8,
+        "taskMaxChars": 80,
+        "minTaskCols": 16
+      },
+      "now": 1800000000000,
+      "name": "child before first refresh",
+      "width": 80,
+      "local": "unknown",
+      "snapshot": {
+        "agents": [],
+        "stale": false,
+        "unavailable": true,
+        "identityOnly": true,
+        "breadcrumb": [
+          {
+            "text": "?"
+          },
+          {
+            "text": "scout beta",
+            "role": "scout"
+          }
+        ],
+        "ownTools": []
+      },
+      "expected": [
+        "\u001b[33m?\u001b[39m\u001b[90m \u001b[39m\u001b[90m?\u001b[39m → \u001b[37m\u001b[1mscout\u001b[22m\u001b[39m\u001b[90m beta\u001b[39m\u001b[33m  unavailable\u001b[39m"
+      ]
+    }
+  ]
+}

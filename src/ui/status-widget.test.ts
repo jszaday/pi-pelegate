@@ -1,0 +1,216 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { Component } from "@earendil-works/pi-tui";
+import { FakeClock } from "../../test/support/fake-clock.ts";
+import type { AgentView, AgentViewSnapshot, LocalActivity } from "../ports/services.ts";
+import { DEFAULTS } from "../settings/schema.ts";
+import type { UiTheme } from "./herdsman-presentation.ts";
+import {
+  createChildStatusWidget,
+  createOwnerStatusWidget,
+  WIDGET_KEY,
+  type WidgetHost,
+} from "./status-widget.ts";
+
+type Factory = (tui: { requestRender(): void }, theme: UiTheme) => Component;
+
+class FakeHost implements WidgetHost {
+  installs = 0;
+  clears = 0;
+  renders = 0;
+  keys: string[] = [];
+  component: Component | undefined;
+  setWidget(key: string, content: Factory | undefined): void {
+    this.keys.push(key);
+    if (!content) {
+      this.clears++;
+      this.component = undefined;
+      return;
+    }
+    this.installs++;
+    this.component = content({ requestRender: () => this.renders++ }, plainTheme);
+  }
+  lines(width = 100): string[] {
+    return [...(this.component?.render(width) ?? [])];
+  }
+}
+
+const plainTheme: UiTheme = { fg: (_color, text) => text, bold: (text) => text };
+
+class FakeView implements AgentView {
+  listeners = new Set<() => void>();
+  local: LocalActivity = "idle";
+  snap: AgentViewSnapshot = { agents: [], stale: false, unavailable: false };
+  snapshot() {
+    return this.snap;
+  }
+  localActivity() {
+    return this.local;
+  }
+  onChange(listener: () => void) {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+  emit(snap?: AgentViewSnapshot) {
+    if (snap) this.snap = snap;
+    for (const listener of this.listeners) listener();
+  }
+}
+
+const withAgents = (count: number): AgentViewSnapshot => ({
+  agents: Array.from({ length: count }, (_, index) => ({
+    label: `agent-${index}`,
+    state: "working" as const,
+    definition: "worker",
+  })),
+  stale: false,
+  unavailable: false,
+  breadcrumb: [{ text: "owner" }],
+});
+
+function setup(ui: Partial<typeof DEFAULTS.ui> = {}, make = createOwnerStatusWidget) {
+  const host = new FakeHost();
+  const view = new FakeView();
+  const clock = new FakeClock(1_000_000);
+  const settings = { ...DEFAULTS.ui, ...ui };
+  const widget = make({ host, view, clock, settings: () => settings });
+  return { host, view, clock, settings, widget };
+}
+
+test("start installs the widget under the key 'pelegate' and draws the current view", () => {
+  const { host, view, widget } = setup();
+  view.snap = withAgents(2);
+  widget.start();
+  assert.deepEqual(host.keys, [WIDGET_KEY]);
+  assert.equal(WIDGET_KEY, "pelegate");
+  assert.equal(host.lines().length, 3);
+  assert.equal(host.renders, 1);
+});
+
+test("throttle: changes inside the interval draw once, at the end of the interval", () => {
+  const { host, view, clock, settings, widget } = setup();
+  widget.start();
+  assert.equal(host.renders, 1);
+  view.emit(withAgents(1));
+  view.emit(withAgents(2));
+  view.emit(withAgents(3));
+  assert.equal(host.renders, 1, "no redraw inside the minimum interval");
+  clock.advance(settings.presentationMinIntervalMs - 1);
+  assert.equal(host.renders, 1);
+  clock.advance(1);
+  assert.equal(host.renders, 2, "one trailing redraw");
+  assert.equal(host.lines().length, 4, "the trailing redraw shows the last change");
+});
+
+test("throttle negative control: a change after the interval draws immediately", () => {
+  const { host, view, clock, settings, widget } = setup();
+  widget.start();
+  clock.advance(settings.presentationMinIntervalMs);
+  view.emit(withAgents(1));
+  assert.equal(host.renders, 2);
+  assert.equal(clock.pending, 0, "no timer left behind");
+});
+
+test("throttle follows the setting: a shorter interval redraws sooner", () => {
+  const { host, view, clock, widget } = setup({ presentationMinIntervalMs: 100 });
+  widget.start();
+  view.emit(withAgents(1));
+  clock.advance(100);
+  assert.equal(host.renders, 2);
+});
+
+test("row cap: the widget shows at most statusWidgetMaxRows lines and ends in '… more'", () => {
+  const { host, view, widget } = setup({ statusWidgetMaxRows: 4 });
+  view.snap = withAgents(10);
+  widget.start();
+  const lines = host.lines();
+  assert.equal(lines.length, 4);
+  assert.match(lines.at(-1)!, /… more/u);
+});
+
+test("row cap negative control: a larger cap shows every agent", () => {
+  const { host, view, widget } = setup({ statusWidgetMaxRows: 64 });
+  view.snap = withAgents(10);
+  widget.start();
+  assert.equal(host.lines().length, 11);
+});
+
+test("row cap 0 keeps the widget out, and a later nonzero cap brings it in", () => {
+  const { host, view, clock, settings, widget } = setup({ statusWidgetMaxRows: 0 });
+  view.snap = withAgents(2);
+  widget.start();
+  assert.equal(host.installs, 0, "hidden: nothing installed");
+  settings.statusWidgetMaxRows = 8;
+  clock.advance(settings.presentationMinIntervalMs);
+  view.emit();
+  assert.equal(host.installs, 1);
+  assert.equal(host.lines().length, 3);
+  settings.statusWidgetMaxRows = 0;
+  clock.advance(settings.presentationMinIntervalMs);
+  view.emit();
+  assert.equal(host.clears, 1, "setting the cap to 0 clears the widget");
+});
+
+test("dispose clears the widget, unsubscribes and cancels a pending redraw; twice is harmless", () => {
+  const { host, view, clock, settings, widget } = setup();
+  widget.start();
+  view.emit(withAgents(1));
+  assert.equal(clock.pending, 1);
+  widget.dispose();
+  assert.equal(host.clears, 1);
+  assert.equal(view.listeners.size, 0);
+  assert.equal(clock.pending, 0);
+  widget.dispose();
+  assert.equal(host.clears, 1, "second dispose does nothing");
+  const rendersBefore = host.renders;
+  view.emit(withAgents(2));
+  widget.refresh();
+  clock.advance(settings.presentationMinIntervalMs * 2);
+  assert.equal(host.renders, rendersBefore, "nothing draws after dispose");
+  assert.equal(host.installs, 1, "nothing reinstalls after dispose");
+});
+
+test("dispose before start installs nothing and does not clear", () => {
+  const { host, widget } = setup();
+  widget.dispose();
+  widget.start();
+  assert.deepEqual(host.keys, []);
+});
+
+test("start twice subscribes once", () => {
+  const { view, widget } = setup();
+  widget.start();
+  widget.start();
+  assert.equal(view.listeners.size, 1);
+});
+
+test("the component renders the latest snapshot and this session's live activity", () => {
+  const { host, view, widget } = setup();
+  view.snap = withAgents(1);
+  widget.start();
+  assert.match(host.lines()[0]!, /^◉ owner/u);
+  view.local = "working";
+  assert.match(host.lines()[0]!, /^● owner/u, "activity is read at render time");
+});
+
+test("the child widget shows the identity line only; the owner widget shows rows", () => {
+  const child = setup({}, createChildStatusWidget);
+  child.view.snap = { ...withAgents(3), ownTools: ["read"] };
+  child.widget.start();
+  assert.equal(child.host.lines().length, 1);
+  assert.match(child.host.lines()[0]!, /\[read\]/u);
+  const owner = setup();
+  owner.view.snap = { ...withAgents(3), ownTools: ["read"] };
+  owner.widget.start();
+  assert.equal(owner.host.lines().length, 4);
+});
+
+test("the spinner frame advances once per redraw", () => {
+  const { host, view, clock, settings, widget } = setup();
+  view.snap = withAgents(1);
+  widget.start();
+  const first = host.lines()[1]!;
+  clock.advance(settings.presentationMinIntervalMs);
+  view.emit();
+  assert.notEqual(host.lines()[1], first);
+});
