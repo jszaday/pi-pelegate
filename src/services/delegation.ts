@@ -35,6 +35,7 @@ import { checkCapacity, checkScopeCapacity, occupiesSlot } from "../core/capacit
 import { deriveLabel, isValidLabel, parseResultRef } from "../core/correlation.ts";
 import { finishedAt } from "../core/agent-state.ts";
 import { checkDepth } from "../core/depth.ts";
+import { launchModel } from "../core/launch-args.ts";
 import { UUID_PATTERN } from "../kinds/common.ts";
 import type { AgentDefinition, DefinitionCatalog, LaunchPlan } from "../ports/definitions.ts";
 import type { HcBackend, HcTerminal, TerminalId } from "../ports/hc.ts";
@@ -146,6 +147,8 @@ interface Reserved {
   requestId: string;
   sessionId: string;
   plan: LaunchPlan;
+  /** The model the launch argv fixes (owner model, definition args, `launch.extraArgs`; last wins). */
+  launchedModel?: string;
   /** Resume only: what the mailbox held before this launch. */
   prior?: { state: AgentState; bootstrap?: BootstrapRecord };
 }
@@ -170,17 +173,6 @@ const LIVE_LIFECYCLES: readonly AgentState["lifecycle"][] = [
 ];
 
 type HcLikeError = Error & { kind?: string; method?: string; hint?: string };
-
-/** The `--model` token a plan passes to pi; the last one wins, as in pi. */
-function planModel(args: readonly string[]): string | undefined {
-  let found: string | undefined;
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i]!;
-    if (arg === "--model" && i + 1 < args.length) found = args[i + 1];
-    else if (arg.startsWith("--model=")) found = arg.slice("--model=".length);
-  }
-  return found;
-}
 
 const errorText = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
@@ -1046,6 +1038,8 @@ export class Delegation implements DelegationService {
         ...(identity.terminalId === undefined ? {} : { parentTerminalId: identity.terminalId }),
         outliveParent: settings.delegation.childrenOutliveOwner,
       });
+      const launched = launchModel(built.params.argv);
+      if (launched !== undefined) r.launchedModel = launched;
       warnings = [...target.task.warnings, ...built.warnings];
       // The child claims the mailbox as its first act (child-runtime), so the owner's startup
       // claim must be gone before the terminal exists. The state and request are already written,
@@ -1193,18 +1187,18 @@ export class Delegation implements DelegationService {
 
   /**
    * Checks what the child says it started with against the request. The directory is always
-   * checked; the model only when the plan fixed one (an inherited model is not asserted, as in
-   * ChildRuntime). A field the child did not echo is not verified, which keeps older records valid.
+   * checked; the model against the one the launch argv fixes, whether from the definition, an
+   * inherited owner model or `launch.extraArgs` (the same argv ChildRuntime checks). A field the child did not echo is not verified, which keeps older records valid.
    */
   async #verifyEcho(echo: StartupEcho | undefined, r: Reserved): Promise<Outcome<true>> {
     const mismatch = (what: "model" | "working directory", expected: string, actual: string) =>
       fail(
         "launch_failed",
         `The child ${JSON.stringify(r.label)} started with the wrong ${what}: expected ${JSON.stringify(expected)} but it reported ${JSON.stringify(actual)}.`,
-        `Stop the agent, check ${what === "model" ? "pi's model list and settings in this environment" : "that the directory exists and is not remapped by a link or mount"}, then delegate again.`,
+        `The launch was rolled back and nothing is left running. Check ${what === "model" ? "pi's model list and settings in this environment" : "that the directory exists and is not remapped by a link or mount"}, then delegate again.`,
         { label: r.label, expected, actual },
       );
-    const model = planModel(r.plan.args);
+    const model = r.launchedModel;
     if (
       model !== undefined &&
       echo?.model !== undefined &&

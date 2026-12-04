@@ -25,6 +25,7 @@
 // rebuilt for a restart on the same runtime also lacks pi's context until the next pi event.
 
 import { CHILD_TOOLS } from "../child-tools/registry.ts";
+import { launchModel } from "../core/launch-args.ts";
 import type { ChildSession, Clock, Logger, SelfIdentity } from "../ports/runtime.ts";
 import type { AgentView } from "../ports/services.ts";
 import type {
@@ -108,17 +109,6 @@ function depthLimited(): OwnerServices {
     inspection: { listAgents: out, inspect: out, transcript: out, readEvidence: out },
     peers: peersForChildren(),
   };
-}
-
-/** `--model <token>` or `--model=<token>` in the launch argv (D5); the last one wins, as in pi. */
-export function launchModel(argv: readonly string[]): string | undefined {
-  let found: string | undefined;
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i]!;
-    if (arg === "--model" && i + 1 < argv.length) found = argv[i + 1];
-    else if (arg.startsWith("--model=")) found = arg.slice("--model=".length);
-  }
-  return found;
 }
 
 /** True while an agent this child launched is still working or its result is not yet delivered. */

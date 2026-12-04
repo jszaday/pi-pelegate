@@ -405,7 +405,8 @@ export class LifecycleWorld {
         const { agents: _agents, ...rest } = d.frontmatter;
         return { ...d, frontmatter: rest };
       },
-      ownerModel: () => "owner/model",
+      // The model the fake child reports (service-harness modelInfo), so the startup echo check passes.
+      ownerModel: () => "test-model",
     };
   }
 

@@ -463,7 +463,23 @@ test("startup echo: a child that started with another model than the plan fixed 
   assert.match(err.message, /wrong model/);
   assert.match(err.message, /expected "anthropic\/fixed" but it reported "openai\/other"/);
   assert.match(err.action, /model list/);
+  assert.doesNotMatch(err.action, /Stop the agent/);
+  assert.match(err.action, /rolled back/);
   await world.assertClean("drift");
+});
+
+test("startup echo: a --model in launch.extraArgs wins over the definition's, as in the child", async (t) => {
+  const world = await newWorld(t, {
+    settings: settingsWith({ launch: { extraArgs: ["--model", "b/y"] } }),
+  });
+  world.catalog.planArgs = ["--model", "a/x"];
+  world.child = "ready";
+  world.echo = { cwd: "/work", model: "a/x" };
+  const err = expectFailure(await delegate(world, { label: "stale" }), "launch_failed");
+  assert.match(err.message, /expected "b\/y" but it reported "a\/x"/);
+  await world.assertClean("stale");
+  world.echo = { cwd: "/work", model: "b/y" };
+  expectOk(await delegate(world, { label: "extra" }));
 });
 
 test("startup echo: a matching child passes, comparing real paths and model ids case-insensitively", async (t) => {
@@ -475,11 +491,20 @@ test("startup echo: a matching child passes, comparing real paths and model ids 
   expectOk(await delegate(world, { label: "match" }));
 });
 
-test("startup echo: a child without echo fields passes, and an inherited model is not asserted", async (t) => {
+test("startup echo: a child without echo fields passes", async (t) => {
   const world = await newWorld(t);
   world.child = "ready";
   expectOk(await delegate(world, { label: "old" }));
+});
+
+test("startup echo: an inherited owner model is passed in argv and asserted", async (t) => {
+  const world = await newWorld(t);
+  world.child = "ready";
   world.echo = { model: "openai/whatever" };
+  const err = expectFailure(await delegate(world, { label: "drifted" }), "launch_failed");
+  assert.match(err.message, /expected "owner\/model" but it reported "openai\/whatever"/);
+  await world.assertClean("drifted");
+  world.echo = { model: "owner/model" };
   expectOk(await delegate(world, { label: "inherit" }));
 });
 
