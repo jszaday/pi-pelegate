@@ -19,8 +19,8 @@
 // - A child whose contract does not parse stays a plain pi session and says why.
 // - Commands are registered for a child too; /pelegate shows its own children when it may delegate,
 //   else its own identity view.
-// TODO(child-owner-widget): P3. A delegating child shows only the child (identity) widget, not a
-// row per grandchild; both widgets share the "pelegate" key. Current behavior: /pelegate lists them.
+// - The child widget shows the identity line and, once this child may delegate and has agents,
+//   their rows from its own status tracker (the same nested tree the owner widget draws).
 // TODO(session-restart-context): P3 (see owner-root.ts NotifierSlot). The ChildSession adapter
 // rebuilt for a restart on the same runtime also lacks pi's context until the next pi event.
 
@@ -352,6 +352,7 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
         view: rt.view,
         clock: deps.clock,
         settings: () => effective().ui,
+        subtree: () => parts.side?.status,
       });
       parts.widget = widget;
       widget.start();

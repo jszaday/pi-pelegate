@@ -1,8 +1,8 @@
-// Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: widget lifecycle rebuilt around the AgentView port, a Clock, coalesced redraws and a spinner tick separate from data refreshes; supervisor, focus, git and polling code removed.
+// Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: widget lifecycle rebuilt around the AgentView port, a Clock, coalesced redraws and a spinner tick separate from data refreshes; supervisor, focus, git and polling code removed; a delegating child's widget also shows its own subtree.
 
 import type { Component } from "@earendil-works/pi-tui";
 import type { Clock, TimerHandle } from "../ports/runtime.ts";
-import type { AgentView } from "../ports/services.ts";
+import type { AgentView, AgentViewSnapshot } from "../ports/services.ts";
 import type { Settings } from "../settings/schema.ts";
 import { animates, type UiTheme } from "./herdsman-presentation.ts";
 import { renderStatusWidget } from "./status-render.ts";
@@ -26,6 +26,12 @@ export interface StatusWidgetDeps {
   clock: Clock;
   /** Read at every redraw, so a settings reload applies without rebuilding the widget. */
   settings: () => Settings["ui"];
+  /**
+   * Child widget only: the agents this child started (its own status tracker), once it may
+   * delegate. Read at every refresh, since the tracker is built after the widget. While it is
+   * absent or shows no agent, the child widget is the identity line alone.
+   */
+  subtree?: () => AgentView | undefined;
 }
 
 export interface StatusWidgetController {
@@ -56,10 +62,29 @@ function createController(variant: Variant, deps: StatusWidgetDeps): StatusWidge
   let frame = 0;
   let animation: { handle: TimerHandle; everyMs: number } | undefined;
   let requestRender: (() => void) | undefined;
-  // The child widget shows only its own identity line (herdsman sets identityOnly always).
-  const read = () => {
+  let subtree: { view: AgentView; unsubscribe: () => void } | undefined;
+  // The child widget shows its identity line (herdsman sets identityOnly always), plus the rows of
+  // its own subtree when it has delegated: the same tree the owner widget draws.
+  const read = (): AgentViewSnapshot => {
     const current = view.snapshot();
-    return variant === "child" ? { ...current, identityOnly: true } : current;
+    if (variant === "owner") return current;
+    const rows = subtree?.view.snapshot();
+    if (rows === undefined || rows.agents.length === 0) return { ...current, identityOnly: true };
+    return {
+      ...current,
+      identityOnly: false,
+      agents: rows.agents,
+      stale: current.stale || rows.stale,
+      unavailable: current.unavailable || rows.unavailable,
+      ...(rows.usage !== undefined ? { usage: rows.usage } : {}),
+    };
+  };
+  /** Follows the subtree view once it exists (child widget only). */
+  const syncSubtree = () => {
+    const next = variant === "child" ? deps.subtree?.() : undefined;
+    if (next === subtree?.view) return;
+    subtree?.unsubscribe();
+    subtree = next === undefined ? undefined : { view: next, unsubscribe: next.onChange(refresh) };
   };
   let snapshot = read();
 
@@ -140,8 +165,9 @@ function createController(variant: Variant, deps: StatusWidgetDeps): StatusWidge
     requestRender?.();
   };
 
-  const refresh = () => {
+  function refresh(): void {
     if (disposed) return;
+    syncSubtree();
     // A pending trailing redraw is rescheduled, so a changed interval takes effect now.
     timer?.cancel();
     timer = undefined;
@@ -154,7 +180,7 @@ function createController(variant: Variant, deps: StatusWidgetDeps): StatusWidge
         : Math.max(0, deps.settings().redrawCoalesceMs - (clock.now() - lastDrawAt));
     if (wait <= 0) draw();
     else timer = clock.setTimeout(draw, wait);
-  };
+  }
 
   return {
     start() {
@@ -171,6 +197,8 @@ function createController(variant: Variant, deps: StatusWidgetDeps): StatusWidge
       stopAnimation();
       unsubscribe?.();
       unsubscribe = undefined;
+      subtree?.unsubscribe();
+      subtree = undefined;
       uninstall();
     },
   };
@@ -180,6 +208,9 @@ function createController(variant: Variant, deps: StatusWidgetDeps): StatusWidge
 export const createOwnerStatusWidget = (deps: StatusWidgetDeps): StatusWidgetController =>
   createController("owner", deps);
 
-/** The child-side widget: the identity line (ancestry breadcrumb, own tools) under the same key. */
+/**
+ * The child-side widget: the identity line (ancestry breadcrumb, own tools) under the same key,
+ * followed by the rows of `subtree` once this child has agents of its own.
+ */
 export const createChildStatusWidget = (deps: StatusWidgetDeps): StatusWidgetController =>
   createController("child", deps);

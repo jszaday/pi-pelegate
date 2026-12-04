@@ -171,12 +171,6 @@ Deferred items only. Priority: P2 important, P3 later.
 - Trigger: an alert is lost or misplaced after a session restart on the same runtime.
 - Pointer: `NotifierSlot` in `src/runtime/owner-root.ts`.
 
-## P3: `child-owner-widget`
-
-- Current behavior: a delegating child shows only the child identity widget, not a row per grandchild. Both widgets share the `pelegate` key. `/pelegate` lists the grandchildren.
-- Trigger: a user of a delegating child needs the grandchildren in the widget.
-- Pointer: `installChildRoot` in `src/runtime/child-root.ts`, where `createChildStatusWidget` is set up.
-
 ## P3: `child-retired-delegation-block`
 
 - Current behavior: herdsman blocks `delegate_agent` and `resume_agent` in a child whose context is retired. pelegate does not, so a retired child can still start work.

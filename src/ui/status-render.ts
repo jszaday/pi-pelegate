@@ -1,4 +1,4 @@
-// Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: the render path of herdsman's StatusWidget as a pure function of snapshot, settings, time and width, without focus, git, execution and mouse-hit handling.
+// Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: a tree usage total in the header (dropped before the run time), the render path of herdsman's StatusWidget as a pure function of snapshot, settings, time and width, without focus, git, execution and mouse-hit handling.
 
 import type { AgentViewSnapshot, LocalActivity } from "../ports/services.ts";
 import type { Settings } from "../settings/schema.ts";
@@ -13,6 +13,7 @@ import {
   sanitizeSnapshot,
   type UiTheme,
 } from "./herdsman-presentation.ts";
+import { formatUsage } from "../presentation/usage.ts";
 import { truncateToWidth, visibleWidth } from "./text-width.ts";
 
 export interface StatusRenderInput {
@@ -48,6 +49,9 @@ export function renderStatusWidget(input: StatusRenderInput): string[] {
   const elapsed =
     observedNow === undefined ? undefined : formatElapsed(s.runStartedAt, observedNow);
   let run = !s.identityOnly && elapsed ? ` · ${elapsed}` : "";
+  // The tree total (everything below this session), formatted like pi's footer.
+  const usageText = s.identityOnly ? "" : formatUsage(s.usage, settings.usageDisplay);
+  let total = usageText ? ` · ${usageText}` : "";
   const counts = s.identityOnly || s.unavailable ? "" : formatAmbientStatusCounts(s.agents);
   const freshness = s.unavailable ? "unavailable" : s.stale ? "stale" : "";
   const freshnessSuffix = freshness ? `  ${freshness}` : "";
@@ -81,11 +85,16 @@ export function renderStatusWidget(input: StatusRenderInput): string[] {
     s.ownTools,
     Math.max(0, remainingWidth - visibleWidth(suffixText)),
   );
-  if (
-    visibleWidth(breadcrumb) + visibleWidth(tools) + visibleWidth(run) + visibleWidth(suffixText) >
-    availableWidth
-  )
-    run = "";
+  // Under width pressure the usage total goes first, then the run time.
+  const fits = () =>
+    visibleWidth(breadcrumb) +
+      visibleWidth(tools) +
+      visibleWidth(run) +
+      visibleWidth(total) +
+      visibleWidth(suffixText) <=
+    availableWidth;
+  if (!fits()) total = "";
+  if (!fits()) run = "";
   const markerColor = headerActivity(local, marker === "◉").color;
   const fg = (color: string, text: string) => theme?.fg(color, text) ?? text;
   const styledBreadcrumb = breadcrumb.startsWith(marker)
@@ -93,6 +102,7 @@ export function renderStatusWidget(input: StatusRenderInput): string[] {
     : breadcrumb;
   const styledTools = tools ? fg("muted", tools) : "";
   const styledRun = run ? fg("accent", run) : "";
+  const styledTotal = total ? fg("muted", total) : "";
   const styledSuffix = !suffixText
     ? ""
     : s.unavailable
@@ -100,7 +110,7 @@ export function renderStatusWidget(input: StatusRenderInput): string[] {
       : s.stale
         ? `${includeCounts ? fg("muted", `${breadcrumb ? "  " : ""}${counts} · `) : breadcrumb ? "  " : ""}${fg("warning", "stale")}`
         : fg("muted", suffixText);
-  const builtHeader = `${styledBreadcrumb}${styledTools}${styledRun}${styledSuffix}`;
+  const builtHeader = `${styledBreadcrumb}${styledTools}${styledRun}${styledTotal}${styledSuffix}`;
   const compactStaleHeader =
     s.stale && !s.unavailable && !breadcrumb && visibleWidth(`${marker} stale`) <= availableWidth
       ? `${fg(markerColor, marker)} ${fg("warning", "stale")}`
@@ -115,6 +125,7 @@ export function renderStatusWidget(input: StatusRenderInput): string[] {
     theme,
     taskMaxChars: settings.taskMaxChars,
     minTaskCols: settings.minTaskCols,
+    usageDisplay: settings.usageDisplay,
   });
   return boundedWidgetRows<{ text: string }>([{ text: header }], rows, maxRows, input.width).map(
     ({ text }) => text,

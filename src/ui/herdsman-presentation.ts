@@ -1,4 +1,4 @@
-// Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: only the row, header and breadcrumb helpers the two status widgets call, with paneId renamed terminalId, pi-tui measuring replaced by ./text-width.ts, numeric literals moved to settings, and focus, git, execution and mouse-hit code removed.
+// Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: a usage column (dropped after elapsed, before context), depth-first row collapse under the height cap, only the row, header and breadcrumb helpers the two status widgets call, with paneId renamed terminalId, pi-tui measuring replaced by ./text-width.ts, numeric literals moved to settings, and focus, git, execution and mouse-hit code removed.
 
 /* oxlint-disable no-control-regex -- terminal escape and control-character handling is the point of this file */
 import type {
@@ -8,7 +8,8 @@ import type {
   LocalActivity,
   PresentationState,
 } from "../ports/services.ts";
-import { UI_LAYOUT } from "../settings/sections/ui.ts";
+import { formatUsage } from "../presentation/usage.ts";
+import { UI_LAYOUT, type UsageDisplay } from "../settings/sections/ui.ts";
 import { truncateToWidth, visibleWidth } from "./text-width.ts";
 
 /** The theme calls the widgets use; pi's `Theme` satisfies it. */
@@ -17,16 +18,20 @@ export interface UiTheme {
   bold(text: string): string;
 }
 
-/** The two ui settings the row layout reads. */
+/** The ui settings the row layout reads. */
 export interface RowLayoutSettings {
   taskMaxChars: number;
   minTaskCols: number;
+  /** Absent: no usage column (herdsman's layout). */
+  usageDisplay?: UsageDisplay;
 }
 
 const MS_PER_SECOND = 1000; // pelegate-protocol: unit conversion
 const SECONDS_PER_MINUTE = 60; // pelegate-protocol: unit conversion
 const MINUTES_PER_HOUR = 60; // pelegate-protocol: unit conversion
 const COLUMN_GAP = "  ";
+/** One level of tree connector ("└─ ", "├─ ", "│  " or "   "). */
+const TREE_MARK = "└─ ";
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPINNER_LENGTH = SPINNER.length;
 
@@ -180,7 +185,7 @@ export function buildStatusTree(agents: readonly AgentViewRow[]): StatusTreeRow[
   roots.sort(sort);
   for (const siblings of children.values()) siblings.sort(sort);
   const rows: StatusTreeRow[] = [];
-  const treeMarkLength = "└─ ".length;
+  const treeMarkLength = TREE_MARK.length;
   const visit = (agent: AgentViewRow, tree: string, ancestors: ReadonlySet<string>): void => {
     rows.push({ agent, tree });
     if (ancestors.has(agent.label)) return;
@@ -234,13 +239,22 @@ export type StatusRow = {
   model: string;
   thinking: string;
   context: string;
+  usage: string;
   inactivity: string;
   task: string;
+  /** Nesting depth in the tree: 0 for a top-level row. */
+  depth: number;
 };
 
 export function buildStatusRows(
   agents: readonly AgentViewRow[],
-  options: { now?: number; frame?: number; animate?: boolean; taskMaxChars: number },
+  options: {
+    now?: number;
+    frame?: number;
+    animate?: boolean;
+    taskMaxChars: number;
+    usageDisplay?: UsageDisplay;
+  },
 ): StatusRow[] {
   return buildStatusTree(agents).map(({ agent, tree }) => {
     const inactivity =
@@ -263,21 +277,25 @@ export function buildStatusRows(
       model: compactModelToken(agent.model),
       thinking: agent.thinking ?? "",
       context: Number.isInteger(agent.contextPercent) ? `${agent.contextPercent}%` : "",
+      usage: formatUsage(agent.usage, options.usageDisplay ?? "off"),
       inactivity,
       task: collapseDisplayText(agent.task, options.taskMaxChars) ?? "",
+      depth: Math.max(0, tree.length / TREE_MARK.length - 1),
     };
   });
 }
 
-export type StatusDisplayRow = Pick<StatusRow, "label" | "terminalId" | "sessionId"> & {
+export type StatusDisplayRow = Pick<StatusRow, "label" | "terminalId" | "sessionId" | "depth"> & {
   text: string;
 };
 
+// Under width pressure the task goes first, then elapsed time, then usage, then context.
 const STATUS_LAYOUTS = [
-  { task: true, elapsed: true, context: true },
-  { task: false, elapsed: true, context: true },
-  { task: false, elapsed: false, context: true },
-  { task: false, elapsed: false, context: false },
+  { task: true, elapsed: true, usage: true, context: true },
+  { task: false, elapsed: true, usage: true, context: true },
+  { task: false, elapsed: false, usage: true, context: true },
+  { task: false, elapsed: false, usage: false, context: true },
+  { task: false, elapsed: false, usage: false, context: false },
 ] as const;
 
 type StatusLayout = (typeof STATUS_LAYOUTS)[number];
@@ -300,6 +318,7 @@ function statusColumns(rows: readonly StatusRow[]) {
     model: Math.max(0, ...rows.map((row) => visibleWidth(row.model))),
     thinking: Math.max(0, ...rows.map((row) => visibleWidth(row.thinking))),
     context: Math.max(0, ...rows.map((row) => visibleWidth(row.context))),
+    usage: Math.max(0, ...rows.map((row) => visibleWidth(row.usage))),
     inactivity: Math.max(0, ...rows.map((row) => visibleWidth(row.inactivity))),
   };
   return { definitionWidth, widths };
@@ -313,6 +332,7 @@ function layoutWidth(columns: ReturnType<typeof statusColumns>, layout: StatusLa
     ...(layout.elapsed && widths.elapsed ? [widths.elapsed] : []),
     ...(widths.model ? [widths.model] : []),
     ...(widths.thinking ? [widths.thinking] : []),
+    ...(layout.usage && widths.usage ? [widths.usage] : []),
     ...(layout.context && widths.context ? [widths.context] : []),
     ...(widths.inactivity ? [widths.inactivity] : []),
   ];
@@ -364,6 +384,9 @@ function renderStatusLine(
       : []),
     ...(widths.model ? [themed(theme, "muted", padVisible(row.model, widths.model))] : []),
     ...(widths.thinking ? [themed(theme, "muted", padVisible(row.thinking, widths.thinking))] : []),
+    ...(layout.usage && widths.usage
+      ? [themed(theme, "muted", padVisible(row.usage, widths.usage))]
+      : []),
     ...(layout.context && widths.context
       ? [themed(theme, "muted", padVisible(row.context, widths.context))]
       : []),
@@ -404,6 +427,7 @@ function layoutStatusRows(
     label: row.label,
     ...(row.terminalId ? { terminalId: row.terminalId } : {}),
     ...(row.sessionId ? { sessionId: row.sessionId } : {}),
+    depth: row.depth,
     text: renderStatusLine(row, columns, layout, available, options.theme, options.minTaskCols),
   }));
 }
@@ -454,8 +478,12 @@ function safeLine(text: string, width: number): string {
   return truncateToWidth(text, Math.max(0, width), "…");
 }
 
-/** Header first, then agent rows; over `maxRows` the agents are cut and a "… more" line closes it. */
-export function boundedWidgetRows<T extends { text: string }>(
+/**
+ * Header first, then agent rows; over `maxRows` agents are cut and herdsman's "… more" line closes it.
+ * Deeper rows go first: the rows kept are the shallowest that fit, in tree order, so a kept row's
+ * ancestors are always kept too. Rows without a depth count as top-level.
+ */
+export function boundedWidgetRows<T extends { text: string; depth?: number }>(
   header: T[],
   agents: T[],
   maxRows: number,
@@ -476,12 +504,25 @@ export function boundedWidgetRows<T extends { text: string }>(
     : 0;
   const headerCount = Math.min(header.length - 1, capacity - reserve);
   const agentCount = Math.min(agents.length, capacity - headerCount);
+  const kept = shallowestFirst(agents, agentCount);
   return [
     header[0],
     ...header.slice(1, 1 + headerCount),
-    ...agents.slice(0, agentCount),
+    ...kept,
     { text: safeLine("… more", width) } as T,
   ] as T[];
+}
+
+/** The `count` shallowest rows (ties broken by tree order), returned in tree order. */
+function shallowestFirst<T extends { depth?: number }>(rows: readonly T[], count: number): T[] {
+  const chosen = new Set(
+    rows
+      .map((row, index) => ({ depth: row.depth ?? 0, index }))
+      .sort((a, b) => a.depth - b.depth || a.index - b.index)
+      .slice(0, Math.max(0, count))
+      .map(({ index }) => index),
+  );
+  return rows.filter((_, index) => chosen.has(index));
 }
 
 function tailTruncate(value: string, width: number): string {

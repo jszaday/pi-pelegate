@@ -23,6 +23,7 @@ import { fileURLToPath } from "node:url";
 import { DEFAULTS } from "../../src/settings/schema.ts";
 import { SMOKE } from "./config.ts";
 import { isolatedEnv, type IsolatedEnv } from "./env.ts";
+import { footerDepths } from "./footer.ts";
 import { hcCli, type Hc, type HcTerminal } from "./hc.ts";
 import { alive, cmdlineOf, environOf, processTree, reap } from "./procs.ts";
 import { extractHaiku, FINAL_PREFIX, haiku, textOf, type ScriptMessage } from "./script.ts";
@@ -141,7 +142,13 @@ function findRootSession(agentDir: string): { path: string; entries: SessionEntr
 
 interface MailboxInfo {
   dir: string;
-  state?: { label?: string; depth?: number; lifecycle?: string; terminalId?: string };
+  state?: {
+    label?: string;
+    depth?: number;
+    lifecycle?: string;
+    terminalId?: string;
+    usage?: { input: number; output: number; cacheRead: number; cacheWrite: number; cost: number };
+  };
   bootstrap?: { depth?: number; label?: string };
 }
 
@@ -309,7 +316,15 @@ export async function runSmoke(
     const doneBy = Date.now() + SMOKE.timeouts.scenarioMs;
     let rootSession: ReturnType<typeof findRootSession>;
     let lastCount = 0;
+    // The root footer, sampled each poll: the deepest level each child was shown at (presence).
+    const footer = new Map<string, number>();
+    const childLabels = SMOKE.labels.slice(1);
+    let footerTotal = "";
     for (;;) {
+      const screen = await hc.run(["read", rootAddress]).catch(() => "");
+      for (const [label, depth] of footerDepths(screen, childLabels, SMOKE.definition))
+        footer.set(label, Math.max(footer.get(label) ?? 0, depth));
+      footerTotal = /· (\$\d+\.\d{3})/u.exec(screen)?.[1] ?? footerTotal;
       const terminals = await snapshot();
       if (terminals.length !== lastCount) {
         lastCount = terminals.length;
@@ -327,6 +342,15 @@ export async function runSmoke(
     }
     mark("finalReport");
     log(`final report found in ${rootSession.path}`);
+    for (const [index, label] of childLabels.entries())
+      check(
+        footer.get(label) === index + 1,
+        `the root footer never showed ${label} nested at depth ${index + 1} (deepest seen: ${footer.get(label) ?? "never"})`,
+      );
+    check(footerTotal !== "", "the root footer never showed a usage total in its header");
+    log(
+      `footer ok: ${childLabels.map((l) => `${l}@${footer.get(l)}`).join(" ")}, total ${footerTotal}`,
+    );
 
     // 4. Structure: four terminals with the right labels and parent links.
     const byLabel = new Map<string, HcTerminal>();
@@ -398,6 +422,12 @@ export async function runSmoke(
       check(
         box!.state?.depth === depth,
         `${label}'s agent state records depth ${box!.state?.depth}, expected ${depth}`,
+      );
+      // The faux model reports estimated tokens (and no cost), so every child's usage is above 0.
+      const u = box!.state?.usage;
+      check(
+        u !== undefined && u.input + u.output + u.cacheRead + u.cacheWrite > 0,
+        `${label}'s agent state carries no token usage (${JSON.stringify(u)}); the child runtime should publish it on settle`,
       );
     }
     log(

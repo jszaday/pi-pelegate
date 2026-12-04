@@ -324,3 +324,37 @@ test("refresh reschedules a pending redraw when the interval setting changed", (
   assert.equal(host.renders, 2);
   assert.equal(clock.pending, 0);
 });
+
+test("child widget: once its own tracker exists and has agents, their rows follow the identity line", () => {
+  const host = new FakeHost();
+  const view = new FakeView();
+  view.snap = { agents: [], stale: false, unavailable: false, breadcrumb: [{ text: "relay" }] };
+  const clock = new FakeClock(1_000_000);
+  const settings = { ...DEFAULTS.ui };
+  let subtree: FakeView | undefined;
+  const widget = createChildStatusWidget({
+    host,
+    view,
+    clock,
+    settings: () => settings,
+    subtree: () => subtree,
+  });
+  widget.start();
+  assert.equal(host.lines().length, 1, "no tracker yet: the identity line alone");
+  subtree = new FakeView();
+  widget.refresh();
+  assert.equal(host.lines().length, 1, "a tracker with no agents: still the identity line");
+  clock.advance(settings.redrawCoalesceMs);
+  subtree.emit({
+    ...withAgents(2),
+    usage: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, cost: 0.5 },
+  });
+  clock.advance(settings.redrawCoalesceMs);
+  const lines = host.lines();
+  assert.equal(lines.length, 3, lines.join("\n"));
+  assert.match(lines[0]!, /relay/);
+  assert.match(lines[0]!, /\$0\.500/, "the header shows the subtree's total");
+  assert.match(lines[1]!, /agent-0/);
+  widget.dispose();
+  assert.equal(subtree.listeners.size, 0, "dispose unsubscribes from the subtree");
+});

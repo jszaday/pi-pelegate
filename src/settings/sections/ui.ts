@@ -1,4 +1,9 @@
+import { Type } from "typebox";
 import { bool, cols, count, ms, rows, section } from "../fields.ts";
+
+/** What the status widget shows of each agent tree's usage (`ui.usageDisplay`). */
+export const USAGE_DISPLAYS = ["cost", "tokens", "both", "off"] as const;
+export type UsageDisplay = (typeof USAGE_DISPLAYS)[number];
 
 /** Herdsman's fixed row-cap layout for the status widgets; not user-tunable, so not schema keys. */
 export const UI_LAYOUT = {
@@ -61,6 +66,13 @@ export const uiSection = section({
     maximum: 3600000,
     description:
       "Time a finished agent stays in the status widget and list_agents after its last state change, before it is hidden. 0 hides it as soon as its result is acknowledged.",
+  }),
+  usageDisplay: Type.Unsafe<UsageDisplay>({
+    type: "string",
+    enum: [...USAGE_DISPLAYS],
+    default: "cost",
+    description:
+      'Usage shown per status widget row (the agent and its descendants) and for the whole tree in the header, formatted like pi\'s footer: "cost" ($0.157), "tokens" (↑8 ↓769 R51k W26k: input, output, cache read, cache write), "both", or "off". Agents that publish no usage show nothing.',
   }),
   taskMaxChars: count({
     default: 80,
