@@ -75,17 +75,18 @@ test.todo("TODO(faults-two-owner-window): two owners on one session id never bot
   const second = watcher(w, b);
   const first = watcher(w, a);
   const real = a.deliver.bind(a);
-  let entered = false;
+  let secondDone: Promise<void> | undefined;
   a.deliver = (notice: OwnerNotice) => {
     real(notice);
-    if (!entered) {
-      entered = true;
-      void second.start(); // the other process drains now: A injected, has not marked yet
-    }
+    // the other process drains now: A injected, has not marked yet
+    secondDone ??= second.start();
   };
   await first.start();
   t.after(() => first.stop());
   t.after(() => second.stop());
+  assert.ok(secondDone, "the first owner delivered, which started the second");
+  await secondDone;
+  assert.equal(results(a).length, 1, "the first owner injected the record");
   assert.equal(results(a).length + results(b).length, 1, "the record is injected exactly once");
 });
 
