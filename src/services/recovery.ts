@@ -407,7 +407,15 @@ export class RecoveryService implements Recovery {
     }
   }
 
-  /** The child's `parent` terminal is alive and is not this session's own: another pi process owns it. */
+  /**
+   * The child's `parent` terminal is alive and is not this session's own: another pi process owns it.
+   *
+   * TODO(orphan-owner-proof) P3: an owner running outside hc has no terminal, so its children have
+   * no `parent`; they are treated as orphaned (owner dead) once orphanTtlMs passes, although the
+   * owner may be alive. Settling the same agent from two processes is also not atomic. Current
+   * behavior: parent liveness is the only proof of a living owner; a session-activity proof is
+   * needed to do better.
+   */
   async #ownerLives(term: HcTerminal, signal?: AbortSignal): Promise<boolean> {
     const parent = term.parent;
     if (parent === null || parent === undefined || parent === this.#d.identity.terminalId)
