@@ -1,0 +1,23 @@
+# Changelog
+
+All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/).
+
+## [0.1.0] - 2026-12-04
+
+First release: a pi extension that ports agent delegation and messaging from pi-herdsman onto herdr-core (`hc`).
+
+### Added
+
+- Delegation tools (`list_agents`, `delegate_agent` and related) that start bounded work in child pi sessions, each in its own `hc` terminal, and deliver their questions and results to the owner as messages.
+- Peer tools (`list_peers`, `message_peer`) for top-level sessions.
+- Seven bundled agent definitions (generalist, implementer, researcher, reviewer, scout, ship, validator), and support for user-defined definitions.
+- `/pelegate` to list delegated agents and `/pelegate-settings` to show effective settings and their sources.
+- A typed, bounded settings schema under the `pelegate` key of pi's `settings.json`, with generated reference docs.
+- The `pelegate-guide` skill, which teaches a pi agent to use the tools.
+
+### Notes
+
+- Requires pi 1.8.0, Node.js 22.19 or newer, and herdr-core `hc` 0.1.23 with its server running.
+- Experimental and unofficial; derived from pi-herdsman (Apache-2.0).
+
+[0.1.0]: https://github.com/jszaday/pi-pelegate/releases/tag/v0.1.0

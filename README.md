@@ -2,6 +2,8 @@
 
 pelegate is a pi coding-agent extension for agent messaging and delegation, built on herdr-core (`hc`). One pi session (the owner) can delegate bounded work to other pi sessions (children), each running in its own `hc` terminal, and receive their questions and results as messages. It is derived from pi-herdsman (Copyright 2026 Jeffrey Boadi, Apache-2.0) and does not use the "Herdsman" name for this product. See `NOTICE` and `LICENSE`.
 
+**Status:** experimental and unofficial. pelegate is a personal port of the delegation and messaging parts of [pi-herdsman](https://github.com/boadij/pi-herdsman) to [herdr-core](https://github.com/herdrdev/herdr-core). It is not affiliated with or endorsed by either project.
+
 ## Requirements
 
 - pi 1.8.0 and Node.js 22.19 or newer.
@@ -12,10 +14,10 @@ pelegate is a pi coding-agent extension for agent messaging and delegation, buil
 There is no build step: pi loads the TypeScript source directly. Install it as a pi package, then start pi inside an `hc` terminal:
 
 ```sh
-pi install git:github.com/jszaday/pi-pelegate
+pi install npm:@jszaday/pi-pelegate
 ```
 
-To switch off pi-herdsman, install from a local checkout, or try it for one run with `pi -e <path-to-pelegate>/src/index.ts`, see `docs/install.md`. `package.json` declares the extension (`src/index.ts`) and the skill directory (`skills/`) in its `pi` field. Children load the same extension automatically; you do not pass it to them. A session outside `hc` can still delegate, but its children have no parent terminal and peers are unavailable.
+Alternatives: install from git with `pi install git:github.com/jszaday/pi-pelegate`, from a local checkout with `pi install <path-to-pelegate>`, or try it for one run with `pi -e <path-to-pelegate>/src/index.ts`. pelegate replaces pi-herdsman, so remove or disable pi-herdsman first; `docs/install.md` has the details. `package.json` declares the extension (`src/index.ts`) and the skill directory (`skills/`) in its `pi` field. Children load the same extension automatically; you do not pass it to them. A session outside `hc` can still delegate, but its children have no parent terminal and peers are unavailable.
 
 Once loaded, the model gets the delegation tools (it starts with `list_agents`, then `delegate_agent`) and, in top-level sessions, `list_peers` and `message_peer`. Two commands are for you:
 
@@ -53,4 +55,4 @@ npm run validate
 
 ## License
 
-Apache-2.0. pelegate is derived from pi-herdsman by Jeffrey Boadi; copied files carry a header naming the original, and `NOTICE` records the derivation.
+Apache-2.0. pelegate is derived from pi-herdsman by Jeffrey Boadi; files copied or adapted from it (source files, the bundled agent definitions and the skill) carry a note naming the original, and `NOTICE` records the derivation.

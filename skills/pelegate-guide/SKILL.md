@@ -72,7 +72,7 @@ For explanation or planning requests, do not delegate, stop or resume anything. 
 
 ## Tool reference
 
-The tool names below are the defaults; `tools.namePrefix` may prefix them. Parameters, results and failures are in `docs/tools.md`.
+The tool names below are the defaults; `tools.namePrefix` may prefix them. Parameters, results and failures are in <https://github.com/jszaday/pi-pelegate/blob/main/docs/tools.md>.
 
 - `delegate_agent` — start a fresh asynchronous agent from a definition with a task and optional files.
 - `resume_agent` — continue an earlier agent session with a new task.
