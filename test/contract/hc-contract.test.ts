@@ -222,11 +222,30 @@ test("every request the real client sends validates against the fixture params s
     settings: DEFAULTS.hc,
   });
   try {
-    const term = { address: "t2" };
-    server.on("server.status", () => ({}));
+    const term = {
+      address: "t2",
+      labels: {},
+      argv: ["pi"],
+      cwd: "/w",
+      state: "running",
+      created_ms: 1,
+      screen: "",
+      cols: 80,
+      rows: 24,
+    };
+    const holder = { pid: 1, instance: "i1", current: true, terminals: 0 };
+    server.on("server.status", () => ({
+      core: { id: "c1", name: "core" },
+      version: "0.0.0",
+      pid: 1,
+      uptime_ms: 1,
+      holders: [holder],
+      live: 0,
+      finished: 0,
+    }));
     server.on("terminal.run", () => term);
     server.on("terminal.get", () => term);
-    server.on("terminal.list", () => ({ terminals: [], hidden_finished: 0 }));
+    server.on("terminal.list", () => ({ terminals: [], hidden_finished: 0, machines: [] }));
     server.on("terminal.kill", () => term);
     server.on("terminal.rm", () => ({ removed: "t2" }));
     server.on("terminal.label", () => term);
