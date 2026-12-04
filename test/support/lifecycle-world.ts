@@ -121,12 +121,16 @@ export class LifecycleChildSession extends ScriptedChildSession {
   ): void {
     super.sendUserMessage(text, mode);
     this.idle = false;
-    this.#hc.setStatus(this.#terminal, { state: "working", app: "pi" });
+    if (this.#hc.peek(this.#terminal))
+      this.#hc.setStatus(this.#terminal, { state: "working", app: "pi" });
   }
   /** pi finished a run: report idle and a turn to hc, then notify the runtime. */
   override settle(info: SettledInfo = { aborted: false }): void {
-    this.#hc.setStatus(this.#terminal, { state: "idle", app: "pi" });
-    this.#hc.bumpTurn(this.#terminal);
+    // A core restart removed the terminal from hc; pi, not knowing, still settles.
+    if (this.#hc.peek(this.#terminal)) {
+      this.#hc.setStatus(this.#terminal, { state: "idle", app: "pi" });
+      this.#hc.bumpTurn(this.#terminal);
+    }
     super.settle(info);
   }
 }
@@ -191,7 +195,28 @@ export class Child {
   }
 }
 
+/** Store methods that change the mailbox; a stopped service instance must not call any. */
+const WRITES = new Set([
+  "claim",
+  "reset",
+  "remove",
+  "writeBootstrap",
+  "writeStartup",
+  "writeState",
+  "append",
+  "delete",
+  "markProcessed",
+]);
+
+export interface StoreWrite {
+  /** Index into `LifecycleWorld.owners`. */
+  side: number;
+  method: string;
+}
+
 export interface OwnerSide {
+  /** Position in `LifecycleWorld.owners`. */
+  index: number;
   coalescer: CoalescingNotifier;
   delegation: Delegation;
   messaging: MessagingServiceImpl;
@@ -220,6 +245,10 @@ export class LifecycleWorld {
   /** Every owner side ever built, newest last; an earlier one is "the old process". */
   readonly owners: OwnerSide[] = [];
   readonly sessionDir: string;
+  /** Every mailbox write the owner sides made, in order. */
+  readonly writes: StoreWrite[] = [];
+  /** `writes.length` when each side was stopped. */
+  readonly stoppedAt = new Map<number, number>();
   #ownerTerminal: TerminalId | undefined;
   readonly #parentIdentity: SelfIdentity;
 
@@ -349,7 +378,11 @@ export class LifecycleWorld {
     this.#ownerTerminal = t.address;
   }
 
-  #delegationDeps(identity: SelfIdentity, settings: Settings): DelegationDeps {
+  #delegationDeps(
+    identity: SelfIdentity,
+    settings: Settings,
+    store: DelegationDeps["store"] = this.w.store,
+  ): DelegationDeps {
     const host: LaunchHost = {
       resolveCommand: async (command) =>
         command === this.w.settings.launch.piCommand ? PI_PATH : undefined,
@@ -361,7 +394,7 @@ export class LifecycleWorld {
       settings,
       identity,
       hc: this.w.hc,
-      store: this.w.store,
+      store,
       evidence: this.w.evidence,
       sessions: this.sessions,
       catalog: this.catalog,
@@ -381,9 +414,32 @@ export class LifecycleWorld {
     return new Delegation(this.#delegationDeps(identity, settings));
   }
 
+  /** The shared store, as seen by one owner side: mailbox writes are logged under its index. */
+  #trackedStore(side: number): typeof this.w.store {
+    const log = this.writes;
+    return new Proxy(this.w.store, {
+      get: (target, prop, receiver) => {
+        const value = Reflect.get(target, prop, receiver);
+        if (typeof value !== "function") return value;
+        return (...args: unknown[]) => {
+          if (typeof prop === "string" && WRITES.has(prop)) log.push({ side, method: prop });
+          return value.apply(target, args);
+        };
+      },
+    });
+  }
+
+  /** Writes a stopped side made after it was stopped; must stay empty. */
+  writesAfterStop(side: OwnerSide): StoreWrite[] {
+    const at = this.stoppedAt.get(side.index);
+    if (at === undefined)
+      throw new Error(`lifecycle world: owner side ${side.index} is not stopped`);
+    return this.writes.slice(at).filter((x) => x.side === side.index);
+  }
+
   /** Builds a fresh set of owner services over the shared store and hc (a new owner process). */
   buildOwner(): OwnerSide {
-    const { w } = this;
+    const w = { ...this.w, store: this.#trackedStore(this.owners.length) };
     const coalescer = new CoalescingNotifier({
       inner: w.notifier,
       clock: w.clock,
@@ -398,8 +454,9 @@ export class LifecycleWorld {
       notifier: coalescer,
     });
     const side: OwnerSide = {
+      index: this.owners.length,
       coalescer,
-      delegation: new Delegation(this.#delegationDeps(w.identity, w.settings)),
+      delegation: new Delegation(this.#delegationDeps(w.identity, w.settings, w.store)),
       messaging: new MessagingServiceImpl({
         ...w.deps,
         store: w.store,
@@ -450,6 +507,7 @@ export class LifecycleWorld {
     await side.messaging.stop();
     await side.status.stop();
     await side.coalescer.stop();
+    if (!this.stoppedAt.has(side.index)) this.stoppedAt.set(side.index, this.writes.length);
   }
 
   // ---- driving time -----------------------------------------------------------------------------

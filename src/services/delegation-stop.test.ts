@@ -126,6 +126,16 @@ test("a different core id refuses the kill (R17)", async (t) => {
   assert.equal(world.w.hc.peek(a.terminal!.address)?.state, "live");
 });
 
+test("R17: no terminal under another core is not proof of death; nothing is marked exited", async (t) => {
+  const world = await newWorld(t, { settings: fast() });
+  const lost = await world.seed({ label: "lost", terminal: "none", coreId: "another-core" });
+  const error = expectFailure(await drive(world, world.svc.stop("lost")), "hc_unavailable");
+  assert.match(error.message, /another-core|core-1/);
+  assert.match(error.action, /original core/);
+  assert.equal(world.w.store.readState(lost.mailbox)?.lifecycle, "running");
+  assert.equal(world.w.hc.callsTo("terminal.kill").length, 0);
+});
+
 test("an already finished or removed agent is a successful, idempotent stop", async (t) => {
   const world = await newWorld(t, { settings: fast() });
   const done = await world.seed({ label: "done", terminal: "finished" });

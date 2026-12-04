@@ -113,7 +113,7 @@ export class FakeHc implements HcBackend {
   readonly #failures = new Map<string, { failure: FakeHcFailure; remaining: number }[]>();
   readonly #now: () => number;
   readonly #programFor: (argv: readonly string[]) => FakeProgramKind;
-  readonly #coreId: string;
+  #coreId: string;
   #nextTerminal = 1;
   #tick = 1_000;
   #seq = 0;
@@ -208,6 +208,17 @@ export class FakeHc implements HcBackend {
   /** The program ends by itself (not via `kill`). Children that must not outlive it are killed. */
   exit(id: TerminalId, opts: { exit_code?: number; reason?: HcFinishReason } = {}): void {
     this.#finish(id, opts.reason ?? "exited", opts.exit_code ?? 0, null);
+  }
+
+  /**
+   * The core restarts under a new id: it knows none of the old terminals, and event subscribers
+   * see a disconnect followed by a fresh snapshot, as after a real reconnect.
+   */
+  restartCore(coreId: string): void {
+    this.disconnect();
+    this.#coreId = coreId;
+    this.#slots.clear();
+    this.reconnect();
   }
 
   // ---- event stream scripting -------------------------------------------------------------

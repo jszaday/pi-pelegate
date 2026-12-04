@@ -1236,6 +1236,21 @@ export class Delegation implements DelegationService {
       if (next.length > 0) levels.push(next);
       frontier = next;
     }
+    // No terminal carries the run label: "gone" is only proof on the core the agent was launched
+    // under. After an hc core change every list is empty, and marking live children exited would
+    // let them overwrite it later and deliver a duplicate result (R17).
+    const foreign = levels
+      .flat()
+      .filter(
+        (t) => !t.terminal && t.state?.coreId !== undefined && t.state.coreId !== world.coreId,
+      );
+    if (foreign.length > 0)
+      return fail(
+        "hc_unavailable",
+        `hc is now core ${world.coreId}, but ${foreign.map((t) => JSON.stringify(t.label)).join(", ")} ran under another core, so their terminals cannot be found and nothing was stopped or marked exited.`,
+        "Reconnect to the original core (hc server status shows the core id), then call stop_agent again; the agents may still be running there.",
+        { labels: foreign.map((t) => t.label), coreId: world.coreId },
+      );
     const stopped: string[] = [];
     const removed: TerminalId[] = [];
     const warnings: string[] = [];
