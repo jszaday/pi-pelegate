@@ -6,6 +6,7 @@ import { basename, join } from "node:path";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { UUID_PATTERN } from "../kinds/common.ts";
+import { parseResultRef } from "../kinds/result-ref.ts";
 import type { Clock, IdGen } from "../ports/runtime.ts";
 import type {
   EvidenceItem,
@@ -16,7 +17,6 @@ import type {
 import type { Settings } from "../settings/schema.ts";
 import { PRIVATE_DIR_MODE, readBoundedRegularFile, writeFileAtomically } from "./fs-atomic.ts";
 import { isNotFound } from "./paths.ts";
-import { parseResultRef } from "./result-refs.ts";
 
 const NEWLINE = 0x0a; // pelegate-protocol: line feed byte
 const META_FILE = "meta.json";

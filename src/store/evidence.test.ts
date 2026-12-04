@@ -27,12 +27,8 @@ import {
 import type { EvidenceStore } from "../ports/store.ts";
 import type { Settings } from "../settings/schema.ts";
 import { FileEvidenceStore, type ResultTextSource } from "./evidence.ts";
-import {
-  formatResultRef,
-  canonicalResultRef,
-  parseResultRef,
-  resolveResultRef,
-} from "./result-refs.ts";
+import { formatResultRef, parseResultRef } from "../kinds/result-ref.ts";
+import { canonicalResultRef, resolveResultRef } from "./result-refs.ts";
 
 let dir: string;
 let ws: StoreWorkspace;
@@ -246,7 +242,7 @@ test("an empty file reads as an empty untruncated page", async () => {
 // -- result refs -----------------------------------------------------------------------------
 
 test("result refs parse and format, rejecting anything malformed", () => {
-  assert.deepEqual(parseResultRef("result:scout#3"), { label: "scout", seq: 3 });
+  assert.deepEqual(parseResultRef("result:scout#3"), { label: "scout", index: 3 });
   assert.equal(formatResultRef("scout", 3), "result:scout#3");
   assert.equal(canonicalResultRef("scope", "scout", 3), "scope/scout#3");
   for (const bad of [

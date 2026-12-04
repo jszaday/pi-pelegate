@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { LABEL_PATTERN } from "../kinds/common.ts";
+import * as kindsRef from "../kinds/result-ref.ts";
 import type { AnyRecord } from "../ports/records.ts";
 import {
   chooseLabel,
@@ -147,4 +148,14 @@ test("requestIdOf: a request is its own id, peers have none", () => {
     }),
     undefined,
   );
+});
+
+test("core re-exports the one result-ref implementation from kinds", () => {
+  assert.equal(parseResultRef, kindsRef.parseResultRef);
+  assert.equal(formatResultRef, kindsRef.formatResultRef);
+  assert.equal(isValidLabel, kindsRef.isValidLabel);
+});
+
+test("formatResultRef names the sequence number in its index error", () => {
+  assert.throws(() => formatResultRef("scout", 0), /sequence number of the stored result record/);
 });
