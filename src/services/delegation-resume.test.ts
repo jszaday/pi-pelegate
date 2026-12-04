@@ -162,6 +162,21 @@ test("FM-42: resuming a live child returns its state as an error, with an action
   assert.equal(world.runs.length, 1);
 });
 
+test("R11: a state another owner process just wrote (claim already released) is not overwritten", async (t) => {
+  const world = await newWorld(t);
+  const first = await settledAgent(world, "worker");
+  // Another process resumed it between our checks: live state, its terminal not listed yet.
+  const live = { ...world.w.store.readState(first.mailbox)!, lifecycle: "starting" as const };
+  world.w.store.writeState(first.mailbox, live);
+  const requests = world.w.store.list(first.mailbox, ["request"]).length;
+  const runs = world.runs.length;
+  const err = expectFailure(await resume(world, "result:worker#1"), "label_taken");
+  assert.match(err.action, /steer_agent/);
+  assert.deepEqual(world.w.store.readState(first.mailbox), live, "state untouched");
+  assert.equal(world.w.store.list(first.mailbox, ["request"]).length, requests);
+  assert.equal(world.runs.length, runs, "nothing launched");
+});
+
 test("R11: another label's live terminal on the same session blocks the resume", async (t) => {
   const world = await newWorld(t);
   const first = await settledAgent(world, "worker");

@@ -151,6 +151,14 @@ interface World {
   owned: MailboxEntry[];
 }
 
+/** Lifecycles of an agent whose child process may be running. */
+const LIVE_LIFECYCLES: readonly AgentState["lifecycle"][] = [
+  "starting",
+  "accepted",
+  "running",
+  "awaiting-owner",
+];
+
 type HcLikeError = Error & { kind?: string; method?: string; hint?: string };
 
 const errorText = (error: unknown): string =>
@@ -754,6 +762,18 @@ export class Delegation implements DelegationService {
       if (target.mode === "resume") {
         const state = store.readState(mailbox);
         if (!state) throw new Error(`mailbox ${mailbox} has no readable state.json`);
+        // The claim is released before launch, so another owner process may have started this
+        // agent since the world was read above: a live state is never overwritten (R11).
+        if (LIVE_LIFECYCLES.includes(state.lifecycle)) {
+          release();
+          this.#inFlight.delete(runId);
+          return fail(
+            "label_taken",
+            `Agent ${JSON.stringify(label)} is still running this session (${state.lifecycle}); another process started it a moment ago.`,
+            "It is live: use steer_agent to give it more work or wait for its result; stop_agent it first only if you want to restart it.",
+            { label, lifecycle: state.lifecycle },
+          );
+        }
         const bootstrap = store.readBootstrap(mailbox);
         reserved.prior = { state, ...(bootstrap ? { bootstrap } : {}) };
       } else if (
@@ -995,7 +1015,11 @@ export class Delegation implements DelegationService {
     );
   }
 
-  /** Kills and removes whatever carries this run's label, then restores the mailbox. */
+  /**
+   * Kills and removes whatever carries this run's label, then restores the mailbox. Runs without
+   * the startup claim, so the invariant is: the mailbox is restored or removed only after
+   * `terminate` proved every terminal dead (notes stay empty); otherwise it is kept.
+   */
   async #rollback(r: Reserved, uncertain: boolean): Promise<{ notes: string[] }> {
     const { hc, clock, logger, settings } = this.#d;
     const notes: string[] = [];
