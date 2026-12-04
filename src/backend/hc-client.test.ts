@@ -15,6 +15,7 @@ import type { Logger, TraceEvent } from "../ports/runtime.ts";
 import { createHcClient, type HcClientDeps } from "./hc-client.ts";
 import { HC_METHODS } from "./hc-methods.ts";
 import { isHcError } from "./hc-rpc.ts";
+import { fixture, methodOf, resultValidator } from "../../test/contract/schema.ts";
 
 interface Rig {
   server: WireServer;
@@ -716,3 +717,72 @@ for (const [factor, delays] of [
     }
   });
 }
+
+// ---- result shape check against the vendored hc contract fixture ---------------------------
+
+/** The smallest value the fixture schema allows: required properties only, zero-ish leaves. */
+function minimalOf(schema: any, root: { components: { schemas: Record<string, any> } }): unknown {
+  if (schema.$ref)
+    return minimalOf(root.components.schemas[String(schema.$ref).split("/").pop()!], root);
+  if (schema.type === "string") return "x";
+  if (schema.type === "integer" || schema.type === "number") return schema.minimum ?? 0;
+  if (schema.type === "boolean") return false;
+  if (schema.type === "array") return [];
+  const out: Record<string, unknown> = {};
+  for (const k of schema.required ?? []) out[k] = minimalOf(schema.properties[k], root);
+  return out;
+}
+
+test("the shape check accepts the minimal fixture-valid result of every method", async () => {
+  const methods = [
+    "server.status",
+    "terminal.run",
+    "terminal.get",
+    "terminal.kill",
+    "terminal.label",
+    "terminal.list",
+    "terminal.rm",
+    "terminal.read",
+    "terminal.interrupt",
+    "events.subscribe",
+  ] as const;
+  const calls: Record<(typeof methods)[number], (c: HcBackend) => Promise<unknown>> = {
+    "server.status": (c) => c.serverStatus(),
+    "terminal.run": (c) => c.run({ argv: ["pi"], cwd: "/w", env: {}, labels: {} } as HcRunParams),
+    "terminal.get": (c) => c.get("t1"),
+    "terminal.kill": (c) => c.kill("t1"),
+    "terminal.label": (c) => c.label("t1", {}),
+    "terminal.list": (c) => c.list({}),
+    "terminal.rm": (c) => c.rm("t1"),
+    "terminal.read": (c) => c.read("t1", {}),
+    "terminal.interrupt": (c) => c.interrupt("t1", {}),
+    "events.subscribe": (c) =>
+      new Promise((resolve) => {
+        const sub = c.subscribe({}, (item) => {
+          sub.close();
+          resolve(item);
+        });
+      }),
+  };
+  for (const method of methods) {
+    const r = await rig();
+    try {
+      const value = minimalOf(methodOf(method).result.schema, fixture);
+      ok(resultValidator(method)(value), `${method}: generated sample is not fixture-valid`);
+      r.server.on(method, () => value);
+      await calls[method](r.client);
+    } finally {
+      await r.done();
+    }
+  }
+});
+
+test("the shape check rejects a server.status reply missing the fixture-required pid", async () => {
+  const r = await rig();
+  try {
+    r.server.on("server.status", () => ({}));
+    await rejects(r.client.serverStatus(), /server\.status without a valid "pid"/);
+  } finally {
+    await r.done();
+  }
+});
