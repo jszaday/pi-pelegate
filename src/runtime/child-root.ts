@@ -270,6 +270,8 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
         hc: base.link.hc,
         session,
         ...(expected !== undefined ? { expectedModel: () => expected } : {}),
+        // The real path, so a symlinked directory is not reported as a mismatch (FM-56).
+        realCwd: () => deps.endpointFs.realpath(ctx.cwd),
         ...(session.onCompaction
           ? { compactionSignal: (listener) => session.onCompaction!(listener) }
           : {}),

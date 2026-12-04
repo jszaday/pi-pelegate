@@ -111,7 +111,23 @@ const startupIdentity = {
 };
 
 export const StartupOutcomeSchema = Type.Union([
-  Type.Object({ ...startupIdentity, status: Type.Literal("ready") }, Strict),
+  Type.Object(
+    {
+      ...startupIdentity,
+      status: Type.Literal("ready"),
+      echo: Type.Optional(
+        Type.Object(
+          {
+            model: Type.Optional(NonEmpty()),
+            cwd: Type.Optional(NonEmpty()),
+            sessionId: Type.Optional(NonEmpty()),
+          },
+          Strict,
+        ),
+      ),
+    },
+    Strict,
+  ),
   Type.Object(
     {
       ...startupIdentity,

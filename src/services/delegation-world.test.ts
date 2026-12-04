@@ -22,7 +22,7 @@ import type {
   LaunchPlanOptions,
 } from "../ports/definitions.ts";
 import type { HcRunParams, HcTerminal } from "../ports/hc.ts";
-import type { AgentLifecycle, AgentState, StartupStage } from "../ports/records.ts";
+import type { AgentLifecycle, AgentState, StartupEcho, StartupStage } from "../ports/records.ts";
 import type { Outcome, ServiceError } from "../ports/services.ts";
 import type { SessionFileInfo, SessionReader, Transcript } from "../ports/store.ts";
 import { Delegation, type DelegationDeps } from "./delegation.ts";
@@ -214,6 +214,11 @@ export class DelegationWorld {
 
   #lateWrite?: () => void;
 
+  /** What a `ready` child echoes in its startup outcome; `undefined` echoes nothing (an old child). */
+  echo?: StartupEcho;
+  /** What the owner's `realpath` returns per path; an unlisted path resolves to itself. */
+  readonly realpaths = new Map<string, string>();
+
   #startup(
     params: HcRunParams,
     status: "ready" | "failed",
@@ -231,7 +236,7 @@ export class DelegationWorld {
     this.w.store.writeStartup(
       mailbox,
       status === "ready"
-        ? { ...base, status }
+        ? { ...base, status, ...(this.echo ? { echo: this.echo } : {}) }
         : { ...base, status, stage, error: "the identity label did not match" },
     );
   }
@@ -276,6 +281,7 @@ export class DelegationWorld {
         return { ...d, frontmatter: rest };
       },
       ownerModel: () => "owner/model",
+      realpath: async (path) => this.realpaths.get(path) ?? path,
     };
     this.svc = new Delegation(this.deps);
     return this.svc;

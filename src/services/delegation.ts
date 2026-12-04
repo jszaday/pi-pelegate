@@ -42,6 +42,7 @@ import type {
   AgentState,
   BootstrapRecord,
   RequestRecord,
+  StartupEcho,
   StartupOutcome,
 } from "../ports/records.ts";
 import type { Env } from "../ports/runtime.ts";
@@ -112,6 +113,11 @@ export interface DelegationDeps extends CommonDeps {
   asLeaf(definition: AgentDefinition): AgentDefinition;
   /** The owner's current model as `provider/id`, inherited by fresh children without a model (D1). */
   ownerModel?(): string | undefined;
+  /**
+   * Canonical real path of an existing directory, or `undefined` when it cannot be resolved.
+   * Absent: the child's echoed working directory is not verified (services have no fs access).
+   */
+  realpath?(path: string, signal?: AbortSignal): Promise<string | undefined>;
 }
 
 interface LaunchTarget {
@@ -164,6 +170,17 @@ const LIVE_LIFECYCLES: readonly AgentState["lifecycle"][] = [
 ];
 
 type HcLikeError = Error & { kind?: string; method?: string; hint?: string };
+
+/** The `--model` token a plan passes to pi; the last one wins, as in pi. */
+function planModel(args: readonly string[]): string | undefined {
+  let found: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--model" && i + 1 < args.length) found = args[i + 1];
+    else if (arg.startsWith("--model=")) found = arg.slice("--model=".length);
+  }
+  return found;
+}
 
 const errorText = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
@@ -1174,13 +1191,40 @@ export class Delegation implements DelegationService {
     }
   }
 
+  /**
+   * Checks what the child says it started with against the request. The directory is always
+   * checked; the model only when the plan fixed one (an inherited model is not asserted, as in
+   * ChildRuntime). A field the child did not echo is not verified, which keeps older records valid.
+   */
+  async #verifyEcho(echo: StartupEcho | undefined, r: Reserved): Promise<Outcome<true>> {
+    const mismatch = (what: "model" | "working directory", expected: string, actual: string) =>
+      fail(
+        "launch_failed",
+        `The child ${JSON.stringify(r.label)} started with the wrong ${what}: expected ${JSON.stringify(expected)} but it reported ${JSON.stringify(actual)}.`,
+        `Stop the agent, check ${what === "model" ? "pi's model list and settings in this environment" : "that the directory exists and is not remapped by a link or mount"}, then delegate again.`,
+        { label: r.label, expected, actual },
+      );
+    const model = planModel(r.plan.args);
+    if (
+      model !== undefined &&
+      echo?.model !== undefined &&
+      echo.model.toLowerCase() !== model.toLowerCase()
+    )
+      return mismatch("model", model, echo.model);
+    if (echo?.cwd !== undefined && this.#d.realpath) {
+      const expected = await this.#d.realpath(r.target.cwd);
+      if (expected !== undefined && expected !== echo.cwd)
+        return mismatch("working directory", expected, echo.cwd);
+    }
+    return ok(true);
+  }
+
   async #startupOutcome(
     outcome: StartupOutcome,
     r: Reserved,
     terminal: TerminalId,
   ): Promise<Outcome<true>> {
-    if (outcome.status === "ready") return ok(true);
-    // TODO(startup-echo): the startup outcome has no model/cwd/session echo fields (FM-49, FM-52, FM-56), so a child that started with the wrong model or directory is not detected here.
+    if (outcome.status === "ready") return this.#verifyEcho(outcome.echo, r);
     return fail(
       "launch_failed",
       `The child ${JSON.stringify(r.label)} failed to start at stage "${outcome.stage}": ${outcome.error}${await this.#screenExcerpt(terminal)}`,

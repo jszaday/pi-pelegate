@@ -287,6 +287,24 @@ test("start: verifies identity, claims, writes state, injects the request and re
   assert.equal(startup?.runId, RUN);
 });
 
+test("start: the ready outcome echoes the effective model, real cwd and session id", async (t) => {
+  const fx = await fixture(t, { deps: { realCwd: () => "/real/work" } });
+  ready(fx.startup);
+  const startup = fx.w.store.readStartup(fx.mailbox);
+  assert.deepEqual(startup?.status === "ready" ? startup.echo : "failed", {
+    model: "test-model",
+    cwd: "/real/work",
+    sessionId: "child-session",
+  });
+});
+
+test("start: without a cwd source the echo omits the directory instead of guessing", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  const startup = fx.w.store.readStartup(fx.mailbox);
+  assert.equal(startup?.status === "ready" && startup.echo?.cwd, undefined);
+});
+
 test("start: is idempotent and returns the same outcome", async (t) => {
   const fx = await fixture(t);
   const again = await fx.rt.start();

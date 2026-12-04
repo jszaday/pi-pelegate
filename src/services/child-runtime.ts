@@ -35,6 +35,7 @@ import type {
   RecordEnvelope,
   ResultBinding,
   ResultRecord,
+  StartupEcho,
   StartupStage,
   StoredRecord,
 } from "../ports/records.ts";
@@ -86,6 +87,8 @@ const OWNER_TO_CHILD: readonly KindName[] = ["request", "steer", "interrupt", "r
  * - `session`: the child's pi session adapter.
  * - `expectedModel`: the model token the owner launched this child with (D5), read by the root
  *   from the launch contract; absent skips the assertion.
+ * - `realCwd`: the canonical real path of the directory pi runs in, echoed in the ready outcome so
+ *   the owner can verify it; absent or `undefined` leaves the directory unverified.
  * - `compactionSignal`: subscribes to pi's pre-compaction event (M2); absent disables retirement.
  * - `ownTools`: names of the tools this child can call, for its widget.
  * - `shouldDeferSettle`: true while this child has delegated work of its own that has not been
@@ -99,6 +102,7 @@ export interface ChildRuntimeDeps extends CommonDeps {
   hc: Pick<HcBackend, "get">;
   session: ChildSession;
   expectedModel?: () => string | undefined;
+  realCwd?: () => string | undefined;
   compactionSignal?: (listener: (reason: "threshold" | "overflow") => void) => Unsubscribe;
   ownTools?: () => string[];
   shouldDeferSettle?: () => boolean;
@@ -419,6 +423,7 @@ export class ChildRuntime implements ChildRuntimeService {
           label: contract.label,
           at: clock.now(),
           status: "ready",
+          echo: this.#startupEcho(model),
         });
       // The outcome is written before the first delivery: a failed write fails startup with no
       // request injected, so pi is never left running an orphaned request.
@@ -525,6 +530,16 @@ export class ChildRuntime implements ChildRuntimeService {
         `The agent was launched to use model ${expected} but pi selected ${actual ?? "no model"}; pi's model list or settings differ from the owner's.`,
         "Ask the owner to stop this agent and start it again after fixing the model (check pi's model list in this environment).",
       );
+  }
+
+  /** What this process actually started with; the owner checks it against its request. */
+  #startupEcho(model: { id: string } | undefined): StartupEcho {
+    const cwd = this.#deps.realCwd?.();
+    return {
+      ...(model ? { model: model.id } : {}),
+      ...(cwd !== undefined ? { cwd } : {}),
+      sessionId: this.#deps.session.sessionId(),
+    };
   }
 
   #writeFailedStartup(failure: StartupFailure): void {

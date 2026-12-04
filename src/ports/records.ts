@@ -253,7 +253,25 @@ export type StartupOutcome = {
   scopeId: string;
   label: string;
   at: number;
-} & ({ status: "ready" } | { status: "failed"; stage: StartupStage; error: string });
+} & (
+  | {
+      status: "ready";
+      /**
+       * What the child actually started with, for the owner to check against its request. Each
+       * field is optional: a record without one is valid and that fact is simply not verified.
+       */
+      echo?: StartupEcho;
+    }
+  | { status: "failed"; stage: StartupStage; error: string }
+);
+
+/** The child's effective model (`provider/id`), real working directory and pi session id. */
+export interface StartupEcho {
+  model?: string;
+  /** Canonical real path of the directory pi runs in. */
+  cwd?: string;
+  sessionId?: string;
+}
 
 /**
  * Written by the owner before launch (design section 4.4). `settings` is the owner's

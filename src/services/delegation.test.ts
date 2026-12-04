@@ -443,6 +443,46 @@ test("the child reports a startup failure: launch_failed with its stage, rolled 
   await world.assertClean("bad");
 });
 
+test("startup echo: a child that started in another directory fails startup naming both, rolled back", async (t) => {
+  const world = await newWorld(t);
+  world.child = "ready";
+  world.echo = { cwd: "/elsewhere", model: "owner/model" };
+  const err = expectFailure(await delegate(world, { label: "lost" }), "launch_failed");
+  assert.match(err.message, /wrong working directory/);
+  assert.match(err.message, /expected "\/work" but it reported "\/elsewhere"/);
+  assert.match(err.action, /delegate again/);
+  await world.assertClean("lost");
+});
+
+test("startup echo: a child that started with another model than the plan fixed fails startup", async (t) => {
+  const world = await newWorld(t);
+  world.catalog.planArgs = ["--model", "anthropic/fixed"];
+  world.child = "ready";
+  world.echo = { cwd: "/work", model: "openai/other" };
+  const err = expectFailure(await delegate(world, { label: "drift" }), "launch_failed");
+  assert.match(err.message, /wrong model/);
+  assert.match(err.message, /expected "anthropic\/fixed" but it reported "openai\/other"/);
+  assert.match(err.action, /model list/);
+  await world.assertClean("drift");
+});
+
+test("startup echo: a matching child passes, comparing real paths and model ids case-insensitively", async (t) => {
+  const world = await newWorld(t);
+  world.catalog.planArgs = ["--model", "Anthropic/Fixed"];
+  world.realpaths.set("/work", "/real/work");
+  world.child = "ready";
+  world.echo = { cwd: "/real/work", model: "anthropic/fixed", sessionId: "s-1" };
+  expectOk(await delegate(world, { label: "match" }));
+});
+
+test("startup echo: a child without echo fields passes, and an inherited model is not asserted", async (t) => {
+  const world = await newWorld(t);
+  world.child = "ready";
+  expectOk(await delegate(world, { label: "old" }));
+  world.echo = { model: "openai/whatever" };
+  expectOk(await delegate(world, { label: "inherit" }));
+});
+
 test("R6: a child that exits during startup fails fast with a screen excerpt, not after the timeout", async (t) => {
   const world = await newWorld(t);
   world.child = "exit";
