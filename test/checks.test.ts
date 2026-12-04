@@ -130,6 +130,15 @@ test("layers: process.env outside adapters and roots fails", () => {
   assert.match(f[0]!.message, /process\.env read in layer "core"/);
 });
 
+for (const form of ["destructure", "computed", "globalthis", "require", "import-process"]) {
+  test(`layers: process.env via ${form} outside adapters and roots fails`, () => {
+    const f = layerFixture(`env-${form}`);
+    assert.equal(f.length, 1, JSON.stringify(f));
+    assert.match(f[0]!.message, /process\.env|process module/);
+    assert.match(f[0]!.message, /layer "store"/);
+  });
+}
+
 test("layers: value import of pi from tools fails", () => {
   const f = layerFixture("pi-value");
   assert.equal(f.length, 1);

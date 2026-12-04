@@ -39,6 +39,22 @@ function isTypeOnlyDecl(n: any, kindField: "importKind" | "exportKind"): boolean
   return specs.length > 0 && specs.every((s: any) => s[kindField] === "type");
 }
 
+const GLOBAL_OBJECTS = new Set(["globalThis", "global", "self"]);
+
+/** `process` or `globalThis.process` (also `global`/`self`). */
+function isProcessRef(n: any): boolean {
+  if (n?.type === "Identifier") return n.name === "process";
+  if (n?.type !== "MemberExpression" || !n.object) return false;
+  const prop = n.computed ? n.property?.value : n.property?.name;
+  return n.object.type === "Identifier" && GLOBAL_OBJECTS.has(n.object.name) && prop === "process";
+}
+
+function isEnvProperty(p: any): boolean {
+  if (p.type !== "Property") return false;
+  const key = p.computed ? p.key?.value : (p.key?.name ?? p.key?.value);
+  return key === "env";
+}
+
 /** Scan `srcDir` (the src/ root). Test files are exempt. */
 export function checkLayers(srcDir: string, config: LayersConfig = defaultConfig): Finding[] {
   const findings: Finding[] = [];
@@ -75,6 +91,11 @@ export function checkLayers(srcDir: string, config: LayersConfig = defaultConfig
     for (const err of parsed.errors)
       report(0, `parse error: ${err.message}; fix the syntax so the layer check can run`);
 
+    const reportEnv = (offset: number, what: string) =>
+      report(
+        offset,
+        `${what} in layer "${layer}"; only adapters and composition roots may read the environment, so inject the values through a port (e.g. SelfIdentity/Env)`,
+      );
     const imports: ImportKind[] = [];
     const portsRuntimeAllowed = config.PORT_VALUE_ALLOWLIST.includes(rel);
     walk(parsed.program, (n, parent) => {
@@ -105,18 +126,24 @@ export function checkLayers(srcDir: string, config: LayersConfig = defaultConfig
             `dynamic import with a non-literal specifier cannot be checked; use a string literal specifier`,
           );
         }
-      } else if (
-        n.type === "MemberExpression" &&
-        n.object?.type === "Identifier" &&
-        n.object.name === "process"
-      ) {
+      } else if (n.type === "MemberExpression" && isProcessRef(n.object)) {
         const prop = n.computed ? n.property?.value : n.property?.name;
-        if (prop === "env" && !rule.env) {
-          report(
-            n.start,
-            `process.env read in layer "${layer}"; only adapters and composition roots may read the environment, so inject the values through a port (e.g. SelfIdentity/Env)`,
-          );
-        }
+        if (prop === "env" && !rule.env) reportEnv(n.start, `process.env read`);
+      } else if (n.type === "VariableDeclarator" && isProcessRef(n.init)) {
+        if (n.id?.type === "ObjectPattern" && n.id.properties.some(isEnvProperty) && !rule.env)
+          reportEnv(n.start, `process.env destructured`);
+      } else if (
+        n.type === "CallExpression" &&
+        n.callee?.type === "Identifier" &&
+        n.callee.name === "require" &&
+        n.arguments?.[0]?.type === "Literal"
+      ) {
+        imports.push({
+          spec: String(n.arguments[0].value),
+          offset: n.start,
+          typeOnly: false,
+          dynamic: true,
+        });
       }
       if (rule.typesOnly && !portsRuntimeAllowed && parent?.type === "Program") {
         const t = n.type;
@@ -193,6 +220,8 @@ export function checkLayers(srcDir: string, config: LayersConfig = defaultConfig
       const strictly = (mode: "none" | "type" | "any") =>
         mode === "any" || (mode === "type" && imp.typeOnly);
       if (isNode) {
+        if (!rule.env && (spec === "process" || spec === "node:process"))
+          reportEnv(where, `"${spec}" imported (the process module exposes env)`);
         if (!rule.node)
           report(
             where,
