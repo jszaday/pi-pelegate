@@ -14,5 +14,15 @@ for (const name of [
 }
 
 const agentDir = mkdtempSync(join(tmpdir(), "pelegate-test-"));
+const socketDir = mkdtempSync(join(tmpdir(), "pelegate-test-hc-"));
+const runtimeDir = mkdtempSync(join(tmpdir(), "pelegate-test-xdg-"));
 process.env.PI_CODING_AGENT_DIR = agentDir;
-process.on("exit", () => rmSync(agentDir, { recursive: true, force: true }));
+// A nonexistent socket inside a temp dir, and a temp XDG_RUNTIME_DIR, so any socket derivation
+// lands in temp rather than the user's real /run/user/<uid>/herdr-core/.
+process.env.HC_SOCKET = join(socketDir, "hc.sock");
+process.env.XDG_RUNTIME_DIR = runtimeDir;
+process.env.PELEGATE_TEST = "1";
+process.on("exit", () => {
+  for (const dir of [agentDir, socketDir, runtimeDir])
+    rmSync(dir, { recursive: true, force: true });
+});

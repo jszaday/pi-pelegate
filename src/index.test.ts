@@ -4,13 +4,7 @@ import { tmpdir } from "node:os";
 import test from "node:test";
 
 test("test-env removes herdr-core variables", () => {
-  for (const name of [
-    "HC_SOCKET",
-    "HC_TERMINAL_SOCKET",
-    "HC_TERMINAL_ID",
-    "HC_SCOPE",
-    "HC_SESSION",
-  ]) {
+  for (const name of ["HC_TERMINAL_SOCKET", "HC_TERMINAL_ID", "HC_SCOPE", "HC_SESSION"]) {
     assert.equal(process.env[name], undefined, name);
   }
 });

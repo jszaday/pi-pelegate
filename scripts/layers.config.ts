@@ -1,0 +1,172 @@
+// Single source of truth for the architecture checks (plan section 2).
+// Amend the layer table or edge table here; check-layers.ts reads only this file.
+
+export type Strictness = "none" | "type" | "any";
+
+export interface LayerRule {
+  /** Layers whose files this layer may import (value or type). Own layer is always allowed. */
+  imports: string[];
+  /** Layers importable only via `import type` / `export type`. */
+  typeImports?: string[];
+  node: boolean;
+  pi: Strictness;
+  typebox: Strictness;
+  /** May read `process.env`. */
+  env: boolean;
+  /** Any non-node, non-pi, non-typebox package. */
+  otherPackages: boolean;
+  /** Only type declarations and type imports/exports allowed in files of this layer. */
+  typesOnly?: boolean;
+}
+
+/**
+ * Path (relative to src/) to layer. A trailing "/" is a directory prefix, otherwise an exact file.
+ * First match wins. Files matching nothing fail the check.
+ */
+export const LAYER_PATHS: Record<string, string[]> = {
+  settings: ["settings/"],
+  ports: ["ports/"],
+  kinds: ["kinds/"],
+  backend: ["backend/"],
+  store: ["store/"],
+  definitions: ["definitions/"],
+  core: ["core/"],
+  services: ["services/"],
+  tools: ["tools/"],
+  "child-tools": ["child-tools/"],
+  commands: ["commands/"],
+  ui: ["ui/"],
+  adapters: ["adapters/"],
+  roots: ["index.ts", "runtime/owner-root.ts", "runtime/child-root.ts"],
+};
+
+const presentation = {
+  imports: ["ports", "settings", "kinds"],
+  node: false,
+  pi: "type",
+  typebox: "any",
+  env: false,
+  otherPackages: false,
+} satisfies LayerRule;
+
+export const LAYER_RULES: Record<string, LayerRule> = {
+  settings: {
+    imports: [],
+    node: true,
+    pi: "none",
+    typebox: "any",
+    env: false,
+    otherPackages: false,
+  },
+  ports: {
+    imports: [],
+    typeImports: ["settings"],
+    node: false,
+    pi: "none",
+    typebox: "type",
+    env: false,
+    otherPackages: false,
+    typesOnly: true,
+  },
+  kinds: {
+    imports: [],
+    typeImports: ["ports", "settings"],
+    node: false,
+    pi: "none",
+    typebox: "any",
+    env: false,
+    otherPackages: false,
+  },
+  backend: {
+    imports: ["ports", "settings"],
+    node: true,
+    pi: "none",
+    typebox: "none",
+    env: false,
+    otherPackages: false,
+  },
+  store: {
+    imports: ["ports", "settings", "kinds"],
+    node: true,
+    pi: "none",
+    typebox: "any",
+    env: false,
+    otherPackages: false,
+  },
+  definitions: {
+    imports: ["ports", "settings"],
+    node: true,
+    pi: "none",
+    typebox: "any",
+    env: false,
+    otherPackages: false,
+  },
+  core: {
+    imports: ["ports", "kinds"],
+    typeImports: ["settings"],
+    node: false,
+    pi: "none",
+    typebox: "none",
+    env: false,
+    otherPackages: false,
+  },
+  services: {
+    imports: ["core", "ports", "settings", "kinds"],
+    node: false,
+    pi: "none",
+    typebox: "none",
+    env: false,
+    otherPackages: false,
+  },
+  tools: { ...presentation },
+  "child-tools": { ...presentation },
+  commands: { ...presentation, imports: ["ports", "settings"] },
+  ui: { ...presentation, imports: ["ports", "settings"] },
+  adapters: {
+    imports: ["ports", "settings", "kinds"],
+    node: true,
+    pi: "any",
+    typebox: "any",
+    env: true,
+    otherPackages: false,
+  },
+  roots: {
+    imports: [
+      "settings",
+      "ports",
+      "kinds",
+      "backend",
+      "store",
+      "definitions",
+      "core",
+      "services",
+      "tools",
+      "child-tools",
+      "commands",
+      "ui",
+      "adapters",
+      "roots",
+    ],
+    node: true,
+    pi: "any",
+    typebox: "any",
+    env: true,
+    otherPackages: true,
+  },
+};
+
+/**
+ * Narrow allowance for constant tables in ports/ (e.g. the HC method-name table).
+ * Paths relative to src/. Listed files may hold runtime exports; they still obey the import rules.
+ */
+export const PORT_VALUE_ALLOWLIST: string[] = [];
+
+/** Package specifier prefixes treated as "pi". */
+export const PI_PACKAGES = ["@earendil-works/pi-"];
+export const TYPEBOX_PACKAGES = ["typebox"];
+
+/**
+ * test/support/** is a test-only layer that may import anything (the HC fake lives there).
+ * The reverse is forbidden: nothing under src/ may import from a directory named here.
+ */
+export const TEST_ONLY_DIRS = ["test"];

@@ -10,7 +10,7 @@
     "lint": "oxlint",
     "format": "oxfmt",
     "format:check": "oxfmt --check",
-    "check": "node -e \"process.exit(0)\"",
+    "check": "node scripts/check.mjs",
     "validate": "npm run format:check && npm run typecheck && npm run lint -- --deny-warnings && npm run check && npm run test"
   },
   "devDependencies": {
