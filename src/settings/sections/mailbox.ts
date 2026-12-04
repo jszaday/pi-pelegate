@@ -87,4 +87,32 @@ export const mailboxSection = section({
     maximum: 31536000000,
     description: "How long settled mailboxes and their evidence are kept before cleanup.",
   }),
+  resultInjectMaxBytes: bytes({
+    default: 16384,
+    minimum: 1024,
+    maximum: 1048576,
+    description:
+      "Most bytes of one child result injected into the owner's context. The rest stays in the result record and is read with read_evidence on its result ref.",
+  }),
+  deliveryRetryMs: ms({
+    default: 2000,
+    minimum: 100,
+    maximum: 60000,
+    description:
+      "Delay before the owner watcher retries a notice that pi rejected, or that failed to be recorded as processed.",
+  }),
+  deliveryMaxAttempts: count({
+    default: 5,
+    minimum: 1,
+    maximum: 100,
+    description:
+      "Timed retries of one rejected notice before the owner is alerted and the retry timer stops. The notice stays unprocessed and is tried again on the next mailbox change or restart.",
+  }),
+  dialogDeferMaxMs: ms({
+    default: 300000,
+    minimum: 1000,
+    maximum: 3600000,
+    description:
+      "Longest the pi notifier holds owner notices back while a pi dialog is open, so a notice never answers or hides a pending question. After this the notices are delivered anyway, in case the dialog-closed event was lost.",
+  }),
 });
