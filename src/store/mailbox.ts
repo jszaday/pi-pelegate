@@ -3,6 +3,7 @@
 import { createHash } from "node:crypto";
 import {
   chmodSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -12,7 +13,7 @@ import {
   watch,
   type FSWatcher,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { TSchema } from "typebox";
 import { Value } from "typebox/value";
 import type { AnyKindDef } from "../kinds/contract.ts";
@@ -36,7 +37,13 @@ import type {
   Release,
 } from "../ports/store.ts";
 import type { Settings } from "../settings/schema.ts";
-import { fsyncDirectory, PRIVATE_DIR_MODE, writeFileAtomically } from "./fs-atomic.ts";
+import {
+  fsyncDirectory,
+  PRIVATE_DIR_MODE,
+  realpathAllowingMissing,
+  sweepStaleTemporaryFiles,
+  writeFileAtomically,
+} from "./fs-atomic.ts";
 import { claimProcessLock, ProcessLockOccupiedError } from "./lock.ts";
 import {
   byteLength,
@@ -102,9 +109,16 @@ export class FileMailboxStore implements MailboxStore {
   readonly #o: FileMailboxStoreOptions;
   readonly #kinds = new Map<string, AnyKindDef>();
   readonly #directories: readonly string[];
+  /** The roots as real paths, resolved once: locks are keyed on them and containment compares them. */
+  readonly #mailboxRoot: string;
+  readonly #peersRoot: string;
+  readonly #locksDir: string;
 
   constructor(options: FileMailboxStoreOptions) {
     this.#o = options;
+    this.#mailboxRoot = realpathAllowingMissing(options.mailboxRoot);
+    this.#peersRoot = realpathAllowingMissing(options.peersRoot);
+    this.#locksDir = realpathAllowingMissing(options.locksDir);
     for (const def of options.kinds) {
       if (this.#kinds.has(def.name))
         throw new MailboxError(
@@ -134,7 +148,7 @@ export class FileMailboxStore implements MailboxStore {
   // -- addressing --------------------------------------------------------------------------
 
   locate(scopeId: string, label: string): MailboxId {
-    return join(this.#o.mailboxRoot, mailboxDirName(scopeId, label));
+    return join(this.#mailboxRoot, mailboxDirName(scopeId, label));
   }
 
   peerInbox(sessionId: string): MailboxId {
@@ -143,18 +157,34 @@ export class FileMailboxStore implements MailboxStore {
         "PATH_UNMANAGED",
         `session id ${JSON.stringify(sessionId)} cannot name a peer inbox because it is empty or contains path characters; pass the pi session id`,
       );
-    return join(this.#o.peersRoot, sessionId);
+    return join(this.#peersRoot, sessionId);
   }
 
   #assertManaged(mailbox: MailboxId): string {
     const path = resolve(mailbox);
-    const parent = dirname(path);
-    if (parent !== resolve(this.#o.mailboxRoot) && parent !== resolve(this.#o.peersRoot))
+    // The parent is compared by real path, so a symlinked spelling of a root is still managed
+    // and every caller ends up keying locks on the same canonical directory string.
+    const parent = realpathAllowingMissing(dirname(path));
+    if (parent !== this.#mailboxRoot && parent !== this.#peersRoot)
       throw new MailboxError(
         "PATH_UNMANAGED",
-        `${path} is not a directory directly under the mailbox root ${this.#o.mailboxRoot} or the peers root ${this.#o.peersRoot}; use a path from locate() or peerInbox()`,
+        `${path} is not a directory directly under the mailbox root ${this.#mailboxRoot} or the peers root ${this.#peersRoot}; use a path from locate() or peerInbox()`,
       );
-    return path;
+    return join(parent, basename(path));
+  }
+
+  /** Refuses a mailbox that is a symlink: removing through it would act on its target. */
+  #assertNotLink(path: string): void {
+    try {
+      if (!lstatSync(path).isSymbolicLink()) return;
+    } catch (error) {
+      if (isNotFound(error)) return;
+      throw error;
+    }
+    throw new MailboxError(
+      "PATH_UNMANAGED",
+      `${path} is a symbolic link, so removing it could delete files outside the mailbox root ${this.#mailboxRoot}; delete the link by hand after checking where it points`,
+    );
   }
 
   // -- claim, reset, remove ------------------------------------------------------------------
@@ -187,6 +217,7 @@ export class FileMailboxStore implements MailboxStore {
 
   remove(mailbox: MailboxId): void {
     const path = this.#assertManaged(mailbox);
+    this.#assertNotLink(path);
     // state.json goes first: its absence is the logical removal, the rest is cleanup.
     unlinkIfPresent(join(path, STATE_FILE));
     rmSync(path, { recursive: true, force: true });
@@ -414,7 +445,7 @@ export class FileMailboxStore implements MailboxStore {
   /** Sequence allocation is serialized across processes by a lock directory in `locksDir`. */
   #withSequenceLock<T>(directory: string, fn: () => T): T {
     const lockPath = join(
-      this.#o.locksDir,
+      this.#locksDir,
       `mailbox-seq-${createHash("sha256").update(directory).digest("hex")}`,
     );
     const { assignmentWaitMs, assignmentPollMs } = this.#o.settings().lock;
@@ -489,7 +520,7 @@ export class FileMailboxStore implements MailboxStore {
   }
 
   watchAll(onChange: () => void): Unsubscribe {
-    const root = this.#o.mailboxRoot;
+    const root = this.#mailboxRoot;
     return this.#observe(
       () => [root],
       () =>
@@ -569,9 +600,9 @@ export class FileMailboxStore implements MailboxStore {
     const issues: MailboxIssue[] = [];
     const issueLimit = this.#o.settings().mailbox.issueLimit;
     const found: { path: string; mtimeMs: number }[] = [];
-    for (const name of listNames(this.#o.mailboxRoot)) {
+    for (const name of listNames(this.#mailboxRoot)) {
       if (!MAILBOX_DIR_PATTERN.test(name)) continue;
-      const path = join(this.#o.mailboxRoot, name);
+      const path = join(this.#mailboxRoot, name);
       try {
         const info = statSync(path);
         if (info.isDirectory()) found.push({ path, mtimeMs: info.mtimeMs });
@@ -614,14 +645,41 @@ export class FileMailboxStore implements MailboxStore {
           if (error instanceof MailboxError && error.code === "MAILBOX_CLAIM_OCCUPIED") continue;
           throw error;
         }
-        release();
-        this.remove(mailbox);
+        try {
+          // Delete while still holding the claim, so a resume cannot start writing into a
+          // mailbox that is about to disappear. Releasing a claim whose directory is gone is a no-op.
+          this.remove(mailbox);
+        } finally {
+          release();
+        }
         report.removed.push(mailbox);
       } catch (error) {
         report.issues.push({ mailbox, message: describe(mailbox, error) });
       }
     }
+    this.#sweepTemporaryFiles(olderThan, report);
     return report;
+  }
+
+  /** Deletes `.<name>.<uuid>.tmp` debris older than `olderThan` from every surviving mailbox and peer inbox. */
+  #sweepTemporaryFiles(olderThan: number, report: MailboxGcReport): void {
+    const issueLimit = this.#o.settings().mailbox.issueLimit;
+    const inboxes = [this.#mailboxRoot, this.#peersRoot].flatMap((root) =>
+      listNames(root).map((name) => join(root, name)),
+    );
+    for (const inbox of inboxes) {
+      try {
+        // Never follow a link out of the root: a sweep deletes files.
+        const info = lstatSync(inbox);
+        if (!info.isDirectory()) continue;
+        sweepStaleTemporaryFiles(inbox, olderThan);
+        for (const directory of this.#directories)
+          sweepStaleTemporaryFiles(join(inbox, directory), olderThan);
+      } catch (error) {
+        if (!isNotFound(error))
+          pushIssue(report.issues, issueLimit, { mailbox: inbox, message: describe(inbox, error) });
+      }
+    }
   }
 }
 

@@ -8,13 +8,15 @@ import {
   fsyncSync,
   lstatSync,
   openSync,
+  readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   unlinkSync,
   writeFileSync,
   type Dirent,
 } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 export const PRIVATE_FILE_MODE = 0o600; // pelegate-protocol: owner-only read/write permission bits for private files
 export const PRIVATE_DIR_MODE = 0o700; // pelegate-protocol: owner-only permission bits for private directories
@@ -100,4 +102,54 @@ export function readBoundedRegularFile(
   } finally {
     closeSync(fd);
   }
+}
+
+/**
+ * The real path of `path`, which may not exist yet: the nearest existing ancestor is resolved
+ * and the missing tail re-appended. Stores call this once on their roots so every later key
+ * and containment check compares real paths, never a symlinked spelling of the same directory.
+ */
+export function realpathAllowingMissing(path: string): string {
+  const absolute = resolve(path);
+  try {
+    return realpathSync(absolute);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    const parent = dirname(absolute);
+    if (parent === absolute) throw error;
+    return join(realpathAllowingMissing(parent), basename(absolute));
+  }
+}
+
+/** Names `writeFileAtomically` gives its temp files: `.<name>.<uuid>.tmp`. */
+const TEMPORARY_FILE = /^\..+\.tmp$/;
+
+/**
+ * Delete leftover `.<name>.<uuid>.tmp` regular files in `directory` last modified before
+ * `olderThan` (epoch ms), the debris of a crash between temp creation and rename. A temp file
+ * newer than the cutoff may be mid-write and is never touched; symlinks are never followed.
+ * Returns the names removed.
+ */
+export function sweepStaleTemporaryFiles(directory: string, olderThan: number): string[] {
+  let names: string[];
+  try {
+    names = readdirSync(directory);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+  const removed: string[] = [];
+  for (const name of names) {
+    if (!TEMPORARY_FILE.test(name)) continue;
+    const path = join(directory, name);
+    try {
+      const info = lstatSync(path);
+      if (!info.isFile() || info.mtimeMs >= olderThan) continue;
+      unlinkSync(path);
+      removed.push(name);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+  return removed;
 }

@@ -4,8 +4,19 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import { Type } from "typebox";
 import type { AnyKindDef } from "../kinds/contract.ts";
@@ -550,6 +561,92 @@ test("collect leaves a mailbox whose startup claim is live", () => {
   assert.equal(existsSync(mb), true);
   release();
   assert.deepEqual(ws.store.collect(ws.clock.now()).removed, [mb]);
+});
+
+test("collect deletes while it still holds the claim, so a concurrent resume is refused", () => {
+  const mb = box();
+  ws.store.writeState(mb, agentState({ lifecycle: "settled", updatedAt: 1 }));
+  const remove = ws.store.remove.bind(ws.store);
+  let claimDuringRemove: string | undefined;
+  ws.store.remove = (target) => {
+    try {
+      ws.store.claim(target)();
+      claimDuringRemove = "claimable";
+    } catch (error) {
+      claimDuringRemove = error instanceof MailboxError ? error.code : String(error);
+    }
+    remove(target);
+  };
+  const report = ws.store.collect(ws.clock.now());
+  assert.deepEqual(report.removed, [mb]);
+  assert.equal(claimDuringRemove, "MAILBOX_CLAIM_OCCUPIED");
+  assert.equal(existsSync(mb), false);
+});
+
+test("collect and remove refuse a mailbox that is a symlink and leave its target alone", () => {
+  const outside = mkdtempSync(join(tmpdir(), "pelegate-outside-"));
+  try {
+    const mb = box();
+    ws.store.writeState(mb, agentState({ lifecycle: "settled", updatedAt: 1 }));
+    // Replace the mailbox by a link to a directory outside the root that holds a copy of its state.
+    writeFileSync(join(outside, "state.json"), readFileSync(join(mb, "state.json")));
+    ws.cleanup();
+    ws = storeWorkspace();
+    mkdirSync(ws.mailboxRoot, { recursive: true });
+    symlinkSync(outside, box());
+    const report = ws.store.collect(ws.clock.now());
+    assert.deepEqual(report.removed, []);
+    assert.equal(report.issues.length, 1);
+    assert.match(report.issues[0]!.message, /symbolic link.*delete the link by hand/);
+    assertMailboxError(() => ws.store.remove(box()), "PATH_UNMANAGED", /symbolic link/);
+    assert.equal(existsSync(join(outside, "state.json")), true);
+  } finally {
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("a mailbox reached through a symlinked root is the same mailbox as through the real root", () => {
+  const link = join(ws.dir, "link-to-mailboxes");
+  mkdirSync(ws.mailboxRoot, { recursive: true });
+  symlinkSync(ws.mailboxRoot, link);
+  const viaLink = new FileMailboxStore({
+    mailboxRoot: link,
+    peersRoot: ws.peersRoot,
+    locksDir: ws.locksDir,
+    kinds: KINDS,
+    settings: () => ws.settings,
+    clock: ws.clock,
+  });
+  assert.equal(viaLink.locate("scope-session", "worker"), box());
+  assert.equal(ws.store.append(box(), "request", request(1)).seq, 1);
+  // The link spelling of the same directory is accepted and shares the sequence counter.
+  assert.equal(viaLink.append(join(link, basename(box())), "request", request(2)).seq, 2);
+});
+
+test("collect sweeps stale temp files but never a fresh one, a link or a real record", () => {
+  const mb = box();
+  ws.store.writeState(mb, agentState({ lifecycle: "running", updatedAt: ws.clock.now() }));
+  ws.store.append(mb, "request", request(1));
+  const requests = join(mb, KINDS.find((def) => def.name === "request")!.storage.directory);
+  const ancient = new Date(1000);
+  const stale = [join(mb, ".state.json.aaa.tmp"), join(requests, ".r.bbb.tmp")];
+  for (const file of stale) {
+    writeFileSync(file, "partial");
+    utimesSync(file, ancient, ancient);
+  }
+  const fresh = join(mb, ".state.json.fresh.tmp");
+  writeFileSync(fresh, "being written");
+  const link = join(mb, ".state.json.link.tmp");
+  symlinkSync(join(ws.dir, "target"), link);
+  const record = join(
+    requests,
+    readdirSync(requests).find((name) => !name.endsWith(".tmp"))!,
+  );
+  ws.store.collect(ws.clock.now() - 1);
+  for (const file of stale) assert.equal(existsSync(file), false, file);
+  assert.equal(existsSync(fresh), true, "fresh temp file is kept");
+  assert.equal(readdirSync(mb).includes(basename(link)), true, "link is kept");
+  assert.equal(existsSync(record), true);
 });
 
 // -- watching -------------------------------------------------------------------------------

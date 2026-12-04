@@ -3,20 +3,24 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  realpathSync,
   readFileSync,
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import { createHash } from "node:crypto";
 import {
   fsyncDirectory,
   isIncidentalMetadata,
   readBoundedRegularFile,
+  realpathAllowingMissing,
+  sweepStaleTemporaryFiles,
   writeFileAtomically,
 } from "./fs-atomic.ts";
 
@@ -100,4 +104,28 @@ test("isIncidentalMetadata matches known names case-insensitively and only files
     real: false,
     "Thumbs.db": false,
   });
+});
+
+test("realpathAllowingMissing resolves a symlinked ancestor and keeps the missing tail", () => {
+  const real = join(dir, "real");
+  mkdirSync(real);
+  symlinkSync(real, join(dir, "link"));
+  const expected = join(realpathSync(real), "a", "b");
+  assert.equal(realpathAllowingMissing(join(dir, "link", "a", "b")), expected);
+  assert.notEqual(join(dir, "link", "a", "b"), expected, "control: the spellings differ");
+});
+
+test("sweepStaleTemporaryFiles removes only old regular temp files", () => {
+  const old = new Date(1000);
+  const stale = join(dir, ".a.json.1111.tmp");
+  const fresh = join(dir, ".a.json.2222.tmp");
+  const notTemp = join(dir, "a.json");
+  const link = join(dir, ".a.json.3333.tmp.link.tmp");
+  for (const file of [stale, fresh, notTemp]) writeFileSync(file, "x");
+  utimesSync(stale, old, old);
+  utimesSync(notTemp, old, old);
+  symlinkSync(notTemp, link);
+  assert.deepEqual(sweepStaleTemporaryFiles(dir, 2000), [".a.json.1111.tmp"]);
+  assert.deepEqual(readdirSync(dir).sort(), [basename(fresh), basename(link), "a.json"].sort());
+  assert.deepEqual(sweepStaleTemporaryFiles(join(dir, "missing"), 2000), []);
 });
