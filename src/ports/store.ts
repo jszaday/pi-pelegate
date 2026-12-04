@@ -1,0 +1,184 @@
+// Store ports: the durable mailbox, the evidence store and the pi session reader. Implemented in
+// store/ with node:fs; services see only these interfaces. Every method that touches the disk may
+// throw an Error whose message names the file, the cause and the action.
+
+import type {
+  AgentState,
+  BootstrapRecord,
+  KindName,
+  RecordKindMap,
+  StartupOutcome,
+  StoredRecord,
+} from "./records.ts";
+import type { Unsubscribe } from "./runtime.ts";
+
+/**
+ * A mailbox directory's absolute path. Opaque to callers: obtain one from `MailboxStore.locate`
+ * (owner) or the child contract's PELEGATE_MAILBOX (child). Peer inboxes use the same type.
+ */
+export type MailboxId = string;
+
+/** The side that consumes a record; selects the dedupe cursor. */
+export type RecipientSide = "child" | "owner" | "peer";
+
+/** Releases a claim. Idempotent. */
+export type Release = () => void;
+
+export interface MailboxEntry {
+  mailbox: MailboxId;
+  state: AgentState;
+}
+
+export interface MailboxIssue {
+  mailbox: MailboxId;
+  /** File the problem is in, when known. */
+  file?: string;
+  /** Cause and action, such as "state.json is not valid JSON; remove the mailbox with stop_agent". */
+  message: string;
+}
+
+export interface MailboxGcReport {
+  removed: MailboxId[];
+  issues: MailboxIssue[];
+}
+
+/**
+ * The durable file mailbox (design section 2.3). Kind-specific storage (directory, filename,
+ * size limit) comes from the kind registry the store is constructed with, so adding a kind does
+ * not change this interface.
+ */
+export interface MailboxStore {
+  /** `<agentDir>/pelegate/mailboxes/sha256(scopeId\0label)[:32]`. Pure; creates nothing. */
+  locate(scopeId: string, label: string): MailboxId;
+  /** Peer inbox `<dataRoot>/peers/<sessionId>`. Pure; creates nothing. */
+  peerInbox(sessionId: string): MailboxId;
+  /**
+   * Take the exclusive startup claim, creating the mailbox. Throws an Error with
+   * `code === "MAILBOX_CLAIM_OCCUPIED"` when a live process holds it.
+   */
+  claim(mailbox: MailboxId): Release;
+  /** Remove every record and state file, keeping the directory and the claim. */
+  reset(mailbox: MailboxId): void;
+  /** Remove the mailbox entirely. Missing is not an error. */
+  remove(mailbox: MailboxId): void;
+
+  writeBootstrap(mailbox: MailboxId, record: BootstrapRecord): void;
+  readBootstrap(mailbox: MailboxId): BootstrapRecord | undefined;
+  writeStartup(mailbox: MailboxId, outcome: StartupOutcome): void;
+  readStartup(mailbox: MailboxId): StartupOutcome | undefined;
+  writeState(mailbox: MailboxId, state: AgentState): void;
+  readState(mailbox: MailboxId): AgentState | undefined;
+
+  /**
+   * Validate `record` against its kind's schema and size limit, assign the next sequence number of
+   * its direction, and write it atomically. Throws when invalid or too large.
+   */
+  append<K extends KindName>(
+    mailbox: MailboxId,
+    kind: K,
+    record: RecordKindMap[K],
+  ): StoredRecord<K>;
+  /** Records of the given kinds in sequence order, optionally only those after `afterSeq`. */
+  list<K extends KindName>(
+    mailbox: MailboxId,
+    kinds: readonly K[],
+    options?: { afterSeq?: number },
+  ): StoredRecord<K>[];
+  read<K extends KindName>(mailbox: MailboxId, kind: K, id: string): StoredRecord<K> | undefined;
+  /** Delete one record. Missing is not an error. */
+  delete(mailbox: MailboxId, kind: KindName, id: string): void;
+
+  /** Whether `side` already processed record `id` (at-least-once dedupe). */
+  isProcessed(mailbox: MailboxId, side: RecipientSide, id: string): boolean;
+  /** Record that `side` processed `id`. Durable before it returns. */
+  markProcessed(mailbox: MailboxId, side: RecipientSide, id: string): void;
+
+  /**
+   * Call `onChange` after any file in the mailbox changes, using fs.watch with a
+   * `mailbox.watchFallbackPollMs` poll when watching is unavailable. Coalesces bursts.
+   */
+  watch(mailbox: MailboxId, onChange: () => void): Unsubscribe;
+  /** Call `onChange` when a mailbox is created or its state changes, across all mailboxes. */
+  watchAll(onChange: () => void): Unsubscribe;
+
+  /** Every mailbox with a readable state, optionally only those of `scopeId`, plus problems found. */
+  scan(scopeId?: string): { entries: MailboxEntry[]; issues: MailboxIssue[] };
+  /** Remove settled or exited mailboxes whose state is older than `olderThan` (epoch ms). */
+  collect(olderThan: number): MailboxGcReport;
+}
+
+/** A stored evidence snapshot. */
+export interface EvidenceItem {
+  id: string;
+  name: string;
+  sha256: string;
+  bytes: number;
+  createdAt: number;
+}
+
+export interface EvidencePageRequest {
+  /** 1-based first line. */
+  offset?: number;
+  /** Lines to return, capped by `evidence.readMaxLines`. */
+  limit?: number;
+  /** Byte position to continue from, as returned in `EvidencePage.nextByteOffset`. */
+  byteOffset?: number;
+}
+
+export interface EvidencePage {
+  item: EvidenceItem;
+  text: string;
+  /** 1-based first line returned. */
+  firstLine: number;
+  lineCount: number;
+  /** Present when more remains; pass it back as `byteOffset`. */
+  nextByteOffset?: number;
+  truncated: boolean;
+}
+
+/** Immutable snapshots of files handed between agents. */
+export interface EvidenceStore {
+  /** Copy a regular file (capped by `evidence.snapshotMaxBytes`) and hash it. */
+  snapshotFile(path: string, signal?: AbortSignal): Promise<EvidenceItem>;
+  /** Store text content under `name`. */
+  putText(name: string, content: string): Promise<EvidenceItem>;
+  get(id: string): Promise<EvidenceItem | undefined>;
+  readPage(id: string, request: EvidencePageRequest, signal?: AbortSignal): Promise<EvidencePage>;
+  /** Remove snapshots created before `olderThan` (epoch ms) that no live mailbox references. */
+  collect(olderThan: number, referenced: ReadonlySet<string>): Promise<{ removed: string[] }>;
+}
+
+/** A persisted pi session file. */
+export interface SessionFileInfo {
+  path: string;
+  sessionId: string;
+  /** The cwd recorded in the session header; resume must launch there (design F6). */
+  cwd: string;
+  createdAt?: number;
+  /** True when herdsman's context-retirement check would refuse to continue it. */
+  retired: boolean;
+}
+
+export interface TranscriptEntry {
+  role: "user" | "assistant" | "tool" | "custom";
+  text: string;
+  toolName?: string;
+  at?: number;
+}
+
+export interface Transcript {
+  session: SessionFileInfo;
+  entries: TranscriptEntry[];
+  /** True when `transcript.maxBytes` or `transcript.toolResultMaxBytes` cut content. */
+  truncated: boolean;
+}
+
+/** Reads pi's persisted session JSONL. Never writes. */
+export interface SessionReader {
+  /** Find a session by exact path, or by UUID under the agent dir. */
+  locate(
+    ref: { path: string } | { sessionId: string },
+    signal?: AbortSignal,
+  ): Promise<SessionFileInfo | undefined>;
+  read(path: string, signal?: AbortSignal): Promise<Transcript>;
+}

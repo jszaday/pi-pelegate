@@ -1,0 +1,204 @@
+// Runtime ports: time, ids, logging, the process environment, and the two pi seams
+// (Notifier on the owner, ChildSession in a child). Types only; implementations live in adapters/
+// (node-clock.ts, pi-notifier.ts, pi-child-session.ts, the Env reader) and test/support/.
+
+/** Removes a listener or cancels a subscription. Idempotent. */
+export type Unsubscribe = () => void;
+
+/** A scheduled timer. `cancel` is idempotent and safe after the timer fired. */
+export interface TimerHandle {
+  cancel(): void;
+}
+
+/**
+ * Wall-clock time and timers. Every delay in pelegate goes through this port, so tests drive time
+ * with the fake in test/support/fake-clock.ts and never sleep.
+ *
+ * Decision: timers return a handle with `cancel()` instead of exposing clearTimeout/clearInterval,
+ * so callers cannot pass a handle to the wrong clear function. The node adapter unrefs its timers
+ * so a pending pelegate timer never keeps a pi process alive.
+ */
+export interface Clock {
+  /** Milliseconds since the Unix epoch. */
+  now(): number;
+  /** Runs `fn` once after `delayMs`. */
+  setTimeout(fn: () => void, delayMs: number): TimerHandle;
+  /** Runs `fn` every `intervalMs` until cancelled. */
+  setInterval(fn: () => void, intervalMs: number): TimerHandle;
+  /**
+   * Resolves after `delayMs`. Rejects with the signal's reason (an `AbortError` when none was given)
+   * if `signal` aborts first, and cancels the timer.
+   */
+  sleep(delayMs: number, signal?: AbortSignal): Promise<void>;
+}
+
+/** Identifier source, injected so tests get deterministic ids. */
+export interface IdGen {
+  /** A random RFC 4122 version-4 UUID in lowercase canonical form. Used for every record id. */
+  uuid(): string;
+}
+
+export type LogLevel = "debug" | "info" | "warn" | "error";
+
+/** Structured fields attached to a log line or trace event. Values must be JSON-serializable. */
+export type LogFields = Readonly<Record<string, unknown>>;
+
+export interface Logger {
+  debug(message: string, fields?: LogFields): void;
+  info(message: string, fields?: LogFields): void;
+  warn(message: string, fields?: LogFields): void;
+  error(message: string, fields?: LogFields): void;
+}
+
+/**
+ * One traced operation. Emitted by services and the hc client at the start and end of each
+ * operation, so a run is traceable without instrumenting every call site.
+ */
+export interface TraceEvent {
+  /** `Clock.now()` when the event was emitted. */
+  at: number;
+  /** Emitting component, such as `hc`, `delegation` or `child-runtime`. */
+  source: string;
+  /** Operation name, such as `terminal.run` or `delegate`. */
+  op: string;
+  phase: "start" | "end";
+  /** Present on `end`. */
+  outcome?: "ok" | "error" | "aborted";
+  durationMs?: number;
+  /** Agent label the operation concerns, when there is one. */
+  label?: string;
+  fields?: LogFields;
+}
+
+export interface TraceSink {
+  emit(event: TraceEvent): void;
+}
+
+/**
+ * The process environment as an immutable record. Only adapters/ and the composition roots read
+ * `process.env`; everything else receives this record (design section 2.1).
+ */
+export type Env = Readonly<Record<string, string | undefined>>;
+
+/** Names of the variables in the owner-to-child launch contract (design section 4.3). */
+export type PelegateEnvName =
+  | "PELEGATE_CHILD"
+  | "PELEGATE_MAILBOX"
+  | "PELEGATE_RUN_ID"
+  | "PELEGATE_OWNER_SESSION_ID"
+  | "PELEGATE_SCOPE"
+  | "PELEGATE_LABEL"
+  | "PELEGATE_DEPTH"
+  | "PELEGATE_DEFINITION"
+  | "PELEGATE_ALLOWED_DEFINITIONS";
+
+/** The child half of the launch contract, parsed from `PELEGATE_*` by the Env adapter. */
+export interface ChildContract {
+  /** Absolute mailbox directory (PELEGATE_MAILBOX). */
+  mailbox: string;
+  runId: string;
+  ownerSessionId: string;
+  label: string;
+  definition: string;
+  /** Definitions this child may delegate to (PELEGATE_ALLOWED_DEFINITIONS, comma-separated). */
+  allowedDefinitions: readonly string[];
+}
+
+/**
+ * Who this pi process is. Built by the composition root in `session_start`, because the pi session
+ * id is not known in the extension factory.
+ */
+export interface SelfIdentity {
+  role: "owner" | "child";
+  /** This process's pi session id. */
+  sessionId: string;
+  /** This process's persisted pi session file, when pi has one. */
+  sessionFile?: string;
+  cwd: string;
+  /** pi's agent directory (PI_CODING_AGENT_DIR or its default). */
+  agentDir: string;
+  /**
+   * Root owner's pi session id. Equals `sessionId` for a top-level owner; children inherit it
+   * through PELEGATE_SCOPE.
+   */
+  scopeId: string;
+  /** 0 for a top-level owner, parent depth + 1 for a child (PELEGATE_DEPTH). */
+  depth: number;
+  /**
+   * This process's own hc terminal (HC_TERMINAL_ID), present only when the endpoint resolver
+   * trusted it, i.e. its HC_TERMINAL_SOCKET equals the resolved socket (design section 4.1).
+   * Absent for an owner running outside hc.
+   */
+  terminalId?: string;
+  /** Present exactly when `role` is `child`. */
+  child?: ChildContract;
+}
+
+/** Category of an owner-side notice; the pi adapter maps it to a `pelegate-<kind>` customType. */
+export type NoticeKind = "result" | "ask" | "ownerMessage" | "peerMessage" | "attention";
+
+/**
+ * A message delivered into the owner's own pi context. Content is model-visible text already
+ * formatted by the caller; `details` is kept for renderers.
+ */
+export interface OwnerNotice {
+  kind: NoticeKind;
+  /** Model-visible text. */
+  content: string;
+  /** Agent label or peer name the notice concerns. */
+  from?: string;
+  details?: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * Delivery into the owner's own pi session (design section 3 step 6). The adapter uses
+ * `pi.sendMessage` with `triggerTurn: true` so an idle owner wakes, and sets `deliverAs` when the
+ * session is streaming.
+ */
+export interface Notifier {
+  /** Inject `notice` into the conversation. Throws only if pi rejects the message. */
+  deliver(notice: OwnerNotice): void;
+  /** A user-visible toast that is not part of the conversation (settings issues, failed cleanup). */
+  alert(text: string, level: "info" | "warning" | "error"): void;
+}
+
+/** How a message enters a child's pi session. */
+export type InjectMode =
+  /** A new user turn; queued as a follow-up when the session is streaming. */
+  | "prompt"
+  /** Steering: delivered into the running turn (deliverAs `steer`), or a new turn when idle. */
+  | "steer";
+
+/** What the child's last run produced, reported on pi's `agent_settled`. */
+export interface SettledInfo {
+  aborted: boolean;
+  /** Text of the final assistant message of the run, when there is one. */
+  finalText?: string;
+  /** Error message when the run ended with an error. */
+  error?: string;
+  contextUsage?: ContextUsage;
+}
+
+export interface ContextUsage {
+  /** null when pi could not count. */
+  tokens: number | null;
+  contextWindow: number;
+  percent: number | null;
+}
+
+/**
+ * The child's own pi session, as the child runtime needs it. The adapter captures the latest
+ * ExtensionContext from pi events (design F3).
+ */
+export interface ChildSession {
+  /** Inject `text` as a user message using `mode`. */
+  sendUserMessage(text: string, mode: InjectMode): void;
+  /** Abort the current agent operation; no-op when idle. */
+  abort(): void;
+  isIdle(): boolean;
+  /** Called on every pi `agent_settled`. */
+  onSettled(listener: (info: SettledInfo) => void): Unsubscribe;
+  sessionId(): string;
+  sessionFile(): string | undefined;
+  contextUsage(): ContextUsage | undefined;
+}

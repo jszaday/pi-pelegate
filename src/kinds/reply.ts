@@ -1,0 +1,43 @@
+// Owner to child: the answer to the pending await_owner question (reply_agent).
+// Shape ported from pi-herdsman mailbox.ts RequestRecord (kind "reply"); see ports/records.ts.
+
+import { Type, type Static } from "typebox";
+import type { ReplyRecord } from "../ports/records.ts";
+import { Attachments, envelopeProperties, NonEmpty, Uuid } from "./common.ts";
+import type { Assert, Equals, KindDef } from "./contract.ts";
+
+export const ReplySchema = Type.Object(
+  {
+    ...envelopeProperties,
+    kind: Type.Literal("reply"),
+    requestId: Uuid(),
+    askId: Uuid(),
+    text: NonEmpty(),
+    attachments: Attachments(),
+  },
+  { additionalProperties: false },
+);
+
+export type ReplySchemaMatchesPort = Assert<Equals<Static<typeof ReplySchema>, ReplyRecord>>;
+
+/**
+ * Decision: a reply is injected as a new prompt, not a steer, because await_owner is the final
+ * tool call of its turn, so the child is idle when the reply arrives.
+ */
+export const reply: KindDef<"reply"> = {
+  name: "reply",
+  schema: ReplySchema,
+  storage: {
+    directory: "to-child",
+    prefix: "reply",
+    sizeLimitKey: "mailbox.protocolLimitBytes",
+    bodyLimitKey: "mailbox.payloadLimitBytes",
+  },
+  delivery: {
+    recipient: "child",
+    injection: "prompt",
+    dedupeById: true,
+    ack: "state",
+    retention: "processed",
+  },
+};

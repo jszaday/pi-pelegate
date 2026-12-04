@@ -1,0 +1,256 @@
+// Mailbox record shapes, ported from pi-herdsman extension/mailbox.ts (Apache-2.0, Copyright
+// Jeffrey Boadi) with the design's renames: workspaceId -> scopeId, paneId -> terminalId,
+// agentLabel -> label, and herdsman's single RequestRecord split into one kind per `kind` value.
+// Every kind's typebox schema in src/kinds/ must produce exactly these types; each kind file
+// asserts the equality at compile time.
+//
+// Decisions:
+// - Record `version` restarts at 1: pelegate does not read herdsman's v5 files.
+// - `id` is every record's identity for at-least-once dedupe. A `request` record's `id` is also the
+//   request id the other kinds correlate to through `requestId`.
+// - `terminalId` is optional: the request is written before `terminal.run` returns an address,
+//   and identity is proven by `runId` plus the `pelegate.run` label (design section 3 step 4).
+// - Herdsman's project evidence fields (required/inherited/local evidence, project assignment ids)
+//   are dropped with projects; attachments are one `Attachment` list.
+
+import type { ContextUsage } from "./runtime.ts";
+
+export type RecordVersion = 1;
+
+/** Fields every mailbox record carries. */
+export interface RecordEnvelope {
+  version: RecordVersion;
+  /** UUID; dedupe key. */
+  id: string;
+  runId: string;
+  ownerSessionId: string;
+  scopeId: string;
+  label: string;
+  terminalId?: string;
+  /** `Clock.now()` at write time. */
+  createdAt: number;
+}
+
+/** A reference to a prior result, `result:<label>#<n>`, and its canonical scoped form. */
+export interface ResultBinding {
+  ref: string;
+  canonicalRef: string;
+}
+
+/** A file or result handed from one agent to another. */
+export type Attachment =
+  /** A file snapshot kept in the evidence store. */
+  | { type: "file"; evidenceId: string; name: string; sha256: string; bytes: number }
+  /** A small file carried inline, up to `mailbox.inlineAttachmentLimitBytes`. */
+  | { type: "inline"; name: string; sha256: string; content: string }
+  | { type: "result"; binding: ResultBinding };
+
+/** Owner to child: a new assignment. Its `id` is the request id. */
+export interface RequestRecord extends RecordEnvelope {
+  kind: "request";
+  text: string;
+  attachments?: Attachment[];
+}
+
+/** Owner to child: cooperative change of direction for the active request. */
+export interface SteerRecord extends RecordEnvelope {
+  kind: "steer";
+  requestId: string;
+  text: string;
+  attachments?: Attachment[];
+}
+
+/**
+ * Owner to child: cancel the current operation and continue the same assignment with `text`.
+ * hc's `terminal.interrupt` is the primary mechanism; this record is the child's bookkeeping.
+ */
+export interface InterruptRecord extends RecordEnvelope {
+  kind: "interrupt";
+  requestId: string;
+  text: string;
+  attachments?: Attachment[];
+}
+
+/** Owner to child: the answer to a pending `ask`. */
+export interface ReplyRecord extends RecordEnvelope {
+  kind: "reply";
+  requestId: string;
+  askId: string;
+  text: string;
+  attachments?: Attachment[];
+}
+
+/** Child to owner: an `await_owner` question. At most one is pending per agent. */
+export interface AskRecord extends RecordEnvelope {
+  kind: "ask";
+  requestId: string;
+  piSessionId: string;
+  question: string;
+  attachments?: Attachment[];
+}
+
+/** Child to owner: a `notify_owner` message; no reply expected. */
+export interface OwnerMessageRecord extends RecordEnvelope {
+  kind: "ownerMessage";
+  requestId: string;
+  piSessionId: string;
+  text: string;
+  attachments?: Attachment[];
+}
+
+export type ResultErrorCode =
+  | "empty_result"
+  | "execution_error"
+  | "result_too_large"
+  | "write_failure"
+  | "aborted";
+
+/** Child to owner: the settled outcome of one request. */
+export interface ResultRecord extends RecordEnvelope {
+  kind: "result";
+  requestId: string;
+  piSessionId: string;
+  status: "completed" | "failed";
+  text?: string;
+  error?: { code: ResultErrorCode; message: string };
+  /** Handoff selected with `attach_handoff`. */
+  attachments?: Attachment[];
+  contextUsage?: ContextUsage;
+  completedAt: number;
+}
+
+/**
+ * Peer to peer (design section 6). The kind file is T6.1's (`kinds/peer-message.ts`); the shape is
+ * frozen here because PeerService and the store are typed against it. Peers have no run, so the
+ * envelope's `runId` and `label` hold the sender's session id and display name.
+ */
+export interface PeerMessageRecord extends RecordEnvelope {
+  kind: "peerMessage";
+  fromSessionId: string;
+  fromName: string;
+  fromCwd: string;
+  toSessionId: string;
+  text: string;
+}
+
+/** Every record kind by name. A new kind adds one entry here and one file in src/kinds/. */
+export interface RecordKindMap {
+  request: RequestRecord;
+  steer: SteerRecord;
+  interrupt: InterruptRecord;
+  reply: ReplyRecord;
+  ask: AskRecord;
+  ownerMessage: OwnerMessageRecord;
+  result: ResultRecord;
+  peerMessage: PeerMessageRecord;
+}
+
+export type KindName = keyof RecordKindMap;
+export type AnyRecord = RecordKindMap[KindName];
+
+/** A record as stored: its mailbox sequence number fixes the delivery order within a direction. */
+export interface StoredRecord<K extends KindName = KindName> {
+  /** Monotonic per mailbox direction (see `KindStorage.directory`), starting at 1. */
+  seq: number;
+  record: RecordKindMap[K];
+}
+
+/**
+ * Where an agent stands from the mailbox's point of view (design section 3, status sources).
+ * Merged with hc liveness by core/agent-state.ts into the presentation state.
+ */
+export type AgentLifecycle =
+  | "starting"
+  | "accepted"
+  | "running"
+  | "awaiting-owner"
+  | "settled"
+  | "exited";
+
+/** Why a child refused or could not process an owner-to-child record. */
+export type AckCode = "busy" | "idle" | "invalid" | "identity" | "delivery" | "incompatible";
+
+/**
+ * Agent state (`state.json`), ported from herdsman's ManagedAgentState.
+ *
+ * Decision, single writer per phase: the owner writes the initial state (`starting`) before
+ * launch; once the child holds the startup claim, only the child writes it. The child fills
+ * `terminalId` from its trusted HC_TERMINAL_ID, so the owner never needs to write after launch;
+ * recovery finds terminals by label anyway. Owner-side dedupe lives in the store's
+ * `markProcessed`, not here.
+ */
+export interface AgentState {
+  version: RecordVersion;
+  runId: string;
+  ownerSessionId: string;
+  scopeId: string;
+  label: string;
+  terminalId?: string;
+  piSessionId: string;
+  piSessionFile?: string;
+  definition: string;
+  cwd: string;
+  depth: number;
+  lifecycle: AgentLifecycle;
+  activeRequestId?: string;
+  pendingAskId?: string;
+  completedRequestId?: string;
+  lastActivityAt?: number;
+  pendingInterrupt?: {
+    recordId: string;
+    requestId: string;
+    acceptedAt: number;
+    settledAt?: number;
+  };
+  lastAck?: {
+    recordId: string;
+    accepted: boolean;
+    code?: AckCode;
+    message?: string;
+    acknowledgedAt: number;
+  };
+  resultError?: {
+    code: "write_failure";
+    message: string;
+    requestId: string;
+    attempts: number;
+    failedAt: number;
+  };
+  updatedAt: number;
+}
+
+export type StartupStage =
+  | "identity"
+  | "bootstrap"
+  | "definition"
+  | "mailbox_state"
+  | "request_observer"
+  | "settings";
+
+/** Written once by the child; the owner waits for it within `launch.startupTimeoutMs`. */
+export type StartupOutcome = {
+  version: RecordVersion;
+  runId: string;
+  ownerSessionId: string;
+  scopeId: string;
+  label: string;
+  at: number;
+} & ({ status: "ready" } | { status: "failed"; stage: StartupStage; error: string });
+
+/**
+ * Written by the owner before launch (design section 4.4). `settings` is the owner's
+ * `serializeSettings()` output; the child validates it with `settingsFromSnapshot`.
+ */
+export interface BootstrapRecord {
+  version: RecordVersion;
+  runId: string;
+  ownerSessionId: string;
+  scopeId: string;
+  label: string;
+  depth: number;
+  definition: string;
+  allowedDefinitions: string[];
+  /** Fresh launches pass `--session-id`; absent on resume. */
+  childSessionId?: string;
+  settings: unknown;
+}

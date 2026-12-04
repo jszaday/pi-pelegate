@@ -1,0 +1,444 @@
+// Service interfaces: what tools, commands and the UI call. Frozen by the lead before Phase 3
+// (design section 2.2). Services return plain result objects; tools and commands format them.
+//
+// Decisions:
+// - Expected failures (unknown agent, depth exceeded, hc not running) are returned as
+//   `{ ok: false, error }` with a cause and an action, never thrown, so every tool formats them the
+//   same way. Thrown errors mean a bug or an unexpected I/O failure; the pi adapter reports those.
+// - Services are built per process with a SelfIdentity, so methods do not take the caller's scope.
+// - `stop` lives on DelegationService (it ends what delegate started). The design's work breakdown
+//   lists "stop with descendants" under T2.4; the lead assigns the implementation.
+// - Agents are addressed by label, unique per owner.
+
+import type { DefinitionSummary } from "./definitions.ts";
+import type { HcInterruptResult, HcStatusState, TerminalId } from "./hc.ts";
+import type { AgentLifecycle, Attachment } from "./records.ts";
+import type { EvidencePage, EvidencePageRequest, TranscriptEntry } from "./store.ts";
+import type { Unsubscribe } from "./runtime.ts";
+
+export type ServiceErrorCode =
+  /** Parameters failed a check the schema cannot express. */
+  | "invalid_request"
+  /** No such agent, definition, session, evidence or peer. */
+  | "not_found"
+  | "depth_exceeded"
+  /** `delegation.maxConcurrentChildren` reached. */
+  | "capacity"
+  /** The label is taken by a live agent. */
+  | "label_taken"
+  /** The agent is not in a state that accepts this (no active request, already settled). */
+  | "not_live"
+  /** reply_agent without a pending await_owner question. */
+  | "no_pending_ask"
+  /** await_owner while another question is pending. */
+  | "ask_pending"
+  /** delegation.contextRetirement refuses to resume this session. */
+  | "retired"
+  /** A model or cwd override was requested but is not allowed. */
+  | "not_allowed"
+  /** A record or attachment exceeds its size limit. */
+  | "too_large"
+  /** hc is unreachable or incompatible. */
+  | "hc_unavailable"
+  /** Peers need this session to run inside hc. */
+  | "peers_unavailable"
+  | "launch_failed"
+  | "startup_timeout"
+  /** The caller's AbortSignal fired; any partial launch was rolled back. */
+  | "aborted"
+  | "io";
+
+export interface ServiceError {
+  code: ServiceErrorCode;
+  /** What went wrong, with the values involved. */
+  message: string;
+  /** What the caller (model or user) should do next. */
+  action: string;
+  /** Machine-readable extras for renderers, such as `{ limit, actual }`. */
+  detail?: Readonly<Record<string, unknown>>;
+}
+
+export type Outcome<T> = { ok: true; value: T } | { ok: false; error: ServiceError };
+
+/** Background work that runs between `session_start` and `session_shutdown`. */
+export interface Lifecycle {
+  /** Start watchers and subscriptions. Idempotent. */
+  start(signal?: AbortSignal): Promise<void>;
+  /** Stop everything started. Idempotent; never throws. */
+  stop(): Promise<void>;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Delegation
+
+/** `delegate_agent` input, after schema validation. */
+export interface DelegateRequest {
+  definition: string;
+  task: string;
+  /** Matches `^[a-z][a-z0-9_-]{0,31}$`; derived from the definition when absent. */
+  label?: string;
+  /** Local file paths or exact `result:<label>#<n>` refs. */
+  files?: string[];
+  model?: string;
+  thinking?: string;
+  cwd?: string;
+}
+
+/** `resume_agent` input. */
+export interface ResumeRequest {
+  /** `result:<label>#<n>`, an exact session file path, or a session UUID. */
+  session: string;
+  task: string;
+  files?: string[];
+}
+
+export interface DelegateResult {
+  label: string;
+  runId: string;
+  requestId: string;
+  terminalId: TerminalId;
+  definition: string;
+  cwd: string;
+  sessionId: string;
+  /** For the user: `hc attach <terminal>`. */
+  attachCommand: string;
+  /** Non-fatal notes, such as a skipped attachment. */
+  warnings: string[];
+}
+
+export interface StopResult {
+  label: string;
+  /** Labels stopped, the target first, then descendants. */
+  stopped: string[];
+  /** Terminals removed from hc. */
+  removed: TerminalId[];
+  /** Kept so resume_agent can continue it. */
+  sessionFile?: string;
+  warnings: string[];
+}
+
+export interface DelegationService {
+  /**
+   * Validate depth, capacity and definition; claim the mailbox; write bootstrap and request;
+   * launch; wait for the child's startup outcome within `launch.startupTimeoutMs`. If `signal`
+   * aborts or the wait fails, kill and remove the terminal and release the claim.
+   */
+  delegate(request: DelegateRequest, signal?: AbortSignal): Promise<Outcome<DelegateResult>>;
+  /** Like delegate, continuing an existing pi session file in its original cwd. */
+  resume(request: ResumeRequest, signal?: AbortSignal): Promise<Outcome<DelegateResult>>;
+  /** interrupt, wait `delegation.stopGraceMs`, kill, rm after `finished`; descendants too. */
+  stop(label: string, signal?: AbortSignal): Promise<Outcome<StopResult>>;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Messaging (owner side)
+
+/** `steer_agent`, `interrupt_agent` and `reply_agent` input. */
+export interface AgentMessageRequest {
+  agent: string;
+  message: string;
+  files?: string[];
+}
+
+export interface MessageReceipt {
+  label: string;
+  /** The written record's id. */
+  recordId: string;
+  /** The assignment it applies to. */
+  requestId: string;
+  /** Attachments as stored. */
+  attachments: Attachment[];
+}
+
+export interface InterruptReceipt extends MessageReceipt {
+  /** What `terminal.interrupt` observed; absent when the agent has no live terminal. */
+  hc?: HcInterruptResult;
+}
+
+/**
+ * Owner-to-child messages, plus the owner-side watcher that delivers child-to-owner records
+ * (ask, ownerMessage, result) through Notifier (amendment A7). `start` begins watching every
+ * mailbox of this owner.
+ */
+export interface MessagingService extends Lifecycle {
+  steer(request: AgentMessageRequest, signal?: AbortSignal): Promise<Outcome<MessageReceipt>>;
+  /** Writes the interrupt record and calls `terminal.interrupt` (design section 4.5). */
+  interrupt(request: AgentMessageRequest, signal?: AbortSignal): Promise<Outcome<InterruptReceipt>>;
+  /** Answers the agent's pending ask; `no_pending_ask` otherwise. */
+  reply(request: AgentMessageRequest, signal?: AbortSignal): Promise<Outcome<MessageReceipt>>;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Status
+
+/** Process liveness, from hc. `removed` means hc returned not_found. */
+export type Liveness = "live" | "finished" | "removed" | "unknown";
+
+/** Attention from hc's OSC 7501 status, or `unknown` before the first report. */
+export type Activity = HcStatusState | "unknown";
+
+/** One agent's merged state: mailbox lifecycle plus hc liveness and activity. */
+export interface AgentStatus {
+  label: string;
+  runId: string;
+  definition: string;
+  terminalId?: TerminalId;
+  lifecycle: AgentLifecycle;
+  liveness: Liveness;
+  activity: Activity;
+  /** For `blocked`: permission, question or auth. */
+  blockedKind?: string;
+  turn?: number;
+  activeRequestId?: string;
+  pendingAskId?: string;
+  /** Summary of the active task, for the widget. */
+  task?: string;
+  startedAt?: number;
+  lastActivityAt?: number;
+  parentLabel?: string;
+  depth: number;
+}
+
+/**
+ * Herdsman's presentation state (presentation.ts `AgentLifecycleState`), derived from AgentStatus
+ * by core so the widget code ports unchanged.
+ */
+export type PresentationState =
+  | "working"
+  | "blocked"
+  | "settling"
+  | "starting"
+  | "unknown"
+  | "lost";
+
+/** Herdsman's `InterruptRecovery`, kept in wire spelling because the widget code reads it so. */
+export interface InterruptRecovery {
+  request_id: string;
+  phase: "awaiting_ack" | "awaiting_settlement" | "awaiting_continuation";
+  pending_ms: number;
+  overdue: boolean;
+  diagnostic?: string;
+}
+
+/** One widget row: herdsman's `StatusAgent` with paneId renamed to terminalId. */
+export interface AgentViewRow {
+  label: string;
+  state: PresentationState;
+  activeRequestId?: string;
+  startupTransition?: { runId: string; activeRequestId?: string };
+  definition: string;
+  terminalId?: TerminalId;
+  sessionId?: string;
+  task?: string;
+  startedAt?: number;
+  model?: string;
+  thinking?: string;
+  contextPercent?: number;
+  stale?: boolean;
+  inactiveMs?: number;
+  interruptRecovery?: InterruptRecovery;
+  parentLabel?: string;
+}
+
+export interface BreadcrumbSegment {
+  text: string;
+  sessionId?: string;
+  role?: string;
+}
+
+/** Herdsman's `StatusSnapshot` without the project-only `execution` field. */
+export interface AgentViewSnapshot {
+  agents: AgentViewRow[];
+  /** The data is older than the last refresh attempt. */
+  stale: boolean;
+  /** hc or the store could not be read; rows may be missing. */
+  unavailable: boolean;
+  runStartedAt?: number;
+  /** Child widget: ancestry from the root owner to this agent. */
+  breadcrumb?: BreadcrumbSegment[];
+  /** Child widget: the tools this agent can call. */
+  ownTools?: string[];
+  /** Child widget: show only the identity line. */
+  identityOnly?: boolean;
+  refreshedAt?: number;
+}
+
+/** This session's own activity, shown in the widget header. */
+export type LocalActivity = "working" | "blocked" | "idle" | "unknown";
+
+/**
+ * The read model the status widgets consume (amendment U1). ui/ and commands/ read only this.
+ * Change notifications are not throttled here; the widget throttles to
+ * `ui.presentationMinIntervalMs`.
+ */
+export interface AgentView {
+  snapshot(): AgentViewSnapshot;
+  localActivity(): LocalActivity;
+  onChange(listener: () => void): Unsubscribe;
+}
+
+/**
+ * Merges hc events with mailbox states into AgentStatus and serves the AgentView. Its hc
+ * subscription and mailbox watch run between `start` and `stop`.
+ */
+export interface StatusTracker extends Lifecycle, AgentView {
+  status(label: string): AgentStatus | undefined;
+  all(): AgentStatus[];
+  /** Re-read hc and the store now, then notify listeners. */
+  refresh(signal?: AbortSignal): Promise<void>;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Recovery
+
+export interface RecoveryReport {
+  /** Labels whose live terminal was found by `pelegate.*` labels. */
+  reattached: string[];
+  /** Labels whose terminal is finished or gone; marked exited. */
+  exited: string[];
+  /** Terminals carrying this owner's labels but no mailbox state; left running and reported. */
+  unknownTerminals: TerminalId[];
+  /** Cause-and-action messages for mailboxes that could not be read. */
+  issues: string[];
+}
+
+export interface GcReport {
+  removedMailboxes: number;
+  removedEvidence: number;
+  /** Orphaned children stopped after `delegation.orphanTtlMs`. */
+  reclaimedOrphans: string[];
+  issues: string[];
+}
+
+/** Owner start-up reconciliation (design section 4.6) and retention. */
+export interface Recovery {
+  recover(signal?: AbortSignal): Promise<RecoveryReport>;
+  collectGarbage(signal?: AbortSignal): Promise<GcReport>;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Inspection
+
+export interface AgentListing {
+  agents: AgentStatus[];
+  definitions: DefinitionSummary[];
+  /** Present when model overrides are enabled. */
+  models?: string[];
+  warnings: string[];
+}
+
+export interface InspectResult {
+  label: string;
+  terminalId: TerminalId;
+  liveness: Liveness;
+  activity: Activity;
+  /** Screen plus `inspect.lines` of history, capped at `inspect.maxBytes`. */
+  screen: string;
+  /** False when hc returned partial text. */
+  complete: boolean;
+  truncated: boolean;
+  foreground?: { pid: number; name: string; argv: string[] };
+}
+
+export interface TranscriptResult {
+  label: string;
+  sessionFile: string;
+  entries: TranscriptEntry[];
+  truncated: boolean;
+}
+
+/** `read_evidence` input. */
+export interface EvidenceReadRequest extends EvidencePageRequest {
+  /** `result:<label>#<n>` or an evidence id from an attachment. */
+  ref: string;
+}
+
+export interface InspectionService {
+  listAgents(signal?: AbortSignal): Promise<Outcome<AgentListing>>;
+  inspect(label: string, signal?: AbortSignal): Promise<Outcome<InspectResult>>;
+  transcript(label: string, signal?: AbortSignal): Promise<Outcome<TranscriptResult>>;
+  readEvidence(request: EvidenceReadRequest, signal?: AbortSignal): Promise<Outcome<EvidencePage>>;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Child runtime
+
+/** `await_owner` and `notify_owner` input. */
+export interface OwnerMessageRequest {
+  text: string;
+  files?: string[];
+}
+
+export interface AskReceipt {
+  askId: string;
+  requestId: string;
+}
+
+export interface NotifyReceipt {
+  messageId: string;
+  requestId: string;
+}
+
+/** `attach_handoff` input: exact `result:<label>#<n>` refs; an empty list clears the selection. */
+export interface HandoffRequest {
+  refs: string[];
+}
+
+export interface HandoffSelection {
+  requestId: string;
+  selected: string[];
+}
+
+export type ChildStartup =
+  | { status: "ready"; requestId: string }
+  | { status: "failed"; message: string; action: string };
+
+/**
+ * The child side (design section 3 steps 4 to 7): verify identity, claim the assignment, inject
+ * owner-to-child records in sequence order with dedupe, and write the result on settle.
+ */
+export interface ChildRuntimeService {
+  /** Runs the startup sequence once and writes the startup outcome. Idempotent. */
+  start(signal?: AbortSignal): Promise<ChildStartup>;
+  stop(): Promise<void>;
+  awaitOwner(request: OwnerMessageRequest, signal?: AbortSignal): Promise<Outcome<AskReceipt>>;
+  notifyOwner(request: OwnerMessageRequest, signal?: AbortSignal): Promise<Outcome<NotifyReceipt>>;
+  attachHandoff(request: HandoffRequest, signal?: AbortSignal): Promise<Outcome<HandoffSelection>>;
+  /** This child's widget data. */
+  view: AgentView;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Peers
+
+export interface PeerInfo {
+  sessionId: string;
+  name: string;
+  cwd: string;
+  terminalId: TerminalId;
+}
+
+export interface PeerListing {
+  /** Excludes this session. */
+  peers: PeerInfo[];
+}
+
+export interface PeerMessageRequest {
+  /** Session id or unique name. */
+  peer: string;
+  message: string;
+}
+
+export interface PeerMessageReceipt {
+  peer: PeerInfo;
+  recordId: string;
+}
+
+/**
+ * Local peers (design section 6). `start` labels this session's terminal and watches its inbox;
+ * `stop` removes the labels. Outside hc every method returns `peers_unavailable`.
+ */
+export interface PeerService extends Lifecycle {
+  list(signal?: AbortSignal): Promise<Outcome<PeerListing>>;
+  message(request: PeerMessageRequest, signal?: AbortSignal): Promise<Outcome<PeerMessageReceipt>>;
+}
