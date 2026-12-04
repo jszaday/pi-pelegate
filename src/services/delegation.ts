@@ -1,0 +1,1239 @@
+// DelegationService: delegate, resume and stop (design sections 3, 4.3, 4.5, 4.6; amendments A9,
+// R2, R6, R8, R11, R12, R13, R17, R19).
+//
+// Flow of a launch (delegate and resume share it):
+//   1. cheap checks that touch nothing: request shape, override gates, hc reachable, depth,
+//      definition, files (snapshotted into evidence), launch plan, pi path and cwd.
+//   2. one serialized section: live agents and the scope-wide count are read from the mailboxes and
+//      hc, capacity is checked, the label is chosen, the mailbox is claimed and the bootstrap, the
+//      initial `starting` state and the request are written. Serializing makes two parallel tool
+//      calls see each other's reservation.
+//   3. `terminal.run` with the labels, then a wait for the child's startup outcome that races hc
+//      `finished`/`removed` (fail fast, R6) and `launch.startupTimeoutMs`.
+//   4. any failure, abort or timeout rolls back through the shared `terminate` (no interrupt) and
+//      restores the mailbox, so nothing is left behind (A9).
+//
+// Decisions:
+// - Not a Lifecycle (R1 does not apply), but every wait goes through Clock and an AbortSignal, and
+//   `dispose()` aborts launches in flight (they roll back), so /reload cannot leave a half launch.
+// - After the child holds its claim only the child writes AgentState. The owner writes it again
+//   only when the child is proven dead: stop marks `exited` after hc reports the terminal removed
+//   or gone, never after an unconfirmed kill (FM-20).
+// - A label stays reserved while its mailbox exists (stop keeps the mailbox so `resume_agent` can
+//   read its results); an explicit label that is taken fails with `label_taken`, and omitting the
+//   label picks a free one.
+// - Resume reuses the mailbox of the agent that ran the session, so result numbers continue; on a
+//   failed resume the previous state and bootstrap are restored and the new request deleted.
+// - The resumed agent's definition comes from its mailbox state; a session without a retained
+//   mailbox cannot be resumed (`not_found`), because pelegate cannot tell which definition ran it.
+// - Preflight of the pi path and the cwd (FM-13, FM-56) uses the `LaunchHost` port: services have
+//   no filesystem access.
+// - Rollback runs without the caller's signal (an aborted signal would skip it); its waits are
+//   bounded by `delegation.stopVerifyTimeoutMs` and hc's own call timeout.
+
+import { checkCapacity, checkScopeCapacity, occupiesSlot } from "../core/capacity.ts";
+import { deriveLabel, isValidLabel, parseResultRef } from "../core/correlation.ts";
+import { checkDepth } from "../core/depth.ts";
+import { UUID_PATTERN } from "../kinds/common.ts";
+import type { AgentDefinition, DefinitionCatalog, LaunchPlan } from "../ports/definitions.ts";
+import type { HcBackend, HcTerminal, TerminalId } from "../ports/hc.ts";
+import type {
+  AgentState,
+  BootstrapRecord,
+  RequestRecord,
+  StartupOutcome,
+} from "../ports/records.ts";
+import type { Env } from "../ports/runtime.ts";
+import type {
+  DelegateRequest,
+  DelegateResult,
+  DelegationService,
+  Liveness,
+  Outcome,
+  ResumeRequest,
+  StopResult,
+} from "../ports/services.ts";
+import type {
+  EvidenceStore,
+  MailboxEntry,
+  MailboxId,
+  MailboxStore,
+  Release,
+  SessionFileInfo,
+  SessionReader,
+} from "../ports/store.ts";
+import { serializeSettings } from "../settings/resolve.ts";
+import { isSizeLimitError, prepareTask, type PreparedTask } from "./delegation-files.ts";
+import { buildLaunch, type LaunchHost } from "./launch.ts";
+import { isAbortError } from "./shared/abort.ts";
+import type { CommonDeps } from "./shared/deps.ts";
+import { isHcError } from "./shared/hc-errors.ts";
+import { LABEL_LABEL, LABEL_OWNER, LABEL_RUN, LABEL_SCOPE } from "./shared/hc-labels.ts";
+import { LifecycleGuard } from "./shared/lifecycle-guard.ts";
+import { findOwnedAgent } from "./shared/owned-agents.ts";
+import { fail, ok, type Failure } from "./shared/outcome.ts";
+import { isTerminated, terminate } from "./shared/terminate.ts";
+import { traced } from "./shared/trace.ts";
+
+/**
+ * Everything the composition root wires. `settings` is the owner's resolved settings, which are
+ * also serialized into every bootstrap (A8).
+ */
+export interface DelegationDeps extends CommonDeps {
+  hc: HcBackend;
+  store: MailboxStore;
+  evidence: EvidenceStore;
+  sessions: SessionReader;
+  /** Built with pi's frontmatter parser, `requiredTools`, `extraGlobalRoots` and `loadContextFiles` (D2). */
+  catalog: DefinitionCatalog;
+  /** Absolute pi path and directory checks, implemented in adapters/. */
+  host: LaunchHost;
+  /** The owner's environment (the Env adapter); filtered by `launch.envPassthrough`. */
+  ownerEnv: Env;
+  /** Absolute path of pelegate's `src/index.ts`, passed to children as `--extension`. */
+  extensionPath: string;
+  /** definitions/ `asLeaf`: the definition as it must run at the depth limit (D2). */
+  asLeaf(definition: AgentDefinition): AgentDefinition;
+  /** The owner's current model as `provider/id`, inherited by fresh children without a model (D1). */
+  ownerModel?(): string | undefined;
+}
+
+interface LaunchTarget {
+  mode: "fresh" | "resume";
+  definition: AgentDefinition;
+  cwd: string;
+  explicitLabel?: string;
+  task: PreparedTask;
+  model?: string;
+  thinking?: string;
+  /** The child's depth. */
+  depth: number;
+  coreId: string;
+  /** Resume: the session being continued and the retained agent whose mailbox is reused. */
+  session?: SessionFileInfo;
+  entry?: MailboxEntry;
+}
+
+/** What a launch has reserved, for the wait and for rollback. */
+interface Reserved {
+  target: LaunchTarget;
+  mailbox: MailboxId;
+  release: Release;
+  label: string;
+  runId: string;
+  requestId: string;
+  sessionId: string;
+  plan: LaunchPlan;
+  /** Resume only: what the mailbox held before this launch. */
+  prior?: { state: AgentState; bootstrap?: BootstrapRecord };
+}
+
+/** hc and mailbox facts that admission and stop read together. */
+interface World {
+  coreId: string;
+  /** Every terminal of this scope, finished ones included. */
+  terminals: HcTerminal[];
+  /** Every mailbox of this scope, whatever its owner. */
+  scope: MailboxEntry[];
+  /** The mailboxes of this owner session (R13). */
+  owned: MailboxEntry[];
+}
+
+type HcLikeError = Error & { kind?: string; method?: string; hint?: string };
+
+const errorText = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
+
+const UUID = new RegExp(UUID_PATTERN);
+const HC_UNREACHABLE = new Set(["connect", "incompatible", "guard", "path_too_long", "closed"]);
+
+/** Cause text for an hc failure: the method, the kind, hc's message and its hint. */
+function describeHc(error: HcLikeError): string {
+  const hint = error.hint ? ` (hc hint: ${error.hint})` : "";
+  return `hc ${error.method ?? "request"} failed (${error.kind ?? "error"}): ${error.message}${hint}`;
+}
+
+function describeFinish(terminal: HcTerminal): string {
+  const how =
+    terminal.reason === "killed" || terminal.signal != null
+      ? `was killed (${terminal.reason ?? `signal ${terminal.signal}`})`
+      : `exited${terminal.exit_code == null ? "" : ` with code ${terminal.exit_code}`}`;
+  return how;
+}
+
+export class Delegation implements DelegationService {
+  readonly #d: DelegationDeps;
+  readonly #guard: LifecycleGuard;
+  /** Run ids reserved by this process whose terminal may not exist yet. */
+  readonly #inFlight = new Set<string>();
+  #queue: Promise<unknown> = Promise.resolve();
+
+  constructor(deps: DelegationDeps) {
+    this.#d = deps;
+    this.#guard = new LifecycleGuard("delegation", deps.clock, deps.logger);
+  }
+
+  /** Aborts launches in flight (they roll back) and refuses new ones. Idempotent. */
+  dispose(): void {
+    this.#guard.dispose();
+  }
+
+  delegate(request: DelegateRequest, signal?: AbortSignal): Promise<Outcome<DelegateResult>> {
+    return traced(
+      this.#d,
+      "delegation",
+      "delegate",
+      () => this.#guarded(signal, (sig) => this.#delegate(request, sig)),
+      request.label === undefined ? {} : { label: request.label },
+    );
+  }
+
+  resume(request: ResumeRequest, signal?: AbortSignal): Promise<Outcome<DelegateResult>> {
+    return traced(this.#d, "delegation", "resume", () =>
+      this.#guarded(signal, (sig) => this.#resume(request, sig)),
+    );
+  }
+
+  stop(label: string, signal?: AbortSignal): Promise<Outcome<StopResult>> {
+    return traced(
+      this.#d,
+      "delegation",
+      "stop",
+      () => this.#guarded(signal, (sig) => this.#stop(label, sig)),
+      { label },
+    );
+  }
+
+  // ---- shared plumbing ------------------------------------------------------------------------
+
+  /** Combines the caller's signal with shutdown and turns aborts and hc errors into outcomes. */
+  async #guarded<T>(
+    signal: AbortSignal | undefined,
+    fn: (signal: AbortSignal) => Promise<Outcome<T>>,
+  ): Promise<Outcome<T>> {
+    const sig = signal ? AbortSignal.any([signal, this.#guard.signal]) : this.#guard.signal;
+    if (this.#guard.disposed) return this.#aborted();
+    try {
+      return await fn(sig);
+    } catch (error) {
+      if (isAbortError(error) || sig.aborted) return this.#aborted();
+      if (isHcError(error)) return this.#hcFailure(error);
+      throw error;
+    }
+  }
+
+  #aborted(): Failure {
+    return fail(
+      "aborted",
+      this.#guard.disposed
+        ? "The session is shutting down or reloading, so the operation was cancelled and any partial launch rolled back."
+        : "The operation was cancelled and any partial launch rolled back.",
+      "Nothing was left running; call the tool again if you still want it.",
+    );
+  }
+
+  #hcFailure(error: HcLikeError): Failure {
+    return HC_UNREACHABLE.has(error.kind ?? "")
+      ? fail(
+          "hc_unavailable",
+          describeHc(error),
+          "Start the core with `hc server start` (or fix hc.socketPath), then retry.",
+        )
+      : fail(
+          "io",
+          describeHc(error),
+          "Check the core with `hc server status`, then retry; if it persists, restart the core.",
+        );
+  }
+
+  /** Runs `fn` after every earlier serialized section finished. */
+  #serialize<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.#queue.then(fn, fn);
+    this.#queue = run.catch(() => undefined);
+    return run;
+  }
+
+  async #screenExcerpt(terminal: TerminalId): Promise<string> {
+    const { inspect, launch } = this.#d.settings;
+    try {
+      const read = await this.#d.hc.read(terminal, { lines: inspect.lines });
+      const text = read.text.trimEnd();
+      const limit = Math.min(inspect.maxBytes, launch.diagnosticBytes);
+      const encoded = new TextEncoder().encode(text);
+      const tail =
+        encoded.length > limit
+          ? new TextDecoder().decode(encoded.slice(encoded.length - limit)).replace(/^�+/, "")
+          : text;
+      return tail ? `\nLast screen output:\n${tail}` : "\nThe terminal screen was empty.";
+    } catch (error) {
+      return `\nThe terminal screen could not be read (${errorText(error)}).`;
+    }
+  }
+
+  #liveness(state: AgentState, terminals: readonly HcTerminal[]): Liveness {
+    const found = terminals.find((t) => t.labels[LABEL_RUN] === state.runId);
+    if (found) return found.state === "live" ? "live" : "finished";
+    return this.#inFlight.has(state.runId) ? "unknown" : "removed";
+  }
+
+  async #world(signal: AbortSignal): Promise<World> {
+    const { hc, identity, store } = this.#d;
+    const hello = await hc.hello(signal);
+    const listed = await hc.list(
+      { all: true, labels: { [LABEL_SCOPE]: identity.scopeId } },
+      signal,
+    );
+    signal.throwIfAborted();
+    const scan = store.scan(identity.scopeId);
+    for (const issue of scan.issues) this.#d.logger.warn(issue.message, { mailbox: issue.mailbox });
+    return {
+      coreId: hello.core.id,
+      terminals: listed.terminals,
+      scope: scan.entries,
+      owned: scan.entries.filter((e) => e.state.ownerSessionId === identity.sessionId),
+    };
+  }
+
+  /** Capacity of this owner and of the whole scope (R8). */
+  #checkCapacities(world: World): Failure | undefined {
+    const { settings } = this.#d;
+    const own = checkCapacity(
+      world.owned.map((e) => ({
+        label: e.state.label,
+        lifecycle: e.state.lifecycle,
+        liveness: this.#liveness(e.state, world.terminals),
+      })),
+      settings.delegation,
+    );
+    if (!own.ok) return own;
+    const known = new Set(world.scope.map((e) => e.state.runId));
+    const inMailboxes = world.scope.filter((e) =>
+      occupiesSlot({
+        lifecycle: e.state.lifecycle,
+        liveness: this.#liveness(e.state, world.terminals),
+      }),
+    ).length;
+    // A live terminal with this scope's label but no mailbox is still a live agent (fail closed).
+    const unknown = world.terminals.filter(
+      (t) => t.state === "live" && !known.has(t.labels[LABEL_RUN] ?? ""),
+    ).length;
+    const wide = checkScopeCapacity(inMailboxes + unknown, settings.delegation);
+    return wide.ok ? undefined : wide;
+  }
+
+  async #checkDirectory(
+    path: string,
+    what: string,
+    action: string,
+    signal: AbortSignal,
+  ): Promise<Failure | undefined> {
+    const kind = await this.#d.host.pathKind(path, signal);
+    signal.throwIfAborted();
+    if (kind === "directory") return undefined;
+    return fail(
+      kind === "missing" ? "not_found" : "invalid_request",
+      kind === "missing"
+        ? `The ${what} ${path} does not exist.`
+        : `The ${what} ${path} is not a directory.`,
+      action,
+      { path },
+    );
+  }
+
+  /** Finds the definition for `name`, applying the leaf rule at the depth limit (D2). */
+  async #definition(
+    name: string,
+    cwd: string,
+    depth: number,
+    signal: AbortSignal,
+  ): Promise<Outcome<AgentDefinition>> {
+    const { catalog, settings } = this.#d;
+    const found = await catalog.get(name, cwd, signal);
+    signal.throwIfAborted();
+    if (!found) {
+      const listing = await catalog.list(cwd, signal);
+      const names = listing.definitions
+        .filter((d) => d.frontmatter.enabled !== false)
+        .map((d) => d.name);
+      return fail(
+        "not_found",
+        `No enabled agent definition is named ${JSON.stringify(name)}.`,
+        names.length
+          ? `Use one of: ${names.join(", ")}.`
+          : "No definitions are available; add one to the agents directory of your pi agent dir.",
+        { definition: name },
+      );
+    }
+    return ok(depth >= settings.delegation.maxAgentDepth ? this.#d.asLeaf(found) : found);
+  }
+
+  // ---- delegate -------------------------------------------------------------------------------
+
+  async #delegate(request: DelegateRequest, signal: AbortSignal): Promise<Outcome<DelegateResult>> {
+    const { settings, identity, hc } = this.#d;
+    if (!request.definition?.trim())
+      return fail(
+        "invalid_request",
+        "No agent definition was named.",
+        "Pass `definition` with a name from list_agents.",
+      );
+    if (!request.task?.trim())
+      return fail(
+        "invalid_request",
+        "The task is empty.",
+        "Write the assignment in `task`; files alone are not an assignment.",
+      );
+    if (request.label !== undefined && !isValidLabel(request.label))
+      return fail(
+        "invalid_request",
+        `Label ${JSON.stringify(request.label)} is not valid.`,
+        "Use 1 to 32 characters: a lowercase letter first, then lowercase letters, digits, `_` or `-`; or omit the label.",
+        { label: request.label },
+      );
+    if (request.model !== undefined && !settings.delegation.allowAgentModelOverrides)
+      return fail(
+        "not_allowed",
+        `Model override ${JSON.stringify(request.model)} was refused: delegation.allowAgentModelOverrides is false.`,
+        "Omit `model` to use the definition's model, or ask the user to enable delegation.allowAgentModelOverrides in their global pelegate settings.",
+        { model: request.model },
+      );
+    if (
+      request.cwd !== undefined &&
+      request.cwd !== identity.cwd &&
+      !settings.delegation.allowAgentCwdOverride
+    )
+      return fail(
+        "not_allowed",
+        `Working directory override ${JSON.stringify(request.cwd)} was refused: delegation.allowAgentCwdOverride is false.`,
+        "Omit `cwd` to work in this session's directory, or ask the user to enable delegation.allowAgentCwdOverride in their global pelegate settings.",
+        { cwd: request.cwd },
+      );
+    const cwd = request.cwd ?? identity.cwd;
+    const depth = checkDepth(identity.depth, settings.delegation);
+    if (!depth.ok) return depth;
+    const allowed = identity.child?.allowedDefinitions;
+    if (allowed && !allowed.includes(request.definition))
+      return fail(
+        "not_allowed",
+        `This agent may only delegate to: ${allowed.join(", ") || "(nothing)"}; ${JSON.stringify(request.definition)} is not in that list.`,
+        "Choose one of the allowed definitions, or do the work directly.",
+        { definition: request.definition, allowed: [...allowed] },
+      );
+    const hello = await hc.hello(signal);
+    signal.throwIfAborted();
+    const badCwd = await this.#checkDirectory(
+      cwd,
+      "working directory",
+      "Pass an existing absolute directory as `cwd`, or omit it.",
+      signal,
+    );
+    if (badCwd) return badCwd;
+    const definition = await this.#definition(request.definition, cwd, depth.value, signal);
+    if (!definition.ok) return definition;
+    const files = await prepareTask(this.#d, request.task, request.files ?? [], cwd, signal);
+    if (!files.ok) return files;
+    return this.#launch(
+      {
+        mode: "fresh",
+        definition: definition.value,
+        cwd,
+        ...(request.label === undefined ? {} : { explicitLabel: request.label }),
+        task: files.value,
+        ...(request.model === undefined ? {} : { model: request.model }),
+        ...(request.thinking === undefined ? {} : { thinking: request.thinking }),
+        depth: depth.value,
+        coreId: hello.core.id,
+      },
+      signal,
+    );
+  }
+
+  // ---- resume ---------------------------------------------------------------------------------
+
+  async #resume(request: ResumeRequest, signal: AbortSignal): Promise<Outcome<DelegateResult>> {
+    const { settings, identity, hc, store } = this.#d;
+    if (!request.task?.trim())
+      return fail(
+        "invalid_request",
+        "The task is empty.",
+        "Write what the agent should do next in `task`.",
+      );
+    const depth = checkDepth(identity.depth, settings.delegation);
+    if (!depth.ok) return depth;
+    const hello = await hc.hello(signal);
+    signal.throwIfAborted();
+    const located = await this.#locateSession(request.session, signal);
+    if (!located.ok) return located;
+    const info = located.value;
+    if (info.retired && settings.delegation.contextRetirement)
+      return fail(
+        "retired",
+        `Session ${info.sessionId} was retired because its context is exhausted (delegation.contextRetirement is on).`,
+        "Start a fresh agent with delegate_agent and pass the earlier result in `files`.",
+        { sessionId: info.sessionId },
+      );
+    const scan = store.scan(identity.scopeId);
+    const matches = scan.entries.filter(
+      (e) => e.state.piSessionId === info.sessionId || e.state.piSessionFile === info.path,
+    );
+    const mine = matches.filter((e) => e.state.ownerSessionId === identity.sessionId);
+    if (mine.length === 0)
+      return fail(
+        "not_found",
+        matches.length
+          ? `Session ${info.sessionId} was started by another session, so this session may not resume it.`
+          : `No retained mailbox records which agent ran session ${info.sessionId}, so its definition is unknown.`,
+        "Resume agents this session started (use a result ref from list_agents), or start a fresh agent and attach the old work as files.",
+        { sessionId: info.sessionId },
+      );
+    if (mine.length > 1)
+      return fail(
+        "invalid_request",
+        `Session ${info.sessionId} appears in several mailboxes (${mine.map((e) => e.state.label).join(", ")}).`,
+        "Resume it by `result:<label>#<n>` for the agent you mean.",
+        { sessionId: info.sessionId },
+      );
+    const entry = mine[0]!;
+    const badCwd = await this.#checkDirectory(
+      info.cwd,
+      "working directory recorded in the session",
+      "A session must resume in its original directory (pi keys sessions by it); recreate the directory or start a fresh agent.",
+      signal,
+    );
+    if (badCwd) return badCwd;
+    const definition = await this.#definition(
+      entry.state.definition,
+      info.cwd,
+      depth.value,
+      signal,
+    );
+    if (!definition.ok) return definition;
+    const files = await prepareTask(this.#d, request.task, request.files ?? [], info.cwd, signal);
+    if (!files.ok) return files;
+    return this.#launch(
+      {
+        mode: "resume",
+        definition: definition.value,
+        cwd: info.cwd,
+        task: files.value,
+        depth: depth.value,
+        coreId: hello.core.id,
+        session: info,
+        entry,
+      },
+      signal,
+    );
+  }
+
+  /** `result:<label>#<n>` of this owner's agents, an exact session file path, or a UUID. */
+  async #locateSession(ref: string, signal: AbortSignal): Promise<Outcome<SessionFileInfo>> {
+    const { identity, store, sessions } = this.#d;
+    const input = ref?.trim() ?? "";
+    let info: SessionFileInfo | undefined;
+    const result = parseResultRef(input);
+    if (result) {
+      const entry = findOwnedAgent(store, identity, result.label);
+      if (!entry.ok) return entry;
+      const stored = store
+        .list(entry.value.mailbox, ["result"], { afterSeq: result.index - 1 })
+        .find((s) => s.seq === result.index);
+      if (!stored)
+        return fail(
+          "not_found",
+          `Agent ${result.label} has no result number ${result.index}.`,
+          "Use a result ref from a result notice or list_agents.",
+          { ref: input },
+        );
+      info = await sessions.locate({ sessionId: stored.record.piSessionId }, signal);
+    } else if (UUID.test(input)) {
+      info = await sessions.locate({ sessionId: input }, signal);
+    } else if (input.startsWith("/") || input.endsWith(".jsonl")) {
+      info = await sessions.locate({ path: input }, signal);
+    } else {
+      return fail(
+        "invalid_request",
+        `${JSON.stringify(input)} is not a result ref, a session file path or a session id.`,
+        "Pass `result:<label>#<n>`, the exact absolute path of a pi session file, or a session UUID.",
+        { session: input },
+      );
+    }
+    signal.throwIfAborted();
+    return info
+      ? ok(info)
+      : fail(
+          "not_found",
+          `The pi session ${JSON.stringify(input)} was not found, or its file is missing or unreadable.`,
+          "Check the path or id, or start a fresh agent and attach the earlier work as files.",
+          { session: input },
+        );
+  }
+
+  // ---- the shared launch ----------------------------------------------------------------------
+
+  async #launch(target: LaunchTarget, signal: AbortSignal): Promise<Outcome<DelegateResult>> {
+    const { host, catalog, settings } = this.#d;
+    const piPath = await host.resolveCommand(settings.launch.piCommand, signal);
+    signal.throwIfAborted();
+    if (!piPath)
+      return fail(
+        "launch_failed",
+        `The pi executable ${JSON.stringify(settings.launch.piCommand)} was not found or is not executable.`,
+        "Install pi, or set launch.piCommand in your global pelegate settings to its absolute path.",
+        { command: settings.launch.piCommand },
+      );
+    let plan: LaunchPlan;
+    try {
+      plan = await catalog.plan(target.definition, {
+        cwd: target.cwd,
+        ...(target.model === undefined ? {} : { model: target.model }),
+        ...(target.thinking === undefined ? {} : { thinking: target.thinking }),
+      });
+    } catch (error) {
+      if (isAbortError(error) || signal.aborted) throw error;
+      const message = errorText(error);
+      return message.startsWith("Model override")
+        ? fail(
+            "not_allowed",
+            message,
+            "Pick a model from delegation.allowedAgentModels, or omit `model`.",
+            { model: target.model },
+          )
+        : fail(
+            "launch_failed",
+            `Agent ${target.definition.name} cannot be launched: ${message}`,
+            "Fix the definition or the request as described, then retry.",
+            { definition: target.definition.name },
+          );
+    }
+    let reservation: Outcome<Reserved>;
+    try {
+      signal.throwIfAborted();
+      reservation = await this.#serialize(() => this.#reserve(target, plan, signal));
+    } catch (error) {
+      await this.#disposePlan(plan);
+      throw error;
+    }
+    if (!reservation.ok) {
+      await this.#disposePlan(plan);
+      return reservation;
+    }
+    return this.#runAndWait(reservation.value, piPath, signal);
+  }
+
+  async #disposePlan(plan: LaunchPlan): Promise<void> {
+    try {
+      await plan.dispose();
+    } catch (error) {
+      this.#d.logger.warn(`Could not remove the launch plan's private files: ${errorText(error)}`);
+    }
+  }
+
+  /** The serialized section: admission checks, label, claim, bootstrap, state and request. */
+  async #reserve(
+    target: LaunchTarget,
+    plan: LaunchPlan,
+    signal: AbortSignal,
+  ): Promise<Outcome<Reserved>> {
+    const { store, identity, ids, clock, settings } = this.#d;
+    const world = await this.#world(signal);
+    if (target.mode === "resume") {
+      // R11: one live terminal per session. Any agent of this scope on the session blocks it.
+      const session = target.session!;
+      for (const other of world.scope) {
+        if (
+          other.state.piSessionId !== session.sessionId &&
+          other.state.piSessionFile !== session.path
+        )
+          continue;
+        const liveness = this.#liveness(other.state, world.terminals);
+        if (other.state.lifecycle === "exited" || liveness === "finished" || liveness === "removed")
+          continue;
+        const terminal = world.terminals.find((t) => t.labels[LABEL_RUN] === other.state.runId);
+        return fail(
+          "label_taken",
+          `Agent ${JSON.stringify(other.state.label)} is still running this session (${other.state.lifecycle}${terminal ? `, terminal ${terminal.address}` : ""}).`,
+          "It is live: use steer_agent to give it more work or wait for its result; stop_agent it first only if you want to restart it.",
+          {
+            label: other.state.label,
+            lifecycle: other.state.lifecycle,
+            ...(terminal ? { terminalId: terminal.address } : {}),
+          },
+        );
+      }
+    }
+    const blocked = this.#checkCapacities(world);
+    if (blocked) return blocked;
+    const taken = new Set(world.scope.map((e) => e.state.label));
+    let label: string;
+    if (target.mode === "resume") {
+      label = target.entry!.state.label;
+    } else if (target.explicitLabel !== undefined) {
+      label = target.explicitLabel;
+      const holder = world.scope.find((e) => e.state.label === label)?.state;
+      if (holder)
+        return fail(
+          "label_taken",
+          `Label ${JSON.stringify(label)} belongs to an existing agent (${holder.lifecycle}, definition ${holder.definition}).`,
+          "Omit `label` to get a free one, pick another label, or use resume_agent to continue that agent.",
+          { label },
+        );
+    } else {
+      label = deriveLabel(target.definition.name, taken);
+    }
+    const mailbox = store.locate(identity.scopeId, label);
+    signal.throwIfAborted();
+    let release: Release;
+    try {
+      release = store.claim(mailbox);
+    } catch (error) {
+      return (error as { code?: string }).code === "MAILBOX_CLAIM_OCCUPIED"
+        ? fail(
+            "label_taken",
+            `Label ${JSON.stringify(label)} is being started or resumed by another process right now.`,
+            "Wait for it to finish starting, or choose another label.",
+            { label },
+          )
+        : fail(
+            "io",
+            `Cannot claim the mailbox for ${JSON.stringify(label)}: ${errorText(error)}.`,
+            "Check that the pelegate data directory is writable, then retry.",
+            { label },
+          );
+    }
+    const runId = ids.uuid();
+    const requestId = ids.uuid();
+    const sessionId = target.mode === "fresh" ? ids.uuid() : target.session!.sessionId;
+    const reserved: Reserved = {
+      target,
+      mailbox,
+      release,
+      label,
+      runId,
+      requestId,
+      sessionId,
+      plan,
+    };
+    this.#inFlight.add(runId);
+    try {
+      if (target.mode === "resume") {
+        const state = store.readState(mailbox);
+        if (!state) throw new Error(`mailbox ${mailbox} has no readable state.json`);
+        const bootstrap = store.readBootstrap(mailbox);
+        reserved.prior = { state, ...(bootstrap ? { bootstrap } : {}) };
+      } else if (
+        store.readState(mailbox) !== undefined ||
+        store.list(mailbox, ["request", "result"]).length > 0
+      ) {
+        // Leftovers of an earlier agent reserve the label (request-only remnants too).
+        release();
+        this.#inFlight.delete(runId);
+        return fail(
+          "label_taken",
+          `The mailbox for ${JSON.stringify(label)} still holds records of an earlier agent.`,
+          "Choose another label or omit it; the leftover mailbox is collected after mailbox.retentionMs.",
+          { label },
+        );
+      }
+      signal.throwIfAborted();
+      const now = clock.now();
+      const { definition } = target;
+      const bootstrap: BootstrapRecord = {
+        version: 1,
+        pelegateVersion: this.#d.pelegateVersion,
+        runId,
+        ownerSessionId: identity.sessionId,
+        scopeId: identity.scopeId,
+        label,
+        depth: target.depth,
+        definition: definition.name,
+        allowedDefinitions: [...(definition.frontmatter.agents ?? [])],
+        ...(target.mode === "fresh" ? { childSessionId: sessionId } : {}),
+        settings: serializeSettings(settings),
+      };
+      const state: AgentState = {
+        version: 1,
+        runId,
+        ownerSessionId: identity.sessionId,
+        scopeId: identity.scopeId,
+        label,
+        coreId: target.coreId,
+        piSessionId: sessionId,
+        ...(target.mode === "resume" ? { piSessionFile: target.session!.path } : {}),
+        definition: definition.name,
+        cwd: target.cwd,
+        depth: target.depth,
+        lifecycle: "starting",
+        activeRequestId: requestId,
+        lastActivityAt: now,
+        updatedAt: now,
+      };
+      const record: RequestRecord = {
+        version: 1,
+        kind: "request",
+        id: requestId,
+        runId,
+        ownerSessionId: identity.sessionId,
+        scopeId: identity.scopeId,
+        label,
+        createdAt: now,
+        text: target.task.text,
+        ...(target.task.attachments.length ? { attachments: target.task.attachments } : {}),
+      };
+      store.writeBootstrap(mailbox, bootstrap);
+      signal.throwIfAborted();
+      store.writeState(mailbox, state);
+      signal.throwIfAborted();
+      store.append(mailbox, "request", record);
+      signal.throwIfAborted();
+      return ok(reserved);
+    } catch (error) {
+      this.#restoreMailbox(reserved);
+      this.#finishReservation(reserved);
+      if (isAbortError(error) || signal.aborted) throw error;
+      return isSizeLimitError(error)
+        ? fail(
+            "too_large",
+            `The request does not fit the mailbox limits: ${errorText(error)}.`,
+            "Shorten the task, attach fewer or smaller files, or ask the user to raise the mailbox limits.",
+            { label },
+          )
+        : fail(
+            "io",
+            `Cannot write the mailbox for ${JSON.stringify(label)}: ${errorText(error)}.`,
+            "Check that the pelegate data directory is writable and has space, then retry.",
+            { label },
+          );
+    }
+  }
+
+  /** Undoes the mailbox writes of a launch: remove a fresh mailbox, restore a resumed one. */
+  #restoreMailbox(r: Reserved): void {
+    const { store, logger } = this.#d;
+    try {
+      if (r.target.mode === "fresh") {
+        store.remove(r.mailbox);
+        return;
+      }
+      if (!r.prior) return;
+      store.delete(r.mailbox, "request", r.requestId);
+      if (r.prior.bootstrap) store.writeBootstrap(r.mailbox, r.prior.bootstrap);
+      store.writeState(r.mailbox, r.prior.state);
+    } catch (error) {
+      logger.warn(
+        `Could not restore mailbox ${r.mailbox} after a failed launch of ${r.label}: ${errorText(error)}. Remove it by hand if it blocks the label.`,
+        { label: r.label },
+      );
+    }
+  }
+
+  #finishReservation(r: Reserved): void {
+    try {
+      r.release();
+    } catch (error) {
+      this.#d.logger.warn(`Could not release the mailbox claim of ${r.label}: ${errorText(error)}`);
+    }
+    this.#inFlight.delete(r.runId);
+  }
+
+  // ---- run, wait, roll back -------------------------------------------------------------------
+
+  async #runAndWait(
+    r: Reserved,
+    piPath: string,
+    signal: AbortSignal,
+  ): Promise<Outcome<DelegateResult>> {
+    const { hc, identity, settings, ownerEnv, extensionPath } = this.#d;
+    const { target } = r;
+    let failure: Failure | undefined;
+    let aborted = false;
+    let unexpected: { error: unknown } | undefined;
+    let terminal: HcTerminal | undefined;
+    let warnings: string[] = [];
+    try {
+      const ownerModel = target.mode === "fresh" ? this.#d.ownerModel?.() : undefined;
+      const built = buildLaunch({
+        settings,
+        piPath,
+        extensionPath,
+        session:
+          target.mode === "fresh"
+            ? { mode: "fresh", sessionId: r.sessionId }
+            : { mode: "resume", file: target.session!.path },
+        definitionArgs: r.plan.args,
+        ...(ownerModel === undefined ? {} : { ownerModel }),
+        cwd: target.cwd,
+        contract: {
+          mailbox: r.mailbox,
+          runId: r.runId,
+          ownerSessionId: identity.sessionId,
+          scopeId: identity.scopeId,
+          label: r.label,
+          depth: target.depth,
+          definition: target.definition.name,
+          allowedDefinitions: target.definition.frontmatter.agents ?? [],
+        },
+        agentDir: identity.agentDir,
+        ownerEnv,
+        ...(identity.terminalId === undefined ? {} : { parentTerminalId: identity.terminalId }),
+        outliveParent: settings.delegation.childrenOutliveOwner,
+      });
+      warnings = [...target.task.warnings, ...built.warnings];
+      terminal = await hc.run(built.params, signal);
+      signal.throwIfAborted();
+      const waited = await this.#awaitStartup(r, terminal.address, signal);
+      if (!waited.ok) failure = waited;
+    } catch (error) {
+      if (isAbortError(error) || signal.aborted) aborted = true;
+      else if (isHcError(error)) failure = await this.#runFailure(error);
+      else unexpected = { error };
+    }
+    if (!failure && !aborted && !unexpected) {
+      this.#finishReservation(r);
+      await this.#disposePlan(r.plan);
+      const address = terminal!.address;
+      return ok({
+        label: r.label,
+        runId: r.runId,
+        requestId: r.requestId,
+        terminalId: address,
+        definition: target.definition.name,
+        cwd: target.cwd,
+        sessionId: r.sessionId,
+        attachCommand: `hc attach ${address}`,
+        warnings,
+      });
+    }
+    const rolled = await this.#rollback(r);
+    if (unexpected) throw unexpected.error;
+    const suffix = rolled.unconfirmed.length
+      ? ` Cleanup could not confirm the child exited (kill sent, exit unconfirmed): terminal ${rolled.unconfirmed.join(", ")}; the mailbox was kept. Run stop_agent for ${r.label} to retry.`
+      : "";
+    const base = failure ?? this.#aborted();
+    return {
+      ok: false,
+      error: { ...base.error, message: base.error.message + suffix },
+    };
+  }
+
+  /** `terminal.run` itself failed: the terminal may or may not exist, rollback checks by label. */
+  async #runFailure(error: HcLikeError): Promise<Failure> {
+    if (HC_UNREACHABLE.has(error.kind ?? "")) return this.#hcFailure(error);
+    let live = "";
+    try {
+      const status = await this.#d.hc.serverStatus();
+      live = ` hc reports ${status.live} live terminals.`;
+    } catch {
+      // The count is a hint; the failure below is the point.
+    }
+    const timeout = error.kind === "timeout";
+    return fail(
+      "launch_failed",
+      `${describeHc(error)}${live}${timeout ? " The terminal may exist anyway; pelegate looked it up by label and rolled back what it found." : ""}`,
+      timeout
+        ? "Check that the core is responsive with `hc server status`, then retry."
+        : "Fix the cause hc names (for example a missing program or a full core), then retry.",
+    );
+  }
+
+  /** Kills and removes whatever carries this run's label, then restores the mailbox. */
+  async #rollback(r: Reserved): Promise<{ unconfirmed: TerminalId[] }> {
+    const { hc, clock, logger, settings } = this.#d;
+    const unconfirmed: TerminalId[] = [];
+    let listed = true;
+    let terminals: HcTerminal[] = [];
+    try {
+      terminals = (await hc.list({ all: true, labels: { [LABEL_RUN]: r.runId } })).terminals;
+    } catch (error) {
+      listed = false;
+      logger.warn(
+        `Rollback of ${r.label} could not list terminals by run label: ${errorText(error)}`,
+        { label: r.label },
+      );
+    }
+    for (const terminal of terminals) {
+      const done = await terminate(
+        { hc, clock, logger, settings },
+        {
+          terminal: terminal.address,
+          runId: r.runId,
+          expectedCoreId: r.target.coreId,
+          interrupt: false,
+        },
+      );
+      if (!isTerminated(done)) unconfirmed.push(terminal.address);
+    }
+    if (listed && unconfirmed.length === 0) this.#restoreMailbox(r);
+    else if (!listed) unconfirmed.push("(unknown: hc could not be listed)");
+    this.#finishReservation(r);
+    await this.#disposePlan(r.plan);
+    return { unconfirmed };
+  }
+
+  // ---- the startup wait -----------------------------------------------------------------------
+
+  #readStartup(r: Reserved): StartupOutcome | undefined {
+    try {
+      const outcome = this.#d.store.readStartup(r.mailbox);
+      // An outcome of an earlier run (a resumed mailbox) is not ours.
+      return outcome?.runId === r.runId ? outcome : undefined;
+    } catch (error) {
+      this.#d.logger.warn(`startup.json of ${r.label} is unreadable: ${errorText(error)}`, {
+        label: r.label,
+      });
+      return undefined;
+    }
+  }
+
+  async #startupOutcome(
+    outcome: StartupOutcome,
+    r: Reserved,
+    terminal: TerminalId,
+  ): Promise<Outcome<true>> {
+    if (outcome.status === "ready") return ok(true);
+    // TODO(startup-echo): the startup outcome has no model/cwd/session echo fields (FM-49, FM-52, FM-56), so a child that started with the wrong model or directory is not detected here.
+    return fail(
+      "launch_failed",
+      `The child ${JSON.stringify(r.label)} failed to start at stage "${outcome.stage}": ${outcome.error}${await this.#screenExcerpt(terminal)}`,
+      "Fix the cause named above (the stage says which step failed) and retry.",
+      { label: r.label, stage: outcome.stage },
+    );
+  }
+
+  /**
+   * Waits for `ready` or `failed` in startup.json. Fails fast when hc reports the terminal
+   * finished or removed (R6) and with `startup_timeout` after `launch.startupTimeoutMs`. hc events
+   * are the primary signal; when the event connection is down the terminal is polled instead.
+   */
+  async #awaitStartup(
+    r: Reserved,
+    terminal: TerminalId,
+    signal: AbortSignal,
+  ): Promise<Outcome<true>> {
+    const { hc, clock, settings } = this.#d;
+    const startedAt = clock.now();
+    let gone: string | undefined;
+    let eventsDown = false;
+    const subscription = hc.subscribe(
+      { terminal },
+      this.#guard.callback((item: Parameters<Parameters<HcBackend["subscribe"]>[1]>[0]) => {
+        if (item.kind === "disconnected") {
+          eventsDown = true;
+        } else if (item.kind === "snapshot") {
+          eventsDown = false;
+          const mine = item.terminals.find((t) => t.address === terminal);
+          if (!mine) gone ??= "is no longer known to hc";
+          else if (mine.state === "finished") gone ??= describeFinish(mine);
+        } else if (item.event.type === "finished") {
+          const data = item.event.data as { reason?: string | null; exit_code?: number | null };
+          gone ??=
+            data.reason === "killed"
+              ? "was killed"
+              : `exited${data.exit_code == null ? "" : ` with code ${data.exit_code}`}`;
+        } else if (item.event.type === "removed") {
+          gone ??= "was removed";
+        }
+      }),
+    );
+    try {
+      for (;;) {
+        signal.throwIfAborted();
+        const outcome = this.#readStartup(r);
+        if (outcome) return await this.#startupOutcome(outcome, r, terminal);
+        if (eventsDown) {
+          const current = await hc.get(terminal, signal);
+          signal.throwIfAborted();
+          if (!current) gone ??= "is no longer known to hc";
+          else if (current.state === "finished") gone ??= describeFinish(current);
+        }
+        if (gone !== undefined) {
+          const excerpt = await this.#screenExcerpt(terminal);
+          signal.throwIfAborted();
+          const late = this.#readStartup(r);
+          if (late) return await this.#startupOutcome(late, r, terminal);
+          return fail(
+            "launch_failed",
+            `The child ${JSON.stringify(r.label)} (terminal ${terminal}) ${gone} before it reported startup.${excerpt}`,
+            "Read the screen output above for the cause, fix it (a missing program, a bad flag or a crash in pi's startup), then retry.",
+            { label: r.label, terminalId: terminal },
+          );
+        }
+        if (clock.now() - startedAt >= settings.launch.startupTimeoutMs) {
+          const excerpt = await this.#screenExcerpt(terminal);
+          signal.throwIfAborted();
+          // One more look: the child may have reported while the screen was being read.
+          const late = this.#readStartup(r);
+          if (late) return await this.#startupOutcome(late, r, terminal);
+          return fail(
+            "startup_timeout",
+            `The child ${JSON.stringify(r.label)} (terminal ${terminal}) did not report startup within ${settings.launch.startupTimeoutMs} ms.${excerpt}`,
+            "Check the screen output above (a trust prompt or a login can block pi), or raise launch.startupTimeoutMs, then retry.",
+            { label: r.label, terminalId: terminal, timeoutMs: settings.launch.startupTimeoutMs },
+          );
+        }
+        await clock.sleep(settings.launch.statusPollMs, signal);
+      }
+    } finally {
+      subscription.close();
+    }
+  }
+
+  // ---- stop -----------------------------------------------------------------------------------
+
+  async #stop(label: string, signal: AbortSignal): Promise<Outcome<StopResult>> {
+    const { identity, store, hc, sessions, settings, clock, logger } = this.#d;
+    const root = findOwnedAgent(store, identity, label);
+    if (!root.ok) return root;
+    const world = await this.#world(signal);
+    interface Target {
+      label: string;
+      runId: string;
+      state?: AgentState;
+      mailbox?: MailboxId;
+      terminal?: HcTerminal;
+    }
+    const byRun = (runId: string) => world.terminals.find((t) => t.labels[LABEL_RUN] === runId);
+    const toTarget = (entry: MailboxEntry): Target => {
+      const terminal = byRun(entry.state.runId);
+      return {
+        label: entry.state.label,
+        runId: entry.state.runId,
+        state: entry.state,
+        mailbox: entry.mailbox,
+        ...(terminal ? { terminal } : {}),
+      };
+    };
+    // Descendants by the ownerSessionId chain of mailbox states and by pelegate.owner labels
+    // (never `parent`: outlive_parent children keep a stale pointer, design 4.6).
+    const levels: Target[][] = [[toTarget(root.value)]];
+    const seen = new Set<string>([root.value.state.runId]);
+    for (let frontier = levels[0]!; frontier.length > 0;) {
+      const owners = new Set(
+        frontier.flatMap((t) => (t.state?.piSessionId ? [t.state.piSessionId] : [])),
+      );
+      const next: Target[] = [];
+      for (const entry of world.scope) {
+        if (seen.has(entry.state.runId) || !owners.has(entry.state.ownerSessionId)) continue;
+        seen.add(entry.state.runId);
+        next.push(toTarget(entry));
+      }
+      for (const terminal of world.terminals) {
+        const run = terminal.labels[LABEL_RUN];
+        if (!run || seen.has(run) || !owners.has(terminal.labels[LABEL_OWNER] ?? "")) continue;
+        seen.add(run);
+        next.push({
+          label: terminal.labels[LABEL_LABEL] ?? terminal.address,
+          runId: run,
+          terminal,
+        });
+      }
+      if (next.length > 0) levels.push(next);
+      frontier = next;
+    }
+    const stopped: string[] = [];
+    const removed: TerminalId[] = [];
+    const warnings: string[] = [];
+    const unconfirmed: string[] = [];
+    // Deepest first, so a parent never outlives a child it could still steer.
+    for (const level of [...levels].reverse()) {
+      const results = await Promise.all(
+        level.map(async (target) => {
+          if (!target.terminal)
+            return { target, status: "gone" as const, warnings: [] as string[] };
+          const done = await terminate(
+            { hc, clock, logger, settings },
+            {
+              terminal: target.terminal.address,
+              runId: target.runId,
+              ...(target.state?.coreId === undefined
+                ? {}
+                : { expectedCoreId: target.state.coreId }),
+              interrupt: true,
+              signal,
+            },
+          );
+          return { target, status: done.status, warnings: done.warnings };
+        }),
+      );
+      for (const { target, status, warnings: notes } of results) {
+        warnings.push(...notes);
+        const address = target.terminal?.address;
+        if (status === "aborted") throw new DOMException("stop aborted", "AbortError");
+        if (status === "removed" || status === "gone") {
+          stopped.push(target.label);
+          if (status === "removed" && address) removed.push(address);
+          this.#markExited(target.mailbox, target.state);
+        } else if (status === "unverified") {
+          unconfirmed.push(target.label);
+          warnings.push(
+            `${target.label}: kill sent, exit unconfirmed (terminal ${address}); it is not marked exited. Check it with hc and retry stop_agent.`,
+          );
+        } else {
+          unconfirmed.push(target.label);
+          warnings.push(
+            `${target.label}: not stopped (terminal ${address}); see the notes above for why.`,
+          );
+        }
+      }
+    }
+    // Survivors (FM-17): anything of this subtree still live, such as an agent started while stopping.
+    const reported = new Set(
+      levels
+        .flat()
+        .flatMap((t) => (t.terminal && unconfirmed.includes(t.label) ? [t.terminal.address] : [])),
+    );
+    const after = await hc.list({ labels: { [LABEL_SCOPE]: identity.scopeId } }, signal);
+    const subtree = new Set(
+      levels.flat().flatMap((t) => (t.state?.piSessionId ? [t.state.piSessionId] : [])),
+    );
+    for (const terminal of after.terminals) {
+      if (terminal.state !== "live" || reported.has(terminal.address)) continue;
+      const inSubtree =
+        seen.has(terminal.labels[LABEL_RUN] ?? "") ||
+        subtree.has(terminal.labels[LABEL_OWNER] ?? "");
+      if (inSubtree)
+        warnings.push(
+          `Agent ${terminal.labels[LABEL_LABEL] ?? terminal.address} (terminal ${terminal.address}) is still live after stop; run stop_agent for it.`,
+        );
+    }
+    // The target comes first, then its descendants by depth.
+    const order = [
+      label,
+      ...levels
+        .slice(1)
+        .flat()
+        .map((t) => t.label),
+    ];
+    stopped.sort((a, b) => order.indexOf(a) - order.indexOf(b));
+    let sessionFile = root.value.state.piSessionFile;
+    if (!sessionFile) {
+      try {
+        sessionFile = (await sessions.locate({ sessionId: root.value.state.piSessionId }, signal))
+          ?.path;
+      } catch {
+        // The session file is a convenience in the result; a missing one is not a stop failure.
+      }
+    }
+    return ok({
+      label,
+      stopped,
+      removed,
+      ...(sessionFile ? { sessionFile } : {}),
+      warnings,
+    });
+  }
+
+  /** The child is proven dead: record it. Never called after an unconfirmed kill. */
+  #markExited(mailbox: MailboxId | undefined, seen: AgentState | undefined): void {
+    if (!mailbox || !seen) return;
+    const { store, clock, logger } = this.#d;
+    try {
+      const state = store.readState(mailbox) ?? seen;
+      if (state.lifecycle === "exited") return;
+      store.writeState(mailbox, { ...state, lifecycle: "exited", updatedAt: clock.now() });
+    } catch (error) {
+      logger.warn(`Could not mark ${seen.label} exited: ${errorText(error)}`, {
+        label: seen.label,
+      });
+    }
+  }
+}

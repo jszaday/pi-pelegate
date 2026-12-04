@@ -1,0 +1,290 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { ownerIdentity } from "../../test/support/service-harness.ts";
+import {
+  definition,
+  expectFailure,
+  expectOk,
+  newWorld,
+  OWNER_SESSION_ID,
+  PI_PATH,
+  SCOPE_ID,
+  settingsWith,
+  WORK_DIR,
+  type DelegationWorld,
+} from "./delegation-world.test.ts";
+import type { DelegateResult } from "../ports/services.ts";
+
+/** Launches an agent through delegate, lets it finish with one result, and ends its terminal. */
+async function settledAgent(world: DelegationWorld, label: string, patch: { cwd?: string } = {}) {
+  const out = expectOk(await world.svc.delegate({ definition: "scout", task: "first job", label }));
+  const mailbox = world.w.store.locate(SCOPE_ID, label);
+  const file = `/agent/sessions/work/1_${out.sessionId}.jsonl`;
+  const info = world.sessions.add({
+    sessionId: out.sessionId,
+    path: file,
+    ...(patch.cwd ? { cwd: patch.cwd } : {}),
+  });
+  world.w.store.writeState(mailbox, {
+    ...world.w.store.readState(mailbox)!,
+    lifecycle: "settled",
+    piSessionFile: file,
+    completedRequestId: out.requestId,
+  });
+  world.w.store.append(mailbox, "result", {
+    version: 1,
+    kind: "result",
+    id: world.w.ids.uuid(),
+    runId: out.runId,
+    ownerSessionId: OWNER_SESSION_ID,
+    scopeId: SCOPE_ID,
+    label,
+    createdAt: 1,
+    requestId: out.requestId,
+    piSessionId: out.sessionId,
+    outcome: "completed",
+    text: "done",
+    completedAt: 1,
+  });
+  world.w.hc.exit(out.terminalId);
+  return { out, mailbox, info };
+}
+
+const resume = (
+  world: DelegationWorld,
+  session: string,
+  patch: Record<string, unknown> = {},
+  signal?: AbortSignal,
+) => world.svc.resume({ session, task: "second job", ...patch }, signal);
+
+test("resume by result ref continues the session file in its recorded cwd under the same label", async (t) => {
+  const world = await newWorld(t);
+  const first = await settledAgent(world, "worker");
+  world.w.settings.delegation.stopGraceMs = 1234;
+  const out = expectOk(await resume(world, "result:worker#1"));
+  assert.equal(out.label, "worker");
+  assert.equal(out.sessionId, first.out.sessionId);
+  assert.notEqual(out.runId, first.out.runId);
+  const run = world.runs[1]!;
+  assert.equal(run.argv[run.argv.indexOf("--session") + 1], first.info.path);
+  assert.ok(!run.argv.includes("--session-id"));
+  assert.ok(
+    !run.argv.includes("--model"),
+    "a resumed session keeps its own model (no owner model)",
+  );
+  assert.equal(run.cwd, WORK_DIR);
+  assert.equal(run.env.PELEGATE_RUN_ID, out.runId);
+  // FM-46: the bootstrap is rebuilt from the owner's current settings and the current definition.
+  const bootstrap = world.w.store.readBootstrap(first.mailbox)!;
+  assert.equal(bootstrap.runId, out.runId);
+  assert.equal(bootstrap.childSessionId, undefined);
+  assert.equal(
+    (bootstrap.settings as { delegation: { stopGraceMs: number } }).delegation.stopGraceMs,
+    1234,
+  );
+  const state = world.w.store.readState(first.mailbox)!;
+  assert.equal(state.lifecycle, "starting");
+  assert.equal(state.piSessionFile, first.info.path);
+  assert.equal(state.coreId, "core-1");
+  // The earlier result and request stay; the new request continues the sequence.
+  const requests = world.w.store.list(first.mailbox, ["request"]);
+  assert.deepEqual(
+    requests.map((r) => r.seq),
+    [1, 2],
+  );
+  assert.match(requests[1]!.record.text, /second job/);
+  assert.equal(world.w.store.list(first.mailbox, ["result"]).length, 1);
+});
+
+test("resume accepts an exact session path and a UUID, and rejects anything else", async (t) => {
+  const world = await newWorld(t);
+  const first = await settledAgent(world, "worker");
+  expectOk(await resume(world, first.info.path));
+  world.w.hc.exit(
+    world.runs[1]!.env.PELEGATE_RUN_ID
+      ? (await world.pelegateTerminals()).find((x) => x.state === "live")!.address
+      : "",
+  );
+  world.w.store.writeState(first.mailbox, {
+    ...world.w.store.readState(first.mailbox)!,
+    lifecycle: "settled",
+  });
+  expectOk(await resume(world, first.out.sessionId));
+  expectFailure(await resume(world, "worker"), "invalid_request");
+  expectFailure(await resume(world, "~/sessions/x"), "invalid_request");
+});
+
+test("resume of an unknown session or one whose file is gone is not_found with an action (FM-56)", async (t) => {
+  const world = await newWorld(t);
+  const first = await settledAgent(world, "worker");
+  world.sessions.byId.delete(first.out.sessionId);
+  const err = expectFailure(await resume(world, "result:worker#1"), "not_found");
+  assert.match(err.message, /missing or unreadable/);
+  expectFailure(await resume(world, "result:worker#9"), "not_found");
+  expectFailure(await resume(world, "result:nobody#1"), "not_found");
+  expectFailure(await resume(world, "00000000-0000-4000-8000-0000000000ff"), "not_found");
+  assert.equal(world.runs.length, 1, "nothing was launched");
+});
+
+test("resume refuses a recorded cwd that no longer exists (FM-56)", async (t) => {
+  const world = await newWorld(t);
+  world.dirs.add("/gone-later");
+  await settledAgent(world, "worker", { cwd: "/gone-later" });
+  world.dirs.delete("/gone-later");
+  const err = expectFailure(await resume(world, "result:worker#1"), "not_found");
+  assert.match(err.message, /\/gone-later/);
+  assert.match(err.action, /original directory/);
+});
+
+test("retired sessions are refused when contextRetirement is on, allowed when it is off", async (t) => {
+  const world = await newWorld(t);
+  const first = await settledAgent(world, "worker");
+  world.sessions.byId.get(first.out.sessionId)!.retired = true;
+  const err = expectFailure(await resume(world, "result:worker#1"), "retired");
+  assert.match(err.action, /delegate_agent/);
+  assert.equal(world.runs.length, 1);
+  world.w.settings.delegation.contextRetirement = false;
+  expectOk(await resume(world, "result:worker#1"));
+});
+
+test("FM-42: resuming a live child returns its state as an error, with an action, and launches nothing", async (t) => {
+  const world = await newWorld(t);
+  const out = expectOk(
+    await world.svc.delegate({ definition: "scout", task: "job", label: "live" }),
+  );
+  world.sessions.add({ sessionId: out.sessionId });
+  const mailbox = world.w.store.locate(SCOPE_ID, "live");
+  world.w.store.writeState(mailbox, { ...world.w.store.readState(mailbox)!, lifecycle: "running" });
+  const err = expectFailure(await resume(world, out.sessionId), "label_taken");
+  assert.match(err.message, /still running this session \(running, terminal t2\)/);
+  assert.match(err.action, /steer_agent/);
+  assert.equal(err.detail?.terminalId, "t2");
+  assert.equal(world.runs.length, 1);
+});
+
+test("R11: another label's live terminal on the same session blocks the resume", async (t) => {
+  const world = await newWorld(t);
+  const first = await settledAgent(world, "worker");
+  await world.seed({ label: "sibling", sessionId: first.out.sessionId, owner: "someone-else" });
+  const err = expectFailure(await resume(world, "result:worker#1"), "label_taken");
+  assert.match(err.message, /sibling/);
+});
+
+test("R11: a mailbox held by a live claim is refused", async (t) => {
+  const world = await newWorld(t);
+  const first = await settledAgent(world, "worker");
+  const release = world.w.store.claim(first.mailbox);
+  t.after(release);
+  expectFailure(await resume(world, "result:worker#1"), "label_taken");
+  assert.equal(world.runs.length, 1);
+});
+
+test("R19(c): resume runs the same depth and capacity checks as delegate", async (t) => {
+  const world = await newWorld(t, {
+    settings: settingsWith({ delegation: { maxConcurrentChildren: 1 } }),
+  });
+  const first = await settledAgent(world, "worker");
+  await world.seed({ label: "other", lifecycle: "running" });
+  expectFailure(await resume(world, "result:worker#1"), "capacity");
+  world.w.settings.delegation.maxConcurrentChildren = 8;
+  world.w.settings.delegation.maxScopeAgents = 1;
+  expectFailure(await resume(world, "result:worker#1"), "capacity");
+  world.w.settings.delegation.maxScopeAgents = 24;
+  const deep = await newWorld(t, { identity: ownerIdentity({ depth: 4 }) });
+  expectFailure(await resume(deep, first.out.sessionId), "depth_exceeded");
+});
+
+test("a session started by another owner session cannot be resumed (R13)", async (t) => {
+  const world = await newWorld(t);
+  await world.seed({
+    label: "theirs",
+    owner: "other-owner",
+    sessionId: "00000000-0000-4000-8000-0000000000bb",
+    terminal: "none",
+    lifecycle: "settled",
+  });
+  world.sessions.add({ sessionId: "00000000-0000-4000-8000-0000000000bb" });
+  const err = expectFailure(
+    await resume(world, "00000000-0000-4000-8000-0000000000bb"),
+    "not_found",
+  );
+  assert.match(err.message, /another session/);
+  expectFailure(await resume(world, "result:theirs#1"), "not_found");
+});
+
+test("a session with no retained mailbox cannot be resumed: its definition is unknown", async (t) => {
+  const world = await newWorld(t);
+  world.sessions.add({ sessionId: "00000000-0000-4000-8000-0000000000aa" });
+  const err = expectFailure(
+    await resume(world, "00000000-0000-4000-8000-0000000000aa"),
+    "not_found",
+  );
+  assert.match(err.message, /definition is unknown/);
+});
+
+test("resume fails when the definition is gone or disabled (and leaves the mailbox as it was)", async (t) => {
+  const world = await newWorld(t);
+  const first = await settledAgent(world, "worker");
+  world.catalog.defs.set("scout", definition("scout", { enabled: false }));
+  expectFailure(await resume(world, "result:worker#1"), "not_found");
+  assert.equal(world.w.store.readState(first.mailbox)?.lifecycle, "settled");
+});
+
+test("a failed resume restores the previous state and bootstrap and deletes its request", async (t) => {
+  const world = await newWorld(t, {
+    settings: settingsWith({ launch: { startupTimeoutMs: 1000 } }),
+  });
+  const first = await settledAgent(world, "worker");
+  const before = {
+    state: world.w.store.readState(first.mailbox),
+    bootstrap: world.w.store.readBootstrap(first.mailbox),
+  };
+  world.child = "silent";
+  const pending = resume(world, "result:worker#1");
+  await world.w.clock.advanceAsync(2000);
+  expectFailure(await pending, "startup_timeout");
+  assert.deepEqual(world.w.store.readState(first.mailbox), before.state);
+  assert.deepEqual(world.w.store.readBootstrap(first.mailbox), before.bootstrap);
+  assert.equal(
+    world.w.store.list(first.mailbox, ["request"]).length,
+    1,
+    "the new request was deleted",
+  );
+  assert.equal(
+    world.w.store.list(first.mailbox, ["result"]).length,
+    1,
+    "earlier results are untouched",
+  );
+  assert.equal((await world.pelegateTerminals()).filter((x) => x.state === "live").length, 0);
+  world.w.store.claim(first.mailbox)();
+  // And it can be resumed again afterwards.
+  world.child = "ready";
+  expectOk(await resume(world, "result:worker#1"));
+});
+
+test("abort during resume rolls back to the previous mailbox", async (t) => {
+  const world = await newWorld(t, {
+    settings: settingsWith({ launch: { startupTimeoutMs: 600000 } }),
+  });
+  const first = await settledAgent(world, "worker");
+  const before = world.w.store.readState(first.mailbox);
+  world.child = "silent";
+  const controller = new AbortController();
+  const pending = resume(world, "result:worker#1", {}, controller.signal);
+  await world.w.clock.advanceAsync(500);
+  controller.abort();
+  expectFailure(await pending, "aborted");
+  assert.deepEqual(world.w.store.readState(first.mailbox), before);
+  assert.equal(world.w.store.list(first.mailbox, ["request"]).length, 1);
+});
+
+test("resume is traced and returns a DelegateResult shape", async (t) => {
+  const world = await newWorld(t);
+  await settledAgent(world, "worker");
+  const out: DelegateResult = expectOk(await resume(world, "result:worker#1"));
+  assert.equal(out.attachCommand, `hc attach ${out.terminalId}`);
+  assert.equal(world.runs[1]!.argv[3], PI_PATH);
+  assert.ok(
+    world.w.trace.events.some((e) => e.op === "resume" && e.phase === "end" && e.outcome === "ok"),
+  );
+});

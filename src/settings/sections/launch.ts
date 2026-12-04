@@ -88,4 +88,17 @@ export const launchSection = section({
     maximum: 1048576,
     description: "Chunk size when reading files incrementally.",
   }),
+  keepTerminalEnv: strList({
+    default: [
+      "HC_TERMINAL_ID",
+      "HC_TERMINAL_SOCKET",
+      "HC_SESSION",
+      "HC_SCOPE",
+      "TERM",
+      "TERM_PROGRAM",
+      "TERM_PROGRAM_VERSION",
+    ],
+    description:
+      "Variables hc itself puts in every terminal that a clean-environment launch (cleanEnv) keeps, because the child needs them to prove its identity and to draw its screen. Never project-overridable.",
+  }),
 });
