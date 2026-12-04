@@ -25,7 +25,29 @@ export const uiSection = section({
     default: 2000,
     minimum: 100,
     maximum: 60000,
-    description: "Smallest interval between status redraws.",
+    description:
+      "Interval at which a working child republishes its model, thinking level and context use to its agent state, for the owner's status rows.",
+  }),
+  redrawCoalesceMs: ms({
+    default: 100,
+    minimum: 0,
+    maximum: 5000,
+    description:
+      "Coalescing window for status widget redraws. A change after a quiet window redraws at once; further changes inside the window are drawn together at its end.",
+  }),
+  spinnerFrameMs: ms({
+    default: 120,
+    minimum: 40,
+    maximum: 1000,
+    description:
+      "Interval between spinner frames in the status widget. The animation redraws only the spinner and elapsed times, and runs only while a row is working or starting.",
+  }),
+  statusReloadCoalesceMs: ms({
+    default: 50,
+    minimum: 0,
+    maximum: 5000,
+    description:
+      "Delay before the status tracker re-reads mailboxes after a mailbox change, so a burst of writes costs one read.",
   }),
   showFinishedAgents: bool({
     default: false,

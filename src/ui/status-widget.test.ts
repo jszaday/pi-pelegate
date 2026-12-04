@@ -41,7 +41,9 @@ class FakeView implements AgentView {
   listeners = new Set<() => void>();
   local: LocalActivity = "idle";
   snap: AgentViewSnapshot = { agents: [], stale: false, unavailable: false };
+  reads = 0;
   snapshot() {
+    this.reads++;
     return this.snap;
   }
   localActivity() {
@@ -57,10 +59,13 @@ class FakeView implements AgentView {
   }
 }
 
-const withAgents = (count: number): AgentViewSnapshot => ({
+const withAgents = (
+  count: number,
+  state: AgentViewSnapshot["agents"][number]["state"] = "working",
+): AgentViewSnapshot => ({
   agents: Array.from({ length: count }, (_, index) => ({
     label: `agent-${index}`,
-    state: "working" as const,
+    state,
     definition: "worker",
   })),
   stale: false,
@@ -87,36 +92,46 @@ test("start installs the widget under the key 'pelegate' and draws the current v
   assert.equal(host.renders, 1);
 });
 
-test("throttle: changes inside the interval draw once, at the end of the interval", () => {
+test("coalescing: changes inside the window draw once, at the end of the interval", () => {
   const { host, view, clock, settings, widget } = setup();
   widget.start();
   assert.equal(host.renders, 1);
   view.emit(withAgents(1));
   view.emit(withAgents(2));
   view.emit(withAgents(3));
-  assert.equal(host.renders, 1, "no redraw inside the minimum interval");
-  clock.advance(settings.presentationMinIntervalMs - 1);
+  assert.equal(host.renders, 1, "no redraw inside the coalescing window");
+  clock.advance(settings.redrawCoalesceMs - 1);
   assert.equal(host.renders, 1);
   clock.advance(1);
   assert.equal(host.renders, 2, "one trailing redraw");
   assert.equal(host.lines().length, 4, "the trailing redraw shows the last change");
 });
 
-test("throttle negative control: a change after the interval draws immediately", () => {
+test("coalescing negative control: a change after the window draws immediately", () => {
   const { host, view, clock, settings, widget } = setup();
   widget.start();
-  clock.advance(settings.presentationMinIntervalMs);
-  view.emit(withAgents(1));
+  clock.advance(settings.redrawCoalesceMs);
+  view.emit(withAgents(1, "settling"));
   assert.equal(host.renders, 2);
   assert.equal(clock.pending, 0, "no timer left behind");
 });
 
-test("throttle follows the setting: a shorter interval redraws sooner", () => {
-  const { host, view, clock, widget } = setup({ presentationMinIntervalMs: 100 });
+test("coalescing follows the setting: a shorter window redraws sooner", () => {
+  const { host, view, clock, widget } = setup({ redrawCoalesceMs: 1000 });
   widget.start();
-  view.emit(withAgents(1));
-  clock.advance(100);
+  view.emit(withAgents(1, "settling"));
+  clock.advance(999);
+  assert.equal(host.renders, 1);
+  clock.advance(1);
   assert.equal(host.renders, 2);
+});
+
+test("an event after a quiet window renders at once with the default settings", () => {
+  const { host, view, clock, widget } = setup();
+  widget.start();
+  clock.advance(DEFAULTS.ui.redrawCoalesceMs);
+  view.emit(withAgents(1, "blocked"));
+  assert.match(host.lines()[1]!, /blocked/u, "no wait after the event");
 });
 
 test("row cap: the widget shows at most statusWidgetMaxRows lines and ends in '… more'", () => {
@@ -141,12 +156,12 @@ test("row cap 0 keeps the widget out, and a later nonzero cap brings it in", () 
   widget.start();
   assert.equal(host.installs, 0, "hidden: nothing installed");
   settings.statusWidgetMaxRows = 8;
-  clock.advance(settings.presentationMinIntervalMs);
+  clock.advance(settings.redrawCoalesceMs);
   view.emit();
   assert.equal(host.installs, 1);
   assert.equal(host.lines().length, 3);
   settings.statusWidgetMaxRows = 0;
-  clock.advance(settings.presentationMinIntervalMs);
+  clock.advance(settings.redrawCoalesceMs);
   view.emit();
   assert.equal(host.clears, 1, "setting the cap to 0 clears the widget");
 });
@@ -165,7 +180,7 @@ test("dispose clears the widget, unsubscribes and cancels a pending redraw; twic
   const rendersBefore = host.renders;
   view.emit(withAgents(2));
   widget.refresh();
-  clock.advance(settings.presentationMinIntervalMs * 2);
+  clock.advance(settings.redrawCoalesceMs * 2);
   assert.equal(host.renders, rendersBefore, "nothing draws after dispose");
   assert.equal(host.installs, 1, "nothing reinstalls after dispose");
 });
@@ -205,14 +220,77 @@ test("the child widget shows the identity line only; the owner widget shows rows
   assert.equal(owner.host.lines().length, 4);
 });
 
-test("the spinner frame advances once per redraw", () => {
+test("spinner: its own tick advances the frame every spinnerFrameMs without re-reading the view", () => {
   const { host, view, clock, settings, widget } = setup();
   view.snap = withAgents(1);
   widget.start();
   const first = host.lines()[1]!;
-  clock.advance(settings.presentationMinIntervalMs);
+  const renders = host.renders;
+  const reads = view.reads;
+  clock.advance(settings.spinnerFrameMs - 1);
+  assert.equal(host.lines()[1], first, "no frame before the interval");
+  clock.advance(1);
+  assert.equal(host.renders, renders + 1, "one redraw per frame");
+  assert.notEqual(host.lines()[1], first, "the spinner moved");
+  assert.equal(view.reads, reads, "the tick draws cached data");
+  clock.advance(settings.spinnerFrameMs * 9);
+  assert.equal(host.renders, renders + 10, "ten frames in ten intervals");
+});
+
+test("spinner negative control: a data redraw does not advance the frame", () => {
+  const { host, view, clock, settings, widget } = setup({ spinnerFrameMs: 1000 });
+  view.snap = withAgents(1);
+  widget.start();
+  const first = host.lines()[1]!;
+  clock.advance(settings.redrawCoalesceMs);
   view.emit();
-  assert.notEqual(host.lines()[1], first);
+  assert.equal(host.renders, 2, "the data redraw happened");
+  assert.equal(host.lines()[1], first, "with the same frame");
+});
+
+test("spinner: no timer while no row animates, and it stops when the last one does", () => {
+  const { view, clock, settings, widget } = setup();
+  view.snap = withAgents(2, "settling");
+  widget.start();
+  assert.equal(clock.pending, 0, "idle rows: no timer");
+  clock.advance(settings.redrawCoalesceMs);
+  view.emit(withAgents(1, "starting"));
+  assert.equal(clock.pending, 1, "a starting row animates");
+  clock.advance(settings.redrawCoalesceMs);
+  view.emit(withAgents(1, "blocked"));
+  assert.equal(clock.pending, 0, "stopped with the last animating row");
+  view.emit({ ...withAgents(1), stale: true });
+  clock.advance(settings.redrawCoalesceMs);
+  assert.equal(clock.pending, 0, "a stale view does not animate");
+  view.emit({ agents: [], stale: false, unavailable: false });
+  clock.advance(settings.redrawCoalesceMs);
+  assert.equal(clock.pending, 0, "no agents: no timer");
+});
+
+test("spinner: the child widget never animates; dispose stops the owner's", () => {
+  const child = setup({}, createChildStatusWidget);
+  child.view.snap = withAgents(2);
+  child.widget.start();
+  assert.equal(child.clock.pending, 0);
+  const owner = setup();
+  owner.view.snap = withAgents(2);
+  owner.widget.start();
+  assert.equal(owner.clock.pending, 1);
+  owner.widget.dispose();
+  assert.equal(owner.clock.pending, 0);
+});
+
+test("spinner: refresh restarts the tick at a changed spinnerFrameMs", () => {
+  const { host, view, clock, settings, widget } = setup({ spinnerFrameMs: 1000 });
+  view.snap = withAgents(1);
+  widget.start();
+  settings.spinnerFrameMs = 100;
+  clock.advance(settings.redrawCoalesceMs);
+  widget.refresh();
+  const renders = host.renders;
+  clock.advance(100);
+  assert.equal(host.renders, renders + 1);
+  assert.equal(clock.pending, 1, "one tick, not two");
 });
 
 test("refresh re-reads settings: cap 0 to 3 shows the widget at once with an idle view", () => {
@@ -221,7 +299,7 @@ test("refresh re-reads settings: cap 0 to 3 shows the widget at once with an idl
   assert.equal(host.installs, 0);
   settings.statusWidgetMaxRows = 3;
   widget.refresh();
-  assert.equal(host.installs, 1, "no wait for the throttle or a view change");
+  assert.equal(host.installs, 1, "no wait for the coalescing window or a view change");
   assert.equal(clock.pending, 0);
   settings.statusWidgetMaxRows = 0;
   widget.refresh();
@@ -236,11 +314,11 @@ test("refresh negative control: without it a raised cap stays unseen", () => {
 });
 
 test("refresh reschedules a pending redraw when the interval setting changed", () => {
-  const { host, view, clock, settings, widget } = setup({ presentationMinIntervalMs: 5000 });
+  const { host, view, clock, settings, widget } = setup({ redrawCoalesceMs: 5000 });
   widget.start();
-  view.emit(withAgents(1));
+  view.emit(withAgents(1, "settling"));
   assert.equal(host.renders, 1);
-  settings.presentationMinIntervalMs = 200;
+  settings.redrawCoalesceMs = 200;
   widget.refresh();
   clock.advance(200);
   assert.equal(host.renders, 2);

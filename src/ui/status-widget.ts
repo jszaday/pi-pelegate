@@ -1,10 +1,10 @@
-// Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: widget lifecycle rebuilt around the AgentView port, a Clock and throttled redraws; supervisor, focus, git and polling code removed.
+// Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: widget lifecycle rebuilt around the AgentView port, a Clock, coalesced redraws and a spinner tick separate from data refreshes; supervisor, focus, git and polling code removed.
 
 import type { Component } from "@earendil-works/pi-tui";
 import type { Clock, TimerHandle } from "../ports/runtime.ts";
 import type { AgentView } from "../ports/services.ts";
 import type { Settings } from "../settings/schema.ts";
-import type { UiTheme } from "./herdsman-presentation.ts";
+import { animates, type UiTheme } from "./herdsman-presentation.ts";
 import { renderStatusWidget } from "./status-render.ts";
 
 /** The key under which the widgets register with pi (herdsman: "pi-herdsman"). */
@@ -32,10 +32,11 @@ export interface StatusWidgetController {
   /** Subscribes to the view and draws once. Does nothing after `dispose`. */
   start(): void;
   /**
-   * Redraws now if the throttle allows, otherwise at its end. Re-reads settings every call: the
-   * root calls it when settings change, which shows a widget hidden by a cap of 0, hides it when
-   * the cap becomes 0, and reschedules a pending redraw for a changed
-   * `ui.presentationMinIntervalMs`. Does nothing after `dispose`.
+   * Re-reads the view and redraws: at once when nothing was drawn within `ui.redrawCoalesceMs`,
+   * otherwise once at the end of that window, together with any further change. Re-reads settings
+   * every call: the root calls it when settings change, which shows a widget hidden by a cap of 0,
+   * hides it when the cap becomes 0, reschedules a pending redraw for a changed window and restarts
+   * the spinner for a changed `ui.spinnerFrameMs`. Does nothing after `dispose`.
    */
   refresh(): void;
   /** Clears the widget and unsubscribes. Idempotent. */
@@ -51,7 +52,9 @@ function createController(variant: Variant, deps: StatusWidgetDeps): StatusWidge
   let unsubscribe: (() => void) | undefined;
   let timer: TimerHandle | undefined;
   let lastDrawAt: number | undefined;
+  // The spinner frame advances only on the animation tick, never on a data redraw.
   let frame = 0;
+  let animation: { handle: TimerHandle; everyMs: number } | undefined;
   let requestRender: (() => void) | undefined;
   // The child widget shows only its own identity line (herdsman sets identityOnly always).
   const read = () => {
@@ -92,17 +95,48 @@ function createController(variant: Variant, deps: StatusWidgetDeps): StatusWidge
     host.setWidget(WIDGET_KEY, undefined);
   };
 
+  // A row spins only while working or starting, and not over a stale or unavailable view
+  // (status-render's `animate`); an identity-only header has no rows.
+  const animating = () =>
+    installed &&
+    !snapshot.identityOnly &&
+    !snapshot.stale &&
+    !snapshot.unavailable &&
+    snapshot.agents.some((agent) => animates(agent.state));
+
+  /** The tick redraws from the cached snapshot: only the spinner and elapsed times change. */
+  const tick = () => {
+    if (disposed) return;
+    frame++;
+    requestRender?.();
+  };
+
+  const stopAnimation = () => {
+    animation?.handle.cancel();
+    animation = undefined;
+  };
+
+  /** Runs the spinner tick exactly while a row animates, at the current `ui.spinnerFrameMs`. */
+  const syncAnimation = () => {
+    const everyMs = deps.settings().spinnerFrameMs;
+    if (disposed || !animating()) return stopAnimation();
+    if (animation?.everyMs === everyMs) return;
+    stopAnimation();
+    animation = { handle: clock.setInterval(tick, everyMs), everyMs };
+  };
+
   const draw = () => {
     timer = undefined;
     if (disposed) return;
     lastDrawAt = clock.now();
     snapshot = read();
-    frame++;
     if (deps.settings().statusWidgetMaxRows <= 0) {
       uninstall();
+      stopAnimation();
       return;
     }
     if (!installed) install();
+    syncAnimation();
     requestRender?.();
   };
 
@@ -112,12 +146,12 @@ function createController(variant: Variant, deps: StatusWidgetDeps): StatusWidge
     timer?.cancel();
     timer = undefined;
     const shouldShow = deps.settings().statusWidgetMaxRows > 0;
-    // Showing or hiding the widget is not throttled.
+    // Showing or hiding the widget is not coalesced.
     if (shouldShow !== installed) return draw();
     const wait =
       lastDrawAt === undefined
         ? 0
-        : Math.max(0, deps.settings().presentationMinIntervalMs - (clock.now() - lastDrawAt));
+        : Math.max(0, deps.settings().redrawCoalesceMs - (clock.now() - lastDrawAt));
     if (wait <= 0) draw();
     else timer = clock.setTimeout(draw, wait);
   };
@@ -134,6 +168,7 @@ function createController(variant: Variant, deps: StatusWidgetDeps): StatusWidge
       disposed = true;
       timer?.cancel();
       timer = undefined;
+      stopAnimation();
       unsubscribe?.();
       unsubscribe = undefined;
       uninstall();
