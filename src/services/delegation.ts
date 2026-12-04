@@ -273,7 +273,15 @@ export class Delegation implements DelegationService {
   #liveness(state: AgentState, terminals: readonly HcTerminal[]): Liveness {
     const found = terminals.find((t) => t.labels[LABEL_RUN] === state.runId);
     if (found) return found.state === "live" ? "live" : "finished";
-    return this.#inFlight.has(state.runId) ? "unknown" : "removed";
+    if (this.#inFlight.has(state.runId)) return "unknown";
+    // A `starting` state another owner process wrote before its terminal.run returned (or that a
+    // crashed owner left): it counts until the startup window has passed.
+    if (
+      state.lifecycle === "starting" &&
+      this.#d.clock.now() - state.updatedAt < this.#d.settings.launch.startupTimeoutMs
+    )
+      return "unknown";
+    return "removed";
   }
 
   async #world(signal: AbortSignal): Promise<World> {
@@ -849,6 +857,7 @@ export class Delegation implements DelegationService {
     let unexpected: { error: unknown } | undefined;
     let terminal: HcTerminal | undefined;
     let warnings: string[] = [];
+    let uncertain = false;
     try {
       const ownerModel = target.mode === "fresh" ? this.#d.ownerModel?.() : undefined;
       const built = buildLaunch({
@@ -878,7 +887,16 @@ export class Delegation implements DelegationService {
         outliveParent: settings.delegation.childrenOutliveOwner,
       });
       warnings = [...target.task.warnings, ...built.warnings];
-      terminal = await hc.run(built.params, signal);
+      try {
+        terminal = await hc.run(built.params, signal);
+      } catch (error) {
+        // hc may have created the terminal before the call failed or was cut off.
+        uncertain =
+          isAbortError(error) ||
+          signal.aborted ||
+          (isHcError(error) && ["timeout", "aborted", "closed", "protocol"].includes(error.kind));
+        throw error;
+      }
       signal.throwIfAborted();
       const waited = await this.#awaitStartup(r, terminal.address, signal);
       if (!waited.ok) failure = waited;
@@ -903,10 +921,10 @@ export class Delegation implements DelegationService {
         warnings,
       });
     }
-    const rolled = await this.#rollback(r);
+    const rolled = await this.#rollback(r, uncertain);
     if (unexpected) throw unexpected.error;
-    const suffix = rolled.unconfirmed.length
-      ? ` Cleanup could not confirm the child exited (kill sent, exit unconfirmed): terminal ${rolled.unconfirmed.join(", ")}; the mailbox was kept. Run stop_agent for ${r.label} to retry.`
+    const suffix = rolled.notes.length
+      ? ` Cleanup is incomplete and the mailbox was kept: ${rolled.notes.join(" ")} Run stop_agent for ${r.label} to retry; run id ${r.runId}.`
       : "";
     const base = failure ?? this.#aborted();
     return {
@@ -936,19 +954,32 @@ export class Delegation implements DelegationService {
   }
 
   /** Kills and removes whatever carries this run's label, then restores the mailbox. */
-  async #rollback(r: Reserved): Promise<{ unconfirmed: TerminalId[] }> {
+  async #rollback(r: Reserved, uncertain: boolean): Promise<{ notes: string[] }> {
     const { hc, clock, logger, settings } = this.#d;
-    const unconfirmed: TerminalId[] = [];
+    const notes: string[] = [];
     let listed = true;
     let terminals: HcTerminal[] = [];
-    try {
-      terminals = (await hc.list({ all: true, labels: { [LABEL_RUN]: r.runId } })).terminals;
-    } catch (error) {
-      listed = false;
-      logger.warn(
-        `Rollback of ${r.label} could not list terminals by run label: ${errorText(error)}`,
-        { label: r.label },
-      );
+    const list = async () => {
+      try {
+        terminals = (await hc.list({ all: true, labels: { [LABEL_RUN]: r.runId } })).terminals;
+      } catch (error) {
+        listed = false;
+        logger.warn(
+          `Rollback of ${r.label} could not list terminals by run label: ${errorText(error)}`,
+          { label: r.label },
+        );
+      }
+    };
+    await list();
+    if (listed && uncertain && terminals.length === 0) {
+      // terminal.run was cut off: hc may still create the terminal, so look once more.
+      await clock.sleep(settings.launch.statusPollMs);
+      await list();
+      if (listed && terminals.length === 0)
+        logger.warn(
+          `terminal.run for ${r.label} did not complete and no terminal carries pelegate.run=${r.runId}; if one appears later recovery and orphan cleanup will find it by that label.`,
+          { label: r.label, runId: r.runId },
+        );
     }
     for (const terminal of terminals) {
       const done = await terminate(
@@ -960,13 +991,21 @@ export class Delegation implements DelegationService {
           interrupt: false,
         },
       );
-      if (!isTerminated(done)) unconfirmed.push(terminal.address);
+      if (isTerminated(done)) continue;
+      const t = terminal.address;
+      notes.push(
+        done.status === "unverified"
+          ? `Terminal ${t}: kill sent, exit unconfirmed.`
+          : done.status === "refused"
+            ? `Terminal ${t} was left running because its run label or hc core did not match.`
+            : `Terminal ${t} could not be stopped (${done.status}) and may still be running.`,
+      );
     }
-    if (listed && unconfirmed.length === 0) this.#restoreMailbox(r);
-    else if (!listed) unconfirmed.push("(unknown: hc could not be listed)");
+    if (!listed) notes.push("hc could not be listed, so a terminal of this run may still exist.");
+    if (notes.length === 0) this.#restoreMailbox(r);
     this.#finishReservation(r);
     await this.#disposePlan(r.plan);
-    return { unconfirmed };
+    return { notes };
   }
 
   // ---- the startup wait -----------------------------------------------------------------------
@@ -1013,6 +1052,7 @@ export class Delegation implements DelegationService {
     const startedAt = clock.now();
     let gone: string | undefined;
     let eventsDown = false;
+    let diagnosed = false;
     const subscription = hc.subscribe(
       { terminal },
       this.#guard.callback((item: Parameters<Parameters<HcBackend["subscribe"]>[1]>[0]) => {
@@ -1057,6 +1097,15 @@ export class Delegation implements DelegationService {
             { label: r.label, terminalId: terminal },
           );
         }
+        if (!diagnosed && clock.now() - startedAt >= settings.launch.startDiagnosticTimeoutMs) {
+          diagnosed = true;
+          const excerpt = await this.#screenExcerpt(terminal);
+          signal.throwIfAborted();
+          this.#d.logger.info(
+            `Child ${r.label} (terminal ${terminal}) has not reported startup after ${settings.launch.startDiagnosticTimeoutMs} ms.${excerpt}`,
+            { label: r.label, terminalId: terminal },
+          );
+        }
         if (clock.now() - startedAt >= settings.launch.startupTimeoutMs) {
           const excerpt = await this.#screenExcerpt(terminal);
           signal.throwIfAborted();
@@ -1083,6 +1132,15 @@ export class Delegation implements DelegationService {
     const { identity, store, hc, sessions, settings, clock, logger } = this.#d;
     const root = findOwnedAgent(store, identity, label);
     if (!root.ok) return root;
+    for (const run of this.#inFlight) {
+      if (run === root.value.state.runId)
+        return fail(
+          "not_live",
+          `Agent ${JSON.stringify(label)} is still starting: its launch has not returned yet, so there is nothing to stop safely.`,
+          "Retry stop_agent after delegate_agent or resume_agent returns, or cancel that call.",
+          { label },
+        );
+    }
     const world = await this.#world(signal);
     interface Target {
       label: string;

@@ -667,7 +667,9 @@ test("dispose mid-launch (a /reload) aborts and rolls back, and a fresh instance
 test("hc errors of kind aborted surface as aborted, not as a failure", async (t) => {
   const world = await newWorld(t);
   world.w.hc.failOnce("terminal.run", { kind: "aborted", message: "request aborted" });
-  expectFailure(await delegate(world, { label: "h" }), "aborted");
+  const pending = delegate(world, { label: "h" });
+  await world.w.clock.advanceAsync(world.w.settings.launch.statusPollMs * 2);
+  expectFailure(await pending, "aborted");
   await world.assertClean("h");
 });
 
@@ -680,4 +682,126 @@ test("every outcome is traced", async (t) => {
     ends.map((e) => e.outcome),
     ["ok", "error"],
   );
+});
+
+// ---- review fixes ------------------------------------------------------------------------------
+
+test("a starting state written by another owner counts toward the scope cap until the startup window passes", async (t) => {
+  const world = await newWorld(t, {
+    settings: settingsWith({
+      delegation: { maxScopeAgents: 1 },
+      launch: { startupTimeoutMs: 10000 },
+    }),
+  });
+  await world.seed({
+    label: "theirs",
+    owner: "other-owner",
+    lifecycle: "starting",
+    terminal: "none",
+  });
+  expectFailure(await delegate(world), "capacity");
+  await world.w.clock.advanceAsync(10001);
+  expectOk(await delegate(world));
+});
+
+test("stop refuses an agent whose launch has not returned, then works after it", async (t) => {
+  const world = await newWorld(t, {
+    settings: settingsWith({
+      launch: { startupTimeoutMs: 600000 },
+      delegation: { stopGraceMs: 0 },
+    }),
+  });
+  world.child = "silent";
+  const pending = delegate(world, { label: "booting" });
+  await world.w.clock.advanceAsync(300);
+  const refused = expectFailure(await world.svc.stop("booting"), "not_live");
+  assert.match(refused.message, /still starting/);
+  assert.match(refused.action, /after delegate_agent or resume_agent returns/);
+  assert.equal(world.w.hc.callsTo("terminal.kill").length, 0);
+  assert.notEqual(
+    world.w.store.readState(world.w.store.locate(SCOPE_ID, "booting"))?.lifecycle,
+    "exited",
+  );
+  world.svc.dispose();
+  await pending;
+});
+
+test("a terminal hc creates after a timed-out run is found by the second look and removed", async (t) => {
+  const world = await newWorld(t);
+  const real = world.w.hc.run.bind(world.w.hc);
+  const realList = world.w.hc.list.bind(world.w.hc);
+  let params: Parameters<typeof real>[0] | undefined;
+  world.w.hc.run = async (p) => {
+    params = p;
+    throw makeHcError("timeout", "terminal.run exceeded hc.callTimeoutMs", {
+      method: "terminal.run",
+    });
+  };
+  let created = false;
+  world.w.hc.list = async (p, s) => {
+    const out = await realList(p, s);
+    if (!created && p.labels?.["pelegate.run"] !== undefined) {
+      created = true; // hc finishes the spawn right after the first look
+      await real(params!);
+    }
+    return out;
+  };
+  const pending = delegate(world, { label: "late-spawn" });
+  await world.w.clock.advanceAsync(world.w.settings.launch.statusPollMs * 2);
+  expectFailure(await pending, "launch_failed");
+  assert.ok(created);
+  await world.assertClean("late-spawn");
+});
+
+test("a timed-out run that never produces a terminal logs the run id for recovery", async (t) => {
+  const world = await newWorld(t);
+  world.w.hc.failOnce("terminal.run", { kind: "timeout", message: "no answer" });
+  const pending = delegate(world, { label: "never" });
+  await world.w.clock.advanceAsync(world.w.settings.launch.statusPollMs * 2);
+  expectFailure(await pending, "launch_failed");
+  const warn = world.w.logger.at("warn").find((l) => /did not complete/.test(l.message));
+  assert.ok(warn, "expected a warning naming the run id");
+  assert.match(warn.message, /pelegate\.run=/);
+  await world.assertClean("never");
+});
+
+test("rollback text follows terminate's status: a refused kill does not claim a kill was sent", async (t) => {
+  const world = await newWorld(t, {
+    settings: settingsWith({ launch: { startupTimeoutMs: 1000 } }),
+  });
+  world.child = "silent";
+  const realHello = world.w.hc.hello.bind(world.w.hc);
+  let after = false;
+  world.onRun = () => {
+    after = true;
+  };
+  world.w.hc.hello = async (s) => {
+    const hello = await realHello(s);
+    return after ? { ...hello, core: { ...hello.core, id: "other-core" } } : hello;
+  };
+  const pending = delegate(world, { label: "foreign" });
+  await world.w.clock.advanceAsync(2000);
+  const err = expectFailure(await pending, "startup_timeout");
+  assert.match(err.message, /left running because its run label or hc core did not match/);
+  assert.doesNotMatch(err.message, /kill sent/);
+  assert.match(err.message, /run id /);
+});
+
+test("the diagnostic screen read happens once after launch.startDiagnosticTimeoutMs and the wait continues", async (t) => {
+  const world = await newWorld(t, {
+    settings: settingsWith({
+      launch: { startDiagnosticTimeoutMs: 2000, startupTimeoutMs: 600000 },
+    }),
+  });
+  world.child = "silent";
+  world.onRun = (terminal) => world.w.hc.setReadText(terminal.address, "loading extensions...");
+  const pending = delegate(world, { label: "slowstart" });
+  await world.w.clock.advanceAsync(1500);
+  assert.equal(world.w.hc.callsTo("terminal.read").length, 0);
+  await world.w.clock.advanceAsync(1000);
+  await world.w.clock.advanceAsync(5000);
+  assert.equal(world.w.hc.callsTo("terminal.read").length, 1, "exactly one diagnostic read");
+  assert.ok(world.w.logger.at("info").some((l) => /loading extensions/.test(l.message)));
+  world.svc.dispose();
+  await pending;
 });

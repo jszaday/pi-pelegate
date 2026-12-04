@@ -23,6 +23,9 @@ import { agentLabels, type AgentLabelValues } from "./shared/hc-labels.ts";
 /** The `env` executable that wraps a clean-environment launch. */
 export const ENV_PROGRAM = "/usr/bin/env"; // pelegate-protocol: POSIX location of env(1)
 
+/** Variables hc sets in every terminal (observed on hc 0.1.23, spike findings). */
+const HC_ALWAYS_SET = ["HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "TERM"]; // pelegate-protocol: what hc puts in every terminal
+
 const VARIABLE_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 export type LaunchSettings = Pick<Settings, "launch">;
@@ -169,7 +172,13 @@ export function buildLaunch(input: LaunchInput): LaunchBuild {
   ];
   let argv: string[];
   if (launch.cleanEnv) {
-    const kept = launch.keepTerminalEnv.filter((name) => VARIABLE_NAME.test(name));
+    // A kept name hc is not known to set is passed only when the owner has it too: env -S would
+    // otherwise create it empty instead of leaving it absent.
+    const kept = launch.keepTerminalEnv.filter(
+      (name) =>
+        VARIABLE_NAME.test(name) &&
+        (HC_ALWAYS_SET.includes(name) || input.ownerEnv[name] !== undefined),
+    );
     const names = [...kept, ...Object.keys(env)];
     // `${NAME}` is expanded by env(1) from its own starting environment (values stay out of argv).
     const assignments = names.map((name) => `${name}=\${${name}}`).join(" ");

@@ -50,7 +50,8 @@ export const launchSection = section({
     default: 2000,
     minimum: 100,
     maximum: 60000,
-    description: "Time after which a child that has not started yet gets a diagnostic screen read.",
+    description:
+      "Time after which a child that has not reported startup yet gets one diagnostic screen read, logged for the operator (the wait itself continues).",
   }),
   statusPollMs: ms({
     default: 75,
@@ -99,6 +100,6 @@ export const launchSection = section({
       "TERM_PROGRAM_VERSION",
     ],
     description:
-      "Variables hc itself puts in every terminal that a clean-environment launch (cleanEnv) keeps, because the child needs them to prove its identity and to draw its screen. Never project-overridable.",
+      "Variables hc itself puts in every terminal that a clean-environment launch (cleanEnv) keeps, because the child needs them to prove its identity and to draw its screen. HC_TERMINAL_ID, HC_TERMINAL_SOCKET and TERM are always kept; any other name is kept only when the owner's environment has it too. Never project-overridable.",
   }),
 });

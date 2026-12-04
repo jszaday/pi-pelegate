@@ -224,3 +224,65 @@ test("matchesEnvPattern: * is the only wildcard and everything else is literal",
   assert.equal(matchesEnvPattern("A.B", "AXB"), false);
   assert.equal(matchesEnvPattern("LC_*", "XLC_ALL"), false);
 });
+
+test("kept terminal variables hc may not set are passed only when the owner has them", () => {
+  const without = buildLaunch(input({ ownerEnv: {} })).params.argv[2]!;
+  assert.match(without, /HC_TERMINAL_ID=/);
+  assert.match(without, /TERM=\$\{TERM\}/);
+  assert.doesNotMatch(without, /HC_SESSION|HC_SCOPE|TERM_PROGRAM/);
+  const withOwner = buildLaunch(input({ ownerEnv: { HC_SESSION: "s", TERM_PROGRAM: "x" } })).params
+    .argv[2]!;
+  assert.match(withOwner, /HC_SESSION=\$\{HC_SESSION\}/);
+  assert.match(withOwner, /TERM_PROGRAM=\$\{TERM_PROGRAM\}/);
+});
+
+test("hostile values reach the child byte-exact, with no extra variable or argument", () => {
+  const hostile: Record<string, string> = {
+    SPACES: "a b  c",
+    QUOTES: `it's "quoted"`,
+    DOLLAR: "$HOME ${PATH} $(id) `id`",
+    HASH: "# not a comment",
+    SLASHES: "back\\slash\\n and \\\\",
+    NEWLINE: "line1\nline2\r\nline3",
+    EMPTYISH: "",
+  };
+  const { params } = buildLaunch(
+    input(
+      { piPath: "/usr/bin/env", ownerEnv: { PATH: "/usr/bin:/bin", ...hostile } },
+      { envPassthrough: ["PATH", ...Object.keys(hostile)] },
+    ),
+  );
+  const programAt = params.argv.indexOf("/usr/bin/env", 1);
+  const run = spawnSync(params.argv[0]!, [...params.argv.slice(1, programAt + 1), "-0"], {
+    env: {
+      PATH: "/usr/bin:/bin",
+      HC_TERMINAL_ID: "t9",
+      HC_TERMINAL_SOCKET: "/s",
+      TERM: "dumb",
+      SENT: "x",
+      ...params.env,
+    },
+    encoding: "utf8",
+  });
+  assert.equal(run.status, 0, run.stderr);
+  const seen = new Map(
+    run.stdout
+      .split("\0")
+      .filter(Boolean)
+      .map((entry) => [entry.slice(0, entry.indexOf("=")), entry.slice(entry.indexOf("=") + 1)]),
+  );
+  for (const [name, value] of Object.entries(hostile)) assert.equal(seen.get(name), value, name);
+  const expected = new Set([
+    "PATH",
+    ...Object.keys(hostile),
+    "HC_TERMINAL_ID",
+    "HC_TERMINAL_SOCKET",
+    "TERM",
+    ...Object.keys(contractEnv(contract)),
+    "PI_CODING_AGENT_DIR",
+    "PI_PROGRAM_STATUS",
+    "PI_SUBAGENT_CHILD",
+  ]);
+  assert.deepEqual([...seen.keys()].sort(), [...expected].sort());
+  assert.equal(seen.get("HC_SESSION"), undefined);
+});
