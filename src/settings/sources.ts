@@ -1,0 +1,90 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { resolveSettings, type Issue, type Resolved } from "./resolve.ts";
+
+/** Key under which pelegate's settings live in pi's settings.json files. */
+export const SETTINGS_KEY = "pelegate";
+
+/**
+ * Where raw values come from. pi's `getSettings()` returns global and project scopes already merged,
+ * so provenance and projectOverridable would be unenforceable; each scope is read from its own file
+ * (`fileReaders`). The adapter in src/adapters supplies agentDir (pi's `getAgentDir()`) and
+ * `ctx.isProjectTrusted`. Each reader returns the value of the `pelegate` key, or undefined if absent.
+ */
+export interface SettingsReaders {
+  readGlobal(): unknown;
+  /** Undefined when there is no project settings file. Never called when untrusted. */
+  readProject(): unknown;
+  isProjectTrusted(): boolean;
+  /** Labels for messages, e.g. file paths. */
+  globalLabel?: string;
+  projectLabel?: string;
+}
+
+/** Reads `<file>` as JSON; undefined if missing; throws a message naming the file if unparseable. */
+export function readJsonFile(path: string): unknown {
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new Error(`cannot read ${path}: ${(e as Error).message}. Check its permissions.`);
+  }
+  try {
+    return JSON.parse(text) as unknown;
+  } catch (e) {
+    throw new Error(`${path} is not valid JSON (${(e as Error).message}). Fix or remove the file.`);
+  }
+}
+
+function pelegateKey(path: string): unknown {
+  const parsed = readJsonFile(path);
+  if (parsed === undefined) return undefined;
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error(`${path} must contain a JSON object. Fix or remove the file.`);
+  }
+  return (parsed as Record<string, unknown>)[SETTINGS_KEY];
+}
+
+/** Readers over pi's own files: `<agentDir>/settings.json` and `<cwd>/.pi/settings.json`. */
+export function fileReaders(opts: {
+  agentDir: string;
+  projectDir: string;
+  isProjectTrusted: () => boolean;
+}): SettingsReaders {
+  const globalPath = join(opts.agentDir, "settings.json");
+  const projectPath = join(opts.projectDir, ".pi", "settings.json");
+  return {
+    readGlobal: () => pelegateKey(globalPath),
+    readProject: () => pelegateKey(projectPath),
+    isProjectTrusted: opts.isProjectTrusted,
+    globalLabel: globalPath,
+    projectLabel: projectPath,
+  };
+}
+
+/** Loads and resolves. Unreadable or unparseable files become issues; this never throws. */
+export function loadSettings(readers: SettingsReaders): Resolved {
+  const extra: Issue[] = [];
+  let globalRaw: unknown;
+  try {
+    globalRaw = readers.readGlobal();
+  } catch (e) {
+    extra.push({ key: SETTINGS_KEY, layer: "global", message: (e as Error).message });
+  }
+  const trusted = readers.isProjectTrusted();
+  let projectRaw: unknown;
+  if (trusted) {
+    try {
+      projectRaw = readers.readProject();
+    } catch (e) {
+      extra.push({ key: SETTINGS_KEY, layer: "project", message: (e as Error).message });
+    }
+  }
+  const origins: { global?: string; project?: string } = {};
+  if (readers.globalLabel) origins.global = readers.globalLabel;
+  if (readers.projectLabel) origins.project = readers.projectLabel;
+  const resolved = resolveSettings(globalRaw, projectRaw, trusted, origins);
+  resolved.issues.unshift(...extra);
+  return resolved;
+}

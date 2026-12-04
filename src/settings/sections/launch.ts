@@ -1,0 +1,86 @@
+import { bool, bytes, count, ms, section, str, strList } from "../fields.ts";
+
+export const launchSection = section({
+  piCommand: str({
+    default: "pi",
+    description: "Executable used to start child pi sessions. Never project-overridable.",
+  }),
+  extraArgs: strList({
+    default: [],
+    description: "Extra pi CLI flags appended to every child launch. Never project-overridable.",
+  }),
+  approveProject: bool({
+    default: true,
+    description:
+      "Pass --approve to children so a child in an untrusted cwd does not block on the project trust prompt. Never project-overridable.",
+  }),
+  envPassthrough: strList({
+    default: [
+      "PATH",
+      "HOME",
+      "USER",
+      "SHELL",
+      "LANG",
+      "LC_*",
+      "TZ",
+      "TMPDIR",
+      "*_API_KEY",
+      "*_BASE_URL",
+      "PI_*",
+      "XDG_CONFIG_HOME",
+      "XDG_DATA_HOME",
+      "XDG_CACHE_HOME",
+    ],
+    description:
+      "Environment variable names or simple * globs forwarded from the owner into each child terminal (hc gives children the core's environment, not the caller's). Never project-overridable: it can leak secrets to a child.",
+  }),
+  startupTimeoutMs: ms({
+    default: 300000,
+    minimum: 1000,
+    maximum: 3600000,
+    description:
+      "Time the owner waits for a child to report its startup outcome. Must exceed startDiagnosticTimeoutMs.",
+  }),
+  startDiagnosticTimeoutMs: ms({
+    default: 2000,
+    minimum: 100,
+    maximum: 60000,
+    description: "Time after which a child that has not started yet gets a diagnostic screen read.",
+  }),
+  statusPollMs: ms({
+    default: 75,
+    minimum: 25,
+    maximum: 5000,
+    description: "Polling interval for terminal status while the event connection is down.",
+  }),
+  sessionRetryMs: ms({
+    default: 250,
+    minimum: 10,
+    maximum: 10000,
+    description: "Delay between attempts to find the child's session file.",
+  }),
+  sessionRetries: count({
+    default: 8,
+    minimum: 1,
+    maximum: 100,
+    description: "Attempts to find the child's session file before giving up.",
+  }),
+  diagnosticBytes: bytes({
+    default: 8192,
+    minimum: 256,
+    maximum: 1048576,
+    description: "Largest raw terminal excerpt included in a startup diagnostic.",
+  }),
+  sessionHeaderMaxBytes: bytes({
+    default: 1048576,
+    minimum: 4096,
+    maximum: 16777216,
+    description: "Largest pi session-file header read when identifying a session.",
+  }),
+  readChunkBytes: bytes({
+    default: 4096,
+    minimum: 512,
+    maximum: 1048576,
+    description: "Chunk size when reading files incrementally.",
+  }),
+});

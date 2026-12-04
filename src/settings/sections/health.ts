@@ -1,0 +1,37 @@
+import { ms, section } from "../fields.ts";
+
+export const healthSection = section({
+  inactivityMs: ms({
+    default: 600000,
+    minimum: 10000,
+    maximum: 86400000,
+    description: "Child silence after which the owner is alerted.",
+    po: true,
+  }),
+  handoffAttentionAfterMs: ms({
+    default: 600000,
+    minimum: 10000,
+    maximum: 86400000,
+    description: "Time an unanswered handoff may wait before attention is raised.",
+    po: true,
+  }),
+  staleScanMs: ms({
+    default: 30000,
+    minimum: 1000,
+    maximum: 600000,
+    description: "Interval of the periodic health scan.",
+  }),
+  attentionRepeatMinMs: ms({
+    default: 60000,
+    minimum: 1000,
+    maximum: 3600000,
+    description:
+      "Smallest interval between repeated attention alerts. Must not exceed attentionFirstRepeatMs.",
+  }),
+  attentionFirstRepeatMs: ms({
+    default: 300000,
+    minimum: 1000,
+    maximum: 3600000,
+    description: "Delay before the first repeat of an attention alert.",
+  }),
+});

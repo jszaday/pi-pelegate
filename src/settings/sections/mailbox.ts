@@ -1,0 +1,64 @@
+import { bytes, count, ms, section } from "../fields.ts";
+
+export const mailboxSection = section({
+  payloadLimitBytes: bytes({
+    default: 131072,
+    minimum: 1024,
+    maximum: 1048576,
+    description: "Largest message body in a mailbox record. Must not exceed protocolLimitBytes.",
+  }),
+  inlineAttachmentLimitBytes: bytes({
+    default: 131072,
+    minimum: 1024,
+    maximum: 1048576,
+    description: "Largest attachment stored inline in a record instead of as evidence.",
+  }),
+  protocolLimitBytes: bytes({
+    default: 1048576,
+    minimum: 65536,
+    maximum: 16777216,
+    description: "Largest mailbox record file read or written.",
+  }),
+  bootstrapLimitBytes: bytes({
+    default: 65536,
+    minimum: 4096,
+    maximum: 1048576,
+    description: "Largest bootstrap file a child reads at startup.",
+  }),
+  diagnosticLimit: count({
+    default: 256,
+    minimum: 16,
+    maximum: 65536,
+    description: "Most diagnostics kept per mailbox.",
+  }),
+  issueLimit: count({
+    default: 64,
+    minimum: 1,
+    maximum: 4096,
+    description: "Most issues reported from one mailbox scan.",
+  }),
+  fanInMaxBytes: bytes({
+    default: 262144,
+    minimum: 4096,
+    maximum: 16777216,
+    description: "Byte budget when merging several records into one delivery.",
+  }),
+  fanInScanLimit: count({
+    default: 32,
+    minimum: 1,
+    maximum: 1024,
+    description: "Most records examined per fan-in pass.",
+  }),
+  watchFallbackPollMs: ms({
+    default: 1000,
+    minimum: 50,
+    maximum: 60000,
+    description: "Polling interval used when filesystem watching is unavailable.",
+  }),
+  retentionMs: ms({
+    default: 604800000,
+    minimum: 3600000,
+    maximum: 31536000000,
+    description: "How long settled mailboxes and their evidence are kept before cleanup.",
+  }),
+});

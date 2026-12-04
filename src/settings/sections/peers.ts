@@ -1,0 +1,28 @@
+import { bool, bytes, section } from "../fields.ts";
+
+export const peersSection = section({
+  enabled: bool({
+    default: true,
+    description: "Enable list_peers and message_peer.",
+    po: true,
+  }),
+  messageMaxBytes: bytes({
+    default: 8192,
+    minimum: 256,
+    maximum: 1048576,
+    description: "Largest peer message text. Must not exceed recordMaxBytes.",
+  }),
+  bodyMaxBytes: bytes({
+    default: 1048576,
+    minimum: 4096,
+    maximum: 16777216,
+    description:
+      "Largest peer message body including attachments. Must not exceed mailbox.protocolLimitBytes.",
+  }),
+  recordMaxBytes: bytes({
+    default: 32768,
+    minimum: 1024,
+    maximum: 1048576,
+    description: "Largest peer record file.",
+  }),
+});
