@@ -265,6 +265,12 @@ test("leaf projection removes agents and the delegation tool without mutating th
   assert.equal(asLeaf(def({})).frontmatter.tools, undefined);
 });
 
+test("leaf projection also strips the +delegate_agent modifier spelling", () => {
+  const leaf = asLeaf(def({ tools: ["read", "+delegate_agent", "+ delegate_agent", "+grep"] }));
+  assert.deepEqual(leaf.frontmatter.tools, ["read", "+grep"]);
+  assert.deepEqual(asLeaf(def({ tools: ["+delegate_agent"] })).frontmatter.tools, []);
+});
+
 test("context inheritance: project implies global and ancestor unless a flag opts out", () => {
   assert.deepEqual(contextInheritance(def({})), { global: false, ancestor: false, project: false });
   assert.deepEqual(contextInheritance(def({ inheritProjectContext: true })), {

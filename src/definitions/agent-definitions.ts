@@ -353,7 +353,7 @@ export function asLeaf(definition: AgentDefinition): AgentDefinition {
   const { agents: _agents, ...frontmatter } = definition.frontmatter;
   if (frontmatter.tools !== undefined)
     frontmatter.tools = normalizedToolNames(frontmatter.tools).filter(
-      (tool) => tool !== DELEGATION_TOOL,
+      (tool) => tool !== DELEGATION_TOOL && tool.replace(/^\+\s*/u, "") !== DELEGATION_TOOL,
     );
   return { ...definition, frontmatter };
 }
