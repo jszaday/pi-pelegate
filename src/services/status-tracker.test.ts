@@ -7,6 +7,7 @@ import {
 } from "../../test/support/service-harness.ts";
 import { FakeSessions, launchAgent, settle } from "../../test/support/status-world.ts";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
+import { agentLabels } from "./shared/hc-labels.ts";
 import { StatusTrackerService } from "./status-tracker.ts";
 
 type Patch = Parameters<typeof settingsWith>[0];
@@ -883,4 +884,170 @@ test("status: a removed mailbox state disappears from the view on the next store
   await w.clock.advanceAsync(w.settings.mailbox.watchFallbackPollMs * 2);
   await tracker.refresh();
   assert.equal(tracker.all().length, 0);
+});
+
+// -- freshness: hc event order, mailbox watches, linger timer ---------------------------------
+
+test("status: a stale hc finished event at or below the snapshot seq does not settle a live agent", async (t) => {
+  const { w, tracker } = setup(t);
+  const a = await launchAgent(w);
+  const last = w.hc.emit({
+    type: "status",
+    terminal: a.term!.address,
+    data: { status: { state: "working" } },
+  });
+  await started(tracker);
+  // Replayed after the snapshot: hc already reflected it, and the terminal is live.
+  w.hc.emit({
+    type: "finished",
+    terminal: a.term!.address,
+    seq: last.seq,
+    data: { reason: "exited" },
+  });
+  await settle();
+  assert.equal(tracker.status("worker")?.liveness, "live");
+  assert.equal(w.store.readState(a.mailbox)?.lifecycle, "running");
+  assert.equal(kinds(w, a.mailbox).length, 0, "no synthetic result");
+  assert.ok(w.logger.at("debug").some((l) => /already reflected/.test(l.message)));
+});
+
+test("status: an hc event older than the terminal's last applied one is dropped; a newer one applies", async (t) => {
+  const { w, tracker } = setup(t);
+  const a = await launchAgent(w);
+  const last = w.hc.emit({
+    type: "status",
+    terminal: a.term!.address,
+    data: { status: { state: "working" } },
+  });
+  await started(tracker);
+  const term = a.term!.address;
+  w.hc.emit({
+    type: "status",
+    terminal: term,
+    seq: last.seq + 10,
+    data: { status: { state: "blocked", kind: "permission" } },
+  });
+  w.hc.emit({ type: "finished", terminal: term, seq: last.seq + 5, data: { reason: "exited" } });
+  await settle();
+  assert.equal(tracker.status("worker")?.activity, "blocked", "the newer status stands");
+  assert.equal(w.store.readState(a.mailbox)?.lifecycle, "running");
+  // Negative control: the same finished event with a newer seq settles the agent.
+  w.hc.emit({ type: "finished", terminal: term, seq: last.seq + 11, data: { reason: "exited" } });
+  await settle();
+  assert.equal(w.store.readState(a.mailbox)?.lifecycle, "exited");
+});
+
+const realPause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+/** Real ms per attempt while waiting for fs.watch; fake time moves one ms per attempt. */
+const FS_ATTEMPT_MS = 10;
+const FS_ATTEMPTS = 200;
+
+/** Fake ms until `done`, giving fs.watch real time; fails if it needs the fallback poll. */
+async function untilWatched(w: ServiceWorld, done: () => boolean): Promise<number> {
+  const start = w.clock.now();
+  for (let i = 0; i < FS_ATTEMPTS && !done(); i++) {
+    await realPause(FS_ATTEMPT_MS);
+    await w.clock.advanceAsync(1);
+  }
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  assert.ok(done(), "the change never reached the view");
+  return w.clock.now() - start;
+}
+
+// Guards the footer's latency: the store's watchAll must report a state write before its fallback
+// poll. It held before the coalescing change too; it fails if writes stop reaching the root watch.
+test("status: a shown agent's state write reaches the view before the fallback poll", async (t) => {
+  const { w, tracker } = setup(t);
+  const a = await launchAgent(w, { state: { contextPercent: 10 } });
+  await started(tracker);
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  w.store.writeState(a.mailbox, { ...a.state, contextPercent: 55, updatedAt: w.clock.now() });
+  const took = await untilWatched(w, () => tracker.snapshot().agents[0]?.contextPercent === 55);
+  assert.ok(
+    took < w.settings.mailbox.watchFallbackPollMs,
+    `took ${took} ms, not under the ${w.settings.mailbox.watchFallbackPollMs} ms poll`,
+  );
+});
+
+test("status: a burst of mailbox writes is read once, after statusReloadCoalesceMs", async (t) => {
+  const { w, tracker } = setup(t);
+  const a = await launchAgent(w, { state: { contextPercent: 10 } });
+  await started(tracker);
+  // Drain the launch's own writes first.
+  await realPause(FS_ATTEMPT_MS);
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  // Two writes, both well inside one window.
+  const gap = Math.floor(w.settings.ui.statusReloadCoalesceMs / 4);
+  let changes = 0;
+  tracker.onChange(() => (changes += 1));
+  for (const contextPercent of [20, 30]) {
+    w.store.writeState(a.mailbox, { ...a.state, contextPercent, updatedAt: w.clock.now() });
+    await realPause(FS_ATTEMPT_MS);
+    await w.clock.advanceAsync(gap);
+  }
+  assert.equal(changes, 0, "nothing read inside the window");
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  assert.equal(changes, 1, "one read for the burst");
+  assert.equal(tracker.snapshot().agents[0]?.contextPercent, 30);
+});
+
+test("status: a terminal of a run with no row yet reads the launch's state at once", async (t) => {
+  const { w, tracker } = setup(t);
+  // Started before any mailbox exists, as on a first launch: watchAll has only its poll.
+  await started(tracker);
+  const label = "fresh";
+  const mailbox = w.store.locate(w.identity.scopeId, label);
+  w.store.claim(mailbox)();
+  // Delegation's order: the state first, then the terminal.
+  const runId = w.ids.uuid();
+  w.store.writeState(mailbox, {
+    version: 1,
+    runId,
+    ownerSessionId: w.identity.sessionId,
+    scopeId: w.identity.scopeId,
+    label,
+    coreId: "fake-core",
+    piSessionId: "child-fresh",
+    definition: "scout",
+    cwd: "/work",
+    depth: 1,
+    lifecycle: "starting",
+    lastActivityAt: w.clock.now(),
+    updatedAt: w.clock.now(),
+  });
+  await w.hc.run({
+    argv: ["pi"],
+    cwd: "/work",
+    env: {},
+    labels: agentLabels({
+      runId,
+      ownerSessionId: w.identity.sessionId,
+      scopeId: w.identity.scopeId,
+      label,
+    }),
+    outlive_parent: true,
+    no_notify: true,
+  });
+  await settle();
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  assert.ok(w.settings.ui.statusReloadCoalesceMs < w.settings.mailbox.watchFallbackPollMs);
+  assert.equal(tracker.status(label)?.runId, runId, "no wait for the fallback poll");
+});
+
+test("status: a lingering finished row leaves the view at its linger end, with a change event", async (t) => {
+  const lingerMs = 5000;
+  const { w, tracker } = setup(t, { ui: { finishedRowLingerMs: lingerMs } });
+  await launchAgent(w, { lifecycle: "settled", withRequest: false });
+  await started(tracker);
+  assert.equal(tracker.snapshot().agents.length, 1, "shown while it lingers");
+  // The new mailbox watch's catch-up read.
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  let changes = 0;
+  tracker.onChange(() => (changes += 1));
+  await w.clock.advanceAsync(lingerMs - w.settings.ui.statusReloadCoalesceMs - 1);
+  assert.equal(changes, 0, "nothing to redraw before the linger end");
+  await w.clock.advanceAsync(1);
+  assert.ok(changes > 0, "the view announces the row leaving");
+  assert.equal(tracker.snapshot().agents.length, 0);
+  assert.ok(w.settings.health.staleScanMs > lingerMs, "not the periodic scan");
 });

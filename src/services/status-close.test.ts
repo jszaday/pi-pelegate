@@ -272,3 +272,38 @@ test("a fenced agent's tracker holds its notices and delivers them once the fenc
   await w.clock.advanceAsync(w.settings.health.staleScanMs * 2);
   assert.equal(stale().length, 1, "held, not dropped: delivered at the next scan");
 });
+
+test("stop waits for a close in flight, which then neither refreshes nor logs an error", async (t) => {
+  const w = serviceWorld();
+  t.after(w.cleanup);
+  let release: (() => void) | undefined;
+  const steps: string[] = [];
+  const tracker = new StatusTrackerService({
+    ...w.deps,
+    hc: w.hc,
+    store: w.store,
+    sessions: new FakeSessions(),
+    notifier: w.notifier,
+    // A close that is still cleaning up (unfencing) when the owner stops.
+    closeFinished: (label) =>
+      new Promise((resolve) => {
+        steps.push("close started");
+        release = () => {
+          steps.push("close cleaned up");
+          resolve({ ok: true, value: { label, stopped: [], removed: [], warnings: [] } });
+        };
+      }),
+  });
+  await finished(w);
+  await started(tracker);
+  await w.clock.advanceAsync(0);
+  await settle();
+  assert.deepEqual(steps, ["close started"]);
+  const stopping = tracker.stop().then(() => steps.push("stopped"));
+  await settle();
+  assert.deepEqual(steps, ["close started"], "stop has not returned under a running close");
+  release!();
+  await stopping;
+  assert.deepEqual(steps, ["close started", "close cleaned up", "stopped"]);
+  assert.deepEqual(w.logger.at("error"), [], "no refresh against the disposed tracker");
+});

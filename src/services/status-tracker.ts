@@ -13,6 +13,16 @@
 // - Attention reminders live in memory, so after a /reload an unresolved condition is announced
 //   again (TODO(attention-restart-dedupe) below).
 // - Only this owner's own children appear (R13). Grandchildren are not listed.
+// - Freshness: hc events apply at once; a mailbox change re-reads the mailboxes after
+//   `ui.statusReloadCoalesceMs`, so a burst of writes costs one read. `watchAll` sees every
+//   mailbox write at once (each write re-modes its mailbox directory, an event on the root), with
+//   its poll as the fallback; descendants' mailboxes share that root. An hc terminal of a run with
+//   no row yet also triggers a read, for a first launch before the root existed. A finished row
+//   that lingers is hidden by a timer at its linger end. The periodic scan stays as the last
+//   fallback. With no agent shown, neither timer exists.
+// - hc events carry a sequence number. An event at or below the last snapshot's, or at or below
+//   the last event applied for its terminal, is already reflected and is dropped: replayed after a
+//   reconnect, a stale `finished` would otherwise settle a live agent.
 
 import type { HcFacts } from "../core/agent-state.ts";
 import { closableOnSettle, hidesFinished, mergeStatus, toViewRow } from "../core/agent-state.ts";
@@ -26,7 +36,7 @@ import {
 } from "../core/health.ts";
 import type { HcBackend, HcEvent, HcStreamItem, HcTerminal, TerminalId } from "../ports/hc.ts";
 import type { AgentLifecycle, AgentState } from "../ports/records.ts";
-import type { Notifier } from "../ports/runtime.ts";
+import type { Notifier, TimerHandle } from "../ports/runtime.ts";
 import type { MailboxStore, SessionReader } from "../ports/store.ts";
 import type {
   AgentStatus,
@@ -132,6 +142,14 @@ export class StatusTrackerService implements StatusTracker {
   /** Close on result: pending timers by run id, and the finished states already tried. */
   readonly #closeTimers = new Map<string, { cancel(): void }>();
   readonly #closeTried = new Set<string>();
+  /** Closes in flight; `stop` waits for them, so none writes after it returns. */
+  readonly #closing = new Set<Promise<void>>();
+  #reloadTimer: TimerHandle | undefined;
+  #lingerTimer: { at: number; handle: TimerHandle } | undefined;
+  /** Seq of the last hc snapshot; events at or below it are already in it. */
+  #snapshotSeq: number | undefined;
+  /** Seq of the last event applied, by terminal. */
+  readonly #termSeq = new Map<TerminalId, number>();
 
   constructor(deps: StatusTrackerDeps) {
     this.#d = deps;
@@ -161,6 +179,8 @@ export class StatusTrackerService implements StatusTracker {
     this.#blockedSince.clear();
     this.#settling.clear();
     this.#scanning = false;
+    this.#snapshotSeq = undefined;
+    this.#termSeq.clear();
     this.#load();
     this.#project();
     guard.own(store.watchAll(guard.callback(() => this.#onStoreChange())));
@@ -189,12 +209,16 @@ export class StatusTrackerService implements StatusTracker {
     const guard = this.#guard;
     if (guard === undefined) return;
     guard.dispose();
+    // Disposing aborts their signal; what is left is the close's own cleanup (it unfences).
+    await Promise.allSettled(this.#closing);
     for (const timer of this.#closeTimers.values()) timer.cancel();
     this.#closeTimers.clear();
     this.#closeTried.clear();
     this.#lossTimer = undefined;
     this.#lossBatch.clear();
     this.#listeners.clear();
+    this.#reloadTimer = undefined;
+    this.#lingerTimer = undefined;
   }
 
   // -- AgentView ------------------------------------------------------------------------------
@@ -270,6 +294,9 @@ export class StatusTrackerService implements StatusTracker {
   #onItem(item: HcStreamItem): void {
     switch (item.kind) {
       case "snapshot":
+        // Replaced, not raised: a reconnect to a restarted core may number from lower.
+        this.#snapshotSeq = item.seq;
+        this.#termSeq.clear();
         this.#terms = new Map(item.terminals.map((t) => [t.address, t]));
         this.#listed = true;
         this.#unavailable = false;
@@ -300,6 +327,7 @@ export class StatusTrackerService implements StatusTracker {
   }
 
   #applyEvent(event: HcEvent): void {
+    if (!this.#fresh(event)) return;
     const now = this.#d.clock.now();
     const term = this.#terms.get(event.terminal);
     if (term === undefined) {
@@ -353,6 +381,25 @@ export class StatusTrackerService implements StatusTracker {
     this.#project();
   }
 
+  /** True for an event newer than the snapshot and the terminal's last applied event; records it. */
+  #fresh(event: HcEvent): boolean {
+    const floor = Math.max(
+      this.#snapshotSeq ?? Number.NEGATIVE_INFINITY,
+      this.#termSeq.get(event.terminal) ?? Number.NEGATIVE_INFINITY,
+    );
+    if (event.seq <= floor) {
+      this.#d.logger.debug("dropped an hc event already reflected in the view", {
+        terminal: event.terminal,
+        type: event.type,
+        seq: event.seq,
+        floor,
+      });
+      return false;
+    }
+    this.#termSeq.set(event.terminal, event.seq);
+    return true;
+  }
+
   async #fetch(address: TerminalId): Promise<void> {
     const signal = this.#guard?.signal;
     const term = await this.#d.hc.get(address, signal);
@@ -361,6 +408,12 @@ export class StatusTrackerService implements StatusTracker {
     } else if (term.labels[LABEL_OWNER] === this.#d.identity.sessionId) {
       this.#terms.set(address, term);
       this.#goneRuns.delete(term.labels[LABEL_RUN] ?? "");
+      // Launch writes the agent state before it runs the terminal, so a terminal of a run with no
+      // row yet is a launch whose state is already on disk. Read it now: watchAll cannot see the
+      // first mailbox under a root that did not exist when it started, until its poll.
+      const run = term.labels[LABEL_RUN];
+      if (run !== undefined && ![...this.#views.values()].some((v) => v.state.runId === run))
+        this.#onStoreChange();
     }
     this.#project();
     const run = term?.labels[LABEL_RUN];
@@ -419,9 +472,36 @@ export class StatusTrackerService implements StatusTracker {
 
   // -- mailbox input --------------------------------------------------------------------------
 
+  /** A mailbox changed: re-read once the burst is over (`ui.statusReloadCoalesceMs`). */
   #onStoreChange(): void {
-    this.#load();
-    this.#project();
+    const guard = this.#guard;
+    if (guard === undefined || guard.disposed || this.#reloadTimer !== undefined) return;
+    this.#reloadTimer = guard.setTimeout(() => {
+      this.#reloadTimer = undefined;
+      this.#load();
+      this.#project();
+    }, this.#d.settings.ui.statusReloadCoalesceMs);
+  }
+
+  /**
+   * A finished row that lingers (`ui.finishedRowLingerMs`) leaves the view by time alone, with no
+   * event: redraw at the earliest linger end.
+   */
+  #scheduleLingerEnd(lingerEnds: number[]): void {
+    const guard = this.#guard;
+    const at = lingerEnds.length > 0 ? Math.min(...lingerEnds) : undefined;
+    if (this.#lingerTimer?.at === at) return;
+    this.#lingerTimer?.handle.cancel();
+    this.#lingerTimer = undefined;
+    if (at === undefined || guard === undefined || guard.disposed) return;
+    const handle = guard.setTimeout(
+      () => {
+        this.#lingerTimer = undefined;
+        this.#project();
+      },
+      Math.max(0, at - this.#d.clock.now()),
+    );
+    this.#lingerTimer = { at, handle };
   }
 
   #load(): void {
@@ -547,6 +627,7 @@ export class StatusTrackerService implements StatusTracker {
       inactivityMs: settings.health.inactivityMs,
     };
     const next = new Map<string, Agent>();
+    const lingerEnds: number[] = [];
     for (const [label, view] of this.#views) {
       const { state } = view;
       const facts = this.#hcFacts(state, byRun);
@@ -571,10 +652,17 @@ export class StatusTrackerService implements StatusTracker {
           : {}),
       });
       next.set(label, { status, row });
+      if (
+        status.finishedAt !== undefined &&
+        !settings.ui.showFinishedAgents &&
+        !hidesFinished(status, now, settings.ui)
+      )
+        lingerEnds.push(status.finishedAt + settings.ui.finishedRowLingerMs);
       this.#trackBlocked(status, now);
       this.#trackTurns(status, byRun);
     }
     this.#agents = next;
+    this.#scheduleLingerEnd(lingerEnds);
     this.#alertCoreMismatch();
     this.#scheduleCloses();
     this.#emit();
@@ -609,7 +697,9 @@ export class StatusTrackerService implements StatusTracker {
       if (this.#closeTimers.has(run)) continue;
       const timer = guard.setTimeout(() => {
         this.#closeTimers.delete(run);
-        void this.#guarded(() => this.#close(status, closeFinished));
+        const closing = this.#guarded(() => this.#close(status, closeFinished));
+        this.#closing.add(closing);
+        void closing.finally(() => this.#closing.delete(closing));
       }, settings.delegation.closeOnResultDelayMs);
       this.#closeTimers.set(run, timer);
     }
@@ -637,6 +727,8 @@ export class StatusTrackerService implements StatusTracker {
         message: out.error.message,
       });
     }
+    // Stopped meanwhile (stop waits for this close): there is no view left to refresh.
+    if (this.#guard?.disposed) return;
     await this.refresh(this.#guard?.signal);
   }
 
