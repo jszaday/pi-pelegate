@@ -104,7 +104,7 @@ Parameters:
 
 - `agent` (string, required): label of an agent the caller owns.
 
-Result: the terminal id, liveness, activity, the foreground process when known, and the screen text inside a `<pelegate from="child:<label>">` envelope. Notes say when the output is incomplete (`hc` returned partial text) or truncated at `inspect.maxBytes`.
+Result: the terminal id, liveness, activity, the agent's usage and its usage with descendants when published (input, output, cache read, cache write and cost, as in pi's footer), the foreground process when known, and the screen text inside a `<pelegate from="child:<label>">` envelope. Notes say when the output is incomplete (`hc` returned partial text) or truncated at `inspect.maxBytes`.
 
 Failure cases: a malformed label (`invalid_request`); an unknown agent (`not_found`); an agent with no terminal left, or `hc` unreachable (`hc_unavailable`).
 
@@ -143,7 +143,7 @@ Parameters:
 
 - `include_finished` (boolean, optional): also list finished agents.
 
-Result: one line per agent and per definition (name, origin, enabled or disabled, model when set), a line such as `3 finished hidden; call list_agents with include_finished: true to see them` when some are hidden, the permitted models when applicable, and warnings such as unreadable mailboxes or definition files that were skipped.
+Result: one line per agent (with its usage, and its usage with descendants when that differs, when published) and per definition (name, origin, enabled or disabled, model when set), a line such as `3 finished hidden; call list_agents with include_finished: true to see them` when some are hidden, the permitted models when applicable, and warnings such as unreadable mailboxes or definition files that were skipped.
 
 Failure cases: `hc` or the store unreadable (`hc_unavailable`, `io`); the listing still names what could be read where it can.
 

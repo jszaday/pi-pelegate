@@ -1,9 +1,10 @@
-// Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: description, promptSnippet and the delegation, ownership, handoff and unresolved-work guidance ported from list_agents; the guidance is trimmed to the tools in this slice, herdsman's health and generation rules are dropped, and the listing shows AgentStatus rows and definitions only.
+// Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: description, promptSnippet and the delegation, ownership, handoff and unresolved-work guidance ported from list_agents; the guidance is trimmed to the tools in this slice, herdsman's health and generation rules are dropped, and the listing shows AgentStatus rows (with usage) and definitions only.
 
 import { Type } from "typebox";
 import type { AgentListing } from "../ports/services.ts";
 import type { ToolDef, ToolResult } from "../ports/tool.ts";
 import { fromOutcome } from "../presentation/format.ts";
+import { usageClause } from "../presentation/usage.ts";
 
 const DELEGATION_GUIDANCE =
   "Delegate bounded execution work when an agent can reasonably own it and delegation is useful. " +
@@ -78,7 +79,7 @@ function formatListing(r: AgentListing): ToolResult {
     lines.push(`Agents you own (${r.agents.length}):`);
     for (const a of r.agents)
       lines.push(
-        `- ${a.label}: definition ${a.definition}, lifecycle ${a.lifecycle}, liveness ${a.liveness}, activity ${a.activity}, terminal ${a.terminalId ?? "none"}.`,
+        `- ${a.label}: definition ${a.definition}, lifecycle ${a.lifecycle}, liveness ${a.liveness}, activity ${a.activity}, terminal ${a.terminalId ?? "none"}${usageClause(a)}.`,
       );
   }
   if (hidden > 0)
@@ -108,6 +109,8 @@ function formatListing(r: AgentListing): ToolResult {
         liveness: a.liveness,
         activity: a.activity,
         terminalId: a.terminalId,
+        ...(a.usage !== undefined ? { usage: a.usage } : {}),
+        ...(a.treeUsage !== undefined ? { treeUsage: a.treeUsage } : {}),
       })),
       definitions: r.definitions.map((d) => d.name),
       hiddenFinished: hidden,

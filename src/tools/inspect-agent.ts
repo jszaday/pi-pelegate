@@ -1,10 +1,11 @@
-// Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: description and parameter docs ported from inspect_agent; terminal screen replaces pane output; one foreground process reported; screen text wrapped in the sender envelope.
+// Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: description and parameter docs ported from inspect_agent; terminal screen replaces pane output; one foreground process reported; usage reported; screen text wrapped in the sender envelope.
 
 import { Type } from "typebox";
 import { LABEL_PATTERN } from "../kinds/common.ts";
 import type { InspectResult } from "../ports/services.ts";
 import type { ToolDef, ToolResult } from "../ports/tool.ts";
 import { envelope, fromOutcome, invalidParameter } from "../presentation/format.ts";
+import { usageClause } from "../presentation/usage.ts";
 import type { Settings } from "../settings/schema.ts";
 
 const LABEL_RE = new RegExp(LABEL_PATTERN);
@@ -49,7 +50,7 @@ function formatInspect(r: InspectResult, settings: Settings): ToolResult {
       `Output is truncated: it was cut at the inspect.maxBytes limit of ${settings.inspect.maxBytes} bytes. To read more, raise inspect.maxBytes in /pelegate-settings.`,
     );
   const lines = [
-    `Agent "${r.label}" is in terminal ${r.terminalId}: liveness ${r.liveness}, activity ${r.activity}.`,
+    `Agent "${r.label}" is in terminal ${r.terminalId}: liveness ${r.liveness}, activity ${r.activity}${usageClause(r)}.`,
     ...(r.foreground
       ? [`Foreground process: ${r.foreground.name} (pid ${r.foreground.pid}).`]
       : []),
@@ -66,6 +67,8 @@ function formatInspect(r: InspectResult, settings: Settings): ToolResult {
       complete: r.complete,
       truncated: r.truncated,
       ...(r.foreground ? { foreground: r.foreground } : {}),
+      ...(r.usage !== undefined ? { usage: r.usage } : {}),
+      ...(r.treeUsage !== undefined ? { treeUsage: r.treeUsage } : {}),
     },
   };
 }

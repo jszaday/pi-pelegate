@@ -141,3 +141,27 @@ test("inspect_agent: an invalid label fails before the service is called", async
   assert.equal(good.isError, false, "negative control: a valid label reaches the service");
   assert.equal(h.stubs.inspection.calls.length, 1);
 });
+
+test("inspect_agent: usage, own and with descendants, is reported in text and details", async () => {
+  const h = makeToolContext();
+  const usage = { input: 8, output: 769, cacheRead: 51000, cacheWrite: 26000, cost: 0.157 };
+  const treeUsage = { ...usage, input: 20, cost: 0.41 };
+  h.stubs.inspection.setResult("inspect", { ok: true, value: inspectResult({ usage, treeUsage }) });
+  const run = await registerOne(inspectAgent, { ctx: h.ctx }).run({ agent: "reviewer" });
+  assert.match(
+    run.text,
+    /activity working, usage ↑8 ↓769 R51k W26k \$0\.157, with its descendants ↑20 ↓769 R51k W26k \$0\.410\./,
+  );
+  assert.deepEqual(run.details["usage"], usage);
+  assert.deepEqual(run.details["treeUsage"], treeUsage);
+});
+
+test("inspect_agent: no usage published, no usage reported (not zero)", async () => {
+  const h = makeToolContext();
+  const run = await registerOne(inspectAgent, { ctx: h.ctx }).run({ agent: "reviewer" });
+  assert.match(
+    run.text,
+    /^Agent "reviewer" is in terminal t-1: liveness live, activity working\.\n/,
+  );
+  assert.equal("usage" in run.details, false);
+});

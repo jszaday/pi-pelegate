@@ -215,3 +215,21 @@ test("list_agents: a ServiceError is formatted with cause, action and code", asy
     "hc is not running.\nAction: Start hc, then call list_agents again.\n(code: hc_unavailable)",
   );
 });
+
+test("list_agents: usage is listed per agent; an agent without usage shows none", async () => {
+  const h = makeToolContext();
+  const usage = { input: 8, output: 769, cacheRead: 0, cacheWrite: 0, cost: 0.157 };
+  h.stubs.inspection.setResult("listAgents", {
+    ok: true,
+    value: listing({
+      agents: [status({ usage, treeUsage: usage }), status({ label: "old", terminalId: "t-2" })],
+    }),
+  });
+  const run = await registerOne(listAgents, { ctx: h.ctx }).run({});
+  // Own usage equal to the tree usage is said once.
+  assert.match(run.text, /^- reviewer: .*terminal t-1, usage ↑8 ↓769 \$0\.157\.$/m);
+  assert.match(run.text, /^- old: .*terminal t-2\.$/m);
+  const agents = (run.details as { agents: Record<string, unknown>[] }).agents;
+  assert.deepEqual(agents[0]!["treeUsage"], usage);
+  assert.equal("usage" in agents[1]!, false);
+});
