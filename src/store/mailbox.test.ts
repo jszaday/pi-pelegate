@@ -129,6 +129,22 @@ test("an invalid state is rejected on write with the offending field named", () 
   assert.equal(ws.store.readState(box()), undefined);
 });
 
+test("a state with usage round-trips; a negative or partial usage is rejected", () => {
+  const usage = { input: 8, output: 769, cacheRead: 51000, cacheWrite: 26000, cost: 0.157 };
+  ws.store.writeState(box(), agentState({ usage }));
+  assert.deepEqual(ws.store.readState(box())?.usage, usage);
+  assertMailboxError(
+    () => ws.store.writeState(box(), agentState({ usage: { ...usage, input: -1 } })),
+    "RECORD_INVALID",
+    /usage/,
+  );
+  assertMailboxError(
+    () => ws.store.writeState(box(), agentState({ usage: { input: 1 } as never })),
+    "RECORD_INVALID",
+  );
+  assert.deepEqual(ws.store.readState(box())?.usage, usage, "the rejected writes changed nothing");
+});
+
 test("a corrupt state.json fails the read naming the file and the action", () => {
   ws.store.writeState(box(), agentState());
   writeFileSync(join(box(), "state.json"), "{not json");

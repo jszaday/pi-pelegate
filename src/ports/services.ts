@@ -12,7 +12,7 @@
 
 import type { DefinitionSummary } from "./definitions.ts";
 import type { HcInterruptResult, HcStatusState, TerminalId } from "./hc.ts";
-import type { AgentLifecycle, Attachment } from "./records.ts";
+import type { AgentLifecycle, Attachment, UsageTotals } from "./records.ts";
 import type { EvidencePage, EvidencePageRequest, TranscriptEntry } from "./store.ts";
 import type { Unsubscribe } from "./runtime.ts";
 
@@ -206,6 +206,13 @@ export interface AgentStatus {
    * unless `ui.showFinishedAgents` is on.
    */
   finishedAt?: number;
+  /** The agent's own usage, as it last published it. Absent when it published none. */
+  usage?: UsageTotals;
+  /**
+   * Its own usage plus that of every descendant, settled and hidden ones included. Absent when
+   * none of them published usage.
+   */
+  treeUsage?: UsageTotals;
 }
 
 /**
@@ -244,6 +251,8 @@ export interface AgentViewRow {
   model?: string;
   thinking?: string;
   contextPercent?: number;
+  /** The row's tree usage (`AgentStatus.treeUsage`). */
+  usage?: UsageTotals;
   stale?: boolean;
   inactiveMs?: number;
   interruptRecovery?: InterruptRecovery;
@@ -273,6 +282,11 @@ export interface AgentViewSnapshot {
   refreshedAt?: number;
   /** Finished agents left out of `agents` (see `AgentStatus.finishedAt`). */
   hiddenFinished?: number;
+  /**
+   * Usage of every agent below this session, hidden rows included; this session's own usage is
+   * not in it (pi's footer shows that). Absent when no agent published usage.
+   */
+  usage?: UsageTotals;
 }
 
 /** This session's own activity, shown in the widget header. */
@@ -358,6 +372,10 @@ export interface InspectResult {
   complete: boolean;
   truncated: boolean;
   foreground?: { pid: number; name: string; argv: string[] };
+  /** The agent's own usage (`AgentStatus.usage`). */
+  usage?: UsageTotals;
+  /** Its usage plus its descendants' (`AgentStatus.treeUsage`). */
+  treeUsage?: UsageTotals;
 }
 
 export interface TranscriptResult {

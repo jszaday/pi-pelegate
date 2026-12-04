@@ -177,6 +177,19 @@ export type AgentLifecycle =
 export type AckCode = "busy" | "idle" | "invalid" | "identity" | "delivery" | "incompatible";
 
 /**
+ * Cumulative token and cost usage of one pi session, summed the way pi's own footer sums it:
+ * every assistant message, tool result, usage, compaction and branch-summary entry of the session
+ * file. `cost` is in the currency pi prices models in (pi prints it as `$`).
+ */
+export interface UsageTotals {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  cost: number;
+}
+
+/**
  * Agent state (`state.json`), ported from herdsman's ManagedAgentState.
  *
  * Decision, single writer per phase: the owner writes the initial state (`starting`) before
@@ -208,6 +221,8 @@ export interface AgentState {
   model?: string;
   thinking?: string;
   contextPercent?: number;
+  /** The child's own cumulative usage; absent from children that predate it. */
+  usage?: UsageTotals;
   pendingInterrupt?: {
     recordId: string;
     requestId: string;

@@ -2,6 +2,8 @@
 // (Notifier on the owner, ChildSession in a child). Types only; implementations live in adapters/
 // (node-clock.ts, pi-notifier.ts, pi-child-session.ts, the Env reader) and test/support/.
 
+import type { UsageTotals } from "./records.ts";
+
 /** Removes a listener or cancels a subscription. Idempotent. */
 export type Unsubscribe = () => void;
 
@@ -217,6 +219,11 @@ export interface ChildSession {
   sessionId(): string;
   sessionFile(): string | undefined;
   contextUsage(): ContextUsage | undefined;
+  /**
+   * Cumulative usage of the whole session file, summed like pi's footer. Optional so that
+   * sessions without it publish no usage; undefined when pi has no context yet.
+   */
+  sessionUsage?(): UsageTotals | undefined;
   /** The session's current model, when pi has one. */
   model(): { id: string; thinking?: string } | undefined;
   /** Appends a custom entry to the child's own pi session (used for the context-retired marker). */

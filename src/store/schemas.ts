@@ -50,6 +50,18 @@ export const AgentStateSchema = Type.Object(
     model: Type.Optional(NonEmpty()),
     thinking: Type.Optional(NonEmpty()),
     contextPercent: Type.Optional(Type.Number({ minimum: 0 })),
+    usage: Type.Optional(
+      Type.Object(
+        {
+          input: Type.Integer({ minimum: 0 }),
+          output: Type.Integer({ minimum: 0 }),
+          cacheRead: Type.Integer({ minimum: 0 }),
+          cacheWrite: Type.Integer({ minimum: 0 }),
+          cost: Type.Number({ minimum: 0 }),
+        },
+        Strict,
+      ),
+    ),
     pendingInterrupt: Type.Optional(
       Type.Object(
         {
