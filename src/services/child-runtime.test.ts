@@ -1171,7 +1171,9 @@ test("awaitOwner: the ask-blocked settle writes no result and the reply resumes 
 });
 
 test("awaitOwner: failure classes each carry cause and action", async (t) => {
-  const fx = await fixture(t, { settings: settingsWith({ mailbox: { payloadLimitBytes: 1024 } }) });
+  const fx = await fixture(t, {
+    settings: settingsWith({ mailbox: { payloadLimitBytes: 1024, resultInlineMaxBytes: 1024 } }),
+  });
   ready(fx.startup);
   const empty = await fx.rt.awaitOwner({ text: "  " });
   assert.ok(!empty.ok && empty.error.code === "invalid_request");
