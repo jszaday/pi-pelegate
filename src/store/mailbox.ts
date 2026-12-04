@@ -791,7 +791,7 @@ export class FileMailboxStore implements MailboxStore {
    * processed record's in the same directory is taken as forgotten, not unprocessed (the owner
    * delivers in sequence order).
    */
-  // Invariant: the owner never marks a later record while an earlier result is undelivered; see TODO(owner-poison-record).
+  // Invariant: the owner never marks a later record while an earlier result is undelivered; an unreadable record is quarantined into `rejected/` by `list` (`onInvalid`), not skipped in place, so the listing never has a gap.
   #hasUnprocessedResult(mailbox: MailboxId): boolean {
     const path = this.#assertManaged(mailbox);
     const owned = [...this.#kinds.values()].filter((def) => def.delivery.recipient === "owner");

@@ -140,7 +140,7 @@ Each agent's state records `hc`'s core id (from `hello`) at launch. On reconnect
 
 At owner start and on every retention round an orphan sweep also runs: a live terminal of this scope whose owner session is exited or being stopped, or has no mailbox state and no live parent terminal, is fenced and its subtree reaped, and the user is told once which agents were closed. Terminals owned by the scope's root session are never swept, since they outlive the root for crash and `/reload` recovery, and nothing outside the scope's label is touched.
 
-Retention keeps the store bounded: settled mailboxes and evidence are garbage-collected after `mailbox.retentionMs`, and children whose owner is gone are reclaimed after `delegation.orphanTtlMs`. Collection follows the safety rules of section 2.3 (real paths, no symlinks, nothing outside the data root, label and run id re-checked). Peer inboxes are not collected by the mailbox sweep; the peer service will own that.
+Retention keeps the store bounded: settled mailboxes and evidence are garbage-collected after `mailbox.retentionMs`, and total evidence is capped by `evidence.totalMaxBytes` (retention trims the oldest settled snapshots first, never evidence named by an unprocessed record or by a mailbox that is not settled or exited), and children whose owner is gone are reclaimed after `delegation.orphanTtlMs`. Collection follows the safety rules of section 2.3 (real paths, no symlinks, nothing outside the data root, label and run id re-checked). Peer inboxes are not collected by the mailbox sweep; the peer service will own that.
 
 ## 5. Settings model
 
@@ -271,9 +271,7 @@ Still open, with the current behavior:
 
 - **Peer wiring.** `list_peers`, `message_peer`, the `peerMessage` kind, `PeerServiceImpl` and the file inbox collector are built and registered, and documented in `docs/tools.md` and the skill. What remains is composition-root wiring of `PeerService` (and hiding the tools in children), which the roots task owns. Trigger: the roots land; the two-session smoke scenario then decides whether this closes.
 - **Whether idle settled children should free capacity.** Capacity counts live, unsettled children only (section 3, step 1), so a settled child that is still running holds no slot. Reopen if users want a separate cap on resident children.
-- **A poison record in a mailbox** (`TODO(owner-poison-record)`, P2). One unreadable record holds back the later records of its mailbox until the file is removed; the store has no skip-and-quarantine path.
-- **Context retirement guidance in the child** (`TODO(child-retirement-guidance)`, P2). Only the retirement marker is written; pi still compacts as usual and the owner's resume refuses the session.
-- **Evidence size cap and usage reporting** (`TODO(gc-evidence-cap)` and `TODO(status-usage)`, P2). Total evidence is unbounded between retention sweeps, and rows show context percentage only, with no token or cost totals.
+- **Usage reporting** (`TODO(status-usage)`, P2). Rows show context percentage only, with no token or cost totals.
 - **Not yet exercised against `hc`** (risk 14), and the smoke scenario is not built.
 
 Deferred to `TODO.md`: ssh peer transport, `hc` keep/resume, `hc` parent notes as a transport, and auto-starting the core. Lower-priority in-code `TODO(tag)` notes (P3) sit at the exact spot they affect; search `src/` for `TODO(`.

@@ -297,6 +297,7 @@ export class AgentInspectionService implements InspectionService {
           "Use the evidence id from an attachment you received, or `result:<label>#<n>`.",
           { ref },
         );
+      // TODO(evidence-cap-tombstone): a snapshot removed by evidence.totalMaxBytes gets this generic message, not the cap as cause.
       if ((await evidence.get(ref)) === undefined)
         return fail(
           "not_found",

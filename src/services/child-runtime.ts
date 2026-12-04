@@ -700,6 +700,7 @@ export class ChildRuntime implements ChildRuntimeService {
    * assembled when the message arrives. A throw here is contained by the lifecycle guard in the
    * adapter's caller; pi then compacts as usual.
    */
+  // TODO(child-retired-delegation-block): herdsman blocks delegate_agent and resume_agent in a retired child; pelegate does not.
   #onBeforeCompact(
     host: RetirementHost,
     reason: "threshold" | "overflow",

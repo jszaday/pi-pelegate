@@ -22,25 +22,6 @@ Deferred items only. Priority: P2 important, P3 later.
 - Current behavior: if the socket is missing, pelegate fails fast with the hint to run `hc server start`.
 - Trigger: users ask for it. It would need one `hc server start` exec, the only concrete reason to shell out.
 
-## P2: `gc-evidence-cap`
-
-- Current behavior: total evidence size is unbounded between retention sweeps.
-- Trigger: evidence growth is seen in a real store. The fix needs an `evidence` setting and a store method that reports sizes.
-- Pointer: the comment block after `describe` in `src/services/recovery.ts`.
-
-## P2: `owner-poison-record`
-
-- Current behavior: the store has no per-record skip or `rejected/` quarantine, so one unreadable record holds back the later records of its mailbox until the file is removed.
-- Trigger: an unreadable record blocks an owner's mailbox in practice. The proposed fix is an `onInvalid` option on `list` plus a `quarantine` method on the store.
-- Constraint: the fix must quarantine a bad record out of to-owner rather than skip it in place, because retention (`#hasUnprocessedResult` in `src/store/mailbox.ts`) assumes a later record is never marked while an earlier result is undelivered.
-- Pointer: the header comment of `src/services/owner-watcher.ts`, and `OwnerWatcher.#drainMailbox`.
-
-## P2: `child-retirement-guidance`
-
-- Current behavior: only the retirement marker is written. pi still compacts a retired session as usual, and the session reader refuses to resume it.
-- Trigger: the `ChildSession` port exposes pi's compaction and message event handlers, which the guidance needs.
-- Pointer: `ChildRuntime.#maybeRetire` in `src/services/child-runtime.ts`.
-
 ## P2: `status-usage`
 
 - Current behavior: status rows carry only `contextPercent`. Per-child and per-tree token or cost usage is not reported.
@@ -117,7 +98,7 @@ Deferred items only. Priority: P2 important, P3 later.
 
 - Current behavior: `assertNotLink` runs before the `state.json` unlink, so a swap to a symlink in between can unlink one file at the link target. Accepted because mailbox directories are private (0700).
 - Trigger: mailbox directories can be non-private, for example in a shared location.
-- Pointer: `MailboxStore.remove` in `src/store/mailbox.ts`.
+- Pointer: `#removeFiles` in `src/store/mailbox.ts`.
 
 ## P3: `settle-rollback-race`
 
@@ -154,12 +135,6 @@ Deferred items only. Priority: P2 important, P3 later.
 - Current behavior: a stop fences each agent by re-reading its mailbox state and writing it back with `stoppingAt`. A state write by the child between that read and write is lost. The window is one synchronous step, and the next child write restores its fields, but a lost write can also drop the fence, so that agent could start a child mid-stop. The top-down re-walk still reaps that child, bounded by `delegation.stopMaxRounds`.
 - Trigger: a lost state write or an agent started under a fenced owner is seen, or the MailboxStore port gains a compare-and-swap or lock.
 - Pointer: `TODO(stop-fence-race)` at `fence` in `src/services/shared/reap.ts`.
-
-## P3: `faults-peer-gc-remove-race`
-
-- Current behavior: peer GC's `#removeDead` checks the inbox mtimes, then `MailboxStore.remove` deletes the whole directory without the sequence lock or a re-check. A message appended in that window is lost although the sender saw a live peer.
-- Trigger: the frozen `MailboxStore` port change is approved (for example `remove(mailbox, stillDead?: () => boolean)` run under the sequence lock), or a lost peer message is seen.
-- Pointer: `#removeDead` in `src/store/peer-gc.ts`, `MailboxStore.remove` in `src/store/mailbox.ts`, and the todo test in `test/faults/peer-gc-faults.test.ts`.
 
 ## P3: `delivery-lock-gc`
 
@@ -207,3 +182,21 @@ Deferred items only. Priority: P2 important, P3 later.
 - Current behavior: a delegating child shows only the child identity widget, not a row per grandchild. Both widgets share the `pelegate` key. `/pelegate` lists the grandchildren.
 - Trigger: a user of a delegating child needs the grandchildren in the widget.
 - Pointer: `installChildRoot` in `src/runtime/child-root.ts`, where `createChildStatusWidget` is set up.
+
+## P3: `child-retired-delegation-block`
+
+- Current behavior: herdsman blocks `delegate_agent` and `resume_agent` in a child whose context is retired. pelegate does not, so a retired child can still start work.
+- Trigger: a retired child is seen delegating.
+- Pointer: `ChildRuntime.#onBeforeCompact` in `src/services/child-runtime.ts`.
+
+## P3: `evidence-cap-tombstone`
+
+- Current behavior: `read_evidence` of a snapshot removed by the `evidence.totalMaxBytes` cap gives the generic "No evidence matches ...; it may have been collected or never existed" message, not the cap as the cause.
+- Trigger: a user is confused by a trimmed snapshot.
+- Pointer: the evidence lookup in `src/services/inspection.ts`.
+
+## P3: `owner-poison-report-crash`
+
+- Current behavior: the quarantine report is best effort. A crash between the move into `rejected/` and the report leaves the record unreported, and the file stays in `rejected/`.
+- Trigger: a lost record is found in `rejected/` with no report seen.
+- Pointer: `OwnerWatcher.#drainMailbox` in `src/services/owner-watcher.ts`.
