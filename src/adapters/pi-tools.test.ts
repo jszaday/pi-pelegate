@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Type, type TSchema } from "typebox";
-import type { ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionToolContext,
+  ToolDefinition,
+  ToolInfo,
+} from "@earendil-works/pi-coding-agent";
 import { DEFAULTS, type Settings } from "../settings/schema.ts";
 import type { GateInput, ToolContext, ToolDef } from "../ports/tool.ts";
 import { registerAll, type PiToolHost } from "./pi-tools.ts";
@@ -12,6 +16,26 @@ class FakePi implements PiToolHost {
   registrations: string[] = [];
   active: string[] = ["read", "bash"];
   setCalls: string[][] = [];
+  /** Tools other sources registered, by name: `source` and `path` as pi reports them. */
+  others = new Map<string, { source: string; path: string }>([
+    ["read", { source: "builtin", path: "<builtin:read>" }],
+    ["bash", { source: "builtin", path: "<builtin:bash>" }],
+  ]);
+  getAllTools(): ToolInfo[] {
+    const infos = [...this.others].map(([name, src]) => ({ name, ...src }));
+    for (const name of this.tools.keys())
+      infos.push({ name, source: "local", path: "/x/pelegate" });
+    return infos.map(
+      ({ name, source, path }) =>
+        ({
+          name,
+          description: name,
+          parameters: Type.Object({}),
+          exposure: "direct",
+          sourceInfo: { path, source, scope: "user", origin: "top-level" },
+        }) as unknown as ToolInfo,
+    );
+  }
   registerTool(tool: ToolDefinition<any, any, any>): void {
     this.tools.set(tool.name, tool);
     this.registrations.push(tool.name);
@@ -209,4 +233,69 @@ test("duplicate tool names are refused before anything registers", () => {
     /"a" appears twice/,
   );
   assert.equal(pi.registrations.length, 0);
+});
+
+test("tools.namePrefix renames every registered tool and its gate", () => {
+  const pi = new FakePi();
+  const reg = registerAll(
+    pi,
+    [tool("list_agents"), tool("await_owner", { enabled: (g) => g.scope.isChild })],
+    () => ctxFor("x"),
+    () => gate(),
+    { namePrefix: "pg_" },
+  );
+  assert.deepEqual(reg.names, ["pg_list_agents", "pg_await_owner"]);
+  assert.deepEqual([...pi.tools.keys()], ["pg_list_agents", "pg_await_owner"]);
+  assert.equal(pi.tools.get("pg_list_agents")!.name, "pg_list_agents");
+  assert.deepEqual(
+    pi.active,
+    ["read", "bash", "pg_list_agents"],
+    "the gate hides the prefixed name",
+  );
+});
+
+test("a name another source registered is skipped and reported with both sources", () => {
+  const pi = new FakePi();
+  pi.others.set("list_agents", { source: "npm:other-ext", path: "/ext/other/index.ts" });
+  const reg = registerAll(
+    pi,
+    [tool("list_agents"), tool("stop_agent")],
+    () => ctxFor("x"),
+    () => gate(),
+    { ownSource: "/opt/pelegate/src/index.ts" },
+  );
+  assert.deepEqual(reg.names, ["stop_agent"]);
+  assert.ok(!pi.registrations.includes("list_agents"), "ours is not registered over theirs");
+  assert.equal(reg.collisions.length, 1);
+  const [c] = reg.collisions;
+  assert.equal(c!.name, "list_agents");
+  assert.match(c!.message, /npm:other-ext \(\/ext\/other\/index\.ts\)/);
+  assert.match(c!.message, /\/opt\/pelegate\/src\/index\.ts/);
+  assert.match(c!.message, /tools\.namePrefix/);
+});
+
+test("a prefix avoids the collision; re-registering on the same host is not a collision", () => {
+  const pi = new FakePi();
+  pi.others.set("list_agents", { source: "npm:other-ext", path: "/ext/other/index.ts" });
+  const first = registerAll(
+    pi,
+    [tool("list_agents")],
+    () => ctxFor("x"),
+    () => gate(),
+    {
+      namePrefix: "pg_",
+    },
+  );
+  assert.deepEqual(first.collisions, []);
+  const again = registerAll(
+    pi,
+    [tool("list_agents")],
+    () => ctxFor("x"),
+    () => gate(),
+    {
+      namePrefix: "pg_",
+    },
+  );
+  assert.deepEqual(again.collisions, [], "pelegate's own earlier registration is not foreign");
+  assert.deepEqual(again.names, ["pg_list_agents"]);
 });
