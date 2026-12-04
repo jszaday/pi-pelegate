@@ -1,0 +1,103 @@
+import assert from "node:assert/strict";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, test } from "node:test";
+import { createHash } from "node:crypto";
+import {
+  fsyncDirectory,
+  isIncidentalMetadata,
+  readBoundedRegularFile,
+  writeFileAtomically,
+} from "./fs-atomic.ts";
+
+let dir: string;
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "pelegate-fsatomic-"));
+});
+afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+test("writeFileAtomically writes content with private mode and leaves no temp file", () => {
+  const path = join(dir, "a.json");
+  writeFileAtomically(path, "one");
+  writeFileAtomically(path, "two");
+  assert.equal(readFileSync(path, "utf8"), "two");
+  assert.equal(statSync(path).mode & 0o777, 0o600);
+  assert.deepEqual(readdirSync(dir), ["a.json"]);
+});
+
+test("writeFileAtomically honors an explicit mode", () => {
+  const path = join(dir, "b");
+  writeFileAtomically(path, "x", 0o640);
+  assert.equal(statSync(path).mode & 0o777, 0o640);
+});
+
+test("writeFileAtomically failure leaves the target intact and removes the temp file", () => {
+  const path = join(dir, "c");
+  writeFileAtomically(path, "keep");
+  mkdirSync(join(dir, "d"));
+  assert.throws(() => writeFileAtomically(join(dir, "d"), "x"), {
+    code: /EISDIR|ENOTEMPTY|EEXIST|EPERM/,
+  });
+  assert.equal(readFileSync(path, "utf8"), "keep");
+  assert.deepEqual(readdirSync(dir).sort(), ["c", "d"]);
+});
+
+test("writeFileAtomically into a missing directory reports the OS error", () => {
+  assert.throws(() => writeFileAtomically(join(dir, "missing", "f"), "x"), {
+    code: "ENOENT",
+  });
+});
+
+test("fsyncDirectory succeeds on a directory and fails on a missing one", () => {
+  fsyncDirectory(dir);
+  assert.throws(() => fsyncDirectory(join(dir, "nope")), { code: "ENOENT" });
+});
+
+test("readBoundedRegularFile returns bytes and digest", () => {
+  const path = join(dir, "r");
+  writeFileSync(path, "hello");
+  const result = readBoundedRegularFile(path, 5);
+  assert.equal(result.bytes.toString("utf8"), "hello");
+  assert.equal(result.sha256, createHash("sha256").update("hello").digest("hex"));
+});
+
+test("readBoundedRegularFile rejects oversize files, naming cause and action", () => {
+  const path = join(dir, "big");
+  writeFileSync(path, "123456");
+  assert.throws(
+    () => readBoundedRegularFile(path, 5),
+    /larger than 5 bytes.*raise the size setting/,
+  );
+});
+
+test("readBoundedRegularFile rejects symlinks and directories", () => {
+  const target = join(dir, "t");
+  writeFileSync(target, "x");
+  symlinkSync(target, join(dir, "link"));
+  assert.throws(() => readBoundedRegularFile(join(dir, "link"), 10), /not a regular file/);
+  assert.throws(() => readBoundedRegularFile(dir, 10), /not a regular file/);
+});
+
+test("isIncidentalMetadata matches known names case-insensitively and only files", () => {
+  writeFileSync(join(dir, ".DS_Store"), "");
+  writeFileSync(join(dir, "real"), "");
+  mkdirSync(join(dir, "Thumbs.db"));
+  const byName = Object.fromEntries(
+    readdirSync(dir, { withFileTypes: true }).map((e) => [e.name, isIncidentalMetadata(e)]),
+  );
+  assert.deepEqual(byName, {
+    ".DS_Store": true,
+    real: false,
+    "Thumbs.db": false,
+  });
+});
