@@ -371,38 +371,18 @@ export class OwnerSide {
   readonly peers: PeerService;
   readonly services: OwnerServices;
   readonly #notifier: Notifier;
-  #handedIn = 0;
-  #handedOut = 0;
 
   constructor(input: OwnerSideInput) {
     const { common, hc, stores, deps } = input;
     const { store, evidence, sessions } = stores;
     this.#notifier = input.notifier;
-    // Count notices on both sides of the coalescer: the watcher marks a record processed when the
-    // coalescer has it, before pi does, and a delegating child must not settle in that window.
-    const inner = input.notifier;
-    const outward: Notifier = {
-      deliver: (notice) => {
-        inner.deliver(notice);
-        const merged = notice.details?.count;
-        this.#handedOut += typeof merged === "number" ? merged : 1;
-      },
-      alert: (text, level) => inner.alert(text, level),
-    };
     this.coalescer = new CoalescingNotifier({
-      inner: outward,
+      inner: input.notifier,
       clock: common.clock,
       logger: common.logger,
       settings: () => common.settings,
     });
-    const coalescer = this.coalescer;
-    const notifier: Notifier = {
-      deliver: (notice) => {
-        coalescer.deliver(notice);
-        this.#handedIn += 1;
-      },
-      alert: (text, level) => coalescer.alert(text, level),
-    };
+    const notifier = this.coalescer;
     this.status = new StatusTrackerService({ ...common, hc, store, sessions, notifier });
     this.delegation = new Delegation({
       ...common,
@@ -460,15 +440,6 @@ export class OwnerSide {
       inspection: this.inspection,
       peers: this.peers,
     };
-  }
-
-  /**
-   * Notices the services handed to the coalescer that have not reached pi yet. Relies on
-   * `mergeNotices` recording `details.count` on a merged notice. TODO(coalescer-pending): P2.
-   * Replace with a pending count on CoalescingNotifier itself.
-   */
-  pendingNotices(): number {
-    return this.#handedIn - this.#handedOut;
   }
 
   /** session_start: recover, then the status tracker, the watcher and retention (R1-safe). */

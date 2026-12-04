@@ -218,7 +218,7 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
         : {}),
       ownTools: () => [...(current.tools?.names ?? [])],
       shouldDeferSettle: () =>
-        (current.side?.pendingNotices() ?? 0) > 0 || hasOpenDelegations(stores, identity),
+        (current.side?.coalescer.pending() ?? 0) > 0 || hasOpenDelegations(stores, identity),
       onSettings: (settings) => onSnapshot(settings),
     });
     const rt = runtime;

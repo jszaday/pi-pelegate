@@ -180,3 +180,18 @@ test("stop with a failing wrapped notifier alerts instead of throwing", async (t
   assert.equal(w.notifier.alerts.length, 1);
   assert.match(w.notifier.alerts[0]!.text, /pi is gone/);
 });
+
+test("pending counts notices accepted but not yet handed on, through a failed flush", (t) => {
+  const { w, notifier, windowMs } = build(t);
+  assert.equal(notifier.pending(), 0);
+  notifier.deliver(notice({ content: "one" }));
+  notifier.deliver(notice({ content: "two" }));
+  assert.equal(notifier.pending(), 2, "held for the window: accepted, not delivered");
+  w.notifier.failDeliveryWith = new Error("pi rejected it");
+  w.clock.advance(windowMs);
+  assert.equal(notifier.pending(), 2, "a failed flush keeps them pending");
+  w.notifier.failDeliveryWith = undefined;
+  w.clock.advance(w.settings.mailbox.deliveryRetryMs);
+  assert.equal(w.notifier.delivered.length, 1);
+  assert.equal(notifier.pending(), 0, "handed on: nothing pending");
+});

@@ -97,6 +97,16 @@ export class CoalescingNotifier implements Notifier, Lifecycle {
     this.#guard.dispose();
   }
 
+  /**
+   * Notices accepted but not yet handed to the wrapped notifier (waiting for the window, or for a
+   * retry after it threw). The owner watcher marks a record processed as soon as this notifier
+   * accepts it, so "processed" alone does not mean the session has seen it; a delegating child
+   * defers its settle while this is non-zero.
+   */
+  pending(): number {
+    return this.#pending.length;
+  }
+
   deliver(notice: OwnerNotice): void {
     const window = this.#deps.settings().mailbox.noticeCoalesceMs;
     if (window === 0 || this.#guard.disposed) {
