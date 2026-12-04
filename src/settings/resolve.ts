@@ -19,6 +19,9 @@ export interface Issue {
   message: string;
 }
 
+/** Per key, the valid values each layer supplied, lowest layer first (for per-layer constraint fallback). */
+type Stacks = Map<string, { source: Source; value: unknown }[]>;
+
 export interface Resolved {
   settings: Settings;
   sources: Map<string, Source>;
@@ -45,6 +48,7 @@ export function resolveSettings(
   const issues: Issue[] = [];
   const values = new Map<string, unknown>();
   const sources = new Map<string, Source>();
+  const stacks: Stacks = new Map();
   for (const f of FIELDS) {
     values.set(f.key, structuredClone(f.default));
     sources.set(f.key, "default");
@@ -52,10 +56,10 @@ export function resolveSettings(
   const globalLabel = origins.global ?? "the global pelegate settings";
   const projectLabel = origins.project ?? "the project pelegate settings";
 
-  applyLayer(globalRaw, "global", globalLabel, false, values, sources, issues);
+  applyLayer(globalRaw, "global", globalLabel, false, values, sources, issues, stacks);
   if (projectRaw !== undefined) {
     if (projectTrusted) {
-      applyLayer(projectRaw, "project", projectLabel, true, values, sources, issues);
+      applyLayer(projectRaw, "project", projectLabel, true, values, sources, issues, stacks);
     } else {
       issues.push({
         key: "pelegate",
@@ -64,7 +68,7 @@ export function resolveSettings(
       });
     }
   }
-  enforceConstraints(values, sources, issues, globalLabel, projectLabel);
+  enforceConstraints(values, sources, stacks, issues, globalLabel, projectLabel);
   return { settings: build(values), sources, issues };
 }
 
@@ -76,6 +80,7 @@ export function settingsFromSnapshot(raw: unknown): { settings: Settings; issues
   const issues: Issue[] = [];
   const values = new Map<string, unknown>();
   const sources = new Map<string, Source>();
+  const stacks: Stacks = new Map();
   for (const f of FIELDS) {
     values.set(f.key, structuredClone(f.default));
     sources.set(f.key, "default");
@@ -88,9 +93,17 @@ export function settingsFromSnapshot(raw: unknown): { settings: Settings; issues
     values,
     sources,
     issues,
+    stacks,
     true,
   );
-  enforceConstraints(values, sources, issues, "the settings snapshot", "the settings snapshot");
+  enforceConstraints(
+    values,
+    sources,
+    stacks,
+    issues,
+    "the settings snapshot",
+    "the settings snapshot",
+  );
   return { settings: build(values), issues };
 }
 
@@ -121,6 +134,7 @@ function applyLayer(
   values: Map<string, unknown>,
   sources: Map<string, Source>,
   issues: Issue[],
+  stacks: Stacks,
   allowNonOverridable = false,
 ): void {
   if (raw === undefined) return;
@@ -133,7 +147,7 @@ function applyLayer(
     return;
   }
   for (const [sectionName, sectionRaw] of Object.entries(raw)) {
-    const known = sectionName in SettingsSchema.properties;
+    const known = Object.hasOwn(SettingsSchema.properties, sectionName);
     if (!known) {
       issues.push({
         key: sectionName,
@@ -178,8 +192,12 @@ function applyLayer(
         });
         continue;
       }
+      const source = layer === "snapshot" ? "global" : layer;
       values.set(key, structuredClone(value));
-      sources.set(key, layer === "snapshot" ? "global" : layer);
+      sources.set(key, source);
+      const stack = stacks.get(key) ?? [];
+      stack.push({ source, value: structuredClone(value) });
+      stacks.set(key, stack);
     }
   }
 }
@@ -187,26 +205,43 @@ function applyLayer(
 function enforceConstraints(
   values: Map<string, unknown>,
   sources: Map<string, Source>,
+  stacks: Stacks,
   issues: Issue[],
   globalLabel: string,
   projectLabel: string,
 ): void {
+  const labelOf = (source: Source) => (source === "project" ? projectLabel : globalLabel);
   for (const c of CONSTRAINTS) {
-    const lo = values.get(c.lesser) as number;
-    const hi = values.get(c.greater) as number;
-    if (c.strict ? lo < hi : lo <= hi) continue;
-    const label = (key: string) => (sources.get(key) === "project" ? projectLabel : globalLabel);
-    issues.push({
-      key: c.lesser,
-      layer:
-        sources.get(c.lesser) === "project" || sources.get(c.greater) === "project"
-          ? "project"
-          : "global",
-      message: `"${c.lesser}" = ${lo} (from ${label(c.lesser)}) must be ${c.strict ? "less than" : "at most"} "${c.greater}" = ${hi} (from ${label(c.greater)}). Both keys were reset to their defaults; change one of them so the pair is consistent.`,
-    });
-    for (const key of [c.lesser, c.greater]) {
-      values.set(key, structuredClone(FIELD_BY_KEY.get(key)!.default));
-      sources.set(key, "default");
+    // Drop the offending value(s) of the highest layer involved, project then global, until the pair is
+    // valid; if only defaults remain the pair is valid by construction (checked by the schema test).
+    for (;;) {
+      const lo = values.get(c.lesser) as number;
+      const hi = values.get(c.greater) as number;
+      if (c.strict ? lo < hi : lo <= hi) break;
+      const pair = [c.lesser, c.greater];
+      const top = pair.some((k) => sources.get(k) === "project") ? "project" : "global";
+      const dropped = pair.filter((k) => sources.get(k) === top);
+      if (dropped.length === 0) break;
+      const parts: string[] = [];
+      let allDefault = true;
+      for (const key of dropped) {
+        const stack = stacks.get(key) ?? [];
+        const was = values.get(key);
+        stack.pop();
+        const below = stack[stack.length - 1];
+        const next = below ? below.value : FIELD_BY_KEY.get(key)!.default;
+        if (below) allDefault = false;
+        values.set(key, structuredClone(next));
+        sources.set(key, below ? below.source : "default");
+        parts.push(
+          `dropped "${key}" = ${JSON.stringify(was)} (from ${labelOf(top)}), now ${JSON.stringify(next)} (${below ? below.source : "default"})`,
+        );
+      }
+      issues.push({
+        key: c.lesser,
+        layer: top,
+        message: `"${c.lesser}" = ${lo} must be ${c.strict ? "less than" : "at most"} "${c.greater}" = ${hi}: ${parts.join("; ")}.${allDefault ? " The keys were reset to their defaults;" : ""} Change a value in ${labelOf(top)} so the pair is consistent.`,
+      });
     }
   }
 }

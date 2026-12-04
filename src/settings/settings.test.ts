@@ -265,6 +265,63 @@ test("fileReaders: reads only the pelegate key of each scope; project only when 
   }
 });
 
+test("loadSettings: an untrusted project's pelegate key is reported, not applied or silently dropped", () => {
+  const { root, agentDir, project } = tmpAgent();
+  try {
+    writeFileSync(
+      join(project, ".pi", "settings.json"),
+      JSON.stringify({ pelegate: { peers: { enabled: false } } }),
+    );
+    const readers = fileReaders({ agentDir, projectDir: project, isProjectTrusted: () => false });
+    const r = loadSettings(readers);
+    assert.equal(r.settings.peers.enabled, true);
+    assert.equal(r.sources.get("peers.enabled"), "default");
+    assert.equal(r.issues.length, 1);
+    assert.equal(r.issues[0]!.layer, "project");
+    assert.match(r.issues[0]!.message, /not trusted/);
+    // negative control: an untrusted project without a pelegate key stays quiet
+    writeFileSync(join(project, ".pi", "settings.json"), JSON.stringify({ theme: "x" }));
+    assert.deepEqual(loadSettings(readers).issues, []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("prototype names are unknown sections or keys, not misreported", () => {
+  for (const name of ["constructor", "toString", "__proto__"]) {
+    const raw = JSON.parse(`{"${name}": {"x": 1}}`) as unknown;
+    const r = resolveSettings(raw, undefined, false);
+    assert.equal(r.issues.length, 1, name);
+    assert.match(r.issues[0]!.message, new RegExp(`unknown section "${name}"`), name);
+    const k = resolveSettings({ health: JSON.parse(`{"${name}": 1}`) }, undefined, false);
+    assert.equal(k.issues.length, 1, name);
+    assert.match(k.issues[0]!.message, new RegExp(`unknown key "health\\.${name}"`), name);
+  }
+});
+
+test("a violated pair falls back per layer: a valid global value survives a bad project value", () => {
+  const field = FIELD_BY_KEY.get("hc.eventReconnectMs")!;
+  const saved = field.projectOverridable;
+  field.projectOverridable = true; // no real constraint key is project-overridable today
+  try {
+    const r = resolveSettings(
+      { hc: { eventReconnectMs: 100, eventReconnectMaxMs: 20000 } },
+      { hc: { eventReconnectMs: 50000 } },
+      true,
+    );
+    assert.equal(r.settings.hc.eventReconnectMs, 100);
+    assert.equal(r.settings.hc.eventReconnectMaxMs, 20000);
+    assert.equal(r.sources.get("hc.eventReconnectMs"), "global");
+    assert.equal(r.issues.length, 1);
+    assert.equal(r.issues[0]!.layer, "project");
+    assert.match(r.issues[0]!.message, /"hc\.eventReconnectMs" = 50000/);
+    assert.match(r.issues[0]!.message, /project/);
+    assert.match(r.issues[0]!.message, /dropped/);
+  } finally {
+    field.projectOverridable = saved;
+  }
+});
+
 test("fileReaders: missing files are defaults; broken JSON becomes an issue naming the file", () => {
   const { root, agentDir, project } = tmpAgent();
   try {

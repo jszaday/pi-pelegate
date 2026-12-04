@@ -13,7 +13,10 @@ export const SETTINGS_KEY = "pelegate";
  */
 export interface SettingsReaders {
   readGlobal(): unknown;
-  /** Undefined when there is no project settings file. Never called when untrusted. */
+  /**
+   * Undefined when there is no project settings file or no `pelegate` key. Also called when the project
+   * is untrusted, only so the ignored file can be reported; the value is never applied then.
+   */
   readProject(): unknown;
   isProjectTrusted(): boolean;
   /** Labels for messages, e.g. file paths. */
@@ -74,12 +77,10 @@ export function loadSettings(readers: SettingsReaders): Resolved {
   }
   const trusted = readers.isProjectTrusted();
   let projectRaw: unknown;
-  if (trusted) {
-    try {
-      projectRaw = readers.readProject();
-    } catch (e) {
-      extra.push({ key: SETTINGS_KEY, layer: "project", message: (e as Error).message });
-    }
+  try {
+    projectRaw = readers.readProject();
+  } catch (e) {
+    extra.push({ key: SETTINGS_KEY, layer: "project", message: (e as Error).message });
   }
   const origins: { global?: string; project?: string } = {};
   if (readers.globalLabel) origins.global = readers.globalLabel;
