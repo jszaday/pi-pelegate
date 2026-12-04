@@ -63,3 +63,13 @@ test("ids are lowercase v4 UUIDs", () => {
     /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
   );
 });
+
+test("realpath resolves links and returns undefined for a missing path", async (t) => {
+  const { dir, bin } = tree(t);
+  const link = join(dir, "link");
+  symlinkSync(bin, link);
+  const host = createNodeLaunchHost({});
+  assert.equal(await host.realpath(link), bin);
+  assert.equal(await host.realpath(join(dir, "missing")), undefined);
+  await assert.rejects(host.realpath(bin, AbortSignal.abort()));
+});

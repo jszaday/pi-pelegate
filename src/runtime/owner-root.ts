@@ -131,8 +131,11 @@ export interface RootDeps {
   endpointFs: HcEndpointFs;
   /** Builds the hc client for a resolved endpoint. Closed by the root on shutdown. */
   hcClient(input: { endpoint: HcEndpoint; settings: Settings; logger: Logger }): HcBackend;
-  /** Absolute pi path and directory checks for Delegation. */
-  host: LaunchHost;
+  /**
+   * Absolute pi path and directory checks for Delegation. `realpath`, when present, lets the owner
+   * verify the directory a child echoes at startup; without it that check is skipped.
+   */
+  host: LaunchHost & { realpath?(path: string, signal?: AbortSignal): Promise<string | undefined> };
   /** The pi process's argv; the child reads its launch `--model` from it (D5). */
   argv: readonly string[];
   /** Overrides the double-load guard key (default: `ctx.sessionManager`). */
@@ -425,6 +428,9 @@ export class OwnerSide {
       sessions,
       catalog: input.catalog,
       host: deps.host,
+      ...(deps.host.realpath
+        ? { realpath: (path: string, signal?: AbortSignal) => deps.host.realpath!(path, signal) }
+        : {}),
       ownerEnv: deps.env,
       extensionPath: deps.extensionPath,
       asLeaf,

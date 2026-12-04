@@ -12,6 +12,8 @@ import type { Env, IdGen } from "../ports/runtime.ts";
 export interface NodeLaunchHost {
   resolveCommand(command: string, signal?: AbortSignal): Promise<string | undefined>;
   pathKind(path: string, signal?: AbortSignal): Promise<"file" | "directory" | "missing" | "other">;
+  /** The canonical real path, or undefined when it cannot be resolved (missing, unreadable). */
+  realpath(path: string, signal?: AbortSignal): Promise<string | undefined>;
 }
 
 async function executableFile(path: string): Promise<string | undefined> {
@@ -54,6 +56,14 @@ export function createNodeLaunchHost(env: Env): NodeLaunchHost {
         return "other";
       } catch {
         return "missing";
+      }
+    },
+    async realpath(path, signal) {
+      signal?.throwIfAborted();
+      try {
+        return await realpath(path);
+      } catch {
+        return undefined;
       }
     },
   };
