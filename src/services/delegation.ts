@@ -63,6 +63,7 @@ import type {
   SessionReader,
 } from "../ports/store.ts";
 import { serializeSettings } from "../settings/resolve.ts";
+import { HC_UNREACHABLE } from "./hc-unreachable.ts";
 import { buildLaunch, type LaunchHost } from "./launch.ts";
 import { isAbortError } from "./shared/abort.ts";
 import {
@@ -165,7 +166,6 @@ const errorText = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
 const UUID = new RegExp(UUID_PATTERN);
-const HC_UNREACHABLE = new Set(["connect", "incompatible", "guard", "path_too_long", "closed"]);
 
 /** Cause text for an hc failure: the method, the kind, hc's message and its hint. */
 function describeHc(error: HcLikeError): string {

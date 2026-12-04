@@ -46,6 +46,7 @@ import type {
 } from "../ports/services.ts";
 import type { MailboxId, MailboxStore } from "../ports/store.ts";
 import { peerMessage } from "../kinds/peer-message.ts";
+import { HC_UNREACHABLE } from "./hc-unreachable.ts";
 import type { CommonDeps } from "./shared/deps.ts";
 import { envelope } from "./shared/envelope.ts";
 import { isHcError } from "./shared/hc-errors.ts";
@@ -82,7 +83,6 @@ export interface PeerServiceDeps extends CommonDeps {
   sessionName?: () => string | undefined;
 }
 
-const HC_UNREACHABLE = new Set(["connect", "incompatible", "guard", "path_too_long", "closed"]);
 const CONTROL = /\p{Cc}+/gu;
 const encoder = new TextEncoder();
 const errorText = (error: unknown): string =>
