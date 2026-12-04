@@ -197,6 +197,13 @@ export interface AgentStatus {
   lastActivityAt?: number;
   parentLabel?: string;
   depth: number;
+  /**
+   * Set once the agent is finished: its lifecycle is settled or exited, it has no active request,
+   * pending ask or unacknowledged owner record, and the owner has acknowledged its result. The
+   * time of the mailbox state's last update. Rows with it are hidden after `ui.finishedRowLingerMs`
+   * unless `ui.showFinishedAgents` is on.
+   */
+  finishedAt?: number;
 }
 
 /**
@@ -207,6 +214,7 @@ export type PresentationState =
   | "working"
   | "blocked"
   | "settling"
+  | "done"
   | "starting"
   | "unknown"
   | "lost";
@@ -261,6 +269,8 @@ export interface AgentViewSnapshot {
   /** Child widget: show only the identity line. */
   identityOnly?: boolean;
   refreshedAt?: number;
+  /** Finished agents left out of `agents` (see `AgentStatus.finishedAt`). */
+  hiddenFinished?: number;
 }
 
 /** This session's own activity, shown in the widget header. */
@@ -325,6 +335,14 @@ export interface AgentListing {
   /** Present when model overrides are enabled. */
   models?: string[];
   warnings: string[];
+  /** Finished agents left out of `agents` because `includeFinished` was not set. */
+  hiddenFinished?: number;
+}
+
+/** `list_agents` options. */
+export interface ListAgentsOptions {
+  /** List finished agents too (see `AgentStatus.finishedAt`). */
+  includeFinished?: boolean;
 }
 
 export interface InspectResult {
@@ -354,7 +372,7 @@ export interface EvidenceReadRequest extends EvidencePageRequest {
 }
 
 export interface InspectionService {
-  listAgents(signal?: AbortSignal): Promise<Outcome<AgentListing>>;
+  listAgents(signal?: AbortSignal, options?: ListAgentsOptions): Promise<Outcome<AgentListing>>;
   inspect(label: string, signal?: AbortSignal): Promise<Outcome<InspectResult>>;
   transcript(label: string, signal?: AbortSignal): Promise<Outcome<TranscriptResult>>;
   readEvidence(request: EvidenceReadRequest, signal?: AbortSignal): Promise<Outcome<EvidencePage>>;
