@@ -153,7 +153,7 @@ Purpose: list the other live top-level pi sessions in the same `hc` core on this
 
 Parameters: none.
 
-Result: one line per peer with its name, session id, working directory and terminal id, or a note that no other peer sessions are running. Only sessions running pelegate inside `hc` are listed, so an empty list does not prove no other session exists. The structured details carry the same peers.
+Result: a first line stating the caller's own peer id, then one line per peer with its name, session id, working directory and terminal id (an entry that is the caller is marked `(you)`), or a note that no other peer sessions are running. Only sessions running pelegate inside `hc` are listed, so an empty list does not prove no other session exists. The structured details carry the same peers.
 
 Failure cases: peers are turned off by `peers.enabled`, the session is not running in an `hc` terminal, or the session is a delegated agent (`peers_unavailable`; peers are top-level only, so a child gets this error and the tool is hidden from its tool list); `hc` not running or incompatible (`hc_unavailable`); an unreadable listing (`io`); and an aborted call (`aborted`).
 
@@ -169,6 +169,16 @@ Parameters:
 Result: a confirmation naming the peer, its session id and the record id. Delivery is at least once and deduplicated by record id.
 
 Failure cases: an empty `peer` or `message`, this session's own id, or a name shared by several live peers, in which case the candidates are listed (`invalid_request`); a message over `peers.messageMaxBytes` (`too_large`); an unknown peer (`not_found`); peers off, outside `hc`, or in a delegated agent (`peers_unavailable`, top-level only as for `list_peers`); `hc` not running (`hc_unavailable`); a failed inbox write (`io`).
+
+### `whoami`
+
+Purpose: report the caller's own identity in the form other sessions use to address it, so it never has to describe itself by task or directory. Available to a top-level session and to any delegating child; a child at `delegation.maxAgentDepth` (a leaf) does not have it yet, but its first message states its label and depth. It reads data pelegate already holds and makes no `hc` call.
+
+Parameters: none.
+
+Result: the role and depth; for a child, its label, definition, run id and owner session; for a top-level session with peers on and a trusted `hc` terminal, its peer id (the exact value `message_peer` takes); its `hc` terminal, pi session id and file, scope id and working directory; and one line on how others reach it ("Your owner addresses you as `<label>`", or "Peers message you with message_peer peer=`<id>`", or why peers cannot).
+
+Failure cases: none; the tool only reads the session's own identity.
 
 ## Child tools
 

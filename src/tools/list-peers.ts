@@ -27,21 +27,27 @@ export const listPeers: ToolDef<typeof listParameters> = {
   parameters: listParameters,
   enabled: peersToolEnabled,
   async execute(_params, ctx, signal) {
-    return fromOutcome(await ctx.services.peers.list(signal), formatPeers);
+    return fromOutcome(await ctx.services.peers.list(signal), (r) =>
+      formatPeers(r, ctx.identity.sessionId),
+    );
   },
 };
 
-function formatPeers(r: PeerListing): ToolResult {
-  const lines =
-    r.peers.length === 0
+function formatPeers(r: PeerListing, ownPeerId: string): ToolResult {
+  // The service normally filters the caller out, so its own id is stated at the top; an entry that
+  // is the caller (a service that lists it) is marked.
+  const lines = [
+    `You are peer ${ownPeerId}; others message you with this id.`,
+    ...(r.peers.length === 0
       ? ["No other peer sessions are running. Only pi sessions with pelegate inside hc are listed."]
       : [
           `Peer sessions (${r.peers.length}):`,
           ...r.peers.map(
             (p) =>
-              `- ${JSON.stringify(p.name)}: session ${p.sessionId}, cwd ${p.cwd}, terminal ${p.terminalId}`,
+              `- ${JSON.stringify(p.name)}: session ${p.sessionId}${p.sessionId === ownPeerId ? " (you)" : ""}, cwd ${p.cwd}, terminal ${p.terminalId}`,
           ),
-        ];
+        ]),
+  ];
   return {
     text: lines.join("\n"),
     details: { peers: r.peers.map((p) => ({ ...p })) },

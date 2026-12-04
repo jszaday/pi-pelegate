@@ -14,6 +14,7 @@ import { replyAgent } from "./reply-agent.ts";
 import { resumeAgent } from "./resume-agent.ts";
 import { steerAgent } from "./steer-agent.ts";
 import { stopAgent } from "./stop-agent.ts";
+import { whoami } from "./whoami.ts";
 
 export const TOOLS: readonly ToolDef[] = [
   delegateAgent,
@@ -28,4 +29,5 @@ export const TOOLS: readonly ToolDef[] = [
   listAgents,
   listPeers,
   messagePeer,
+  whoami,
 ];

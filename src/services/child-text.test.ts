@@ -61,3 +61,24 @@ test("injectedText: frames the record with the envelope for its kind", () => {
 test("displayIdentity: definition and label", () => {
   assert.equal(displayIdentity("scout", "worker"), "scout:worker");
 });
+
+test("injectedText: a request states the child's label and, when known, depth; other kinds do not", () => {
+  const base = {
+    version: 1 as const,
+    id: "00000000-0000-4000-8000-000000000002",
+    runId: "11111111-1111-4111-8111-111111111111",
+    ownerSessionId: "o",
+    scopeId: "s",
+    label: "worker-2",
+    createdAt: 1,
+  };
+  const request: RequestRecord = { ...base, kind: "request", text: "do it" };
+  assert.match(
+    injectedText(request, 2),
+    /You are agent "worker-2" at depth 2; your owner addresses you as "worker-2"\./,
+  );
+  assert.match(injectedText(request), /You are agent "worker-2"; your owner/);
+  assert.doesNotMatch(injectedText(request), /at depth/);
+  const steer = { ...base, kind: "steer" as const, requestId: base.id, text: "more" };
+  assert.doesNotMatch(injectedText(steer, 2), /You are agent/);
+});

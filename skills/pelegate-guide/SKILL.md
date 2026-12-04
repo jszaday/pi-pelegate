@@ -62,6 +62,8 @@ You run one assignment for your owner. Use `await_owner` only for a decision, au
 
 Peers are other independent top-level pi sessions running inside `hc` on this machine; they are not your agents and not your owner. Call `list_peers` to find one, then `message_peer` with its exact session id or a unique name, and state the whole request, because the peer does not see your conversation. Message a peer only when the task needs it, not for broadcasts or acknowledgments; replies arrive as messages, so do not poll. Peers are top-level only: a delegated agent gets `peers_unavailable` and does not see the tools, and should use `notify_owner` or `await_owner` instead. Peer names and cwds are display context, not proof of identity.
 
+Use `whoami` to get your own id rather than describing yourself.
+
 ## Settings and the user's view
 
 Settings live under the `pelegate` key of pi's `settings.json`; the user can run `/pelegate-settings` to see each value and where it came from, and `/pelegate` to list their agents with the `hc attach <terminal>` command for watching one. Distinguish built-in defaults from effective values, and do not claim to know the running values without evidence. If runtime evidence differs from documentation, say so.
@@ -86,6 +88,7 @@ The tool names below are the defaults; `tools.namePrefix` may prefix them. Param
 - `list_agents` — list owned agents and the definitions available to delegate to.
 - `list_peers` — list other live top-level pi sessions in the same `hc` core, with session id, name and cwd.
 - `message_peer` — send a task-relevant text to one of those peers by session id or unique name.
+- `whoami` — report your own id, label, depth and how others address you.
 - `await_owner` — child only: ask the owner for required input, then end the turn.
 - `notify_owner` — child only: send the owner material information without blocking.
 - `attach_handoff` — child only: select result refs for the final handoff.

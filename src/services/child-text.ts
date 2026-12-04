@@ -77,18 +77,26 @@ const HEADINGS: Record<OwnerToChildRecord["kind"], string> = {
   reply: "reply",
 };
 
+/** The startup line telling a child who it is; `depth` is added when the caller knows it. */
+function selfLine(label: string, depth: number | undefined): string {
+  const where = depth === undefined ? "" : ` at depth ${depth}`;
+  return `You are agent "${label}"${where}; your owner addresses you as "${label}".`;
+}
+
 /**
  * The exact text a child injects for an owner record (amendments R14, FM-04): the shared sender
  * envelope with its notice that this is not user approval, around the record text and a one-line
  * list of its attachments. The body is neutralized by the envelope, so a hostile text cannot close
  * it or claim the user's authority outside it.
  */
-export function injectedText(record: OwnerToChildRecord): string {
+export function injectedText(record: OwnerToChildRecord, depth?: number): string {
   const lines = summarizeAttachments(record.attachments);
+  const text =
+    record.kind === "request" ? `${selfLine(record.label, depth)}\n\n${record.text}` : record.text;
   const body =
     lines.length === 0
-      ? record.text
-      : `${record.text}\n\nAttachments (read with read_evidence):\n${lines.map((l) => `- ${l}`).join("\n")}`;
+      ? text
+      : `${text}\n\nAttachments (read with read_evidence):\n${lines.map((l) => `- ${l}`).join("\n")}`;
   return envelope({ from: { role: "owner" }, kind: HEADINGS[record.kind], body });
 }
 

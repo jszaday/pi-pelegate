@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   assertJsonRoundTrip,
   gateInput,
+  identity,
   makeToolContext,
   ownerScope,
   registerOne,
@@ -80,4 +81,21 @@ test("list_peers: the tool's AbortSignal reaches the service", async () => {
   const controller = new AbortController();
   await registerOne(listPeers, { ctx: h.ctx }).run({}, controller.signal);
   assert.equal(h.stubs.peers.callsOf("list")[0]![0], controller.signal);
+});
+
+test("list_peers: states the caller's own peer id and marks an entry that is the caller", async () => {
+  const h = makeToolContext({ identity: identity({ sessionId: "s-me" }) });
+  h.stubs.peers.setResult("list", {
+    ok: true,
+    value: {
+      peers: [
+        { sessionId: "s-me", name: "me", cwd: "/w/me", terminalId: "t-me" },
+        { sessionId: "s-2", name: "api", cwd: "/w/api", terminalId: "t-2" },
+      ],
+    },
+  });
+  const run = await registerOne(listPeers, { ctx: h.ctx }).run({});
+  assert.match(run.text, /^You are peer s-me; others message you with this id\./);
+  assert.match(run.text, /session s-me \(you\), cwd/);
+  assert.doesNotMatch(run.text, /session s-2 \(you\)/);
 });

@@ -125,6 +125,8 @@ test("each root registers exactly its registries with pi", async (t) => {
     "child below max: owner tools without the peer tools",
   );
   assert.deepEqual([...mid.pi.commands.keys()], commands, "child commands");
+  assert.ok(ownerTools.includes("whoami"), "the owner root registers whoami");
+  assert.ok(mid.pi.tools.has("whoami"), "a delegating child registers whoami");
   assert.equal(leaf.depth, 2);
   assert.deepEqual([...leaf.pi.tools.keys()], childTools, "child at max depth");
   assert.deepEqual(world.failures, []);

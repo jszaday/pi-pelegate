@@ -23,6 +23,9 @@ import {
   withoutAgentAdvice,
   type PeerInboxCollector,
 } from "./peers.ts";
+import type { SelfIdentity } from "../ports/runtime.ts";
+import { makeToolContext } from "../../test/support/stub-services.ts";
+import { describeSelf } from "../tools/whoami.ts";
 import { ENVELOPE_NOTICE } from "./shared/envelope.ts";
 
 const ALICE = "aaaaaaaa-0000-4000-8000-000000000001";
@@ -33,6 +36,7 @@ const TWIN2 = "dddddddd-0000-4000-8000-000000000004";
 type T = { after(fn: () => unknown): void };
 
 interface Session {
+  identity: SelfIdentity;
   svc: PeerServiceImpl;
   notifier: RecordingNotifier;
   terminal?: string;
@@ -117,7 +121,7 @@ function peersWorld(t: T, patch?: Parameters<typeof settingsWith>[0]): PeersWorl
         sessionName: () => name,
       });
       services.push(svc);
-      return { svc, notifier, id, ...(term ? { terminal: term.address } : {}) };
+      return { svc, notifier, id, identity, ...(term ? { terminal: term.address } : {}) };
     },
     poll: () => w.clock.advance(settings.mailbox.watchFallbackPollMs),
   };
@@ -173,6 +177,23 @@ test("two sessions label themselves, list each other and exchange messages", asy
   assert.equal(alice.notifier.delivered.length, 1);
   assert.match(alice.notifier.delivered[0]!.content, /Yes, since Monday\./);
   assert.equal(bob.notifier.delivered.length, 1, "bob's own message is not delivered to bob");
+});
+
+test("the peer id whoami reports is accepted by message_peer from another session", async (t) => {
+  const p = peersWorld(t);
+  const alice = await p.session(ALICE, "alice");
+  const bob = await p.session(BOB, "bob");
+  await alice.svc.start();
+  await bob.svc.start();
+  const self = describeSelf(makeToolContext({ identity: alice.identity }).ctx);
+  const peerId = self.details?.peerId as string;
+  assert.equal(peerId, ALICE);
+  expectOk(await bob.svc.message({ peer: peerId, message: "ping" }));
+  p.poll();
+  assert.equal(alice.notifier.delivered.length, 1);
+  assert.match(alice.notifier.delivered[0]!.content, /ping/);
+  // Negative control: a description of the session (its name's neighbour) is not an address.
+  expectFailure(await bob.svc.message({ peer: "/work/alice", message: "ping" }), "not_found");
 });
 
 test("the delivered text carries the peer:<name> envelope and neutralizes a forged tag", async (t) => {
