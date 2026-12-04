@@ -46,6 +46,8 @@ export type ServiceErrorCode =
   | "startup_timeout"
   /** The caller's AbortSignal fired; any partial launch was rolled back. */
   | "aborted"
+  /** The calling agent is being stopped by its owner (its state carries `stoppingAt`). */
+  | "owner_stopping"
   | "io";
 
 export interface ServiceError {

@@ -85,6 +85,7 @@ export const AgentStateSchema = Type.Object(
         Strict,
       ),
     ),
+    stoppingAt: Type.Optional(Timestamp()),
     updatedAt: Timestamp(),
   },
   Strict,
