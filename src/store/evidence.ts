@@ -55,14 +55,6 @@ const MetaSchema = Type.Object(
 /** Text of a settled result, found by `result:<label>#<n>`; supplied by the mailbox side. */
 export type ResultTextSource = (ref: string) => { text: string; createdAt: number } | undefined;
 
-/** `EvidenceStore.trim`'s plan plus `keepNewerThan` (epoch ms): the cutoff `collect` uses. */
-// Pending: `keepNewerThan` belongs in the plan of `EvidenceStore.trim` in src/ports/store.ts; this type then goes.
-export interface EvidenceTrimPlan {
-  protected: ReadonlySet<string>;
-  settledAt: ReadonlyMap<string, number>;
-  keepNewerThan: number;
-}
-
 export interface FileEvidenceStoreOptions {
   /** Directory holding one subdirectory per snapshot. */
   root: string;
@@ -212,7 +204,7 @@ export class FileEvidenceStore implements EvidenceStore {
 
   async trim(
     maxBytes: number,
-    plan: EvidenceTrimPlan,
+    plan: Parameters<EvidenceStore["trim"]>[1],
   ): Promise<{ removed: string[]; bytes: number }> {
     const removed: string[] = [];
     let names: string[];

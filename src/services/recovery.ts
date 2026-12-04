@@ -349,9 +349,7 @@ export class RecoveryService implements Recovery {
         // mailbox that is not settled or exited (`usage.protected`), nor an unnamed one younger than
         // the retention cutoff (its record may be about to be written).
         const cap = settings.evidence.totalMaxBytes;
-        // `keepNewerThan` is not yet in the port's plan type (see EvidenceTrimPlan), so pass it by variable.
-        const plan = { ...usage, keepNewerThan: cutoff };
-        const trimmed = await evidence.trim(cap, plan);
+        const trimmed = await evidence.trim(cap, { ...usage, keepNewerThan: cutoff });
         report.removedEvidence += trimmed.removed.length;
         // Reported once per condition: again only after the total has fit.
         if (trimmed.bytes > cap) {

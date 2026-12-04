@@ -187,7 +187,8 @@ export interface EvidenceStore {
    * Enforce a total size cap: while the snapshots on disk add up to more than `maxBytes`, remove
    * eligible snapshots, never one in `plan.protected`. Order: snapshots without a `plan.settledAt`
    * entry first (oldest `createdAt` first), then the others by ascending `settledAt` (`createdAt`
-   * breaks ties). Returns the ids removed and the bytes left, which is above `maxBytes` when the
+   * breaks ties). Also never an unreferenced snapshot (no `settledAt` entry) whose `createdAt` is at or
+   * after `plan.keepNewerThan`, since its record may be about to be written. Returns the ids removed and the bytes left, which is above `maxBytes` when the
    * protected snapshots alone exceed it.
    */
   trim(
@@ -195,6 +196,8 @@ export interface EvidenceStore {
     plan: {
       protected: ReadonlySet<string>;
       settledAt: ReadonlyMap<string, number>;
+      /** Epoch ms cutoff, see above. */
+      keepNewerThan: number;
     },
   ): Promise<{ removed: string[]; bytes: number }>;
 }
