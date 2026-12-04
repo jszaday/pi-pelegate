@@ -1,0 +1,551 @@
+// Local peers (design section 6): top-level pi sessions running inside herdr-core on the same
+// machine list each other by hc labels and exchange messages through file inboxes. This is not
+// delegation: peers are independent sessions, nobody owns anybody, and there is no supervision,
+// presence lease or transport (herdsman's peer federation is not ported; ssh peers are deferred).
+//
+// Decisions:
+// - Availability: peers need a top-level session (not a delegated child), `peers.enabled`, and a
+//   trusted HC_TERMINAL_ID (SelfIdentity.terminalId). Otherwise every method returns
+//   `peers_unavailable` naming which condition failed, and `start` does nothing.
+// - `start` labels this session's own terminal `pelegate.peer=<sessionId>`, `pelegate.peer.name`
+//   and `pelegate.peer.cwd`, watches `<dataRoot>/peers/<sessionId>`, and schedules the peer GC
+//   every `mailbox.gcIntervalMs` (once soon after start). A failed label is reported once and
+//   retried at each GC tick, so a core that comes up later still lists this session. `stop`
+//   removes the labels (best effort, never throws) and is idempotent; a `stop` that races a
+//   `start` still removes labels the start set after it (amendment R1).
+// - `list` reads `terminal.list` (live terminals only) and keeps those carrying a non-empty
+//   `pelegate.peer`, excluding this session by session id and by terminal. hc's label filter
+//   matches exact values only, so the presence check is made here.
+// - `message` resolves the peer by exact session id first, then by exact name; a name shared by
+//   several live peers is `invalid_request` listing every candidate. The text limit is checked
+//   before the write (`peers.messageMaxBytes`), and the store enforces it again together with
+//   `peers.recordMaxBytes`.
+// - Delivery is at-least-once with dedupe by record id (amendments A9, R4): a record is marked
+//   processed (side `peer`) only after `Notifier.deliver` returned. A throw keeps it and every later
+//   record queued and retries after `mailbox.deliveryRetryMs`, up to `mailbox.deliveryMaxAttempts`
+//   timed retries, then alerts once; a later inbox change or a restart retries again. Processed ids
+//   persist in the inbox, so a restarted watcher does not deliver a record twice.
+// - Delivered text goes through the shared sender envelope as `peer:<name>` (amendment R14), with
+//   the not-user-approval notice. The name is the sender's own claim, carried in the record; the
+//   inbox is private to this user, so it is not cross-checked against hc labels.
+//   TODO(peer-sender-verify): P3. Verify `fromSessionId` against the sender terminal's
+//   `pelegate.peer` label before delivery if peers ever span users or machines.
+// - A record addressed to another session (`toSessionId`) is not delivered; it is marked
+//   processed and logged, so it cannot block the inbox.
+
+import type { HcBackend, HcLabels, HcTerminal } from "../ports/hc.ts";
+import type { PeerMessageRecord, StoredRecord } from "../ports/records.ts";
+import type { Notifier, OwnerNotice, TimerHandle, Unsubscribe } from "../ports/runtime.ts";
+import type {
+  Outcome,
+  PeerInfo,
+  PeerListing,
+  PeerMessageReceipt,
+  PeerMessageRequest,
+  PeerService,
+} from "../ports/services.ts";
+import type { MailboxId, MailboxStore } from "../ports/store.ts";
+import { peerMessage } from "../kinds/peer-message.ts";
+import type { CommonDeps } from "./shared/deps.ts";
+import { envelope } from "./shared/envelope.ts";
+import { isHcError } from "./shared/hc-errors.ts";
+import { LifecycleGuard } from "./shared/lifecycle-guard.ts";
+import { fail, ok, type Failure } from "./shared/outcome.ts";
+import { traced } from "./shared/trace.ts";
+
+export const LABEL_PEER = "pelegate.peer";
+export const LABEL_PEER_NAME = "pelegate.peer.name";
+export const LABEL_PEER_CWD = "pelegate.peer.cwd";
+
+/** Result of one peer-inbox sweep (store/peer-gc.ts implements the collector). */
+export interface PeerGcReport {
+  removedInboxes: string[];
+  removedMessages: number;
+  issues: string[];
+}
+
+/** The store-side sweep; implemented by FilePeerInboxCollector in store/peer-gc.ts. */
+export interface PeerInboxCollector {
+  collect(input: {
+    liveSessionIds: ReadonlySet<string>;
+    olderThan: number;
+    deadBefore: number;
+  }): PeerGcReport;
+}
+
+export interface PeerServiceDeps extends CommonDeps {
+  hc: Pick<HcBackend, "list" | "label">;
+  store: MailboxStore;
+  notifier: Notifier;
+  collector: PeerInboxCollector;
+  /** This session's display name (pi's session name); defaults to the last segment of the cwd. */
+  sessionName?: () => string | undefined;
+}
+
+const HC_UNREACHABLE = new Set(["connect", "incompatible", "guard", "path_too_long", "closed"]);
+const CONTROL = /\p{Cc}+/gu;
+const encoder = new TextEncoder();
+const errorText = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
+
+/** One started run; a restart builds a new one, so stale callbacks stay dead (R1). */
+class Run {
+  readonly guard: LifecycleGuard;
+  labelled = false;
+  labelProblem?: string;
+  gcRunning = false;
+  attempts = new Map<string, number>();
+  /** Records delivered whose processed mark could not be saved yet. */
+  unmarked = new Set<string>();
+  problem?: string;
+  retry?: TimerHandle;
+  unwatch?: Unsubscribe;
+  constructor(guard: LifecycleGuard) {
+    this.guard = guard;
+  }
+}
+
+export class PeerServiceImpl implements PeerService {
+  readonly #d: PeerServiceDeps;
+  #run?: Run;
+
+  constructor(deps: PeerServiceDeps) {
+    this.#d = deps;
+  }
+
+  // -- lifecycle -----------------------------------------------------------------------------
+
+  async start(signal?: AbortSignal): Promise<void> {
+    if (this.#run || signal?.aborted || this.#unavailable()) return;
+    const { clock, logger, store, settings, identity } = this.#d;
+    const run = new Run(new LifecycleGuard("peers", clock, logger));
+    this.#run = run;
+    const inbox = store.peerInbox(identity.sessionId);
+    run.unwatch = store.watch(
+      inbox,
+      run.guard.callback(() => this.#drain(run)),
+    );
+    run.guard.own(() => run.unwatch?.());
+    run.guard.setInterval(() => this.#sweep(run), settings.mailbox.gcIntervalMs);
+    run.guard.setTimeout(() => this.#sweep(run), 0);
+    await this.#label(run);
+    this.#drain(run);
+  }
+
+  async stop(): Promise<void> {
+    const run = this.#run;
+    if (!run) return;
+    this.#run = undefined;
+    run.guard.dispose();
+    if (!run.labelled) return;
+    run.labelled = false;
+    await this.#unlabel();
+  }
+
+  // -- list ----------------------------------------------------------------------------------
+
+  list(signal?: AbortSignal): Promise<Outcome<PeerListing>> {
+    return traced(this.#d, "peers", "list", async () => {
+      const unavailable = this.#unavailable();
+      if (unavailable) return unavailable;
+      const peers = await this.#livePeers(signal);
+      return peers.ok ? ok({ peers: peers.value.others }) : peers;
+    });
+  }
+
+  // -- message -------------------------------------------------------------------------------
+
+  message(request: PeerMessageRequest, signal?: AbortSignal): Promise<Outcome<PeerMessageReceipt>> {
+    return traced(this.#d, "peers", "message", async () => {
+      const unavailable = this.#unavailable();
+      if (unavailable) return unavailable;
+      const { identity, settings, store, ids, clock } = this.#d;
+      const target = request.peer.trim();
+      if (target === "")
+        return fail(
+          "invalid_request",
+          "The `peer` parameter is empty.",
+          "Call list_peers and pass a peer's session id or name.",
+        );
+      if (request.message.trim() === "")
+        return fail(
+          "invalid_request",
+          "The message is empty.",
+          "Call message_peer again with the text the peer needs.",
+        );
+      const size = encoder.encode(request.message).length;
+      const limit = settings.peers.messageMaxBytes;
+      if (size > limit)
+        return fail(
+          "too_large",
+          `The message is ${size} bytes, over the peers.messageMaxBytes limit of ${limit}.`,
+          "Shorten the message, or put the details in a file the peer can read and send its path.",
+          { limit, actual: size },
+        );
+      if (target === identity.sessionId)
+        return fail(
+          "invalid_request",
+          `"${target}" is this session; a session cannot message itself.`,
+          "Call list_peers and choose another session.",
+        );
+
+      const peers = await this.#livePeers(signal);
+      if (!peers.ok) return peers;
+      const resolved = resolvePeer(peers.value.others, target);
+      if (!resolved.ok) return resolved;
+      const peer = resolved.value;
+
+      const record: PeerMessageRecord = {
+        version: 1,
+        id: ids.uuid(),
+        runId: identity.sessionId,
+        ownerSessionId: identity.sessionId,
+        scopeId: identity.scopeId,
+        label: this.#name(),
+        ...(identity.terminalId !== undefined ? { terminalId: identity.terminalId } : {}),
+        createdAt: clock.now(),
+        kind: "peerMessage",
+        fromSessionId: identity.sessionId,
+        fromName: this.#name(),
+        fromCwd: identity.cwd,
+        toSessionId: peer.sessionId,
+        text: request.message,
+      };
+      let inbox: MailboxId;
+      try {
+        inbox = store.peerInbox(peer.sessionId);
+        store.append(inbox, peerMessage.name, record);
+      } catch (error) {
+        const code = (error as { code?: unknown }).code;
+        if (code === "RECORD_TOO_LARGE")
+          return fail(
+            "too_large",
+            errorText(error),
+            "Shorten the message, or put the details in a file the peer can read and send its path.",
+          );
+        return fail(
+          "io",
+          `Writing the message to peer "${peer.name}" (session ${peer.sessionId}) failed: ${errorText(error)}`,
+          "Fix the problem named above (permissions or disk space under the pelegate data directory), then send again.",
+        );
+      }
+      return ok({ peer, recordId: record.id });
+    });
+  }
+
+  // -- GC ------------------------------------------------------------------------------------
+
+  /**
+   * One peer-inbox sweep: lists live labelled terminals, then removes processed messages older
+   * than `mailbox.retentionMs` and inboxes of sessions that are gone. Unavailable outside hc.
+   */
+  async collectGarbage(signal?: AbortSignal): Promise<Outcome<PeerGcReport>> {
+    return traced(this.#d, "peers", "gc", async () => {
+      const unavailable = this.#unavailable();
+      if (unavailable) return unavailable;
+      const peers = await this.#livePeers(signal);
+      if (!peers.ok) return peers;
+      const { clock, settings, identity, collector } = this.#d;
+      const live = new Set(peers.value.all.map((p) => p.sessionId));
+      live.add(identity.sessionId);
+      const now = clock.now();
+      return ok(
+        collector.collect({
+          liveSessionIds: live,
+          olderThan: now - settings.mailbox.retentionMs,
+          deadBefore: now - settings.peers.deadInboxGraceMs,
+        }),
+      );
+    });
+  }
+
+  async #sweep(run: Run): Promise<void> {
+    if (run.guard.disposed || run.gcRunning) return;
+    run.gcRunning = true;
+    try {
+      if (!run.labelled) await this.#label(run);
+      if (run.guard.disposed) return;
+      const outcome = await this.collectGarbage(run.guard.signal);
+      if (run.guard.disposed) return;
+      if (!outcome.ok) {
+        this.#d.logger.warn("peer cleanup skipped; it is retried at the next interval", {
+          code: outcome.error.code,
+          message: outcome.error.message,
+        });
+        return;
+      }
+      for (const issue of outcome.value.issues) this.#d.notifier.alert(issue, "warning");
+    } finally {
+      run.gcRunning = false;
+    }
+  }
+
+  // -- labels --------------------------------------------------------------------------------
+
+  async #label(run: Run): Promise<void> {
+    const { hc, identity, notifier, logger } = this.#d;
+    const terminal = identity.terminalId!;
+    const labels: HcLabels = {
+      [LABEL_PEER]: identity.sessionId,
+      [LABEL_PEER_NAME]: this.#name(),
+      [LABEL_PEER_CWD]: identity.cwd,
+    };
+    try {
+      await hc.label(terminal, labels, run.guard.signal);
+    } catch (error) {
+      if (run.guard.disposed) return;
+      const message = errorText(error);
+      logger.warn("peers: could not label this terminal", { terminal, error: message });
+      if (run.labelProblem !== message) {
+        run.labelProblem = message;
+        notifier.alert(
+          `pelegate could not label terminal ${terminal} as a peer (${message}), so other sessions cannot list this one. Start or reconnect herdr-core (hc server start); pelegate retries every mailbox.gcIntervalMs.`,
+          "warning",
+        );
+      }
+      return;
+    }
+    run.labelProblem = undefined;
+    if (run.guard.disposed) {
+      // stop() ran while the label call was in flight: undo what it just set.
+      await this.#unlabel();
+      return;
+    }
+    run.labelled = true;
+  }
+
+  async #unlabel(): Promise<void> {
+    const { hc, identity, logger } = this.#d;
+    const terminal = identity.terminalId;
+    if (terminal === undefined) return;
+    try {
+      await hc.label(terminal, { [LABEL_PEER]: "", [LABEL_PEER_NAME]: "", [LABEL_PEER_CWD]: "" });
+    } catch (error) {
+      // The terminal or the core may already be gone; a stale label on a finished terminal is
+      // ignored by list (live terminals only).
+      logger.warn("peers: could not remove this terminal's peer labels", {
+        terminal,
+        error: errorText(error),
+      });
+    }
+  }
+
+  // -- delivery ------------------------------------------------------------------------------
+
+  #drain(run: Run): void {
+    if (run.guard.disposed) return;
+    const { store, identity, notifier, logger, settings } = this.#d;
+    const inbox = store.peerInbox(identity.sessionId);
+    for (const id of run.unmarked) this.#mark(run, inbox, id);
+    let records: StoredRecord<"peerMessage">[];
+    try {
+      records = store.list(inbox, [peerMessage.name]);
+    } catch (error) {
+      this.#problem(
+        run,
+        `pelegate cannot read this session's peer inbox ${inbox}: ${errorText(error)} Delete the file it names; delivery resumes on the next inbox change.`,
+      );
+      return;
+    }
+    run.problem = undefined;
+    for (const { record } of records) {
+      if (run.guard.disposed) return;
+      if (run.unmarked.has(record.id) || store.isProcessed(inbox, "peer", record.id)) continue;
+      if (record.toSessionId !== identity.sessionId) {
+        logger.warn("peers: dropped a message addressed to another session", {
+          id: record.id,
+          to: record.toSessionId,
+        });
+        this.#mark(run, inbox, record.id);
+        continue;
+      }
+      const notice = formatPeerNotice(record, peerMessage.delivery.wake);
+      try {
+        notifier.deliver(notice);
+      } catch (error) {
+        const attempts = (run.attempts.get(record.id) ?? 0) + 1;
+        run.attempts.set(record.id, attempts);
+        logger.warn("peers: notifier rejected a peer message", {
+          id: record.id,
+          attempts,
+          error: errorText(error),
+        });
+        const { deliveryMaxAttempts, deliveryRetryMs } = settings.mailbox;
+        if (attempts < deliveryMaxAttempts) this.#scheduleRetry(run, deliveryRetryMs);
+        else if (attempts === deliveryMaxAttempts)
+          notifier.alert(
+            `pelegate could not deliver a message from peer "${record.fromName}" after ${attempts} tries: ${errorText(error)} It stays in the inbox and is tried again on the next inbox change or when pi restarts.`,
+            "error",
+          );
+        return;
+      }
+      run.attempts.delete(record.id);
+      this.#mark(run, inbox, record.id);
+    }
+  }
+
+  #mark(run: Run, inbox: MailboxId, id: string): void {
+    try {
+      this.#d.store.markProcessed(inbox, "peer", id);
+      run.unmarked.delete(id);
+    } catch (error) {
+      run.unmarked.add(id);
+      this.#d.logger.error("peers: could not save the processed mark", {
+        id,
+        error: errorText(error),
+      });
+      this.#scheduleRetry(run, this.#d.settings.mailbox.deliveryRetryMs);
+    }
+  }
+
+  #scheduleRetry(run: Run, delayMs: number): void {
+    if (run.retry) return;
+    run.retry = run.guard.setTimeout(() => {
+      run.retry = undefined;
+      this.#drain(run);
+    }, delayMs);
+  }
+
+  #problem(run: Run, message: string): void {
+    if (run.problem === message) return;
+    run.problem = message;
+    this.#d.logger.error("peers: unreadable inbox", { message });
+    this.#d.notifier.alert(message, "error");
+  }
+
+  // -- helpers -------------------------------------------------------------------------------
+
+  /** Why peers cannot work in this session, or undefined when they can. */
+  #unavailable(): Failure | undefined {
+    const { settings, identity } = this.#d;
+    if (!settings.peers.enabled)
+      return fail(
+        "peers_unavailable",
+        "Peers are turned off by the peers.enabled setting.",
+        "Ask the user to set pelegate.peers.enabled to true in settings and run /reload.",
+      );
+    if (identity.role === "child")
+      return fail(
+        "peers_unavailable",
+        "Peers are for top-level sessions; this session is a delegated agent.",
+        "Use notify_owner or await_owner to reach your owner instead.",
+      );
+    if (identity.terminalId === undefined)
+      return fail(
+        "peers_unavailable",
+        "This session is not running inside a herdr-core terminal (no trusted HC_TERMINAL_ID), so it cannot list or message peers.",
+        "Ask the user to start pi inside an hc terminal to use peers; delegation still works without it.",
+      );
+    return undefined;
+  }
+
+  async #livePeers(
+    signal: AbortSignal | undefined,
+  ): Promise<Outcome<{ all: PeerInfo[]; others: PeerInfo[] }>> {
+    let terminals: HcTerminal[];
+    try {
+      terminals = (await this.#d.hc.list({}, signal)).terminals;
+    } catch (error) {
+      if (!isHcError(error)) throw error;
+      if (error.kind === "aborted")
+        return fail("aborted", "Listing peers was cancelled.", "Call the tool again if needed.");
+      const hint = error.hint ? ` (hc hint: ${error.hint})` : "";
+      const message = `hc terminal.list failed (${error.kind}): ${error.message}${hint}`;
+      return HC_UNREACHABLE.has(error.kind)
+        ? fail(
+            "hc_unavailable",
+            message,
+            "Start the core with `hc server start` (or fix hc.socketPath), then retry.",
+          )
+        : fail(
+            "io",
+            message,
+            "Check the core with `hc server status`, then retry; if it persists, restart the core.",
+          );
+    }
+    const { identity } = this.#d;
+    const all = terminals.flatMap((t) => {
+      const info = peerInfo(t);
+      return info ? [info] : [];
+    });
+    const others = all.filter(
+      (p) => p.sessionId !== identity.sessionId && p.terminalId !== identity.terminalId,
+    );
+    return ok({ all, others });
+  }
+
+  #name(): string {
+    const { identity, sessionName } = this.#d;
+    const clean = (value: string | undefined) => (value ?? "").replace(CONTROL, " ").trim();
+    const named = clean(sessionName?.());
+    if (named !== "") return named;
+    const segment = clean(
+      identity.cwd
+        .split(/[\\/]/)
+        .filter((part) => part !== "")
+        .pop(),
+    );
+    return segment !== "" ? segment : identity.sessionId;
+  }
+}
+
+/** A live terminal's peer identity, or undefined when it does not carry `pelegate.peer`. */
+export function peerInfo(terminal: HcTerminal): PeerInfo | undefined {
+  if (terminal.state !== "live") return undefined;
+  const sessionId = terminal.labels[LABEL_PEER];
+  if (!sessionId) return undefined;
+  return {
+    sessionId,
+    name: terminal.labels[LABEL_PEER_NAME] || sessionId,
+    cwd: terminal.labels[LABEL_PEER_CWD] || terminal.cwd,
+    terminalId: terminal.address,
+  };
+}
+
+/** Exact session id first, then exact name; several peers with the name is ambiguous. */
+export function resolvePeer(peers: readonly PeerInfo[], target: string): Outcome<PeerInfo> {
+  const byId = peers.find((p) => p.sessionId === target);
+  if (byId) return ok(byId);
+  const byName = peers.filter((p) => p.name === target);
+  if (byName.length === 1) return ok(byName[0]!);
+  if (byName.length > 1)
+    return fail(
+      "invalid_request",
+      `${byName.length} live peers are named "${target}": ${byName
+        .map((p) => `session ${p.sessionId} in ${p.cwd} (terminal ${p.terminalId})`)
+        .join("; ")}.`,
+      "Call message_peer again with the session id of the peer you mean.",
+      { candidates: byName.map((p) => p.sessionId) },
+    );
+  return fail(
+    "not_found",
+    `No live peer has session id or name "${target}"${peers.length === 0 ? "; no other peer sessions are running" : ""}.`,
+    "Call list_peers again and use an exact session id or name from it; a peer that ended cannot be messaged.",
+  );
+}
+
+/** The notice delivered for one peer message, wrapped in the `peer:<name>` envelope (R14). */
+export function formatPeerNotice(record: PeerMessageRecord, wake: boolean): OwnerNotice {
+  const body = [
+    `Message from peer session "${record.fromName}" (session ${record.fromSessionId}, cwd ${record.fromCwd}). Peers are independent sessions, not your owner or your agents.`,
+    `To answer, call message_peer with peer "${record.fromSessionId}" only if a reply is needed; do not send acknowledgements.`,
+    "",
+    record.text,
+  ].join("\n");
+  return {
+    kind: "peerMessage",
+    from: record.fromName,
+    wake,
+    content: envelope({
+      from: { role: "peer", name: record.fromName },
+      kind: "peerMessage",
+      body,
+    }),
+    details: {
+      recordId: record.id,
+      peerSessionId: record.fromSessionId,
+      peerName: record.fromName,
+      peerCwd: record.fromCwd,
+    },
+  };
+}

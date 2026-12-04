@@ -1,0 +1,188 @@
+// Peer-inbox retention (amendments M5, R3, R18). `MailboxStore.collect` covers agent mailboxes only;
+// this sweeps `<dataRoot>/peers`: it deletes processed peer messages older than the cutoff from the
+// inboxes of live peers, and removes whole inboxes of sessions with no live labelled terminal once
+// nothing was written to them for `peers.deadInboxGraceMs`.
+//
+// Decisions:
+// - Liveness comes from the caller (PeerService lists hc), because store/ may not talk to hc. The
+//   caller always includes its own session id, so a session never removes its own inbox.
+// - Confinement: the peers root must resolve (realpath) inside the data root's realpath and must
+//   not itself be a symlink; otherwise nothing is touched and the sweep reports why. Every entry is
+//   checked with lstat: a symlink is refused and reported, never followed or removed (the user
+//   decides), and an entry whose realpath leaves the peers root is refused.
+// - Removal goes through `MailboxStore.remove`/`delete`, which re-check that the path sits directly
+//   under the peers root and is not a link, so the check is made twice, right before acting.
+// - The dead-inbox grace uses the newest mtime of the inbox and its record directory, so a message
+//   written to a peer that is still starting (not yet labelled) is not removed under it.
+
+import { lstatSync, readdirSync, realpathSync } from "node:fs";
+import { join, relative, isAbsolute } from "node:path";
+import { peerMessage } from "../kinds/peer-message.ts";
+import type { MailboxStore } from "../ports/store.ts";
+import type { Settings } from "../settings/schema.ts";
+import { isNotFound } from "./paths.ts";
+
+export interface PeerGcInput {
+  /** Session ids with a live terminal carrying `pelegate.peer`, plus the caller's own. */
+  liveSessionIds: ReadonlySet<string>;
+  /** Processed messages created before this epoch-ms time are deleted (`mailbox.retentionMs`). */
+  olderThan: number;
+  /** Inboxes of dead sessions last written before this epoch-ms time are removed. */
+  deadBefore: number;
+}
+
+export interface PeerGcReport {
+  /** Session ids whose inbox was removed. */
+  removedInboxes: string[];
+  removedMessages: number;
+  /** Cause-and-action messages, capped at `mailbox.issueLimit`. */
+  issues: string[];
+}
+
+export interface FilePeerInboxCollectorOptions {
+  /** `<dataRoot>/peers`, the same path the store was built with. */
+  peersRoot: string;
+  /** `<agentDir>/pelegate`; nothing outside its realpath is ever touched. */
+  dataRoot: string;
+  store: MailboxStore;
+  settings: () => Settings;
+}
+
+const describe = (error: unknown): string =>
+  (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").trim();
+
+const inside = (root: string, path: string): boolean => {
+  const rel = relative(root, path);
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+};
+
+export class FilePeerInboxCollector {
+  readonly #o: FilePeerInboxCollectorOptions;
+
+  constructor(options: FilePeerInboxCollectorOptions) {
+    this.#o = options;
+  }
+
+  collect(input: PeerGcInput): PeerGcReport {
+    const report: PeerGcReport = { removedInboxes: [], removedMessages: 0, issues: [] };
+    const issueLimit = this.#o.settings().mailbox.issueLimit;
+    const issue = (message: string) => {
+      if (report.issues.length < issueLimit) report.issues.push(message);
+    };
+    const root = this.#confinedRoot(issue);
+    if (root === undefined) return report;
+
+    let names: string[];
+    try {
+      names = readdirSync(root);
+    } catch (error) {
+      if (!isNotFound(error))
+        issue(`Peer inbox root ${root} is unreadable (${describe(error)}); fix its permissions.`);
+      return report;
+    }
+    for (const name of names) {
+      const path = join(root, name);
+      try {
+        const info = lstatSync(path);
+        if (info.isSymbolicLink()) {
+          issue(
+            `${path} is a symbolic link in the peer inbox root, so cleanup refused to touch it; check where it points and delete the link by hand.`,
+          );
+          continue;
+        }
+        // Temporary files and other debris are the store's sweep, not ours.
+        if (!info.isDirectory()) continue;
+        if (realpathSync(path) !== path) {
+          issue(
+            `${path} resolves outside the peer inbox root ${root}, so cleanup refused to touch it; remove it by hand after checking it.`,
+          );
+          continue;
+        }
+        if (input.liveSessionIds.has(name)) this.#trimLive(name, input.olderThan, report, issue);
+        else this.#removeDead(name, path, input.deadBefore, report);
+      } catch (error) {
+        if (!isNotFound(error))
+          issue(
+            `Cleaning peer inbox ${path} failed (${describe(error)}); fix or remove the inbox by hand.`,
+          );
+      }
+    }
+    return report;
+  }
+
+  /** The peers root's realpath, or undefined (with an issue) when it is not safely confined. */
+  #confinedRoot(issue: (message: string) => void): string | undefined {
+    let rootInfo;
+    try {
+      rootInfo = lstatSync(this.#o.peersRoot);
+    } catch (error) {
+      if (isNotFound(error)) return undefined;
+      issue(
+        `Peer inbox root ${this.#o.peersRoot} is unreadable (${describe(error)}); fix its permissions.`,
+      );
+      return undefined;
+    }
+    let root: string;
+    let data: string;
+    try {
+      root = realpathSync(this.#o.peersRoot);
+      data = realpathSync(this.#o.dataRoot);
+    } catch (error) {
+      issue(
+        `Peer inbox root ${this.#o.peersRoot} could not be resolved (${describe(error)}); fix the pelegate data directory.`,
+      );
+      return undefined;
+    }
+    if (rootInfo.isSymbolicLink() || !inside(data, root)) {
+      issue(
+        `Peer inbox root ${this.#o.peersRoot} resolves to ${root}, which is a link or lies outside the pelegate data directory ${data}, so peer cleanup did nothing; replace it with a plain directory.`,
+      );
+      return undefined;
+    }
+    return root;
+  }
+
+  #trimLive(
+    sessionId: string,
+    olderThan: number,
+    report: PeerGcReport,
+    issue: (message: string) => void,
+  ): void {
+    const { store } = this.#o;
+    const inbox = store.peerInbox(sessionId);
+    let records;
+    try {
+      records = store.list(inbox, [peerMessage.name]);
+    } catch (error) {
+      issue(
+        `Peer inbox ${inbox} has an unreadable message (${describe(error)}); delete that file to let cleanup continue.`,
+      );
+      return;
+    }
+    for (const { record } of records) {
+      if (record.createdAt >= olderThan) continue;
+      if (!store.isProcessed(inbox, "peer", record.id)) continue;
+      store.delete(inbox, peerMessage.name, record.id);
+      report.removedMessages += 1;
+    }
+  }
+
+  #removeDead(sessionId: string, path: string, deadBefore: number, report: PeerGcReport): void {
+    if (newestMtime([path, join(path, peerMessage.storage.directory)]) >= deadBefore) return;
+    this.#o.store.remove(this.#o.store.peerInbox(sessionId));
+    report.removedInboxes.push(sessionId);
+  }
+}
+
+/** Newest mtime (epoch ms) of the existing paths, read without following links. */
+function newestMtime(paths: readonly string[]): number {
+  let newest = 0;
+  for (const path of paths) {
+    try {
+      newest = Math.max(newest, lstatSync(path).mtimeMs);
+    } catch (error) {
+      if (!isNotFound(error)) throw error;
+    }
+  }
+  return newest;
+}

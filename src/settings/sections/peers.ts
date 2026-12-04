@@ -1,4 +1,4 @@
-import { bool, bytes, section } from "../fields.ts";
+import { bool, bytes, ms, section } from "../fields.ts";
 
 export const peersSection = section({
   enabled: bool({
@@ -24,5 +24,12 @@ export const peersSection = section({
     minimum: 1024,
     maximum: 1048576,
     description: "Largest peer record file.",
+  }),
+  deadInboxGraceMs: ms({
+    default: 600000,
+    minimum: 60000,
+    maximum: 31536000000,
+    description:
+      "How long the inbox of a session with no live labelled terminal is kept after its last write before cleanup removes it. Covers a peer that is starting up or was briefly unlabelled.",
   }),
 });
