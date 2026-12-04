@@ -2,5 +2,7 @@
 // (amendment A6).
 
 import type { CommandDef } from "../ports/tool.ts";
+import { pelegateCommand } from "./pelegate.ts";
+import { pelegateSettingsCommand } from "./pelegate-settings.ts";
 
-export const COMMANDS: readonly CommandDef[] = [];
+export const COMMANDS: readonly CommandDef[] = [pelegateCommand, pelegateSettingsCommand];

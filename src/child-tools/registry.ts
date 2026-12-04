@@ -3,5 +3,12 @@
 
 import type { TSchema } from "typebox";
 import type { ChildToolContext, ToolDef } from "../ports/tool.ts";
+import { attachHandoff } from "./attach-handoff.ts";
+import { awaitOwner } from "./await-owner.ts";
+import { notifyOwner } from "./notify-owner.ts";
 
-export const CHILD_TOOLS: readonly ToolDef<TSchema, ChildToolContext>[] = [];
+export const CHILD_TOOLS: readonly ToolDef<TSchema, ChildToolContext>[] = [
+  awaitOwner,
+  notifyOwner,
+  attachHandoff,
+];
