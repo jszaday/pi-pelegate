@@ -37,7 +37,7 @@ test("stop inside a running stop (second stop starts while the first is killing)
   });
   const outer = expectOk(await l.world.drive(l.world.owner.delegation.stop("scout")));
   const nested = expectOk(await inner!);
-  assert.deepEqual([...outer.removed, ...nested.removed].length <= 1, true, "at most one removal");
+  assert.equal([...outer.removed, ...nested.removed].length, 1, "exactly one removal");
   assert.equal(lifecycle(l), "exited");
   const live = await l.world.liveTerminals();
   assert.deepEqual(live, [], "nothing left running");
@@ -60,7 +60,7 @@ test("steer+stop in one tick: the steer is written once, never duplicated, and t
     "one record, the one the receipt names",
   );
   await l.world.flush(6);
-  assert.ok(injected(l, "late direction") <= 1, "never injected twice");
+  assert.equal(injected(l, "late direction"), 1, "injected exactly once");
   assert.equal(lifecycle(l), "exited");
 });
 
@@ -81,7 +81,7 @@ test("stop+steer in one tick (stop first) behaves the same as steer first", asyn
   assert.equal(lifecycle(l), "exited");
 });
 
-test("steer in the middle of a stop (between interrupt and kill) is accepted once and the stop still completes", async (t) => {
+test("steer in the middle of a stop (between interrupt and kill) is recorded once, never injected twice, and the stop still completes", async (t) => {
   const l = await launchedScout(t);
   let receipt: string | undefined;
   beforeHc(l.world.w.hc, "kill", async () => {
@@ -97,7 +97,10 @@ test("steer in the middle of a stop (between interrupt and kill) is accepted onc
     [receipt],
   );
   await l.world.flush(6);
-  assert.ok(injected(l, "mid-stop note") <= 1);
+  assert.ok(
+    injected(l, "mid-stop note") <= 1,
+    "never injected twice (the killed child may never see it)",
+  );
   assert.equal(lifecycle(l), "exited");
 });
 
@@ -133,31 +136,39 @@ test("steer and interrupt after a completed stop fail with not_live and name res
   assert.equal(JSON.stringify(l.world.w.store.readState(l.child.mailbox)), before);
 });
 
-for (const point of ["kill", "rm"] as const) {
-  test(`interrupt landing just before hc ${point} inside a stop: one record, ok receipt, stop completes`, async (t) => {
-    const l = await launchedScout(t);
-    let outcome: Awaited<ReturnType<typeof l.world.owner.messaging.interrupt>> | undefined;
-    beforeHc(l.world.w.hc, point, async () => {
-      outcome = await l.world.owner.messaging.interrupt({ agent: "scout", message: "redirect" });
-    });
-    expectOk(await l.world.drive(l.world.owner.delegation.stop("scout")));
-    // Either the agent still counted as live (one record, an ok receipt) or the stop had already
-    // marked it exited (a clear not_live error and nothing written): never a record without a receipt.
-    const seen = outcome!;
-    if (seen.ok) {
-      assert.deepEqual(
-        records(l, "interrupt").map((r) => r.record.id),
-        [seen.value.recordId],
-      );
-    } else {
-      const err = expectFailure(seen, "not_live");
-      assert.match(err.action, /resume_agent/);
-      assert.equal(records(l, "interrupt").length, 0);
-    }
-    assert.equal(lifecycle(l), "exited");
-    assert.deepEqual(l.world.w.logger.at("error"), []);
+type InterruptOutcome = Awaited<ReturnType<Launched["world"]["owner"]["messaging"]["interrupt"]>>;
+
+async function interruptDuringStop(l: Launched, point: "kill" | "rm"): Promise<InterruptOutcome> {
+  let outcome: InterruptOutcome | undefined;
+  beforeHc(l.world.w.hc, point, async () => {
+    outcome = await l.world.owner.messaging.interrupt({ agent: "scout", message: "redirect" });
   });
+  expectOk(await l.world.drive(l.world.owner.delegation.stop("scout")));
+  assert.ok(outcome, `the hook before hc ${point} ran`);
+  return outcome;
 }
+
+test("interrupt landing just before hc kill inside a stop: the agent still counts as live, one record, ok receipt, stop completes", async (t) => {
+  const l = await launchedScout(t);
+  const seen = await interruptDuringStop(l, "kill");
+  const receipt = expectOk(seen);
+  assert.deepEqual(
+    records(l, "interrupt").map((r) => r.record.id),
+    [receipt.recordId],
+  );
+  assert.equal(lifecycle(l), "exited");
+  assert.deepEqual(l.world.w.logger.at("error"), []);
+});
+
+test("interrupt landing just before hc rm inside a stop: the stop already marked it exited, so not_live naming resume_agent, nothing written", async (t) => {
+  const l = await launchedScout(t);
+  const seen = await interruptDuringStop(l, "rm");
+  const err = expectFailure(seen, "not_live");
+  assert.match(err.action, /resume_agent/);
+  assert.equal(records(l, "interrupt").length, 0);
+  assert.equal(lifecycle(l), "exited");
+  assert.deepEqual(l.world.w.logger.at("error"), []);
+});
 
 test("interrupt racing the child's own exit (terminal finished, owner not yet settled): record written, no key sent, ok receipt", async (t) => {
   const l = await launchedScout(t);

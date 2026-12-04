@@ -149,6 +149,27 @@ export class Core {
   }
 }
 
+/**
+ * Records every `data` chunk any socket in this process emits, as a string, until `stop` is called.
+ * Lets a test assert that a reply really arrived in separate reads (the kernel may coalesce two
+ * back-to-back writes into one) instead of assuming it.
+ */
+export function spyDataChunks(): { chunks: string[]; stop(): void } {
+  const chunks: string[] = [];
+  const proto = net.Socket.prototype;
+  const real = proto.emit;
+  proto.emit = function (this: net.Socket, event: string | symbol, ...args: unknown[]) {
+    if (event === "data") chunks.push(String(args[0]));
+    return real.apply(this, [event, ...args] as Parameters<typeof real>);
+  } as typeof proto.emit;
+  return {
+    chunks,
+    stop: () => {
+      proto.emit = real;
+    },
+  };
+}
+
 /** Collect a subscription's items. */
 export function collect(client: HcBackend, filter = {}) {
   const items: HcStreamItem[] = [];

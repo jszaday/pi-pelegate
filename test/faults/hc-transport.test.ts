@@ -20,6 +20,7 @@ import {
   kindOf,
   serverRig,
   snapshotResult,
+  spyDataChunks,
   staleSocketFile,
   tempDir,
   waitBackoff,
@@ -280,17 +281,30 @@ test("a reply cut off mid-frame by a closing core fails the pending call as clos
 
 test("a reply split across socket writes is reassembled (control for the truncation test)", async () => {
   const r = await serverRig();
+  const spy = spyDataChunks();
   try {
+    let first = "";
+    let second = "";
     r.server.on("server.status", (_p, seen) => {
       const id = r.server.seen.filter((s) => s.peer === seen.peer).length;
       const whole = `${JSON.stringify({ jsonrpc: "2.0", id, result: { pid: 9 } })}\n`;
       const cut = Math.floor(whole.length / 2);
-      r.server.raw(seen.peer, whole.slice(0, cut));
-      setImmediate(() => setImmediate(() => r.server.raw(seen.peer, whole.slice(cut))));
+      first = whole.slice(0, cut);
+      second = whole.slice(cut);
+      r.server.raw(seen.peer, first);
+      // Send the second half only after the first half was read on its own, so the split is real.
+      void until(() => spy.chunks.includes(first), "first half read alone").then(() =>
+        r.server.raw(seen.peer, second),
+      );
       return NO_REPLY;
     });
     assert.equal(((await r.client.serverStatus()) as { pid: number }).pid, 9);
+    assert.ok(
+      spy.chunks.includes(first) && spy.chunks.includes(second),
+      `the reply arrived as two reads: ${JSON.stringify(spy.chunks)}`,
+    );
   } finally {
+    spy.stop();
     await r.done();
   }
 });
