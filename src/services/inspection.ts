@@ -11,6 +11,7 @@
 //   delegate to; mailbox problems and an unreachable hc are warnings, not failures.
 // - Evidence refs are resolved by the evidence store, which also serves `result:<label>#<n>`.
 
+import { parseResultRef } from "../kinds/result-ref.ts";
 import type { HcBackend } from "../ports/hc.ts";
 import type { DefinitionCatalog, DefinitionSummary } from "../ports/definitions.ts";
 import type { EvidencePage, EvidenceStore, MailboxStore, SessionReader } from "../ports/store.ts";
@@ -38,7 +39,7 @@ import { tailBytes } from "./screen-excerpt.ts";
  */
 export interface InspectionDeps extends CommonDeps {
   hc: HcBackend;
-  store: Pick<MailboxStore, "scan">;
+  store: Pick<MailboxStore, "scan" | "list">;
   evidence: EvidenceStore;
   sessions: SessionReader;
   catalog: DefinitionCatalog;
@@ -241,6 +242,26 @@ export class AgentInspectionService implements InspectionService {
     }
   }
 
+  /** Evidence ids attached to any record of this owner's agents. */
+  #referenced(): Set<string> {
+    const { store, identity } = this.#d;
+    const ids = new Set<string>();
+    for (const { mailbox } of listOwnedAgents(store, identity).entries) {
+      for (const { record } of store.list(mailbox, [
+        "request",
+        "steer",
+        "interrupt",
+        "reply",
+        "ask",
+        "ownerMessage",
+        "result",
+      ])) {
+        for (const a of record.attachments ?? []) if (a.type === "file") ids.add(a.evidenceId);
+      }
+    }
+    return ids;
+  }
+
   // -- read_evidence --------------------------------------------------------------------------
 
   async #readEvidence(
@@ -256,6 +277,15 @@ export class AgentInspectionService implements InspectionService {
         "Pass `result:<label>#<n>` or the evidence id of an attachment.",
       );
     try {
+      // Only evidence this owner's mailboxes name, or one of its own results: an id guessed or
+      // taken from elsewhere is not readable here.
+      if (!parseResultRef(ref) && !this.#referenced().has(ref))
+        return fail(
+          "not_found",
+          `No evidence matches ${JSON.stringify(ref)} among the attachments of this session's agents.`,
+          "Use the evidence id from an attachment you received, or `result:<label>#<n>`.",
+          { ref },
+        );
       if ((await evidence.get(ref)) === undefined)
         return fail(
           "not_found",

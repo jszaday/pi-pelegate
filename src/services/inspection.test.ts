@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { childIdentity, serviceWorld } from "../../test/support/service-harness.ts";
+import {
+  childIdentity,
+  serviceWorld,
+  type ServiceWorld,
+} from "../../test/support/service-harness.ts";
 import { FakeSessions, launchAgent, settle } from "../../test/support/status-world.ts";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
 import type { AgentDefinition, DefinitionCatalog } from "../ports/definitions.ts";
@@ -82,6 +86,37 @@ function setup(
 async function started(tracker: StatusTrackerService) {
   await tracker.start();
   await settle();
+}
+
+/** Launches an agent whose mailbox attaches `item`, so this owner may read it. */
+async function attach(
+  w: ServiceWorld,
+  item: { id: string; name: string; sha256: string; bytes: number },
+  patch: Parameters<typeof launchAgent>[1] = {},
+) {
+  const a = await launchAgent(w, patch);
+  w.store.append(a.mailbox, "steer", {
+    version: 1,
+    id: w.ids.uuid(),
+    runId: a.runId,
+    ownerSessionId: a.state.ownerSessionId,
+    scopeId: a.state.scopeId,
+    label: a.label,
+    createdAt: w.clock.now(),
+    kind: "steer",
+    requestId: a.requestId!,
+    text: "see file",
+    attachments: [
+      {
+        type: "file",
+        evidenceId: item.id,
+        name: item.name,
+        sha256: item.sha256,
+        bytes: item.bytes,
+      },
+    ],
+  });
+  return a;
 }
 
 const failure = (outcome: { ok: boolean } & Record<string, unknown>) => {
@@ -357,8 +392,9 @@ test("transcript: falls back to the session id, and reports a missing or unreada
 // -- read_evidence -----------------------------------------------------------------------------
 
 test("readEvidence: an evidence id pages with offset, limit and byteOffset", async (t) => {
-  const { inspection, evidence } = setup(t);
+  const { w, inspection, evidence } = setup(t);
   const item = await evidence.putText("notes.txt", "one\ntwo\nthree\nfour\n");
+  await attach(w, item);
   const first = await inspection.readEvidence({ ref: item.id, limit: 2 });
   assert.ok(first.ok);
   assert.equal(first.value.text, "one\ntwo\n");
@@ -400,8 +436,9 @@ test("readEvidence: result:<label>#<n> reads the stored result text", async (t) 
 });
 
 test("readEvidence: each failure class names cause and action", async (t) => {
-  const { inspection, evidence } = setup(t);
+  const { w, inspection, evidence } = setup(t);
   const item = await evidence.putText("n.txt", "a\nb\n");
+  await attach(w, item);
   const empty = failure(await inspection.readEvidence({ ref: "  " }));
   assert.equal(empty.code, "invalid_request");
   assert.match(empty.action, /result:<label>#<n>/);
@@ -409,7 +446,7 @@ test("readEvidence: each failure class names cause and action", async (t) => {
     await inspection.readEvidence({ ref: "00000000-0000-4000-8000-0000000000ff" }),
   );
   assert.equal(unknown.code, "not_found");
-  assert.match(unknown.action, /attach it again/);
+  assert.match(unknown.action, /evidence id from an attachment/);
   const badLimit = failure(await inspection.readEvidence({ ref: item.id, limit: 0 }));
   assert.equal(badLimit.code, "invalid_request");
   const badOffset = failure(await inspection.readEvidence({ ref: item.id, offset: 99 }));
@@ -432,4 +469,20 @@ test("inspection: every operation is traced (FM-69)", async (t) => {
   await inspection.readEvidence({ ref: "x" });
   const ops = new Set(w.trace.events.filter((e) => e.source === "inspection").map((e) => e.op));
   assert.deepEqual([...ops].sort(), ["inspect", "listAgents", "readEvidence", "transcript"].sort());
+});
+
+test("readEvidence: evidence no mailbox of this owner names is not readable, even if it exists", async (t) => {
+  const { w, inspection, evidence } = setup(t);
+  const stray = await evidence.putText("stray.txt", "not yours");
+  const theirs = await evidence.putText("theirs.txt", "another session's");
+  await attach(w, theirs, { label: "theirs", ownerSessionId: "previous-session" });
+  for (const item of [stray, theirs]) {
+    const out = failure(await inspection.readEvidence({ ref: item.id }));
+    assert.equal(out.code, "not_found");
+    assert.match(out.message, /among the attachments of this session's agents/);
+  }
+  assert.ok(await evidence.get(stray.id), "it does exist: only the scope refuses it");
+  const mine = await evidence.putText("mine.txt", "yours");
+  await attach(w, mine);
+  assert.ok((await inspection.readEvidence({ ref: mine.id })).ok);
 });

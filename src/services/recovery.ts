@@ -133,6 +133,7 @@ export class RecoveryService implements Recovery {
             ? {
                 ...(state.terminalId !== undefined ? { terminalId: state.terminalId } : {}),
                 gone: true,
+                coreId,
               }
             : {
                 terminalId: term.address,
@@ -140,6 +141,7 @@ export class RecoveryService implements Recovery {
                 exitCode: term.exit_code ?? null,
                 signal: term.signal ?? null,
                 gone: false,
+                coreId,
               };
         const settled = await settleDeadAgent(this.#d, mailbox, state.runId, dead, signal);
         if (settled.marked) {
@@ -322,6 +324,9 @@ export class RecoveryService implements Recovery {
     const { store, hc, identity, clock, settings, logger } = this.#d;
     const ttl = settings.delegation.orphanTtlMs;
     if (ttl === 0) return;
+    // One core id per sweep; an agent from another core, or one with no recorded core, is left alone
+    // because its terminal's absence from this core's list proves nothing (R17).
+    const coreId = (await hc.serverStatus(signal)).core.id;
     const { entries } = store.scan();
     const byPiSession = new Map(entries.map((e) => [e.state.piSessionId, e]));
     const rootOwner = (entry: MailboxEntry): string => {
@@ -338,6 +343,7 @@ export class RecoveryService implements Recovery {
     for (const entry of entries) {
       const { state, mailbox } = entry;
       if (state.lifecycle === "exited") continue;
+      if (state.coreId === undefined || state.coreId !== coreId) continue;
       if (rootOwner(entry) === identity.sessionId) continue;
       const lastSeen = Math.max(state.updatedAt, state.lastActivityAt ?? 0);
       if (clock.now() - lastSeen < ttl) continue;
@@ -352,13 +358,14 @@ export class RecoveryService implements Recovery {
             mailbox,
             state.runId,
             term === undefined
-              ? { gone: true }
+              ? { gone: true, coreId }
               : {
                   terminalId: term.address,
                   reason: term.reason ?? null,
                   exitCode: term.exit_code ?? null,
                   signal: term.signal ?? null,
                   gone: false,
+                  coreId,
                 },
             signal,
           );
@@ -388,7 +395,7 @@ export class RecoveryService implements Recovery {
           for (const warning of result.warnings) report.issues.push(warning);
           continue;
         }
-        await settleDeadAgent(this.#d, mailbox, state.runId, { gone: true }, signal);
+        await settleDeadAgent(this.#d, mailbox, state.runId, { gone: true, coreId }, signal);
         report.reclaimedOrphans.push(state.label);
         logger.info("orphaned agent stopped", { label: state.label, runId: state.runId });
       } catch (error) {

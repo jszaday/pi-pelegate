@@ -509,15 +509,40 @@ test("gc: an orphan whose launch terminal is still alive elsewhere is left to it
   assert.deepEqual(after.reclaimedOrphans, ["orphan"]);
 });
 
-test("gc (R3/R17): an orphan launched under another core is not killed; the refusal is reported", async (t) => {
+test("gc (R3/R17): an orphan launched under another core, or with no recorded core, is neither stopped nor settled", async (t) => {
   const { w, recovery } = setup(t, undefined, { coreId: "core-2" });
-  const o = await orphan(w, { coreId: "core-1" });
+  const foreign = await orphan(w, { coreId: "core-1" });
+  const unrecorded = await orphan(w, { label: "orphan2", state: { coreId: undefined } });
+  // Its terminal is absent from this core's list: that proves nothing on another core.
+  await w.hc.kill(foreign.term!.address);
+  await w.hc.rm(foreign.term!.address);
   w.clock.advance(w.settings.delegation.orphanTtlMs + 1);
   const report = await drive(w, () => recovery.collectGarbage());
   assert.deepEqual(report.reclaimedOrphans, []);
-  assert.equal(w.hc.callsTo("terminal.kill").length, 0);
-  assert.equal(w.hc.peek(o.term!.address)?.state, "live");
-  assert.ok(report.issues.some((m) => /core-1/.test(m)));
+  assert.equal(w.hc.callsTo("terminal.kill").length, 1, "only the test's own kill");
+  assert.equal(w.store.readState(foreign.mailbox)?.lifecycle, "running");
+  assert.deepEqual(results(w, foreign.mailbox), []);
+  assert.equal(w.hc.peek(unrecorded.term!.address)?.state, "live");
+});
+
+test("gc (R17 negative control): the same absent orphan on the matching core is settled", async (t) => {
+  const { w, recovery } = setup(t);
+  const o = await orphan(w);
+  await w.hc.kill(o.term!.address);
+  await w.hc.rm(o.term!.address);
+  w.clock.advance(w.settings.delegation.orphanTtlMs + 1);
+  await drive(w, () => recovery.collectGarbage());
+  assert.equal(w.store.readState(o.mailbox)?.lifecycle, "exited");
+});
+
+test("settle (R5): no synthetic result for a request record that was rolled back", async (t) => {
+  const { w, recovery } = setup(t);
+  const a = await launchAgent(w);
+  w.store.delete(a.mailbox, "request", a.requestId!);
+  w.hc.exit(a.term!.address);
+  await recovery.recover();
+  assert.deepEqual(results(w, a.mailbox), []);
+  assert.equal(w.store.readState(a.mailbox)?.lifecycle, "exited");
 });
 
 test("gc (FM-18/27): an orphan that showed activity after the scan is not stopped", async (t) => {

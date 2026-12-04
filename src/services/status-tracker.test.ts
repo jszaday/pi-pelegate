@@ -320,6 +320,47 @@ test("status (R17): another hc core makes liveness unknown, alerts once, and tou
   assert.equal(w.notifier.alerts.length, 1, "one alert, not one per refresh");
 });
 
+test("status (R17): a failed first core check never lets a snapshot from another core settle anything", async (t) => {
+  const { w, tracker } = setup(t, undefined, { coreId: "core-2" });
+  const a = await launchAgent(w, { coreId: "core-1" });
+  w.hc.failAlways("server.status", { kind: "connect", message: "no socket" });
+  await started(tracker);
+  // The other core knows no such terminal: a settle would append a result.
+  await w.hc.kill(a.term!.address);
+  await w.hc.rm(a.term!.address);
+  w.hc.injectMissed();
+  await settle();
+  w.clock.advance(w.settings.launch.startupTimeoutMs);
+  await w.clock.advanceAsync(w.settings.health.staleScanMs);
+  assert.deepEqual(kinds(w, a.mailbox), []);
+  assert.equal(w.store.readState(a.mailbox)?.lifecycle, "running");
+  // Once the core is readable and is not the launch core, still nothing is settled.
+  w.hc.clearFailures();
+  await tracker.refresh();
+  assert.deepEqual(kinds(w, a.mailbox), []);
+  assert.equal(w.store.readState(a.mailbox)?.lifecycle, "running");
+});
+
+test("status: start after stop on the same instance forgets the old core and reminders", async (t) => {
+  const { w, tracker } = setup(t, { delegation: { maxTurnsPerAssignment: 1 } });
+  const a = await launchAgent(w, { lifecycle: "accepted" });
+  w.hc.setStatus(a.term!.address, { state: "working" });
+  await started(tracker);
+  w.hc.bumpTurn(a.term!.address);
+  await w.clock.advanceAsync(w.settings.health.staleScanMs);
+  await settle();
+  assert.equal(w.notifier.delivered.filter((n) => n.details?.reason === "spend-turns").length, 1);
+  await tracker.stop();
+  // Restarted while hc cannot say which core it is: nothing may be settled on the old core id.
+  w.hc.failAlways("server.status", { kind: "connect" });
+  await w.hc.kill(a.term!.address);
+  await w.hc.rm(a.term!.address);
+  await started(tracker);
+  await w.clock.advanceAsync(w.settings.health.staleScanMs);
+  assert.deepEqual(kinds(w, a.mailbox), [], "the remembered core id is gone");
+  assert.equal(tracker.snapshot().unavailable, true);
+});
+
 test("status (R17 negative control): a matching core id raises no alert", async (t) => {
   const { w, tracker } = setup(t, undefined, { coreId: "core-1" });
   await launchAgent(w, { coreId: "core-1" });

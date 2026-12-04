@@ -30,6 +30,11 @@ export interface DeadFacts {
   signal?: number | null;
   /** hc no longer knows the terminal (removed, or never existed): there is no screen to read. */
   gone: boolean;
+  /**
+   * The hc core id the death was observed on. Required in practice: with none, nothing is settled,
+   * and a state recorded under another core id is refused (R17).
+   */
+  coreId?: string | undefined;
 }
 
 export interface SettleResult {
@@ -40,7 +45,7 @@ export interface SettleResult {
   /** The request the synthetic result answers. */
   requestId?: string;
   /** Why nothing was done: another run owns the mailbox, or the agent was already settled. */
-  skipped?: "superseded" | "already_exited" | "missing";
+  skipped?: "superseded" | "already_exited" | "missing" | "core_unknown" | "core_mismatch";
 }
 
 const RUNNING_LIFECYCLES = ["starting", "accepted", "running", "awaiting-owner"];
@@ -58,6 +63,8 @@ export function unansweredRequestId(
       ? store.list(mailbox, ["request"]).at(-1)?.record.id
       : undefined);
   if (candidate === undefined) return undefined;
+  // A request record that no longer exists (rolled back) has nothing to answer.
+  if (!store.list(mailbox, ["request"]).some((r) => r.record.id === candidate)) return undefined;
   const answered = store.list(mailbox, ["result"]).some((r) => r.record.requestId === candidate);
   return answered ? undefined : candidate;
 }
@@ -103,8 +110,11 @@ export async function settleDeadAgent(
   facts: DeadFacts,
   signal?: AbortSignal,
 ): Promise<SettleResult> {
+  if (facts.coreId === undefined) return { marked: false, skipped: "core_unknown" };
   const before = deps.store.readState(mailbox);
   if (!before) return { marked: false, skipped: "missing" };
+  if (before.coreId !== undefined && before.coreId !== facts.coreId)
+    return { marked: false, skipped: "core_mismatch" };
   if (before.runId !== runId) return { marked: false, skipped: "superseded" };
   if (
     before.lifecycle === "exited" &&
@@ -120,6 +130,9 @@ export async function settleDeadAgent(
   if (!state) return { marked: false, skipped: "missing" };
   if (state.runId !== runId) return { marked: false, skipped: "superseded" };
   const now = deps.clock.now();
+  // TODO(settle-rollback-race) P3: a delegation rollback or stop may remove the mailbox or the
+  // request right after this check; the state and request are re-read here, immediately before the
+  // append, but no marker stops the race with a rollback that has not yet run.
   const requestId = unansweredRequestId(deps.store, mailbox, state);
   let syntheticRecordId: string | undefined;
   if (requestId !== undefined) {

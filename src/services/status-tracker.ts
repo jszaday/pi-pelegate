@@ -128,6 +128,16 @@ export class StatusTrackerService implements StatusTracker {
     this.#goneRuns.clear();
     this.#listed = false;
     this.#unavailable = false;
+    // Nothing learned in an earlier run carries over: a stale core id would let a settle through.
+    this.#coreId = undefined;
+    this.#coreAlerted.clear();
+    this.#reminders.clear();
+    this.#interrupted.clear();
+    this.#turnBaseline.clear();
+    this.#lastProgress.clear();
+    this.#blockedSince.clear();
+    this.#settling.clear();
+    this.#scanning = false;
     this.#load();
     this.#project();
     guard.own(store.watchAll(guard.callback(() => this.#onStoreChange())));
@@ -208,7 +218,6 @@ export class StatusTrackerService implements StatusTracker {
 
   async refresh(signal?: AbortSignal): Promise<void> {
     await traced(this.#d, "status", "refresh", async () => {
-      await this.#checkCore(signal);
       await this.#relist(signal);
     });
   }
@@ -225,10 +234,9 @@ export class StatusTrackerService implements StatusTracker {
         this.#project();
         // The subscribe snapshot may omit finished terminals, and `missed` means events were
         // lost: ask for the authoritative list (all: true) and re-check the core after a reconnect.
-        void this.#guarded(async () => {
-          if (item.reason === "reconnect") await this.#checkCore(this.#guard?.signal);
-          await this.#relist(this.#guard?.signal);
-        });
+        void this.#guarded(() => this.#relist(this.#guard?.signal));
+        // TODO(status-partial-snapshot) P3: until the relist lands, an agent missing from a partial
+        // snapshot shows as removed; nothing destructive follows, because settling waits for #relist.
         return;
       case "disconnected":
         this.#markUnavailable(item.error);
@@ -318,6 +326,10 @@ export class StatusTrackerService implements StatusTracker {
 
   /** `terminal.list {all: true}` for this owner's terminals; replaces the cached set. */
   async #relist(signal?: AbortSignal): Promise<void> {
+    // The core is checked before every list: a list from another core must never settle anything.
+    this.#coreId = undefined;
+    await this.#checkCore(signal);
+    if (this.#coreId === undefined) return;
     try {
       const listed = await this.#d.hc.list(
         { all: true, labels: { [LABEL_OWNER]: this.#d.identity.sessionId } },
@@ -557,7 +569,7 @@ export class StatusTrackerService implements StatusTracker {
 
   /** Settles every agent (or those of `runs`) whose terminal is provably dead. */
   async #reconcile(runs?: ReadonlySet<string>): Promise<void> {
-    if (!this.#listed || this.#unavailable) return;
+    if (!this.#listed || this.#unavailable || this.#coreId === undefined) return;
     const byRun = this.#byRun();
     // #views is replaced, never mutated, so this iteration is stable across awaits.
     for (const view of this.#views.values()) {
@@ -579,12 +591,14 @@ export class StatusTrackerService implements StatusTracker {
             exitCode: term.exit_code ?? null,
             signal: term.signal ?? null,
             gone: false,
+            coreId: this.#coreId,
           };
       } else if (this.#goneRuns.has(state.runId)) {
         // hc said `removed`: no need to ask again.
         dead = {
           ...(state.terminalId !== undefined ? { terminalId: state.terminalId } : {}),
           gone: true,
+          coreId: this.#coreId,
         };
       } else dead = await this.#verifyAbsent(state);
       if (dead !== undefined) await this.#settle(view, dead);
@@ -596,6 +610,7 @@ export class StatusTrackerService implements StatusTracker {
     const gone: DeadFacts = {
       ...(state.terminalId !== undefined ? { terminalId: state.terminalId } : {}),
       gone: true,
+      coreId: this.#coreId,
     };
     if (state.terminalId === undefined) return gone;
     try {
@@ -614,6 +629,7 @@ export class StatusTrackerService implements StatusTracker {
             exitCode: found.exit_code ?? null,
             signal: found.signal ?? null,
             gone: false,
+            coreId: this.#coreId,
           }
         : undefined;
     } catch (error) {
