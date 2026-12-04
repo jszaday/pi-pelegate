@@ -63,12 +63,7 @@ import { fail, ok } from "./shared/outcome.ts";
 import { traced } from "./shared/trace.ts";
 import type { CommonDeps } from "./shared/deps.ts";
 import { buildResult, failedTooLarge, type ResultDraft } from "./child-result.ts";
-import {
-  boundText,
-  displayIdentity,
-  injectedText,
-  type OwnerToChildRecord,
-} from "./child-text.ts";
+import { boundText, displayIdentity, injectedText, type OwnerToChildRecord } from "./child-text.ts";
 
 // TODO(child-cancel-session-switch): P3. Herdsman cancelled session_before_switch and
 // session_before_fork in a managed agent so its identity cannot be replaced; the ChildSession
@@ -693,6 +688,18 @@ export class ChildRuntime implements ChildRuntimeService {
         stored.record.kind === "request" &&
         !starting &&
         (state.activeRequestId === id || state.completedRequestId === id)
+      ) {
+        this.#mark(id);
+        continue;
+      }
+      // Starting: the owner's state names the one request to run. An older request that was never
+      // processed (the child died before claiming, or a rollback was incomplete) must not run first
+      // and replace the active request.
+      if (
+        stored.record.kind === "request" &&
+        starting &&
+        state.activeRequestId !== undefined &&
+        state.activeRequestId !== id
       ) {
         this.#mark(id);
         continue;

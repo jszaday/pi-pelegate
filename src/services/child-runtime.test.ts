@@ -1571,6 +1571,25 @@ test("start: resume reuses the mailbox; the owner's new state and request run, o
   );
 });
 
+test("start: an old unprocessed request is skipped when the starting state names a newer one", async (t) => {
+  const fx = await fixture(t, { start: false });
+  const old = fx.firstRequest;
+  const second = fx.send.request("the request the owner named");
+  fx.w.store.writeState(fx.mailbox, { ...fx.state(), activeRequestId: second });
+  assert.equal(ready(await fx.rt.start()), second);
+  assert.equal(fx.session.injections.length, 1, JSON.stringify(fx.session.injections));
+  assert.ok(fx.session.injections[0]!.text.includes("the request the owner named"));
+  assert.equal(fx.state().activeRequestId, second);
+  fx.session.settle({ aborted: false, finalText: "done" });
+  await fx.rt.whenIdle();
+  assert.deepEqual(
+    fx.results().map((r) => r.requestId),
+    [second],
+    "no result for the skipped request",
+  );
+  assert.notEqual(old, second);
+});
+
 // ---- review round: duplicate injection, reservation, stop, bounded retry, ordering ---------
 
 /** Makes the next `snapshotFile` wait until `release()`, to hold a tool call mid-await. */
