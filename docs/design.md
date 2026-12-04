@@ -1,12 +1,12 @@
 # pelegate design
 
-pelegate is an extension for the pi coding agent that lets one pi session (the **owner**) delegate work to other pi sessions (**children**) and exchange messages with them. It is derived from pi-herdsman (Apache-2.0, by Jeffrey Boadi), which implements the same ideas on top of the herdr terminal multiplexer. pelegate keeps herdsman's delegation and messaging model and replaces herdr with herdr-core (`hc`, version 0.1.23 at the time of writing), a headless terminal supervisor that exposes a JSON-RPC API over a Unix socket. This document records the goals, the architecture, the `hc` integration, the settings model, the feature map, the test strategy, and the work breakdown. The per-key settings table is not repeated here: it lives in `docs/settings.md`, which is generated from the settings schema.
+pelegate is an extension for the pi coding agent that lets one pi session (the **owner**) delegate work to other pi sessions (**children**) and exchange messages with them. It is derived from pi-herdsman (Apache-2.0, by Jeffrey Boadi), which implements the same ideas on top of the herdr terminal multiplexer. pelegate keeps herdsman's delegation and messaging model and replaces herdr with herdr-core (`hc`, version 0.1.23 at the time of writing), a headless terminal supervisor that exposes a JSON-RPC API over a Unix socket. This document records the goals, the architecture, the `hc` integration, the settings model, the feature map, the test strategy, the risks, and the open questions. The per-key settings table is not repeated here: it lives in `docs/settings.md`, which is generated from the settings schema.
 
 ## 1. Goals and non-goals
 
 Goals:
 
-- Port herdsman's owner-to-child delegation and messaging onto `hc`: the owner tools `delegate_agent`, `resume_agent`, `steer_agent`, `interrupt_agent`, `reply_agent`, `stop_agent`, `inspect_agent`, `read_agent_transcript`, `read_evidence` and `list_agents`; the child tools `await_owner`, `notify_owner` and `attach_handoff`; nested delegation limited by depth; recovery across owner restarts; and local `list_peers` and `message_peer`. The peer tools, kind, service and registry entries are built; only their composition-root wiring remains (section 11). The delegation tool is named `delegate_agent` where herdsman's was `agent`, and herdsman's `load_skill` tool is not ported: skills reach a child through pi's native `--skill` flag.
+- Port herdsman's owner-to-child delegation and messaging onto `hc`: the owner tools `delegate_agent`, `resume_agent`, `steer_agent`, `interrupt_agent`, `reply_agent`, `stop_agent`, `inspect_agent`, `read_agent_transcript`, `read_evidence` and `list_agents`; the child tools `await_owner`, `notify_owner` and `attach_handoff`; nested delegation limited by depth; recovery across owner restarts; and local `list_peers` and `message_peer`. The peer tools, kind, service and registry entries are built; only their composition-root wiring remains (section 10). The delegation tool is named `delegate_agent` where herdsman's was `agent`, and herdsman's `load_skill` tool is not ported: skills reach a child through pi's native `--skill` flag.
 - Keep one canonical message path, a durable file **mailbox** (a per-child directory of record files, described in section 3). `hc` handles process lifecycle, status, screen reads and interrupt, and nothing else.
 - Put every tunable number in one typebox schema, enforced mechanically, so no behavior hides in a literal.
 - Isolate layers with narrow seams, so adding a tool or a message kind is a local change.
@@ -55,7 +55,7 @@ Further rules are checked. `process.env` is read only in `adapters/` and the com
 
 ### 2.3 Message kinds
 
-A **kind** is a type of record that travels through a mailbox. The built kinds are `request`, `steer`, `interrupt`, `reply`, `ask`, `ownerMessage` and `result`; `peerMessage` arrives with the peer tools (section 11). Each kind is one file in `kinds/` holding its typebox schema, its storage strategy (directory, filename pattern, size-limit settings key) and its delivery policy (which side receives it, how it is injected into pi, its acknowledgement rule, and a `wake` flag saying whether an owner notice should start an idle owner's turn). `kinds/registry.ts` lists them. A new kind is one file plus one registry line, and a handler only if the kind needs genuinely new behavior.
+A **kind** is a type of record that travels through a mailbox. The built kinds are `request`, `steer`, `interrupt`, `reply`, `ask`, `ownerMessage` and `result`; `peerMessage` arrives with the peer tools (section 10). Each kind is one file in `kinds/` holding its typebox schema, its storage strategy (directory, filename pattern, size-limit settings key) and its delivery policy (which side receives it, how it is injected into pi, its acknowledgement rule, and a `wake` flag saying whether an owner notice should start an idle owner's turn). `kinds/registry.ts` lists them. A new kind is one file plus one registry line, and a handler only if the kind needs genuinely new behavior.
 
 Records are written atomically with a filename carrying a monotonic sequence number, so ordering within one mailbox is defined. Delivery is at-least-once: the receiving side keeps a set of processed record ids in its mailbox state and drops duplicates, and marks a record processed only after its injection into pi has resolved. On a busy session or a failed injection the record is retried on the next tick, so delivery never depends on pi's queued custom messages surviving a queue clear. Owner notices coalesce within `delivery.coalesceMs` into one injected message.
 
@@ -171,7 +171,7 @@ Kept, with the `hc` operations used:
 
 Nested delegation and recovery are kept (sections 2.5 and 4.6).
 
-Peers (built except root wiring; section 11), top-level sessions only (a child gets `peers_unavailable` and the roots hide the tools there): a top-level session running inside `hc` labels its own terminal `pelegate.peer=<sessionId>`, `pelegate.peer.name` and `pelegate.peer.cwd`, and removes them on shutdown. `list_peers` is a label-filtered `list` of live terminals. `message_peer` writes a `peerMessage` record to `<dataRoot>/peers/<sessionId>/inbox`, which the recipient's watcher delivers through `Notifier`. Outside `hc` the session is not listed. No supervision, presence leases or transport carry over.
+Peers (built except root wiring; section 10), top-level sessions only (a child gets `peers_unavailable` and the roots hide the tools there): a top-level session running inside `hc` labels its own terminal `pelegate.peer=<sessionId>`, `pelegate.peer.name` and `pelegate.peer.cwd`, and removes them on shutdown. `list_peers` is a label-filtered `list` of live terminals. `message_peer` writes a `peerMessage` record to `<dataRoot>/peers/<sessionId>/inbox`, which the recipient's watcher delivers through `Notifier`. Outside `hc` the session is not listed. No supervision, presence leases or transport carry over.
 
 Dropped: herdsman's `load_skill` tool (skills go to a child through pi's `--skill <path>`), the Chief, Manager, Lead and staff tools, message_manager and message_chief, projects, workspaces and worktree tools, the `/herdsman` menu and placement command, the herdr presentation module as a whole (only the render and format code that the two status widgets use is kept, below), the supervisor staff widget, and the herdr-only constants for pane ratios and foreground-process enumeration.
 
@@ -212,39 +212,7 @@ Then add one line to `src/tools/registry.ts`, one H3 entry to `docs/tools.md` an
 
 To add a message kind: create `src/kinds/<kind>.ts` with its schema, storage strategy and delivery policy, and add it to `kinds/registry.ts`. If the delivery is an existing pattern (for example, owner-to-child injection), no handler is needed.
 
-## 9. Work breakdown
-
-Status: phases 0 to 3 are built and merged (scaffold, settings, checks, ports, `hc` client, fake `hc`, store, kinds, definitions, core, services and the tool, command and widget adapters). The composition roots (T4.1, split between wiring and this documentation set), the smoke test and the peers root wiring remain.
-
-Each task owns disjoint files and ships its own tests. Workers export their definitions but do not edit registries: the lead adds every registry line at integration. T0.2 built the settings module with a fragment for every domain in `settings/sections/`; later tasks add keys to their own domain's fragment only (hc with T1.2, mailbox, evidence and lock with T1.4, health with T1.6, launch and delegation with T2.1, inspect and transcript with T2.4, ui with T3f, peers with T6.1). The live `hc` spike (T0.4 in the original plan) is finished and its findings are folded into section 4.
-
-- **T0.1 Scaffold** (done). Package, tsconfig, lint and format config, `LICENSE`, `NOTICE`, README stub, `scripts/test-env.mjs` with the isolation of section 7. Done: `npm ci`, typecheck and an empty test run pass.
-- **T0.2 Settings** (done). Owns `src/settings/` (schema composer, `resolve.ts`, `sources.ts` with `fileReaders`), the `docs/settings.md` generator and the `/pelegate-settings` row formatter. Done: tests for defaults, bound errors, precedence, project-only-when-trusted, `projectOverridable`, and reading both settings files; `docs/settings.md` regenerates without diff.
-- **T0.3 Checks.** Owns `scripts/check-*.ts`, fixtures and `check.mjs`. Done: `npm run check` passes on the scaffold and every failing fixture demonstrably fails.
-- **T1.1 Ports and registries.** After T0.2 (needs the settings types). Owns `src/ports/`, the empty three `registry.ts` files, `adapters/pi-tools.ts`, `pi-commands.ts`, `node-clock.ts`, and the fake `Clock`/`IdGen` in `test/support/`. Done: typecheck and layer check pass, and the lead has reviewed and frozen `ports/services.ts`.
-- **After T1.1, in parallel:**
-  - **T1.2 hc client.** Owns `backend/hc-endpoint.ts`, `hc-rpc.ts`, `hc-client.ts`. Done: tests against an in-process `node:net` server covering timeouts, error kinds, two connections, reconnect, `missed` resnapshot, the heartbeat watchdog (fake `Clock`), endpoint precedence and length validation, the `hello` method check, and the `PELEGATE_TEST` socket guard failing a real connection attempt.
-  - **T1.3 Fake hc and contract tests.** Owns `test/support/fake-hc.ts`, `test/contract/`, `scripts/refresh-hc-schema.ts`, and vendors the schema captured from the installed 0.1.23 binary as `test/fixtures/hc.openrpc.json`. Done: section 7's contract checks, including negative controls.
-  - **T1.4 Store and kinds.** Owns `src/store/` and `src/kinds/` (except the peer kind). Copies lock, storage, mailbox and errors; adds sequence-numbered filenames and the dedupe state. Done: ported herdsman mailbox, lock and storage tests pass with the scope and terminal renames; lock literals lifted.
-  - **T1.5 Definitions.** Owns `src/definitions/` and the `DefinitionSource` adapter. Done: ported definition tests pass with coordinator handling removed.
-  - **T1.6 Core.** Owns `src/core/`. Done: pure tests with the fake `Clock` for state transitions, correlation, delivery policy, health timers and depth.
-- **Phase 2, services** (after T1.1, store and core interfaces; parallel). Done for each: tests with fake `hc`, a temporary store and the fake `Clock`, covering the herdsman test scenarios (controller api, lifecycle, recovery, agent runtime) as a checklist, not the herdr-shaped fixtures.
-  - **T2.1** `services/delegation.ts`, `launch.ts`: also abort-signal rollback, the label set at `run`, launch-failure rollback, and the concurrent-child cap.
-  - **T2.2** `services/messaging.ts` (including the owner-side watcher), `adapters/pi-notifier.ts`.
-  - **T2.3** `services/child-runtime.ts`, `adapters/pi-child-session.ts`: also dedupe by record id and ordering by sequence.
-  - **T2.4** `services/status-tracker.ts`, `recovery.ts`, `inspection.ts`: also stop with descendants, recovery by label, retention garbage collection and orphan expiry.
-- **Phase 3, adapters** (after the T1.1 freeze; parallel with Phase 2; against stub services). Done for each: a test registering the definition against a fake pi, with schema snapshots and result formatting.
-  - **T3a** `delegate-agent.ts`, `resume-agent.ts` (settings-dependent schema).
-  - **T3b** steer, interrupt, reply, stop.
-  - **T3c** inspect, transcript, read-evidence, list-agents.
-  - **T3d** `child-tools/*`.
-  - **T3e** `commands/*` (`/pelegate`, `/pelegate-settings`).
-  - **T3f** `ui/` (owner widget, child widget, copied presentation helpers). Also done when a render snapshot test matches pi-herdsman's own widget output for the same agent states.
-- **T4.1 Composition roots.** Owns `index.ts` and `runtime/*`. The registry lines are already in place; `docs/tools.md`, the skill and `test/docs-parity.test.ts` were written as a separate documentation task. Done: `npm run validate` is green.
-- **T5.1 Smoke.** After T4.1. Owns `scripts/smoke.ts`. Done: `PELEGATE_SMOKE=1 npm run smoke` passes with the isolation guard.
-- **T6.1 Peers.** After Phase 2; may overlap Phase 4. Owns `services/peers.ts`, `tools/list-peers.ts`, `message-peer.ts`, `kinds/peer-message.ts`. Done: unit tests plus a two-session smoke scenario.
-
-## 10. Risks and reopen triggers
+## 9. Risks and reopen triggers
 
 Each risk lists the mitigation and the trigger to revisit.
 
@@ -265,7 +233,7 @@ Each risk lists the mitigation and the trigger to revisit.
 
 15. **Runaway or hung children spend money or block silently.** Per-assignment turn and wall-clock ceilings interrupt the child and notify the owner, and blocked-at-prompt attention reports a screen excerpt; neither kills. Reopen if a child is found burning budget without tripping either.
 
-## 11. Open questions and deferred work
+## 10. Open questions and deferred work
 
 Still open, with the current behavior:
 

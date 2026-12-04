@@ -1,3 +1,4 @@
+// Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: herdsman's agent-state projection cases rewritten for the mailbox lifecycle plus hc liveness and activity.
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { AgentState } from "../ports/records.ts";
