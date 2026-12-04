@@ -3,6 +3,7 @@
 // Pure message preparation: renders a message and its file attachments as one text, embedding
 // each file's content while it fits and falling back to a reference when it does not.
 
+import { UUID_PATTERN } from "../kinds/common.ts";
 import type { Attachment } from "../ports/records.ts";
 import type { Outcome, ServiceError } from "../ports/services.ts";
 import { utf8Bytes } from "./fan-in.ts";
@@ -17,6 +18,8 @@ export const FILE_HANDOFF_GUIDANCE =
   "or arbitrary attachments. Preserve exact supplied result refs when " +
   "forwarding them and omit unrelated evidence. `files` carries evidence, " +
   "not runtime capability.";
+
+const BOUNDARY_RE = new RegExp(UUID_PATTERN);
 
 export type MessageHeading = "Task" | "Steer" | "Reply" | "Question" | "Message" | "Interrupt";
 
@@ -45,6 +48,14 @@ export interface PrepareOptions {
   /** Fail instead of sending a reference when a file cannot be embedded. */
   requireInline?: boolean;
   fileOrder?: "filesFirst" | "textFirst";
+  /**
+   * Per-message random token that closes every embedded file: the body ends only at
+   * `</file boundary="<token>">`, so file content cannot forge message structure by containing
+   * `</file>` or a fake envelope. Core has no randomness of its own: pass `IdGen.uuid()`, fresh
+   * for each message and never derived from file content. A file whose content contains the
+   * token is not embedded.
+   */
+  boundary: string;
   /** Unique marker for the file at an index; enables `transportText`. See `makeMarker`. */
   markerFor?: (index: number) => string;
 }
@@ -85,11 +96,20 @@ export function escapeMessageName(name: string): string {
     .join("");
 }
 
-export function renderMessageFile(file: MessageFile, content?: string): string {
+/**
+ * One `<file>` element. Without `embed` it is a one-line reference. With `embed`, the body is
+ * closed by a tag that carries the message's boundary token, which content cannot contain
+ * (`prepareMessage` checks), so the end of the body is unforgeable.
+ */
+export function renderMessageFile(
+  file: MessageFile,
+  embed?: { content: string; boundary: string },
+): string {
   const name = escapeMessageName(file.name);
   const label = file.label !== undefined ? ` label="${escapeMessageName(file.label)}"` : "";
-  if (content === undefined) return `<file name="${name}"${label} bytes="${file.bytes}" />`;
-  return `<file name="${name}"${label} bytes="${file.bytes}">\n${content}\n</file>`;
+  if (embed === undefined) return `<file name="${name}"${label} bytes="${file.bytes}" />`;
+  const { content, boundary } = embed;
+  return `<file name="${name}"${label} bytes="${file.bytes}" boundary="${boundary}">\n${content}\n</file boundary="${boundary}">`;
 }
 
 const tooLarge = (message: string, detail: ServiceError["detail"]): Outcome<never> => ({
@@ -185,8 +205,23 @@ export function prepareMessage(
       if (failure) return failure;
       continue;
     }
+    if (!BOUNDARY_RE.test(options.boundary)) {
+      return {
+        ok: false,
+        error: {
+          code: "invalid_request",
+          message: `The message boundary ${JSON.stringify(options.boundary)} is not a UUID, so file content cannot be embedded safely.`,
+          action: "Pass a fresh uuid from the id generator as `boundary` for each message.",
+        },
+      };
+    }
+    if (content.includes(options.boundary)) {
+      const failure = cannot("its content contains this message's boundary token");
+      if (failure) return failure;
+      continue;
+    }
     const before = sections[index]!;
-    sections[index] = renderMessageFile(file, content);
+    sections[index] = renderMessageFile(file, { content, boundary: options.boundary });
     if (overLimit(assemble(heading, text, sections, order))) {
       sections[index] = before;
       const failure = cannot("the message would exceed its size limit");
@@ -194,7 +229,10 @@ export function prepareMessage(
       continue;
     }
     const marker = options.markerFor?.(index);
-    transport[index] = renderMessageFile(file, marker ?? content);
+    transport[index] = renderMessageFile(file, {
+      content: marker ?? content,
+      boundary: options.boundary,
+    });
     attachments[index] = {
       name: attachments[index]!.name,
       inline: true,
