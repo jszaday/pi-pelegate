@@ -181,6 +181,16 @@ export interface EvidenceStore {
   readPage(id: string, request: EvidencePageRequest, signal?: AbortSignal): Promise<EvidencePage>;
   /** Remove snapshots created before `olderThan` (epoch ms) that no live mailbox references. */
   collect(olderThan: number, referenced: ReadonlySet<string>): Promise<{ removed: string[] }>;
+  /**
+   * Enforce a total size cap: while the snapshots on disk add up to more than `maxBytes`, remove
+   * the oldest one that is not in `referenced`. Returns the ids removed and the bytes left, which
+   * is above `maxBytes` when the referenced snapshots alone exceed it (nothing referenced is ever
+   * removed).
+   */
+  trim(
+    maxBytes: number,
+    referenced: ReadonlySet<string>,
+  ): Promise<{ removed: string[]; bytes: number }>;
 }
 
 /** A persisted pi session file. */

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { serviceWorld } from "../../test/support/service-harness.ts";
-import { settle } from "../../test/support/status-world.ts";
+import { FakeSessions, launchAgent, settle } from "../../test/support/status-world.ts";
+import { settingsWith } from "../../test/support/store-fixtures.ts";
+import { RecoveryService } from "./recovery.ts";
 import type { GcReport } from "../ports/services.ts";
 import { RetentionLifecycle } from "./retention.ts";
 
@@ -133,4 +135,91 @@ test("retention (R1): stop cancels the timers; a sweep in flight at stop reports
   assert.equal(calls.length, 2);
   await retention.stop();
   await retention.stop();
+});
+
+// -- the evidence size cap, enforced by the real recovery sweep -----------------------------------
+
+const CAP = 4096; // evidence.totalMaxBytes minimum, so the test needs no new tunable
+const BIG = "x".repeat(3000);
+
+async function capWorld(t: test.TestContext) {
+  const w = serviceWorld({ settings: settingsWith({ evidence: { totalMaxBytes: CAP } }) });
+  t.after(w.cleanup);
+  const recovery = new RecoveryService({
+    ...w.deps,
+    hc: w.hc,
+    store: w.store,
+    evidence: w.evidence,
+    sessions: new FakeSessions(),
+    notifier: w.notifier,
+  });
+  const retention = new RetentionLifecycle({ ...w.deps, notifier: w.notifier, recovery });
+  t.after(() => retention.stop());
+  /** Snapshots created one clock tick apart, so "oldest" is unambiguous. */
+  const put = async (name: string) => {
+    const item = await w.evidence.putText(name, BIG);
+    w.clock.advance(1);
+    return item;
+  };
+  const sweep = async () => {
+    await retention.start();
+    await w.clock.advanceAsync(0);
+    await settle();
+  };
+  return { w, put, sweep };
+}
+
+test("retention: over the evidence cap, the oldest unreferenced snapshots are removed first", async (t) => {
+  const { w, put, sweep } = await capWorld(t);
+  const [a, b, c] = [await put("a"), await put("b"), await put("c")];
+  await sweep();
+  assert.equal(await w.evidence.get(a.id), undefined);
+  assert.equal(await w.evidence.get(b.id), undefined);
+  assert.ok(await w.evidence.get(c.id), "the newest is kept once the total fits");
+  assert.deepEqual(w.notifier.alerts, []);
+});
+
+test("retention: under the cap nothing is removed (negative control)", async (t) => {
+  const { w, put, sweep } = await capWorld(t);
+  const a = await put("a");
+  await sweep();
+  assert.ok(await w.evidence.get(a.id));
+});
+
+test("retention: a snapshot a mailbox record references survives the cap; unreachable excess is reported with cause and action", async (t) => {
+  const { w, put, sweep } = await capWorld(t);
+  const kept = await put("kept");
+  const other = await put("other");
+  const dropped = await put("dropped");
+  const a = await launchAgent(w);
+  const attach = (item: typeof kept) => ({
+    type: "file" as const,
+    evidenceId: item.id,
+    name: item.name,
+    sha256: item.sha256,
+    bytes: item.bytes,
+  });
+  w.store.append(a.mailbox, "steer", {
+    version: 1,
+    id: w.ids.uuid(),
+    runId: a.runId,
+    ownerSessionId: w.identity.sessionId,
+    scopeId: w.identity.scopeId,
+    label: "worker",
+    createdAt: w.clock.now(),
+    kind: "steer",
+    requestId: a.requestId!,
+    text: "see files",
+    attachments: [attach(kept), attach(other)],
+  });
+  await sweep();
+  assert.equal(await w.evidence.get(dropped.id), undefined, "the unreferenced one went");
+  assert.ok(await w.evidence.get(kept.id), "referenced snapshots are never removed");
+  assert.ok(await w.evidence.get(other.id));
+  assert.equal(w.notifier.alerts.length, 1, "reported once per round");
+  assert.match(w.notifier.alerts[0]!.text, /evidence\.totalMaxBytes/);
+  assert.match(
+    w.notifier.alerts[0]!.text,
+    /Stop or remove the agents|raise evidence\.totalMaxBytes/,
+  );
 });

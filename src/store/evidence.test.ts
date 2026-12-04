@@ -394,3 +394,37 @@ test("collect sweeps stale temp files from kept snapshots but not fresh ones", a
   assert.equal(existsSync(fresh), true);
   assert.equal(existsSync(join(directory, "content")), true);
 });
+
+test("trim removes the oldest unreferenced snapshots until the total fits, and reports what is left", async () => {
+  const store = evidence();
+  const a = await store.putText("a.txt", "x".repeat(1000));
+  ws.clock.advance(1);
+  const b = await store.putText("b.txt", "x".repeat(1000));
+  ws.clock.advance(1);
+  const c = await store.putText("c.txt", "x".repeat(1000));
+  // Negative control: a cap above the total removes nothing.
+  const same = await store.trim(1_000_000, new Set());
+  assert.deepEqual(same.removed, []);
+  assert.ok(same.bytes >= 3000);
+  const trimmed = await store.trim(same.bytes - 1, new Set());
+  assert.deepEqual(trimmed.removed, [a.id], "only the oldest, then it fits");
+  assert.ok(trimmed.bytes <= same.bytes - 1);
+  assert.equal(await store.get(a.id), undefined);
+  assert.ok(await store.get(b.id));
+  assert.ok(await store.get(c.id));
+});
+
+test("trim never removes a referenced snapshot and reports the bytes still over the cap", async () => {
+  const store = evidence();
+  const a = await store.putText("a.txt", "x".repeat(1000));
+  ws.clock.advance(1);
+  const b = await store.putText("b.txt", "x".repeat(1000));
+  const trimmed = await store.trim(1, new Set([a.id]));
+  assert.deepEqual(trimmed.removed, [b.id]);
+  assert.ok(await store.get(a.id));
+  assert.ok(trimmed.bytes > 1, "still over the cap: the caller reports it");
+});
+
+test("trim of a missing evidence root removes nothing", async () => {
+  assert.deepEqual(await evidence().trim(0, new Set()), { removed: [], bytes: 0 });
+});

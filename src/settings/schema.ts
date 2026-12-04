@@ -104,4 +104,5 @@ export const CONSTRAINTS: readonly Constraint[] = [
   { lesser: "delegation.stopGraceMs", greater: "delegation.interruptRecoveryGraceMs" },
   { lesser: "delegation.maxConcurrentChildren", greater: "delegation.maxScopeAgents" },
   { lesser: "mailbox.resultInlineMaxBytes", greater: "mailbox.payloadLimitBytes" },
+  { lesser: "evidence.snapshotMaxBytes", greater: "evidence.totalMaxBytes" },
 ];

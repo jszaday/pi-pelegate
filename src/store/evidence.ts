@@ -202,6 +202,49 @@ export class FileEvidenceStore implements EvidenceStore {
     return { removed };
   }
 
+  async trim(
+    maxBytes: number,
+    referenced: ReadonlySet<string>,
+  ): Promise<{ removed: string[]; bytes: number }> {
+    const removed: string[] = [];
+    let names: string[];
+    try {
+      names = readdirSync(this.#root);
+    } catch (error) {
+      if (isNotFound(error)) return { removed, bytes: 0 };
+      throw error;
+    }
+    const snapshots: { name: string; bytes: number; createdAt: number }[] = [];
+    let total = 0;
+    for (const name of names) {
+      if (!ID.test(name)) continue;
+      const directory = join(this.#root, name);
+      if (!this.#isPlainSnapshotDirectory(directory)) continue;
+      let createdAt: number;
+      let bytes: number;
+      try {
+        const meta = this.#readMeta(name);
+        createdAt = meta ? meta.createdAt : statSync(directory).mtimeMs;
+        bytes = directoryBytes(directory);
+      } catch (error) {
+        if (isNotFound(error)) continue;
+        // Unreadable meta: age by mtime, as `collect` does.
+        createdAt = statSync(directory).mtimeMs;
+        bytes = directoryBytes(directory);
+      }
+      total += bytes;
+      if (!referenced.has(name)) snapshots.push({ name, bytes, createdAt });
+    }
+    snapshots.sort((a, b) => a.createdAt - b.createdAt || a.name.localeCompare(b.name));
+    for (const snapshot of snapshots) {
+      if (total <= maxBytes) break;
+      rmSync(join(this.#root, snapshot.name), { recursive: true, force: true });
+      removed.push(snapshot.name);
+      total -= snapshot.bytes;
+    }
+    return { removed, bytes: total };
+  }
+
   /** False, with a warning, for a symlink or anything whose real path is not directly under the root. */
   #isPlainSnapshotDirectory(directory: string): boolean {
     try {
@@ -252,6 +295,20 @@ export class FileEvidenceStore implements EvidenceStore {
       },
     };
   }
+}
+
+/** Sum of the sizes of the regular files directly inside a snapshot directory. */
+function directoryBytes(directory: string): number {
+  let total = 0;
+  for (const name of readdirSync(directory)) {
+    try {
+      const info = lstatSync(join(directory, name));
+      if (info.isFile()) total += info.size;
+    } catch (error) {
+      if (!isNotFound(error)) throw error;
+    }
+  }
+  return total;
 }
 
 function safeName(name: string): string {

@@ -25,4 +25,11 @@ export const evidenceSection = section({
     maximum: 16777216,
     description: "Largest evidence snapshot stored.",
   }),
+  totalMaxBytes: bytes({
+    default: 268435456,
+    minimum: 4096,
+    maximum: 4294967296,
+    description:
+      "Most bytes all evidence snapshots may add up to. Each cleanup removes the oldest snapshots no mailbox references until the total fits, and reports when referenced snapshots alone exceed it. Never below snapshotMaxBytes.",
+  }),
 });

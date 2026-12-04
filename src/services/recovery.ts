@@ -330,6 +330,15 @@ export class RecoveryService implements Recovery {
       } else {
         const removed = await evidence.collect(cutoff, referenced);
         report.removedEvidence = removed.removed.length;
+        // The cap only ever removes snapshots no readable mailbox record references (`referenced`
+        // covers every record of every mailbox, so unprocessed results and unsettled agents are safe).
+        const cap = settings.evidence.totalMaxBytes;
+        const trimmed = await evidence.trim(cap, referenced);
+        report.removedEvidence += trimmed.removed.length;
+        if (trimmed.bytes > cap)
+          report.issues.push(
+            `Evidence is ${trimmed.bytes} bytes, over the evidence.totalMaxBytes cap of ${cap}, and every remaining snapshot is still referenced by a mailbox, so nothing more could be removed. Stop or remove the agents that hold the attachments, or raise evidence.totalMaxBytes.`,
+          );
       }
     } catch (error) {
       if (isAbortError(error) || signal?.aborted) throw error;
@@ -568,8 +577,6 @@ function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-// TODO(gc-evidence-cap) P2 (FM-59): total evidence size is unbounded between retention sweeps;
-// a cap needs an `evidence` setting and a store method that reports sizes.
 // TODO(claim-break-port) P3 (FM-21): a startup claim held by a dead process is broken by the store's
 // own process check; breaking one whose terminal hc reports finished while the holder pid lives
 // needs a MailboxStore method (not in the frozen port).
