@@ -71,9 +71,19 @@ test("list_agents: promptGuidelines port the delegation, ownership, handoff and 
   assert.equal(t.tool.promptSnippet, "Delegate and coordinate work with owned asynchronous agents");
 });
 
-test("list_agents: the guidelines name no tool outside this slice", () => {
+const CONTROL_TOOLS = ["steer_agent", "interrupt_agent", "reply_agent", "stop_agent"];
+
+test("list_agents: the guidelines name each restored control tool", () => {
   const text = (registerOne(listAgents).tool.promptGuidelines ?? []).join("\n");
-  assert.doesNotMatch(text, /steer_agent|interrupt_agent|reply_agent|stop_agent/);
+  for (const name of CONTROL_TOOLS) assert.ok(text.includes(name), name);
+});
+
+test("list_agents: negative control, a text without the control tools fails the same check", () => {
+  const text = "Use list_agents when fresh agent state is materially needed.";
+  assert.ok(CONTROL_TOOLS.some((name) => !text.includes(name)));
+  assert.throws(() => {
+    for (const name of CONTROL_TOOLS) assert.ok(text.includes(name), name);
+  });
 });
 
 test("list_agents: every row shows label, definition, lifecycle, liveness, activity and terminal", async () => {

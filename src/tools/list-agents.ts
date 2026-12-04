@@ -23,9 +23,11 @@ const HANDOFF_GUIDANCE =
 
 const UNRESOLVED_GUIDANCE =
   "Use list_agents when fresh agent state is materially needed for a control or recovery decision; do not use it for progress polling. " +
-  "Use inspect_agent for bounded live terminal evidence and read_agent_transcript for bounded persisted conversation and tool evidence. " +
-  "When further progress depends only on unresolved agent work, end the turn without concluding; pelegate delivers results and questions automatically. " +
-  "Do not poll or actively wait solely for those agent results. Continue necessary work you still own. Do not take over an agent's unresolved assignment.";
+  "Follow current available_tools and revalidation: steer_agent queues a cooperative correction for pi to deliver after the current assistant turn and its tool calls reach a steering boundary; it does not preempt the current operation. interrupt_agent requests cancellation and replacement; acknowledgement is not proof of settlement or continuation. " +
+  "Use reply_agent only to answer that agent's exact pending await_owner question. stop_agent abandons an eligible agent and its unfinished assignment. inspect_agent provides bounded live terminal evidence; read_agent_transcript provides bounded persisted conversation and tool evidence. " +
+  "When further progress depends only on unresolved agent work, handle required control and continue necessary work you still own, then end the turn without concluding; pelegate delivers results and questions automatically. " +
+  "Do not poll or actively wait solely for those agent results. " +
+  "A lost agent remains unresolved; its terminal disappearing is not completion. Do not control, close, replace, or infer completion of an agent whose state is unknown. Do not take over an agent's unresolved assignment.";
 
 const listParameters = Type.Object({}, { additionalProperties: false });
 
