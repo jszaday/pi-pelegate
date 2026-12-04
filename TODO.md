@@ -188,3 +188,21 @@ Deferred items only. Priority: P2 important, P3 later.
 
 - Current behavior: `sweepStaleTemporaryFiles` in `src/store/fs-atomic.ts` checks once that the directory is not a symlink, then lstat-and-unlinks each temp name by path. A directory on that path swapped to a symlink after the check could make the unlink delete a file outside the store directory. Mailbox directories are private (0700). Callers are `#sweepTemporaryFiles` in `src/store/mailbox.ts` and the sweep in `src/store/evidence.ts`. This is inferred from reading the code; it has not been reproduced.
 - Trigger: store directories become writable by other users, for example in a shared location, or a sweep is seen deleting a file outside a store directory.
+
+## P3: `root-logging`
+
+- Current behavior: the default logger has no persistent log. It drops debug, info and warn messages and shows only errors as a pi alert, so warnings are not visible anywhere.
+- Trigger: a problem report needs a warning to diagnose it, or a persistent log is wanted.
+- Pointer: `alertingLogger` in `src/runtime/owner-root.ts`.
+
+## P3: `session-restart-context`
+
+- Current behavior: a session restarted on the same runtime gets a fresh notifier and a fresh `ChildSession` adapter without pi's context until the next pi event. Alerts raised before then go to the logger.
+- Trigger: an alert is lost or misplaced after a session restart on the same runtime.
+- Pointer: `NotifierSlot` in `src/runtime/owner-root.ts`.
+
+## P3: `child-owner-widget`
+
+- Current behavior: a delegating child shows only the child identity widget, not a row per grandchild. Both widgets share the `pelegate` key. `/pelegate` lists the grandchildren.
+- Trigger: a user of a delegating child needs the grandchildren in the widget.
+- Pointer: `installChildRoot` in `src/runtime/child-root.ts`, where `createChildStatusWidget` is set up.
