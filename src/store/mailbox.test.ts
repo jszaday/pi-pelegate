@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -34,6 +35,7 @@ import {
   type StoreWorkspace,
 } from "../../test/support/store-fixtures.ts";
 import { FileMailboxStore, MailboxError } from "./mailbox.ts";
+import { CapturingLogger } from "../../test/support/service-harness.ts";
 import { MAILBOX_DIR_LENGTH } from "./paths.ts";
 
 let ws: StoreWorkspace;
@@ -583,6 +585,154 @@ test("collect deletes while it still holds the claim, so a concurrent resume is 
   assert.equal(existsSync(mb), false);
 });
 
+// -- retention keeps undelivered results ---------------------------------------------------
+
+function ownerMessageRecord(n: number) {
+  const { outcome: _outcome, completedAt: _completedAt, ...envelope } = result(n, uuid(900));
+  return { ...envelope, kind: "ownerMessage" as const, text: `note ${n}` };
+}
+
+/** A workspace whose processed set holds only 64 ids, with a settled mailbox far past retention. */
+function retentionWorkspace(
+  logger?: ConstructorParameters<typeof FileMailboxStore>[0]["logger"],
+  probe?: () => void,
+) {
+  const settings = settingsWith({ mailbox: { processedIdLimit: 64 } });
+  const w = storeWorkspace(settings);
+  const store = new FileMailboxStore({
+    mailboxRoot: w.mailboxRoot,
+    peersRoot: w.peersRoot,
+    locksDir: w.locksDir,
+    kinds: KINDS,
+    settings: () => {
+      probe?.();
+      return settings;
+    },
+    clock: w.clock,
+    ...(logger ? { logger } : {}),
+  });
+  const mb = store.locate("scope-session", "worker");
+  store.writeState(mb, agentState({ lifecycle: "settled", updatedAt: 1 }));
+  return { w, store, mb };
+}
+
+test("collect removes a mailbox whose processed result fell out of the processed window", () => {
+  const { w, store, mb } = retentionWorkspace();
+  try {
+    // 70 owner records, all processed in order: only the last 64 ids are remembered.
+    for (let n = 1; n <= 69; n++) {
+      store.append(mb, "ownerMessage", ownerMessageRecord(n));
+      store.markProcessed(mb, "owner", uuid(n));
+    }
+    store.append(mb, "result", result(70, uuid(900)));
+    store.markProcessed(mb, "owner", uuid(70));
+    assert.equal(store.isProcessed(mb, "owner", uuid(1)), false, "the window really overflowed");
+    const report = store.collect(w.clock.now());
+    assert.deepEqual(report.removed, [mb]);
+    assert.deepEqual(report.issues, []);
+  } finally {
+    w.cleanup();
+  }
+});
+
+test("collect removes a mailbox whose old result id was forgotten and ignores owner messages", () => {
+  const { w, store, mb } = retentionWorkspace();
+  try {
+    store.append(mb, "result", result(1, uuid(900)));
+    store.markProcessed(mb, "owner", uuid(1));
+    for (let n = 2; n <= 70; n++) {
+      store.append(mb, "ownerMessage", ownerMessageRecord(n));
+      store.markProcessed(mb, "owner", uuid(n));
+    }
+    assert.equal(store.isProcessed(mb, "owner", uuid(1)), false);
+    assert.deepEqual(store.collect(w.clock.now()).removed, [mb]);
+  } finally {
+    w.cleanup();
+  }
+});
+
+test("collect keeps a mailbox with an unprocessed result and says why, once", () => {
+  const { w, store, mb } = retentionWorkspace();
+  try {
+    for (let n = 1; n <= 70; n++) {
+      store.append(mb, "ownerMessage", ownerMessageRecord(n));
+      store.markProcessed(mb, "owner", uuid(n));
+    }
+    store.append(mb, "result", result(71, uuid(900)));
+    const first = store.collect(w.clock.now());
+    assert.deepEqual(first.removed, []);
+    assert.equal(first.issues.length, 1);
+    assert.equal(first.issues[0]!.mailbox, mb);
+    assert.match(
+      first.issues[0]!.message,
+      /not processed.*resume the owner session.*delete the mailbox by hand/,
+    );
+    const second = store.collect(w.clock.now());
+    assert.deepEqual(second.removed, []);
+    assert.deepEqual(second.issues, [], "no repeated notice on the next sweep");
+    store.markProcessed(mb, "owner", uuid(71));
+    assert.deepEqual(store.collect(w.clock.now()).removed, [mb]);
+  } finally {
+    w.cleanup();
+  }
+});
+
+test("collect keeps an unprocessed result while the processed set has never overflowed", () => {
+  const { w, store, mb } = retentionWorkspace();
+  try {
+    store.append(mb, "result", result(1, uuid(900)));
+    store.append(mb, "ownerMessage", ownerMessageRecord(2));
+    store.markProcessed(mb, "owner", uuid(2));
+    assert.deepEqual(store.collect(w.clock.now()).removed, []);
+    assert.equal(existsSync(mb), true);
+  } finally {
+    w.cleanup();
+  }
+});
+
+test("collect reads record names, not record bodies: a damaged processed result does not block removal", () => {
+  const { w, store, mb } = retentionWorkspace();
+  try {
+    store.append(mb, "result", result(1, uuid(900)));
+    store.markProcessed(mb, "owner", uuid(1));
+    const file = join(mb, "to-owner", readdirSync(join(mb, "to-owner"))[0]!);
+    writeFileSync(file, "{not json");
+    const report = store.collect(w.clock.now());
+    assert.deepEqual(report.removed, [mb]);
+    assert.deepEqual(report.issues, []);
+  } finally {
+    w.cleanup();
+  }
+});
+
+test("collect checks for unprocessed results while it holds the claim", () => {
+  let armed = false;
+  let target = "";
+  const held: boolean[] = [];
+  const { w, store, mb } = retentionWorkspace(undefined, () => {
+    if (!armed) return;
+    armed = false; // claim() reads no settings, so this cannot recurse
+    try {
+      store.claim(target)();
+      held.push(false);
+    } catch (error) {
+      held.push(error instanceof MailboxError && error.code === "MAILBOX_CLAIM_OCCUPIED");
+    }
+    armed = true;
+  });
+  try {
+    store.append(mb, "result", result(1, uuid(900)));
+    store.markProcessed(mb, "owner", uuid(1));
+    target = mb;
+    armed = true;
+    assert.deepEqual(store.collect(w.clock.now()).removed, [mb]);
+    armed = false;
+    assert.ok(held.includes(true), `no settings read happened under the claim: ${held}`);
+  } finally {
+    w.cleanup();
+  }
+});
+
 test("collect and remove refuse a mailbox that is a symlink and leave its target alone", () => {
   const outside = mkdtempSync(join(tmpdir(), "pelegate-outside-"));
   try {
@@ -710,6 +860,37 @@ test("watch sees a change through fs.watch before any poll (real clock, poll set
       new Promise((_, reject) => setTimeout(() => reject(new Error("fs.watch never fired")), 5000)),
     ]);
   } finally {
+    stop();
+  }
+});
+
+test("watch logs an unreadable directory once, with the directory and the action, then once when it recovers", () => {
+  const logger = new CapturingLogger();
+  const store = new FileMailboxStore({
+    mailboxRoot: ws.mailboxRoot,
+    peersRoot: ws.peersRoot,
+    locksDir: ws.locksDir,
+    kinds: KINDS,
+    settings: () => ws.settings,
+    clock: ws.clock,
+    logger,
+  });
+  mkdirSync(box(), { recursive: true });
+  const stop = store.watch(box(), () => {});
+  try {
+    chmodSync(box(), 0o000);
+    for (let tick = 0; tick < 4; tick++) ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
+    chmodSync(box(), 0o700);
+    const warns = logger.at("warn").filter((l) => /cannot read/.test(l.message));
+    assert.equal(warns.length, 1, "one warning, not one per tick");
+    assert.ok(warns[0]!.message.includes(box()), "names the directory");
+    assert.match(warns[0]!.message, /Fix the directory permissions or remove the mailbox/);
+    ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
+    assert.equal(logger.at("info").filter((l) => /again/.test(l.message)).length, 1);
+    ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
+    assert.equal(logger.at("info").filter((l) => /again/.test(l.message)).length, 1, "once");
+  } finally {
+    chmodSync(box(), 0o700);
     stop();
   }
 });

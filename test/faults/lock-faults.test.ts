@@ -143,7 +143,11 @@ test("a corrupt mailbox claim error names the path and the action", (t) => {
   assert.throws(
     () => ws.store.claim(box),
     (error: unknown) =>
-      error instanceof Error && error.message.includes(box) && /remove|delete/.test(error.message),
+      error instanceof Error &&
+      error.message.includes(box) &&
+      /claim directory/.test(error.message) &&
+      !/claim file/.test(error.message) &&
+      /remove|delete/.test(error.message),
   );
 });
 

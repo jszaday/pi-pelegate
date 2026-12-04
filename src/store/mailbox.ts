@@ -44,7 +44,11 @@ import {
   sweepStaleTemporaryFiles,
   writeFileAtomically,
 } from "./fs-atomic.ts";
-import { claimProcessLock, ProcessLockOccupiedError } from "./lock.ts";
+import {
+  claimProcessLock,
+  ProcessLockOccupiedError,
+  ProcessLockUnverifiableError,
+} from "./lock.ts";
 import {
   byteLength,
   isNotFound,
@@ -113,6 +117,8 @@ export class FileMailboxStore implements MailboxStore {
   readonly #mailboxRoot: string;
   readonly #peersRoot: string;
   readonly #locksDir: string;
+  /** Mailboxes already reported as kept for an unprocessed result, so a sweep does not repeat the notice. */
+  readonly #kept = new Set<MailboxId>();
 
   constructor(options: FileMailboxStoreOptions) {
     this.#o = options;
@@ -200,9 +206,9 @@ export class FileMailboxStore implements MailboxStore {
     } catch (error) {
       if (error instanceof ProcessLockOccupiedError)
         throw new MailboxError("MAILBOX_CLAIM_OCCUPIED", error.message, { cause: error });
-      if (error instanceof Error && error.message.startsWith("Unable to verify"))
+      if (error instanceof ProcessLockUnverifiableError)
         throw new Error(
-          `${error.message}: the claim file ${join(path, CLAIM_FILE)} is unreadable or damaged; if no agent is starting in ${path}, delete ${join(path, CLAIM_FILE)} and retry`,
+          `${error.message}: the claim directory ${join(path, CLAIM_FILE)} is unreadable or damaged; if no agent is starting in ${path}, delete ${join(path, CLAIM_FILE)} and retry`,
           { cause: error.cause ?? error },
         );
       throw error;
@@ -548,17 +554,35 @@ export class FileMailboxStore implements MailboxStore {
     let stopped = false;
     let pending: TimerHandle | undefined;
     let last = signature();
+    // Logged once when reading starts failing and once when it recovers, not on every poll tick.
+    let unreadable = false;
+    const read = (): string | undefined => {
+      try {
+        const value = signature();
+        if (unreadable) {
+          unreadable = false;
+          this.#o.logger?.info("mailbox watcher can read its directories again", {
+            dirs: dirs(),
+          });
+        }
+        return value;
+      } catch (error) {
+        if (!unreadable) {
+          unreadable = true;
+          this.#o.logger?.warn(
+            `mailbox watcher cannot read ${dirs().join(", ")} (${String(error)}); it retries every poll tick and logs again once readable. Fix the directory permissions or remove the mailbox.`,
+            { dirs: dirs(), error: String(error) },
+          );
+        }
+        return undefined;
+      }
+    };
 
     const fire = () => {
       if (stopped) return;
-      try {
-        last = signature();
-      } catch (error) {
-        this.#o.logger?.warn("mailbox watcher could not read the watched directory; retrying", {
-          error: String(error),
-        });
-        return;
-      }
+      const next = read();
+      if (next === undefined) return;
+      last = next;
       try {
         onChange();
       } catch (error) {
@@ -598,14 +622,9 @@ export class FileMailboxStore implements MailboxStore {
     const poll = clock.setInterval(() => {
       if (stopped) return;
       attach();
-      // An unreadable directory (EACCES) must not escape the timer callback: log it and retry next tick.
-      try {
-        if (signature() !== last) fire();
-      } catch (error) {
-        this.#o.logger?.warn("mailbox watcher could not read the watched directory; retrying", {
-          error: String(error),
-        });
-      }
+      // An unreadable directory (EACCES) must not escape the timer callback: `read` logs it once and the next tick retries.
+      const next = read();
+      if (next !== undefined && next !== last) fire();
     }, this.#o.settings().mailbox.watchFallbackPollMs);
 
     return () => {
@@ -661,8 +680,6 @@ export class FileMailboxStore implements MailboxStore {
       if (state.lifecycle !== "settled" && state.lifecycle !== "exited") continue;
       if (state.updatedAt >= olderThan) continue;
       try {
-        // Never delete a record the owner has not processed, however old: the owner may just be away.
-        if (this.#hasUnprocessedOwnerRecord(mailbox)) continue;
         // A live startup claim means the mailbox is being resumed right now: leave it.
         let release: Release;
         try {
@@ -672,6 +689,13 @@ export class FileMailboxStore implements MailboxStore {
           throw error;
         }
         try {
+          // Checked while holding the claim, so a resume cannot slip in between check and delete.
+          // Never delete a result the owner has not processed, however old: the owner may just be away.
+          if (this.#hasUnprocessedResult(mailbox)) {
+            this.#noticeKept(mailbox, report);
+            continue;
+          }
+          this.#kept.delete(mailbox);
           // Delete while still holding the claim, so a resume cannot start writing into a
           // mailbox that is about to disappear. Releasing a claim whose directory is gone is a no-op.
           this.remove(mailbox);
@@ -687,13 +711,49 @@ export class FileMailboxStore implements MailboxStore {
     return report;
   }
 
-  #hasUnprocessedOwnerRecord(mailbox: MailboxId): boolean {
-    const kinds = [...this.#kinds.values()]
-      .filter((def) => def.delivery.recipient === "owner")
-      .map((def) => def.name);
-    return this.list(mailbox, kinds).some(
-      ({ record }) => !this.isProcessed(mailbox, "owner", record.id),
+  /** Reports a mailbox kept for an unprocessed result once per store instance, not on every sweep. */
+  #noticeKept(mailbox: MailboxId, report: MailboxGcReport): void {
+    if (this.#kept.has(mailbox)) return;
+    this.#kept.add(mailbox);
+    pushIssue(report.issues, this.#o.settings().mailbox.issueLimit, {
+      mailbox,
+      message: `${mailbox} is past retention but holds a result its owner has not processed, so it was kept; resume the owner session to deliver it, or delete the mailbox by hand if the result is unwanted`,
+    });
+  }
+
+  /**
+   * True when a result record (an owner-bound, collected kind) is not yet processed by the owner.
+   * Ids come from file names and the processed set is read once. The set keeps only the last
+   * `processedIdLimit` ids, so once it is full an id missing from it whose sequence is below a
+   * processed record's in the same directory is taken as forgotten, not unprocessed (the owner
+   * delivers in sequence order).
+   */
+  #hasUnprocessedResult(mailbox: MailboxId): boolean {
+    const path = this.#assertManaged(mailbox);
+    const owned = [...this.#kinds.values()].filter((def) => def.delivery.recipient === "owner");
+    const protectedPrefixes = new Set(
+      owned
+        .filter((def) => def.delivery.retention === "collected")
+        .map((def) => def.storage.prefix),
     );
+    const ids = this.#readProcessed(mailbox, "owner");
+    const processed = new Set(ids);
+    const forgetting = ids.length >= this.#o.settings().mailbox.processedIdLimit;
+    for (const directory of new Set(owned.map((def) => def.storage.directory))) {
+      const prefixes = new Set(
+        owned.filter((def) => def.storage.directory === directory).map((def) => def.storage.prefix),
+      );
+      const candidates: { seq: number; id: string }[] = [];
+      let highestProcessed = 0;
+      for (const name of listNames(join(path, directory))) {
+        const parsed = parseRecordFileName(name);
+        if (!parsed || !prefixes.has(parsed.prefix)) continue;
+        if (processed.has(parsed.id)) highestProcessed = Math.max(highestProcessed, parsed.seq);
+        else if (protectedPrefixes.has(parsed.prefix)) candidates.push(parsed);
+      }
+      if (candidates.some(({ seq }) => !forgetting || seq > highestProcessed)) return true;
+    }
+    return false;
   }
 
   /** Deletes `.<name>.<uuid>.tmp` debris older than `olderThan` from every surviving mailbox and peer inbox. */

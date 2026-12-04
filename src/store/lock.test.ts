@@ -22,6 +22,7 @@ import {
   acquireProcessLock,
   claimProcessLock,
   ProcessLockOccupiedError,
+  ProcessLockUnverifiableError,
   readLiveProcessLock,
   readProcessLockStatus,
 } from "./lock.ts";
@@ -388,6 +389,34 @@ test("stale recovery removes metadata only after verifying the stale owner", () 
     throws(() => readdirSync(path), { code: "ENOENT" });
   } finally {
     rmSync(path, { recursive: true, force: true });
+  }
+});
+
+test("an unverifiable lock throws the typed error, and an occupied one does not", () => {
+  const path = temporaryPath();
+  try {
+    mkdirSync(path, 0o700);
+    writeFileSync(join(path, "metadata"), "metadata");
+    throws(
+      () => claimProcessLock(path),
+      (error: unknown) =>
+        error instanceof ProcessLockUnverifiableError && error.code === "PROCESS_LOCK_UNVERIFIABLE",
+    );
+  } finally {
+    rmSync(path, { recursive: true, force: true });
+  }
+  const live = temporaryPath();
+  const release = claimProcessLock(live);
+  try {
+    throws(
+      () => claimProcessLock(live),
+      (error: unknown) =>
+        error instanceof ProcessLockOccupiedError &&
+        !(error instanceof ProcessLockUnverifiableError),
+    );
+  } finally {
+    release();
+    rmSync(live, { recursive: true, force: true });
   }
 });
 

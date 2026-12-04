@@ -142,8 +142,8 @@ test("orphan gc: a result the dead owner never received survives the reclaim and
   assert.equal(world.seenOf("result").length, 1, "never delivered twice");
 });
 
-// `MailboxStore.collect` keeps a settled or exited mailbox whose owner-bound records the owner has
-// not processed, however old: the owner may just be away.
+// `MailboxStore.collect` keeps a settled or exited mailbox whose result the owner has not
+// processed, however old: the owner may just be away.
 test("retention after a long owner outage keeps a mailbox whose result was never delivered", async (t) => {
   const world = orphanWorld(t);
   await world.startOwner();
@@ -161,7 +161,7 @@ test("retention after a long owner outage keeps a mailbox whose result was never
   await world.drive(other.collectGarbage());
   world.w.clock.advance(world.settings.mailbox.retentionMs + 1);
   await world.drive(other.collectGarbage());
-  assert.equal(mailboxes(world).length, 1, "the undelivered result's mailbox was removed");
+  assert.equal(mailboxes(world).length, 1, "the undelivered result's mailbox must be kept");
   const fresh = world.buildOwner();
   await world.startOwner(fresh);
   await world.flush(8);

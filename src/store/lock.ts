@@ -17,6 +17,11 @@ export class ProcessLockOccupiedError extends Error {
   readonly code = "PROCESS_LOCK_OCCUPIED";
 }
 
+/** A lock whose owner could not be verified (damaged, unreadable or unprovable); callers match this type, not the message. */
+export class ProcessLockUnverifiableError extends Error {
+  readonly code = "PROCESS_LOCK_UNVERIFIABLE";
+}
+
 export type ProcessLockClaim = { pid: number; id: string };
 
 /** Lock directories live directly under `locksDir`, which the caller owns and resolves. */
@@ -274,7 +279,7 @@ function publishClaim(parent: string, claimDir: string, owner: string, payload: 
 
 export function readLiveProcessLock(path: string, name = "process lock"): ProcessLockClaim {
   const { claim, live } = readProcessLockStatus(path, name);
-  if (!live) throw new Error(`Unable to verify ${name}`);
+  if (!live) throw new ProcessLockUnverifiableError(`Unable to verify ${name}`);
   return claim;
 }
 
@@ -288,13 +293,13 @@ export function readProcessLockStatus(
   try {
     ({ owner } = lockOwnerEntry(path, verifyIntegrity));
   } catch (error) {
-    throw new Error(verifyMessage, { cause: error });
+    throw new ProcessLockUnverifiableError(verifyMessage, { cause: error });
   }
   try {
     const record = readProcessLockOwner(path, owner, verifyIntegrity);
     return { claim: publicClaim(record), live: processOwnerExists(record) };
   } catch (error) {
-    throw new Error(verifyMessage, { cause: error });
+    throw new ProcessLockUnverifiableError(verifyMessage, { cause: error });
   }
 }
 
@@ -330,7 +335,7 @@ export function acquireProcessLock(
     lockOwnerEntry(claimDir, verifyIntegrity);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT")
-      throw new Error(verifyMessage, { cause: error });
+      throw new ProcessLockUnverifiableError(verifyMessage, { cause: error });
   }
 
   try {
@@ -346,7 +351,7 @@ export function acquireProcessLock(
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT")
         throw new ProcessLockOccupiedError(occupiedMessage);
-      throw new Error(verifyMessage, { cause: error });
+      throw new ProcessLockUnverifiableError(verifyMessage, { cause: error });
     }
     let staleOwner: LockOwner;
     try {
@@ -359,26 +364,26 @@ export function acquireProcessLock(
         } catch (checkError) {
           if ((checkError as NodeJS.ErrnoException).code === "ENOENT")
             throw new ProcessLockOccupiedError(occupiedMessage);
-          throw new Error(verifyMessage, { cause: checkError });
+          throw new ProcessLockUnverifiableError(verifyMessage, { cause: checkError });
         }
 
         if (currentOwner !== observedOwner) {
           try {
             readProcessLockOwner(claimDir, currentOwner, verifyIntegrity);
           } catch (checkError) {
-            throw new Error(verifyMessage, { cause: checkError });
+            throw new ProcessLockUnverifiableError(verifyMessage, { cause: checkError });
           }
 
           throw new ProcessLockOccupiedError(occupiedMessage);
         }
       }
-      throw new Error(verifyMessage, { cause: error });
+      throw new ProcessLockUnverifiableError(verifyMessage, { cause: error });
     }
     try {
       if (processOwnerExists(staleOwner)) throw new ProcessLockOccupiedError(occupiedMessage);
     } catch (error) {
       if (error instanceof ProcessLockOccupiedError) throw error;
-      throw new Error(verifyMessage, { cause: error });
+      throw new ProcessLockUnverifiableError(verifyMessage, { cause: error });
     }
     // Move the complete, verified stale claim out of the canonical name in one
     // operation. Never unlink the owner while leaving an empty canonical
@@ -395,7 +400,7 @@ export function acquireProcessLock(
       // Another contender quarantined the stale claim first: it won the break, so this one is occupied.
       if ((error as NodeJS.ErrnoException).code === "ENOENT")
         throw new ProcessLockOccupiedError(occupiedMessage);
-      throw new Error(verifyMessage, { cause: error });
+      throw new ProcessLockUnverifiableError(verifyMessage, { cause: error });
     }
     try {
       fs.renameSync(claimDir, quarantine);
@@ -441,7 +446,7 @@ export function acquireProcessLock(
     } catch (error) {
       restoreQuarantine();
       if (error instanceof ProcessLockOccupiedError) throw error;
-      throw new Error(verifyMessage, { cause: error });
+      throw new ProcessLockUnverifiableError(verifyMessage, { cause: error });
     }
     options.afterStaleOwnerRemoved?.();
     try {
@@ -483,21 +488,27 @@ function releaseProcessLock(
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
     if (error instanceof UnsafeProcessLockError)
-      throw new Error(`Unable to verify ${name} ownership`, { cause: error });
+      throw new ProcessLockUnverifiableError(`Unable to verify ${name} ownership`, {
+        cause: error,
+      });
     // A lease whose owner has already disappeared or been replaced must not
     // affect the current lock generation.
     try {
       if (ownerMissing(ownerPath)) return;
     } catch (missing) {
-      throw new Error(`Unable to verify ${name} ownership`, { cause: missing });
+      throw new ProcessLockUnverifiableError(`Unable to verify ${name} ownership`, {
+        cause: missing,
+      });
     }
-    throw new Error(`Unable to verify ${name} ownership`, { cause: error });
+    throw new ProcessLockUnverifiableError(`Unable to verify ${name} ownership`, { cause: error });
   }
   if (owner !== basename(ownerPath)) {
     try {
       if (ownerMissing(ownerPath)) return;
     } catch (error) {
-      throw new Error(`Unable to verify ${name} ownership`, { cause: error });
+      throw new ProcessLockUnverifiableError(`Unable to verify ${name} ownership`, {
+        cause: error,
+      });
     }
     throw new Error(`${name[0].toUpperCase()}${name.slice(1)} ownership changed`);
   }
@@ -506,7 +517,7 @@ function releaseProcessLock(
     current = readProcessLockOwner(claimDir, basename(ownerPath), verifyIntegrity);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT" && ownerMissing(ownerPath)) return;
-    throw new Error(`Unable to verify ${name} ownership`, { cause: error });
+    throw new ProcessLockUnverifiableError(`Unable to verify ${name} ownership`, { cause: error });
   }
   if (current.pid !== claim.pid || current.id !== claim.id)
     throw new Error(`${name[0].toUpperCase()}${name.slice(1)} ownership changed`);
@@ -522,7 +533,7 @@ function releaseProcessLock(
     if (relocated.pid !== claim.pid || relocated.id !== claim.id)
       throw new Error("Process lock generation changed");
   } catch (error) {
-    throw new Error(`Unable to verify ${name} ownership`, { cause: error });
+    throw new ProcessLockUnverifiableError(`Unable to verify ${name} ownership`, { cause: error });
   }
   unlinkMetadata(retired, metadata);
   fs.unlinkSync(join(retired, retiredOwner));

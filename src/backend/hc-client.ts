@@ -90,8 +90,12 @@ function abortable<T>(p: Promise<T>, signal: AbortSignal | undefined, what: stri
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
-/** The one field each method's callers cannot work without. */
-const RESULT_FIELDS: Partial<Record<HcMethodName, readonly [string, (v: unknown) => boolean]>> = {
+/**
+ * The one field each method's callers cannot work without. Exhaustive over the methods (`hello` is
+ * validated by `validateHello`), so a new method fails the typecheck until it names its field.
+ */
+const RESULT_FIELDS = {
+  "events.subscribe": ["terminals", Array.isArray],
   "server.status": ["pid", (v) => typeof v === "number"],
   "terminal.run": ["address", (v) => typeof v === "string"],
   "terminal.get": ["address", (v) => typeof v === "string"],
@@ -101,11 +105,15 @@ const RESULT_FIELDS: Partial<Record<HcMethodName, readonly [string, (v: unknown)
   "terminal.rm": ["removed", (v) => typeof v === "string"],
   "terminal.read": ["text", (v) => typeof v === "string"],
   "terminal.interrupt": ["key", (v) => typeof v === "string"],
-};
+} as const satisfies Record<
+  Exclude<HcMethodName, "hello">,
+  readonly [string, (v: unknown) => boolean]
+>;
 
 function assertResultShape(method: HcMethodName, result: unknown): void {
+  if (method === "hello") return;
   const need = RESULT_FIELDS[method];
-  if (!need || (isRecord(result) && need[1](result[need[0]]))) return;
+  if (isRecord(result) && need[1](result[need[0]])) return;
   throw hcError(
     "protocol",
     `hc answered ${method} without a valid "${need[0]}" field; update hc and pelegate to matching releases, or report it with the hc version`,
