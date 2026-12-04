@@ -1,0 +1,261 @@
+// One place every service test builds its world: the fake hc, a fake clock and ids, the real
+// mailbox and evidence stores on a temp directory, identity factories, a recording Notifier, a
+// scripted child session, and a capturing logger and trace sink. Workers extend what they need
+// locally (wrap or subclass); keep this file to what two or more services share.
+//
+//   const world = serviceWorld();
+//   t.after(world.cleanup);
+//   world.hc.run(...); world.clock.advance(1000); world.notifier.delivered; ...
+//
+// Hook: the definition catalog needs a DefinitionSource and pi's frontmatter parser, so it is not
+// built here; a test that needs one assigns `world.catalog`.
+
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { KINDS } from "../../src/kinds/registry.ts";
+import type { DefinitionCatalog } from "../../src/ports/definitions.ts";
+import type {
+  ChildContract,
+  ChildSession,
+  ContextUsage,
+  InjectMode,
+  LogFields,
+  LogLevel,
+  Logger,
+  Notifier,
+  OwnerNotice,
+  SelfIdentity,
+  SettledInfo,
+  TraceEvent,
+  TraceSink,
+  Unsubscribe,
+} from "../../src/ports/runtime.ts";
+import type { Settings } from "../../src/settings/schema.ts";
+import type { CommonDeps } from "../../src/services/shared/deps.ts";
+import { FileEvidenceStore } from "../../src/store/evidence.ts";
+import { FileMailboxStore } from "../../src/store/mailbox.ts";
+import { FakeClock } from "./fake-clock.ts";
+import { FakeHc } from "./fake-hc.ts";
+import { FakeIds } from "./fake-ids.ts";
+import { settingsWith } from "./store-fixtures.ts";
+
+export const OWNER_SESSION_ID = "owner-session";
+export const SCOPE_ID = "owner-session";
+export const TEST_VERSION = "0.0.0-test";
+
+export interface LogLine {
+  level: LogLevel;
+  message: string;
+  fields?: LogFields;
+}
+
+/** Logger that keeps every line. */
+export class CapturingLogger implements Logger {
+  readonly lines: LogLine[] = [];
+  debug = (message: string, fields?: LogFields) => this.#add("debug", message, fields);
+  info = (message: string, fields?: LogFields) => this.#add("info", message, fields);
+  warn = (message: string, fields?: LogFields) => this.#add("warn", message, fields);
+  error = (message: string, fields?: LogFields) => this.#add("error", message, fields);
+
+  at(level: LogLevel): LogLine[] {
+    return this.lines.filter((l) => l.level === level);
+  }
+
+  #add(level: LogLevel, message: string, fields?: LogFields): void {
+    this.lines.push({ level, message, ...(fields === undefined ? {} : { fields }) });
+  }
+}
+
+/** TraceSink that keeps every event. */
+export class CapturingTrace implements TraceSink {
+  readonly events: TraceEvent[] = [];
+  emit(event: TraceEvent): void {
+    this.events.push(event);
+  }
+}
+
+/** Notifier that records deliveries and alerts. */
+export class RecordingNotifier implements Notifier {
+  readonly delivered: OwnerNotice[] = [];
+  readonly alerts: { text: string; level: "info" | "warning" | "error" }[] = [];
+  /** Set to make `deliver` throw, as pi does when it rejects a message. */
+  failDeliveryWith?: Error;
+
+  deliver(notice: OwnerNotice): void {
+    if (this.failDeliveryWith) throw this.failDeliveryWith;
+    this.delivered.push(notice);
+  }
+
+  alert(text: string, level: "info" | "warning" | "error"): void {
+    this.alerts.push({ text, level });
+  }
+}
+
+/** A ChildSession whose idleness, model and settles the test scripts. */
+export class ScriptedChildSession implements ChildSession {
+  /** Every injection, in order. */
+  readonly injections: { text: string; mode: InjectMode }[] = [];
+  /** Every `appendEntry` call, in order. */
+  readonly entries: { customType: string; data: unknown }[] = [];
+  aborts = 0;
+  idle = true;
+  modelInfo: { id: string; thinking?: string } | undefined = { id: "test-model" };
+  usage: ContextUsage | undefined;
+  readonly #listeners = new Set<(info: SettledInfo) => void>();
+
+  readonly #id: string;
+  readonly #file: string | undefined;
+
+  constructor(id = "child-session", file?: string) {
+    this.#id = id;
+    this.#file = file;
+  }
+
+  sendUserMessage(text: string, mode: InjectMode): void {
+    this.injections.push({ text, mode });
+  }
+  abort(): void {
+    this.aborts += 1;
+  }
+  isIdle(): boolean {
+    return this.idle;
+  }
+  onSettled(listener: (info: SettledInfo) => void): Unsubscribe {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+  sessionId(): string {
+    return this.#id;
+  }
+  sessionFile(): string | undefined {
+    return this.#file;
+  }
+  contextUsage(): ContextUsage | undefined {
+    return this.usage;
+  }
+  model(): { id: string; thinking?: string } | undefined {
+    return this.modelInfo;
+  }
+  appendEntry(customType: string, data: unknown): void {
+    this.entries.push({ customType, data });
+  }
+
+  /** Fires `onSettled` listeners and leaves the session idle. */
+  settle(info: SettledInfo = { aborted: false }): void {
+    this.idle = true;
+    for (const listener of this.#listeners) listener(info);
+  }
+
+  get listenerCount(): number {
+    return this.#listeners.size;
+  }
+}
+
+export function ownerIdentity(patch: Partial<SelfIdentity> = {}): SelfIdentity {
+  return {
+    role: "owner",
+    sessionId: OWNER_SESSION_ID,
+    cwd: "/work",
+    agentDir: "/agent",
+    scopeId: SCOPE_ID,
+    depth: 0,
+    ...patch,
+  };
+}
+
+export function childIdentity(
+  patch: Partial<SelfIdentity> = {},
+  contract: Partial<ChildContract> = {},
+): SelfIdentity {
+  const child: ChildContract = {
+    mailbox: "/agent/pelegate/mailboxes/child",
+    runId: "11111111-1111-4111-8111-111111111111",
+    ownerSessionId: OWNER_SESSION_ID,
+    label: "worker",
+    definition: "scout",
+    allowedDefinitions: ["scout"],
+    ...contract,
+  };
+  return {
+    role: "child",
+    sessionId: "child-session",
+    cwd: "/work",
+    agentDir: "/agent",
+    scopeId: SCOPE_ID,
+    depth: 1,
+    child,
+    ...patch,
+  };
+}
+
+export interface ServiceWorld {
+  dir: string;
+  hc: FakeHc;
+  clock: FakeClock;
+  ids: FakeIds;
+  logger: CapturingLogger;
+  trace: CapturingTrace;
+  notifier: RecordingNotifier;
+  settings: Settings;
+  identity: SelfIdentity;
+  store: FileMailboxStore;
+  evidence: FileEvidenceStore;
+  /** CommonDeps over the fakes above. */
+  deps: CommonDeps;
+  /** Hook for tests that build a definition catalog (see the header). */
+  catalog?: DefinitionCatalog;
+  /** A new scripted child session. */
+  childSession(id?: string, file?: string): ScriptedChildSession;
+  cleanup(): void;
+}
+
+export interface ServiceWorldOptions {
+  settings?: Settings;
+  identity?: SelfIdentity;
+  coreId?: string;
+  startTime?: number;
+}
+
+/** Builds the world. The caller registers `world.cleanup` (for example `t.after(world.cleanup)`). */
+export function serviceWorld(options: ServiceWorldOptions = {}): ServiceWorld {
+  const dir = mkdtempSync(join(tmpdir(), "pelegate-service-"));
+  const clock = new FakeClock(options.startTime ?? 1700000000000);
+  const ids = new FakeIds();
+  const logger = new CapturingLogger();
+  const trace = new CapturingTrace();
+  const settings = options.settings ?? settingsWith();
+  const identity = options.identity ?? ownerIdentity({ agentDir: dir });
+  const hc = new FakeHc({ now: () => clock.now(), coreId: options.coreId });
+  const store = new FileMailboxStore({
+    mailboxRoot: join(dir, "mailboxes"),
+    peersRoot: join(dir, "peers"),
+    locksDir: join(dir, "locks"),
+    kinds: KINDS,
+    settings: () => settings,
+    clock,
+    logger,
+  });
+  const evidence = new FileEvidenceStore({
+    root: join(dir, "evidence"),
+    settings: () => settings,
+    clock,
+    ids,
+  });
+  return {
+    dir,
+    hc,
+    clock,
+    ids,
+    logger,
+    trace,
+    notifier: new RecordingNotifier(),
+    settings,
+    identity,
+    store,
+    evidence,
+    deps: { clock, ids, logger, trace, settings, identity, pelegateVersion: TEST_VERSION },
+    childSession: (id, file) => new ScriptedChildSession(id, file),
+    cleanup: () => rmSync(dir, { recursive: true, force: true }),
+  };
+}

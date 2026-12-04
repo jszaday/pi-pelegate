@@ -1,0 +1,166 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { makeHcError } from "../../../test/support/fake-hc.ts";
+import { serviceWorld, type ServiceWorld } from "../../../test/support/service-harness.ts";
+import { settingsWith } from "../../../test/support/store-fixtures.ts";
+import { agentLabels, LABEL_RUN } from "./hc-labels.ts";
+import { isTerminated, terminate, type TerminateDeps } from "./terminate.ts";
+
+const RUN = "11111111-1111-4111-8111-111111111111";
+
+async function launch(w: ServiceWorld, program = "pi", runId = RUN) {
+  const term = await w.hc.run({
+    argv: ["pi"],
+    cwd: "/work",
+    env: {},
+    labels: agentLabels({ runId, ownerSessionId: "o", scopeId: "s", label: "w" }),
+    outlive_parent: true,
+    no_notify: true,
+  });
+  w.hc.setProgram(term.address, program as "pi" | "plain" | "stuck");
+  return term;
+}
+
+const depsOf = (w: ServiceWorld): TerminateDeps => ({
+  hc: w.hc,
+  clock: w.clock,
+  logger: w.logger,
+  settings: w.settings,
+});
+
+/** Runs `terminate` while advancing the fake clock until it settles. */
+async function run(w: ServiceWorld, request: Parameters<typeof terminate>[1]) {
+  let done = false;
+  const p = terminate(depsOf(w), request).finally(() => (done = true));
+  while (!done) await w.clock.advanceAsync(w.settings.delegation.stopGraceMs);
+  return p;
+}
+
+const methods = (w: ServiceWorld) =>
+  w.hc.calls.map((c) => c.method).filter((m) => m.startsWith("terminal.") && m !== "terminal.get");
+
+test("terminate: interrupt, grace, kill, finished, rm in order", async (t) => {
+  const w = serviceWorld();
+  t.after(w.cleanup);
+  const term = await launch(w, "stuck");
+  const r = await run(w, { terminal: term.address, runId: RUN });
+  assert.deepEqual(r, { status: "removed", killed: true, warnings: [] });
+  assert.deepEqual(methods(w), [
+    "terminal.run",
+    "terminal.interrupt",
+    "terminal.kill",
+    "terminal.rm",
+  ]);
+  assert.equal(w.hc.peek(term.address), undefined);
+  assert.equal(isTerminated(r), true);
+});
+
+test("terminate: interrupt false skips interrupt and the grace sleep", async (t) => {
+  const w = serviceWorld();
+  t.after(w.cleanup);
+  const term = await launch(w, "stuck");
+  const r = await terminate(depsOf(w), { terminal: term.address, runId: RUN, interrupt: false });
+  assert.equal(r.status, "removed");
+  assert.equal(methods(w).includes("terminal.interrupt"), false);
+});
+
+test("terminate: a terminal that exits on interrupt is not killed, only removed", async (t) => {
+  const w = serviceWorld();
+  t.after(w.cleanup);
+  const term = await launch(w, "plain");
+  const r = await run(w, { terminal: term.address, runId: RUN });
+  assert.equal(r.status, "removed");
+  assert.equal(r.killed, false);
+});
+
+test("terminate: refuses a terminal whose run label differs, and kills nothing", async (t) => {
+  const w = serviceWorld();
+  t.after(w.cleanup);
+  const term = await launch(w, "stuck", "99999999-9999-4999-8999-999999999999");
+  const r = await run(w, { terminal: term.address, runId: RUN });
+  assert.equal(r.status, "refused");
+  assert.equal(r.killed, false);
+  assert.match(r.warnings[0]!, new RegExp(`${LABEL_RUN}=99999999`));
+  assert.deepEqual(methods(w), ["terminal.run"]);
+  assert.equal(w.hc.peek(term.address)?.state, "live");
+  assert.ok(w.logger.at("warn").length >= 1);
+});
+
+test("terminate: a relabel during the grace period is caught before kill", async (t) => {
+  const w = serviceWorld();
+  t.after(w.cleanup);
+  const term = await launch(w, "stuck");
+  const p = terminate(depsOf(w), { terminal: term.address, runId: RUN });
+  await w.clock.advanceAsync(0);
+  await w.hc.label(term.address, { [LABEL_RUN]: "other" });
+  await w.clock.advanceAsync(w.settings.delegation.stopGraceMs);
+  const r = await p;
+  assert.equal(r.status, "refused");
+  assert.equal(methods(w).includes("terminal.kill"), false);
+});
+
+test("terminate: a different core id refuses; the same core id proceeds", async (t) => {
+  const w = serviceWorld({ coreId: "core-b" });
+  t.after(w.cleanup);
+  const term = await launch(w, "stuck");
+  const refused = await run(w, { terminal: term.address, runId: RUN, expectedCoreId: "core-a" });
+  assert.equal(refused.status, "refused");
+  assert.match(refused.warnings[0]!, /core-a.*core-b/);
+  assert.equal(w.hc.peek(term.address)?.state, "live");
+  const ok = await run(w, { terminal: term.address, runId: RUN, expectedCoreId: "core-b" });
+  assert.equal(ok.status, "removed");
+});
+
+test("terminate: a missing terminal, or not_found at any step, means already gone", async (t) => {
+  const w = serviceWorld();
+  t.after(w.cleanup);
+  assert.equal((await run(w, { terminal: "t404", runId: RUN })).status, "gone");
+  const term = await launch(w, "stuck");
+  w.hc.failOnce("terminal.kill", { kind: "not_found", message: "gone" });
+  const r = await run(w, { terminal: term.address, runId: RUN });
+  assert.equal(r.status, "gone");
+  const t2 = await launch(w, "stuck");
+  w.hc.failOnce("terminal.rm", { kind: "not_found", message: "gone" });
+  assert.equal((await run(w, { terminal: t2.address, runId: RUN })).status, "gone");
+});
+
+test("terminate: unexpected hc errors become a failed result with cause and action", async (t) => {
+  const w = serviceWorld();
+  t.after(w.cleanup);
+  const term = await launch(w, "stuck");
+  w.hc.failOnce("terminal.kill", { kind: "io", message: "socket reset" });
+  const r = await run(w, { terminal: term.address, runId: RUN });
+  assert.equal(r.status, "failed");
+  assert.match(r.warnings.at(-1)!, /socket reset.*retry stop_agent/);
+  assert.equal(isTerminated(r), false);
+});
+
+test("terminate: a terminal that never finishes is unverified after the verify timeout", async (t) => {
+  const w = serviceWorld({ settings: settingsWith({ delegation: { stopVerifyTimeoutMs: 1000 } }) });
+  t.after(w.cleanup);
+  const term = await launch(w, "stuck");
+  const real = w.hc.kill.bind(w.hc);
+  // The core acknowledges the kill but the terminal stays live.
+  w.hc.kill = async (id) => (await w.hc.get(id))!;
+  void real;
+  const r = await run(w, { terminal: term.address, runId: RUN });
+  assert.equal(r.status, "unverified");
+  assert.equal(r.killed, true);
+  assert.match(r.warnings.at(-1)!, /delegation\.stopVerifyTimeoutMs/);
+  assert.equal(methods(w).includes("terminal.rm"), false);
+});
+
+test("terminate: an aborted signal stops the sequence with status aborted", async (t) => {
+  const w = serviceWorld();
+  t.after(w.cleanup);
+  const term = await launch(w, "stuck");
+  const ac = new AbortController();
+  const p = terminate(depsOf(w), { terminal: term.address, runId: RUN, signal: ac.signal });
+  await w.clock.advanceAsync(0);
+  ac.abort();
+  const r = await p;
+  assert.equal(r.status, "aborted");
+  assert.equal(methods(w).includes("terminal.kill"), false);
+  assert.equal(w.hc.peek(term.address)?.state, "live");
+  void makeHcError;
+});
