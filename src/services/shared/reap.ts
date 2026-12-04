@@ -151,6 +151,9 @@ export function fence(deps: ReapDeps, targets: readonly ReapTarget[]): void {
     try {
       const state = deps.store.readState(target.mailbox);
       if (!state || state.runId !== target.runId || state.stoppingAt !== undefined) continue;
+      // An exited agent is already dead, so there is nothing to fence; and the fence marks an
+      // exit as a stop (agent-state reads it as done), which would turn a crash into "done".
+      if (state.lifecycle === "exited") continue;
       deps.store.writeState(target.mailbox, { ...state, stoppingAt: deps.clock.now() });
     } catch (error) {
       deps.logger.warn(`Could not fence ${target.label} before stopping it: ${errorText(error)}`, {
