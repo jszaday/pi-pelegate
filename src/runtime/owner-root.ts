@@ -345,6 +345,7 @@ export function peersForChildren(): PeerService {
   return { start: async () => undefined, stop: async () => undefined, list: out, message: out };
 }
 
+// TODO(delivery-lock-gc): P3. A crashed holder's `delivery-<sha>` lock directory stays when its mailbox is collected before the next claim (bounded by crashes). Act when locks/ growth is observed, or when a locks sweep is added for assignment locks too.
 export function deliveryLockPath(locksDir: string, mailbox: string): string {
   return join(locksDir, `delivery-${createHash("sha256").update(mailbox).digest("hex")}`);
 }
@@ -357,7 +358,7 @@ export function deliveryLockPath(locksDir: string, mailbox: string): string {
  */
 export function deliveryClaimer(locksDir: string): (mailbox: string) => (() => void) | undefined {
   return (mailbox) => {
-    const path = join(locksDir, `delivery-${createHash("sha256").update(mailbox).digest("hex")}`);
+    const path = deliveryLockPath(locksDir, mailbox);
     try {
       return claimProcessLock(path, { name: "owner delivery" });
     } catch (error) {

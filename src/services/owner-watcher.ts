@@ -202,16 +202,34 @@ export class OwnerWatcher implements Lifecycle {
       this.#reportProblem(run, mailbox, label, errorText(error));
       return;
     }
-    run.problems.delete(mailbox);
-    if (records.length === 0) return;
+    if (records.length === 0) {
+      run.problems.delete(mailbox);
+      return;
+    }
 
     // Held across the processed read, the deliveries and their marks, so a second process on this
     // session id waits for our marks instead of delivering the same records.
-    const release = this.#deps.claimDelivery?.(mailbox);
+    let release: (() => void) | undefined;
+    try {
+      release = this.#deps.claimDelivery?.(mailbox);
+    } catch (error) {
+      // The claimer's message names the lock and the action; retry on the timer (one report per
+      // distinct message, one timer pending) so a lone final record is not stranded.
+      this.#reportProblem(
+        run,
+        mailbox,
+        label,
+        `${errorText(error)} Delivery is retried automatically.`,
+      );
+      this.#scheduleRetry(run);
+      return;
+    }
     if (this.#deps.claimDelivery && !release) {
       this.#scheduleRetry(run);
       return;
     }
+    // Cleared only once the lock is taken, so a lock failure retried on the timer reports once.
+    run.problems.delete(mailbox);
     try {
       this.#deliverRecords(run, mailbox, label, records);
     } finally {

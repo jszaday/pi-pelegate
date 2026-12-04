@@ -520,3 +520,47 @@ test("a fenced agent's watcher holds its children's records: the stop does not w
   pollWatchers(w);
   assert.equal(w.notifier.delivered.length, 1);
 });
+
+test("a delivery lock that throws once is retried on the timer without a new mailbox change; a permanent failure alerts once and does not spin", async (t) => {
+  const w = world(t);
+  const agent = addAgent(w, "worker");
+  const stored = writeResult(w, agent, { text: "last record" });
+  let calls = 0;
+  const watcher = new OwnerWatcher({
+    ...w.deps,
+    store: w.store,
+    notifier: w.notifier,
+    claimDelivery: () => {
+      calls++;
+      if (calls === 1) throw new Error("Cannot take the delivery lock at /x: EACCES. Check it.");
+      return () => undefined;
+    },
+  });
+  await watcher.start();
+  t.after(() => watcher.stop());
+  const results = () => w.notifier.delivered.filter((n) => n.kind === "result").length;
+  assert.equal(results(), 0);
+  w.clock.advance(w.settings.mailbox.deliveryRetryMs);
+  assert.equal(results(), 1, "delivered by the retry alone");
+  assert.equal(w.store.isProcessed(agent.mailbox, "owner", stored.record.id), true);
+
+  const w2 = world(t);
+  const agent2 = addAgent(w2, "stuck");
+  writeResult(w2, agent2);
+  let tries = 0;
+  const stuck = new OwnerWatcher({
+    ...w2.deps,
+    store: w2.store,
+    notifier: w2.notifier,
+    claimDelivery: () => {
+      tries++;
+      throw new Error("Cannot take the delivery lock at /x: EACCES. Check it.");
+    },
+  });
+  await stuck.start();
+  t.after(() => stuck.stop());
+  for (let i = 0; i < 5; i++) w2.clock.advance(w2.settings.mailbox.deliveryRetryMs);
+  assert.equal(tries, 6, "one attempt per retry delay, no spin");
+  assert.equal(w2.notifier.alerts.filter((a) => /delivery lock/.test(a.text)).length, 1);
+  assert.equal(w2.notifier.delivered.filter((n) => n.kind === "result").length, 0);
+});
