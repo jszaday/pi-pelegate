@@ -17,7 +17,11 @@ import type {
   HcStreamItem,
   HcTerminal,
 } from "../../src/ports/hc.ts";
+import { createHcClient } from "../../src/backend/hc-client.ts";
+import { DEFAULTS } from "../../src/settings/schema.ts";
+import { FakeClock } from "../support/fake-clock.ts";
 import { FakeHc } from "../support/fake-hc.ts";
+import { until, WireServer } from "../support/rpc-server.ts";
 import { errorsOf, fixture, methodOf, paramsValidator, resultValidator } from "./schema.ts";
 
 // ---- the methods and fields the port relies on --------------------------------------------
@@ -207,8 +211,79 @@ test("every request the fake receives validates against the fixture params schem
     Object.keys(PORT_METHODS).sort(),
     "a port method was not exercised",
   );
-  // TODO(contract-client): also validate the requests the real T1.2 client builds (its param
-  // builders) once it is on main, in place of the fake's logged params.
+});
+
+test("every request the real client sends validates against the fixture params schema", async () => {
+  const server = await WireServer.start();
+  const client = createHcClient({
+    endpoint: { socketPath: server.socketPath, source: "setting", callerTerminalId: "t1" },
+    env: { PELEGATE_TEST: "1" },
+    clock: new FakeClock(),
+    settings: DEFAULTS.hc,
+  });
+  try {
+    const term = { address: "t2" };
+    server.on("server.status", () => ({}));
+    server.on("terminal.run", () => term);
+    server.on("terminal.get", () => term);
+    server.on("terminal.list", () => ({ terminals: [], hidden_finished: 0 }));
+    server.on("terminal.kill", () => term);
+    server.on("terminal.rm", () => ({ removed: "t2" }));
+    server.on("terminal.label", () => term);
+    server.on("terminal.read", () => ({ text: "", complete: true, how: "screen" }));
+    server.on("terminal.interrupt", () => ({ key: "esc", outcome: "stopped" }));
+    server.on("events.subscribe", () => ({ seq: 1, terminals: [] }));
+    await client.hello();
+    await client.serverStatus();
+    await client.run({
+      argv: ["pi"],
+      cwd: "/w",
+      env: { A: "b" },
+      labels: { "pelegate.run": "r1" },
+      parent: "t1",
+      outlive_parent: true,
+      no_notify: true,
+    });
+    await client.get("t2");
+    await client.list({ all: true, labels: { "pelegate.run": "r1" } });
+    await client.kill("t2");
+    await client.rm("t2");
+    await client.label("t2", { k: "" });
+    await client.read("t2", { lines: 5 });
+    await client.interrupt("t2", { timeout: 5 });
+    let first = false;
+    const sub = client.subscribe({ labels: { "pelegate.run": "r1" } }, () => (first = true));
+    await until(() => first, "the initial snapshot");
+    sub.close();
+
+    const seen = new Set<string>();
+    for (const call of server.seen) {
+      const validate = paramsValidator(call.method);
+      assert.ok(
+        validate(call.params),
+        `${call.method} ${JSON.stringify(call.params)}: ${errorsOf(validate)}`,
+      );
+      seen.add(call.method);
+    }
+    assert.deepEqual([...seen].sort(), Object.keys(PORT_METHODS).sort());
+
+    // Negative control: the same captured request with a wrong param name must fail.
+    const run = server.seen.find((c) => c.method === "terminal.run")!.params as Record<
+      string,
+      unknown
+    >;
+    const { no_notify, ...rest } = run;
+    const renamed = { ...rest, nonotify: no_notify };
+    assert.equal(paramsValidator("terminal.run")(renamed), false, "a misspelled param is caught");
+    const get = server.seen.find((c) => c.method === "terminal.get")!.params as Record<
+      string,
+      unknown
+    >;
+    assert.equal(paramsValidator("terminal.get")({ ...get, caler: "t1" }), false);
+  } finally {
+    await client.close();
+    await server.stop();
+  }
 });
 
 test("every result the fake returns validates against the fixture result schema", async () => {
