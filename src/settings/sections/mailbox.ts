@@ -25,6 +25,25 @@ export const mailboxSection = section({
     maximum: 1048576,
     description: "Largest bootstrap file a child reads at startup.",
   }),
+  stateLimitBytes: bytes({
+    default: 65536,
+    minimum: 4096,
+    maximum: 1048576,
+    description: "Largest state.json file a mailbox keeps. Replaces herdsman's fixed state limit.",
+  }),
+  startupLimitBytes: bytes({
+    default: 2048,
+    minimum: 512,
+    maximum: 65536,
+    description: "Largest startup.json outcome file a mailbox keeps.",
+  }),
+  processedIdLimit: count({
+    default: 4096,
+    minimum: 64,
+    maximum: 1048576,
+    description:
+      "Most processed record ids remembered per recipient side for at-least-once dedupe; the oldest are forgotten first.",
+  }),
   diagnosticLimit: count({
     default: 256,
     minimum: 16,

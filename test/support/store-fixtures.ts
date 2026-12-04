@@ -1,0 +1,140 @@
+// Shared builders for the store tests: settings overrides, valid records and a temp workspace.
+
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { KINDS } from "../../src/kinds/registry.ts";
+import type {
+  AgentState,
+  BootstrapRecord,
+  RequestRecord,
+  ResultRecord,
+  StartupOutcome,
+} from "../../src/ports/records.ts";
+import { DEFAULTS, type Settings } from "../../src/settings/schema.ts";
+import { FileMailboxStore } from "../../src/store/mailbox.ts";
+import { FakeClock } from "./fake-clock.ts";
+
+export const RUN_ID = "11111111-1111-4111-8111-111111111111";
+
+/** Defaults with `patch` merged one level deep: `{ mailbox: { retentionMs: 3600000 } }`. */
+export function settingsWith(
+  patch: { [S in keyof Settings]?: Partial<Settings[S]> } = {},
+): Settings {
+  const settings = structuredClone(DEFAULTS) as Record<string, Record<string, unknown>>;
+  for (const [section, values] of Object.entries(patch)) Object.assign(settings[section]!, values);
+  return settings as unknown as Settings;
+}
+
+/** A uuid whose last group is `n`, for hand-numbered records. */
+export const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+
+export function request(n: number, text = `task ${n}`): RequestRecord {
+  return {
+    version: 1,
+    id: uuid(n),
+    runId: RUN_ID,
+    ownerSessionId: "owner-session",
+    scopeId: "scope-session",
+    label: "worker",
+    createdAt: 1700000000000 + n,
+    kind: "request",
+    text,
+  };
+}
+
+export function result(n: number, requestId: string, text = `answer ${n}`): ResultRecord {
+  return {
+    version: 1,
+    id: uuid(n),
+    runId: RUN_ID,
+    ownerSessionId: "owner-session",
+    scopeId: "scope-session",
+    label: "worker",
+    createdAt: 1700000000000 + n,
+    kind: "result",
+    requestId,
+    piSessionId: "child-session",
+    status: "completed",
+    text,
+    completedAt: 1700000000000 + n,
+  };
+}
+
+export function agentState(patch: Partial<AgentState> = {}): AgentState {
+  return {
+    version: 1,
+    runId: RUN_ID,
+    ownerSessionId: "owner-session",
+    scopeId: "scope-session",
+    label: "worker",
+    piSessionId: "child-session",
+    definition: "scout",
+    cwd: "/work",
+    depth: 1,
+    lifecycle: "running",
+    updatedAt: 1700000000000,
+    ...patch,
+  };
+}
+
+export function bootstrap(): BootstrapRecord {
+  return {
+    version: 1,
+    runId: RUN_ID,
+    ownerSessionId: "owner-session",
+    scopeId: "scope-session",
+    label: "worker",
+    depth: 1,
+    definition: "scout",
+    allowedDefinitions: ["scout"],
+    settings: { mailbox: { protocolLimitBytes: 1048576 } },
+  };
+}
+
+export const startupReady = (): StartupOutcome => ({
+  version: 1,
+  runId: RUN_ID,
+  ownerSessionId: "owner-session",
+  scopeId: "scope-session",
+  label: "worker",
+  at: 1700000000000,
+  status: "ready",
+});
+
+export interface StoreWorkspace {
+  dir: string;
+  mailboxRoot: string;
+  peersRoot: string;
+  locksDir: string;
+  clock: FakeClock;
+  settings: Settings;
+  store: FileMailboxStore;
+  cleanup(): void;
+}
+
+export function storeWorkspace(settings: Settings = settingsWith()): StoreWorkspace {
+  const dir = mkdtempSync(join(tmpdir(), "pelegate-store-"));
+  const clock = new FakeClock(1700000000000);
+  const mailboxRoot = join(dir, "mailboxes");
+  const peersRoot = join(dir, "peers");
+  const locksDir = join(dir, "locks");
+  const store = new FileMailboxStore({
+    mailboxRoot,
+    peersRoot,
+    locksDir,
+    kinds: KINDS,
+    settings: () => settings,
+    clock,
+  });
+  return {
+    dir,
+    mailboxRoot,
+    peersRoot,
+    locksDir,
+    clock,
+    settings,
+    store,
+    cleanup: () => rmSync(dir, { recursive: true, force: true }),
+  };
+}

@@ -1,0 +1,726 @@
+// Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: records are laid out by the kind registry (directory, prefix, size limits) with sequence-numbered filenames, schemas are typebox, and workspace/pane renames, supervisor state and herdsman's per-kind switch statements are dropped.
+
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  watch,
+  type FSWatcher,
+} from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import type { TSchema } from "typebox";
+import { Value } from "typebox/value";
+import type { AnyKindDef } from "../kinds/contract.ts";
+import { parseRecordFileName, recordFileName } from "../kinds/naming.ts";
+import type {
+  AgentState,
+  BootstrapRecord,
+  KindName,
+  RecordKindMap,
+  StartupOutcome,
+  StoredRecord,
+} from "../ports/records.ts";
+import type { Clock, Logger, TimerHandle, Unsubscribe } from "../ports/runtime.ts";
+import type {
+  MailboxEntry,
+  MailboxGcReport,
+  MailboxId,
+  MailboxIssue,
+  MailboxStore,
+  RecipientSide,
+  Release,
+} from "../ports/store.ts";
+import type { Settings } from "../settings/schema.ts";
+import { fsyncDirectory, PRIVATE_DIR_MODE, writeFileAtomically } from "./fs-atomic.ts";
+import { claimProcessLock, ProcessLockOccupiedError } from "./lock.ts";
+import {
+  byteLength,
+  isNotFound,
+  MAILBOX_DIR_PATTERN,
+  mailboxDirName,
+  numericSetting,
+} from "./paths.ts";
+import {
+  AgentStateSchema,
+  BootstrapSchema,
+  ProcessedSchema,
+  StartupOutcomeSchema,
+} from "./schemas.ts";
+
+const STATE_FILE = "state.json";
+const STARTUP_FILE = "startup.json";
+const BOOTSTRAP_FILE = "bootstrap.json";
+const CLAIM_FILE = ".starting";
+const SEQ_FILE = ".seq";
+const processedFile = (side: RecipientSide) => `processed-${side}.json`;
+/** Generous width of one JSON-quoted id plus its separator, bounding the processed-id file. */
+const PROCESSED_ID_BYTES = 64; // pelegate-protocol: file-size bound per remembered id, not a tunable limit
+const SIDES: readonly RecipientSide[] = ["child", "owner", "peer"];
+/** A peer inbox is one directory named by session id; ids with separators are refused. */
+const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+export type MailboxErrorCode =
+  | "MAILBOX_CLAIM_OCCUPIED"
+  | "UNKNOWN_KIND"
+  | "RECORD_INVALID"
+  | "RECORD_TOO_LARGE"
+  | "FILE_CORRUPT"
+  | "PATH_UNMANAGED"
+  | "SEQ_LOCK_BUSY";
+
+/** Every mailbox failure: the message names the cause and the action, `code` names the class. */
+export class MailboxError extends Error {
+  readonly code: MailboxErrorCode;
+  constructor(code: MailboxErrorCode, message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.code = code;
+  }
+}
+
+export interface FileMailboxStoreOptions {
+  /** Directory holding one subdirectory per agent mailbox (`<agentDir>/pelegate/mailboxes`). */
+  mailboxRoot: string;
+  /** Directory holding one inbox per peer session (`<dataRoot>/peers`). */
+  peersRoot: string;
+  /** Directory for process locks, shared by every process using the same mailboxes. */
+  locksDir: string;
+  /** The kind registry; the store has no knowledge of any kind beyond these definitions. */
+  kinds: readonly AnyKindDef[];
+  /** Current settings; read on every operation so a refreshed snapshot takes effect. */
+  settings: () => Settings;
+  clock: Clock;
+  logger?: Logger;
+}
+
+/** The file-backed MailboxStore. */
+export class FileMailboxStore implements MailboxStore {
+  readonly #o: FileMailboxStoreOptions;
+  readonly #kinds = new Map<string, AnyKindDef>();
+  readonly #directories: readonly string[];
+
+  constructor(options: FileMailboxStoreOptions) {
+    this.#o = options;
+    for (const def of options.kinds) {
+      if (this.#kinds.has(def.name))
+        throw new MailboxError(
+          "UNKNOWN_KIND",
+          `kind "${def.name}" is registered twice; remove the duplicate from the kind registry`,
+        );
+      this.#kinds.set(def.name, def);
+    }
+    const prefixes = new Map<string, string>();
+    for (const def of options.kinds) {
+      const owner = prefixes.get(def.storage.prefix);
+      if (owner)
+        throw new MailboxError(
+          "UNKNOWN_KIND",
+          `kinds "${owner}" and "${def.name}" share the filename prefix "${def.storage.prefix}"; give each kind a unique storage.prefix`,
+        );
+      prefixes.set(def.storage.prefix, def.name);
+    }
+    this.#directories = [...new Set(options.kinds.map((def) => def.storage.directory))];
+  }
+
+  /** `clock.now() - mailbox.retentionMs`: the `olderThan` a periodic cleanup passes to `collect`. */
+  retentionCutoff(): number {
+    return this.#o.clock.now() - this.#o.settings().mailbox.retentionMs;
+  }
+
+  // -- addressing --------------------------------------------------------------------------
+
+  locate(scopeId: string, label: string): MailboxId {
+    return join(this.#o.mailboxRoot, mailboxDirName(scopeId, label));
+  }
+
+  peerInbox(sessionId: string): MailboxId {
+    if (!SESSION_ID.test(sessionId))
+      throw new MailboxError(
+        "PATH_UNMANAGED",
+        `session id ${JSON.stringify(sessionId)} cannot name a peer inbox because it is empty or contains path characters; pass the pi session id`,
+      );
+    return join(this.#o.peersRoot, sessionId);
+  }
+
+  #assertManaged(mailbox: MailboxId): string {
+    const path = resolve(mailbox);
+    const parent = dirname(path);
+    if (parent !== resolve(this.#o.mailboxRoot) && parent !== resolve(this.#o.peersRoot))
+      throw new MailboxError(
+        "PATH_UNMANAGED",
+        `${path} is not a directory directly under the mailbox root ${this.#o.mailboxRoot} or the peers root ${this.#o.peersRoot}; use a path from locate() or peerInbox()`,
+      );
+    return path;
+  }
+
+  // -- claim, reset, remove ------------------------------------------------------------------
+
+  claim(mailbox: MailboxId): Release {
+    const path = this.#assertManaged(mailbox);
+    ensureDirectory(path);
+    try {
+      return claimProcessLock(join(path, CLAIM_FILE), {
+        name: "mailbox startup claim",
+        occupiedMessage: `Mailbox ${path} is claimed by a live process; wait for it to finish starting or stop that agent first`,
+      });
+    } catch (error) {
+      if (error instanceof ProcessLockOccupiedError)
+        throw new MailboxError("MAILBOX_CLAIM_OCCUPIED", error.message, { cause: error });
+      throw error;
+    }
+  }
+
+  reset(mailbox: MailboxId): void {
+    const path = this.#assertManaged(mailbox);
+    ensureDirectory(path);
+    for (const name of [STATE_FILE, STARTUP_FILE, BOOTSTRAP_FILE, ...SIDES.map(processedFile)])
+      unlinkIfPresent(join(path, name));
+    for (const directory of this.#directories) {
+      for (const name of listNames(join(path, directory)))
+        if (parseRecordFileName(name)) unlinkIfPresent(join(path, directory, name));
+    }
+  }
+
+  remove(mailbox: MailboxId): void {
+    const path = this.#assertManaged(mailbox);
+    // state.json goes first: its absence is the logical removal, the rest is cleanup.
+    unlinkIfPresent(join(path, STATE_FILE));
+    rmSync(path, { recursive: true, force: true });
+  }
+
+  // -- bootstrap, startup, state -------------------------------------------------------------
+
+  writeBootstrap(mailbox: MailboxId, record: BootstrapRecord): void {
+    this.#writeJson(
+      mailbox,
+      BOOTSTRAP_FILE,
+      BootstrapSchema,
+      record,
+      this.#o.settings().mailbox.bootstrapLimitBytes,
+      "mailbox.bootstrapLimitBytes",
+    );
+  }
+  readBootstrap(mailbox: MailboxId): BootstrapRecord | undefined {
+    return this.#readJson(
+      mailbox,
+      BOOTSTRAP_FILE,
+      BootstrapSchema,
+      this.#o.settings().mailbox.bootstrapLimitBytes,
+    ) as BootstrapRecord | undefined;
+  }
+  writeStartup(mailbox: MailboxId, outcome: StartupOutcome): void {
+    this.#writeJson(
+      mailbox,
+      STARTUP_FILE,
+      StartupOutcomeSchema,
+      outcome,
+      this.#o.settings().mailbox.startupLimitBytes,
+      "mailbox.startupLimitBytes",
+    );
+  }
+  readStartup(mailbox: MailboxId): StartupOutcome | undefined {
+    return this.#readJson(
+      mailbox,
+      STARTUP_FILE,
+      StartupOutcomeSchema,
+      this.#o.settings().mailbox.startupLimitBytes,
+    ) as StartupOutcome | undefined;
+  }
+  writeState(mailbox: MailboxId, state: AgentState): void {
+    this.#writeJson(
+      mailbox,
+      STATE_FILE,
+      AgentStateSchema,
+      state,
+      this.#o.settings().mailbox.stateLimitBytes,
+      "mailbox.stateLimitBytes",
+    );
+  }
+  readState(mailbox: MailboxId): AgentState | undefined {
+    return this.#readJson(
+      mailbox,
+      STATE_FILE,
+      AgentStateSchema,
+      this.#o.settings().mailbox.stateLimitBytes,
+    ) as AgentState | undefined;
+  }
+
+  #writeJson(
+    mailbox: MailboxId,
+    name: string,
+    schema: TSchema,
+    value: unknown,
+    limit: number,
+    limitKey: string,
+  ): void {
+    const path = this.#assertManaged(mailbox);
+    const file = join(path, name);
+    assertValid(schema, value, file);
+    const text = JSON.stringify(value);
+    if (byteLength(text) > limit)
+      throw new MailboxError(
+        "RECORD_TOO_LARGE",
+        `${file} would be ${byteLength(text)} bytes, over the ${limitKey} limit of ${limit}; shrink the content or raise ${limitKey}`,
+      );
+    ensureDirectory(path);
+    writeFileAtomically(file, text);
+  }
+
+  #readJson(mailbox: MailboxId, name: string, schema: TSchema, limit: number): unknown | undefined {
+    const file = join(this.#assertManaged(mailbox), name);
+    return readValidated(file, schema, limit);
+  }
+
+  // -- records -------------------------------------------------------------------------------
+
+  append<K extends KindName>(
+    mailbox: MailboxId,
+    kind: K,
+    record: RecordKindMap[K],
+  ): StoredRecord<K> {
+    const path = this.#assertManaged(mailbox);
+    const def = this.#def(kind);
+    const settings = this.#o.settings();
+    const where = `${kind} record ${JSON.stringify((record as { id?: unknown }).id)}`;
+    assertValid(def.schema, record, where);
+    const text = JSON.stringify(record);
+    const size = byteLength(text);
+    const sizeLimit = numericSetting(settings, def.storage.sizeLimitKey);
+    if (size > sizeLimit)
+      throw new MailboxError(
+        "RECORD_TOO_LARGE",
+        `${where} is ${size} bytes, over the ${def.storage.sizeLimitKey} limit of ${sizeLimit}; shorten the message or move content into an attachment, or raise ${def.storage.sizeLimitKey}`,
+      );
+    if (def.storage.bodyLimitKey) {
+      const bodyLimit = numericSetting(settings, def.storage.bodyLimitKey);
+      const fields = record as { text?: unknown; question?: unknown };
+      const body =
+        typeof fields.text === "string"
+          ? fields.text
+          : typeof fields.question === "string"
+            ? fields.question
+            : "";
+      if (byteLength(body) > bodyLimit)
+        throw new MailboxError(
+          "RECORD_TOO_LARGE",
+          `${where} has a ${byteLength(body)}-byte message body, over the ${def.storage.bodyLimitKey} limit of ${bodyLimit}; shorten the message or move content into an attachment, or raise ${def.storage.bodyLimitKey}`,
+        );
+    }
+    const directory = join(path, def.storage.directory);
+    ensureDirectory(directory);
+    const id = (record as { id: string }).id;
+    return this.#withSequenceLock(directory, () => {
+      let highest = this.#readCounter(directory);
+      for (const name of listNames(directory)) {
+        const parsed = parseRecordFileName(name);
+        if (!parsed) continue;
+        // Re-appending the same id (a retry after a crash) returns the stored record.
+        if (parsed.prefix === def.storage.prefix && parsed.id === id)
+          return { seq: parsed.seq, record };
+        highest = Math.max(highest, parsed.seq);
+      }
+      const seq = highest + 1;
+      const name = recordFileName(def.storage.prefix, seq, id);
+      // The counter is written first: a crash between the two skips a number, never reuses one.
+      writeFileAtomically(join(directory, SEQ_FILE), String(seq));
+      writeFileAtomically(join(directory, name), text);
+      fsyncDirectory(directory);
+      return { seq, record };
+    });
+  }
+
+  list<K extends KindName>(
+    mailbox: MailboxId,
+    kinds: readonly K[],
+    options: { afterSeq?: number } = {},
+  ): StoredRecord<K>[] {
+    const path = this.#assertManaged(mailbox);
+    const wanted = new Map<string, AnyKindDef>();
+    for (const kind of kinds) {
+      const def = this.#def(kind);
+      wanted.set(def.storage.prefix, def);
+    }
+    const afterSeq = options.afterSeq ?? 0;
+    const found: { seq: number; file: string; def: AnyKindDef }[] = [];
+    for (const directory of new Set([...wanted.values()].map((def) => def.storage.directory)))
+      for (const name of listNames(join(path, directory))) {
+        const parsed = parseRecordFileName(name);
+        const def = parsed && wanted.get(parsed.prefix);
+        if (parsed && def && def.storage.directory === directory && parsed.seq > afterSeq)
+          found.push({ seq: parsed.seq, file: join(path, directory, name), def });
+      }
+    found.sort((a, b) => a.seq - b.seq || a.file.localeCompare(b.file));
+    const out: StoredRecord<K>[] = [];
+    for (const { seq, file, def } of found) {
+      const record = this.#readRecord(file, def);
+      if (record) out.push({ seq, record } as StoredRecord<K>);
+    }
+    return out;
+  }
+
+  read<K extends KindName>(mailbox: MailboxId, kind: K, id: string): StoredRecord<K> | undefined {
+    const located = this.#find(mailbox, kind, id);
+    if (!located) return undefined;
+    const record = this.#readRecord(located.file, located.def);
+    return record ? ({ seq: located.seq, record } as StoredRecord<K>) : undefined;
+  }
+
+  delete(mailbox: MailboxId, kind: KindName, id: string): void {
+    const located = this.#find(mailbox, kind, id);
+    if (located) unlinkIfPresent(located.file);
+  }
+
+  #find(mailbox: MailboxId, kind: KindName, id: string) {
+    const path = this.#assertManaged(mailbox);
+    const def = this.#def(kind);
+    const directory = join(path, def.storage.directory);
+    for (const name of listNames(directory)) {
+      const parsed = parseRecordFileName(name);
+      if (parsed && parsed.prefix === def.storage.prefix && parsed.id === id)
+        return { seq: parsed.seq, file: join(directory, name), def };
+    }
+    return undefined;
+  }
+
+  #readRecord(file: string, def: AnyKindDef): RecordKindMap[KindName] | undefined {
+    const limit = numericSetting(this.#o.settings(), def.storage.sizeLimitKey);
+    return readValidated(file, def.schema, limit) as RecordKindMap[KindName] | undefined;
+  }
+
+  #def(kind: KindName): AnyKindDef {
+    const def = this.#kinds.get(kind);
+    if (!def)
+      throw new MailboxError(
+        "UNKNOWN_KIND",
+        `kind ${JSON.stringify(kind)} is not in the kind registry (${[...this.#kinds.keys()].join(", ")}); add its definition to src/kinds/registry.ts`,
+      );
+    return def;
+  }
+
+  #readCounter(directory: string): number {
+    try {
+      const value = Number(readFileSync(join(directory, SEQ_FILE), "utf8").trim());
+      return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+    } catch (error) {
+      if (isNotFound(error)) return 0;
+      throw error;
+    }
+  }
+
+  /** Sequence allocation is serialized across processes by a lock directory in `locksDir`. */
+  #withSequenceLock<T>(directory: string, fn: () => T): T {
+    const lockPath = join(
+      this.#o.locksDir,
+      `mailbox-seq-${createHash("sha256").update(directory).digest("hex")}`,
+    );
+    const { assignmentWaitMs, assignmentPollMs } = this.#o.settings().lock;
+    const deadline = performance.now() + assignmentWaitMs;
+    const pause = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+    for (;;) {
+      let release: (() => void) | undefined;
+      try {
+        release = claimProcessLock(lockPath, {
+          name: "mailbox sequence lock",
+          occupiedMessage: "Mailbox sequence lock is busy",
+        });
+      } catch (error) {
+        if (!(error instanceof ProcessLockOccupiedError)) throw error;
+        if (performance.now() >= deadline)
+          throw new MailboxError(
+            "SEQ_LOCK_BUSY",
+            `could not take the sequence lock ${lockPath} within lock.assignmentWaitMs (${assignmentWaitMs} ms); another process is writing this mailbox, retry, or raise lock.assignmentWaitMs`,
+            { cause: error },
+          );
+        Atomics.wait(pause, 0, 0, assignmentPollMs);
+        continue;
+      }
+      try {
+        return fn();
+      } finally {
+        release();
+      }
+    }
+  }
+
+  // -- dedupe --------------------------------------------------------------------------------
+
+  isProcessed(mailbox: MailboxId, side: RecipientSide, id: string): boolean {
+    return this.#readProcessed(mailbox, side).includes(id);
+  }
+
+  markProcessed(mailbox: MailboxId, side: RecipientSide, id: string): void {
+    const path = this.#assertManaged(mailbox);
+    ensureDirectory(path);
+    this.#withSequenceLock(path, () => {
+      const ids = this.#readProcessed(mailbox, side);
+      if (ids.includes(id)) return;
+      ids.push(id);
+      const limit = this.#o.settings().mailbox.processedIdLimit;
+      writeFileAtomically(
+        join(path, processedFile(side)),
+        JSON.stringify({ version: 1, ids: ids.slice(-limit) }),
+      );
+    });
+  }
+
+  #readProcessed(mailbox: MailboxId, side: RecipientSide): string[] {
+    const file = join(this.#assertManaged(mailbox), processedFile(side));
+    const limit = this.#o.settings().mailbox.processedIdLimit;
+    const value = readValidated(file, ProcessedSchema, (limit + 1) * PROCESSED_ID_BYTES) as
+      | { ids: string[] }
+      | undefined;
+    return value ? [...value.ids] : [];
+  }
+
+  // -- watching ------------------------------------------------------------------------------
+
+  watch(mailbox: MailboxId, onChange: () => void): Unsubscribe {
+    const path = this.#assertManaged(mailbox);
+    const dirs = [path, ...this.#directories.map((d) => join(path, d))];
+    return this.#observe(
+      () => dirs,
+      () => dirs.map((dir) => directorySignature(dir)).join("|"),
+      onChange,
+    );
+  }
+
+  watchAll(onChange: () => void): Unsubscribe {
+    const root = this.#o.mailboxRoot;
+    return this.#observe(
+      () => [root],
+      () =>
+        listNames(root)
+          .filter((name) => MAILBOX_DIR_PATTERN.test(name))
+          .map((name) => `${name}:${fileSignature(join(root, name, STATE_FILE))}`)
+          .join("|"),
+      onChange,
+    );
+  }
+
+  #observe(dirs: () => string[], signature: () => string, onChange: () => void): Unsubscribe {
+    const clock = this.#o.clock;
+    const watchers = new Map<string, FSWatcher>();
+    let stopped = false;
+    let pending: TimerHandle | undefined;
+    let last = signature();
+
+    const fire = () => {
+      if (stopped) return;
+      last = signature();
+      try {
+        onChange();
+      } catch (error) {
+        this.#o.logger?.warn("mailbox watcher callback threw", { error: String(error) });
+      }
+    };
+    const schedule = () => {
+      if (stopped || pending) return;
+      // A zero delay coalesces a burst of fs events into one callback.
+      pending = clock.setTimeout(() => {
+        pending = undefined;
+        fire();
+      }, 0);
+    };
+    const attach = () => {
+      for (const dir of dirs()) {
+        if (watchers.has(dir)) continue;
+        try {
+          const watcher = watch(dir, { persistent: false }, schedule);
+          watcher.on("error", () => {
+            watcher.close();
+            watchers.delete(dir);
+          });
+          watchers.set(dir, watcher);
+        } catch (error) {
+          // Not there yet (ENOENT) or watching unsupported: the poll below covers it.
+          if (!isNotFound(error))
+            this.#o.logger?.warn("fs.watch unavailable; relying on polling", {
+              dir,
+              error: String(error),
+            });
+        }
+      }
+    };
+
+    attach();
+    const poll = clock.setInterval(() => {
+      if (stopped) return;
+      attach();
+      if (signature() !== last) fire();
+    }, this.#o.settings().mailbox.watchFallbackPollMs);
+
+    return () => {
+      stopped = true;
+      poll.cancel();
+      pending?.cancel();
+      for (const watcher of watchers.values()) watcher.close();
+      watchers.clear();
+    };
+  }
+
+  // -- scan and collect ----------------------------------------------------------------------
+
+  scan(scopeId?: string): { entries: MailboxEntry[]; issues: MailboxIssue[] } {
+    const entries: MailboxEntry[] = [];
+    const issues: MailboxIssue[] = [];
+    const issueLimit = this.#o.settings().mailbox.issueLimit;
+    const found: { path: string; mtimeMs: number }[] = [];
+    for (const name of listNames(this.#o.mailboxRoot)) {
+      if (!MAILBOX_DIR_PATTERN.test(name)) continue;
+      const path = join(this.#o.mailboxRoot, name);
+      try {
+        const info = statSync(path);
+        if (info.isDirectory()) found.push({ path, mtimeMs: info.mtimeMs });
+      } catch (error) {
+        if (!isNotFound(error))
+          pushIssue(issues, issueLimit, { mailbox: path, message: describe(path, error) });
+      }
+    }
+    // Recently touched mailboxes first, so the bounded issue list reports current failures.
+    found.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const { path } of found) {
+      try {
+        const state = this.readState(path);
+        if (state && (scopeId === undefined || state.scopeId === scopeId))
+          entries.push({ mailbox: path, state });
+      } catch (error) {
+        pushIssue(issues, issueLimit, {
+          mailbox: path,
+          file: error instanceof MailboxError ? undefined : join(path, STATE_FILE),
+          message: describe(path, error),
+        });
+      }
+    }
+    return { entries, issues };
+  }
+
+  collect(olderThan: number): MailboxGcReport {
+    const report: MailboxGcReport = { removed: [], issues: [] };
+    const { entries, issues } = this.scan();
+    report.issues.push(...issues);
+    for (const { mailbox, state } of entries) {
+      if (state.lifecycle !== "settled" && state.lifecycle !== "exited") continue;
+      if (state.updatedAt >= olderThan) continue;
+      try {
+        // A live startup claim means the mailbox is being resumed right now: leave it.
+        let release: Release;
+        try {
+          release = this.claim(mailbox);
+        } catch (error) {
+          if (error instanceof MailboxError && error.code === "MAILBOX_CLAIM_OCCUPIED") continue;
+          throw error;
+        }
+        release();
+        this.remove(mailbox);
+        report.removed.push(mailbox);
+      } catch (error) {
+        report.issues.push({ mailbox, message: describe(mailbox, error) });
+      }
+    }
+    return report;
+  }
+}
+
+// -- helpers ---------------------------------------------------------------------------------
+
+function ensureDirectory(path: string): void {
+  mkdirSync(path, { recursive: true, mode: PRIVATE_DIR_MODE });
+  chmodSync(path, PRIVATE_DIR_MODE);
+}
+
+function listNames(directory: string): string[] {
+  try {
+    return readdirSync(directory);
+  } catch (error) {
+    if (isNotFound(error)) return [];
+    throw error;
+  }
+}
+
+function unlinkIfPresent(path: string): void {
+  try {
+    unlinkSync(path);
+  } catch (error) {
+    if (!isNotFound(error)) throw error;
+  }
+}
+
+function pushIssue(issues: MailboxIssue[], limit: number, issue: MailboxIssue): void {
+  if (issues.length < limit) issues.push(issue);
+}
+
+function describe(path: string, error: unknown): string {
+  const text = error instanceof Error ? error.message : String(error);
+  return error instanceof MailboxError
+    ? text
+    : `${path} is unreadable (${text.replace(/\s+/g, " ").trim()}); remove the mailbox with stop_agent or fix its permissions`;
+}
+
+function fileSignature(path: string): string {
+  try {
+    const info = statSync(path);
+    return `${info.mtimeMs}/${info.size}`;
+  } catch {
+    return "-";
+  }
+}
+
+function directorySignature(directory: string): string {
+  return listNames(directory)
+    .filter((name) => !name.endsWith(".tmp"))
+    .sort()
+    .map((name) => `${name}:${fileSignature(join(directory, name))}`)
+    .join(",");
+}
+
+function assertValid(schema: TSchema, value: unknown, what: string): void {
+  if (Value.Check(schema, value)) return;
+  const first = Value.Errors(schema, value)[0] as
+    | { instancePath?: string; message: string }
+    | undefined;
+  throw new MailboxError(
+    "RECORD_INVALID",
+    `${what} does not match its schema${first ? ` (${first.instancePath || "/"}: ${first.message})` : ""}; fix the field and write it again`,
+  );
+}
+
+/** Reads and validates one JSON file; undefined when missing. Throws MailboxError when corrupt. */
+function readValidated(file: string, schema: TSchema, limit: number): unknown | undefined {
+  let text: string;
+  try {
+    const size = statSync(file).size;
+    if (size > limit)
+      throw new MailboxError(
+        "RECORD_TOO_LARGE",
+        `${file} is ${size} bytes, over its limit of ${limit}; remove the mailbox with stop_agent or raise the matching mailbox.*LimitBytes setting`,
+      );
+    text = readFileSync(file, "utf8");
+  } catch (error) {
+    if (isNotFound(error)) return undefined;
+    throw error;
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch (error) {
+    throw new MailboxError(
+      "FILE_CORRUPT",
+      `${file} is not valid JSON (${(error as Error).message}); remove the mailbox with stop_agent`,
+      { cause: error },
+    );
+  }
+  try {
+    assertValid(schema, value, file);
+  } catch (error) {
+    throw new MailboxError(
+      "FILE_CORRUPT",
+      `${(error as Error).message.replace(/; fix the field and write it again$/, "")}; remove the mailbox with stop_agent`,
+      { cause: error },
+    );
+  }
+  return value;
+}

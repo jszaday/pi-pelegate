@@ -1,0 +1,338 @@
+// Behavior oracles ported from pi-herdsman extension/storage.test.ts (bounded snapshots, integrity,
+// result refs), adapted to the flat EvidenceStore.
+
+import assert from "node:assert/strict";
+import {
+  existsSync,
+  mkdirSync,
+  statSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, test } from "node:test";
+import { FakeIds } from "../../test/support/fake-ids.ts";
+import {
+  request,
+  result,
+  settingsWith,
+  storeWorkspace,
+  uuid,
+  type StoreWorkspace,
+} from "../../test/support/store-fixtures.ts";
+import type { EvidenceStore } from "../ports/store.ts";
+import type { Settings } from "../settings/schema.ts";
+import { FileEvidenceStore, type ResultTextSource } from "./evidence.ts";
+import {
+  formatResultRef,
+  canonicalResultRef,
+  parseResultRef,
+  resolveResultRef,
+} from "./result-refs.ts";
+
+let dir: string;
+let ws: StoreWorkspace;
+beforeEach(() => {
+  ws = storeWorkspace();
+  dir = mkdtempSync(join(tmpdir(), "pelegate-evidence-"));
+});
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+  ws.cleanup();
+});
+
+function evidence(settings: Settings = ws.settings, resultText?: ResultTextSource) {
+  return new FileEvidenceStore({
+    root: join(dir, "evidence"),
+    settings: () => settings,
+    clock: ws.clock,
+    ids: new FakeIds(),
+    resultText,
+  });
+}
+
+const source = (name: string, content: string | Buffer) => {
+  const path = join(dir, name);
+  writeFileSync(path, content);
+  return path;
+};
+
+test("snapshotFile copies a regular file, hashes it and stores it privately", async () => {
+  const store = evidence();
+  const item = await store.snapshotFile(source("notes.md", "alpha\nbeta\n"));
+  assert.equal(item.name, "notes.md");
+  assert.equal(item.bytes, 11);
+  assert.equal(item.createdAt, ws.clock.now());
+  assert.match(item.sha256, /^[0-9a-f]{64}$/);
+  assert.deepEqual(await store.get(item.id), item);
+  assert.equal((await store.readPage(item.id, {})).text, "alpha\nbeta\n");
+  assert.equal(statSync(join(dir, "evidence", item.id, "content")).mode & 0o777, 0o600);
+});
+
+test("a snapshot is immutable: later edits of the source do not change it", async () => {
+  const store = evidence();
+  const path = source("a.txt", "one");
+  const item = await store.snapshotFile(path);
+  writeFileSync(path, "two");
+  assert.equal((await store.readPage(item.id, {})).text, "one");
+});
+
+test("snapshotFile refuses oversize, missing, non-text and non-regular files with cause and action", async () => {
+  const store = evidence(settingsWith({ evidence: { snapshotMaxBytes: 4096 } }));
+  await assert.rejects(
+    store.snapshotFile(source("big.txt", "x".repeat(5000))),
+    /larger than 4096 bytes.*raise the size setting/,
+  );
+  await assert.rejects(
+    store.snapshotFile(join(dir, "missing.txt")),
+    /Cannot snapshot.*check the path exists/,
+  );
+  await assert.rejects(
+    store.snapshotFile(source("bin.dat", Buffer.from([0x61, 0x00, 0x62]))),
+    /not UTF-8 text.*NUL.*convert it/,
+  );
+  await assert.rejects(
+    store.snapshotFile(source("bad.txt", Buffer.from([0xc3, 0x28]))),
+    /not UTF-8 text/,
+  );
+  await assert.rejects(store.snapshotFile(dir), /not a regular file/);
+  // Negative control: a file at the limit is accepted.
+  await store.snapshotFile(source("edge.txt", "x".repeat(4096)));
+});
+
+test("a symlink to a file is resolved to its realpath before snapshotting", async () => {
+  const store = evidence();
+  const real = source("real.txt", "payload");
+  symlinkSync(real, join(dir, "link.txt"));
+  const item = await store.snapshotFile(join(dir, "link.txt"));
+  assert.equal(item.name, "real.txt");
+  assert.equal((await store.readPage(item.id, {})).text, "payload");
+});
+
+test("an aborted signal stops a snapshot before it stores anything", async () => {
+  const store = evidence();
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(store.snapshotFile(source("a.txt", "x"), controller.signal), /abort/i);
+  assert.equal(existsSync(join(dir, "evidence")), false);
+});
+
+test("putText stores text, sanitizes the name and enforces the snapshot limit", async () => {
+  const store = evidence(settingsWith({ evidence: { snapshotMaxBytes: 4096 } }));
+  const item = await store.putText("../weird name?.md", "héllo");
+  assert.equal(item.name, "weird_name_.md");
+  assert.equal(item.bytes, Buffer.byteLength("héllo"));
+  await assert.rejects(
+    store.putText("n", "x".repeat(5000)),
+    /evidence\.snapshotMaxBytes.*shorten it or raise/,
+  );
+});
+
+test("get is undefined for unknown, malformed and traversal ids", async () => {
+  const store = evidence();
+  assert.equal(await store.get(uuid(404)), undefined);
+  assert.equal(await store.get("../../etc/passwd"), undefined);
+  await assert.rejects(store.readPage(uuid(404), {}), /was not found.*attach it again/);
+});
+
+test("tampered content fails the integrity check on read", async () => {
+  const store = evidence();
+  const item = await store.putText("a.txt", "original");
+  writeFileSync(join(dir, "evidence", item.id, "content"), "forged!!");
+  await assert.rejects(store.readPage(item.id, {}), /integrity check/);
+});
+
+test("corrupt metadata names the directory and the action", async () => {
+  const store = evidence();
+  const item = await store.putText("a.txt", "x");
+  writeFileSync(join(dir, "evidence", item.id, "meta.json"), "{nope");
+  await assert.rejects(store.get(item.id), /unreadable.*remove the directory/);
+});
+
+// -- paging ---------------------------------------------------------------------------------
+
+const lines = (n: number) => Array.from({ length: n }, (_, i) => `line ${i + 1}`).join("\n") + "\n";
+
+test("readPage pages by line offset and limit, capped by evidence.readMaxLines", async () => {
+  const store = evidence(settingsWith({ evidence: { readMaxLines: 10 } }));
+  const item = await store.putText("l.txt", lines(25));
+  const first = await store.readPage(item.id, {});
+  assert.equal(first.firstLine, 1);
+  assert.equal(first.lineCount, 10);
+  assert.equal(first.truncated, true);
+  assert.ok(first.nextByteOffset !== undefined);
+  assert.equal(first.text, lines(10));
+  const mid = await store.readPage(item.id, { offset: 12, limit: 3 });
+  assert.equal(mid.text, "line 12\nline 13\nline 14\n");
+  assert.equal(mid.firstLine, 12);
+  // A limit above the cap is clamped.
+  assert.equal((await store.readPage(item.id, { limit: 500 })).lineCount, 10);
+  const last = await store.readPage(item.id, { offset: 21 });
+  assert.equal(last.truncated, false);
+  assert.equal(last.nextByteOffset, undefined);
+  assert.equal(last.lineCount, 5);
+});
+
+test("following nextByteOffset reassembles the whole content with no gap or overlap", async () => {
+  const store = evidence(
+    settingsWith({ evidence: { readMaxLines: 10, readMaxBytes: 1024, continuationReserve: 0 } }),
+  );
+  const body = Array.from({ length: 120 }, (_, i) => `row ${i} ${"é".repeat(i % 7)}`).join("\n");
+  const item = await store.putText("rows.txt", body);
+  let text = "";
+  let byteOffset: number | undefined;
+  let pages = 0;
+  do {
+    const page = await store.readPage(item.id, byteOffset === undefined ? {} : { byteOffset });
+    text += page.text;
+    byteOffset = page.nextByteOffset;
+    pages++;
+    assert.ok(pages < 100, "paging must terminate");
+  } while (byteOffset !== undefined);
+  assert.equal(text, body);
+  assert.ok(pages > 1);
+});
+
+test("a single line over the byte budget is split on a character edge and continues", async () => {
+  const store = evidence(
+    settingsWith({ evidence: { readMaxBytes: 1024, continuationReserve: 24 } }),
+  );
+  const body = "é".repeat(2000) + "\nend\n";
+  const item = await store.putText("long.txt", body);
+  let text = "";
+  let byteOffset: number | undefined;
+  do {
+    const page = await store.readPage(item.id, byteOffset === undefined ? {} : { byteOffset });
+    assert.ok(
+      Buffer.byteLength(page.text) <= 1000,
+      "stays within readMaxBytes - continuationReserve",
+    );
+    assert.ok(!page.text.includes("�"), "no split character");
+    text += page.text;
+    byteOffset = page.nextByteOffset;
+  } while (byteOffset !== undefined);
+  assert.equal(text, body);
+});
+
+test("byteOffset reports the line it lands in; bad offsets are explained", async () => {
+  const store = evidence();
+  const item = await store.putText("l.txt", lines(5));
+  const page = await store.readPage(item.id, { byteOffset: Buffer.byteLength("line 1\nline 2\n") });
+  assert.equal(page.firstLine, 3);
+  assert.ok(page.text.startsWith("line 3"));
+  await assert.rejects(
+    store.readPage(item.id, { byteOffset: 9999 }),
+    /outside the evidence.*nextByteOffset/,
+  );
+  await assert.rejects(
+    store.readPage(item.id, { offset: 99 }),
+    /past the last line.*smaller offset/,
+  );
+  await assert.rejects(store.readPage(item.id, { offset: 0 }), /offset must be a positive/);
+  await assert.rejects(store.readPage(item.id, { limit: 0 }), /limit must be at least 1/);
+});
+
+test("an empty file reads as an empty untruncated page", async () => {
+  const store = evidence();
+  const item = await store.putText("empty.txt", "");
+  const page = await store.readPage(item.id, {});
+  assert.deepEqual([page.text, page.lineCount, page.truncated], ["", 0, false]);
+});
+
+// -- result refs -----------------------------------------------------------------------------
+
+test("result refs parse and format, rejecting anything malformed", () => {
+  assert.deepEqual(parseResultRef("result:scout#3"), { label: "scout", seq: 3 });
+  assert.equal(formatResultRef("scout", 3), "result:scout#3");
+  assert.equal(canonicalResultRef("scope", "scout", 3), "scope/scout#3");
+  for (const bad of [
+    "result:scout#0",
+    "result:scout#",
+    "result:Scout#1",
+    "result:#1",
+    "scout#1",
+    "result:scout#01",
+    "result:scout#1x",
+    "result:scout#99999999999999999999",
+  ])
+    assert.equal(parseResultRef(bad), undefined, bad);
+});
+
+test("resolveResultRef finds the result by its sequence number within the scope", () => {
+  const mb = ws.store.locate("scope-session", "worker");
+  ws.store.append(mb, "result", result(1, uuid(100), "first"));
+  ws.store.append(mb, "result", result(2, uuid(101), "second"));
+  assert.equal(
+    resolveResultRef(ws.store, "scope-session", "result:worker#2")?.record.text,
+    "second",
+  );
+  assert.equal(
+    resolveResultRef(ws.store, "scope-session", "result:worker#1")?.record.text,
+    "first",
+  );
+  assert.equal(resolveResultRef(ws.store, "scope-session", "result:worker#3"), undefined);
+  assert.equal(resolveResultRef(ws.store, "other-scope", "result:worker#1"), undefined);
+  assert.equal(resolveResultRef(ws.store, "scope-session", "result:ghost#1"), undefined);
+  assert.equal(resolveResultRef(ws.store, "scope-session", "not-a-ref"), undefined);
+});
+
+test("get and readPage resolve result refs through the injected source", async () => {
+  const mb = ws.store.locate("scope-session", "worker");
+  ws.store.append(mb, "result", result(1, uuid(100), lines(30)));
+  ws.store.append(mb, "request", request(2));
+  const store = evidence(ws.settings, (ref) => {
+    const stored = resolveResultRef(ws.store, "scope-session", ref);
+    return stored?.record.text === undefined
+      ? undefined
+      : { text: stored.record.text, createdAt: stored.record.createdAt };
+  });
+  const item = await store.get("result:worker#1");
+  assert.equal(item?.id, "result:worker#1");
+  assert.equal(item?.bytes, Buffer.byteLength(lines(30)));
+  const page = await store.readPage("result:worker#1", { offset: 29 });
+  assert.equal(page.text, "line 29\nline 30\n");
+  assert.equal(await store.get("result:worker#9"), undefined);
+  await assert.rejects(store.readPage("result:worker#9", {}), /was not found/);
+  // Without a source the ref is just an unknown id.
+  assert.equal(await evidence().get("result:worker#1"), undefined);
+});
+
+// -- collect ---------------------------------------------------------------------------------
+
+test("collect removes unreferenced snapshots older than the cutoff and keeps the rest", async () => {
+  const store: EvidenceStore = evidence();
+  const old = await store.putText("old.txt", "o");
+  const oldReferenced = await store.putText("kept.txt", "k");
+  ws.clock.advance(10_000);
+  const fresh = await store.putText("fresh.txt", "f");
+  const cutoff = ws.clock.now() - 1;
+  const report = await store.collect(cutoff, new Set([oldReferenced.id]));
+  assert.deepEqual(report.removed, [old.id]);
+  assert.equal(await store.get(old.id), undefined);
+  assert.ok(await store.get(oldReferenced.id));
+  assert.ok(await store.get(fresh.id));
+  assert.deepEqual((await store.collect(cutoff, new Set([oldReferenced.id]))).removed, []);
+});
+
+test("collect on a missing root is a no-op and ignores foreign directories", async () => {
+  const store = evidence();
+  assert.deepEqual(await store.collect(Number.MAX_SAFE_INTEGER, new Set()), { removed: [] });
+  mkdirSync(join(dir, "evidence", "not-an-id"), { recursive: true });
+  assert.deepEqual(await store.collect(Number.MAX_SAFE_INTEGER, new Set()), { removed: [] });
+  assert.equal(existsSync(join(dir, "evidence", "not-an-id")), true);
+});
+
+test("collect removes an unfinished snapshot (no meta) once it is older than the cutoff", async () => {
+  const store = evidence();
+  const orphan = join(dir, "evidence", uuid(555));
+  mkdirSync(orphan, { recursive: true });
+  writeFileSync(join(orphan, "content"), "half");
+  const old = new Date(0);
+  utimesSync(orphan, old, old);
+  assert.deepEqual((await store.collect(1000, new Set())).removed, [uuid(555)]);
+  assert.equal(existsSync(orphan), false);
+});

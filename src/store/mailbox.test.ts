@@ -1,0 +1,624 @@
+// Behavior oracles ported from pi-herdsman extension/mailbox.test.ts (workspaceId -> scopeId,
+// paneId -> terminalId, per-kind files -> sequence-numbered records), plus the kind-registry,
+// dedupe, ordering and retention contracts of pelegate.
+
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, beforeEach, test } from "node:test";
+import { Type } from "typebox";
+import type { AnyKindDef } from "../kinds/contract.ts";
+import { KINDS } from "../kinds/registry.ts";
+import { createNodeClock } from "../adapters/node-clock.ts";
+import {
+  agentState,
+  bootstrap,
+  request,
+  result,
+  settingsWith,
+  startupReady,
+  storeWorkspace,
+  uuid,
+  type StoreWorkspace,
+} from "../../test/support/store-fixtures.ts";
+import { FileMailboxStore, MailboxError } from "./mailbox.ts";
+import { MAILBOX_DIR_LENGTH } from "./paths.ts";
+
+let ws: StoreWorkspace;
+beforeEach(() => {
+  ws = storeWorkspace();
+});
+afterEach(() => ws.cleanup());
+
+const box = () => ws.store.locate("scope-session", "worker");
+
+function assertMailboxError(fn: () => unknown, code: string, ...fragments: (string | RegExp)[]) {
+  assert.throws(fn, (error: unknown) => {
+    assert.ok(error instanceof MailboxError, String(error));
+    assert.equal(error.code, code);
+    for (const fragment of fragments) assert.match(error.message, fragment as RegExp);
+    return true;
+  });
+}
+
+// -- addressing ---------------------------------------------------------------------------
+
+test("locate is sha256(scopeId NUL label) sliced to the protocol length, and creates nothing", () => {
+  const expected = createHash("sha256")
+    .update("scope-session\0worker")
+    .digest("hex")
+    .slice(0, MAILBOX_DIR_LENGTH);
+  assert.equal(box(), join(ws.mailboxRoot, expected));
+  assert.equal(existsSync(ws.mailboxRoot), false);
+});
+
+test("scope and label both separate mailboxes (negative control: the NUL stops ambiguity)", () => {
+  const dirs = new Set([
+    ws.store.locate("scope-a", "worker"),
+    ws.store.locate("scope-b", "worker"),
+    ws.store.locate("scope-a", "other"),
+    ws.store.locate("scope-", "aworker"),
+  ]);
+  assert.equal(dirs.size, 4);
+});
+
+test("peerInbox names a directory under the peers root and refuses path characters", () => {
+  assert.equal(ws.store.peerInbox("sess-1"), join(ws.peersRoot, "sess-1"));
+  assertMailboxError(() => ws.store.peerInbox("../escape"), "PATH_UNMANAGED", /pi session id/);
+  assertMailboxError(() => ws.store.peerInbox(""), "PATH_UNMANAGED");
+});
+
+test("operations refuse a path outside the mailbox and peers roots", () => {
+  assertMailboxError(() => ws.store.remove(ws.dir), "PATH_UNMANAGED", /locate\(\)/);
+  assertMailboxError(() => ws.store.claim(join(ws.dir, "elsewhere")), "PATH_UNMANAGED");
+});
+
+// -- state, startup, bootstrap -------------------------------------------------------------
+
+test("state, startup and bootstrap round-trip; missing files read as undefined", () => {
+  assert.equal(ws.store.readState(box()), undefined);
+  assert.equal(ws.store.readStartup(box()), undefined);
+  assert.equal(ws.store.readBootstrap(box()), undefined);
+  const state = agentState({ terminalId: "t7", pendingAskId: uuid(9), activeRequestId: uuid(2) });
+  ws.store.writeState(box(), state);
+  ws.store.writeStartup(box(), startupReady());
+  ws.store.writeBootstrap(box(), bootstrap());
+  assert.deepEqual(ws.store.readState(box()), state);
+  assert.deepEqual(ws.store.readStartup(box()), startupReady());
+  assert.deepEqual(ws.store.readBootstrap(box()), bootstrap());
+});
+
+test("a failed startup outcome carries its stage and error", () => {
+  const failed = {
+    ...startupReady(),
+    status: "failed" as const,
+    stage: "bootstrap" as const,
+    error: "bad settings",
+  };
+  ws.store.writeStartup(box(), failed);
+  assert.deepEqual(ws.store.readStartup(box()), failed);
+});
+
+test("an invalid state is rejected on write with the offending field named", () => {
+  assertMailboxError(
+    () => ws.store.writeState(box(), agentState({ lifecycle: "bogus" as never })),
+    "RECORD_INVALID",
+    /lifecycle|\/lifecycle/,
+    /fix the field/,
+  );
+  assertMailboxError(
+    () => ws.store.writeState(box(), { ...agentState(), extra: 1 } as never),
+    "RECORD_INVALID",
+  );
+  assert.equal(ws.store.readState(box()), undefined);
+});
+
+test("a corrupt state.json fails the read naming the file and the action", () => {
+  ws.store.writeState(box(), agentState());
+  writeFileSync(join(box(), "state.json"), "{not json");
+  assertMailboxError(() => ws.store.readState(box()), "FILE_CORRUPT", /state\.json/, /stop_agent/);
+  writeFileSync(join(box(), "state.json"), JSON.stringify({ version: 1 }));
+  assertMailboxError(() => ws.store.readState(box()), "FILE_CORRUPT", /state\.json/, /stop_agent/);
+});
+
+test("state over mailbox.stateLimitBytes is refused on write and on read", () => {
+  const small = storeWorkspace(settingsWith({ mailbox: { stateLimitBytes: 4096 } }));
+  try {
+    const mb = small.store.locate("scope-session", "worker");
+    assertMailboxError(
+      () => small.store.writeState(mb, agentState({ cwd: "x".repeat(5000) })),
+      "RECORD_TOO_LARGE",
+      /mailbox\.stateLimitBytes/,
+      /shrink the content or raise/,
+    );
+    small.store.writeState(mb, agentState({ cwd: "x".repeat(1000) }));
+    writeFileSync(join(mb, "state.json"), JSON.stringify(agentState({ cwd: "x".repeat(5000) })));
+    assertMailboxError(() => small.store.readState(mb), "RECORD_TOO_LARGE", /state\.json/);
+  } finally {
+    small.cleanup();
+  }
+});
+
+// -- records -------------------------------------------------------------------------------
+
+test("append assigns monotonic sequence numbers shared by kinds that travel the same way", () => {
+  const req = request(1);
+  const a = ws.store.append(box(), "request", req);
+  const b = ws.store.append(box(), "steer", {
+    ...request(2),
+    kind: "steer",
+    requestId: req.id,
+    text: "left",
+  } as never);
+  const c = ws.store.append(box(), "request", request(3));
+  assert.deepEqual([a.seq, b.seq, c.seq], [1, 2, 3]);
+  const names = readdirSync(join(box(), "to-child"))
+    .filter((n) => n.endsWith(".json"))
+    .sort();
+  assert.deepEqual(names, [
+    `000000000001-request-${uuid(1)}.json`,
+    `000000000002-steer-${uuid(2)}.json`,
+    `000000000003-request-${uuid(3)}.json`,
+  ]);
+  // The other direction numbers independently.
+  const r = ws.store.append(box(), "result", result(4, req.id));
+  assert.equal(r.seq, 1);
+  assert.ok(existsSync(join(box(), "to-owner", `000000000001-result-${uuid(4)}.json`)));
+});
+
+test("list returns records in sequence order and honors kinds and afterSeq", () => {
+  ws.store.append(box(), "request", request(1));
+  ws.store.append(box(), "steer", {
+    ...request(2),
+    kind: "steer",
+    requestId: uuid(1),
+    text: "s",
+  } as never);
+  ws.store.append(box(), "request", request(3));
+  assert.deepEqual(
+    ws.store.list(box(), ["request", "steer"]).map((s) => s.seq),
+    [1, 2, 3],
+  );
+  assert.deepEqual(
+    ws.store.list(box(), ["request"]).map((s) => s.record.id),
+    [uuid(1), uuid(3)],
+  );
+  assert.deepEqual(
+    ws.store.list(box(), ["request", "steer"], { afterSeq: 1 }).map((s) => s.seq),
+    [2, 3],
+  );
+  assert.deepEqual(ws.store.list(box(), ["request"], { afterSeq: 3 }), []);
+  assert.deepEqual(ws.store.list(ws.store.locate("scope-session", "nobody"), ["request"]), []);
+  assert.deepEqual(ws.store.list(box(), ["result"]), []);
+});
+
+test("sequence numbers never repeat after a record is deleted", () => {
+  ws.store.append(box(), "request", request(1));
+  const second = ws.store.append(box(), "request", request(2));
+  ws.store.delete(box(), "request", uuid(2));
+  ws.store.delete(box(), "request", uuid(1));
+  assert.deepEqual(ws.store.list(box(), ["request"]), []);
+  assert.equal(ws.store.append(box(), "request", request(3)).seq, second.seq + 1);
+});
+
+test("read finds a record by id and delete tolerates a missing one", () => {
+  ws.store.append(box(), "request", request(1));
+  assert.equal(ws.store.read(box(), "request", uuid(1))?.record.text, "task 1");
+  assert.equal(ws.store.read(box(), "request", uuid(5)), undefined);
+  ws.store.delete(box(), "request", uuid(5));
+  ws.store.delete(box(), "request", uuid(1));
+  assert.equal(ws.store.read(box(), "request", uuid(1)), undefined);
+});
+
+test("re-appending the same id returns the stored record without a new file", () => {
+  const first = ws.store.append(box(), "request", request(1));
+  const again = ws.store.append(box(), "request", request(1));
+  assert.equal(again.seq, first.seq);
+  assert.equal(ws.store.list(box(), ["request"]).length, 1);
+});
+
+test("a record that fails its kind schema is rejected before anything is written", () => {
+  assertMailboxError(
+    () => ws.store.append(box(), "request", { ...request(1), text: "" }),
+    "RECORD_INVALID",
+    /request record/,
+    /fix the field/,
+  );
+  assertMailboxError(
+    () => ws.store.append(box(), "request", { ...request(1), id: "not-a-uuid" }),
+    "RECORD_INVALID",
+  );
+  assert.deepEqual(ws.store.list(box(), ["request"]), []);
+});
+
+test("an unregistered kind is rejected naming the registry", () => {
+  assertMailboxError(
+    () => ws.store.append(box(), "nope" as never, request(1) as never),
+    "UNKNOWN_KIND",
+    /kind registry/,
+    /src\/kinds\/registry\.ts/,
+  );
+});
+
+test("an oversize record is rejected with cause and action, and an at-limit one is kept", () => {
+  const limit = 65536;
+  const tight = storeWorkspace(
+    settingsWith({ mailbox: { protocolLimitBytes: limit, payloadLimitBytes: 1024 } }),
+  );
+  try {
+    const mb = tight.store.locate("scope-session", "worker");
+    // Body over mailbox.payloadLimitBytes.
+    assertMailboxError(
+      () => tight.store.append(mb, "request", request(1, "x".repeat(2000))),
+      "RECORD_TOO_LARGE",
+      /mailbox\.payloadLimitBytes/,
+      /limit of 1024/,
+      /shorten the message or move content into an attachment/,
+    );
+    // Whole record over mailbox.protocolLimitBytes, with a small body.
+    const big = {
+      ...request(2),
+      attachments: [
+        {
+          type: "inline" as const,
+          name: "a.txt",
+          sha256: "a".repeat(64),
+          content: "y".repeat(limit),
+        },
+      ],
+    };
+    assertMailboxError(
+      () => tight.store.append(mb, "request", big),
+      "RECORD_TOO_LARGE",
+      /mailbox\.protocolLimitBytes/,
+      /limit of 65536/,
+    );
+    assert.deepEqual(tight.store.list(mb, ["request"]), []);
+    // Negative control: a body exactly at the limit is accepted.
+    tight.store.append(mb, "request", request(3, "z".repeat(1024)));
+    assert.equal(tight.store.list(mb, ["request"]).length, 1);
+  } finally {
+    tight.cleanup();
+  }
+});
+
+test("a corrupt record file fails list naming the file; deleting it unblocks the mailbox", () => {
+  ws.store.append(box(), "request", request(1));
+  const file = join(box(), "to-child", `000000000001-request-${uuid(1)}.json`);
+  writeFileSync(file, "{broken");
+  assertMailboxError(
+    () => ws.store.list(box(), ["request"]),
+    "FILE_CORRUPT",
+    /000000000001-request/,
+    /stop_agent/,
+  );
+  ws.store.delete(box(), "request", uuid(1));
+  assert.deepEqual(ws.store.list(box(), ["request"]), []);
+});
+
+test("temp files and unrelated files are ignored by list", () => {
+  ws.store.append(box(), "request", request(1));
+  writeFileSync(join(box(), "to-child", ".000000000002-request.json.tmp"), "x");
+  writeFileSync(join(box(), "to-child", "notes.txt"), "x");
+  assert.equal(ws.store.list(box(), ["request"]).length, 1);
+});
+
+// -- the registry drives the layout ---------------------------------------------------------
+
+test("a synthetic kind registered at construction round-trips with no store change", () => {
+  const SyntheticSchema = Type.Object(
+    {
+      version: Type.Literal(1),
+      id: Type.String(),
+      label: Type.String(),
+      kind: Type.Literal("synthetic"),
+      note: Type.String(),
+    },
+    { additionalProperties: false },
+  );
+  const synthetic = {
+    name: "synthetic",
+    schema: SyntheticSchema,
+    storage: {
+      directory: "to-moon",
+      prefix: "synthetic-note",
+      sizeLimitKey: "mailbox.diagnosticLimit",
+    },
+    delivery: {
+      recipient: "peer",
+      injection: "notify",
+      dedupeById: true,
+      ack: "none",
+      retention: "processed",
+    },
+  } as unknown as AnyKindDef;
+  const store = new FileMailboxStore({
+    mailboxRoot: ws.mailboxRoot,
+    peersRoot: ws.peersRoot,
+    locksDir: ws.locksDir,
+    kinds: [...KINDS, synthetic],
+    settings: () => ws.settings,
+    clock: ws.clock,
+  });
+  const record = { version: 1, id: uuid(77), label: "worker", kind: "synthetic", note: "hello" };
+  const stored = store.append(box(), "synthetic" as never, record as never);
+  assert.equal(stored.seq, 1);
+  assert.ok(existsSync(join(box(), "to-moon", `000000000001-synthetic-note-${uuid(77)}.json`)));
+  assert.deepEqual(store.list(box(), ["synthetic" as never]), [{ seq: 1, record }]);
+  assert.deepEqual(store.read(box(), "synthetic" as never, uuid(77)), { seq: 1, record });
+  // Its size limit key is honored: diagnosticLimit defaults to 256 bytes.
+  assertMailboxError(
+    () =>
+      store.append(
+        box(),
+        "synthetic" as never,
+        { ...record, id: uuid(78), note: "n".repeat(300) } as never,
+      ),
+    "RECORD_TOO_LARGE",
+    /mailbox\.diagnosticLimit/,
+  );
+  store.delete(box(), "synthetic" as never, uuid(77));
+  assert.deepEqual(store.list(box(), ["synthetic" as never]), []);
+  // The default store (without the kind) refuses it: the registry is the only source.
+  assertMailboxError(() => ws.store.list(box(), ["synthetic" as never]), "UNKNOWN_KIND");
+});
+
+test("two kinds sharing a prefix, or one kind registered twice, are refused at construction", () => {
+  const options = {
+    mailboxRoot: ws.mailboxRoot,
+    peersRoot: ws.peersRoot,
+    locksDir: ws.locksDir,
+    settings: () => ws.settings,
+    clock: ws.clock,
+  };
+  const dup = KINDS[0]!;
+  assert.throws(() => new FileMailboxStore({ ...options, kinds: [dup, dup] }), /registered twice/);
+  const clash = { ...KINDS[1]!, storage: { ...KINDS[1]!.storage, prefix: dup.storage.prefix } };
+  assert.throws(
+    () => new FileMailboxStore({ ...options, kinds: [dup, clash as AnyKindDef] }),
+    /share the filename prefix/,
+  );
+});
+
+// -- dedupe (A9) ----------------------------------------------------------------------------
+
+test("markProcessed makes isProcessed true for that side and id only", () => {
+  assert.equal(ws.store.isProcessed(box(), "child", uuid(1)), false);
+  ws.store.markProcessed(box(), "child", uuid(1));
+  assert.equal(ws.store.isProcessed(box(), "child", uuid(1)), true);
+  assert.equal(ws.store.isProcessed(box(), "child", uuid(2)), false);
+  assert.equal(ws.store.isProcessed(box(), "owner", uuid(1)), false);
+  ws.store.markProcessed(box(), "child", uuid(1));
+  assert.equal(readdirSync(box()).filter((n) => n.startsWith("processed-")).length, 1);
+});
+
+test("processed ids are durable across store instances and a redelivered record is recognised", () => {
+  ws.store.append(box(), "request", request(1));
+  ws.store.markProcessed(box(), "child", uuid(1));
+  const reopened = new FileMailboxStore({
+    mailboxRoot: ws.mailboxRoot,
+    peersRoot: ws.peersRoot,
+    locksDir: ws.locksDir,
+    kinds: KINDS,
+    settings: () => ws.settings,
+    clock: ws.clock,
+  });
+  const redelivered = reopened
+    .list(box(), ["request"])
+    .filter((s) => !reopened.isProcessed(box(), "child", s.record.id));
+  assert.deepEqual(redelivered, []);
+});
+
+test("the processed set forgets the oldest ids beyond mailbox.processedIdLimit", () => {
+  const small = storeWorkspace(settingsWith({ mailbox: { processedIdLimit: 64 } }));
+  try {
+    const mb = small.store.locate("scope-session", "worker");
+    for (let i = 1; i <= 66; i++) small.store.markProcessed(mb, "owner", uuid(i));
+    assert.equal(small.store.isProcessed(mb, "owner", uuid(1)), false);
+    assert.equal(small.store.isProcessed(mb, "owner", uuid(2)), false);
+    assert.equal(small.store.isProcessed(mb, "owner", uuid(3)), true);
+    assert.equal(small.store.isProcessed(mb, "owner", uuid(66)), true);
+  } finally {
+    small.cleanup();
+  }
+});
+
+// -- claim, reset, remove --------------------------------------------------------------------
+
+test("claim is exclusive with a code, and a released claim can be retaken", () => {
+  const release = ws.store.claim(box());
+  assertMailboxError(
+    () => ws.store.claim(box()),
+    "MAILBOX_CLAIM_OCCUPIED",
+    /claimed by a live process/,
+  );
+  release();
+  ws.store.claim(box())();
+});
+
+test("reset removes records and state files but keeps the claim and the sequence counter", () => {
+  const release = ws.store.claim(box());
+  ws.store.writeState(box(), agentState());
+  ws.store.writeStartup(box(), startupReady());
+  ws.store.writeBootstrap(box(), bootstrap());
+  ws.store.append(box(), "request", request(1));
+  ws.store.append(box(), "result", result(2, uuid(1)));
+  ws.store.markProcessed(box(), "child", uuid(1));
+  ws.store.reset(box());
+  assert.equal(ws.store.readState(box()), undefined);
+  assert.equal(ws.store.readStartup(box()), undefined);
+  assert.equal(ws.store.readBootstrap(box()), undefined);
+  assert.deepEqual(ws.store.list(box(), ["request", "result"]), []);
+  assert.equal(ws.store.isProcessed(box(), "child", uuid(1)), false);
+  assertMailboxError(() => ws.store.claim(box()), "MAILBOX_CLAIM_OCCUPIED");
+  assert.equal(ws.store.append(box(), "request", request(3)).seq, 2);
+  release();
+});
+
+test("remove deletes the whole mailbox and tolerates a missing one", () => {
+  ws.store.writeState(box(), agentState());
+  ws.store.append(box(), "request", request(1));
+  ws.store.remove(box());
+  assert.equal(existsSync(box()), false);
+  ws.store.remove(box());
+});
+
+// -- scan -----------------------------------------------------------------------------------
+
+test("scan lists readable states, filters by scope, and reports unreadable ones as issues", () => {
+  const a = ws.store.locate("scope-a", "one");
+  const b = ws.store.locate("scope-b", "two");
+  const bad = ws.store.locate("scope-a", "broken");
+  ws.store.writeState(a, agentState({ scopeId: "scope-a", label: "one" }));
+  ws.store.writeState(b, agentState({ scopeId: "scope-b", label: "two" }));
+  mkdirSync(bad, { recursive: true });
+  writeFileSync(join(bad, "state.json"), "{nope");
+  mkdirSync(join(ws.mailboxRoot, "not-a-mailbox"));
+  mkdirSync(ws.store.locate("scope-a", "empty"), { recursive: true });
+
+  const all = ws.store.scan();
+  assert.deepEqual(all.entries.map((e) => e.mailbox).sort(), [a, b].sort());
+  assert.equal(all.issues.length, 1);
+  assert.equal(all.issues[0]!.mailbox, bad);
+  assert.match(all.issues[0]!.message, /state\.json/);
+  assert.match(all.issues[0]!.message, /stop_agent/);
+
+  assert.deepEqual(
+    ws.store.scan("scope-a").entries.map((e) => e.mailbox),
+    [a],
+  );
+  assert.deepEqual(ws.store.scan("scope-zzz").entries, []);
+});
+
+test("scan of a root that does not exist is empty, and issues are capped by mailbox.issueLimit", () => {
+  assert.deepEqual(ws.store.scan(), { entries: [], issues: [] });
+  const capped = storeWorkspace(settingsWith({ mailbox: { issueLimit: 2 } }));
+  try {
+    for (const label of ["a", "b", "c", "d"]) {
+      const mb = capped.store.locate("s", label);
+      mkdirSync(mb, { recursive: true });
+      writeFileSync(join(mb, "state.json"), "{");
+    }
+    assert.equal(capped.store.scan().issues.length, 2);
+  } finally {
+    capped.cleanup();
+  }
+});
+
+// -- retention GC ---------------------------------------------------------------------------
+
+test("collect removes settled and exited mailboxes older than the cutoff and keeps the rest", () => {
+  const retention = ws.settings.mailbox.retentionMs;
+  const now = ws.clock.now();
+  const cases: Record<string, Parameters<typeof agentState>[0]> = {
+    oldSettled: { lifecycle: "settled", updatedAt: now - retention - 1 },
+    oldExited: { lifecycle: "exited", updatedAt: now - retention - 1 },
+    oldRunning: { lifecycle: "running", updatedAt: now - retention - 1 },
+    oldAwaiting: { lifecycle: "awaiting-owner", updatedAt: now - retention - 1 },
+    freshSettled: { lifecycle: "settled", updatedAt: now - 1 },
+  };
+  const boxes: Record<string, string> = {};
+  for (const [label, patch] of Object.entries(cases)) {
+    boxes[label] = ws.store.locate("scope-session", label);
+    ws.store.writeState(boxes[label], agentState({ label, ...patch }));
+    ws.store.append(boxes[label], "request", request(1));
+  }
+  const report = ws.store.collect(ws.store.retentionCutoff());
+  assert.deepEqual(report.removed.sort(), [boxes.oldSettled, boxes.oldExited].sort());
+  assert.deepEqual(report.issues, []);
+  assert.equal(existsSync(boxes.oldSettled!), false);
+  assert.equal(existsSync(boxes.oldExited!), false);
+  for (const kept of ["oldRunning", "oldAwaiting", "freshSettled"])
+    assert.equal(existsSync(boxes[kept]!), true, kept);
+});
+
+test("collect honors the clock: a mailbox becomes collectable once retention elapses", () => {
+  const mb = box();
+  ws.store.writeState(mb, agentState({ lifecycle: "settled", updatedAt: ws.clock.now() }));
+  assert.deepEqual(ws.store.collect(ws.store.retentionCutoff()).removed, []);
+  ws.clock.advance(ws.settings.mailbox.retentionMs + 1);
+  assert.deepEqual(ws.store.collect(ws.store.retentionCutoff()).removed, [mb]);
+});
+
+test("collect leaves a mailbox whose startup claim is live", () => {
+  const mb = box();
+  ws.store.writeState(mb, agentState({ lifecycle: "settled", updatedAt: 1 }));
+  const release = ws.store.claim(mb);
+  assert.deepEqual(ws.store.collect(ws.clock.now()).removed, []);
+  assert.equal(existsSync(mb), true);
+  release();
+  assert.deepEqual(ws.store.collect(ws.clock.now()).removed, [mb]);
+});
+
+// -- watching -------------------------------------------------------------------------------
+
+test("watch falls back to polling every mailbox.watchFallbackPollMs and reports only changes", () => {
+  mkdirSync(box(), { recursive: true });
+  let calls = 0;
+  const stop = ws.store.watch(box(), () => calls++);
+  ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
+  assert.equal(calls, 0, "no change, no callback");
+  ws.store.append(box(), "request", request(1));
+  ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
+  assert.ok(calls >= 1, "poll noticed the new record");
+  const seen = calls;
+  ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs * 3);
+  assert.equal(calls, seen, "quiet again");
+  stop();
+  stop();
+  ws.store.append(box(), "request", request(2));
+  ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
+  assert.equal(calls, seen, "stopped watchers stay quiet");
+});
+
+test("watch sees a change through fs.watch before any poll (real clock, poll set to its maximum)", async () => {
+  const slow = settingsWith({ mailbox: { watchFallbackPollMs: 60000 } });
+  const store = new FileMailboxStore({
+    mailboxRoot: ws.mailboxRoot,
+    peersRoot: ws.peersRoot,
+    locksDir: ws.locksDir,
+    kinds: KINDS,
+    settings: () => slow,
+    clock: createNodeClock(),
+  });
+  mkdirSync(join(box(), "to-child"), { recursive: true });
+  let notify!: () => void;
+  const changed = new Promise<void>((resolve) => (notify = resolve));
+  const stop = store.watch(box(), notify);
+  try {
+    store.append(box(), "request", request(1));
+    await Promise.race([
+      changed,
+      new Promise((_, reject) => setTimeout(() => reject(new Error("fs.watch never fired")), 5000)),
+    ]);
+  } finally {
+    stop();
+  }
+});
+
+test("watchAll reports a new mailbox and a changed state across mailboxes", () => {
+  let calls = 0;
+  const stop = ws.store.watchAll(() => calls++);
+  ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
+  assert.equal(calls, 0);
+  ws.store.writeState(box(), agentState());
+  ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
+  const afterCreate = calls;
+  assert.ok(afterCreate >= 1);
+  ws.store.writeState(box(), agentState({ lifecycle: "settled", cwd: "/elsewhere" }));
+  ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
+  assert.ok(calls > afterCreate);
+  stop();
+});
+
+test("files written atomically leave no temp files behind", () => {
+  ws.store.writeState(box(), agentState());
+  ws.store.append(box(), "request", request(1));
+  const all = [box(), join(box(), "to-child")].flatMap((d) => readdirSync(d));
+  assert.deepEqual(
+    all.filter((n) => n.endsWith(".tmp")),
+    [],
+  );
+  assert.match(readFileSync(join(box(), "state.json"), "utf8"), /"lifecycle":"running"/);
+});
