@@ -46,10 +46,9 @@ import type {
 } from "../ports/services.ts";
 import type { MailboxId, MailboxStore } from "../ports/store.ts";
 import { peerMessage } from "../kinds/peer-message.ts";
-import { HC_UNREACHABLE } from "./hc-unreachable.ts";
 import type { CommonDeps } from "./shared/deps.ts";
 import { envelope } from "./shared/envelope.ts";
-import { isHcError } from "./shared/hc-errors.ts";
+import { isHcError, isHcUnreachableKind } from "./shared/hc-errors.ts";
 import { LifecycleGuard } from "./shared/lifecycle-guard.ts";
 import { fail, ok, type Failure } from "./shared/outcome.ts";
 import { traced } from "./shared/trace.ts";
@@ -451,7 +450,7 @@ export class PeerServiceImpl implements PeerService {
         return fail("aborted", "Listing peers was cancelled.", "Call the tool again if needed.");
       const hint = error.hint ? ` (hc hint: ${error.hint})` : "";
       const message = `hc terminal.list failed (${error.kind}): ${error.message}${hint}`;
-      return HC_UNREACHABLE.has(error.kind)
+      return isHcUnreachableKind(error.kind)
         ? fail(
             "hc_unavailable",
             message,

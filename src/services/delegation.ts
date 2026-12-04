@@ -63,7 +63,6 @@ import type {
   SessionReader,
 } from "../ports/store.ts";
 import { serializeSettings } from "../settings/resolve.ts";
-import { HC_UNREACHABLE } from "./hc-unreachable.ts";
 import { buildLaunch, type LaunchHost } from "./launch.ts";
 import { isAbortError } from "./shared/abort.ts";
 import {
@@ -73,7 +72,7 @@ import {
   type PreparedMessage,
 } from "./shared/attachments.ts";
 import type { CommonDeps } from "./shared/deps.ts";
-import { isHcError } from "./shared/hc-errors.ts";
+import { isHcError, isHcUnreachableKind } from "./shared/hc-errors.ts";
 import { LABEL_LABEL, LABEL_OWNER, LABEL_RUN, LABEL_SCOPE } from "./shared/hc-labels.ts";
 import { LifecycleGuard } from "./shared/lifecycle-guard.ts";
 import { findOwnedAgent } from "./shared/owned-agents.ts";
@@ -253,7 +252,7 @@ export class Delegation implements DelegationService {
   }
 
   #hcFailure(error: HcLikeError): Failure {
-    return HC_UNREACHABLE.has(error.kind ?? "")
+    return isHcUnreachableKind(error.kind)
       ? fail(
           "hc_unavailable",
           describeHc(error),
@@ -997,7 +996,7 @@ export class Delegation implements DelegationService {
 
   /** `terminal.run` itself failed: the terminal may or may not exist, rollback checks by label. */
   async #runFailure(error: HcLikeError): Promise<Failure> {
-    if (HC_UNREACHABLE.has(error.kind ?? "")) return this.#hcFailure(error);
+    if (isHcUnreachableKind(error.kind)) return this.#hcFailure(error);
     let live = "";
     try {
       const status = await this.#d.hc.serverStatus();
