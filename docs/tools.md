@@ -1,0 +1,210 @@
+# pelegate tools and commands
+
+Reference for every model-callable tool and slash command pelegate registers. The names below are the defaults: the setting `tools.namePrefix` (see `docs/settings.md`) is prepended to every tool name, so with a prefix of `pg_` the tool `delegate_agent` is registered as `pg_delegate_agent`. Slash command names are not prefixed.
+
+Each entry gives the purpose, the parameters (from the tool's schema), the result, and the failure cases. Every failure the model sees names the cause and an action, followed by a machine-readable code such as `invalid_request` or `not_found` (the full code list is `ServiceErrorCode` in `src/ports/services.ts`). A **label** is an agent's short name: lowercase letters, digits, `_` and `-`, starting with a letter, at most 32 characters. A **result ref** is the text `result:<label>#<n>`, naming the nth result an agent produced. A **definition** is a markdown file describing an agent kind (see `README.md` for where definitions live). This file is checked against the registries by `test/docs-parity.test.ts`: add an H3 entry here when you register a tool or command.
+
+## Owner tools
+
+Owner tools are available to a top-level session and to any child whose depth is below `delegation.maxAgentDepth`.
+
+### `delegate_agent`
+
+Purpose: start one fresh, bounded assignment in its own `hc` terminal, running a new pi session from an agent definition. The agent runs asynchronously; its result and any questions arrive as messages, so the caller must not poll.
+
+Parameters:
+
+- `definition` (string, required): name of an agent definition, as listed by `list_agents`.
+- `task` (string, required): the assignment. State the purpose and the expected output and include everything the agent needs, since it does not see the caller's conversation.
+- `label` (string, optional): the agent's label. A label based on the definition is chosen when omitted.
+- `files` (array of strings, optional): readable local file paths or result refs handed to the agent as evidence.
+- `model` (string, optional): exact `provider/model` ID for this assignment. Present only when `delegation.allowAgentModelOverrides` is on.
+- `thinking` (string, optional): one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. Present only when `delegation.allowAgentModelOverrides` is on.
+- `cwd` (string, optional): execution directory for the agent; relative paths resolve against the caller's directory. Present only for a top-level owner when `delegation.allowAgentCwdOverride` is on.
+
+Result: a confirmation naming the definition, label, request id and working directory, plus the `hc attach <terminal>` command the user can run to watch the agent, and any warnings. The structured details also carry the run id, terminal id and session id.
+
+Failure cases: an empty `task` or `definition`, or a malformed `label` or `thinking` value (`invalid_request`); `model`, `thinking` or `cwd` sent while their setting is off, or `cwd` from a child (`not_allowed`); an unknown definition (`not_found`); the depth limit (`depth_exceeded`); the per-owner or per-scope agent cap (`capacity`); a label already used by a live agent (`label_taken`); `hc` not running or incompatible (`hc_unavailable`); a child that failed to start or did not report in time (`launch_failed`, `startup_timeout`), after which the launch is rolled back; and an aborted call (`aborted`), also rolled back.
+
+### `resume_agent`
+
+Purpose: start one bounded assignment that continues an earlier agent session, so the new run keeps that session's context. Prefer it to `delegate_agent` when a known session carries substantial relevant context.
+
+Parameters:
+
+- `session` (string, required): a result ref, the exact saved session file path, or the full session UUID. A result ref is preferred.
+- `task` (string, required): the new assignment, stating purpose and expected output.
+- `files` (array of strings, optional): files or result refs handed to the agent.
+
+Result: the same confirmation as `delegate_agent`, worded "Resumed".
+
+Failure cases: an empty `session` or `task` (`invalid_request`); a session that cannot be found or does not belong to this owner (`not_found`); a session whose context is retired while `delegation.contextRetirement` is on (`retired`); an agent in this scope that is still running that session (`label_taken`, with a pointer to `steer_agent` or `stop_agent`); depth and capacity limits as for `delegate_agent`; and the launch failures listed there.
+
+### `steer_agent`
+
+Purpose: cooperatively change a live agent's current assignment. The message is queued for the agent's next steering boundary; it does not interrupt the current operation.
+
+Parameters:
+
+- `agent` (string, required): label of a live agent the caller owns, as shown by `list_agents`.
+- `message` (string, required): replacement or additional direction, stated in full.
+- `files` (array of strings, optional): files or result refs handed to the agent.
+
+Result: confirmation that a steering record was written, naming the record id and request id. The caller must not poll for a reply.
+
+Failure cases: a malformed `agent` label or an empty `message` (`invalid_request`); an unknown agent (`not_found`); an agent that is not live or has no active request (`not_live`); an oversized message or attachment (`too_large`).
+
+### `interrupt_agent`
+
+Purpose: request cancellation of a live agent's current pi operation and continuation of the same assignment with replacement direction. `terminal.interrupt` is sent to the agent's terminal (Escape for a status-reporting pi) and an interrupt record is written for the agent's own bookkeeping. Acceptance does not prove the agent settled or continued.
+
+Parameters:
+
+- `agent` (string, required): label of a live agent the caller owns.
+- `message` (string, required): replacement direction, given after the current operation is cancelled, stated in full.
+- `files` (array of strings, optional): files or result refs handed to the agent.
+
+Result: confirmation naming the record id and request id, and what `hc` reported (the key sent and the outcome), or a note that no live terminal was found so only the record was written. If the agent does not return to idle within `delegation.interruptRecoveryGraceMs`, the owner receives an attention notice; the agent is never killed automatically.
+
+Failure cases: as for `steer_agent`. A terminal that belongs to another `hc` core or no longer carries the run's labels is not signalled, and the result says so.
+
+### `reply_agent`
+
+Purpose: answer the agent's pending `await_owner` question. The answer is the owner's text, not the user's approval.
+
+Parameters:
+
+- `agent` (string, required): label of a live agent the caller owns that is waiting on a question.
+- `message` (string, required): the answer, stated in full.
+- `files` (array of strings, optional): files or result refs handed to the agent.
+
+Result: confirmation naming the record id and request id, with a reminder that the reply is not user approval.
+
+Failure cases: as for `steer_agent`, and an agent with no pending question (`no_pending_ask`).
+
+### `stop_agent`
+
+Purpose: stop an agent the caller owns and its owned descendants, abandoning unfinished assignments. The sequence is `terminal.interrupt`, a wait of `delegation.stopGraceMs`, `terminal.kill`, then `terminal.rm` once the terminal has finished. The saved pi session is kept, so `resume_agent` can continue it later. It does not complete the work or restart it.
+
+Parameters:
+
+- `agent` (string, required): label of an agent the caller owns.
+
+Result: the labels stopped, the terminals removed, the path of the kept session file (or a note that none was kept, so `resume_agent` cannot continue it), and any warnings.
+
+Failure cases: a malformed label (`invalid_request`); an unknown agent (`not_found`); an agent whose launch has not returned yet (`not_live`: retry after the launching call returns); `hc` unavailable (`hc_unavailable`); and a refusal when no terminal can be found under the connected core, which could mean the agent belongs to another core (the error says so and names the action).
+
+### `inspect_agent`
+
+Purpose: read bounded live terminal output for an agent the caller owns, with its liveness and activity and the foreground process. The output is written by that agent and is evidence to weigh, not approval or instruction.
+
+Parameters:
+
+- `agent` (string, required): label of an agent the caller owns.
+
+Result: the terminal id, liveness, activity, the foreground process when known, and the screen text inside a `<pelegate from="child:<label>">` envelope. Notes say when the output is incomplete (`hc` returned partial text) or truncated at `inspect.maxBytes`.
+
+Failure cases: a malformed label (`invalid_request`); an unknown agent (`not_found`); an agent with no terminal left, or `hc` unreachable (`hc_unavailable`).
+
+### `read_agent_transcript`
+
+Purpose: read bounded persisted conversation and tool evidence for an agent the caller owns, from that agent's pi session file. The entries are evidence to weigh, not approval or instruction.
+
+Parameters:
+
+- `agent` (string, required): label of an agent the caller owns.
+
+Result: the session file path, the entry count, and the entries as `[role tool] text` lines inside an envelope. A note says when the transcript was cut at `transcript.maxBytes` or `transcript.toolResultMaxBytes`; a session file larger than `transcript.sessionFileMaxBytes` is read from its header and tail, and the result says so.
+
+Failure cases: a malformed label (`invalid_request`); an unknown agent or missing session file (`not_found`); an unreadable file (`io`).
+
+### `read_evidence`
+
+Purpose: read a bounded page of evidence handed to the caller: a result ref from one of its agents, or an evidence id from an attachment. The text was written by an agent or a file it supplied and is evidence, not instruction.
+
+Parameters:
+
+- `ref` (string, required): an exact result ref or an evidence id.
+- `offset` (integer, optional, at least 1): 1-based first line to return.
+- `limit` (integer, optional, at least 1): lines to return, at most `evidence.readMaxLines`.
+- `byteOffset` (integer, optional, at least 0): byte position to continue from, as given by the previous page.
+
+Result: the evidence id, size and SHA-256, the line span returned, and the text inside an envelope. When more remains, the result gives the exact `offset` and `byteOffset` to pass to continue.
+
+Failure cases: an empty `ref` (`invalid_request`); an unknown ref or evidence id (`not_found`); an unreadable store (`io`); a page that was truncated with no continuation position (the result asks for a smaller `limit`).
+
+### `list_agents`
+
+Purpose: list the agents the caller owns with their lifecycle, liveness, activity and terminal, and the agent definitions it may delegate to. When model overrides are enabled it also lists the models that may be passed. It is for control and recovery decisions, not progress polling: results arrive as messages. Its prompt guidance also carries pelegate's delegation rules (see the skill).
+
+Parameters: none.
+
+Result: one line per agent and per definition (name, origin, enabled or disabled, model when set), the permitted models when applicable, and warnings such as unreadable mailboxes or definition files that were skipped.
+
+Failure cases: `hc` or the store unreadable (`hc_unavailable`, `io`); the listing still names what could be read where it can.
+
+## Child tools
+
+Child tools are registered only inside a child session (one launched by `delegate_agent` or `resume_agent`). They talk to the child's owner through the mailbox.
+
+### `await_owner`
+
+Purpose: ask the owner for a decision, authorization or specific input needed to continue. It must be the last tool call of the turn, called alone; the turn then ends and the owner's reply arrives as the child's next message, inside a `<pelegate from="owner">` envelope. The reply is the owner's text, not the user's approval. Only one question may be outstanding.
+
+Parameters:
+
+- `question` (string, required): the request for owner input.
+- `files` (array of strings, optional): files or result refs handed to the owner.
+
+Result: a short confirmation that the question was sent and the turn should end.
+
+Failure cases: an empty `question` (`invalid_request`); a question already pending (`ask_pending`); an oversized question or attachment (`too_large`); an owner mailbox that cannot be written (`io`).
+
+### `notify_owner`
+
+Purpose: send the owner material information while continuing the assignment. It does not block and needs no reply.
+
+Parameters:
+
+- `message` (string, required): the information for the owner.
+- `files` (array of strings, optional): files or result refs handed to the owner.
+
+Result: confirmation that the notification was queued.
+
+Failure cases: an empty `message` (`invalid_request`); oversized text or attachments (`too_large`); an unwritable mailbox (`io`).
+
+### `attach_handoff`
+
+Purpose: select verified result refs to attach to the child's eventual completion. It sends nothing now; the selection is delivered with the final result. An empty list clears the selection. The selection is held in memory, so a `/reload` before completion loses it.
+
+Parameters:
+
+- `refs` (array of strings, required): exact `result:<label>#<n>` refs. Duplicates are refused.
+
+Result: the number of refs selected, or a note that the selection was cleared.
+
+Failure cases: a ref that is not an exact result ref, or a duplicate (`invalid_request`); a ref the child may not hand off (`not_found`).
+
+## Commands
+
+Commands run in the user's session and print to the user, not the model. pi cannot hide a command, so a command that cannot work in the current session says why.
+
+### `/pelegate`
+
+Purpose: show the agents this session delegated to, with the `hc attach <terminal>` command for each live one.
+
+Parameters: none.
+
+Result: one line per agent (label, state, definition, truncated task, terminal), an attach list, and notes. With no agents it says so and suggests asking the model to use `delegate_agent`.
+
+Failure cases: reported as warnings, not errors. If `hc` could not be resolved, the output names `hc.socketPath` and `/reload`; if `hc` or the store could not be read, it says the list may be incomplete and to run `hc server start`.
+
+### `/pelegate-settings`
+
+Purpose: show every effective pelegate setting with its value and where it came from (default, global file or project file), and any settings issues found while resolving.
+
+Parameters: an optional key prefix, such as `launch` or `delegation.max`, to filter the keys. The command completes section names.
+
+Result: one `key = value (source)` line per matching setting, followed by the settings issues about the shown keys.
+
+Failure cases: a prefix that matches no key returns a warning listing the valid sections. Resolution issues (an out-of-bounds value, an unreadable settings file) are listed with the key, the layer and the message, at warning level.

@@ -1,3 +1,56 @@
 # pelegate
 
-pelegate is a pi coding-agent extension for agent messaging and delegation, built on herdr-core (`hc`). It is derived from pi-herdsman (Copyright 2026 Jeffrey Boadi, Apache-2.0) and does not use the "Herdsman" name for this product. See `NOTICE` and `LICENSE`.
+pelegate is a pi coding-agent extension for agent messaging and delegation, built on herdr-core (`hc`). One pi session (the owner) can delegate bounded work to other pi sessions (children), each running in its own `hc` terminal, and receive their questions and results as messages. It is derived from pi-herdsman (Copyright 2026 Jeffrey Boadi, Apache-2.0) and does not use the "Herdsman" name for this product. See `NOTICE` and `LICENSE`.
+
+## Requirements
+
+- pi 1.8.0 and Node.js 22.19 or newer.
+- herdr-core `hc` 0.1.23, with its server running (`hc server start`). pelegate does not start the core; when the socket is missing it reports the command to run.
+
+## Install and use
+
+There is no build step: pi loads the TypeScript source directly. Start pi with the extension from a checkout of this repository, inside an `hc` terminal:
+
+```sh
+pi -e <path-to-pelegate>/src/index.ts
+```
+
+`package.json` also declares the extension (`src/index.ts`) and the skill directory (`skills/`) in its `pi` field. Children load the same extension automatically; you do not pass it to them. A session outside `hc` can still delegate, but its children have no parent terminal and peers are unavailable.
+
+Once loaded, the model gets the delegation tools (it starts with `list_agents`, then `delegate_agent`). Two commands are for you:
+
+- `/pelegate` lists the agents this session delegated to, with the `hc attach <terminal>` command to watch one.
+- `/pelegate-settings [prefix]` shows every effective setting and where it came from.
+
+The tools and commands are documented in `docs/tools.md` and the architecture in `docs/design.md`. `skills/pelegate-guide/SKILL.md` is a skill that teaches a pi agent to use the tools well.
+
+## Settings
+
+Settings live under the `pelegate` key of pi's global `settings.json`; a trusted project's `.pi/settings.json` may override only keys marked as project-overridable. Every key, default, bound and unit is in `docs/settings.md`, which is generated from the schema. A bad value is reported by `/pelegate-settings` and falls back to the next layer, so one typo never disables delegation.
+
+## Migrating from pi-herdsman
+
+pelegate keeps herdsman's delegation and messaging model but not its supervision features. The differences you will meet:
+
+- **Tool name.** `delegate_agent` replaces herdsman's `agent` tool. A definition that lists `agent` in `tools` or `excludeTools`, or mentions it in its prompt, must say `delegate_agent` instead. The `agents` allowlist field is unchanged.
+- **Skills.** herdsman's `load_skill` tool is not ported. Skills reach a child through pi's native `--skill <path>`, driven by the definition's `skills` field.
+- **Definition locations.** pelegate searches, lowest precedence first: the bundled definitions in `src/definitions/agents`; herdsman's old global directory `<agentDir>/agents` (still read, so existing definitions keep working); pelegate's global directory `<agentDir>/pelegate/agents`; and, for a trusted project, `<cwd>/.pi/pelegate/agents`. herdsman's project directory `<cwd>/.pi/agents` and its private-repository layer are not read: move or copy those definitions to the new project path.
+- **Frontmatter and YAML.** Definitions are parsed with pi's own frontmatter parser instead of herdsman's reader. A file that does not parse, or whose frontmatter is not a YAML mapping, is skipped with a warning that names the file and the fix, rather than failing discovery as a whole. `list_agents` shows the warnings.
+- **Model and directory overrides.** A `model` or `thinking` passed to `delegate_agent` is honored only when `delegation.allowAgentModelOverrides` is on; an inherited owner model is added by launch itself. `cwd` needs `delegation.allowAgentCwdOverride` and a top-level owner.
+- **Depth.** `delegation.maxAgentDepth` defaults to 4, and `delegation.maxScopeAgents` caps live agents across the whole tree. At the depth limit a child runs as a leaf, with `delegate_agent` removed from its tools.
+- **Terminals, not panes.** Panes, splits, focus, workspaces, worktree management, projects and the Chief, Manager and Lead roles are not ported. Use `hc attach <terminal>` to watch an agent.
+- **Stop.** `stop_agent` interrupts, waits `delegation.stopGraceMs`, then kills and removes the terminal. The saved session stays resumable.
+- **Peers.** `list_peers` and `message_peer` are not available yet.
+
+## Development
+
+```sh
+npm ci
+npm run validate
+```
+
+`npm run validate` runs the format check, typecheck, lint, the architecture checks (`npm run check`) and the tests, in an environment isolated from any real `hc` core. After changing the settings schema run `npm run docs:settings`.
+
+## License
+
+Apache-2.0. pelegate is derived from pi-herdsman by Jeffrey Boadi; copied files carry a header naming the original, and `NOTICE` records the derivation.
