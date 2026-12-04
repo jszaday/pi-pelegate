@@ -1530,3 +1530,43 @@ test("start: identity is proven once; later work does not consult hc again", asy
   await fx.settle();
   assert.equal(fx.w.hc.callsTo("terminal.get").length, calls);
 });
+
+test("start: resume reuses the mailbox; the owner's new state and request run, old records are not replayed", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  await fx.settle({ aborted: false, finalText: "first done" });
+  await fx.rt.stop();
+  assert.equal(fx.results().length, 1);
+  // The owner's resume: rewrite state (starting, active request already named) and append a new request.
+  const second = fx.send.request("resumed job");
+  const old = fx.w.store.readState(fx.mailbox)!;
+  fx.w.store.writeState(fx.mailbox, {
+    version: 1,
+    runId: RUN,
+    ownerSessionId: OWNER_SESSION_ID,
+    scopeId: SCOPE_ID,
+    label: LABEL,
+    coreId: "core-1",
+    piSessionId: old.piSessionId,
+    definition: "scout",
+    cwd: "/work",
+    depth: 1,
+    lifecycle: "starting",
+    activeRequestId: second,
+    updatedAt: fx.w.clock.now(),
+  });
+  const next = new ChildRuntime({ ...fx.deps });
+  t.after(() => next.stop());
+  assert.equal(ready(await next.start()), second);
+  assert.equal(fx.session.injections.length, 2, "only the new request is injected");
+  assert.ok(fx.session.injections[1]!.text.includes("resumed job"));
+  assert.equal(fx.state().activeRequestId, second);
+  assert.equal(fx.state().coreId, "core-1");
+  fx.session.settle({ aborted: false, finalText: "second done" });
+  await next.whenIdle();
+  assert.deepEqual(
+    fx.results().map((r) => r.requestId),
+    [fx.firstRequest, second],
+    "the earlier result is kept and the new one follows",
+  );
+});

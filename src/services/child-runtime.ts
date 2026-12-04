@@ -675,11 +675,15 @@ export class ChildRuntime implements ChildRuntimeService {
       .filter((stored) => !this.#isProcessed(stored.record.id));
     if (records.length === 0) return;
     const live: StoredRecord[] = [];
+    const starting = state.lifecycle === "starting";
     for (const stored of records) {
       const id = stored.record.id;
-      // Accepted by an earlier pass whose mark did not land: the state already names it.
+      // Accepted by an earlier pass whose mark did not land: the state already names it. The owner's
+      // initial state (lifecycle starting) also names the request it just appended, and that one still
+      // has to be injected.
       if (
         stored.record.kind === "request" &&
+        !starting &&
         (state.activeRequestId === id || state.completedRequestId === id)
       ) {
         this.#mark(id);
@@ -690,7 +694,9 @@ export class ChildRuntime implements ChildRuntimeService {
     const delivery: DeliveryState = {
       idle: session.isIdle(),
       completionPending: this.#pending !== undefined || state.resultError !== undefined,
-      ...(state.activeRequestId !== undefined ? { activeRequestId: state.activeRequestId } : {}),
+      ...(state.activeRequestId !== undefined && !starting
+        ? { activeRequestId: state.activeRequestId }
+        : {}),
       ...(state.pendingAskId !== undefined ? { pendingAskId: state.pendingAskId } : {}),
     };
     const plan = planDelivery(live, "child", this.#kinds, delivery, new Set());
