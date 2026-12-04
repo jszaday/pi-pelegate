@@ -451,7 +451,27 @@ test("startup echo: a child that started in another directory fails startup nami
   assert.match(err.message, /wrong working directory/);
   assert.match(err.message, /expected "\/work" but it reported "\/elsewhere"/);
   assert.match(err.action, /delegate again/);
+  assert.match(err.action, /rolled back and nothing is left running/);
   await world.assertClean("lost");
+});
+
+test("startup echo mismatch with an incomplete rollback does not claim nothing is left running", async (t) => {
+  const world = await newWorld(t);
+  world.child = "ready";
+  world.echo = { cwd: "/elsewhere", model: "owner/model" };
+  const realHello = world.w.hc.hello.bind(world.w.hc);
+  let after = false;
+  world.onRun = () => {
+    after = true;
+  };
+  world.w.hc.hello = async (s) => {
+    const hello = await realHello(s);
+    return after ? { ...hello, core: { ...hello.core, id: "other-core" } } : hello;
+  };
+  const err = expectFailure(await delegate(world, { label: "stuck" }), "launch_failed");
+  assert.match(err.message, /Cleanup is incomplete/);
+  assert.doesNotMatch(err.action, /nothing is left running/);
+  assert.match(err.action, /delegate again/);
 });
 
 test("startup echo: a child that started with another model than the plan fixed fails startup", async (t) => {

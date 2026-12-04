@@ -231,7 +231,11 @@ export class OwnerWatcher implements Lifecycle {
     // The mailbox was removed and recreated for a new run between two passes: its sequence numbers
     // start again at 1, so the old cursor would skip them.
     if (run.runIds.get(mailbox) !== state.runId) {
-      if (run.runIds.has(mailbox)) run.cursor.delete(mailbox);
+      if (run.runIds.has(mailbox)) {
+        run.cursor.delete(mailbox);
+        // Its queued ids belong to the old run's records, which are gone.
+        run.queues.delete(mailbox);
+      }
       run.runIds.set(mailbox, state.runId);
     }
 
@@ -248,6 +252,7 @@ export class OwnerWatcher implements Lifecycle {
       return;
     }
     this.#reportRejected(label, rejected);
+    this.#dropVanished(run, mailbox, records);
     if (records.length === 0) {
       run.problems.delete(mailbox);
       return;
@@ -311,7 +316,12 @@ export class OwnerWatcher implements Lifecycle {
       if (run.guard.disposed) return;
       const record = stored.record;
       if (record.kind === "ask" && this.#askIsStale(record, records, replies())) {
-        this.#enqueue(run, mailbox, record.id, stored.seq, true);
+        // A late-failed delivery of this ask still holds its entry: reuse it, one entry per id.
+        const held = run.queues.get(mailbox)?.find((p) => p.id === record.id);
+        if (held) {
+          held.received = true;
+          held.failed = false;
+        } else this.#enqueue(run, mailbox, record.id, stored.seq, true);
         this.#flushMarks(run, mailbox);
         run.cursor.set(mailbox, stored.seq);
         continue;
@@ -426,6 +436,20 @@ export class OwnerWatcher implements Lifecycle {
         "error",
       );
     }
+  }
+
+  /**
+   * A failed entry whose record is no longer listed (quarantined, deleted) can never be retried,
+   * and would hold every later mark behind it: drop it and mark what it was blocking.
+   */
+  #dropVanished(run: Run, mailbox: MailboxId, records: StoredRecord[]): void {
+    const queue = run.queues.get(mailbox);
+    if (!queue?.some((p) => p.failed)) return;
+    const listed = new Set(records.map((r) => r.record.id));
+    const kept = queue.filter((p) => !p.failed || listed.has(p.id));
+    if (kept.length === queue.length) return;
+    run.queues.set(mailbox, kept);
+    this.#flushMarks(run, mailbox);
   }
 
   #enqueue(run: Run, mailbox: MailboxId, id: string, seq: number, received: boolean): Pending {

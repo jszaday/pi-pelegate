@@ -312,7 +312,7 @@ test("FM-07: a record over its size limit is reported the same way", async (t) =
   assert.match(tight.notifier.alerts[0]!.text, /quarantined permanently/);
   assert.match(
     tight.notifier.alerts[0]!.text,
-    /raise mailbox\.protocolLimitBytes and move the file back from rejected\//,
+    /raise mailbox\.protocolLimitBytes and move the file back from rejected\/, then restart pi \(or \/reload\)/,
   );
 });
 
@@ -777,4 +777,46 @@ test("receipt: a failure callback after the receipt, or twice, is ignored (negat
   assert.equal(processed(w, agent.mailbox, stored), true);
   w.clock.advance(w.settings.mailbox.deliveryRetryMs);
   assert.equal(w.notifier.delivered.length, 1, "not delivered again");
+});
+
+test("receipt: an ask rejected late whose request then settles is marked once; the queue does not strand", async (t) => {
+  const w = world(t);
+  const agent = addAgent(w, "worker");
+  const ask = writeAsk(w, agent, { question: "q?" });
+  w.notifier.holdReceipts = true;
+  await started(t, w);
+  assert.equal(w.notifier.delivered.length, 1);
+  w.notifier.failHeld(new Error("pi rejected it late"));
+  w.notifier.holdReceipts = false;
+  // The request settles before the retry, so the ask is stale when it is listed again.
+  const result = writeResult(w, agent, { text: "done" });
+  w.clock.advance(w.settings.mailbox.deliveryRetryMs);
+  assert.equal(processed(w, agent.mailbox, result), true, "the later record is marked");
+  assert.equal(processed(w, agent.mailbox, ask), true, "the stale ask is marked");
+});
+
+test("receipt: a failed entry whose record disappeared is dropped, so later marks go through", async (t) => {
+  const w = world(t);
+  const agent = addAgent(w, "worker");
+  const ask = writeAsk(w, agent, { question: "q?" });
+  const result = writeOwnerMessage(w, agent, { text: "after the ask" });
+  w.notifier.holdReceipts = true;
+  await started(t, w);
+  assert.equal(w.notifier.delivered.length, 2);
+  w.notifier.heldReceipts[1]!();
+  w.notifier.heldFailures[0]!(new Error("pi rejected it late"));
+  w.notifier.heldReceipts.splice(0);
+  w.notifier.heldFailures.splice(0);
+  w.notifier.holdReceipts = false;
+  const dir = join(agent.mailbox, "to-owner");
+  const { readdirSync, unlinkSync } = await import("node:fs");
+  unlinkSync(
+    join(
+      dir,
+      readdirSync(dir).find((n) => n.includes("-ask-"))!,
+    ),
+  );
+  w.clock.advance(w.settings.mailbox.deliveryRetryMs);
+  assert.equal(processed(w, agent.mailbox, result), true, "not held behind the vanished ask");
+  assert.equal(processed(w, agent.mailbox, ask), false, "the vanished record is not marked");
 });

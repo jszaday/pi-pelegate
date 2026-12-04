@@ -149,6 +149,8 @@ interface Reserved {
   plan: LaunchPlan;
   /** The model the launch argv fixes (owner model, definition args, `launch.extraArgs`; last wins). */
   launchedModel?: string;
+  /** The startup echo disagreed with the request; the failure's action is completed after rollback. */
+  echoMismatch?: boolean;
   /** Resume only: what the mailbox held before this launch. */
   prior?: { state: AgentState; bootstrap?: BootstrapRecord };
 }
@@ -1085,9 +1087,14 @@ export class Delegation implements DelegationService {
       ? ` Cleanup is incomplete and the mailbox was kept: ${rolled.notes.join(" ")} Run stop_agent for ${r.label} to retry; run id ${r.runId}.`
       : "";
     const base = failure ?? this.#aborted();
+    // The echo mismatch says what to check; whether the launch is gone is known only now.
+    const action =
+      r.echoMismatch && !rolled.notes.length
+        ? `${base.error.action} The launch was rolled back and nothing is left running.`
+        : base.error.action;
     return {
       ok: false,
-      error: { ...base.error, message: base.error.message + suffix },
+      error: { ...base.error, message: base.error.message + suffix, action },
     };
   }
 
@@ -1191,13 +1198,15 @@ export class Delegation implements DelegationService {
    * inherited owner model or `launch.extraArgs` (the same argv ChildRuntime checks). A field the child did not echo is not verified, which keeps older records valid.
    */
   async #verifyEcho(echo: StartupEcho | undefined, r: Reserved): Promise<Outcome<true>> {
-    const mismatch = (what: "model" | "working directory", expected: string, actual: string) =>
-      fail(
+    const mismatch = (what: "model" | "working directory", expected: string, actual: string) => {
+      r.echoMismatch = true;
+      return fail(
         "launch_failed",
         `The child ${JSON.stringify(r.label)} started with the wrong ${what}: expected ${JSON.stringify(expected)} but it reported ${JSON.stringify(actual)}.`,
-        `The launch was rolled back and nothing is left running. Check ${what === "model" ? "pi's model list and settings in this environment" : "that the directory exists and is not remapped by a link or mount"}, then delegate again.`,
+        `Check ${what === "model" ? "pi's model list and settings in this environment" : "that the directory exists and is not remapped by a link or mount"}, then delegate again.`,
         { label: r.label, expected, actual },
       );
+    };
     const model = r.launchedModel;
     if (
       model !== undefined &&

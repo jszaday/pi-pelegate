@@ -396,7 +396,7 @@ test("list quarantines a schema-invalid and an over-limit record the same way", 
     assert.match(rejected[1]!.cause, /quarantined permanently/);
     assert.match(
       rejected[1]!.cause,
-      /raise mailbox\.protocolLimitBytes and move the file back from rejected\//,
+      /raise mailbox\.protocolLimitBytes and move the file back from rejected\/, then restart pi \(or \/reload\)/,
     );
     assert.doesNotMatch(
       rejected[0]!.cause,

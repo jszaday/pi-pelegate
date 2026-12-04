@@ -905,15 +905,15 @@ function describe(path: string, error: unknown): string {
 }
 
 /** Read failures that mean the file's content is bad, as opposed to the disk being unreadable. */
+function isRejectable(error: MailboxError): boolean {
+  return error.code === "FILE_CORRUPT" || error.code === "RECORD_TOO_LARGE";
+}
+
 /** The cause a quarantined record is reported with; a too-large one also says what to do. */
 function rejectionCause(error: MailboxError, def: AnyKindDef): string {
   const reason = error.reason ?? error.message;
   if (error.code !== "RECORD_TOO_LARGE") return reason;
-  return `${reason} (the ${def.storage.sizeLimitKey} limit); a record over it is quarantined permanently, because it would otherwise block the mailbox forever. If the limit was lowered, raise ${def.storage.sizeLimitKey} and move the file back from rejected/.`;
-}
-
-function isRejectable(error: MailboxError): boolean {
-  return error.code === "FILE_CORRUPT" || error.code === "RECORD_TOO_LARGE";
+  return `${reason} (the ${def.storage.sizeLimitKey} limit); a record over it is quarantined permanently, because it would otherwise block the mailbox forever. If the limit was lowered, raise ${def.storage.sizeLimitKey} and move the file back from rejected/, then restart pi (or /reload), because the watcher's position is kept in memory.`;
 }
 
 function fileSignature(path: string): string {
