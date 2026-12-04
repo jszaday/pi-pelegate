@@ -83,6 +83,12 @@ test("layers: tools -> store fails", () => {
   assert.match(f[0]!.message, /layer "tools" -> "store"/);
 });
 
+test("layers: presentation -> store fails", () => {
+  const f = layerFixture("presentation-store");
+  assert.equal(f.length, 1);
+  assert.match(f[0]!.message, /layer "presentation" -> "store"/);
+});
+
 test("layers: kinds -> store fails", () => {
   const f = layerFixture("kinds-store");
   assert.equal(f.length, 1);

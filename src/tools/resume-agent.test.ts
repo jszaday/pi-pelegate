@@ -1,0 +1,63 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  assertJsonRoundTrip,
+  delegateResult,
+  makeToolContext,
+  registerOne,
+  serviceError,
+} from "../../test/support/stub-services.ts";
+import { resumeAgent } from "./resume-agent.ts";
+
+test("resume_agent: schema has session, task and files, and round-trips as JSON", () => {
+  const t = registerOne(resumeAgent);
+  assert.deepEqual(t.properties(), ["session", "task", "files"]);
+  assertJsonRoundTrip(t.schema);
+  assert.equal(t.tool.name, "resume_agent");
+  assert.ok(t.tool.promptGuidelines?.some((g) => /`files`/.test(g)));
+  assert.doesNotMatch(
+    JSON.stringify([t.tool.description, t.schema]),
+    /herdsman|pane|workspace|supervisor|coordinator|worktree/i,
+  );
+});
+
+test("resume_agent: success passes the request to the service and reports the agent", async () => {
+  const h = makeToolContext();
+  h.stubs.delegation.setResult("resume", { ok: true, value: delegateResult({ label: "scout" }) });
+  const run = await registerOne(resumeAgent, { ctx: h.ctx }).run({
+    session: "result:scout#1",
+    task: "Continue with part two.",
+    files: ["/tmp/notes.md"],
+  });
+  assert.equal(run.isError, false);
+  assert.match(run.text, /Resumed reviewer agent "scout"/);
+  assert.match(run.text, /hc attach t-1/);
+  assert.deepEqual(h.stubs.delegation.callsOf("resume")[0]![0], {
+    session: "result:scout#1",
+    task: "Continue with part two.",
+    files: ["/tmp/notes.md"],
+  });
+});
+
+test("resume_agent: a ServiceError is formatted with cause, action and code", async () => {
+  const h = makeToolContext();
+  h.stubs.delegation.fail(
+    "resume",
+    serviceError({
+      code: "retired",
+      message: "Session is retired.",
+      action: "Delegate a fresh agent.",
+    }),
+  );
+  const run = await registerOne(resumeAgent, { ctx: h.ctx }).run({ session: "s", task: "t" });
+  assert.equal(run.isError, true);
+  assert.equal(run.text, "Session is retired.\nAction: Delegate a fresh agent.\n(code: retired)");
+});
+
+test("resume_agent: blank session or task fails before the service is called", async () => {
+  const h = makeToolContext();
+  const t = registerOne(resumeAgent, { ctx: h.ctx });
+  assert.match((await t.run({ session: " ", task: "t" })).text, /`session`/);
+  assert.match((await t.run({ session: "s", task: " " })).text, /`task`/);
+  assert.equal(h.stubs.delegation.calls.length, 0);
+});
