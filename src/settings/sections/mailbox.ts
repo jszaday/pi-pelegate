@@ -115,4 +115,32 @@ export const mailboxSection = section({
     description:
       "Longest the pi notifier holds owner notices back while a pi dialog is open, so a notice never answers or hides a pending question. After this the notices are delivered anyway, in case the dialog-closed event was lost.",
   }),
+  childRetryMs: ms({
+    default: 250,
+    minimum: 50,
+    maximum: 60000,
+    description:
+      "Delay before a child retries a mailbox write or an injection that failed or found the session busy (result, state, interrupt continuation, held records).",
+  }),
+  resultWriteMaxAttempts: count({
+    default: 20,
+    minimum: 1,
+    maximum: 1000,
+    description:
+      "Most attempts a child makes to write its result record. After that the failure is recorded in the agent state (resultError) and the owner must stop the agent.",
+  }),
+  resultInlineMaxBytes: bytes({
+    default: 65536,
+    minimum: 1024,
+    maximum: 1048576,
+    description:
+      "Largest final assistant text a child puts in its result record. Longer text is cut and the full text is stored as evidence. Never above payloadLimitBytes.",
+  }),
+  errorTextMaxBytes: bytes({
+    default: 512,
+    minimum: 64,
+    maximum: 8192,
+    description:
+      "Longest error text a child writes into a startup outcome or a failed result; longer text is cut with a marker.",
+  }),
 });
