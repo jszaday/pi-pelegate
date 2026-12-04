@@ -11,7 +11,7 @@ import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs
 import { join } from "node:path";
 import test from "node:test";
 import type { Outcome } from "../../src/ports/services.ts";
-import { LABEL_PEER, LABEL_PEER_NAME } from "../../src/services/peers.ts";
+import { LABEL_PEER, LABEL_PEER_CWD, LABEL_PEER_NAME } from "../../src/services/peers.ts";
 import type { PeerInboxCollector } from "../../src/services/peers.ts";
 import { FilePeerInboxCollector } from "../../src/store/peer-gc.ts";
 import {
@@ -132,11 +132,19 @@ test("a sender clock ahead of the receiver: its processed message waits until th
   const [old, ahead] = [fill(p, BOB, 1, 1, now - 2 * YEAR)[0]!, fill(p, BOB, 2, 1, now + DAY)[0]!];
   expectOk(await alice.svc.collectGarbage());
   assert.deepEqual(remaining(p, BOB), [ahead], "future-dated message kept, old one trimmed");
-  p.clock.skew = DAY + p.settings.mailbox.retentionMs + 1;
+  assert.ok(!remaining(p, BOB).includes(old), "the old processed message was trimmed");
+  p.clock.skew = DAY + p.settings.mailbox.retentionMs - 1000;
+  expectOk(await alice.svc.collectGarbage());
+  assert.deepEqual(
+    remaining(p, BOB),
+    [ahead],
+    "still kept just before the receiver's clock passes it",
+  );
+  p.clock.skew = DAY + p.settings.mailbox.retentionMs + 1000;
   expectOk(await alice.svc.collectGarbage());
   assert.deepEqual(remaining(p, BOB), [], "reclaimed once the receiver's clock passes it");
-  assert.ok(old);
-  // Negative control: the first sweep removed the old one, so the sweep itself works.
+  // Negative control: if the sweep trims nothing, the first assertion fails (checked in a
+  // throwaway copy with trimLive made a no-op); the middle sweep is the control for the last one.
 });
 
 test(
@@ -329,23 +337,21 @@ test("an inbox the sweep cannot delete from is reported with its path and does n
   mkdirSync(join(p.inbox(stuck), "inbox"));
   writeFileSync(join(p.inbox(stuck), "inbox", "x"), "x");
   chmodSync(join(p.inbox(stuck), "inbox"), 0o500); // contents cannot be unlinked
-  t.after(() => {
-    try {
-      chmodSync(join(p.inbox(stuck), "inbox"), 0o700);
-    } catch {
-      // already removed
-    }
-  });
-  const later = "zzzzzzzz-0000-4000-8000-0000000000c2";
-  mkdirSync(p.inbox(later), { recursive: true });
-  const report = sweepAll(p);
-  assert.ok(report.removedInboxes.includes(later), "the later dead inbox is still removed");
-  assert.ok(
-    report.issues.some((i) => i.includes(p.inbox(stuck)) && /by hand/.test(i)),
-    JSON.stringify(report),
-  );
+  // t.after hooks run in registration order and the world's cleanup was registered first, so the
+  // permission is restored in a finally, before any hook, or a failure would leak the temp dir.
+  try {
+    const later = "zzzzzzzz-0000-4000-8000-0000000000c2";
+    mkdirSync(p.inbox(later), { recursive: true });
+    const report = sweepAll(p);
+    assert.ok(report.removedInboxes.includes(later), "the later dead inbox is still removed");
+    assert.ok(
+      report.issues.some((i) => i.includes(p.inbox(stuck)) && /by hand/.test(i)),
+      JSON.stringify(report),
+    );
+  } finally {
+    chmodSync(join(p.inbox(stuck), "inbox"), 0o700);
+  }
   // Negative control: with the permission restored the stuck inbox goes too.
-  chmodSync(join(p.inbox(stuck), "inbox"), 0o700);
   assert.deepEqual(sweepAll(p).removedInboxes, [stuck]);
 });
 
@@ -462,7 +468,7 @@ test(
 test(
   "a peer whose labels were cleared behind its back is listed again at the next sweep",
   {
-    todo: "TODO(faults-peer-label-lost): P3 SUSPECTED. #sweep re-labels only while run.labelled is false; labels cleared outside pelegate (hc core restart, a user `hc label`) are never re-applied, so the peer stays unlisted and unmessageable, and its inbox becomes collectable after peers.deadInboxGraceMs",
+    todo: "TODO(faults-peer-label-lost): P3 SUSPECTED. #sweep re-labels only while run.labelled is false; after a user `hc label` clears the peer labels (the test does exactly that) they are not re-applied by the next sweep, so the peer is not listed. Not checked: whether an hc core restart clears labels, and the inbox then becoming collectable",
   },
   async (t) => {
     const p = peerWorld(t);
@@ -470,7 +476,12 @@ test(
     const bob = await p.session(BOB, "bob");
     await alice.svc.start();
     await bob.svc.start();
-    await p.w.hc.label(bob.terminal!, { [LABEL_PEER]: "", [LABEL_PEER_NAME]: "" });
+    // An empty value removes a label key (port contract, fake-hc and the real client alike).
+    await p.w.hc.label(bob.terminal!, {
+      [LABEL_PEER]: "",
+      [LABEL_PEER_NAME]: "",
+      [LABEL_PEER_CWD]: "",
+    });
     await p.w.clock.advanceAsync(p.settings.mailbox.gcIntervalMs);
     assert.deepEqual(
       expectOk(await alice.svc.list()).peers.map((x) => x.sessionId),

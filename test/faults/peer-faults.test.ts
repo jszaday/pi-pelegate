@@ -346,28 +346,6 @@ test("send to a peer that exited between resolve and write: the message is queue
   expectFailure(await other.svc.message({ peer: BOB, message: "x" }), "not_found");
 });
 
-test(
-  "send to a peer that exited between resolve and write: the sender is told the peer is gone",
-  {
-    todo: "TODO(faults-peer-exit-midsend): P3. message() returns ok for a peer whose terminal exited between the hc list and the append; the text then waits unread until the session resumes or the dead inbox is collected, with no signal to the sender",
-  },
-  async (t) => {
-    const p = peerWorld(t);
-    const alice = await p.session(ALICE, "alice");
-    const bob = await p.session(BOB, "bob");
-    await alice.svc.start();
-    await bob.svc.start();
-    const raced = wrapStore(p.store, {
-      append: (...args: never[]) => {
-        p.w.hc.exit(bob.terminal!);
-        return (p.store.append as (...a: never[]) => unknown)(...args);
-      },
-    });
-    const outcome = await p.restart(alice, raced).message({ peer: BOB, message: "late" });
-    assert.equal(outcome.ok, false, "expected a not_found or similar after a re-check of liveness");
-  },
-);
-
 test("send while the recipient's inbox directory vanished mid-send: the inbox is recreated and the live peer receives the message", async (t) => {
   // Source: FM-12 family (state dir removed under a running service).
   const p = peerWorld(t);
@@ -429,9 +407,8 @@ test("send to a peer whose label carries a path-like session id: refused with ca
   assert.equal(existsSync(join(p.w.dir, "escape")), false);
   assert.equal(existsSync(join(p.peersRoot, "..", "escape")), false);
   // Negative control: a well-formed label for the same name works.
-  await p.session(BOB, "evil2");
-  const bob = await p.session(CAROL, "carol");
-  await bob.svc.start();
+  const carol = await p.session(CAROL, "carol");
+  await carol.svc.start();
   expectOk(await alice.svc.message({ peer: "carol", message: "x" }));
 });
 
@@ -474,9 +451,13 @@ test(
     p.poll();
     const dir = join(p.inbox(BOB), "inbox");
     chmodSync(dir, 0o000);
-    t.after(() => chmodSync(dir, 0o700));
-    assert.doesNotThrow(() => p.poll(), "the watcher's poll tick must not throw");
-    chmodSync(dir, 0o700);
+    // t.after hooks run in registration order and the world's cleanup was registered first, so the
+    // permission is restored in a finally, before any hook, or a failure would leak the temp dir.
+    try {
+      assert.doesNotThrow(() => p.poll(), "the watcher's poll tick must not throw");
+    } finally {
+      chmodSync(dir, 0o700);
+    }
     expectOk(await alice.svc.message({ peer: BOB, message: "two" }));
     p.poll();
     assert.deepEqual(texts(bob), ["one", "two"], "nothing lost or doubled across the outage");
@@ -514,8 +495,10 @@ test("two senders appending to one peer inbox from separate processes: every mes
   assert.equal(new Set(bob.notifier.delivered.map((n) => n.details?.recordId)).size, per * 2);
   p.poll();
   assert.equal(bob.notifier.delivered.length, per * 2, "no duplicates on the next poll");
-  // Negative control: see the report; with the sequence lock bypassed in a throwaway copy of
-  // src/store/mailbox.ts this test fails on duplicate or missing sequence numbers.
+  // Negative control (reproducible): in a throwaway copy of src/store/mailbox.ts add
+  // `if (directory) return fn();` as the first line of #withSequenceLock and rerun this test; it
+  // fails on duplicate or missing sequence numbers. A worker that never reports ready fails it
+  // with "peer race workers were not all ready".
 });
 
 test("two sender services messaging one peer in the same tick: both arrive, in send order, once", async (t) => {

@@ -1,8 +1,8 @@
 // Child process for the concurrent peer-sender test. argv[2] is a JSON job
-// { dir, inbox, from, count, sender, gate }: append `count` peer messages to `inbox`, numbered from
-// `from`, once `gate` exists. Prints one JSON line {outcome, detail?}.
+// { dir, inbox, from, count, sender, to, gate, ready }: append `count` peer messages to `inbox`, numbered from
+// `from`, once `gate` exists, after writing `ready`. Prints one JSON line {outcome, detail?}.
 
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { KINDS } from "../../../src/kinds/registry.ts";
 import { FileMailboxStore } from "../../../src/store/mailbox.ts";
@@ -18,11 +18,13 @@ interface Job {
   sender: string;
   to: string;
   gate: string;
+  ready: string;
 }
 
 // `node --test` with no file arguments loads this helper directly with no job: do nothing then.
 if (process.argv[2] === undefined) process.exit(0);
 const job = JSON.parse(process.argv[2]) as Job;
+writeFileSync(job.ready, "");
 const pause = new Int32Array(new SharedArrayBuffer(4));
 while (!existsSync(job.gate)) Atomics.wait(pause, 0, 0, 1);
 
