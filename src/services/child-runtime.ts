@@ -1,0 +1,1345 @@
+// Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: managed-agent-runtime.ts rebuilt over the mailbox store, hc identity labels and the ChildSession port; supervisor, lead and project code removed; owner records injected through the shared sender envelope; interrupts, results and handoff selection reworked for typed outcomes.
+//
+// The child side of the delegation flow (design section 3 steps 4 to 7, amendment A8): verify
+// identity, claim the assignment, validate the owner's bootstrap, inject owner-to-child records in
+// sequence order with dedupe, write the result on settle, and serve the child's own tools.
+//
+// Decisions:
+// - Single writer. After the claim only this service writes `state.json`. Every write re-reads the
+//   file and carries over the fields it does not own (coreId and any later owner field).
+// - An identity or claim failure writes nothing. The mailbox may belong to another live run
+//   (inherited environment, a second pi in the same terminal), so a failed outcome there would
+//   corrupt that run. Failures after the claim are written as a failed startup outcome.
+// - A record is marked processed only after its injection returned (R4). Injection comes first,
+//   then the state write, then the mark, so a crash re-delivers (at-least-once) and never loses a
+//   record. `injected` stops a retry inside this process from injecting twice.
+// - Outcomes: `completed` (assistant text), `failed` (error, or no text), `interrupted` (the run
+//   was aborted and not continued: a bare abort, or an interrupt whose continuation could not be
+//   sent). An interrupt record normally continues the same assignment with its text instead.
+// - `lastActivityAt` is refreshed while the pi session is not idle; ChildSession has no finer
+//   activity signal.
+
+import { kindIndex, planDelivery, type DeliveryState, type KindIndex } from "../core/delivery.ts";
+import { checkDepthConsistency } from "../core/depth.ts";
+import { utf8Bytes } from "../core/fan-in.ts";
+import { parseResultRef } from "../kinds/result-ref.ts";
+import { KINDS } from "../kinds/registry.ts";
+import type { AnyKindDef } from "../kinds/contract.ts";
+import type {
+  AckCode,
+  AgentState,
+  AskRecord,
+  Attachment,
+  KindName,
+  OwnerMessageRecord,
+  RecordEnvelope,
+  ResultBinding,
+  ResultRecord,
+  StartupStage,
+  StoredRecord,
+} from "../ports/records.ts";
+import type { HcBackend } from "../ports/hc.ts";
+import type { ChildSession, Unsubscribe } from "../ports/runtime.ts";
+import type {
+  AgentView,
+  AgentViewSnapshot,
+  AskReceipt,
+  ChildRuntimeService,
+  ChildStartup,
+  HandoffRequest,
+  HandoffSelection,
+  LocalActivity,
+  NotifyReceipt,
+  Outcome,
+  OwnerMessageRequest,
+} from "../ports/services.ts";
+import type { EvidenceStore, MailboxId, MailboxStore } from "../ports/store.ts";
+import { settingsFromSnapshot } from "../settings/resolve.ts";
+import type { Settings } from "../settings/schema.ts";
+import { isAbortError } from "./shared/abort.ts";
+import { LABEL_RUN } from "./shared/hc-labels.ts";
+import { LifecycleGuard } from "./shared/lifecycle-guard.ts";
+import { fail, ok } from "./shared/outcome.ts";
+import { traced } from "./shared/trace.ts";
+import type { CommonDeps } from "./shared/deps.ts";
+import { buildResult, failedTooLarge, type ResultDraft } from "./child-result.ts";
+import {
+  boundText,
+  canonicalResultRef,
+  displayIdentity,
+  injectedText,
+  type OwnerToChildRecord,
+} from "./child-text.ts";
+
+// TODO(child-cancel-session-switch): P3. Herdsman cancelled session_before_switch and
+// session_before_fork in a managed agent so its identity cannot be replaced; the ChildSession
+// adapter registers no such handlers. Current behavior: a user at the child's terminal can switch
+// sessions, after which the runtime's session id no longer matches its state.
+
+/** Session entry written when the context is retired; the session reader looks for the same name. */
+export const CONTEXT_RETIRED_ENTRY = "pelegate-agent-context-retired";
+
+/** The mailbox record version this build reads and writes (ports/records.ts `RecordVersion`). */
+const RECORD_VERSION = 1;
+
+const OWNER_TO_CHILD: readonly KindName[] = ["request", "steer", "interrupt", "reply"];
+
+/**
+ * What the composition root passes. Beyond `CommonDeps`:
+ * - `store`, `evidence`: the concrete mailbox and evidence stores. The store's `settings` getter
+ *   should read `ChildRuntime.effectiveSettings()` so the bootstrap snapshot reaches it (A8).
+ * - `hc`: only `get` is used, to read this terminal's labels.
+ * - `session`: the child's pi session adapter.
+ * - `expectedModel`: the model token the owner launched this child with (D5), read by the root
+ *   from the launch contract; absent skips the assertion.
+ * - `compactionSignal`: subscribes to pi's pre-compaction event (M2); absent disables retirement.
+ * - `ownTools`: names of the tools this child can call, for its widget.
+ * - `shouldDeferSettle`: true while this child has delegated work of its own that has not been
+ *   delivered; the result is then held until the next settle.
+ * - `onSettings`: called with the effective settings once the bootstrap snapshot is applied.
+ * - `kinds`: the kind registry (default `KINDS`).
+ */
+export interface ChildRuntimeDeps extends CommonDeps {
+  store: MailboxStore;
+  evidence: EvidenceStore;
+  hc: Pick<HcBackend, "get">;
+  session: ChildSession;
+  expectedModel?: () => string | undefined;
+  compactionSignal?: (listener: (reason: "threshold" | "overflow") => void) => Unsubscribe;
+  ownTools?: () => string[];
+  shouldDeferSettle?: () => boolean;
+  onSettings?: (settings: Settings) => void;
+  kinds?: readonly AnyKindDef[];
+}
+
+/** A startup refusal: the stage it belongs to, its cause and the action. */
+class StartupFailure extends Error {
+  readonly stage: StartupStage;
+  readonly action: string;
+  /** False when the mailbox may belong to another generation, whose outcome must stay intact. */
+  readonly writeOutcome: boolean;
+  constructor(stage: StartupStage, message: string, action: string, writeOutcome = true) {
+    super(message);
+    this.stage = stage;
+    this.action = action;
+    this.writeOutcome = writeOutcome;
+  }
+}
+
+class ClaimOccupied extends Error {}
+
+const errorText = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
+
+const errorCode = (error: unknown): string | undefined =>
+  typeof (error as { code?: unknown } | undefined)?.code === "string"
+    ? (error as { code: string }).code
+    : undefined;
+
+type StateKey = keyof AgentState;
+
+/** `state` without `keys` (a key set to undefined would fail the schema). */
+function without(state: AgentState, ...keys: StateKey[]): AgentState {
+  const copy: Record<string, unknown> = { ...state };
+  for (const key of keys) delete copy[key];
+  return copy as unknown as AgentState;
+}
+
+interface PendingResult {
+  draft: ResultDraft;
+  record: ResultRecord;
+  attempts: number;
+}
+
+interface LiveInterrupt {
+  recordId: string;
+  text: string;
+  attempts: number;
+}
+
+export class ChildRuntime implements ChildRuntimeService {
+  readonly view: AgentView;
+  readonly #deps: ChildRuntimeDeps;
+  readonly #guard: LifecycleGuard;
+  readonly #kinds: KindIndex;
+  readonly #mailbox: MailboxId;
+  #settings: Settings;
+  #startPromise: Promise<ChildStartup> | undefined;
+  #release: (() => void) | undefined;
+  #ready = false;
+  #ticking = false;
+  #tickAgain = false;
+  #retryTimer: { cancel(): void } | undefined;
+  #chain: Promise<void> = Promise.resolve();
+  #finishing = false;
+  #pending: PendingResult | undefined;
+  #interrupt: LiveInterrupt | undefined;
+  #selection: { requestId: string; bindings: ResultBinding[] } | undefined;
+  readonly #injected = new Set<string>();
+  readonly #processed = new Set<string>();
+  readonly #retired = new Set<string>();
+  readonly #listeners = new Set<() => void>();
+  #askPending = false;
+
+  constructor(deps: ChildRuntimeDeps) {
+    this.#deps = deps;
+    this.#guard = new LifecycleGuard("child-runtime", deps.clock, deps.logger);
+    this.#kinds = kindIndex(deps.kinds ?? KINDS);
+    this.#settings = deps.settings;
+    this.#mailbox = deps.identity.child?.mailbox ?? "";
+    this.view = {
+      snapshot: () => this.#snapshot(),
+      localActivity: () => this.#localActivity(),
+      onChange: (listener) => {
+        this.#listeners.add(listener);
+        return () => this.#listeners.delete(listener);
+      },
+    };
+  }
+
+  /** The settings in force: the owner's bootstrap snapshot once started, `ui.*` from the local overlay. */
+  effectiveSettings(): Settings {
+    return this.#settings;
+  }
+
+  /** Runs one delivery pass now; the mailbox watcher does the same on every change. */
+  poll(): void {
+    this.#guard.callback(() => this.#tick())();
+  }
+
+  /** Resolves when no settle is being processed. For tests and orderly shutdown. */
+  async whenIdle(): Promise<void> {
+    await this.#chain;
+  }
+
+  // -- start --------------------------------------------------------------------------------
+
+  start(signal?: AbortSignal): Promise<ChildStartup> {
+    this.#startPromise ??= traced(this.#deps, "child-runtime", "start", () => this.#start(signal), {
+      label: this.#deps.identity.child?.label,
+    });
+    return this.#startPromise;
+  }
+
+  async #start(signal?: AbortSignal): Promise<ChildStartup> {
+    const { identity, store, clock } = this.#deps;
+    const contract = identity.child;
+    // 1. Identity. Nothing is written until the claim is held (see the header).
+    if (identity.role !== "child" || !contract)
+      return this.#refuse(
+        "This process was started without the pelegate child contract, so it cannot run an assignment.",
+        "Start agents with delegate_agent or resume_agent from their owner.",
+      );
+    const terminalId = identity.terminalId;
+    if (!terminalId)
+      return this.#refuse(
+        "This agent is not running in a verified hc terminal (HC_TERMINAL_ID is missing or its socket is not the one in use), so its identity cannot be proven.",
+        "Start agents with delegate_agent or resume_agent from their owner while hc is running, and do not override HC_SOCKET for children.",
+      );
+    try {
+      const terminal = await this.#deps.hc.get(terminalId, signal);
+      if (!terminal)
+        return this.#refuse(
+          `hc has no terminal ${terminalId}, so this agent's identity cannot be proven.`,
+          "Ask the owner to stop this agent and start it again; check that hc is the same core that launched it.",
+        );
+      const run = terminal.labels[LABEL_RUN];
+      if (run !== contract.runId)
+        return this.#refuse(
+          `Terminal ${terminalId} carries ${LABEL_RUN}=${run ?? "(none)"} but this process was told run ${contract.runId}; the environment is stale or was inherited from another agent.`,
+          "Do not run pelegate children by hand; start them with delegate_agent or resume_agent. This session continues as a plain pi session.",
+        );
+    } catch (error) {
+      return this.#refuse(
+        `hc could not confirm this agent's terminal: ${errorText(error)}`,
+        "Check that hc is running (hc server status), then ask the owner to stop this agent and start it again.",
+      );
+    }
+    if (signal?.aborted) return this.#refuse("Startup was aborted.", "Start the agent again.");
+
+    // 2. Claim the assignment. A live holder means a second pi in the same terminal (R19a).
+    try {
+      this.#release = this.#claim();
+    } catch (error) {
+      if (error instanceof ClaimOccupied)
+        return this.#refuse(
+          `Another live process already holds the assignment of ${contract.label} (${errorText(error)}); this looks like a second pi started in the same terminal.`,
+          "Close this pi, or stop the agent from its owner and start it again. The running agent and its mailbox were not touched.",
+        );
+      return this.#refuse(
+        `The mailbox of ${contract.label} could not be claimed: ${errorText(error)}`,
+        "Ask the owner to stop this agent and start it again.",
+      );
+    }
+
+    let stage: StartupStage = "bootstrap";
+    try {
+      // 3. Bootstrap (R12, A8) and depth (R19).
+      const bootstrap = this.#readBootstrap();
+      const snapshot = settingsFromSnapshot(bootstrap.settings);
+      if (snapshot.issues.length > 0) {
+        stage = "settings";
+        throw new StartupFailure(
+          "settings",
+          `The owner's settings snapshot is invalid: ${snapshot.issues
+            .map((i) => i.message)
+            .join(" ")}`,
+          "Update pelegate in both sessions to the same version, then ask the owner to stop this agent and start it again.",
+        );
+      }
+      this.#settings = { ...snapshot.settings, ui: this.#deps.settings.ui };
+      this.#deps.onSettings?.(this.#settings);
+      stage = "bootstrap";
+      const depth = checkDepthConsistency(identity.depth, bootstrap.depth);
+      if (!depth.ok)
+        throw new StartupFailure(
+          "bootstrap",
+          `PELEGATE_DEPTH says ${identity.depth} but the owner's bootstrap says ${bootstrap.depth}; the bootstrap is authoritative.`,
+          "Do not edit PELEGATE_DEPTH; ask the owner to stop this agent and start it again.",
+        );
+      // TODO(child-fresh-session-check): P3. Herdsman also refused a reserved session that already
+      // held conversation; ChildSession cannot list entries. Current behavior: only the id is checked.
+      if (
+        bootstrap.childSessionId !== undefined &&
+        bootstrap.childSessionId !== this.#deps.session.sessionId()
+      )
+        throw new StartupFailure(
+          "bootstrap",
+          `The owner reserved pi session ${bootstrap.childSessionId} for this agent but this process runs session ${this.#deps.session.sessionId()}.`,
+          "Ask the owner to stop this agent and start it again.",
+        );
+      stage = "definition";
+      if (bootstrap.definition !== contract.definition)
+        throw new StartupFailure(
+          "definition",
+          `The bootstrap names definition "${bootstrap.definition}" but PELEGATE_DEFINITION is "${contract.definition}".`,
+          "Ask the owner to stop this agent and start it again.",
+        );
+
+      // 4. State written by the owner, then the D5 startup-model assertion.
+      stage = "mailbox_state";
+      const existing = store.readState(this.#mailbox);
+      if (!existing)
+        throw new StartupFailure(
+          "mailbox_state",
+          `The mailbox has no agent state for ${contract.label}; the owner writes it before launch.`,
+          "Ask the owner to stop this agent and start it again.",
+        );
+      if (
+        existing.runId !== contract.runId ||
+        existing.label !== contract.label ||
+        existing.ownerSessionId !== contract.ownerSessionId
+      )
+        throw new StartupFailure(
+          "mailbox_state",
+          `The mailbox state belongs to run ${existing.runId} (${existing.label}), not to ${contract.runId} (${contract.label}).`,
+          "Ask the owner to stop this agent and start it again; the other run's records were left untouched.",
+          false,
+        );
+      if (
+        existing.lifecycle !== "starting" &&
+        existing.piSessionId !== this.#deps.session.sessionId()
+      )
+        throw new StartupFailure(
+          "mailbox_state",
+          `The mailbox state records pi session ${existing.piSessionId} but this process runs session ${this.#deps.session.sessionId()}; the agent was started in another session.`,
+          "Ask the owner to stop this agent and resume it from its session file; the existing records were left untouched.",
+          false,
+        );
+      // TODO(child-model-drift-reload): P3. The model is asserted only on the first start; herdsman
+      // also re-checked it before the first task after a native reload. Current behavior: a
+      // restart accepts whatever model pi selected.
+      if (existing.lifecycle === "starting") {
+        stage = "definition";
+        this.#assertStartupModel();
+        stage = "mailbox_state";
+      }
+      const model = this.#deps.session.model();
+      const sessionFile = this.#deps.session.sessionFile();
+      this.#mutate((s) => {
+        let next: AgentState = {
+          ...s,
+          terminalId,
+          piSessionId: this.#deps.session.sessionId(),
+          cwd: identity.cwd,
+          depth: bootstrap.depth,
+          definition: bootstrap.definition,
+          ...(sessionFile !== undefined ? { piSessionFile: sessionFile } : {}),
+          ...(model ? { model: model.id } : {}),
+          ...(model?.thinking ? { thinking: model.thinking } : {}),
+        };
+        // A restart after the retry budget ran out: the request cannot be completed any more.
+        if (next.resultError && next.activeRequestId)
+          next = {
+            ...without(next, "activeRequestId", "pendingAskId", "pendingInterrupt"),
+            lifecycle: "settled",
+          };
+        else if (next.pendingInterrupt)
+          // A restored marker is not authority to replace the run (herdsman); the owner may resend.
+          next = without(next, "pendingInterrupt");
+        return next;
+      });
+      this.#askPending = this.#readState()?.pendingAskId !== undefined;
+
+      // 5. Observers, then the first delivery.
+      stage = "request_observer";
+      if (signal?.aborted)
+        throw new StartupFailure(stage, "Startup was aborted.", "Start the agent again.");
+      this.#guard.own(
+        this.#deps.session.onSettled(this.#guard.callback((info) => this.#queueSettle(info))),
+      );
+      this.#guard.own(
+        this.#deps.store.watch(
+          this.#mailbox,
+          this.#guard.callback(() => this.#tick()),
+        ),
+      );
+      this.#guard.setInterval(() => this.#pulse(), this.#settings.ui.presentationMinIntervalMs);
+      const signalOff = this.#deps.compactionSignal?.(
+        this.#guard.callback((reason: "threshold" | "overflow") => this.#maybeRetire(reason)),
+      );
+      if (signalOff) this.#guard.own(signalOff);
+      this.#ready = true;
+      this.#tick();
+      const state = this.#readState();
+      const firstRequest = store.list(this.#mailbox, ["request"])[0]?.record.id;
+      const requestId = state?.activeRequestId ?? state?.completedRequestId ?? firstRequest;
+      if (!requestId)
+        throw new StartupFailure(
+          stage,
+          "The mailbox holds no request record, so there is nothing to run.",
+          "Ask the owner to stop this agent and delegate again.",
+        );
+      const startup = store.readStartup(this.#mailbox);
+      if (!(startup?.status === "ready" && startup.runId === contract.runId))
+        store.writeStartup(this.#mailbox, {
+          version: RECORD_VERSION,
+          runId: contract.runId,
+          ownerSessionId: contract.ownerSessionId,
+          scopeId: identity.scopeId,
+          label: contract.label,
+          at: clock.now(),
+          status: "ready",
+        });
+      this.#changed();
+      return { status: "ready", requestId };
+    } catch (error) {
+      const failure =
+        error instanceof StartupFailure
+          ? error
+          : new StartupFailure(
+              stage,
+              `Startup failed at stage ${stage}: ${errorText(error)}`,
+              "Ask the owner to stop this agent and start it again; if it repeats, report the message.",
+            );
+      this.#ready = false;
+      this.#guard.dispose();
+      if (failure.writeOutcome) this.#writeFailedStartup(failure);
+      this.#releaseClaim();
+      this.#changed();
+      return { status: "failed", message: failure.message, action: failure.action };
+    }
+  }
+
+  #refuse(message: string, action: string): ChildStartup {
+    this.#deps.logger.warn("child-runtime: startup refused", { message, action });
+    return { status: "failed", message, action };
+  }
+
+  #claim(): () => void {
+    try {
+      return this.#deps.store.claim(this.#mailbox);
+    } catch (error) {
+      if (errorCode(error) === "MAILBOX_CLAIM_OCCUPIED") throw new ClaimOccupied(errorText(error));
+      throw error;
+    }
+  }
+
+  #releaseClaim(): void {
+    const release = this.#release;
+    this.#release = undefined;
+    try {
+      release?.();
+    } catch (error) {
+      this.#deps.logger.warn("child-runtime: releasing the claim failed", {
+        error: errorText(error),
+      });
+    }
+  }
+
+  #readBootstrap() {
+    const contract = this.#deps.identity.child!;
+    let bootstrap;
+    try {
+      bootstrap = this.#deps.store.readBootstrap(this.#mailbox);
+    } catch (error) {
+      throw new StartupFailure(
+        "bootstrap",
+        `The owner's bootstrap record could not be read: ${errorText(error)}`,
+        "If the record version or pelegate version differs from this build, update both sessions to the same pelegate; then ask the owner to stop this agent and start it again.",
+      );
+    }
+    if (!bootstrap)
+      throw new StartupFailure(
+        "bootstrap",
+        "The mailbox has no bootstrap record; the owner writes it before launch.",
+        "Ask the owner to stop this agent and start it again.",
+      );
+    if ((bootstrap.version as number) !== RECORD_VERSION)
+      throw new StartupFailure(
+        "bootstrap",
+        `The bootstrap record has version ${bootstrap.version} but this pelegate reads version ${RECORD_VERSION}.`,
+        "Update pelegate in both sessions to the same version, then ask the owner to start the agent again.",
+      );
+    if (bootstrap.pelegateVersion !== this.#deps.pelegateVersion)
+      throw new StartupFailure(
+        "bootstrap",
+        `The owner runs pelegate ${bootstrap.pelegateVersion} but this agent runs ${this.#deps.pelegateVersion}.`,
+        "Update pelegate in both sessions to the same version, then ask the owner to start the agent again.",
+      );
+    if (
+      bootstrap.runId !== contract.runId ||
+      bootstrap.ownerSessionId !== contract.ownerSessionId ||
+      bootstrap.label !== contract.label ||
+      bootstrap.scopeId !== this.#deps.identity.scopeId
+    )
+      throw new StartupFailure(
+        "bootstrap",
+        `The bootstrap record is for run ${bootstrap.runId} (${bootstrap.label}), not for run ${contract.runId} (${contract.label}).`,
+        "Ask the owner to stop this agent and start it again.",
+      );
+    return bootstrap;
+  }
+
+  /** D5: the model pi selected at startup must be the one the owner launched with. */
+  #assertStartupModel(): void {
+    const expected = this.#deps.expectedModel?.();
+    if (expected === undefined) return;
+    const actual = this.#deps.session.model()?.id;
+    if (actual === undefined || actual.toLowerCase() !== expected.toLowerCase())
+      throw new StartupFailure(
+        "definition",
+        `The agent was launched to use model ${expected} but pi selected ${actual ?? "no model"}; pi's model list or settings differ from the owner's.`,
+        "Ask the owner to stop this agent and start it again after fixing the model (check pi's model list in this environment).",
+      );
+  }
+
+  #writeFailedStartup(failure: StartupFailure): void {
+    const { identity, store, clock } = this.#deps;
+    const contract = identity.child!;
+    try {
+      store.writeStartup(this.#mailbox, {
+        version: RECORD_VERSION,
+        runId: contract.runId,
+        ownerSessionId: contract.ownerSessionId,
+        scopeId: identity.scopeId,
+        label: contract.label,
+        at: clock.now(),
+        status: "failed",
+        stage: failure.stage,
+        error: boundText(
+          `${failure.message} ${failure.action}`,
+          this.#settings.mailbox.errorTextMaxBytes,
+        ),
+      });
+    } catch (error) {
+      this.#deps.logger.error("child-runtime: the failed startup outcome could not be written", {
+        stage: failure.stage,
+        error: errorText(error),
+      });
+    }
+  }
+
+  // -- stop ---------------------------------------------------------------------------------
+
+  stop(): Promise<void> {
+    return traced(this.#deps, "child-runtime", "stop", async () => {
+      this.#ready = false;
+      this.#guard.dispose();
+      this.#retryTimer = undefined;
+      this.#releaseClaim();
+      this.#changed();
+    });
+  }
+
+  // -- state --------------------------------------------------------------------------------
+
+  #readState(): AgentState | undefined {
+    return this.#deps.store.readState(this.#mailbox);
+  }
+
+  /** Re-reads the state, applies `update`, writes it. Throws when the state is gone or foreign. */
+  #mutate(update: (state: AgentState) => AgentState): AgentState {
+    const contract = this.#deps.identity.child!;
+    const current = this.#readState();
+    if (!current)
+      throw new Error(
+        `the agent state of ${contract.label} is missing from its mailbox; the owner may have removed it, so stop and restart the agent`,
+      );
+    if (current.runId !== contract.runId)
+      throw new Error(
+        `the mailbox state belongs to run ${current.runId}, not ${contract.runId}; stop and restart the agent`,
+      );
+    const raw: Record<string, unknown> = { ...update(current), updatedAt: this.#deps.clock.now() };
+    for (const key of Object.keys(raw)) if (raw[key] === undefined) delete raw[key];
+    const next = raw as unknown as AgentState;
+    this.#deps.store.writeState(this.#mailbox, next);
+    return next;
+  }
+
+  #metadata(): Pick<AgentState, "model" | "thinking" | "contextPercent"> {
+    const model = this.#deps.session.model();
+    const percent = this.#deps.session.contextUsage()?.percent;
+    return {
+      ...(model ? { model: model.id } : {}),
+      ...(model?.thinking ? { thinking: model.thinking } : {}),
+      ...(percent !== null && percent !== undefined ? { contextPercent: Math.round(percent) } : {}),
+    };
+  }
+
+  /** P5: model, thinking and context percent, plus liveness while working; only writes on change. */
+  #pulse(): void {
+    const state = this.#readState();
+    if (!state || state.runId !== this.#deps.identity.child?.runId) return;
+    const working = !this.#deps.session.isIdle();
+    const meta = this.#metadata();
+    const changed = (Object.keys(meta) as (keyof typeof meta)[]).some((k) => state[k] !== meta[k]);
+    const touch = working && state.activeRequestId !== undefined;
+    if (!changed && !touch) return;
+    this.#mutate((s) => ({
+      ...s,
+      ...meta,
+      ...(touch
+        ? {
+            lastActivityAt: this.#deps.clock.now(),
+            ...(s.lifecycle === "accepted" ? { lifecycle: "running" as const } : {}),
+          }
+        : {}),
+    }));
+    this.#changed();
+  }
+
+  // TODO(child-retirement-guidance): P2. Only the retirement marker is written (M2). Herdsman also
+  // cancelled threshold compaction for a retired session and bridged a guidance message into the
+  // next request; that needs pi event handlers the ChildSession port does not expose. Current
+  // behavior: pi compacts as usual and the session reader refuses to resume the session.
+  #maybeRetire(_reason: "threshold" | "overflow"): void {
+    if (!this.#settings.delegation.contextRetirement) return;
+    if (!this.#readState()?.activeRequestId) return;
+    const sessionId = this.#deps.session.sessionId();
+    if (this.#retired.has(sessionId)) return;
+    this.#retired.add(sessionId);
+    this.#deps.session.appendEntry(CONTEXT_RETIRED_ENTRY, { sessionId });
+  }
+
+  // -- delivery (the watcher) ---------------------------------------------------------------
+
+  #scheduleRetry(): void {
+    if (this.#retryTimer) return;
+    this.#retryTimer = this.#guard.setTimeout(() => {
+      this.#retryTimer = undefined;
+      this.#tick();
+    }, this.#settings.mailbox.childRetryMs);
+  }
+
+  /** One delivery pass. Synchronous; re-entrant calls are folded into one more pass. */
+  #tick(): void {
+    if (!this.#ready || this.#guard.disposed) return;
+    if (this.#ticking) {
+      this.#tickAgain = true;
+      return;
+    }
+    this.#ticking = true;
+    try {
+      do {
+        this.#tickAgain = false;
+        this.#pass();
+      } while (this.#tickAgain && !this.#guard.disposed);
+    } catch (error) {
+      // R4: nothing was marked for the failing record, so the next tick retries it.
+      this.#deps.logger.warn("child-runtime: delivery failed, retrying", {
+        error: errorText(error),
+      });
+      this.#scheduleRetry();
+    } finally {
+      this.#ticking = false;
+    }
+  }
+
+  #pass(): void {
+    const { store, session } = this.#deps;
+    const state = this.#readState();
+    if (!state) return;
+    const records = store
+      .list(this.#mailbox, OWNER_TO_CHILD)
+      .filter((stored) => !this.#isProcessed(stored.record.id));
+    if (records.length === 0) return;
+    const live: StoredRecord[] = [];
+    for (const stored of records) {
+      const id = stored.record.id;
+      // Accepted by an earlier pass whose mark did not land: the state already names it.
+      if (
+        stored.record.kind === "request" &&
+        (state.activeRequestId === id || state.completedRequestId === id)
+      ) {
+        this.#mark(id);
+        continue;
+      }
+      live.push(stored);
+    }
+    const delivery: DeliveryState = {
+      idle: session.isIdle(),
+      completionPending: this.#pending !== undefined || state.resultError !== undefined,
+      ...(state.activeRequestId !== undefined ? { activeRequestId: state.activeRequestId } : {}),
+      ...(state.pendingAskId !== undefined ? { pendingAskId: state.pendingAskId } : {}),
+    };
+    const plan = planDelivery(live, "child", this.#kinds, delivery, new Set());
+    for (const { stored, reason } of plan.dropped) {
+      if (reason !== "stale") continue;
+      this.#refuseRecord(stored, state);
+    }
+    for (const { stored } of plan.deliver) this.#deliver(stored.record as OwnerToChildRecord);
+  }
+
+  #isProcessed(id: string): boolean {
+    if (this.#processed.has(id)) return true;
+    if (!this.#deps.store.isProcessed(this.#mailbox, "child", id)) return false;
+    this.#processed.add(id);
+    return true;
+  }
+
+  #mark(id: string): void {
+    this.#deps.store.markProcessed(this.#mailbox, "child", id);
+    this.#processed.add(id);
+    this.#injected.delete(id);
+  }
+
+  #ack(
+    recordId: string,
+    accepted: boolean,
+    code?: AckCode,
+    message?: string,
+  ): NonNullable<AgentState["lastAck"]> {
+    return {
+      recordId,
+      accepted,
+      ...(code !== undefined ? { code } : {}),
+      ...(message !== undefined ? { message } : {}),
+      acknowledgedAt: this.#deps.clock.now(),
+    };
+  }
+
+  /** A record that refers to something that is no longer current: acknowledged as refused, then done. */
+  #refuseRecord(stored: StoredRecord, state: AgentState): void {
+    const id = stored.record.id;
+    const idle = state.activeRequestId === undefined;
+    const message = idle
+      ? `The ${stored.record.kind} record arrived when ${this.#deps.identity.child!.label} had no active request, so it was not delivered. Start a new request with delegate_agent or resume_agent.`
+      : `The ${stored.record.kind} record refers to a request or question that is no longer current, so it was not delivered.`;
+    this.#mutate((s) => ({
+      ...s,
+      lastAck: this.#ack(id, false, idle ? "idle" : "invalid", message),
+    }));
+    this.#mark(id);
+    this.#deps.logger.info("child-runtime: stale record refused", { id, kind: stored.record.kind });
+  }
+
+  #inject(record: OwnerToChildRecord, mode: "prompt" | "steer"): void {
+    if (this.#injected.has(record.id)) return;
+    this.#deps.session.sendUserMessage(injectedText(record), mode);
+    this.#injected.add(record.id);
+  }
+
+  #deliver(record: OwnerToChildRecord): void {
+    const now = this.#deps.clock.now();
+    switch (record.kind) {
+      case "request": {
+        this.#inject(record, "prompt");
+        this.#mutate((s) => ({
+          ...without(s, "pendingAskId", "pendingInterrupt", "resultError"),
+          activeRequestId: record.id,
+          lifecycle: "accepted",
+          lastActivityAt: now,
+          lastAck: this.#ack(record.id, true),
+        }));
+        this.#selection = undefined;
+        this.#askPending = false;
+        break;
+      }
+      case "steer": {
+        this.#inject(record, "steer");
+        this.#mutate((s) => ({ ...s, lastActivityAt: now, lastAck: this.#ack(record.id, true) }));
+        break;
+      }
+      case "reply": {
+        this.#inject(record, "prompt");
+        this.#mutate((s) => ({
+          ...without(s, "pendingAskId"),
+          lifecycle: "running",
+          lastActivityAt: now,
+          lastAck: this.#ack(record.id, true),
+        }));
+        this.#askPending = false;
+        break;
+      }
+      case "interrupt": {
+        this.#mutate((s) => ({
+          ...s,
+          pendingInterrupt: { recordId: record.id, requestId: record.requestId, acceptedAt: now },
+          lastActivityAt: now,
+          lastAck: this.#ack(record.id, true),
+        }));
+        this.#interrupt = { recordId: record.id, text: injectedText(record), attempts: 0 };
+        this.#mark(record.id);
+        this.#beginInterrupt();
+        this.#changed();
+        return;
+      }
+    }
+    this.#mark(record.id);
+    this.#changed();
+  }
+
+  // -- interrupt ----------------------------------------------------------------------------
+
+  /** hc's Esc may already have aborted the run; otherwise abort it here and wait for the settle. */
+  #beginInterrupt(): void {
+    if (this.#deps.session.isIdle()) {
+      this.#continueInterrupt();
+      return;
+    }
+    try {
+      this.#deps.session.abort();
+    } catch (error) {
+      this.#deps.logger.warn("child-runtime: abort failed; relying on the terminal interrupt", {
+        error: errorText(error),
+      });
+    }
+  }
+
+  #continueInterrupt(): void {
+    const live = this.#interrupt;
+    if (!live) return;
+    const now = this.#deps.clock.now();
+    try {
+      this.#mutate((s) =>
+        s.pendingInterrupt?.recordId === live.recordId && s.pendingInterrupt.settledAt === undefined
+          ? { ...s, pendingInterrupt: { ...s.pendingInterrupt, settledAt: now } }
+          : s,
+      );
+      this.#deps.session.sendUserMessage(live.text, "prompt");
+      this.#interrupt = undefined;
+      this.#mutate((s) => ({
+        ...without(s, "pendingInterrupt"),
+        lifecycle: s.pendingAskId ? s.lifecycle : "running",
+        lastActivityAt: this.#deps.clock.now(),
+      }));
+      this.#changed();
+    } catch (error) {
+      live.attempts++;
+      if (live.attempts >= this.#settings.mailbox.resultWriteMaxAttempts) {
+        // The run was cancelled and cannot be continued: report it instead of leaving it idle.
+        this.#interrupt = undefined;
+        this.#deps.logger.error("child-runtime: interrupt continuation failed", {
+          error: errorText(error),
+        });
+        this.#queueFinish({ aborted: true });
+        return;
+      }
+      this.#guard.setTimeout(() => this.#continueInterrupt(), this.#settings.mailbox.childRetryMs);
+    }
+  }
+
+  // -- settle -------------------------------------------------------------------------------
+
+  #queueSettle(info: Parameters<Parameters<ChildSession["onSettled"]>[0]>[0]): void {
+    this.#chain = this.#chain
+      .then(() => (this.#guard.disposed ? undefined : this.#onSettled(info)))
+      .catch((error: unknown) =>
+        this.#deps.logger.error("child-runtime: settle handling failed", {
+          error: errorText(error),
+        }),
+      );
+  }
+
+  // TODO(child-lost-settle): P3. A settle that fires between stop() and the next start() (a /reload)
+  // is lost; the new instance does not infer it from an idle session, because pi reports idle
+  // briefly before a just-injected run starts. Current behavior: the assignment stays active until
+  // the next settle or until the owner notices through hc.
+  async #onSettled(info: Parameters<Parameters<ChildSession["onSettled"]>[0]>[0]): Promise<void> {
+    const state = this.#readState();
+    if (!state) {
+      this.#deps.logger.warn("child-runtime: the mailbox is gone, so the settle was not recorded");
+      return;
+    }
+    try {
+      this.#pulse();
+    } catch (error) {
+      this.#deps.logger.warn("child-runtime: metadata write failed", { error: errorText(error) });
+    }
+    if (!state.activeRequestId) {
+      this.#tick();
+      return;
+    }
+    if (this.#pending || this.#finishing) return;
+    if (state.pendingAskId) {
+      if (state.lifecycle !== "awaiting-owner")
+        this.#mutate((s) => ({ ...s, lifecycle: "awaiting-owner" }));
+      this.#changed();
+      // A reply held while the session was busy can go in now.
+      this.#tick();
+      return;
+    }
+    const marker = state.pendingInterrupt;
+    if (marker && this.#interrupt?.recordId === marker.recordId && info.aborted) {
+      this.#continueInterrupt();
+      return;
+    }
+    if (info.aborted && !marker) {
+      // hc's Esc can land before the watcher saw the interrupt record: process it now.
+      const queued = this.#deps.store
+        .list(this.#mailbox, ["interrupt"])
+        .find(
+          (s) => !this.#isProcessed(s.record.id) && s.record.requestId === state.activeRequestId,
+        );
+      if (queued) {
+        this.#tick();
+        return;
+      }
+    }
+    if (this.#deps.shouldDeferSettle?.()) return;
+    this.#interrupt = undefined;
+    await this.#finish(info, state);
+  }
+
+  #queueFinish(info: { aborted: boolean }): void {
+    this.#chain = this.#chain
+      .then(() => {
+        const state = this.#readState();
+        if (this.#guard.disposed || !state?.activeRequestId || this.#pending || this.#finishing)
+          return;
+        return this.#finish(info, state);
+      })
+      .catch((error: unknown) =>
+        this.#deps.logger.error("child-runtime: finishing the request failed", {
+          error: errorText(error),
+        }),
+      );
+  }
+
+  async #finish(
+    info: Parameters<Parameters<ChildSession["onSettled"]>[0]>[0],
+    state: AgentState,
+  ): Promise<void> {
+    this.#finishing = true;
+    try {
+      const requestId = state.activeRequestId!;
+      const draft = await buildResult({
+        info,
+        label: state.label,
+        requestId,
+        evidence: this.#deps.evidence,
+        logger: this.#deps.logger,
+        settings: this.#settings,
+        handoff: this.#selection?.requestId === requestId ? this.#selection.bindings : [],
+      });
+      const now = this.#deps.clock.now();
+      const usage = info.contextUsage ?? this.#deps.session.contextUsage();
+      const record: ResultRecord = {
+        ...this.#envelope(this.#deps.ids.uuid()),
+        kind: "result",
+        requestId,
+        piSessionId: this.#deps.session.sessionId(),
+        outcome: draft.outcome,
+        ...(draft.text !== undefined ? { text: draft.text } : {}),
+        ...(draft.error ? { error: draft.error } : {}),
+        ...(draft.attachments.length > 0 ? { attachments: draft.attachments } : {}),
+        ...(usage ? { contextUsage: usage } : {}),
+        completedAt: now,
+      };
+      this.#pending = { draft, record, attempts: 0 };
+    } finally {
+      this.#finishing = false;
+    }
+    this.#flush();
+  }
+
+  /** One attempt to persist the pending result; reschedules itself within the attempt budget. */
+  #flush(): void {
+    const pending = this.#pending;
+    if (!pending || this.#guard.disposed) return;
+    let stage: "result" | "state" = "result";
+    if (!this.#readState()) {
+      // The owner removed the mailbox (stop_agent); writing now would recreate it as an orphan.
+      this.#deps.logger.warn("child-runtime: the mailbox is gone, so the result was not written", {
+        requestId: pending.record.requestId,
+      });
+      this.#pending = undefined;
+      this.#selection = undefined;
+      this.#changed();
+      return;
+    }
+    try {
+      this.#deps.store.append(this.#mailbox, "result", pending.record);
+      stage = "state";
+      this.#mutate((s) => ({
+        ...without(
+          s,
+          "activeRequestId",
+          "pendingInterrupt",
+          "pendingAskId",
+          "lastActivityAt",
+          "resultError",
+        ),
+        completedRequestId: pending.record.requestId,
+        lifecycle: "settled",
+        ...this.#metadata(),
+      }));
+    } catch (error) {
+      if (
+        stage === "result" &&
+        errorCode(error) === "RECORD_TOO_LARGE" &&
+        pending.record.outcome === "completed"
+      ) {
+        pending.record = failedTooLarge(pending.record, errorText(error), this.#settings);
+        pending.attempts = 0;
+        this.#flush();
+        return;
+      }
+      pending.attempts++;
+      const max = this.#settings.mailbox.resultWriteMaxAttempts;
+      const message = boundText(
+        `Could not persist the agent result after ${pending.attempts} attempt(s): ${errorText(error)}`,
+        this.#settings.mailbox.errorTextMaxBytes,
+      );
+      const record = {
+        code: "write_failure" as const,
+        message,
+        requestId: pending.record.requestId,
+        attempts: pending.attempts,
+        failedAt: this.#deps.clock.now(),
+      };
+      const exhausted = pending.attempts >= max;
+      try {
+        this.#mutate((s) => ({
+          ...(exhausted
+            ? without(s, "activeRequestId", "pendingInterrupt", "pendingAskId", "lastActivityAt")
+            : s),
+          ...(exhausted ? { lifecycle: "settled" as const } : {}),
+          resultError: record,
+        }));
+      } catch (stateError) {
+        this.#deps.logger.error("child-runtime: the result write failure could not be recorded", {
+          error: errorText(stateError),
+        });
+      }
+      this.#deps.logger.warn("child-runtime: result write failed", {
+        attempts: pending.attempts,
+        max,
+      });
+      if (!exhausted) {
+        this.#guard.setTimeout(() => this.#flush(), this.#settings.mailbox.childRetryMs);
+        return;
+      }
+    }
+    this.#pending = undefined;
+    this.#selection = undefined;
+    this.#changed();
+    this.#tick();
+  }
+
+  // -- child tools --------------------------------------------------------------------------
+
+  #envelope(id: string): RecordEnvelope {
+    const { identity, clock } = this.#deps;
+    const contract = identity.child!;
+    return {
+      version: RECORD_VERSION,
+      id,
+      runId: contract.runId,
+      ownerSessionId: contract.ownerSessionId,
+      scopeId: identity.scopeId,
+      label: contract.label,
+      ...(identity.terminalId !== undefined ? { terminalId: identity.terminalId } : {}),
+      createdAt: clock.now(),
+    };
+  }
+
+  /** The active, unsettled assignment a tool call applies to, or the reason there is none. */
+  #assignment(tool: string): Outcome<AgentState> {
+    const state = this.#ready ? this.#readState() : undefined;
+    if (!state)
+      return fail(
+        "not_live",
+        `${tool} was called before this agent finished starting, or after its runtime stopped.`,
+        "Wait for the assignment to start; if this repeats, ask the owner to restart the agent.",
+      );
+    if (!state.activeRequestId || this.#pending || state.resultError)
+      return fail(
+        "not_live",
+        `${tool} needs an active assignment, but this agent has none (it is settling or already settled).`,
+        "Answer in your final message instead; the owner receives it as your result.",
+      );
+    return ok(state);
+  }
+
+  async #attachments(
+    files: readonly string[] | undefined,
+    signal: AbortSignal | undefined,
+  ): Promise<Outcome<Attachment[]>> {
+    const out: Attachment[] = [];
+    for (const file of files ?? []) {
+      signal?.throwIfAborted();
+      if (file.startsWith("result:")) {
+        const binding = this.#bindResult(file);
+        if (!binding.ok) return binding;
+        out.push({ type: "result", binding: binding.value });
+        continue;
+      }
+      try {
+        const item = await this.#deps.evidence.snapshotFile(file, signal);
+        out.push({
+          type: "file",
+          evidenceId: item.id,
+          name: item.name,
+          sha256: item.sha256,
+          bytes: item.bytes,
+        });
+      } catch (error) {
+        if (isAbortError(error)) throw error;
+        return fail(
+          "invalid_request",
+          `The file ${JSON.stringify(file)} cannot be attached: ${errorText(error)}`,
+          "Pass an existing regular file within the size limit, or an exact result:<label>#<n> ref, or leave it out.",
+          { file },
+        );
+      }
+    }
+    return ok(out);
+  }
+
+  #bindResult(ref: string): Outcome<ResultBinding> {
+    const parsed = parseResultRef(ref);
+    if (!parsed)
+      return fail(
+        "invalid_request",
+        `${JSON.stringify(ref)} is not an exact result ref.`,
+        "Use the form result:<label>#<n> exactly as the owner or a result gave it.",
+        { ref },
+      );
+    const { store, identity } = this.#deps;
+    const found = store
+      .list(store.locate(identity.scopeId, parsed.label), ["result"], {
+        afterSeq: parsed.index - 1,
+      })
+      .find((stored) => stored.seq === parsed.index);
+    if (!found)
+      return fail(
+        "not_found",
+        `No stored result ${ref} exists in this scope.`,
+        "Use a ref from a result the owner forwarded to you, or leave it out.",
+        { ref },
+      );
+    return ok({ ref, canonicalRef: canonicalResultRef(identity.scopeId, parsed.label, found.seq) });
+  }
+
+  #abortedFailure(): Outcome<never> {
+    return fail(
+      "aborted",
+      "The call was aborted before anything was written.",
+      "Call it again if it is still needed.",
+    );
+  }
+
+  #bodyCheck(text: string, tool: string): Outcome<never> | undefined {
+    if (!text.trim())
+      return fail("invalid_request", `${tool} needs non-empty text.`, "Write the text to send.");
+    const limit = this.#settings.mailbox.payloadLimitBytes;
+    const actual = utf8Bytes(text);
+    if (actual > limit)
+      return fail(
+        "too_large",
+        `The text is ${actual} bytes; the limit is ${limit} bytes.`,
+        "Shorten it, or put the detail in a file and pass it in files.",
+        { limit, actual },
+      );
+    return undefined;
+  }
+
+  awaitOwner(request: OwnerMessageRequest, signal?: AbortSignal): Promise<Outcome<AskReceipt>> {
+    return traced(this.#deps, "child-runtime", "awaitOwner", async () => {
+      try {
+        const bad = this.#bodyCheck(request.text, "await_owner");
+        if (bad) return bad;
+        const assignment = this.#assignment("await_owner");
+        if (!assignment.ok) return assignment;
+        if (assignment.value.pendingAskId || this.#askPending)
+          return fail(
+            "ask_pending",
+            "A question to the owner is already waiting for its reply.",
+            "Wait for the reply; it resumes this assignment automatically.",
+          );
+        signal?.throwIfAborted();
+        const attachments = await this.#attachments(request.files, signal);
+        if (!attachments.ok) return attachments;
+        signal?.throwIfAborted();
+        const askId = this.#deps.ids.uuid();
+        const requestId = assignment.value.activeRequestId!;
+        const record: AskRecord = {
+          ...this.#envelope(askId),
+          kind: "ask",
+          requestId,
+          piSessionId: this.#deps.session.sessionId(),
+          question: request.text,
+          ...(attachments.value.length > 0 ? { attachments: attachments.value } : {}),
+        };
+        const written = this.#append("ask", record);
+        if (!written.ok) return written;
+        try {
+          this.#mutate((s) => {
+            if (s.activeRequestId !== requestId || s.pendingAskId)
+              throw new Error("the assignment changed while the question was being written");
+            return {
+              ...s,
+              pendingAskId: askId,
+              lifecycle: "awaiting-owner",
+              lastActivityAt: this.#deps.clock.now(),
+            };
+          });
+        } catch (error) {
+          this.#deps.store.delete(this.#mailbox, "ask", askId);
+          return fail(
+            "io",
+            `The question was written but the agent state could not record it: ${errorText(error)}`,
+            "Retry await_owner; if it repeats, ask the owner to restart the agent.",
+          );
+        }
+        this.#askPending = true;
+        this.#changed();
+        return ok({ askId, requestId });
+      } catch (error) {
+        if (isAbortError(error)) return this.#abortedFailure();
+        throw error;
+      }
+    });
+  }
+
+  notifyOwner(request: OwnerMessageRequest, signal?: AbortSignal): Promise<Outcome<NotifyReceipt>> {
+    return traced(this.#deps, "child-runtime", "notifyOwner", async () => {
+      try {
+        const bad = this.#bodyCheck(request.text, "notify_owner");
+        if (bad) return bad;
+        const assignment = this.#assignment("notify_owner");
+        if (!assignment.ok) return assignment;
+        signal?.throwIfAborted();
+        const attachments = await this.#attachments(request.files, signal);
+        if (!attachments.ok) return attachments;
+        signal?.throwIfAborted();
+        // TODO(child-notify-cap): P3. Herdsman refused an eighth undelivered notice; here the
+        // owner-side coalescer bounds delivery and a child may write any number.
+        const messageId = this.#deps.ids.uuid();
+        const requestId = assignment.value.activeRequestId!;
+        const record: OwnerMessageRecord = {
+          ...this.#envelope(messageId),
+          kind: "ownerMessage",
+          requestId,
+          piSessionId: this.#deps.session.sessionId(),
+          text: request.text,
+          ...(attachments.value.length > 0 ? { attachments: attachments.value } : {}),
+        };
+        const written = this.#append("ownerMessage", record);
+        if (!written.ok) return written;
+        return ok({ messageId, requestId });
+      } catch (error) {
+        if (isAbortError(error)) return this.#abortedFailure();
+        throw error;
+      }
+    });
+  }
+
+  attachHandoff(request: HandoffRequest, signal?: AbortSignal): Promise<Outcome<HandoffSelection>> {
+    return traced(this.#deps, "child-runtime", "attachHandoff", async () => {
+      if (signal?.aborted) return this.#abortedFailure();
+      const assignment = this.#assignment("attach_handoff");
+      if (!assignment.ok) return assignment;
+      const requestId = assignment.value.activeRequestId!;
+      const selected: string[] = [];
+      const bindings: ResultBinding[] = [];
+      for (const ref of request.refs) {
+        if (selected.includes(ref)) continue;
+        const binding = this.#bindResult(ref);
+        if (!binding.ok) return binding;
+        selected.push(ref);
+        bindings.push(binding.value);
+      }
+      // TODO(child-handoff-persist): P3. The selection lives in memory, so a /reload between
+      // attach_handoff and the settle drops it. Current behavior: the result then has no handoff.
+      this.#selection = bindings.length > 0 ? { requestId, bindings } : undefined;
+      return ok({ requestId, selected });
+    });
+  }
+
+  #append<K extends "ask" | "ownerMessage">(
+    kind: K,
+    record: K extends "ask" ? AskRecord : OwnerMessageRecord,
+  ): Outcome<true> {
+    try {
+      this.#deps.store.append(this.#mailbox, kind, record as never);
+      return ok(true);
+    } catch (error) {
+      if (errorCode(error) === "RECORD_TOO_LARGE")
+        return fail(
+          "too_large",
+          errorText(error),
+          "Shorten the text or send fewer or smaller files.",
+        );
+      return fail(
+        "io",
+        `The ${kind} record could not be written: ${errorText(error)}`,
+        "Retry; if it repeats, ask the owner to restart the agent.",
+      );
+    }
+  }
+
+  // -- view ---------------------------------------------------------------------------------
+
+  #changed(): void {
+    for (const listener of this.#listeners) {
+      try {
+        listener();
+      } catch (error) {
+        this.#deps.logger.warn("child-runtime: a view listener threw", { error: errorText(error) });
+      }
+    }
+  }
+
+  #localActivity(): LocalActivity {
+    if (!this.#ready) return "unknown";
+    if (this.#askPending) return "blocked";
+    return this.#deps.session.isIdle() ? "idle" : "working";
+  }
+
+  /** Honest about what a child cannot know: its ancestors are unknown, shown as `?`. */
+  #snapshot(): AgentViewSnapshot {
+    const contract = this.#deps.identity.child;
+    const ownTools = this.#deps.ownTools?.();
+    return {
+      agents: [],
+      stale: false,
+      unavailable: !this.#ready,
+      breadcrumb: [
+        { text: "?" },
+        contract
+          ? {
+              text: displayIdentity(contract.definition, contract.label),
+              role: contract.definition,
+              sessionId: this.#deps.session.sessionId(),
+            }
+          : { text: "?" },
+      ],
+      ...(ownTools ? { ownTools } : {}),
+      identityOnly: true,
+      refreshedAt: this.#deps.clock.now(),
+    };
+  }
+}
