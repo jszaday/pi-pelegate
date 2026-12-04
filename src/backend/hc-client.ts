@@ -87,6 +87,32 @@ function abortable<T>(p: Promise<T>, signal: AbortSignal | undefined, what: stri
   });
 }
 
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** The one field each method's callers cannot work without. */
+const RESULT_FIELDS: Partial<Record<HcMethodName, readonly [string, (v: unknown) => boolean]>> = {
+  "server.status": ["pid", (v) => typeof v === "number"],
+  "terminal.run": ["address", (v) => typeof v === "string"],
+  "terminal.get": ["address", (v) => typeof v === "string"],
+  "terminal.kill": ["address", (v) => typeof v === "string"],
+  "terminal.label": ["address", (v) => typeof v === "string"],
+  "terminal.list": ["terminals", Array.isArray],
+  "terminal.rm": ["removed", (v) => typeof v === "string"],
+  "terminal.read": ["text", (v) => typeof v === "string"],
+  "terminal.interrupt": ["key", (v) => typeof v === "string"],
+};
+
+function assertResultShape(method: HcMethodName, result: unknown): void {
+  const need = RESULT_FIELDS[method];
+  if (!need || (isRecord(result) && need[1](result[need[0]]))) return;
+  throw hcError(
+    "protocol",
+    `hc answered ${method} without a valid "${need[0]}" field; update hc and pelegate to matching releases, or report it with the hc version`,
+    { method },
+  );
+}
+
 function validateHello(result: unknown, socketPath: string): HcHelloResult {
   const r = result as Partial<HcHelloResult> | null;
   if (
@@ -326,10 +352,12 @@ class HcClient implements HcBackend {
   ): Promise<HcMethodMap[K]["result"]> {
     return this.#traced(method, async () => {
       const { conn } = await this.#ensure(signal);
-      return conn.call(method, params, {
+      const result = await conn.call(method, params, {
         ...(signal ? { signal } : {}),
         ...(timeoutMs === undefined ? {} : { timeoutMs }),
       });
+      assertResultShape(method, result);
+      return result;
     });
   }
 

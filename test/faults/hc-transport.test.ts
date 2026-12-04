@@ -328,9 +328,8 @@ test("a reply truncated and then terminated by a newline is a protocol error wit
   }
 });
 
-test.todo("TODO(hc-empty-reply) a reply with neither result nor error is a protocol error, not an empty success", async () => {
-  // Today `terminal.get` resolves undefined for `{"id":N}`, which the client maps to "not found";
-  // a caller then treats a live terminal as gone.
+test("a reply with neither result nor error is a protocol error, not an empty success", async () => {
+  // An empty success would read as "not found" for terminal.get, and a caller would treat a live terminal as gone.
   const r = await serverRig();
   try {
     r.server.on("terminal.get", (_p, seen) => {
@@ -344,8 +343,8 @@ test.todo("TODO(hc-empty-reply) a reply with neither result nor error is a proto
   }
 });
 
-test.todo("TODO(hc-result-shape) a terminal.list reply without a terminals array is a protocol error", async () => {
-  // Today the client returns the raw result, so the caller fails later with a TypeError.
+test("a terminal.list reply without a terminals array is a protocol error", async () => {
+  // Without the check the caller would fail later with a TypeError.
   const r = await serverRig();
   try {
     r.server.on("terminal.list", () => ({ nope: true }));

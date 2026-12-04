@@ -133,10 +133,8 @@ for (const [what, body] of [
   });
 }
 
-// TODO(faults-lock-corrupt-message): P3. A damaged claim reaches the operator as "Unable to verify
-// mailbox startup claim" with the cause hidden in `error.cause`: the message names neither the
-// mailbox path nor the action (delete the claim directory by hand).
-test.todo("TODO(faults-lock-corrupt-message): a corrupt mailbox claim error names the path and the action", (t) => {
+// A damaged claim reaches the operator naming the mailbox path and the action (delete the claim).
+test("a corrupt mailbox claim error names the path and the action", (t) => {
   const ws = storeWorkspace();
   t.after(ws.cleanup);
   const box = ws.store.locate("scope-session", "worker");
@@ -247,7 +245,7 @@ test("a sequence lock left by a dead writer or a recycled pid does not wedge app
 
 test("four processes racing to break one stale lock: exactly one wins and the lock holds one owner", async (t) => {
   // Source: acquireProcessLock quarantine rename; FM-58. Losers may see either `occupied` or the
-  // transient verify error pinned by the TODO(faults-lock-reverify-enoent) test below; neither may
+  // transient verify error the test below pins as fixed; neither may
   // win, and nothing may crash.
   const dir = tempDir();
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -273,13 +271,13 @@ test("four processes racing to break one stale lock: exactly one wins and the lo
   assert.ok(existsSync(path));
 });
 
-// TODO(faults-lock-reverify-enoent): P3. When a second contender quarantines the stale claim
+// When a second contender quarantines the stale claim
 // between the first contender's liveness check and its re-verify (lock.ts, the lockOwnerEntry call
 // before the quarantine rename), the first gets "Unable to verify process lock" (cause ENOENT)
 // instead of ProcessLockOccupiedError, although every other ENOENT on this path is mapped to
 // occupied. Through FileMailboxStore.claim that is an io failure, not MAILBOX_CLAIM_OCCUPIED.
 // Seen in about a third of four-process races. Fix: treat ENOENT there as occupied.
-test.todo("TODO(faults-lock-reverify-enoent): a contender that loses the stale-break race is told occupied", (t) => {
+test("a contender that loses the stale-break race is told occupied", (t) => {
   const dir = tempDir();
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, "lock");

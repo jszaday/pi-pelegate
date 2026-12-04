@@ -200,6 +200,11 @@ export class FileMailboxStore implements MailboxStore {
     } catch (error) {
       if (error instanceof ProcessLockOccupiedError)
         throw new MailboxError("MAILBOX_CLAIM_OCCUPIED", error.message, { cause: error });
+      if (error instanceof Error && error.message.startsWith("Unable to verify"))
+        throw new Error(
+          `${error.message}: the claim file ${join(path, CLAIM_FILE)} is unreadable or damaged; if no agent is starting in ${path}, delete ${join(path, CLAIM_FILE)} and retry`,
+          { cause: error.cause ?? error },
+        );
       throw error;
     }
   }
@@ -350,9 +355,13 @@ export class FileMailboxStore implements MailboxStore {
       for (const name of listNames(directory)) {
         const parsed = parseRecordFileName(name);
         if (!parsed) continue;
-        // Re-appending the same id (a retry after a crash) returns the stored record.
+        // Re-appending the same id (a retry after a crash) returns the stored record, not the retry's.
         if (parsed.prefix === def.storage.prefix && parsed.id === id)
-          return { seq: parsed.seq, record };
+          return {
+            seq: parsed.seq,
+            record:
+              (this.#readRecord(join(directory, name), def) as typeof record | undefined) ?? record,
+          };
         highest = Math.max(highest, parsed.seq);
       }
       const seq = highest + 1;
@@ -542,7 +551,14 @@ export class FileMailboxStore implements MailboxStore {
 
     const fire = () => {
       if (stopped) return;
-      last = signature();
+      try {
+        last = signature();
+      } catch (error) {
+        this.#o.logger?.warn("mailbox watcher could not read the watched directory; retrying", {
+          error: String(error),
+        });
+        return;
+      }
       try {
         onChange();
       } catch (error) {
@@ -582,7 +598,14 @@ export class FileMailboxStore implements MailboxStore {
     const poll = clock.setInterval(() => {
       if (stopped) return;
       attach();
-      if (signature() !== last) fire();
+      // An unreadable directory (EACCES) must not escape the timer callback: log it and retry next tick.
+      try {
+        if (signature() !== last) fire();
+      } catch (error) {
+        this.#o.logger?.warn("mailbox watcher could not read the watched directory; retrying", {
+          error: String(error),
+        });
+      }
     }, this.#o.settings().mailbox.watchFallbackPollMs);
 
     return () => {
@@ -638,6 +661,8 @@ export class FileMailboxStore implements MailboxStore {
       if (state.lifecycle !== "settled" && state.lifecycle !== "exited") continue;
       if (state.updatedAt >= olderThan) continue;
       try {
+        // Never delete a record the owner has not processed, however old: the owner may just be away.
+        if (this.#hasUnprocessedOwnerRecord(mailbox)) continue;
         // A live startup claim means the mailbox is being resumed right now: leave it.
         let release: Release;
         try {
@@ -660,6 +685,15 @@ export class FileMailboxStore implements MailboxStore {
     }
     this.#sweepTemporaryFiles(olderThan, report);
     return report;
+  }
+
+  #hasUnprocessedOwnerRecord(mailbox: MailboxId): boolean {
+    const kinds = [...this.#kinds.values()]
+      .filter((def) => def.delivery.recipient === "owner")
+      .map((def) => def.name);
+    return this.list(mailbox, kinds).some(
+      ({ record }) => !this.isProcessed(mailbox, "owner", record.id),
+    );
   }
 
   /** Deletes `.<name>.<uuid>.tmp` debris older than `olderThan` from every surviving mailbox and peer inbox. */

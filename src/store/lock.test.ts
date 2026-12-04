@@ -15,7 +15,7 @@ import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import {
   claimAssignmentLock,
   waitForAssignmentLock,
@@ -28,8 +28,15 @@ import {
 
 const metadataNames = [".DS_Store", "desktop.ini", "Thumbs.db", ".directory"];
 
+const temporaryRoots: string[] = [];
+after(() => {
+  for (const root of temporaryRoots) rmSync(root, { recursive: true, force: true });
+});
+
 function temporaryPath(): string {
-  return join(mkdtempSync(join(tmpdir(), "pelegate-lock-")), "lock");
+  const root = mkdtempSync(join(tmpdir(), "pelegate-lock-"));
+  temporaryRoots.push(root);
+  return join(root, "lock");
 }
 
 test("claim wrapper publishes a complete claim and releases exactly", () => {

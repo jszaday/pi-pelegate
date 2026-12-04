@@ -392,6 +392,9 @@ export function acquireProcessLock(
         throw new ProcessLockOccupiedError(occupiedMessage);
     } catch (error) {
       if (error instanceof ProcessLockOccupiedError) throw error;
+      // Another contender quarantined the stale claim first: it won the break, so this one is occupied.
+      if ((error as NodeJS.ErrnoException).code === "ENOENT")
+        throw new ProcessLockOccupiedError(occupiedMessage);
       throw new Error(verifyMessage, { cause: error });
     }
     try {

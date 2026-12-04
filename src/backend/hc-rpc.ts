@@ -411,6 +411,17 @@ class Connection implements HcConnection {
     if (typeof m.id === "number") {
       const p = this.#pending.get(m.id);
       if (!p) return; // A reply to a call that already timed out or was aborted.
+      if (m.error === undefined && !Object.hasOwn(m, "result")) {
+        // Neither a result nor an error: not an empty success. The reply stream cannot be trusted.
+        this.#end(
+          hcError(
+            "protocol",
+            `hc answered ${p.method} with neither a result nor an error; the connection was dropped, report it with the hc version`,
+            { method: p.method },
+          ),
+        );
+        return;
+      }
       p.cleanup();
       if (m.error !== undefined) p.reject(rpcErrorToHcError(p.method, m.error));
       else p.resolve(m.result);
