@@ -466,3 +466,23 @@ test("the identity of another owner session finds nothing to deliver (negative c
   await started(t, w);
   assert.equal(w.notifier.delivered.length, 0);
 });
+
+test("one mailbox with a corrupt processed file does not stop the others; the owner is told once", async (t) => {
+  const w = world(t);
+  const bad = addAgent(w, "bad");
+  const good = addAgent(w, "good");
+  writeResult(w, bad);
+  writeResult(w, good, { text: "good news" });
+  writeFileSync(join(bad.mailbox, "processed-owner.json"), "{not json");
+  await started(t, w);
+  assert.ok(
+    w.notifier.delivered.some((n) => n.from === "good"),
+    "the healthy mailbox is delivered",
+  );
+  assert.equal(w.notifier.alerts.length, 1);
+  assert.match(w.notifier.alerts[0]!.text, /Agent "bad"/);
+  assert.ok(w.notifier.delivered.some((n) => n.kind === "attention" && n.from === "bad"));
+  pollWatchers(w);
+  pollWatchers(w);
+  assert.equal(w.notifier.alerts.length, 1, "reported once, not every pass");
+});

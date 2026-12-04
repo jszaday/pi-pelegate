@@ -54,7 +54,14 @@ const errorText = (error: unknown): string =>
 class Run {
   readonly guard: LifecycleGuard;
   readonly subscriptions = new Map<MailboxId, Unsubscribe>();
+  /**
+   * Highest sequence number fully handled per mailbox. Listing after it is safe only because the
+   * store allocates a sequence number and publishes that record's file under one lock
+   * (FileMailboxStore.append, #withSequenceLock), so a record with a lower number is always
+   * visible before a higher one; if that changes, list from 0 and rely on the processed ids.
+   */
   readonly cursor = new Map<MailboxId, number>();
+  readonly labels = new Map<MailboxId, string>();
   /** Failed delivery attempts per record id. */
   readonly attempts = new Map<string, number>();
   /** Records delivered whose processed mark could not be saved yet: id -> mailbox. */
@@ -120,6 +127,7 @@ export class OwnerWatcher implements Lifecycle {
       unsubscribe();
       run.subscriptions.delete(mailbox);
       run.cursor.delete(mailbox);
+      run.labels.delete(mailbox);
       run.problems.delete(mailbox);
     }
     for (const mailbox of live) {
@@ -135,14 +143,32 @@ export class OwnerWatcher implements Lifecycle {
     for (const mailbox of live) this.#drain(run, mailbox);
   }
 
+  /**
+   * One mailbox's pass. Its failures stay with it: an unreadable state or processed file, or a
+   * formatting error, is reported once per problem and never skips the other mailboxes.
+   */
   #drain(run: Run, mailbox: MailboxId): void {
     if (run.guard.disposed) return;
+    try {
+      this.#drainMailbox(run, mailbox);
+    } catch (error) {
+      this.#reportProblem(
+        run,
+        mailbox,
+        run.labels.get(mailbox) ?? mailbox,
+        `Reading or delivering this mailbox failed: ${errorText(error)} Fix or remove the file it names; delivery resumes on the next mailbox change.`,
+      );
+    }
+  }
+
+  #drainMailbox(run: Run, mailbox: MailboxId): void {
     const { store, identity, settings } = this.#deps;
     this.#retryMarks(run, mailbox);
     const state = store.readState(mailbox);
     // Not ours any more (state rewritten for another owner session): nothing to deliver.
     if (!state || state.ownerSessionId !== identity.sessionId) return;
     const label = state.label;
+    run.labels.set(mailbox, label);
 
     let records: StoredRecord[];
     try {
