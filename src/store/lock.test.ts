@@ -639,3 +639,43 @@ test("stale recovery restores a live claim published between the re-verify and t
     rmSync(path, { recursive: true, force: true });
   }
 });
+
+test("failed restore of a displaced claim throws an error that names the quarantine path", (t) => {
+  const path = temporaryPath();
+  const id = randomUUID();
+  const originalRename = fs.renameSync;
+  let quarantinePath: string | undefined;
+  let live: ReturnType<typeof acquireProcessLock> | undefined;
+  try {
+    mkdirSync(path, 0o700);
+    writeFileSync(join(path, `2147483647-${id}`), JSON.stringify({ pid: 2147483647, id }));
+    t.mock.method(fs, "renameSync", (from: string, to: string) => {
+      if (from === path && to.endsWith(".stale") && !live) {
+        quarantinePath = to;
+        // A live claim is published in the window, so the quarantined claim is not the stale one.
+        rmSync(path, { recursive: true, force: true });
+        live = acquireProcessLock(path);
+      }
+      if (from === quarantinePath && to === path) {
+        // A third process publishes a claim at the canonical name, so the restore hits ENOTEMPTY.
+        mkdirSync(path);
+        writeFileSync(join(path, "third"), "x");
+      }
+      return originalRename(from, to);
+    });
+    syncBuiltinESMExports();
+    throws(
+      () => claimProcessLock(path),
+      (error: unknown) =>
+        error instanceof ProcessLockOccupiedError &&
+        quarantinePath !== undefined &&
+        error.message.includes(`"${quarantinePath}"`) &&
+        error.message.includes("ENOTEMPTY"),
+    );
+    equal(quarantinePath !== undefined, true, "control: the displaced claim was quarantined");
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    rmSync(dirname(path), { recursive: true, force: true });
+  }
+});

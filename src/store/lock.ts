@@ -406,12 +406,17 @@ export function acquireProcessLock(
     // A claim published between the re-verify and the rename above is now in quarantine.
     // Anything that is not exactly the stale claim verified above goes back to the canonical
     // name before we report, so a live holder keeps its lock. If the name was taken meanwhile
-    // the restore fails and the displaced claim stays in quarantine for inspection.
+    // the restore fails and the error names the quarantine path, where the displaced claim stays.
     const restoreQuarantine = (): void => {
       try {
         fs.renameSync(quarantine, claimDir);
-      } catch {
-        // The canonical name is occupied or the quarantine is gone; nothing more is safe to do.
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code ?? "unknown error";
+        const detail = `Could not restore the ${name} claim from quarantine "${quarantine}" to "${claimDir}" (${code}). Inspect the quarantine directory, remove the stale claim in it, then retry`;
+        // The canonical name taken by another claim is the occupied case; callers already handle it.
+        if (code === "EEXIST" || code === "ENOTEMPTY" || code === "EPERM")
+          throw new ProcessLockOccupiedError(`${occupiedMessage}. ${detail}`);
+        throw new Error(`${recoverMessage}. ${detail}`, { cause: error });
       }
     };
     let quarantinedOwner: string;
