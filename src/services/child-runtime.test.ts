@@ -12,7 +12,13 @@ import {
 } from "../../test/support/service-harness.ts";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
 import type { AgentState, BootstrapRecord, ResultRecord, SteerRecord } from "../ports/records.ts";
-import type { InjectMode, SelfIdentity, SettledInfo, Unsubscribe } from "../ports/runtime.ts";
+import type {
+  ChildSession,
+  InjectMode,
+  SelfIdentity,
+  SettledInfo,
+  Unsubscribe,
+} from "../ports/runtime.ts";
 import type { ChildStartup } from "../ports/services.ts";
 import { serializeSettings } from "../settings/resolve.ts";
 import type { Settings } from "../settings/schema.ts";
@@ -1185,6 +1191,33 @@ test("P5: model, thinking and context percent are written on settle and while wo
   const stamp = fx.state().updatedAt;
   fx.w.clock.advance(5 * fx.rt.effectiveSettings().ui.presentationMinIntervalMs);
   assert.equal(fx.state().updatedAt, stamp, "an idle child with unchanged metadata writes nothing");
+});
+
+test("usage: the session's cumulative usage is published on the pulse and the settle, only on change", async (t) => {
+  const fx = await fixture(t);
+  let usage = { input: 5, output: 7, cacheRead: 0, cacheWrite: 0, cost: 0.01 };
+  (fx.session as ChildSession).sessionUsage = () => ({ ...usage });
+  ready(fx.startup);
+  fx.session.idle = false;
+  fx.w.clock.advance(fx.rt.effectiveSettings().ui.presentationMinIntervalMs);
+  assert.deepEqual(fx.state().usage, usage);
+  usage = { input: 9, output: 20, cacheRead: 3, cacheWrite: 1, cost: 0.02 };
+  await fx.settle({ aborted: false, finalText: "done" });
+  assert.deepEqual(fx.state().usage, usage, "also written at the settle");
+  const stamp = fx.state().updatedAt;
+  fx.w.clock.advance(5 * fx.rt.effectiveSettings().ui.presentationMinIntervalMs);
+  assert.equal(fx.state().updatedAt, stamp, "an equal usage (a fresh object) writes nothing");
+  // Negative control: a change while idle is written on the next pulse.
+  usage = { ...usage, output: 21 };
+  fx.w.clock.advance(fx.rt.effectiveSettings().ui.presentationMinIntervalMs);
+  assert.equal(fx.state().usage?.output, 21);
+});
+
+test("usage: a session without usage publishes none", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  await fx.settle({ aborted: false, finalText: "done" });
+  assert.equal(fx.state().usage, undefined);
 });
 
 // ---- child tools ------------------------------------------------------------------------------

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { SettledInfo } from "../ports/runtime.ts";
-import { PiChildSession, type PiChildHost } from "./pi-child-session.ts";
+import { PiChildSession, type PiChildHost, sessionUsageTotals } from "./pi-child-session.ts";
 
 type Handler = (event: unknown, ctx: ExtensionContext) => void;
 
@@ -351,4 +351,46 @@ test("child session: dispose detaches every pi handler and silences listeners (n
   assert.equal(pi.count(), 0);
   pi.emit("agent_settled", { aborted: false }, ctx);
   assert.deepEqual(seen, []);
+});
+
+test("child session: usage sums the whole session file the way pi's footer does", () => {
+  const { pi, state, session } = setup();
+  assert.equal(session.sessionUsage(), undefined, "no context yet: unknown, not zero");
+  const u = (n: number) => ({
+    input: n,
+    output: 2 * n,
+    cacheRead: 3 * n,
+    cacheWrite: 4 * n,
+    cost: { total: n / 10 },
+  });
+  const entries = [
+    { type: "message", message: { role: "user", content: "hi" } },
+    { type: "message", message: { role: "assistant", usage: u(1) } },
+    { type: "message", message: { role: "toolResult", usage: u(10) } },
+    { type: "message", message: { role: "toolResult" } },
+    { type: "usage", usage: u(100) },
+    { type: "compaction", usage: u(1000) },
+    { type: "branch_summary" },
+    { type: "custom", usage: u(99999) },
+  ];
+  pi.emit(
+    "session_start",
+    { reason: "startup" },
+    fakeCtx(state, {
+      sessionManager: { getSessionId: () => "s", getEntries: () => entries },
+    }),
+  );
+  const total = session.sessionUsage()!;
+  assert.equal(total.input, 1111);
+  assert.equal(total.output, 2222);
+  assert.equal(total.cacheRead, 3333);
+  assert.equal(total.cacheWrite, 4444);
+  assert.ok(Math.abs(total.cost - 111.1) < 1e-9, String(total.cost));
+});
+
+test("child session: usage ignores malformed numbers instead of publishing NaN", () => {
+  const total = sessionUsageTotals([
+    { type: "message", message: { role: "assistant", usage: { input: "x", output: -1 } } },
+  ]);
+  assert.deepEqual(total, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 });
 });

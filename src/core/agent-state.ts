@@ -243,6 +243,8 @@ export interface RowExtras {
   model?: string;
   thinking?: string;
   contextPercent?: number;
+  /** The agent's tree usage (its own plus its descendants'). */
+  usage?: AgentViewRow["usage"];
   /** The retained interrupt record could not be verified. */
   retainedUnverified?: boolean;
   startupTransition?: AgentViewRow["startupTransition"];
@@ -305,6 +307,7 @@ export function toViewRow(
     ...(extras.model !== undefined ? { model: extras.model } : {}),
     ...(extras.thinking !== undefined ? { thinking: extras.thinking } : {}),
     ...(extras.contextPercent !== undefined ? { contextPercent: extras.contextPercent } : {}),
+    ...(extras.usage !== undefined ? { usage: extras.usage } : {}),
     ...(stale.stale ? { stale: true, inactiveMs: stale.inactiveMs } : {}),
     ...(recovery ? { interruptRecovery: recovery } : {}),
     ...(status.parentLabel !== undefined ? { parentLabel: status.parentLabel } : {}),

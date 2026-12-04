@@ -188,6 +188,8 @@ export class AgentInspectionService implements InspectionService {
         screen: cut.text,
         complete: read.complete,
         truncated: cut.truncated || !read.complete,
+        ...(merged?.usage !== undefined ? { usage: merged.usage } : {}),
+        ...(merged?.treeUsage !== undefined ? { treeUsage: merged.treeUsage } : {}),
         ...(terminal.foreground
           ? {
               foreground: {

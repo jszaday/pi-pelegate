@@ -11,6 +11,11 @@
 // - While the session is streaming, a message needs `deliverAs`: `steer` for a steer, `followUp`
 //   for a prompt. An idle session takes it as a new turn.
 // - The model is reported as `provider/id`, as pi's `--model` flag spells it.
+// - Usage is summed over every entry of the session file the way pi's footer and `/session` sum
+//   it (`getSessionStats`, core/usage-totals.js in pi 1.8.0): assistant messages, tool results
+//   that carry usage, `usage` entries, and compaction and branch-summary entries with usage. pi
+//   does not export that helper, so `sessionUsageTotals` restates it. pi prices in one currency
+//   and prints it as `$`; it exposes no currency field, so none is published.
 
 import {
   buildSessionProjection,
@@ -21,6 +26,7 @@ import {
   type SessionCompactFailedEvent,
   type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
+import type { UsageTotals } from "../ports/records.ts";
 import type {
   ChildSession,
   ContextUsage,
@@ -64,6 +70,46 @@ function mapUsage(usage: ContextUsage | undefined): ContextUsage | undefined {
   return usage
     ? { tokens: usage.tokens, contextWindow: usage.contextWindow, percent: usage.percent }
     : undefined;
+}
+
+type PiUsage = {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  cost: { total: number };
+};
+
+/** The usage an entry carries, by pi's footer rules; undefined for entries it does not count. */
+function entryUsage(entry: unknown): PiUsage | undefined {
+  const e = entry as {
+    type?: string;
+    usage?: PiUsage;
+    message?: { role?: string; usage?: PiUsage };
+  };
+  if (e.type === "usage") return e.usage;
+  if (e.type === "compaction" || e.type === "branch_summary") return e.usage;
+  if (e.type !== "message") return undefined;
+  if (e.message?.role === "assistant" || e.message?.role === "toolResult") return e.message.usage;
+  return undefined;
+}
+
+const finite = (value: unknown): number =>
+  typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+
+/** Cumulative usage of `entries`, summed as pi's footer sums it. */
+export function sessionUsageTotals(entries: readonly unknown[]): UsageTotals {
+  const totals: UsageTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
+  for (const entry of entries) {
+    const usage = entryUsage(entry);
+    if (!usage) continue;
+    totals.input += finite(usage.input);
+    totals.output += finite(usage.output);
+    totals.cacheRead += finite(usage.cacheRead);
+    totals.cacheWrite += finite(usage.cacheWrite);
+    totals.cost += finite(usage.cost?.total);
+  }
+  return totals;
 }
 
 const NO_CONTEXT =
@@ -298,6 +344,11 @@ export class PiChildSession implements ChildSession {
 
   contextUsage(): ContextUsage | undefined {
     return mapUsage(this.#ctx?.getContextUsage());
+  }
+
+  sessionUsage(): UsageTotals | undefined {
+    const manager = this.#ctx?.sessionManager;
+    return manager ? sessionUsageTotals(manager.getEntries()) : undefined;
   }
 
   model(): { id: string; thinking?: string } | undefined {

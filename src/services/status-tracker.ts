@@ -12,7 +12,16 @@
 //   the startup wait and its rollback (see `#launching`): the launching call owns that rollback.
 // - Attention reminders live in memory, so after a /reload an unresolved condition is announced
 //   again (TODO(attention-restart-dedupe) below).
-// - Only this owner's own children appear (R13). Grandchildren are not listed.
+// - Only this owner's own children are tracked (R13): notices, close on result, `status`, `all`
+//   and list_agents see them alone. Deeper descendants are a display and usage set: found by the
+//   reap walk (`walkSubtree`: the ownerSessionId chain plus `pelegate.owner` labels, never hc
+//   `parent`), shown nested under their parent in the widget, and never acted on here; their own
+//   owner tracks them. hc is subscribed by `pelegate.scope`, so descendants' terminals arrive with
+//   the same latency as our own; terminals of other owners only feed the descendant rows.
+// - Usage: each row carries its tree usage (its own plus every descendant's, settled and hidden
+//   ones included) and the snapshot the usage of everything below this session, from one scope
+//   scan (core/usage.ts). A hidden row's descendants that are still shown attach to its nearest
+//   shown ancestor, or become top-level rows.
 // - Freshness: hc events apply at once; a mailbox change re-reads the mailboxes after
 //   `ui.statusReloadCoalesceMs`, so a burst of writes costs one read. `watchAll` sees every
 //   mailbox write at once (each write re-modes its mailbox directory, an event on the root), with
@@ -26,6 +35,7 @@
 
 import type { HcFacts } from "../core/agent-state.ts";
 import { closableOnSettle, hidesFinished, mergeStatus, toViewRow } from "../core/agent-state.ts";
+import { descendantUsage, treeUsage, type UsageNode } from "../core/usage.ts";
 import {
   type AttentionReminder,
   assessHealth,
@@ -35,9 +45,9 @@ import {
   recordAttention,
 } from "../core/health.ts";
 import type { HcBackend, HcEvent, HcStreamItem, HcTerminal, TerminalId } from "../ports/hc.ts";
-import type { AgentLifecycle, AgentState } from "../ports/records.ts";
+import type { AgentLifecycle, AgentState, UsageTotals } from "../ports/records.ts";
 import type { Notifier, TimerHandle } from "../ports/runtime.ts";
-import type { MailboxStore, SessionReader } from "../ports/store.ts";
+import type { MailboxEntry, MailboxStore, SessionReader } from "../ports/store.ts";
 import type {
   AgentStatus,
   AgentViewRow,
@@ -51,9 +61,9 @@ import type { Unsubscribe } from "../ports/runtime.ts";
 import { isAbortError } from "./shared/abort.ts";
 import type { CommonDeps } from "./shared/deps.ts";
 import { isHcError } from "./shared/hc-errors.ts";
-import { LABEL_OWNER, LABEL_RUN } from "./shared/hc-labels.ts";
+import { LABEL_OWNER, LABEL_RUN, LABEL_SCOPE } from "./shared/hc-labels.ts";
 import { LifecycleGuard } from "./shared/lifecycle-guard.ts";
-import { listOwnedAgents } from "./shared/owned-agents.ts";
+import { targetOf, walkSubtree, type ScopeWorld } from "./shared/reap.ts";
 import { isFenced } from "./shared/stop-fence.ts";
 import { traced } from "./shared/trace.ts";
 import { tailBytes } from "./screen-excerpt.ts";
@@ -119,6 +129,13 @@ export class StatusTrackerService implements StatusTracker {
   #views = new Map<string, MailboxView>();
   #agents = new Map<string, Agent>();
   #terms = new Map<TerminalId, HcTerminal>();
+  /** Deeper descendants (display and usage only), by label; see the header. */
+  #descViews = new Map<string, MailboxView>();
+  #descendants = new Map<string, Agent>();
+  /** Terminals of this scope that this owner did not start. */
+  #scopeTerms = new Map<TerminalId, HcTerminal>();
+  /** Every mailbox of the scope as a usage node, from the last scan. */
+  #usageNodes: UsageNode[] = [];
   #own: HcTerminal | undefined;
   #goneRuns = new Set<string>();
   /** An authoritative terminal list has arrived since start. */
@@ -165,6 +182,7 @@ export class StatusTrackerService implements StatusTracker {
     this.#guard = guard;
     this.#runStartedAt = clock.now();
     this.#terms = new Map();
+    this.#scopeTerms = new Map();
     this.#own = undefined;
     this.#goneRuns.clear();
     this.#listed = false;
@@ -185,7 +203,7 @@ export class StatusTrackerService implements StatusTracker {
     this.#project();
     guard.own(store.watchAll(guard.callback(() => this.#onStoreChange())));
     const subscription = hc.subscribe(
-      { labels: { [LABEL_OWNER]: identity.sessionId } },
+      { labels: { [LABEL_SCOPE]: identity.scopeId } },
       guard.callback((item: HcStreamItem) => this.#onItem(item)),
     );
     guard.own(() => subscription.close());
@@ -226,14 +244,17 @@ export class StatusTrackerService implements StatusTracker {
   snapshot(): AgentViewSnapshot {
     const now = this.#d.clock.now();
     const all = [...this.#agents.values()];
-    const shown = all.filter((a) => !hidesFinished(a.status, now, this.#d.settings.ui));
-    const agents = shown
-      .map((a) => a.row)
-      .sort(
-        (a, b) =>
-          (a.startedAt ?? Number.MAX_SAFE_INTEGER) - (b.startedAt ?? Number.MAX_SAFE_INTEGER) ||
-          a.label.localeCompare(b.label),
-      );
+    const hides = (a: Agent) => hidesFinished(a.status, now, this.#d.settings.ui);
+    const shown = all.filter((a) => !hides(a));
+    const deeper = [...this.#descendants.values()].filter((a) => !hides(a));
+    const agents = attachToShown(
+      [...shown, ...deeper],
+      [...this.#agents.values(), ...this.#descendants.values()],
+    ).sort(
+      (a, b) =>
+        (a.startedAt ?? Number.MAX_SAFE_INTEGER) - (b.startedAt ?? Number.MAX_SAFE_INTEGER) ||
+        a.label.localeCompare(b.label),
+    );
     return {
       agents,
       // The owner has no ancestry: an empty breadcrumb shows the activity marker alone, not "?".
@@ -243,6 +264,7 @@ export class StatusTrackerService implements StatusTracker {
       unavailable: this.#unavailable,
       ...(this.#runStartedAt !== undefined ? { runStartedAt: this.#runStartedAt } : {}),
       ...(this.#refreshedAt !== undefined ? { refreshedAt: this.#refreshedAt } : {}),
+      ...withUsage(descendantUsage(this.#usageNodes, this.#d.identity.sessionId)),
     };
   }
 
@@ -297,7 +319,7 @@ export class StatusTrackerService implements StatusTracker {
         // Replaced, not raised: a reconnect to a restarted core may number from lower.
         this.#snapshotSeq = item.seq;
         this.#termSeq.clear();
-        this.#terms = new Map(item.terminals.map((t) => [t.address, t]));
+        this.#setTerms(item.terminals);
         this.#listed = true;
         this.#unavailable = false;
         this.#load();
@@ -329,6 +351,11 @@ export class StatusTrackerService implements StatusTracker {
   #applyEvent(event: HcEvent): void {
     if (!this.#fresh(event)) return;
     const now = this.#d.clock.now();
+    const other = this.#scopeTerms.get(event.terminal);
+    if (other !== undefined) {
+      this.#applyScopeEvent(other, event, now);
+      return;
+    }
     const term = this.#terms.get(event.terminal);
     if (term === undefined) {
       // Created, or an event for a terminal the snapshot did not carry: fetch it.
@@ -381,6 +408,46 @@ export class StatusTrackerService implements StatusTracker {
     this.#project();
   }
 
+  /**
+   * An event for a terminal of another owner in this scope: it only updates the descendant rows,
+   * so nothing here settles, notifies or closes.
+   */
+  #applyScopeEvent(term: HcTerminal, event: HcEvent, now: number): void {
+    switch (event.type) {
+      case "status":
+        this.#scopeTerms.set(term.address, { ...term, status: event.data.status, status_ms: now });
+        break;
+      case "turn":
+        this.#scopeTerms.set(term.address, { ...term, turn: event.data.turn });
+        break;
+      case "finished":
+        this.#scopeTerms.set(term.address, { ...term, state: "finished", finished_ms: now });
+        break;
+      case "removed":
+        this.#scopeTerms.delete(term.address);
+        break;
+      case "labels":
+        if (event.data.labels !== undefined)
+          this.#scopeTerms.set(term.address, { ...term, labels: event.data.labels });
+        break;
+      default:
+        void this.#guarded(() => this.#fetch(event.terminal));
+        return;
+    }
+    this.#project();
+  }
+
+  /** Splits a terminal list of the scope into this owner's terminals and everyone else's. */
+  #setTerms(terminals: readonly HcTerminal[]): void {
+    const mine = this.#d.identity.sessionId;
+    this.#terms = new Map(
+      terminals.filter((t) => t.labels[LABEL_OWNER] === mine).map((t) => [t.address, t]),
+    );
+    this.#scopeTerms = new Map(
+      terminals.filter((t) => t.labels[LABEL_OWNER] !== mine).map((t) => [t.address, t]),
+    );
+  }
+
   /** True for an event newer than the snapshot and the terminal's last applied event; records it. */
   #fresh(event: HcEvent): boolean {
     const floor = Math.max(
@@ -405,6 +472,16 @@ export class StatusTrackerService implements StatusTracker {
     const term = await this.#d.hc.get(address, signal);
     if (term === undefined) {
       this.#terms.delete(address);
+      this.#scopeTerms.delete(address);
+    } else if (term.labels[LABEL_OWNER] !== this.#d.identity.sessionId) {
+      if (term.labels[LABEL_SCOPE] !== this.#d.identity.scopeId) return;
+      this.#scopeTerms.set(address, term);
+      // A descendant's first terminal: its state is already on disk (launch writes it first).
+      const run = term.labels[LABEL_RUN];
+      if (run !== undefined && ![...this.#descViews.values()].some((v) => v.state.runId === run))
+        this.#onStoreChange();
+      this.#project();
+      return;
     } else if (term.labels[LABEL_OWNER] === this.#d.identity.sessionId) {
       this.#terms.set(address, term);
       this.#goneRuns.delete(term.labels[LABEL_RUN] ?? "");
@@ -420,7 +497,7 @@ export class StatusTrackerService implements StatusTracker {
     if (run !== undefined && term?.state === "finished") await this.#reconcile(new Set([run]));
   }
 
-  /** `terminal.list {all: true}` for this owner's terminals; replaces the cached set. */
+  /** `terminal.list {all: true}` for this scope's terminals; replaces the cached sets. */
   async #relist(signal?: AbortSignal): Promise<void> {
     // The core is checked before every list: a list from another core must never settle anything.
     this.#coreId = undefined;
@@ -428,10 +505,10 @@ export class StatusTrackerService implements StatusTracker {
     if (this.#coreId === undefined) return;
     try {
       const listed = await this.#d.hc.list(
-        { all: true, labels: { [LABEL_OWNER]: this.#d.identity.sessionId } },
+        { all: true, labels: { [LABEL_SCOPE]: this.#d.identity.scopeId } },
         signal,
       );
-      this.#terms = new Map(listed.terminals.map((t) => [t.address, t]));
+      this.#setTerms(listed.terminals);
       for (const t of listed.terminals) this.#goneRuns.delete(t.labels[LABEL_RUN] ?? "");
       this.#listed = true;
       this.#unavailable = false;
@@ -506,16 +583,26 @@ export class StatusTrackerService implements StatusTracker {
 
   #load(): void {
     const { store, identity, settings, logger } = this.#d;
-    let entries;
+    let scope;
     try {
-      entries = listOwnedAgents(store, identity).entries;
+      scope = store.scan(identity.scopeId).entries;
     } catch (error) {
       this.#stale = true;
       logger.warn("could not scan mailboxes", { error: describe(error) });
       return;
     }
+    const entries = scope.filter((e) => e.state.ownerSessionId === identity.sessionId);
+    this.#usageNodes = scope.map(({ state }) => ({
+      sessionId: state.piSessionId,
+      ownerSessionId: state.ownerSessionId,
+      ...(state.usage !== undefined ? { usage: state.usage } : {}),
+    }));
     const next = new Map<string, MailboxView>();
-    const waiting = this.#ownersWaiting();
+    // A child of ours with an assignment of its own in progress is waiting on its children.
+    const waiting = new Set(
+      scope.filter((e) => UNSETTLED.includes(e.state.lifecycle)).map((e) => e.state.ownerSessionId),
+    );
+    this.#loadDescendants(scope, entries, waiting);
     for (const entry of entries) {
       try {
         const view = readMailboxView(store, settings, entry.mailbox, entry.state);
@@ -541,29 +628,51 @@ export class StatusTrackerService implements StatusTracker {
   }
 
   /**
-   * Pi session ids that own an agent whose assignment is still in progress: a child of ours with
-   * one is waiting on its own children. One scope scan.
+   * Reads every descendant below our own children: the reap walk over the scope's mailboxes and
+   * terminals. A mailbox that cannot be read keeps its previous view.
    */
-  #ownersWaiting(): Set<string> {
-    const { store, identity, logger } = this.#d;
-    try {
-      return new Set(
-        store
-          .scan(identity.scopeId)
-          .entries.filter((e) => UNSETTLED.includes(e.state.lifecycle))
-          .map((e) => e.state.ownerSessionId),
-      );
-    } catch (error) {
-      logger.warn("could not scan the scope for grandchildren", { error: describe(error) });
-      return new Set();
+  #loadDescendants(
+    scope: MailboxEntry[],
+    owned: readonly MailboxEntry[],
+    waiting: ReadonlySet<string>,
+  ): void {
+    const { store, settings, logger } = this.#d;
+    const world: ScopeWorld = {
+      coreId: this.#coreId ?? "",
+      terminals: [...this.#terms.values(), ...this.#scopeTerms.values()],
+      scope,
+    };
+    const levels = walkSubtree(
+      world,
+      owned.map((e) => targetOf(world, e)),
+    );
+    const labelOf = new Map(scope.map((e) => [e.state.piSessionId, e.state.label]));
+    const next = new Map<string, MailboxView>();
+    for (const target of levels.slice(1).flat()) {
+      if (target.state === undefined || target.mailbox === undefined) continue;
+      try {
+        const view = readMailboxView(store, settings, target.mailbox, target.state);
+        const parent = labelOf.get(target.state.ownerSessionId);
+        if (parent !== undefined) view.facts.parentLabel = parent;
+        if (waiting.has(target.state.piSessionId)) view.facts.waitingForChildren = true;
+        next.set(target.label, view);
+      } catch (error) {
+        const previous = this.#descViews.get(target.label);
+        if (previous !== undefined) next.set(target.label, previous);
+        logger.warn("could not read a descendant's mailbox", {
+          label: target.label,
+          error: describe(error),
+        });
+      }
     }
+    this.#descViews = next;
   }
 
   // -- projection -----------------------------------------------------------------------------
 
   #byRun(): Map<string, HcTerminal> {
     const byRun = new Map<string, HcTerminal>();
-    for (const term of this.#terms.values()) {
+    for (const term of [...this.#scopeTerms.values(), ...this.#terms.values()]) {
       const run = term.labels[LABEL_RUN];
       if (run !== undefined) byRun.set(run, term);
     }
@@ -634,8 +743,12 @@ export class StatusTrackerService implements StatusTracker {
       const merged = mergeStatus(view.facts, facts);
       const progress = this.#lastProgress.get(state.runId);
       const lastActivityAt = Math.max(merged.lastActivityAt ?? 0, progress ?? 0);
-      const status: AgentStatus = lastActivityAt > 0 ? { ...merged, lastActivityAt } : merged;
+      const status: AgentStatus = {
+        ...(lastActivityAt > 0 ? { ...merged, lastActivityAt } : merged),
+        ...this.#usageOf(state),
+      };
       const row = toViewRow(status, view.facts, now, rowSettings, {
+        ...(status.treeUsage !== undefined ? { usage: status.treeUsage } : {}),
         sessionId: state.piSessionId,
         ...(state.model !== undefined ? { model: state.model } : {}),
         ...(state.thinking !== undefined ? { thinking: state.thinking } : {}),
@@ -662,10 +775,46 @@ export class StatusTrackerService implements StatusTracker {
       this.#trackTurns(status, byRun);
     }
     this.#agents = next;
+    this.#descendants = new Map();
+    for (const [label, view] of this.#descViews) {
+      if (next.has(label)) continue;
+      const { state } = view;
+      const status: AgentStatus = {
+        ...mergeStatus(view.facts, this.#hcFacts(state, byRun)),
+        ...this.#usageOf(state),
+      };
+      const row = toViewRow(status, view.facts, now, rowSettings, {
+        sessionId: state.piSessionId,
+        ...(state.model !== undefined ? { model: state.model } : {}),
+        ...(state.thinking !== undefined ? { thinking: state.thinking } : {}),
+        ...(state.contextPercent !== undefined ? { contextPercent: state.contextPercent } : {}),
+        ...(status.treeUsage !== undefined ? { usage: status.treeUsage } : {}),
+      });
+      this.#descendants.set(label, { status, row });
+      if (
+        status.finishedAt !== undefined &&
+        !settings.ui.showFinishedAgents &&
+        !hidesFinished(status, now, settings.ui)
+      )
+        lingerEnds.push(status.finishedAt + settings.ui.finishedRowLingerMs);
+    }
     this.#scheduleLingerEnd(lingerEnds);
     this.#alertCoreMismatch();
     this.#scheduleCloses();
     this.#emit();
+  }
+
+  /** An agent's own usage and its tree usage, each only when known. */
+  #usageOf(state: AgentState): Pick<AgentStatus, "usage" | "treeUsage"> {
+    const tree = treeUsage(this.#usageNodes, {
+      sessionId: state.piSessionId,
+      ownerSessionId: state.ownerSessionId,
+      ...(state.usage !== undefined ? { usage: state.usage } : {}),
+    });
+    return {
+      ...(state.usage !== undefined ? { usage: state.usage } : {}),
+      ...(tree !== undefined ? { treeUsage: tree } : {}),
+    };
   }
 
   // -- close on result ------------------------------------------------------------------------
@@ -1169,6 +1318,31 @@ export class StatusTrackerService implements StatusTracker {
   }
 }
 
+function withUsage(usage: UsageTotals | undefined): { usage?: UsageTotals } {
+  return usage !== undefined ? { usage } : {};
+}
+
+/**
+ * The shown rows, each attached to its nearest shown ancestor: a row whose parent is hidden hangs
+ * under the parent's own nearest shown ancestor, or becomes a top-level row.
+ */
+function attachToShown(shown: readonly Agent[], all: readonly Agent[]): AgentViewRow[] {
+  const parentOf = new Map(all.map((a) => [a.row.label, a.row.parentLabel]));
+  const visible = new Set(shown.map((a) => a.row.label));
+  return shown.map(({ row }) => {
+    const seen = new Set([row.label]);
+    let parent = row.parentLabel;
+    while (parent !== undefined && !visible.has(parent) && !seen.has(parent)) {
+      seen.add(parent);
+      parent = parentOf.get(parent);
+    }
+    const next = { ...row };
+    if (parent !== undefined && visible.has(parent)) next.parentLabel = parent;
+    else delete next.parentLabel;
+    return next;
+  });
+}
+
 function describe(error: unknown): string {
   if (isHcError(error)) return `${error.kind}: ${error.message}`;
   return error instanceof Error ? error.message : String(error);
@@ -1178,6 +1352,4 @@ function describe(error: unknown): string {
 // unresolved condition once; persisting them needs a store location the owner may write.
 // TODO(status-progress-file) P3 (FM-30): progress is the last hc turn/working report or state
 // write; growth of the session file needs a stat port.
-// TODO(status-usage) P2 (FM-40): per-child and per-tree token or cost usage needs a usage field
-// in AgentState; rows carry contextPercent only.
 // TODO(status-load-log-bound) P3: a mailbox that stays unreadable logs one warning per store change.

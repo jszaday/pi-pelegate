@@ -172,6 +172,18 @@ const errorCode = (error: unknown): string | undefined =>
 
 type StateKey = keyof AgentState;
 
+/** Usage compares by value: the session returns a fresh object on every read. */
+function sameUsage(a: AgentState["usage"], b: AgentState["usage"]): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  return (
+    a.input === b.input &&
+    a.output === b.output &&
+    a.cacheRead === b.cacheRead &&
+    a.cacheWrite === b.cacheWrite &&
+    a.cost === b.cost
+  );
+}
+
 /** `state` without `keys` (a key set to undefined would fail the schema). */
 function without(state: AgentState, ...keys: StateKey[]): AgentState {
   const copy: Record<string, unknown> = { ...state };
@@ -651,13 +663,16 @@ export class ChildRuntime implements ChildRuntimeService {
     return next;
   }
 
-  #metadata(): Pick<AgentState, "model" | "thinking" | "contextPercent"> {
+  #metadata(): Pick<AgentState, "model" | "thinking" | "contextPercent" | "usage"> {
     const model = this.#deps.session.model();
     const percent = this.#deps.session.contextUsage()?.percent;
+    // Cumulative usage of the session, published on the same pulse and settle as the rest.
+    const usage = this.#deps.session.sessionUsage?.();
     return {
       ...(model ? { model: model.id } : {}),
       ...(model?.thinking ? { thinking: model.thinking } : {}),
       ...(percent !== null && percent !== undefined ? { contextPercent: Math.round(percent) } : {}),
+      ...(usage ? { usage } : {}),
     };
   }
 
@@ -667,7 +682,9 @@ export class ChildRuntime implements ChildRuntimeService {
     if (!state || state.runId !== this.#deps.identity.child?.runId) return;
     const working = !this.#deps.session.isIdle();
     const meta = this.#metadata();
-    const changed = (Object.keys(meta) as (keyof typeof meta)[]).some((k) => state[k] !== meta[k]);
+    const changed = (Object.keys(meta) as (keyof typeof meta)[]).some((k) =>
+      k === "usage" ? !sameUsage(state.usage, meta.usage) : state[k] !== meta[k],
+    );
     const touch = working && state.activeRequestId !== undefined;
     if (!changed && !touch) return;
     this.#mutate((s) => ({

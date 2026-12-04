@@ -22,12 +22,6 @@ Deferred items only. Priority: P2 important, P3 later.
 - Current behavior: if the socket is missing, pelegate fails fast with the hint to run `hc server start`.
 - Trigger: users ask for it. It would need one `hc server start` exec, the only concrete reason to shell out.
 
-## P2: `status-usage`
-
-- Current behavior: status rows carry only `contextPercent`. Per-child and per-tree token or cost usage is not reported.
-- Trigger: a usage field is added to `AgentState`.
-- Pointer: the comment block after `describe` in `src/services/status-tracker.ts`.
-
 ## P3: `orphan-owner-proof`
 
 - Current behavior: an owner running outside `hc` has no terminal, so its children are treated as orphaned once `orphanTtlMs` passes, even if the owner lives. Parent liveness is the only proof of a living owner.

@@ -100,14 +100,28 @@ test("a haiku written at depth 3 reaches the root owner through every level", as
 
   const store = mailboxes(world);
   const violations: string[] = [];
+  // The root footer, sampled while the chain runs: every level must show, nested (presence only).
+  const frames: string[] = [];
   await world.until(() => {
     violations.push(...barrierViolations(store));
+    frames.push(renderWidget(owner));
     return owner.pi.messageTexts().some((m) => m.includes(HAIKU));
   });
   assert.deepEqual(violations, [], "no level settles before its child's result is consumed");
   assert.deepEqual(world.failures, []);
   const depths = world.processes.filter((p) => p.role === "child").map((p) => p.depth);
   assert.deepEqual(depths, [1, 2, 3]);
+  // Depth d draws its connector after 3 * (d - 1) columns of ancestor connectors.
+  for (const child of world.processes.filter((p) => p.role === "child")) {
+    const nested = new RegExp(
+      `^.{${3 * (child.depth - 1)}}[├└]─ \\S+ \\S+ +${child.label}\\b`,
+      "mu",
+    );
+    assert.ok(
+      frames.some((frame) => nested.test(frame)),
+      `the root footer never showed ${child.label} at depth ${child.depth}:\n${frames.at(-1)}`,
+    );
+  }
   assert.equal(delegated.length, 2);
   const results = owner.pi.messages.filter((m) => m.customType === "pelegate-result");
   assert.equal(results.length, 1, "the owner is told once, with the final answer");

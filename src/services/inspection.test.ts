@@ -248,6 +248,33 @@ test("inspect: one bounded terminal.read, completeness and foreground reported (
   assert.equal(w.hc.callsTo("terminal.read").length, 2, "no read loop runs on its own");
 });
 
+test("inspect: the agent's own and tree usage come from the tracker; absent when unpublished", async (t) => {
+  const { w, tracker, inspection } = setup(t);
+  const usage = { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 0.5 };
+  const a = await launchAgent(w, { state: { usage } });
+  await launchAgent(w, {
+    label: "grandchild",
+    ownerSessionId: a.state.piSessionId,
+    state: { usage },
+  });
+  await launchAgent(w, { label: "old" });
+  await started(tracker);
+  const out = await inspection.inspect("worker");
+  assert.ok(out.ok);
+  assert.deepEqual(out.value.usage, usage);
+  assert.deepEqual(out.value.treeUsage, {
+    input: 2,
+    output: 4,
+    cacheRead: 6,
+    cacheWrite: 8,
+    cost: 1,
+  });
+  const old = await inspection.inspect("old");
+  assert.ok(old.ok);
+  assert.equal(old.value.usage, undefined);
+  assert.equal(old.value.treeUsage, undefined);
+});
+
 test("inspect: the screen is cut to inspect.maxBytes from the bottom and flagged", async (t) => {
   const { w, tracker, inspection } = setup(t, { inspect: { maxBytes: 1024, lines: 1000 } });
   const a = await launchAgent(w);

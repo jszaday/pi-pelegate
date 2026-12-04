@@ -168,7 +168,7 @@ test("status: `missed` triggers a fresh terminal.list with all: true", async (t)
   const lists = w.hc.callsTo("terminal.list");
   assert.ok(lists.length > before);
   assert.equal(lists.at(-1)?.params.all, true);
-  assert.deepEqual(lists.at(-1)?.params.labels, { "pelegate.owner": w.identity.sessionId });
+  assert.deepEqual(lists.at(-1)?.params.labels, { "pelegate.scope": w.identity.scopeId });
 });
 
 test("status (R5): finished with an active request and no result appends one synthetic exited result", async (t) => {
