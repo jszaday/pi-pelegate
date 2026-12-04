@@ -195,3 +195,19 @@ test("pending counts notices accepted but not yet handed on, through a failed fl
   assert.equal(w.notifier.delivered.length, 1);
   assert.equal(notifier.pending(), 0, "handed on: nothing pending");
 });
+
+test("stop drops what it could not flush: pending is 0, and the loss is logged and alerted", async (t) => {
+  const { w, notifier } = build(t);
+  w.notifier.failDeliveryWith = new Error("pi is gone");
+  notifier.deliver(notice({ content: "one" }));
+  notifier.deliver(notice({ content: "two" }));
+  assert.equal(notifier.pending(), 2);
+  await notifier.stop();
+  assert.equal(notifier.pending(), 0, "a stopped notifier holds nothing, so no settle waits on it");
+  const logged = w.logger.at("error").map((l) => l.message);
+  assert.ok(
+    logged.some((m) => /2 queued owner notice\(s\)/.test(m) && /pi is gone/.test(m)),
+    `logged: ${logged.join(" | ")}`,
+  );
+  assert.match(w.notifier.alerts[0]!.text, /2 queued owner notice\(s\).*list_agents/);
+});

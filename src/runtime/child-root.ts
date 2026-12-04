@@ -387,7 +387,9 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
       state = undefined;
       if (parts.session) childSession = undefined;
       startFailed(ctx, logger, error);
-      await closeChild(parts, key, logger, deps.clock);
+      stopping = closeChild(parts, key, logger, deps.clock);
+      await stopping;
+      stopping = undefined;
     }
   });
 

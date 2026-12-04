@@ -371,9 +371,11 @@ export class OwnerSide {
   readonly peers: PeerService;
   readonly services: OwnerServices;
   readonly #notifier: Notifier;
+  readonly #logger: Logger;
 
   constructor(input: OwnerSideInput) {
     const { common, hc, stores, deps } = input;
+    this.#logger = common.logger;
     const { store, evidence, sessions } = stores;
     this.#notifier = input.notifier;
     this.coalescer = new CoalescingNotifier({
@@ -460,11 +462,13 @@ export class OwnerSide {
 
   /** Stops the services (not the coalescer; the caller stops it next). Idempotent. */
   async stopServices(): Promise<void> {
-    await this.peers.stop();
-    this.delegation.dispose();
-    await this.retention?.stop();
-    await this.messaging.stop();
-    await this.status.stop();
+    await runSteps(this.#logger, [
+      ["stop the peers", () => this.peers.stop()],
+      ["dispose the delegation", () => this.delegation.dispose()],
+      ["stop retention", () => this.retention?.stop()],
+      ["stop messaging", () => this.messaging.stop()],
+      ["stop the status tracker", () => this.status.stop()],
+    ]);
   }
 }
 
@@ -545,25 +549,31 @@ export function openSession(
   });
   slot.settings = resolved.settings;
   const { notifier, logger, detach } = slot.take();
-  if (resolved.issues.length > 0)
-    notifier.alert(
-      `pelegate settings problems (each falls back to the next layer or the default):\n${resolved.issues
-        .map((i) => `- ${i.key} (${i.layer}): ${i.message}`)
-        .join("\n")}`,
-      "warning",
-    );
-  const link = connectEndpoint(deps, resolved.settings, logger);
-  if (link.problem !== undefined) notifier.alert(link.problem, "warning");
-  return {
-    key,
-    agentDir,
-    resolved,
-    logger,
-    trace: deps.trace ?? NO_TRACE,
-    notifier,
-    detachNotifier: detach,
-    link,
-  };
+  try {
+    if (resolved.issues.length > 0)
+      notifier.alert(
+        `pelegate settings problems (each falls back to the next layer or the default):\n${resolved.issues
+          .map((i) => `- ${i.key} (${i.layer}): ${i.message}`)
+          .join("\n")}`,
+        "warning",
+      );
+    const link = connectEndpoint(deps, resolved.settings, logger);
+    if (link.problem !== undefined) notifier.alert(link.problem, "warning");
+    return {
+      key,
+      agentDir,
+      resolved,
+      logger,
+      trace: deps.trace ?? NO_TRACE,
+      notifier,
+      detachNotifier: detach,
+      link,
+    };
+  } catch (error) {
+    // The caller never sees the base, so nothing else could detach this notifier.
+    detach();
+    throw error;
+  }
 }
 
 export const NOT_STARTED =
@@ -850,8 +860,11 @@ export function installOwnerRoot(pi: PiRootHost, deps: RootDeps): void {
       });
       session = { key, logger, parts, side };
     } catch (error) {
+      latestCtx = undefined;
       startFailed(ctx, logger, error);
-      await closeOwner(parts, key, logger, deps.clock);
+      stopping = closeOwner(parts, key, logger, deps.clock);
+      await stopping;
+      stopping = undefined;
     }
   });
 

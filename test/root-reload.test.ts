@@ -6,7 +6,12 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { DOUBLE_LOAD_MESSAGE } from "../src/runtime/owner-root.ts";
+import { DOUBLE_LOAD_MESSAGE, NotifierSlot, openSession } from "../src/runtime/owner-root.ts";
+import { Delegation } from "../src/services/delegation.ts";
+import { MessagingServiceImpl } from "../src/services/messaging.ts";
+import { PeerServiceImpl } from "../src/services/peers.ts";
+import { RetentionLifecycle } from "../src/services/retention.ts";
+import { StatusTrackerService } from "../src/services/status-tracker.ts";
 import { install } from "../src/index.ts";
 import { FakePiHost } from "./support/fake-pi.ts";
 import { CapturingLogger } from "./support/service-harness.ts";
@@ -94,24 +99,23 @@ test("a second copy in the same runtime stays inactive and says so", async (t) =
   const deps = world.deps({ PATH: "/usr/bin" }, [], new CapturingLogger(), []);
   delete deps.logger; // the production (alerting) logger
   install(pi, deps);
-  const one = pi.handlerCount();
   install(pi, deps);
   await pi.start();
-  const active = new FakePiHost({ sessionId: "single", cwd: world.workDir });
-  install(active, world.deps({ PATH: "/usr/bin" }, [], new CapturingLogger(), []));
-  await active.start();
-  assert.equal(
-    pi.handlerCount(),
-    active.handlerCount() + one - (one - FACTORY_HANDLERS.owner),
-    "the inactive copy keeps only its factory handlers; its notifier is detached",
+  assert.ok(
+    pi.handlerCount() > 2 * FACTORY_HANDLERS.owner,
+    "the active copy's notifier is attached (a control)",
   );
-  await active.shutdown();
   assert.equal(pi.registrations.filter((n) => n === "delegate_agent").length, 1);
   assert.deepEqual(
     pi.notifications.map((n) => n.text),
     [DOUBLE_LOAD_MESSAGE],
   );
   await pi.shutdown();
+  assert.equal(
+    pi.handlerCount(),
+    2 * FACTORY_HANDLERS.owner,
+    "only the two copies' factory handlers stay: the inactive copy's notifier was detached too",
+  );
   assert.equal(world.clock.pending, 0);
 });
 
@@ -210,4 +214,77 @@ test("the owner refreshes its pi context on turn and model events too (F3)", asy
   for (const event of ["turn_start", "model_select"])
     assert.ok((owner.pi.handlers.get(event)?.length ?? 0) > 0, event);
   await owner.pi.shutdown();
+});
+
+test("a service whose stop throws does not keep the others from stopping", async (t) => {
+  const failing: [string, object, string, string][] = [
+    ["peers.stop", PeerServiceImpl.prototype, "stop", "stop the peers"],
+    ["delegation.dispose", Delegation.prototype, "dispose", "dispose the delegation"],
+    ["retention.stop", RetentionLifecycle.prototype, "stop", "stop retention"],
+  ];
+  for (const [name, proto, method, step] of failing) {
+    await t.test(name, async (sub) => {
+      const world = rootWorld(sub);
+      const owner = await world.startOwner();
+      const messagingStop = sub.mock.method(MessagingServiceImpl.prototype, "stop");
+      const statusStop = sub.mock.method(StatusTrackerService.prototype, "stop");
+      // The service releases its own resources, then throws: only the OTHER services are at risk.
+      const target = proto as Record<string, (...a: unknown[]) => unknown>;
+      const real = target[method]!;
+      sub.mock.method(target, method, function (this: unknown, ...a: unknown[]): unknown {
+        const done = real.apply(this, a);
+        const boom = () => {
+          throw new Error(`${name} exploded`);
+        };
+        if (done instanceof Promise) return done.then(boom);
+        return boom();
+      });
+      await owner.pi.shutdown();
+      assert.equal(messagingStop.mock.callCount(), 1, "messaging.stop still ran");
+      assert.equal(statusStop.mock.callCount(), 1, "status.stop still ran");
+      assert.ok(
+        owner.logger.at("error").some((l) => l.message.includes(`shutdown: ${step} failed`)),
+      );
+      for (const view of owner.views) {
+        assert.equal(view.closed, true, "hc closed");
+        assert.equal(view.openSubscriptions, 0, "no hc subscription left");
+      }
+      assert.equal(world.clock.pending, 0, "no timer or poll left");
+    });
+  }
+});
+
+test("a second session_start during a failed start's close waits instead of seeing a double load", async (t) => {
+  const world = rootWorld(t);
+  world.beforeStart = (proc) => {
+    (proc.pi.ctx.ui as { setWidget: unknown }).setWidget = () => {
+      throw new Error("the TUI refused the widget");
+    };
+  };
+  const owner = await world.startOwner();
+  const before = owner.pi.handlerCount();
+  const first = owner.pi.start();
+  const second = owner.pi.start();
+  await Promise.all([first, second]);
+  assert.ok(
+    !owner.pi.notifications.some((n) => n.text.includes("loaded twice")),
+    "no misleading double-load notice",
+  );
+  assert.equal(owner.pi.handlerCount(), before, "no notifier detached or left behind by the race");
+});
+
+test("openSession detaches the notifier it took when a later step throws", (t) => {
+  const world = rootWorld(t);
+  const pi = new FakePiHost({ sessionId: "os", cwd: world.workDir });
+  const deps = world.deps({ PATH: "/usr/bin" }, [], new CapturingLogger(), []);
+  Object.defineProperty(deps, "trace", {
+    get() {
+      throw new Error("trace sink unavailable");
+    },
+  });
+  const baseline = pi.handlerCount();
+  const slot = new NotifierSlot(pi, deps);
+  assert.ok(pi.handlerCount() > baseline, "the slot's notifier attached handlers (a control)");
+  assert.throws(() => openSession(slot, deps, pi.ctx, {}), /trace sink unavailable/);
+  assert.equal(pi.handlerCount(), baseline, "the taken notifier was detached");
 });

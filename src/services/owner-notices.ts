@@ -89,10 +89,12 @@ export class CoalescingNotifier implements Notifier, Lifecycle {
     try {
       this.#flush();
     } catch (error) {
-      this.#deps.inner.alert(
-        `pelegate could not deliver ${this.#pending.length} queued owner notice(s) while shutting down: ${errorText(error)} They are lost when pi exits; list_agents shows each agent's last state and read_evidence reads its results.`,
-        "error",
-      );
+      // Dropped, not kept: a stopped notifier holds nothing, so pending() is 0 and no settle waits.
+      const text = `pelegate could not deliver ${this.#pending.length} queued owner notice(s) while shutting down: ${errorText(error)} They are lost when pi exits; list_agents shows each agent's last state and read_evidence reads its results.`;
+      this.#pending = [];
+      this.#attempts = 0;
+      this.#deps.logger.error(text);
+      this.#deps.inner.alert(text, "error");
     }
     this.#guard.dispose();
   }
