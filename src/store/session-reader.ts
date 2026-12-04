@@ -1,7 +1,7 @@
 // Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: pi-free JSONL parsing replaces pi's SessionManager/buildSessionProjection (the store layer never imports pi), transcript limits come from transcript.* settings, and the result is structured entries instead of one string.
 
 import { readdirSync, realpathSync, statSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { type FileHandle, open } from "node:fs/promises";
 import { join } from "node:path";
 import { UUID_BODY } from "../kinds/common.ts";
 import type { Settings } from "../settings/schema.ts";
@@ -82,7 +82,7 @@ export class FileSessionReader implements SessionReader {
         { cause: error },
       );
     }
-    const { header, entries } = await this.#load(real, signal);
+    const { header, entries, truncated: fileTruncated } = await this.#load(real, signal);
     const session = info(real, header, entries);
     const { transcript } = this.#o.settings();
     const projected = project(entries, transcript.toolResultMaxBytes);
@@ -90,7 +90,7 @@ export class FileSessionReader implements SessionReader {
     return {
       session,
       entries: bounded.entries,
-      truncated: projected.truncated || bounded.truncated,
+      truncated: fileTruncated || projected.truncated || bounded.truncated,
     };
   }
 
@@ -117,12 +117,42 @@ export class FileSessionReader implements SessionReader {
     return undefined;
   }
 
-  async #load(path: string, signal?: AbortSignal): Promise<{ header: Header; entries: Raw[] }> {
-    // TODO(session-read-bound): the whole file is read into memory, so a multi-hundred-megabyte
-    // session costs that much; no transcript.* limit applies before parsing.
-    const text = await readFile(path, { encoding: "utf8", signal });
-    const parsed = parseLines(text);
-    const header = parsed[0];
+  /**
+   * Reads the header and entries of a session file. A file no larger than
+   * `transcript.sessionFileMaxBytes` is read whole; a larger one is read from its header line plus
+   * the last `transcript.sessionFileMaxBytes` bytes, so `truncated` is set.
+   */
+  async #load(
+    path: string,
+    signal?: AbortSignal,
+  ): Promise<{ header: Header; entries: Raw[]; truncated: boolean }> {
+    const { sessionFileMaxBytes } = this.#o.settings().transcript;
+    const { readChunkBytes } = this.#o.settings().launch;
+    const file = await open(path, "r");
+    let header: Raw | undefined;
+    let rest: Raw[];
+    let truncated: boolean;
+    try {
+      const { size } = await file.stat();
+      signal?.throwIfAborted();
+      const start = Math.max(0, size - sessionFileMaxBytes);
+      truncated = start > 0;
+      if (truncated) {
+        header = parseLines(await readHeadLine(file, start, readChunkBytes, signal))[0];
+        const tail = await readRange(file, start, size, readChunkBytes, signal);
+        // The tail starts mid-line, so its first line is partial and is dropped.
+        const firstNewline = tail.indexOf("\n");
+        rest = parseLines(firstNewline < 0 ? "" : tail.subarray(firstNewline + 1).toString("utf8"));
+      } else {
+        const parsed = parseLines(
+          (await readRange(file, 0, size, readChunkBytes, signal)).toString("utf8"),
+        );
+        header = parsed[0];
+        rest = parsed.slice(1);
+      }
+    } finally {
+      await file.close();
+    }
     if (
       !header ||
       header.type !== "session" ||
@@ -134,7 +164,6 @@ export class FileSessionReader implements SessionReader {
       throw new Error(
         `Pi session file ${path} has no current session header (version ${SESSION_FORMAT_VERSION} with id and cwd); it was written by a different pi version or is not a session file, so delegate a fresh agent instead`,
       );
-    const rest = parsed.slice(1);
     if (rest.some((entry) => entry.type === "session"))
       throw new Error(
         `Pi session file ${path} contains a second session header; the file is corrupt, so delegate a fresh agent instead`,
@@ -142,6 +171,7 @@ export class FileSessionReader implements SessionReader {
     return {
       header: { id: header.id, cwd: header.cwd, timestamp: header.timestamp },
       entries: rest,
+      truncated,
     };
   }
 }
@@ -160,6 +190,52 @@ function info(path: string, header: Header, entries: readonly Raw[]): SessionFil
         entry.data?.sessionId === header.id,
     ),
   };
+}
+
+/** Bytes `[start, end)` of the file, read in chunks of at most `chunk` bytes. */
+async function readRange(
+  file: FileHandle,
+  start: number,
+  end: number,
+  chunk: number,
+  signal?: AbortSignal,
+): Promise<Buffer> {
+  const out = Buffer.alloc(end - start);
+  let filled = 0;
+  while (filled < out.length) {
+    signal?.throwIfAborted();
+    const { bytesRead } = await file.read(
+      out,
+      filled,
+      Math.min(chunk, out.length - filled),
+      start + filled,
+    );
+    if (bytesRead === 0) break;
+    filled += bytesRead;
+  }
+  return out.subarray(0, filled);
+}
+
+/** The first line of the file, read in chunks and searched no further than `limit` bytes. */
+async function readHeadLine(
+  file: FileHandle,
+  limit: number,
+  chunk: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  const parts: Buffer[] = [];
+  for (let at = 0; at < limit;) {
+    const part = await readRange(file, at, Math.min(limit, at + chunk), chunk, signal);
+    if (part.length === 0) break;
+    const newline = part.indexOf("\n");
+    if (newline >= 0) {
+      parts.push(part.subarray(0, newline));
+      break;
+    }
+    parts.push(part);
+    at += part.length;
+  }
+  return Buffer.concat(parts).toString("utf8");
 }
 
 /** Malformed lines are skipped, as pi's own loader does. */

@@ -2,7 +2,15 @@
 // readPersistedTranscript and its tests), over synthetic pi session JSONL files.
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
@@ -274,6 +282,44 @@ test("one entry larger than transcript.maxBytes is cut from its head on a charac
   assert.ok(Buffer.byteLength(transcript.entries[0]!.text) <= 1024);
   assert.ok(transcript.entries[0]!.text.endsWith("END"));
   assert.ok(!transcript.entries[0]!.text.includes("�"));
+});
+
+test("a session file over transcript.sessionFileMaxBytes reads only its tail and says so", async () => {
+  const settings = settingsWith({ transcript: { sessionFileMaxBytes: 2048 } });
+  const entries = Array.from({ length: 40 }, (_, i) =>
+    message("user", `message ${i} ${"x".repeat(100)}`),
+  );
+  const path = writeSession([header(), ...entries]);
+  const transcript = await reader(settings).read(path);
+  assert.equal(transcript.session.sessionId, SID);
+  assert.equal(transcript.truncated, true);
+  assert.ok(transcript.entries.at(-1)!.text.startsWith("message 39"));
+  assert.ok(!transcript.entries.some((e) => e.text.startsWith("message 0 ")));
+  // Negative control: a file under the limit is read whole and not flagged.
+  const small = writeSession([header(uuid(7)), message("user", "hi")], uuid(7));
+  const whole = await reader(settings).read(small);
+  assert.deepEqual([whole.entries.map((e) => e.text), whole.truncated], [["hi"], false]);
+});
+
+test("the partial first line of a session file window is dropped, not read as an entry", async () => {
+  const path = writeSession([
+    header(),
+    message("user", `${"x".repeat(200)}CUTLINE`),
+    message("user", "after"),
+  ]);
+  const text = readFileSync(path, "utf8");
+  // Start the window 10 bytes before the marker, inside the line that contains it.
+  const cutAt = text.indexOf("CUTLINE") - 10;
+  const settings = settingsWith({
+    transcript: { sessionFileMaxBytes: statSync(path).size - cutAt },
+  });
+  const transcript = await reader(settings).read(path);
+  assert.equal(transcript.truncated, true);
+  assert.deepEqual(
+    transcript.entries.map((e) => e.text),
+    ["after"],
+    "the cut line must not appear, whole or partial",
+  );
 });
 
 test("an aborted signal stops locate and read", async () => {
