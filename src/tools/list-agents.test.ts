@@ -1,0 +1,155 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { Type } from "typebox";
+import type { AgentListing, AgentStatus } from "../ports/services.ts";
+import {
+  assertJsonRoundTrip,
+  makeToolContext,
+  registerOne,
+  serviceError,
+} from "../../test/support/stub-services.ts";
+import { listAgents } from "./list-agents.ts";
+
+const status = (patch: Partial<AgentStatus> = {}): AgentStatus => ({
+  label: "reviewer",
+  runId: "11111111-1111-4111-8111-111111111111",
+  definition: "reviewer",
+  terminalId: "t-1",
+  lifecycle: "running",
+  liveness: "live",
+  activity: "working",
+  depth: 0,
+  ...patch,
+});
+
+const listing = (patch: Partial<AgentListing> = {}): AgentListing => ({
+  agents: [status()],
+  definitions: [{ name: "reviewer", origin: "builtin", enabled: true }],
+  warnings: [],
+  ...patch,
+});
+
+test("list_agents: schema takes no parameters and survives a JSON round trip", () => {
+  const t = registerOne(listAgents);
+  assert.deepEqual(t.properties(), []);
+  assertJsonRoundTrip(t.schema);
+});
+
+test("list_agents: negative control, assertJsonRoundTrip rejects a pattern", () => {
+  const bad = Type.Object({ agent: Type.String({ pattern: "^[a-z]+$" }) });
+  assert.throws(() => assertJsonRoundTrip(bad), /pattern/);
+});
+
+test("list_agents: metadata has no herdr or owner-tier wording", () => {
+  const t = registerOne(listAgents);
+  assert.equal(t.tool.name, "list_agents");
+  assert.doesNotMatch(
+    JSON.stringify([t.tool.description, t.tool.promptSnippet]),
+    /herdsman|pane|workspace|supervisor|coordinator|worktree|project/i,
+  );
+});
+
+test("list_agents: every row shows label, definition, lifecycle, liveness, activity and terminal", async () => {
+  const h = makeToolContext();
+  h.stubs.inspection.setResult("listAgents", {
+    ok: true,
+    value: listing({
+      agents: [
+        status({ label: "reviewer", terminalId: "t-1" }),
+        status({
+          label: "scout-1",
+          definition: "scout",
+          lifecycle: "settled",
+          liveness: "finished",
+          activity: "done",
+          terminalId: undefined,
+        }),
+      ],
+    }),
+  });
+  const run = await registerOne(listAgents, { ctx: h.ctx }).run({});
+  assert.equal(run.isError, false);
+  assert.match(run.text, /^Agents you own \(2\):/m);
+  assert.match(
+    run.text,
+    /^- reviewer: definition reviewer, lifecycle running, liveness live, activity working, terminal t-1\.$/m,
+  );
+  assert.match(
+    run.text,
+    /^- scout-1: definition scout, lifecycle settled, liveness finished, activity done, terminal none\.$/m,
+  );
+});
+
+test("list_agents: negative control, a row missing from the service result is missing from the text", async () => {
+  const h = makeToolContext();
+  h.stubs.inspection.setResult("listAgents", { ok: true, value: listing() });
+  const run = await registerOne(listAgents, { ctx: h.ctx }).run({});
+  assert.match(run.text, /^- reviewer:/m);
+  assert.doesNotMatch(run.text, /scout-1/);
+});
+
+test("list_agents: definitions show origin and enabled state; models and warnings are listed", async () => {
+  const h = makeToolContext();
+  h.stubs.inspection.setResult("listAgents", {
+    ok: true,
+    value: listing({
+      definitions: [
+        { name: "reviewer", origin: "builtin", enabled: true },
+        { name: "ship", origin: "project", enabled: false, model: "p/m" },
+      ],
+      models: ["p/m", "q/n"],
+      warnings: ["skipped broken.md: frontmatter is not valid YAML; fix the file and run /reload."],
+    }),
+  });
+  const run = await registerOne(listAgents, { ctx: h.ctx }).run({});
+  assert.match(run.text, /^- reviewer \(builtin, enabled\)$/m);
+  assert.match(run.text, /^- ship \(project, disabled, model p\/m\)$/m);
+  assert.match(run.text, /Models you may pass as `model`: p\/m, q\/n\./);
+  assert.match(run.text, /^Warning: skipped broken\.md/m);
+});
+
+test("list_agents: models are omitted when overrides are off, and an empty list says none", async () => {
+  const h = makeToolContext();
+  const t = registerOne(listAgents, { ctx: h.ctx });
+  h.stubs.inspection.setResult("listAgents", { ok: true, value: listing() });
+  assert.doesNotMatch((await t.run({})).text, /Models you may pass/);
+  h.stubs.inspection.setResult("listAgents", { ok: true, value: listing({ models: [] }) });
+  assert.match((await t.run({})).text, /Models you may pass as `model`: none\./);
+});
+
+test("list_agents: an empty roster says so and points at delegate_agent", async () => {
+  const h = makeToolContext();
+  h.stubs.inspection.setResult("listAgents", {
+    ok: true,
+    value: listing({ agents: [], definitions: [] }),
+  });
+  const run = await registerOne(listAgents, { ctx: h.ctx }).run({});
+  assert.match(run.text, /You own no agents\. Start one with delegate_agent\./);
+  assert.match(run.text, /No agent definitions are available\./);
+});
+
+test("list_agents: the caller's signal reaches the service", async () => {
+  const h = makeToolContext();
+  const ac = new AbortController();
+  await registerOne(listAgents, { ctx: h.ctx }).run({}, ac.signal);
+  const [[signal]] = h.stubs.inspection.callsOf("listAgents");
+  assert.equal(signal, ac.signal);
+});
+
+test("list_agents: a ServiceError is formatted with cause, action and code", async () => {
+  const h = makeToolContext();
+  h.stubs.inspection.fail(
+    "listAgents",
+    serviceError({
+      code: "hc_unavailable",
+      message: "hc is not running.",
+      action: "Start hc, then call list_agents again.",
+    }),
+  );
+  const run = await registerOne(listAgents, { ctx: h.ctx }).run({});
+  assert.equal(run.isError, true);
+  assert.equal(
+    run.text,
+    "hc is not running.\nAction: Start hc, then call list_agents again.\n(code: hc_unavailable)",
+  );
+});
