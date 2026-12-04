@@ -1,4 +1,4 @@
-import { bytes, cols, ms, rows, section, str } from "../fields.ts";
+import { bytes, cols, ms, multiplier, rows, section, str } from "../fields.ts";
 
 export const hcSection = section({
   socketPath: str({
@@ -29,6 +29,13 @@ export const hcSection = section({
     minimum: 1000,
     maximum: 600000,
     description: "Cap of the exponential reconnect backoff. Must be at least eventReconnectMs.",
+  }),
+  eventReconnectBackoffFactor: multiplier({
+    default: 2,
+    minimum: 1,
+    maximum: 10,
+    description:
+      "Factor the event reconnect delay grows by after each failed attempt, starting at eventReconnectMs and capped at eventReconnectMaxMs. 1 keeps the delay constant.",
   }),
   heartbeatGraceMs: ms({
     default: 45000,

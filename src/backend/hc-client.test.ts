@@ -678,3 +678,41 @@ test("subscribe on a closed client reports a closed error item", async () => {
   equal((items[0] as any).error.kind, "closed");
   await r.server.stop();
 });
+
+for (const [factor, delays] of [
+  [3, [1000, 3000, 9000]],
+  [1, [1000, 1000, 1000]],
+] as const) {
+  test(`hc.eventReconnectBackoffFactor ${factor} sets the delays ${delays.join(", ")}`, async () => {
+    const r = await rig({
+      eventReconnectMs: 1000,
+      eventReconnectMaxMs: 600000,
+      eventReconnectBackoffFactor: factor,
+      heartbeatGraceMs: 600000,
+    });
+    try {
+      let refuse = false;
+      r.server.on("events.subscribe", (_p, seen) => {
+        if (!refuse) return snapshotResult(1);
+        seen.peer.socket.destroy();
+        return NO_REPLY;
+      });
+      const { items } = collect(r);
+      await until(() => items.length === 1);
+      refuse = true;
+      r.server.dropAll();
+      let expected = 1;
+      for (const ms of delays) {
+        await waitBackoff(r.clock, ms);
+        r.clock.advance(ms - 1);
+        await settled(Promise.resolve(), 20);
+        equal(r.server.count("events.subscribe"), expected, `no retry before ${ms} ms`);
+        r.clock.advance(1);
+        expected++;
+        await until(() => r.server.count("events.subscribe") === expected, `attempt ${expected}`);
+      }
+    } finally {
+      await r.done();
+    }
+  });
+}

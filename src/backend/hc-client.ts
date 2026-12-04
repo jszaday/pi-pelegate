@@ -38,7 +38,6 @@ import { HC_METHODS } from "./hc-methods.ts";
 import { connectHc, hcError, isHcError, type HcConnection, type HcSettings } from "./hc-rpc.ts";
 
 const PROTOCOL_GENERATION = 1; // pelegate-protocol: the only hc protocol generation pelegate speaks
-const BACKOFF_FACTOR = 2; // pelegate-protocol: reconnect delay doubles per failure, up to hc.eventReconnectMaxMs
 const MS_PER_SECOND = 1000; // pelegate-protocol: terminal.interrupt `timeout` is in seconds
 
 export interface HcClientDeps {
@@ -416,7 +415,7 @@ class EventStream {
         this.#emit({ kind: "disconnected", error: ended });
       }
       const delay = Math.min(
-        settings.eventReconnectMs * BACKOFF_FACTOR ** this.#attempt,
+        settings.eventReconnectMs * settings.eventReconnectBackoffFactor ** this.#attempt,
         settings.eventReconnectMaxMs,
       );
       this.#attempt++;

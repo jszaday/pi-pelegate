@@ -1,7 +1,7 @@
 import { Type } from "typebox";
 
 /** Units a numeric tunable can be expressed in; shown in the generated docs. */
-export type Unit = "ms" | "B" | "count" | "lines" | "rows" | "cols" | "depth";
+export type Unit = "ms" | "B" | "count" | "lines" | "rows" | "cols" | "depth" | "multiplier";
 
 interface NumberField {
   default: number;
@@ -30,6 +30,7 @@ export const lines = (f: NumberField) => integer("lines", f);
 export const rows = (f: NumberField) => integer("rows", f);
 export const cols = (f: NumberField) => integer("cols", f);
 export const depth = (f: NumberField) => integer("depth", f);
+export const multiplier = (f: NumberField) => integer("multiplier", f);
 
 export function bool(f: { default: boolean; description: string; po?: true }) {
   return Type.Boolean({
