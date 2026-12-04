@@ -604,25 +604,125 @@ export const modelToken = (ctx: ExtensionContext | undefined): string | undefine
   ctx?.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
 
 // ---------------------------------------------------------------------------------------------
-// The owner root
+// Fail-safe start and stop, shared by both roots
 
-interface OwnerSession {
-  base: SessionBase;
-  identity: SelfIdentity;
-  settings: Settings;
-  side: OwnerSide;
-  widget: StatusWidgetController;
-  tools: ToolRegistration;
-  abort: AbortController;
-  started: Promise<void>;
-  latestCtx: ExtensionContext;
+/**
+ * Waits for the background start to unwind after its abort, at most `hc.callTimeoutMs`: every
+ * step of it is an hc call or a store read, and a well-behaved hc call ends within that bound
+ * whether or not it honours the abort. Returns false when the bound was hit.
+ */
+export async function boundedWait(
+  started: Promise<void>,
+  clock: Clock,
+  settings: Settings,
+): Promise<boolean> {
+  const timer = new AbortController();
+  let finished = false;
+  const done = started.then(() => {
+    finished = true;
+  });
+  const timeout = clock.sleep(settings.hc.callTimeoutMs, timer.signal).catch(() => undefined);
+  await Promise.race([done, timeout]);
+  timer.abort();
+  return finished;
 }
 
-/** Registers the owner root's handlers on `pi`. Nothing else happens until `session_start`. */
+/**
+ * Runs teardown steps in order; a step that throws or rejects is logged and the rest still run,
+ * so one failing service never leaves the hc client open or the runtime claimed.
+ */
+export async function runSteps(
+  logger: Logger,
+  steps: readonly (readonly [string, () => unknown])[],
+): Promise<void> {
+  for (const [name, step] of steps) {
+    try {
+      await step();
+    } catch (error) {
+      logger.error(`shutdown: ${name} failed; continuing with the remaining steps`, {
+        error: errorText(error),
+      });
+    }
+  }
+}
+
+/** Tells the user a session could not start, with the cause and what to do. */
+export function startFailed(ctx: ExtensionContext, logger: Logger, error: unknown): void {
+  const text = `pelegate could not start in this session: ${errorText(error)}. Its tools answer "not started"; run /reload to try again, and report this message if it repeats.`;
+  logger.error(text);
+  try {
+    ctx.ui.notify(text, "error");
+  } catch {
+    // The log line above is all that is left.
+  }
+}
+
+/** A second copy of pelegate in this runtime: say so and drop this copy's pi handlers. */
+export function stayInactive(ctx: ExtensionContext, slot: NotifierSlot): void {
+  slot.take().detach();
+  ctx.ui.notify(DOUBLE_LOAD_MESSAGE, "warning");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The owner root
+
+/** What an owner session built; a start that failed part way has only some of it. */
+interface OwnerParts {
+  base?: SessionBase;
+  side?: OwnerSide;
+  widget?: StatusWidgetController;
+  abort?: AbortController;
+  started?: Promise<void>;
+}
+
+/** The wiring order: background start, widget, services, coalescer, notifier, hc, claim. */
+async function closeOwner(parts: OwnerParts, key: object, logger: Logger, clock: Clock) {
+  const { base, side, widget, abort, started } = parts;
+  try {
+    await runSteps(logger, [
+      ["abort the background start", () => abort?.abort()],
+      [
+        "wait for the background start",
+        async () => {
+          if (started && base && !(await boundedWait(started, clock, base.resolved.settings)))
+            logger.error(
+              "shutdown: the background start did not stop within hc.callTimeoutMs; continuing without it",
+            );
+        },
+      ],
+      ["dispose the widget", () => widget?.dispose()],
+      ["stop the services", () => side?.stopServices()],
+      ["stop the notice coalescer", () => side?.coalescer.stop()],
+      ["detach the pi notifier", () => base?.detachNotifier()],
+      ["close the hc client", () => base?.link.hc.close()],
+    ]);
+  } finally {
+    releaseRuntime(key);
+  }
+}
+
+interface OwnerSession {
+  key: object;
+  logger: Logger;
+  parts: OwnerParts;
+  side: OwnerSide;
+}
+
+/**
+ * Registers the owner root's handlers on `pi`. Nothing else happens until `session_start`.
+ * The latest pi context (for the inherited model, D1) is refreshed on every turn and model
+ * change as well as on each tool call (F3).
+ */
 export function installOwnerRoot(pi: PiRootHost, deps: RootDeps): void {
   const slot = new NotifierSlot(pi, deps);
   let session: OwnerSession | undefined;
   let stopping: Promise<void> | undefined;
+  let latestCtx: ExtensionContext | undefined;
+  const capture = (_event: unknown, ctx: ExtensionContext) => {
+    if (session) latestCtx = ctx;
+  };
+  pi.on("turn_start", capture);
+  pi.on("model_select", capture);
 
   const view = (): AgentView => {
     if (!session) throw new Error(NOT_STARTED);
@@ -634,144 +734,132 @@ export function installOwnerRoot(pi: PiRootHost, deps: RootDeps): void {
     if (session) return;
     const key = (deps.runtimeKey ?? defaultRuntimeKey)(ctx);
     if (!claimRuntime(key)) {
-      ctx.ui.notify(DOUBLE_LOAD_MESSAGE, "warning");
+      stayInactive(ctx, slot);
       return;
     }
-    const base = openSession(slot, deps, ctx, key);
-    const settings = base.resolved.settings;
-    const sessionId = ctx.sessionManager.getSessionId();
-    const sessionFile = ctx.sessionManager.getSessionFile();
-    const identity: SelfIdentity = {
-      role: "owner",
-      sessionId,
-      ...(sessionFile !== undefined ? { sessionFile } : {}),
-      cwd: ctx.cwd,
-      agentDir: base.agentDir,
-      scopeId: sessionId,
-      depth: 0,
-      ...(base.link.endpoint?.callerTerminalId !== undefined
-        ? { terminalId: base.link.endpoint.callerTerminalId }
-        : {}),
-    };
-    const common: CommonDeps = {
-      clock: deps.clock,
-      ids: deps.ids,
-      logger: base.logger,
-      trace: base.trace,
-      settings,
-      identity,
-      pelegateVersion: deps.pelegateVersion,
-    };
-    const stores = buildStores({
-      agentDir: base.agentDir,
-      scopeId: identity.scopeId,
-      settings: () => settings,
-      clock: deps.clock,
-      ids: deps.ids,
-      logger: base.logger,
-    });
-    const catalogInput: CatalogInput = {
-      agentDir: base.agentDir,
-      cwd: ctx.cwd,
-      isProjectTrusted: () => ctx.isProjectTrusted(),
-      settings: () => settings,
-      requiredTools: (d) => requiredToolsFor(settings, d),
-    };
-    const catalog = (deps.catalog ?? ((i) => defaultCatalog(deps, i)))(catalogInput);
-    let latestCtx = ctx;
-    const side = new OwnerSide({
-      common,
-      hc: base.link.hc,
-      stores,
-      notifier: base.notifier,
-      catalog,
-      deps,
-      ownerModel: () => modelToken(latestCtx),
-      retention: true,
-      peers: { sessionName: () => ctx.sessionManager.getSessionName() },
-    });
-    const scope = scopeOf(identity);
-    const gate = (): GateInput => ({ settings, scope });
-    const tools = registerToolSet(
-      pi,
-      TOOLS,
-      (info) => {
-        if (!session) throw new Error(NOT_STARTED);
-        latestCtx = info.pi;
-        session.latestCtx = info.pi;
-        return {
-          settings,
-          services: side.services,
-          scope,
-          identity,
-          clock: deps.clock,
-          toolCallId: info.toolCallId,
-        };
-      },
-      gate,
-      settings,
-      deps,
-      base.notifier,
-    );
-    registerCommandSet(pi, () => ({
-      settings,
-      resolved: base.resolved,
-      scope,
-      identity,
-      view: view(),
-      ...(base.link.endpoint ? { endpoint: base.link.endpoint } : {}),
-    }));
-    // P4: settings are resolved; evaluate schemas and gates against them.
-    tools.refresh();
-    const widget = createOwnerStatusWidget({
-      host: ctx.ui,
-      view: side.status,
-      clock: deps.clock,
-      settings: () => settings.ui,
-    });
-    widget.start();
-    widget.refresh();
-    const abort = new AbortController();
-    const started = side.start(abort.signal).catch((error: unknown) => {
-      if (!abort.signal.aborted)
-        base.notifier.alert(
-          `pelegate could not start its background services: ${errorText(error)}. Check hc with /pelegate, then run /reload.`,
-          "error",
-        );
-    });
-    session = {
-      base,
-      identity,
-      settings,
-      side,
-      widget,
-      tools,
-      abort,
-      started,
-      latestCtx,
-    };
+    const parts: OwnerParts = {};
+    let logger: Logger = deps.logger ?? alertingLogger(() => undefined);
+    try {
+      const base = openSession(slot, deps, ctx, key);
+      parts.base = base;
+      logger = base.logger;
+      latestCtx = ctx;
+      const settings = base.resolved.settings;
+      const sessionId = ctx.sessionManager.getSessionId();
+      const sessionFile = ctx.sessionManager.getSessionFile();
+      const identity: SelfIdentity = {
+        role: "owner",
+        sessionId,
+        ...(sessionFile !== undefined ? { sessionFile } : {}),
+        cwd: ctx.cwd,
+        agentDir: base.agentDir,
+        scopeId: sessionId,
+        depth: 0,
+        ...(base.link.endpoint?.callerTerminalId !== undefined
+          ? { terminalId: base.link.endpoint.callerTerminalId }
+          : {}),
+      };
+      const common: CommonDeps = {
+        clock: deps.clock,
+        ids: deps.ids,
+        logger: base.logger,
+        trace: base.trace,
+        settings,
+        identity,
+        pelegateVersion: deps.pelegateVersion,
+      };
+      const stores = buildStores({
+        agentDir: base.agentDir,
+        scopeId: identity.scopeId,
+        settings: () => settings,
+        clock: deps.clock,
+        ids: deps.ids,
+        logger: base.logger,
+      });
+      const catalogInput: CatalogInput = {
+        agentDir: base.agentDir,
+        cwd: ctx.cwd,
+        isProjectTrusted: () => ctx.isProjectTrusted(),
+        settings: () => settings,
+        requiredTools: (d) => requiredToolsFor(settings, d),
+      };
+      const catalog = (deps.catalog ?? ((i) => defaultCatalog(deps, i)))(catalogInput);
+      const side = new OwnerSide({
+        common,
+        hc: base.link.hc,
+        stores,
+        notifier: base.notifier,
+        catalog,
+        deps,
+        ownerModel: () => modelToken(latestCtx ?? ctx),
+        retention: true,
+        peers: { sessionName: () => ctx.sessionManager.getSessionName() },
+      });
+      parts.side = side;
+      const scope = scopeOf(identity);
+      const gate = (): GateInput => ({ settings, scope });
+      const tools = registerToolSet(
+        pi,
+        TOOLS,
+        (info) => {
+          if (!session || session.side !== side) throw new Error(NOT_STARTED);
+          latestCtx = info.pi;
+          return {
+            settings,
+            services: side.services,
+            scope,
+            identity,
+            clock: deps.clock,
+            toolCallId: info.toolCallId,
+          };
+        },
+        gate,
+        settings,
+        deps,
+        base.notifier,
+      );
+      registerCommandSet(pi, () => ({
+        settings,
+        resolved: base.resolved,
+        scope,
+        identity,
+        view: view(),
+        ...(base.link.endpoint ? { endpoint: base.link.endpoint } : {}),
+      }));
+      // P4: settings are resolved; evaluate schemas and gates against them.
+      tools.refresh();
+      const widget = createOwnerStatusWidget({
+        host: ctx.ui,
+        view: side.status,
+        clock: deps.clock,
+        settings: () => settings.ui,
+      });
+      parts.widget = widget;
+      widget.start();
+      widget.refresh();
+      const abort = new AbortController();
+      parts.abort = abort;
+      parts.started = side.start(abort.signal).catch((error: unknown) => {
+        if (!abort.signal.aborted)
+          base.notifier.alert(
+            `pelegate could not start its background services: ${errorText(error)}. Check hc with /pelegate, then run /reload.`,
+            "error",
+          );
+      });
+      session = { key, logger, parts, side };
+    } catch (error) {
+      startFailed(ctx, logger, error);
+      await closeOwner(parts, key, logger, deps.clock);
+    }
   });
 
   pi.on("session_shutdown", async () => {
     const current = session;
     if (!current) return;
     session = undefined;
-    stopping = stopOwnerSession(current);
+    latestCtx = undefined;
+    stopping = closeOwner(current.parts, current.key, current.logger, deps.clock);
     await stopping;
     stopping = undefined;
   });
-}
-
-async function stopOwnerSession(s: OwnerSession): Promise<void> {
-  try {
-    s.abort.abort();
-    await s.started;
-    s.widget.dispose();
-    await s.side.stopServices();
-    await s.side.coalescer.stop();
-    s.base.detachNotifier();
-    await s.base.link.hc.close();
-  } finally {
-    releaseRuntime(s.base.key);
-  }
 }

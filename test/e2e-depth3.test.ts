@@ -53,6 +53,11 @@ test("a haiku written at depth 3 reaches the root owner through every level", as
   assert.ok(String(results[0]!.content).includes(HAIKU));
   // The intermediate "waiting" settles were held, not reported as results.
   assert.ok(!owner.pi.messageTexts().some((m) => m.includes("waiting for my agent")));
+  // Each level passes its model on as provider/id, as pi's --model spells it (D1).
+  for (const call of world.hc.callsTo("terminal.run").slice(1)) {
+    const argv = call.params.argv as string[];
+    assert.equal(argv[argv.indexOf("--model") + 1], "test/model", argv.join(" "));
+  }
   for (const p of world.processes)
     assert.deepEqual(p.logger.at("error"), [], `${p.label ?? "owner"} logged errors`);
 });

@@ -99,9 +99,14 @@ export class FakePiHost implements PiRootHost {
     return n;
   }
 
-  async emit(type: string, payload: Record<string, unknown> = {}): Promise<void> {
+  /** Runs every handler of `type`; `ctx` overrides the context pi passes (default `this.ctx`). */
+  async emit(
+    type: string,
+    payload: Record<string, unknown> = {},
+    ctx: ExtensionContext = this.ctx,
+  ): Promise<void> {
     for (const handler of Array.from(this.handlers.get(type) ?? []))
-      await handler({ type, ...payload }, this.ctx);
+      await handler({ type, ...payload }, ctx);
   }
 
   start(reason = "startup"): Promise<void> {

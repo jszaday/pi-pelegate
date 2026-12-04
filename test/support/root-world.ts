@@ -153,6 +153,10 @@ export class RootWorld {
   readonly processes: RootProcess[] = [];
   /** What a child does when a message is injected into its session (a request or a steer). */
   script: (child: RootProcess, text: string) => void | Promise<void> = () => undefined;
+  /** Builds each hc connection; a test may return a subclass that misbehaves. */
+  makeView: (hc: FakeHc) => HcView = (hc) => new HcView(hc);
+  /** Runs before each process's first session_start (for example to break its pi UI). */
+  beforeStart: (process: RootProcess) => void = () => undefined;
   /** What a process does when a notice reaches it (pi would start a turn). */
   onNotice: (process: RootProcess, content: string) => void | Promise<void> = () => undefined;
   #ids = 0;
@@ -206,7 +210,7 @@ export class RootWorld {
       agentDir: () => this.agentDir,
       endpointFs: nodeEndpointFs,
       hcClient: () => {
-        const view = new HcView(this.hc);
+        const view = this.makeView(this.hc);
         views.push(view);
         return view;
       },
@@ -240,6 +244,7 @@ export class RootWorld {
       HC_TERMINAL_ID: own.address,
     });
     const owner = this.#process("owner", env, [], own.address, "owner-session", 0);
+    this.beforeStart(owner);
     await owner.pi.start();
     await this.settle();
     return owner;
@@ -339,7 +344,12 @@ export class RootWorld {
       Number(env.PELEGATE_DEPTH),
       env.PELEGATE_LABEL,
     );
-    setImmediate(() => this.#run(() => proc.pi.start()));
+    setImmediate(() =>
+      this.#run(() => {
+        this.beforeStart(proc);
+        return proc.pi.start();
+      }),
+    );
   }
 
   #run(fn: () => unknown): void {

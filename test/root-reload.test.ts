@@ -1,7 +1,8 @@
 // /reload safety of both composition roots (amendments F4, R1): session_shutdown stops everything
 // a session started (timers, mailbox watchers' polls, hc subscriptions and connections, pi
-// handlers, the widget, the peer labels and inbox watch), the per-runtime guard is released, and the next session_start (same
-// runtime or a reloaded one) registers the tools again.
+// handlers, the widget, the peer labels and inbox watch), the per-runtime guard is released, and
+// the next session_start (same runtime or a reloaded one) registers the tools again. A start or a
+// shutdown that fails part way still releases everything it holds.
 
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -9,10 +10,13 @@ import { DOUBLE_LOAD_MESSAGE } from "../src/runtime/owner-root.ts";
 import { install } from "../src/index.ts";
 import { FakePiHost } from "./support/fake-pi.ts";
 import { CapturingLogger } from "./support/service-harness.ts";
-import { rootWorld, type RootProcess, type RootWorld } from "./support/root-world.ts";
+import { HcView, rootWorld, type RootProcess, type RootWorld } from "./support/root-world.ts";
 
-/** Handlers the factory registers (session_start, session_shutdown); scripted sessions add none. */
-const FACTORY_HANDLERS = 2;
+/**
+ * Handlers left once a session is gone: session_start and session_shutdown, plus the owner's
+ * turn_start and model_select context captures. Scripted child sessions register none.
+ */
+const FACTORY_HANDLERS = { owner: 4, child: 2 } as const;
 
 function assertStopped(world: RootWorld, proc: RootProcess, what: string): void {
   assert.ok(proc.views.length > 0, `${what}: an hc connection was opened`);
@@ -20,7 +24,11 @@ function assertStopped(world: RootWorld, proc: RootProcess, what: string): void 
     assert.equal(view.closed, true, `${what}: hc connection closed`);
     assert.equal(view.openSubscriptions, 0, `${what}: no hc subscription left`);
   }
-  assert.equal(proc.pi.handlerCount(), FACTORY_HANDLERS, `${what}: only the factory handlers stay`);
+  assert.equal(
+    proc.pi.handlerCount(),
+    FACTORY_HANDLERS[proc.role],
+    `${what}: only the factory handlers stay`,
+  );
   assert.equal(proc.pi.widgets.size, 0, `${what}: widget removed`);
   assert.equal(proc.session?.disposed ?? true, true, `${what}: child session disposed`);
 }
@@ -86,8 +94,18 @@ test("a second copy in the same runtime stays inactive and says so", async (t) =
   const deps = world.deps({ PATH: "/usr/bin" }, [], new CapturingLogger(), []);
   delete deps.logger; // the production (alerting) logger
   install(pi, deps);
+  const one = pi.handlerCount();
   install(pi, deps);
   await pi.start();
+  const active = new FakePiHost({ sessionId: "single", cwd: world.workDir });
+  install(active, world.deps({ PATH: "/usr/bin" }, [], new CapturingLogger(), []));
+  await active.start();
+  assert.equal(
+    pi.handlerCount(),
+    active.handlerCount() + one - (one - FACTORY_HANDLERS.owner),
+    "the inactive copy keeps only its factory handlers; its notifier is detached",
+  );
+  await active.shutdown();
   assert.equal(pi.registrations.filter((n) => n === "delegate_agent").length, 1);
   assert.deepEqual(
     pi.notifications.map((n) => n.text),
@@ -95,4 +113,95 @@ test("a second copy in the same runtime stays inactive and says so", async (t) =
   );
   await pi.shutdown();
   assert.equal(world.clock.pending, 0);
+});
+
+test("a start that fails part way releases what it took, says why, and can start again", async (t) => {
+  const world = rootWorld(t);
+  world.writeDefinition("relay", {});
+  const broken = new Set<string>();
+  world.beforeStart = (proc) => {
+    if (!broken.has(proc.role)) return;
+    (proc.pi.ctx.ui as { setWidget: unknown }).setWidget = () => {
+      throw new Error("the TUI refused the widget");
+    };
+  };
+  broken.add("owner");
+  const owner = await world.startOwner();
+  const failed = owner.pi.notifications.filter((n) => n.level === "error");
+  assert.equal(failed.length, 1);
+  assert.match(
+    failed[0]!.text,
+    /could not start in this session: the TUI refused the widget\..*\/reload/,
+  );
+  assertStopped(world, owner, "failed owner start");
+  assert.equal(world.clock.pending, 0, "no timer left by the failed start");
+  // The claim was released: a second start on the same runtime is not "loaded twice".
+  (owner.pi.ctx.ui as { setWidget: unknown }).setWidget = () => undefined;
+  await owner.pi.start();
+  await world.settle();
+  assert.ok(!owner.pi.notifications.some((n) => n.text.includes("loaded twice")));
+  assert.ok(owner.views.at(-1)!.closed === false, "the second start runs");
+
+  broken.add("child");
+  world.script = () => undefined;
+  void owner.pi.callTool("delegate_agent", { definition: "relay", task: "x" }).catch(() => {});
+  await world.until(() => world.processes.some((p) => p.role === "child" && p.views.length > 0));
+  await world.settle();
+  const child = world.processes.find((p) => p.role === "child")!;
+  assert.match(
+    child.pi.notifications.find((n) => n.level === "error")?.text ?? "",
+    /could not start in this session: the TUI refused the widget/,
+  );
+  assertStopped(world, child, "failed child start");
+  await owner.pi.shutdown();
+});
+
+test("a failing shutdown step does not skip the later ones", async (t) => {
+  const world = rootWorld(t);
+  const owner = await world.startOwner();
+  (owner.pi.ctx.ui as { setWidget: unknown }).setWidget = (_key: string, content: unknown) => {
+    if (content === undefined) throw new Error("the TUI is gone");
+  };
+  await owner.pi.shutdown();
+  assert.ok(
+    owner.logger.at("error").some((l) => /shutdown: dispose the widget failed/.test(l.message)),
+    "the failure is logged",
+  );
+  for (const view of owner.views) assert.equal(view.closed, true, "hc still closed");
+  assert.equal(world.clock.pending, 0, "services and coalescer still stopped");
+  (owner.pi.ctx.ui as { setWidget: unknown }).setWidget = () => undefined;
+  await owner.pi.start();
+  assert.ok(!owner.pi.notifications.some((n) => n.text.includes("loaded twice")), "released");
+  await owner.pi.shutdown();
+});
+
+test("shutdown does not hang on a background start stuck in an hc call", async (t) => {
+  const world = rootWorld(t);
+  const never = () => new Promise<never>(() => undefined);
+  world.makeView = (hc) => {
+    const view = new HcView(hc);
+    view.hello = never;
+    view.list = never;
+    view.serverStatus = never;
+    return view;
+  };
+  const owner = await world.startOwner();
+  let done = false;
+  const stopped = owner.pi.shutdown().then(() => (done = true));
+  await world.until(() => done);
+  await stopped;
+  assert.ok(
+    owner.logger.at("error").some((l) => /did not stop within hc\.callTimeoutMs/.test(l.message)),
+  );
+  assertStopped(world, owner, "stuck start");
+});
+
+test("the owner refreshes its pi context on turn and model events too (F3)", async (t) => {
+  const world = rootWorld(t);
+  const owner = await world.startOwner();
+  // ownerModel is read inside delegate/resume, whose own tool context is captured first, so the
+  // event captures only matter for a context older than the call; check they are registered.
+  for (const event of ["turn_start", "model_select"])
+    assert.ok((owner.pi.handlers.get(event)?.length ?? 0) > 0, event);
+  await owner.pi.shutdown();
 });

@@ -25,7 +25,7 @@
 // rebuilt for a restart on the same runtime also lacks pi's context until the next pi event.
 
 import { CHILD_TOOLS } from "../child-tools/registry.ts";
-import type { ChildSession, SelfIdentity, Unsubscribe } from "../ports/runtime.ts";
+import type { ChildSession, Clock, Logger, SelfIdentity, Unsubscribe } from "../ports/runtime.ts";
 import type { AgentView } from "../ports/services.ts";
 import type {
   ChildToolContext,
@@ -50,7 +50,11 @@ import {
   claimRuntime,
   defaultCatalog,
   defaultRuntimeKey,
-  DOUBLE_LOAD_MESSAGE,
+  alertingLogger,
+  boundedWait,
+  runSteps,
+  startFailed,
+  stayInactive,
   modelToken,
   NOT_STARTED,
   openSession,
@@ -131,18 +135,68 @@ export function hasOpenDelegations(
   );
 }
 
+/**
+ * Whether this child gets the owner tools and services (R19): only the owner's bootstrap decides
+ * its depth. Without a readable bootstrap it fails closed and says why.
+ */
+export function ownerToolsAllowed(
+  bootstrap: { depth: number } | undefined,
+  settings: Pick<Settings, "delegation">,
+): { allowed: boolean; problem?: string } {
+  if (bootstrap === undefined)
+    return {
+      allowed: false,
+      problem:
+        "pelegate could not read the owner's bootstrap record for this agent, so its depth is unknown and it may not delegate. Ask the owner to stop this agent and start it again.",
+    };
+  return { allowed: bootstrap.depth < settings.delegation.maxAgentDepth };
+}
+
+interface ChildParts {
+  base?: SessionBase;
+  runtime?: ChildRuntime;
+  widget?: StatusWidgetController;
+  abort?: AbortController;
+  started?: Promise<void>;
+  side?: OwnerSide;
+  session?: ChildSessionHandle;
+}
+
 interface ChildSessionState {
-  base: SessionBase;
-  identity: SelfIdentity;
-  runtime: ChildRuntime;
-  stores: Stores;
-  widget: StatusWidgetController;
-  abort: AbortController;
-  started: Promise<void>;
+  key: object;
+  logger: Logger;
+  parts: ChildParts;
   /** Set once the snapshot is applied (in `onSettings`). */
   settings?: Settings;
-  side?: OwnerSide;
   tools?: ToolRegistration;
+}
+
+/** The wiring order, with the runtime stopped after the owner side and before the coalescer. */
+async function closeChild(parts: ChildParts, key: object, logger: Logger, clock: Clock) {
+  const { base, runtime, widget, abort, started, side, session } = parts;
+  try {
+    await runSteps(logger, [
+      ["abort the background start", () => abort?.abort()],
+      [
+        "wait for the background start",
+        async () => {
+          if (started && base && !(await boundedWait(started, clock, base.resolved.settings)))
+            logger.error(
+              "shutdown: the background start did not stop within hc.callTimeoutMs; continuing without it",
+            );
+        },
+      ],
+      ["dispose the widget", () => widget?.dispose()],
+      ["stop the owner services", () => side?.stopServices()],
+      ["stop the child runtime", () => runtime?.stop()],
+      ["stop the notice coalescer", () => side?.coalescer.stop()],
+      ["detach the pi notifier", () => base?.detachNotifier()],
+      ["dispose the child session", () => session?.dispose()],
+      ["close the hc client", () => base?.link.hc.close()],
+    ]);
+  } finally {
+    releaseRuntime(key);
+  }
 }
 
 /** Registers the child root's handlers on `pi`. Nothing else happens until `session_start`. */
@@ -159,205 +213,194 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
     if (state) return;
     const key = (deps.runtimeKey ?? defaultRuntimeKey)(ctx);
     if (!claimRuntime(key)) {
-      ctx.ui.notify(DOUBLE_LOAD_MESSAGE, "warning");
+      stayInactive(ctx, slot);
+      childSession?.dispose();
+      childSession = undefined;
       return;
     }
-    const base = openSession(slot, deps, ctx, key);
-    const sessionFile = ctx.sessionManager.getSessionFile();
-    const parsed = parseChildIdentity(deps.env, {
-      sessionId: ctx.sessionManager.getSessionId(),
-      ...(sessionFile !== undefined ? { sessionFile } : {}),
-      cwd: ctx.cwd,
-      agentDir: base.agentDir,
-      ...(base.link.endpoint?.callerTerminalId !== undefined
-        ? { terminalId: base.link.endpoint.callerTerminalId }
-        : {}),
-    });
-    if (!parsed.ok) {
-      base.notifier.alert(`${parsed.error.message} ${parsed.error.action}`, "error");
-      base.detachNotifier();
-      await base.link.hc.close();
-      releaseRuntime(key);
-      return;
-    }
-    const identity = parsed.value;
-    const session = (childSession ??= makeSession(pi));
-    let runtime: ChildRuntime | undefined;
-    const local = base.resolved.settings;
-    const effective = (): Settings => runtime?.effectiveSettings() ?? local;
-    const stores = buildStores({
-      agentDir: base.agentDir,
-      scopeId: identity.scopeId,
-      settings: effective,
-      clock: deps.clock,
-      ids: deps.ids,
-      logger: base.logger,
-    });
-    const common = (settings: Settings): CommonDeps => ({
-      clock: deps.clock,
-      ids: deps.ids,
-      logger: base.logger,
-      trace: base.trace,
-      settings,
-      identity,
-      pelegateVersion: deps.pelegateVersion,
-    });
-    const scope: ToolScope = scopeOf(identity);
-    const expected = launchModel(deps.argv);
-    const current: ChildSessionState = {} as ChildSessionState;
-
-    runtime = new ChildRuntime({
-      ...common(local),
-      store: stores.store,
-      evidence: stores.evidence,
-      hc: base.link.hc,
-      session,
-      ...(expected !== undefined ? { expectedModel: () => expected } : {}),
-      ...(session.onCompaction
-        ? { compactionSignal: (listener) => session.onCompaction!(listener) }
-        : {}),
-      ownTools: () => [...(current.tools?.names ?? [])],
-      shouldDeferSettle: () =>
-        (current.side?.coalescer.pending() ?? 0) > 0 || hasOpenDelegations(stores, identity),
-      onSettings: (settings) => onSnapshot(settings),
-    });
-    const rt = runtime;
-
-    const onSnapshot = (settings: Settings): void => {
-      if (current.settings || state !== current) return;
-      current.settings = settings;
-      // R19: the owner's bootstrap is the authority on depth.
-      const bootstrap = stores.store.readBootstrap(identity.child!.mailbox);
-      const depth = bootstrap?.depth ?? identity.depth;
-      const delegates = depth < settings.delegation.maxAgentDepth;
-      if (delegates) {
-        const catalogInput: CatalogInput = {
-          agentDir: base.agentDir,
-          cwd: ctx.cwd,
-          isProjectTrusted: () => ctx.isProjectTrusted(),
-          settings: () => settings,
-          requiredTools: (d) => requiredToolsFor(settings, d),
-        };
-        current.side = new OwnerSide({
-          common: common(settings),
-          hc: base.link.hc,
-          stores,
-          notifier: base.notifier,
-          catalog: (deps.catalog ?? ((i) => defaultCatalog(deps, i)))(catalogInput),
-          deps,
-          ownerModel: () => session.model()?.id ?? modelToken(ctx),
-          retention: false,
-        });
-      }
-      const services = current.side?.services ?? depthLimited();
-      const defs = [
-        ...CHILD_TOOLS,
-        ...(delegates
-          ? (TOOLS as readonly ToolDef<TSchema, ChildToolContext>[]).filter(
-              (t) => !PEER_TOOL_NAMES.has(t.name),
-            )
-          : []),
-      ];
-      const gate = (): GateInput => ({ settings, scope });
-      current.tools = registerToolSet<ChildToolContext>(
-        pi,
-        defs,
-        (info) => {
-          if (state !== current) throw new Error(NOT_STARTED);
-          return {
-            settings,
-            services,
-            scope,
-            identity,
-            clock: deps.clock,
-            toolCallId: info.toolCallId,
-            child: rt,
-          };
-        },
-        gate,
-        settings,
-        deps,
-        base.notifier,
-      );
-      current.tools.refresh();
-      current.widget.refresh();
-    };
-
-    const view = (): AgentView => {
-      if (state !== current) throw new Error(NOT_STARTED);
-      return current.side?.status ?? rt.view;
-    };
-    registerCommandSet(pi, () => ({
-      settings: current.settings ?? local,
-      resolved: base.resolved,
-      scope,
-      identity,
-      view: view(),
-      ...(base.link.endpoint ? { endpoint: base.link.endpoint } : {}),
-    }));
-    const widget = createChildStatusWidget({
-      host: ctx.ui,
-      view: rt.view,
-      clock: deps.clock,
-      settings: () => effective().ui,
-    });
-    const abort = new AbortController();
-    Object.assign(current, {
-      base,
-      identity,
-      runtime: rt,
-      stores,
-      widget,
-      abort,
-      started: Promise.resolve(),
-    });
-    state = current;
-    widget.start();
-    widget.refresh();
-    current.started = (async () => {
-      const startup = await rt.start(abort.signal);
-      if (startup.status === "failed") {
-        if (!abort.signal.aborted)
-          base.notifier.alert(`${startup.message} ${startup.action}`, "error");
+    const parts: ChildParts = {};
+    let logger: Logger = deps.logger ?? alertingLogger(() => undefined);
+    try {
+      const base = openSession(slot, deps, ctx, key);
+      parts.base = base;
+      logger = base.logger;
+      const sessionFile = ctx.sessionManager.getSessionFile();
+      const parsed = parseChildIdentity(deps.env, {
+        sessionId: ctx.sessionManager.getSessionId(),
+        ...(sessionFile !== undefined ? { sessionFile } : {}),
+        cwd: ctx.cwd,
+        agentDir: base.agentDir,
+        ...(base.link.endpoint?.callerTerminalId !== undefined
+          ? { terminalId: base.link.endpoint.callerTerminalId }
+          : {}),
+      });
+      if (!parsed.ok) {
+        base.notifier.alert(`${parsed.error.message} ${parsed.error.action}`, "error");
+        await closeChild(parts, key, logger, deps.clock);
         return;
       }
-      if (current.side && !abort.signal.aborted) await current.side.start(abort.signal);
-    })().catch((error: unknown) => {
-      if (!abort.signal.aborted)
-        base.notifier.alert(
-          `pelegate could not start this agent's runtime: ${error instanceof Error ? error.message : String(error)}. Ask the owner to stop this agent and start it again.`,
-          "error",
+      const identity = parsed.value;
+      const session = (childSession ??= makeSession(pi));
+      parts.session = session;
+      let runtime: ChildRuntime | undefined;
+      const local = base.resolved.settings;
+      const effective = (): Settings => runtime?.effectiveSettings() ?? local;
+      const stores = buildStores({
+        agentDir: base.agentDir,
+        scopeId: identity.scopeId,
+        settings: effective,
+        clock: deps.clock,
+        ids: deps.ids,
+        logger: base.logger,
+      });
+      const common = (settings: Settings): CommonDeps => ({
+        clock: deps.clock,
+        ids: deps.ids,
+        logger: base.logger,
+        trace: base.trace,
+        settings,
+        identity,
+        pelegateVersion: deps.pelegateVersion,
+      });
+      const scope: ToolScope = scopeOf(identity);
+      const expected = launchModel(deps.argv);
+      const current: ChildSessionState = { key, logger, parts };
+
+      runtime = new ChildRuntime({
+        ...common(local),
+        store: stores.store,
+        evidence: stores.evidence,
+        hc: base.link.hc,
+        session,
+        ...(expected !== undefined ? { expectedModel: () => expected } : {}),
+        ...(session.onCompaction
+          ? { compactionSignal: (listener) => session.onCompaction!(listener) }
+          : {}),
+        ownTools: () => [...(current.tools?.names ?? [])],
+        shouldDeferSettle: () =>
+          (parts.side?.coalescer.pending() ?? 0) > 0 || hasOpenDelegations(stores, identity),
+        onSettings: (settings) => onSnapshot(settings),
+      });
+      const rt = runtime;
+      parts.runtime = rt;
+
+      const onSnapshot = (settings: Settings): void => {
+        if (current.settings || state !== current) return;
+        current.settings = settings;
+        const gateResult = ownerToolsAllowed(
+          stores.store.readBootstrap(identity.child!.mailbox),
+          settings,
         );
-    });
+        if (gateResult.problem !== undefined) base.notifier.alert(gateResult.problem, "error");
+        const delegates = gateResult.allowed;
+        if (delegates) {
+          const catalogInput: CatalogInput = {
+            agentDir: base.agentDir,
+            cwd: ctx.cwd,
+            isProjectTrusted: () => ctx.isProjectTrusted(),
+            settings: () => settings,
+            requiredTools: (d) => requiredToolsFor(settings, d),
+          };
+          parts.side = new OwnerSide({
+            common: common(settings),
+            hc: base.link.hc,
+            stores,
+            notifier: base.notifier,
+            catalog: (deps.catalog ?? ((i) => defaultCatalog(deps, i)))(catalogInput),
+            deps,
+            // ChildSession.model() is `provider/id`, as pi's --model spells it (pi-child-session.ts).
+            ownerModel: () => session.model()?.id ?? modelToken(ctx),
+            retention: false,
+          });
+        }
+        const services = parts.side?.services ?? depthLimited();
+        const defs = [
+          ...CHILD_TOOLS,
+          ...(delegates
+            ? (TOOLS as readonly ToolDef<TSchema, ChildToolContext>[]).filter(
+                (t) => !PEER_TOOL_NAMES.has(t.name),
+              )
+            : []),
+        ];
+        const gate = (): GateInput => ({ settings, scope });
+        current.tools = registerToolSet<ChildToolContext>(
+          pi,
+          defs,
+          (info) => {
+            if (state !== current) throw new Error(NOT_STARTED);
+            return {
+              settings,
+              services,
+              scope,
+              identity,
+              clock: deps.clock,
+              toolCallId: info.toolCallId,
+              child: rt,
+            };
+          },
+          gate,
+          settings,
+          deps,
+          base.notifier,
+        );
+        current.tools.refresh();
+        parts.widget?.refresh();
+      };
+
+      const view = (): AgentView => {
+        if (state !== current) throw new Error(NOT_STARTED);
+        return parts.side?.status ?? rt.view;
+      };
+      registerCommandSet(pi, () => ({
+        settings: current.settings ?? local,
+        resolved: base.resolved,
+        scope,
+        identity,
+        view: view(),
+        ...(base.link.endpoint ? { endpoint: base.link.endpoint } : {}),
+      }));
+      const widget = createChildStatusWidget({
+        host: ctx.ui,
+        view: rt.view,
+        clock: deps.clock,
+        settings: () => effective().ui,
+      });
+      parts.widget = widget;
+      widget.start();
+      widget.refresh();
+      const abort = new AbortController();
+      parts.abort = abort;
+      state = current;
+      parts.started = (async () => {
+        const startup = await rt.start(abort.signal);
+        if (startup.status === "failed") {
+          if (!abort.signal.aborted)
+            base.notifier.alert(`${startup.message} ${startup.action}`, "error");
+          return;
+        }
+        if (parts.side && !abort.signal.aborted) await parts.side.start(abort.signal);
+      })().catch((error: unknown) => {
+        if (!abort.signal.aborted)
+          base.notifier.alert(
+            `pelegate could not start this agent's runtime: ${error instanceof Error ? error.message : String(error)}. Ask the owner to stop this agent and start it again.`,
+            "error",
+          );
+      });
+    } catch (error) {
+      state = undefined;
+      if (parts.session) childSession = undefined;
+      startFailed(ctx, logger, error);
+      await closeChild(parts, key, logger, deps.clock);
+    }
   });
 
   pi.on("session_shutdown", async () => {
     const current = state;
     if (!current) return;
     state = undefined;
-    const session = childSession;
     childSession = undefined;
-    stopping = stopChildSession(current, session);
+    stopping = closeChild(current.parts, current.key, current.logger, deps.clock);
     await stopping;
     stopping = undefined;
   });
-}
-
-async function stopChildSession(
-  s: ChildSessionState,
-  session: ChildSessionHandle | undefined,
-): Promise<void> {
-  try {
-    s.abort.abort();
-    await s.started;
-    s.widget.dispose();
-    await s.side?.stopServices();
-    await s.runtime.stop();
-    await s.side?.coalescer.stop();
-    s.base.detachNotifier();
-    session?.dispose();
-    await s.base.link.hc.close();
-  } finally {
-    releaseRuntime(s.base.key);
-  }
 }
