@@ -1,7 +1,7 @@
 // Faults stream: the owner process crashes (no shutdown, no rollback, no flush) at each stage of a
 // delegation and a fresh owner starts over the same mailbox and hc. Sources: pi-herdsman
 // docs/concepts/lifecycle.md "Restart and recovery", FM-02 (lost while down), FM-15/16 (parent
-// never told), FM-19 (mid-launch crash), FM-23/37 (no relaunch), TODO(notice-receipt).
+// never told), FM-19 (mid-launch crash), FM-23/37 (no relaunch).
 
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -184,7 +184,7 @@ test("owner crash after the result was written, before it was processed: deliver
   assert.equal(world.seenOf("result").length, 1, "the processed mark survives the next restart");
 });
 
-test("owner crash between deliver and the processed mark: redelivered once, then settled (at-least-once, TODO(notice-receipt))", async (t) => {
+test("owner crash between deliver and the processed mark: redelivered once, then settled (at-least-once)", async (t) => {
   const world = lifecycleWorld(t);
   await world.startOwner();
   expectOk(

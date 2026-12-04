@@ -28,24 +28,12 @@ Deferred items only. Priority: P2 important, P3 later.
 - Trigger: evidence growth is seen in a real store. The fix needs an `evidence` setting and a store method that reports sizes.
 - Pointer: the comment block after `describe` in `src/services/recovery.ts`.
 
-## P2: `notice-receipt`
-
-- Current behavior: a notice held for an open pi dialog (up to `dialogDeferMaxMs`) is marked processed before pi has it, and is lost if pi exits meanwhile. A crash inside a coalescing window also loses queued notices.
-- Trigger: a lost owner notice is observed. Closing it needs a delivery receipt in the `Notifier` port.
-- Pointer: the header comments of `src/adapters/pi-notifier.ts` (held notices, `PiNotifier`) and `src/services/owner-notices.ts` (`CoalescingNotifier`).
-
 ## P2: `owner-poison-record`
 
 - Current behavior: the store has no per-record skip or `rejected/` quarantine, so one unreadable record holds back the later records of its mailbox until the file is removed.
 - Trigger: an unreadable record blocks an owner's mailbox in practice. The proposed fix is an `onInvalid` option on `list` plus a `quarantine` method on the store.
 - Constraint: the fix must quarantine a bad record out of to-owner rather than skip it in place, because retention (`#hasUnprocessedResult` in `src/store/mailbox.ts`) assumes a later record is never marked while an earlier result is undelivered.
 - Pointer: the header comment of `src/services/owner-watcher.ts`, and `OwnerWatcher.#drainMailbox`.
-
-## P2: `startup-echo`
-
-- Current behavior: the startup outcome has no model, cwd or session echo fields, so a child that started with the wrong model or directory is not detected by `#startupOutcome`.
-- Trigger: a child is seen starting with the wrong model or directory, or `hc` adds echo fields to its startup outcome.
-- Pointer: `DelegationService.#startupOutcome` in `src/services/delegation.ts`.
 
 ## P2: `child-retirement-guidance`
 
