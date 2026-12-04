@@ -2,7 +2,23 @@
   "name": "pelegate",
   "version": "0.0.0",
   "description": "Pi extension for agent messaging and delegation on herdr-core.",
+  "keywords": [
+    "delegation",
+    "herdr-core",
+    "pi",
+    "pi-extension",
+    "pi-package",
+    "subagents"
+  ],
+  "homepage": "https://github.com/jszaday/pi-pelegate#readme",
+  "bugs": {
+    "url": "https://github.com/jszaday/pi-pelegate/issues"
+  },
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jszaday/pi-pelegate.git"
+  },
   "type": "module",
   "scripts": {
     "test": "node --experimental-test-module-mocks --import=./scripts/test-env.mjs --test --test-timeout=10000",

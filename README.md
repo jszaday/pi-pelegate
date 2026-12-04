@@ -9,13 +9,13 @@ pelegate is a pi coding-agent extension for agent messaging and delegation, buil
 
 ## Install and use
 
-There is no build step: pi loads the TypeScript source directly. Start pi with the extension from a checkout of this repository, inside an `hc` terminal:
+There is no build step: pi loads the TypeScript source directly. Install it as a pi package, then start pi inside an `hc` terminal:
 
 ```sh
-pi -e <path-to-pelegate>/src/index.ts
+pi install git:github.com/jszaday/pi-pelegate
 ```
 
-`package.json` also declares the extension (`src/index.ts`) and the skill directory (`skills/`) in its `pi` field. Children load the same extension automatically; you do not pass it to them. A session outside `hc` can still delegate, but its children have no parent terminal and peers are unavailable.
+To switch off pi-herdsman, install from a local checkout, or try it for one run with `pi -e <path-to-pelegate>/src/index.ts`, see `docs/install.md`. `package.json` declares the extension (`src/index.ts`) and the skill directory (`skills/`) in its `pi` field. Children load the same extension automatically; you do not pass it to them. A session outside `hc` can still delegate, but its children have no parent terminal and peers are unavailable.
 
 Once loaded, the model gets the delegation tools (it starts with `list_agents`, then `delegate_agent`) and, in top-level sessions, `list_peers` and `message_peer`. Two commands are for you:
 
