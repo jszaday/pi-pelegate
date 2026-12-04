@@ -7,6 +7,7 @@ import {
   delegateResult,
   gateInput,
   makeToolContext,
+  ownerScope,
   registerOne,
   serviceError,
   settingsWith,
@@ -81,8 +82,12 @@ test("delegate_agent: success passes the request to the service and reports the 
   });
 });
 
-test("delegate_agent: gated fields reach the service when given", async () => {
-  const h = makeToolContext();
+test("delegate_agent: gated fields reach the service when their gates are on", async () => {
+  const settings = settingsWith((s) => {
+    s.delegation.allowAgentModelOverrides = true;
+    s.delegation.allowAgentCwdOverride = true;
+  });
+  const h = makeToolContext({ settings });
   const t = registerOne(delegateAgent, { ctx: h.ctx });
   await t.run({ definition: "d", task: "t", model: "p/m", thinking: "high", cwd: "/x" });
   assert.deepEqual(h.stubs.delegation.callsOf("delegate")[0]![0], {
@@ -92,6 +97,65 @@ test("delegate_agent: gated fields reach the service when given", async () => {
     thinking: "high",
     cwd: "/x",
   });
+});
+
+test("delegate_agent: model, thinking and cwd are refused at runtime when their gates are off", async () => {
+  const h = makeToolContext();
+  const t = registerOne(delegateAgent, { ctx: h.ctx });
+  const model = await t.run({ definition: "d", task: "t", model: "p/m" });
+  assert.equal(model.isError, true);
+  assert.match(model.text, /`model` is not allowed/);
+  assert.match(model.text, /delegation\.allowAgentModelOverrides/);
+  assert.match(model.text, /\(code: not_allowed\)/);
+  const thinking = await t.run({ definition: "d", task: "t", thinking: "high" });
+  assert.match(thinking.text, /`thinking` is not allowed/);
+  const cwd = await t.run({ definition: "d", task: "t", cwd: "/x" });
+  assert.match(cwd.text, /`cwd` is not allowed/);
+  assert.match(cwd.text, /delegation\.allowAgentCwdOverride/);
+  assert.equal(h.stubs.delegation.calls.length, 0);
+});
+
+test("delegate_agent: a child never gets cwd, even with the setting on", async () => {
+  const settings = settingsWith((s) => (s.delegation.allowAgentCwdOverride = true));
+  const scope = ownerScope({ depth: 1, isChild: true });
+  assert.ok(
+    !registerOne(delegateAgent, { gate: gateInput(settings, scope) })
+      .properties()
+      .includes("cwd"),
+  );
+  assert.ok(
+    registerOne(delegateAgent, { gate: gateInput(settings) })
+      .properties()
+      .includes("cwd"),
+  );
+  const h = makeToolContext({ settings, scope });
+  const run = await registerOne(delegateAgent, { ctx: h.ctx }).run({
+    definition: "d",
+    task: "t",
+    cwd: "/x",
+  });
+  assert.match(run.text, /Only a top-level owner/);
+  assert.equal(h.stubs.delegation.calls.length, 0);
+});
+
+test("delegate_agent: thinking serializes as a plain string enum, not anyOf", () => {
+  const settings = settingsWith((s) => (s.delegation.allowAgentModelOverrides = true));
+  const t = registerOne(delegateAgent, { gate: gateInput(settings) });
+  const thinking = JSON.parse(JSON.stringify(t.schema)).properties.thinking;
+  assert.equal(thinking.type, "string");
+  assert.deepEqual(thinking.enum, [...THINKING_LEVELS]);
+  assert.equal(thinking.anyOf, undefined);
+});
+
+test("delegate_agent: the caller's AbortSignal reaches the service", async () => {
+  const h = makeToolContext();
+  const t = registerOne(delegateAgent, { ctx: h.ctx });
+  const controller = new AbortController();
+  await t.run({ definition: "d", task: "t" }, controller.signal);
+  assert.equal(h.stubs.delegation.callsOf("delegate")[0]![1], controller.signal);
+  // negative control: a run without a signal records none, so the assertion above can fail
+  await t.run({ definition: "d", task: "t" });
+  assert.equal(h.stubs.delegation.callsOf("delegate")[1]![1], undefined);
 });
 
 test("delegate_agent: a ServiceError is formatted with cause, action and code", async () => {
@@ -113,7 +177,9 @@ test("delegate_agent: a ServiceError is formatted with cause, action and code", 
 });
 
 test("delegate_agent: invalid label, thinking and blank task fail before the service is called", async () => {
-  const h = makeToolContext();
+  const h = makeToolContext({
+    settings: settingsWith((s) => (s.delegation.allowAgentModelOverrides = true)),
+  });
   const t = registerOne(delegateAgent, { ctx: h.ctx });
   const label = await t.run({ definition: "d", task: "t", label: "Bad Label" });
   assert.equal(label.isError, true);

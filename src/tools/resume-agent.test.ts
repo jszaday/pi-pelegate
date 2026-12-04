@@ -61,3 +61,13 @@ test("resume_agent: blank session or task fails before the service is called", a
   assert.match((await t.run({ session: "s", task: " " })).text, /`task`/);
   assert.equal(h.stubs.delegation.calls.length, 0);
 });
+
+test("resume_agent: the caller's AbortSignal reaches the service", async () => {
+  const h = makeToolContext();
+  const t = registerOne(resumeAgent, { ctx: h.ctx });
+  const controller = new AbortController();
+  await t.run({ session: "s", task: "t" }, controller.signal);
+  assert.equal(h.stubs.delegation.callsOf("resume")[0]![1], controller.signal);
+  await t.run({ session: "s", task: "t" });
+  assert.equal(h.stubs.delegation.callsOf("resume")[1]![1], undefined);
+});

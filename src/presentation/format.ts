@@ -3,7 +3,7 @@
 // typebox, so tools, child-tools, commands and ui can all share it.
 // Pattern follows herdsman's FILE_HANDOFF_GUIDANCE (agent-controller.ts), reworded for pelegate.
 
-import { Type } from "typebox";
+import { Type, type TUnsafe } from "typebox";
 import type { Outcome, ServiceError } from "../ports/services.ts";
 import type { ToolResult } from "../ports/tool.ts";
 
@@ -78,15 +78,26 @@ export function fromOutcome<T>(outcome: Outcome<T>, onOk: (value: T) => ToolResu
   return outcome.ok ? onOk(outcome.value) : formatServiceError(outcome.error);
 }
 
-const CLOSING_TAG = /<\/(pelegate)/gi;
+const ENVELOPE_TAG = /<(\/?)(pelegate)/gi;
 const attr = (value: string): string => value.replace(/["<>&\n\r]/g, "?");
 
 /**
  * Wraps agent-authored text in the sender envelope (amendment R14), followed by the not-approval
- * notice. A literal closing tag in `body` is escaped so the text cannot end the envelope early.
+ * notice. A literal opening or closing tag in `body` is escaped so the text cannot end the envelope early or forge a second one.
  * `from` is `owner`, `child:<label>` or `peer:<name>`.
  */
 export function envelope(from: string, kind: string, body: string): string {
-  const safe = body.replace(CLOSING_TAG, "<\\/$1");
+  const safe = body.replace(ENVELOPE_TAG, "<\\$1$2");
   return `<pelegate from="${attr(from)}" kind="${attr(kind)}">\n${safe}\n</pelegate>\n${NOT_USER_APPROVAL_NOTICE}`;
+}
+
+/**
+ * A string parameter limited to `values`, serialized as `{ type: "string", enum: [...] }` (providers
+ * reject `anyOf` of literals). Stands in for pi's StringEnum, which tools may not import as a value.
+ */
+export function stringEnum<const T extends readonly string[]>(
+  values: T,
+  options: { description?: string } = {},
+): TUnsafe<T[number]> {
+  return Type.Unsafe<T[number]>({ type: "string", enum: [...values], ...options });
 }

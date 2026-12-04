@@ -7,8 +7,10 @@ import type { GateInput, ToolDef } from "../ports/tool.ts";
 import {
   FILE_HANDOFF_GUIDANCE,
   filesParameter,
+  formatServiceError,
   fromOutcome,
   invalidParameter,
+  stringEnum,
 } from "../presentation/format.ts";
 
 /** Same list as definitions/agent-definitions.ts VALID_THINKING_LEVELS; a test pins the match. */
@@ -42,10 +44,7 @@ const fullSchema = () =>
         }),
       ),
       thinking: Type.Optional(
-        Type.Union(
-          THINKING_LEVELS.map((level) => Type.Literal(level)),
-          { description: "Thinking level for this assignment." },
-        ),
+        stringEnum(THINKING_LEVELS, { description: "Thinking level for this assignment." }),
       ),
       cwd: Type.Optional(
         Type.String({
@@ -60,6 +59,10 @@ const fullSchema = () =>
 
 type DelegateSchema = ReturnType<typeof fullSchema>;
 
+/** As in herdsman, only a top-level owner may choose a directory, and only when the setting allows it. */
+const cwdAllowed = (gate: GateInput): boolean =>
+  gate.settings.delegation.allowAgentCwdOverride && !gate.scope.isChild;
+
 /** Gate-dependent schema: `model`/`thinking` and `cwd` appear only when settings allow them. */
 function delegateParameters(gate: GateInput): DelegateSchema {
   const { properties, ...rest } = fullSchema();
@@ -68,7 +71,7 @@ function delegateParameters(gate: GateInput): DelegateSchema {
     delete props["model"];
     delete props["thinking"];
   }
-  if (!gate.settings.delegation.allowAgentCwdOverride) delete props["cwd"];
+  if (!cwdAllowed(gate)) delete props["cwd"];
   // The static type stays the widest; gated fields are optional and execute handles absence.
   return { ...rest, properties: props } as unknown as DelegateSchema;
 }
@@ -89,6 +92,23 @@ export const delegateAgent: ToolDef<DelegateSchema> = {
       return invalidParameter("task", params.task, "a non-empty assignment");
     if (params.definition.trim() === "")
       return invalidParameter("definition", params.definition, "a name listed by list_agents");
+    const modelGated = params.model !== undefined || params.thinking !== undefined;
+    if (modelGated && !ctx.settings.delegation.allowAgentModelOverrides)
+      return notAllowed(
+        params.model !== undefined ? "model" : "thinking",
+        "Model overrides are disabled.",
+        "Omit `model` and `thinking`, or ask the user to enable `delegation.allowAgentModelOverrides`.",
+      );
+    if (params.cwd !== undefined && !cwdAllowed(ctx))
+      return notAllowed(
+        "cwd",
+        ctx.scope.isChild
+          ? "Only a top-level owner may choose a working directory."
+          : "Choosing a working directory is disabled.",
+        ctx.scope.isChild
+          ? "Omit `cwd`; the agent starts in your directory."
+          : "Omit `cwd`, or ask the user to enable `delegation.allowAgentCwdOverride`.",
+      );
     if (params.label !== undefined && !LABEL_RE.test(params.label))
       return invalidParameter(
         "label",
@@ -113,6 +133,15 @@ export const delegateAgent: ToolDef<DelegateSchema> = {
     return fromOutcome(await ctx.services.delegation.delegate(request, signal), formatDelegated);
   },
 };
+
+function notAllowed(field: string, message: string, action: string) {
+  return formatServiceError({
+    code: "not_allowed",
+    message: `Parameter \`${field}\` is not allowed: ${message}`,
+    action,
+    detail: { field },
+  });
+}
 
 function formatDelegated(r: DelegateResult) {
   const lines = [
