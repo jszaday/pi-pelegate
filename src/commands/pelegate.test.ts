@@ -28,9 +28,11 @@ const row = (label: string, extra: Partial<AgentViewRow> = {}): AgentViewRow => 
 
 async function run(
   snapshot: Partial<AgentViewSnapshot>,
-  opts: { endpoint?: HcEndpoint | undefined } = { endpoint },
+  opts: { endpoint?: HcEndpoint | undefined; taskMaxChars?: number } = { endpoint },
 ): Promise<[string, string | undefined]> {
-  const resolved = resolveSettings({}, undefined, true);
+  const globalRaw =
+    opts.taskMaxChars === undefined ? {} : { ui: { taskMaxChars: opts.taskMaxChars } };
+  const resolved = resolveSettings(globalRaw, undefined, true);
   const view: AgentView = {
     snapshot: () => ({
       agents: [],
@@ -82,6 +84,34 @@ test("lists one line per agent and an attach hint per terminal id", async () => 
   // negative control: the agent without a terminal id gets no attach hint
   assert.doesNotMatch(text, /hc attach .*beta/);
   assert.equal(text.match(/hc attach/g)!.length, 1);
+});
+
+// The task column of the first line: `label  state  definition  task  terminal`.
+const taskColumn = (text: string): string => text.split("\n")[0]!.split("  ")[3]!;
+
+test("long task is cut to ui.taskMaxChars characters, ending with an ellipsis", async () => {
+  const max = resolveSettings({}, undefined, true).settings.ui.taskMaxChars;
+  const task = "w".repeat(max + 1);
+  const [text] = await run({ agents: [row("alpha", { task })] });
+  const cut = taskColumn(text);
+  assert.equal(cut, `${"w".repeat(max - 1)}…`);
+  assert.equal([...cut].length, max);
+  // negative control: a short task is not cut and gets no ellipsis
+  const [short] = await run({ agents: [row("alpha", { task: "short" })] });
+  assert.equal(taskColumn(short), "short");
+});
+
+test("a changed ui.taskMaxChars changes the cut", async () => {
+  const max = resolveSettings({}, undefined, true).settings.ui.taskMaxChars;
+  const smaller = max - 1;
+  const task = "w".repeat(max + 1);
+  const [text] = await run(
+    { agents: [row("alpha", { task })] },
+    { endpoint, taskMaxChars: smaller },
+  );
+  assert.equal(taskColumn(text), `${"w".repeat(smaller - 1)}…`);
+  // negative control: the default-width cut differs from the narrower one
+  assert.notEqual(taskColumn(text), `${"w".repeat(max - 1)}…`);
 });
 
 test("no terminal ids means no attach section", async () => {

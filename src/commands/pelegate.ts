@@ -3,8 +3,13 @@
 import type { CommandDef } from "../ports/tool.ts";
 
 /** One line, whitespace collapsed. */
-// TODO(overview-width): no ui setting bounds the task summary yet, so it is shown untruncated.
 const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
+
+/** At most `max` characters (code points); a cut text ends with an ellipsis inside that budget. */
+const truncate = (text: string, max: number): string => {
+  const chars = [...text];
+  return chars.length <= max ? text : `${chars.slice(0, max - 1).join("")}…`;
+};
 
 export const pelegateCommand: CommandDef = {
   name: "pelegate",
@@ -29,7 +34,7 @@ export const pelegateCommand: CommandDef = {
       notes.unshift("No agents. Ask the model to start one with the delegate_agent tool.");
     }
     const lines = snap.agents.map((a) => {
-      const task = a.task ? oneLine(a.task) : "no task";
+      const task = a.task ? truncate(oneLine(a.task), ctx.settings.ui.taskMaxChars) : "no task";
       const terminal = a.terminalId ?? "no terminal";
       return `${a.label}  ${a.state}  ${a.definition}  ${task}  ${terminal}`;
     });
