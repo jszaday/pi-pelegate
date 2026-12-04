@@ -10,7 +10,12 @@ import { PiNotifier, type PiNotifierHost } from "./pi-notifier.ts";
 type Handler = (event: unknown, ctx: ExtensionContext) => void;
 
 interface Sent {
-  message: { customType: string; content: unknown; display: boolean; details?: unknown };
+  message: {
+    customType: string;
+    content: unknown;
+    display: boolean;
+    details?: unknown;
+  };
   options: { triggerTurn?: boolean; deliverAs?: string } | undefined;
 }
 
@@ -266,14 +271,20 @@ test("receipt: fires once pi accepted a direct notice, and not when pi rejects i
   assert.equal(pi.sent.length, 2, "a caller that passes no receipt is unaffected");
 });
 
-test("receipt: an asynchronous pi acceptance fires it late, an asynchronous rejection never", async (t) => {
+test("receipt: an asynchronous pi acceptance fires it late, an asynchronous rejection fails exactly once instead", async (t) => {
   const { pi, notifier, ctx } = build(t);
   pi.emit("session_start", ctx.asContext());
   let receipts = 0;
+  const failures: unknown[] = [];
   pi.asyncReject = new Error("late rejection");
-  notifier.deliver(notice(), () => receipts++);
+  notifier.deliver(
+    notice(),
+    () => receipts++,
+    (error) => failures.push(error),
+  );
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(receipts, 0);
+  assert.deepEqual(failures, [pi.asyncReject], "onFailed gets pi's error, once");
   let accept = (): void => undefined;
   pi.sendMessage = () => new Promise<void>((resolve) => (accept = resolve));
   notifier.deliver(notice(), () => receipts++);
@@ -281,6 +292,7 @@ test("receipt: an asynchronous pi acceptance fires it late, an asynchronous reje
   accept();
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(receipts, 1);
+  assert.equal(failures.length, 1, "an accepted notice never reports a failure");
 });
 
 test("receipt: a held notice gets its receipt only after the dialog closed and pi has it", (t) => {
@@ -296,13 +308,21 @@ test("receipt: a held notice gets its receipt only after the dialog closed and p
   assert.equal(pi.sent.length, 2);
 });
 
-test("receipt: a held notice that pi rejects on release gets none; the next one still does", (t) => {
+test("receipt: a held notice that pi rejects on release fails instead; the next one still gets its receipt", (t) => {
   const { pi, notifier, ctx } = build(t);
   pi.emit("session_start", ctx.asContext());
   pi.emit("ui_prompt_start", ctx.asContext());
   const order: string[] = [];
-  notifier.deliver(notice({ content: "a" }), () => order.push("a"));
-  notifier.deliver(notice({ content: "b" }), () => order.push("b"));
+  notifier.deliver(
+    notice({ content: "a" }),
+    () => order.push("a"),
+    (error) => order.push(`failed a: ${(error as Error).message}`),
+  );
+  notifier.deliver(
+    notice({ content: "b" }),
+    () => order.push("b"),
+    () => order.push("failed b"),
+  );
   const original = pi.sendMessage;
   let calls = 0;
   pi.sendMessage = (message, options) => {
@@ -310,7 +330,47 @@ test("receipt: a held notice that pi rejects on release gets none; the next one 
     return original(message, options);
   };
   pi.emit("ui_prompt_end", ctx.asContext());
-  assert.deepEqual(order, ["b"]);
+  assert.deepEqual(order, ["failed a: rejected", "b"]);
+});
+
+test("receipt: a held notice that pi rejects asynchronously on release fails once; dispose reports no failure", async (t) => {
+  const { pi, notifier, ctx } = build(t);
+  pi.emit("session_start", ctx.asContext());
+  pi.emit("ui_prompt_start", ctx.asContext());
+  const order: string[] = [];
+  notifier.deliver(
+    notice(),
+    () => order.push("receipt"),
+    (error) => order.push(`failed ${(error as Error).message}`),
+  );
+  pi.asyncReject = new Error("late on release");
+  pi.emit("ui_prompt_end", ctx.asContext());
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(order, ["failed late on release"]);
+
+  pi.emit("ui_prompt_start", ctx.asContext());
+  notifier.deliver(
+    notice(),
+    () => order.push("receipt"),
+    () => order.push("failed at shutdown"),
+  );
+  notifier.dispose();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(order, ["failed late on release"], "shutdown gives neither (negative control)");
+});
+
+test("receipt: a failure handler that throws is logged and does not escape", async (t) => {
+  const { pi, notifier, ctx, logger } = build(t);
+  pi.emit("session_start", ctx.asContext());
+  pi.asyncReject = new Error("late");
+  notifier.deliver(notice(), undefined, () => {
+    throw new Error("handler broke");
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(
+    logger.at("error").some((l) => /failure handler threw/.test(l.message)),
+    true,
+  );
 });
 
 test("receipt: dispose with notices held sends them but gives no receipt, so their records are redelivered", (t) => {

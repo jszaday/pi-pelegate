@@ -39,7 +39,10 @@ test("notices inside the window become one message, delivered when the window cl
   assert.equal(merged.content, "one\n\ntwo\n\nthree", "arrival order, each notice's own text kept");
   assert.equal(merged.from, undefined, "several senders have no single sender");
   assert.equal(merged.details?.count, 3);
-  const parts = (merged.details?.merged ?? []) as { kind: string; from?: string }[];
+  const parts = (merged.details?.merged ?? []) as {
+    kind: string;
+    from?: string;
+  }[];
   assert.deepEqual(
     parts.map((m) => `${m.kind}:${m.from}`),
     ["result:a", "ownerMessage:b", "result:a"],
@@ -269,4 +272,39 @@ test("receipt: a stop that cannot flush, or a crash inside the window, gives no 
   w.notifier.failDeliveryWith = new Error("pi is gone");
   await notifier.stop();
   assert.deepEqual(order, []);
+});
+
+test("receipt: an inner failure reaches every merged notice's onFailed once and no receipt fires", (t) => {
+  const { w, notifier, windowMs } = build(t);
+  w.notifier.holdReceipts = true;
+  const order: string[] = [];
+  const track = (name: string) =>
+    [
+      () => order.push(`${name} receipt`),
+      (error: unknown) => order.push(`${name} failed ${(error as Error).message}`),
+    ] as const;
+  notifier.deliver(notice({ content: "one" }), ...track("one"));
+  notifier.deliver(notice({ content: "two" }), ...track("two"));
+  w.clock.advance(windowMs);
+  assert.equal(w.notifier.delivered.length, 1);
+  w.notifier.failHeld(new Error("pi rejected the merged message"));
+  assert.deepEqual(order, [
+    "one failed pi rejected the merged message",
+    "two failed pi rejected the merged message",
+  ]);
+  assert.equal(notifier.pending(), 0, "the failed notices are the caller's to redeliver");
+});
+
+test("receipt: coalescing off passes the failure callback through", (t) => {
+  const off = build(t, { mailbox: { noticeCoalesceMs: 0 } });
+  off.w.notifier.holdReceipts = true;
+  const order: string[] = [];
+  off.notifier.deliver(
+    notice(),
+    () => order.push("receipt"),
+    () => order.push("failed"),
+  );
+  off.w.notifier.failHeld(new Error("late"));
+  off.w.notifier.releaseReceipts();
+  assert.deepEqual(order, ["failed"]);
 });

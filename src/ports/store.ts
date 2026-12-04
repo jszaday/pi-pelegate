@@ -39,7 +39,7 @@ export interface RejectedRecord {
   file: string;
   /** Sequence number parsed from the file name. */
   seq: number;
-  /** Why it was rejected (unparseable, schema mismatch, over the size limit); names no action. */
+  /** Why it was rejected (unparseable, schema mismatch, over the size limit); for an over-limit record it also names the setting and the action. */
   cause: string;
   /** Absolute path the file was moved to, which differs from `<mailbox>/rejected/<file>` on a name clash. */
   quarantinedTo: string;
@@ -108,8 +108,10 @@ export interface MailboxStore {
    * file (unparseable, failing its schema, or over its size limit) is moved by atomic rename into
    * `<mailbox>/rejected/` (a name clash gets a unique suffix), `onInvalid` is called with the
    * details, and listing continues with later records. The file is quarantined, never skipped in
-   * place, so a later record is never delivered while an earlier one stays in the directory. If
-   * the rename itself fails, `onInvalid` is not called and `list` throws.
+   * place, so a later record is never delivered while an earlier one stays in the directory. An
+   * over-limit record is quarantined permanently, also when it became too large only because a
+   * size limit was lowered (it would otherwise block the mailbox forever); the report says to raise
+   * the limit and move the file back from `rejected/`. If the rename itself fails, `onInvalid` is not called and `list` throws.
    */
   list<K extends KindName>(
     mailbox: MailboxId,
@@ -190,7 +192,10 @@ export interface EvidenceStore {
    */
   trim(
     maxBytes: number,
-    plan: { protected: ReadonlySet<string>; settledAt: ReadonlyMap<string, number> },
+    plan: {
+      protected: ReadonlySet<string>;
+      settledAt: ReadonlyMap<string, number>;
+    },
   ): Promise<{ removed: string[]; bytes: number }>;
 }
 

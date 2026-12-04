@@ -92,10 +92,34 @@ export type MailboxErrorCode =
 /** Every mailbox failure: the message names the cause and the action, `code` names the class. */
 export class MailboxError extends Error {
   readonly code: MailboxErrorCode;
-  constructor(code: MailboxErrorCode, message: string, options?: { cause?: unknown }) {
-    super(message, options);
+  /** The cause alone, without the action, when the error was built from both (see `unreadable`). */
+  readonly reason?: string;
+  /** The action alone; `message` is `<reason>; <action>`. */
+  readonly action?: string;
+  constructor(
+    code: MailboxErrorCode,
+    message: string,
+    options?: { cause?: unknown; reason?: string; action?: string },
+  ) {
+    super(message, options?.cause === undefined ? undefined : { cause: options.cause });
     this.code = code;
+    if (options?.reason !== undefined) this.reason = options.reason;
+    if (options?.action !== undefined) this.action = options.action;
   }
+}
+
+/** A MailboxError whose message is `<reason>; <action>`, keeping both parts as fields. */
+function unreadable(
+  code: MailboxErrorCode,
+  reason: string,
+  action: string,
+  cause?: unknown,
+): MailboxError {
+  return new MailboxError(code, `${reason}; ${action}`, {
+    reason,
+    action,
+    ...(cause === undefined ? {} : { cause }),
+  });
 }
 
 export interface FileMailboxStoreOptions {
@@ -442,7 +466,7 @@ export class FileMailboxStore implements MailboxStore {
           kind: def.name as KindName,
           file: basename(file),
           seq,
-          cause: error.message.replace(/; remove the mailbox with stop_agent.*$/, ""),
+          cause: rejectionCause(error, def),
           quarantinedTo,
         });
         continue;
@@ -881,6 +905,13 @@ function describe(path: string, error: unknown): string {
 }
 
 /** Read failures that mean the file's content is bad, as opposed to the disk being unreadable. */
+/** The cause a quarantined record is reported with; a too-large one also says what to do. */
+function rejectionCause(error: MailboxError, def: AnyKindDef): string {
+  const reason = error.reason ?? error.message;
+  if (error.code !== "RECORD_TOO_LARGE") return reason;
+  return `${reason} (the ${def.storage.sizeLimitKey} limit); a record over it is quarantined permanently, because it would otherwise block the mailbox forever. If the limit was lowered, raise ${def.storage.sizeLimitKey} and move the file back from rejected/.`;
+}
+
 function isRejectable(error: MailboxError): boolean {
   return error.code === "FILE_CORRUPT" || error.code === "RECORD_TOO_LARGE";
 }
@@ -919,9 +950,10 @@ function readValidated(file: string, schema: TSchema, limit: number): unknown | 
   try {
     const size = statSync(file).size;
     if (size > limit)
-      throw new MailboxError(
+      throw unreadable(
         "RECORD_TOO_LARGE",
-        `${file} is ${size} bytes, over its limit of ${limit}; remove the mailbox with stop_agent or raise the matching mailbox.*LimitBytes setting`,
+        `${file} is ${size} bytes, over its limit of ${limit}`,
+        "remove the mailbox with stop_agent or raise the matching mailbox.*LimitBytes setting",
       );
     text = readFileSync(file, "utf8");
   } catch (error) {
@@ -932,19 +964,21 @@ function readValidated(file: string, schema: TSchema, limit: number): unknown | 
   try {
     value = JSON.parse(text);
   } catch (error) {
-    throw new MailboxError(
+    throw unreadable(
       "FILE_CORRUPT",
-      `${file} is not valid JSON (${(error as Error).message}); remove the mailbox with stop_agent`,
-      { cause: error },
+      `${file} is not valid JSON (${(error as Error).message})`,
+      "remove the mailbox with stop_agent",
+      error,
     );
   }
   try {
     assertValid(schema, value, file);
   } catch (error) {
-    throw new MailboxError(
+    throw unreadable(
       "FILE_CORRUPT",
-      `${(error as Error).message.replace(/; fix the field and write it again$/, "")}; remove the mailbox with stop_agent`,
-      { cause: error },
+      (error as Error).message.replace(/; fix the field and write it again$/, ""),
+      "remove the mailbox with stop_agent",
+      error,
     );
   }
   return value;

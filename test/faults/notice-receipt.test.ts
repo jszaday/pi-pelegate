@@ -19,8 +19,14 @@ type Handler = (event: unknown, ctx: ExtensionContext) => void;
 class FakePi {
   readonly sent: string[] = [];
   readonly handlers = new Map<string, Set<Handler>>();
-  sendMessage = (message: { content: unknown }): void => {
+  /** Calls (0-based, over the whole run) that pi rejects: at once, or after accepting the call. */
+  readonly reject = new Map<number, "sync" | "async">();
+  #calls = 0;
+  sendMessage = (message: { content: unknown }): unknown => {
+    const mode = this.reject.get(this.#calls++);
+    if (mode === "sync") throw new Error("pi rejected the message");
     this.sent.push(String(message.content));
+    return mode === "async" ? Promise.reject(new Error("pi rejected the message late")) : undefined;
   };
   on = (event: string, handler: Handler): (() => void) => {
     const set = this.handlers.get(event) ?? new Set();
@@ -38,8 +44,14 @@ class FakePi {
 }
 
 /** One pi process: fake pi, PiNotifier, CoalescingNotifier and an OwnerWatcher on `w`'s store. */
-async function ownerProcess(t: After, w: ServiceWorld, coalesce: boolean) {
+async function ownerProcess(
+  t: After,
+  w: ServiceWorld,
+  coalesce: boolean,
+  prepare?: (pi: FakePi) => void,
+) {
   const pi = new FakePi();
+  prepare?.(pi);
   const settings = coalesce
     ? w.settings
     : { ...w.settings, mailbox: { ...w.settings.mailbox, noticeCoalesceMs: 0 } };
@@ -175,4 +187,59 @@ test("a clean shutdown (watcher stop, coalescer stop, then dispose) still marks 
   proc.piNotifier.dispose();
   assert.equal(proc.pi.sent.length, 1);
   assert.equal(w.store.isProcessed(agent.mailbox, "owner", stored.record.id), true);
+});
+
+test("pi accepts a notice and rejects it later: the record is delivered again and the later ones are marked after it", async (t) => {
+  const w = world(t);
+  const agent = addAgent(w, "worker");
+  const first = writeResult(w, agent, {
+    text: "rejected late",
+    requestId: w.ids.uuid(),
+  });
+  const second = writeResult(w, agent, {
+    text: "accepted",
+    requestId: w.ids.uuid(),
+  });
+  const proc = await ownerProcess(t, w, false, (pi) => pi.reject.set(0, "async"));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(proc.pi.sent.length, 2, "both reached pi once");
+  assert.equal(w.store.isProcessed(agent.mailbox, "owner", first.record.id), false);
+  assert.equal(
+    w.store.isProcessed(agent.mailbox, "owner", second.record.id),
+    false,
+    "received, but waits behind the rejected record (sequence order)",
+  );
+  w.clock.advance(w.settings.mailbox.deliveryRetryMs);
+  assert.equal(proc.pi.sent.length, 3, "only the rejected record is redelivered");
+  assert.match(proc.pi.sent[2]!, /rejected late/);
+  assert.equal(w.store.isProcessed(agent.mailbox, "owner", first.record.id), true);
+  assert.equal(w.store.isProcessed(agent.mailbox, "owner", second.record.id), true);
+  w.clock.advance(w.settings.mailbox.deliveryRetryMs * 3);
+  assert.equal(proc.pi.sent.length, 3, "nothing more is delivered");
+});
+
+test("a held notice that pi rejects on release is delivered again and the later records are marked after it", async (t) => {
+  const w = world(t);
+  const agent = addAgent(w, "worker");
+  const proc = await ownerProcess(t, w, false, (pi) => pi.reject.set(0, "sync"));
+  proc.pi.emit("ui_prompt_start");
+  const first = writeResult(w, agent, {
+    text: "held, rejected on release",
+    requestId: w.ids.uuid(),
+  });
+  const second = writeResult(w, agent, {
+    text: "held, accepted",
+    requestId: w.ids.uuid(),
+  });
+  pollWatchers(w);
+  assert.equal(proc.pi.sent.length, 0, "both are held for the dialog");
+  proc.pi.emit("ui_prompt_end");
+  assert.equal(proc.pi.sent.length, 1, "the second was accepted; the first was rejected");
+  assert.equal(w.store.isProcessed(agent.mailbox, "owner", first.record.id), false);
+  assert.equal(w.store.isProcessed(agent.mailbox, "owner", second.record.id), false);
+  w.clock.advance(w.settings.mailbox.deliveryRetryMs);
+  assert.equal(proc.pi.sent.length, 2);
+  assert.match(proc.pi.sent[1]!, /held, rejected on release/);
+  assert.equal(w.store.isProcessed(agent.mailbox, "owner", first.record.id), true);
+  assert.equal(w.store.isProcessed(agent.mailbox, "owner", second.record.id), true);
 });

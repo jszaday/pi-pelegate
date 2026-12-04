@@ -18,6 +18,8 @@
 //   (pi accepted it). So the owner watcher, which marks a record processed on receipt, leaves the
 //   records of a notice still in the buffer (window, retry queue) unprocessed, and a crash or
 //   shutdown that drops the buffer has them delivered again after a restart (at-least-once).
+//   A rejection the inner notifier reports after it accepted the call (`onFailed`) is forwarded to
+//   every merged notice's `onFailed`, once, so the watcher can redeliver each record.
 // - `stop` flushes what is queued into the wrapped notifier, then ends the timers; stop it BEFORE
 //   disposing the PiNotifier (root order: services and this notifier stop, then PiNotifier.dispose).
 //   After `stop`, notices pass straight
@@ -49,6 +51,7 @@ export interface CoalescingNotifierDeps {
 interface Queued {
   notice: OwnerNotice;
   onDelivered?: () => void;
+  onFailed?: (error: unknown) => void;
 }
 
 /** Merges notices in arrival order into one. A single notice is returned unchanged. */
@@ -108,9 +111,10 @@ export class CoalescingNotifier implements Notifier, Lifecycle {
 
   /**
    * Waking notices accepted but not yet handed to the wrapped notifier (waiting for the window, or
-   * for a retry after it threw). The owner watcher marks a record processed as soon as this
-   * notifier accepts it, so "processed" alone does not mean the session has seen it; a delegating
-   * child defers its settle while this is non-zero, because the notice's turn brings the next
+   * for a retry after it threw). The owner watcher marks a record processed only on the receipt
+   * this notifier passes on once the wrapped notifier (pi) accepted the merged message, so a record
+   * whose notice is still counted here is not yet marked; a delegating child defers its settle
+   * while this is non-zero, because the notice's turn brings the next
    * settle. A notice with `wake: false` starts no turn, so it is not counted: deferring on it would
    * park the settle for good.
    */
@@ -118,13 +122,21 @@ export class CoalescingNotifier implements Notifier, Lifecycle {
     return this.#pending.filter((q) => q.notice.wake !== false).length;
   }
 
-  deliver(notice: OwnerNotice, onDelivered?: () => void): void {
+  deliver(
+    notice: OwnerNotice,
+    onDelivered?: () => void,
+    onFailed?: (error: unknown) => void,
+  ): void {
     const window = this.#deps.settings().mailbox.noticeCoalesceMs;
     if (window === 0 || this.#guard.disposed) {
       // Order is kept: what is queued goes first, and a throw reaches the caller.
       this.#timer?.cancel();
       this.#timer = undefined;
-      this.#pending.push({ notice, ...(onDelivered ? { onDelivered } : {}) });
+      this.#pending.push({
+        notice,
+        ...(onDelivered ? { onDelivered } : {}),
+        ...(onFailed ? { onFailed } : {}),
+      });
       try {
         this.#flush();
       } catch (error) {
@@ -134,7 +146,11 @@ export class CoalescingNotifier implements Notifier, Lifecycle {
       }
       return;
     }
-    this.#pending.push({ notice, ...(onDelivered ? { onDelivered } : {}) });
+    this.#pending.push({
+      notice,
+      ...(onDelivered ? { onDelivered } : {}),
+      ...(onFailed ? { onFailed } : {}),
+    });
     this.#timer ??= this.#guard.setTimeout(() => {
       this.#timer = undefined;
       this.#flushTimed();
@@ -150,22 +166,27 @@ export class CoalescingNotifier implements Notifier, Lifecycle {
     if (this.#pending.length === 0) return;
     const queued = this.#pending;
     const merged = mergeNotices(queued.map((q) => q.notice));
-    const receipts = queued.flatMap((q) => (q.onDelivered ? [q.onDelivered] : []));
     // A receipt may fire inside `inner.deliver` and re-enter `deliver`, so drop only what was sent.
-    let delivered = false;
-    this.#deps.inner.deliver(merged, () => {
-      if (delivered) return;
-      delivered = true;
-      for (const receipt of receipts) {
+    // Exactly one of receipt and failure is forwarded, once.
+    let settled = false;
+    const forward = (what: string, call: (q: Queued) => void) => {
+      if (settled) return;
+      settled = true;
+      for (const q of queued) {
         try {
-          receipt();
+          call(q);
         } catch (error) {
-          this.#deps.logger.error("coalescing notifier: a delivery receipt handler threw", {
+          this.#deps.logger.error(`coalescing notifier: a delivery ${what} handler threw`, {
             error: errorText(error),
           });
         }
       }
-    });
+    };
+    this.#deps.inner.deliver(
+      merged,
+      () => forward("receipt", (q) => q.onDelivered?.()),
+      (error) => forward("failure", (q) => q.onFailed?.(error)),
+    );
     this.#pending = this.#pending.slice(queued.length);
     this.#attempts = 0;
   }

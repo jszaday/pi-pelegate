@@ -7,10 +7,15 @@
 //   i.e. once pi has the message, not when `deliver` returns: a notice held for a dialog or a
 //   coalescing window is still only in memory then. A crash, or a notifier that is shut down
 //   while holding it, leaves the record unprocessed and it is delivered again after a restart.
-//   A notifier passed here must call the receipt, or its records are never marked. A throw leaves it unprocessed,
-//   holds every later record of that mailbox (sequence order is kept), and retries on the next
-//   mailbox change or after `mailbox.deliveryRetryMs`, up to `mailbox.deliveryMaxAttempts` timed
-//   retries; then the owner is alerted and only a change or a restart retries again.
+//   A notifier passed here must call the receipt or the failure callback, or its records are never
+//   marked. A throw from `deliver`, or a failure the notifier reports afterwards (`onFailed`: pi
+//   accepted the call and later rejected the message), leaves the record unprocessed, holds every
+//   later record of that mailbox (sequence order is kept), and retries on the next mailbox change
+//   or after `mailbox.deliveryRetryMs`, up to `mailbox.deliveryMaxAttempts` timed retries; then the
+//   owner is alerted and only a change or a restart retries again. Both failure paths share one
+//   attempt count per record, which a receipt clears. A reported failure keeps the record's queue
+//   entry, marked failed (not counted processed), and rewinds the cursor to just before it, so the
+//   next pass delivers it again in its place; later records already received wait behind it.
 // - The cursor (highest sequence number fully handled per mailbox) is in memory only. After a
 //   restart the whole mailbox is listed again and the persisted processed ids drop what was
 //   delivered, so records written while the owner was down are delivered once (FM-02).
@@ -80,7 +85,10 @@ const errorText = (error: unknown): string =>
 /** A delivered record; `received` once the notifier gave its receipt. */
 interface Pending {
   id: string;
+  seq: number;
   received: boolean;
+  /** The notifier reported a failure after accepting the call; the record is delivered again. */
+  failed: boolean;
 }
 
 /** One started run of the watcher; a restart builds a new one, so stale callbacks stay dead. */
@@ -287,7 +295,8 @@ export class OwnerWatcher implements Lifecycle {
         .filter((r) => store.isProcessed(mailbox, "owner", r.record.id))
         .map((r) => r.record.id),
     );
-    for (const pending of run.queues.get(mailbox) ?? []) processed.add(pending.id);
+    for (const pending of run.queues.get(mailbox) ?? [])
+      if (!pending.failed) processed.add(pending.id);
     const plan = planDelivery(
       records,
       "owner",
@@ -302,7 +311,7 @@ export class OwnerWatcher implements Lifecycle {
       if (run.guard.disposed) return;
       const record = stored.record;
       if (record.kind === "ask" && this.#askIsStale(record, records, replies())) {
-        this.#enqueue(run, mailbox, record.id, true);
+        this.#enqueue(run, mailbox, record.id, stored.seq, true);
         this.#flushMarks(run, mailbox);
         run.cursor.set(mailbox, stored.seq);
         continue;
@@ -325,58 +334,102 @@ export class OwnerWatcher implements Lifecycle {
         );
         return;
       }
-      const pending = this.#enqueue(run, mailbox, record.id, false);
-      if (
-        !this.#deliver(run, notice, record.id, () => {
+      // A failed entry keeps its place in the queue, so its redelivery is marked in order.
+      const retried = run.queues.get(mailbox)?.find((p) => p.id === record.id && p.failed);
+      const pending = retried ?? this.#enqueue(run, mailbox, record.id, stored.seq, false);
+      pending.failed = false;
+      let settled = false;
+      const failed = (error: unknown): void => {
+        if (settled || run.guard.disposed) return;
+        settled = true;
+        this.#failDelivery(run, mailbox, pending, notice, error);
+      };
+      const accepted = this.#deliver(
+        run,
+        notice,
+        record.id,
+        () => {
+          if (settled) return;
+          settled = true;
+          run.attempts.delete(record.id);
           pending.received = true;
           this.#flushMarks(run, mailbox);
-        })
-      ) {
-        // Rejected: not delivered, so it is not waiting for a receipt either (it is the queue's tail).
-        const queue = run.queues.get(mailbox);
-        queue?.splice(queue.indexOf(pending), 1);
+        },
+        failed,
+      );
+      if (!accepted) {
+        // Rejected: not delivered, so it is not waiting for a receipt either. A new entry is the
+        // queue's tail and goes; a failed one keeps its place for the retry.
+        if (retried) pending.failed = true;
+        else {
+          const queue = run.queues.get(mailbox);
+          queue?.splice(queue.indexOf(pending), 1);
+        }
         return;
       }
-      run.attempts.delete(record.id);
+      // The failure callback already ran inside deliver: the cursor was rewound, keep it there.
+      if (pending.failed) return;
       run.cursor.set(mailbox, stored.seq);
     }
     run.cursor.set(mailbox, highest);
   }
 
   /** Returns false when the notifier threw; a retry is scheduled (bounded). */
-  #deliver(run: Run, notice: OwnerNotice, id: string, onDelivered: () => void): boolean {
-    const { notifier, logger, settings } = this.#deps;
+  #deliver(
+    run: Run,
+    notice: OwnerNotice,
+    id: string,
+    onDelivered: () => void,
+    onFailed: (error: unknown) => void,
+  ): boolean {
     try {
-      notifier.deliver(notice, onDelivered);
+      this.#deps.notifier.deliver(notice, onDelivered, onFailed);
       return true;
     } catch (error) {
-      const attempts = (run.attempts.get(id) ?? 0) + 1;
-      run.attempts.set(id, attempts);
-      logger.warn("owner watcher: notifier rejected a notice", {
-        id,
-        attempts,
-        error: errorText(error),
-      });
-      const { deliveryMaxAttempts, deliveryRetryMs } = settings.mailbox;
-      if (attempts < deliveryMaxAttempts) {
-        if (!run.retry) {
-          run.retry = run.guard.setTimeout(() => {
-            run.retry = undefined;
-            this.#sync(run);
-          }, deliveryRetryMs);
-        }
-      } else if (attempts === deliveryMaxAttempts) {
-        notifier.alert(
-          `pelegate could not deliver a ${notice.kind} notice from agent "${notice.from ?? "?"}" after ${attempts} tries: ${errorText(error)} It stays queued; it is tried again on the next mailbox change or when pi restarts, and list_agents shows the agent's state meanwhile.`,
-          "error",
-        );
-      }
+      this.#noteFailure(run, notice, id, error);
       return false;
     }
   }
 
-  #enqueue(run: Run, mailbox: MailboxId, id: string, received: boolean): Pending {
-    const pending: Pending = { id, received };
+  /**
+   * The notifier accepted the call and later rejected the message: keep the record's queue entry,
+   * but no longer count it processed, rewind the cursor so the next pass lists it again, and retry.
+   */
+  #failDelivery(
+    run: Run,
+    mailbox: MailboxId,
+    pending: Pending,
+    notice: OwnerNotice,
+    error: unknown,
+  ): void {
+    pending.failed = true;
+    pending.received = false;
+    run.cursor.set(mailbox, Math.min(run.cursor.get(mailbox) ?? 0, pending.seq - 1));
+    this.#noteFailure(run, notice, pending.id, error);
+  }
+
+  /** Counts one failed attempt of a record; schedules the bounded retry or alerts when spent. */
+  #noteFailure(run: Run, notice: OwnerNotice, id: string, error: unknown): void {
+    const { notifier, logger, settings } = this.#deps;
+    const attempts = (run.attempts.get(id) ?? 0) + 1;
+    run.attempts.set(id, attempts);
+    logger.warn("owner watcher: notifier rejected a notice", {
+      id,
+      attempts,
+      error: errorText(error),
+    });
+    const { deliveryMaxAttempts } = settings.mailbox;
+    if (attempts < deliveryMaxAttempts) this.#scheduleRetry(run);
+    else if (attempts === deliveryMaxAttempts) {
+      notifier.alert(
+        `pelegate could not deliver a ${notice.kind} notice from agent "${notice.from ?? "?"}" after ${attempts} tries: ${errorText(error)} It stays queued; it is tried again on the next mailbox change or when pi restarts, and list_agents shows the agent's state meanwhile.`,
+        "error",
+      );
+    }
+  }
+
+  #enqueue(run: Run, mailbox: MailboxId, id: string, seq: number, received: boolean): Pending {
+    const pending: Pending = { id, seq, received, failed: false };
     const queue = run.queues.get(mailbox);
     if (queue) queue.push(pending);
     else run.queues.set(mailbox, [pending]);

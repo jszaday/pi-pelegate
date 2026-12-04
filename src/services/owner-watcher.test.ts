@@ -309,6 +309,11 @@ test("FM-07: a record over its size limit is reported the same way", async (t) =
   assert.equal(tight.notifier.alerts.length, 1);
   assert.match(tight.notifier.alerts[0]!.text, /000000000001-result-/);
   assert.match(tight.notifier.alerts[0]!.text, /over its limit/);
+  assert.match(tight.notifier.alerts[0]!.text, /quarantined permanently/);
+  assert.match(
+    tight.notifier.alerts[0]!.text,
+    /raise mailbox\.protocolLimitBytes and move the file back from rejected\//,
+  );
 });
 
 test("a kind with owner delivery but no formatter is reported, never dropped silently", async (t) => {
@@ -697,4 +702,79 @@ test("receipt: a rejected notice leaves no pending entry and holds no lock", asy
   w.notifier.failDeliveryWith = undefined;
   w.clock.advance(w.settings.mailbox.deliveryRetryMs);
   assert.equal(w.notifier.delivered.length, 1, "retried and delivered");
+});
+
+test("receipt: a notice pi rejects after accepting the call is delivered again, in order, and the mailbox is marked", async (t) => {
+  const w = world(t);
+  const agent = addAgent(w, "worker");
+  const first = writeResult(w, agent, {
+    text: "first",
+    requestId: w.ids.uuid(),
+  });
+  const second = writeOwnerMessage(w, agent, { text: "second note" });
+  const held = new Set<string>();
+  const claimDelivery = (mailbox: string) => {
+    if (held.has(mailbox)) return undefined;
+    held.add(mailbox);
+    return () => void held.delete(mailbox);
+  };
+  w.notifier.holdReceipts = true;
+  const watcher = new OwnerWatcher({
+    ...w.deps,
+    store: w.store,
+    notifier: w.notifier,
+    claimDelivery,
+  });
+  await watcher.start();
+  t.after(() => watcher.stop());
+  assert.equal(w.notifier.delivered.length, 2);
+  // The second is received, then the first is rejected: the second waits behind it.
+  w.notifier.heldReceipts[1]!();
+  w.notifier.heldFailures[0]!(new Error("pi rejected it late"));
+  w.notifier.heldReceipts.splice(0);
+  w.notifier.heldFailures.splice(0);
+  assert.equal(processed(w, agent.mailbox, first), false);
+  assert.equal(processed(w, agent.mailbox, second), false, "not marked before the earlier record");
+  assert.deepEqual([...held], [agent.mailbox], "the lock is kept while the record waits");
+  w.notifier.holdReceipts = false;
+  w.clock.advance(w.settings.mailbox.deliveryRetryMs);
+  assert.deepEqual(
+    w.notifier.delivered.map((n) => n.kind),
+    ["result", "ownerMessage", "result"],
+    "only the rejected record is delivered again",
+  );
+  assert.equal(processed(w, agent.mailbox, first), true);
+  assert.equal(processed(w, agent.mailbox, second), true);
+  assert.equal(held.size, 0, "the lock is released once the queue is empty");
+});
+
+test("receipt: a notice pi keeps rejecting after accepting it alerts once when the attempts are spent", async (t) => {
+  const w = world(t, { mailbox: { deliveryMaxAttempts: 2 } });
+  const agent = addAgent(w, "worker");
+  const stored = writeResult(w, agent);
+  w.notifier.holdReceipts = true;
+  await started(t, w);
+  for (let i = 0; i < 5; i++) {
+    w.notifier.failHeld(new Error("pi rejected it late"));
+    w.clock.advance(w.settings.mailbox.deliveryRetryMs);
+  }
+  const alerts = w.notifier.alerts.filter((a) => /could not deliver/.test(a.text));
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0]!.text, /pi rejected it late/);
+  assert.equal(processed(w, agent.mailbox, stored), false);
+  assert.equal(w.notifier.delivered.length, 2, "two attempts, then no timed retry");
+});
+
+test("receipt: a failure callback after the receipt, or twice, is ignored (negative control)", async (t) => {
+  const w = world(t);
+  const agent = addAgent(w, "worker");
+  const stored = writeResult(w, agent);
+  w.notifier.holdReceipts = true;
+  await started(t, w);
+  const failed = w.notifier.heldFailures[0]!;
+  w.notifier.releaseReceipts();
+  failed(new Error("too late"));
+  assert.equal(processed(w, agent.mailbox, stored), true);
+  w.clock.advance(w.settings.mailbox.deliveryRetryMs);
+  assert.equal(w.notifier.delivered.length, 1, "not delivered again");
 });

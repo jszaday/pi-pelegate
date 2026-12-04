@@ -163,12 +163,17 @@ export interface Notifier {
    *
    * `onDelivered` is the delivery receipt: called at most once, only after pi has accepted the
    * message, which may be before `deliver` returns or much later (a notice held for an open dialog
-   * or a coalescing window). It is never called for a notice that is dropped, rejected or still
-   * held when the notifier shuts down. A caller that must not lose the notice (the owner watcher
-   * marking a mailbox record processed) waits for it; an implementer that has no later stage may
-   * call it before returning, and callers that pass no receipt are unaffected.
+   * or a coalescing window). It is never called for a notice that is dropped or still held when the
+   * notifier shuts down. A caller that must not lose the notice (the owner watcher marking a
+   * mailbox record processed) waits for it; an implementer that has no later stage may call it
+   * before returning, and callers that pass no receipt are unaffected.
+   *
+   * `onFailed` reports a rejection that comes after `deliver` returned (pi accepted the call and
+   * later rejected the message, or a held notice was rejected when released). Exactly one of
+   * `onDelivered` and `onFailed` is called per notice, at most once; a throw from `deliver` itself
+   * is a failure that calls neither. A caller that waits for the receipt uses it to retry.
    */
-  deliver(notice: OwnerNotice, onDelivered?: () => void): void;
+  deliver(notice: OwnerNotice, onDelivered?: () => void, onFailed?: (error: unknown) => void): void;
   /** A user-visible toast that is not part of the conversation (settings issues, failed cleanup). */
   alert(text: string, level: "info" | "warning" | "error"): void;
 }

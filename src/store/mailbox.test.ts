@@ -312,6 +312,30 @@ test("a corrupt record file fails list naming the file; deleting it unblocks the
   assert.deepEqual(ws.store.list(box(), ["request"]), []);
 });
 
+test("an unreadable record's error keeps cause and action as fields and its message unchanged", () => {
+  ws.store.append(box(), "request", request(1));
+  writeFileSync(toChild(1), "{broken");
+  let caught: unknown;
+  try {
+    ws.store.list(box(), ["request"]);
+  } catch (error) {
+    caught = error;
+  }
+  assert.ok(caught instanceof MailboxError);
+  assert.match(caught.reason ?? "", /not valid JSON/);
+  assert.doesNotMatch(caught.reason ?? "", /stop_agent/);
+  assert.equal(caught.action, "remove the mailbox with stop_agent");
+  assert.equal(caught.message, `${caught.reason}; ${caught.action}`);
+  // A write-side error built from one sentence has neither field (negative control).
+  try {
+    ws.store.append(box(), "request", { version: 1 } as never);
+  } catch (error) {
+    assert.ok(error instanceof MailboxError);
+    assert.equal(error.reason, undefined);
+    assert.equal(error.action, undefined);
+  }
+});
+
 // -- quarantine: list with onInvalid --------------------------------------------------------
 
 const toChild = (n: number) => join(box(), "to-child", `00000000000${n}-request-${uuid(n)}.json`);
@@ -369,6 +393,16 @@ test("list quarantines a schema-invalid and an over-limit record the same way", 
     );
     assert.match(rejected[0]!.cause, /schema/);
     assert.match(rejected[1]!.cause, /limit/);
+    assert.match(rejected[1]!.cause, /quarantined permanently/);
+    assert.match(
+      rejected[1]!.cause,
+      /raise mailbox\.protocolLimitBytes and move the file back from rejected\//,
+    );
+    assert.doesNotMatch(
+      rejected[0]!.cause,
+      /stop_agent|permanently/,
+      "only a too-large record says so",
+    );
     assert.deepEqual(readdirSync(join(mb, "rejected")).length, 2);
   } finally {
     tight.cleanup();
