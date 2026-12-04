@@ -111,7 +111,7 @@ export interface MailboxStore {
    * place, so a later record is never delivered while an earlier one stays in the directory. An
    * over-limit record is quarantined permanently, also when it became too large only because a
    * size limit was lowered (it would otherwise block the mailbox forever); the report says to raise
-   * the limit and move the file back from `rejected/`. If the rename itself fails, `onInvalid` is not called and `list` throws.
+   * the limit, move the file back from `rejected/` and restart pi (the watcher keeps its position in memory). If the rename itself fails, `onInvalid` is not called and `list` throws.
    */
   list<K extends KindName>(
     mailbox: MailboxId,
