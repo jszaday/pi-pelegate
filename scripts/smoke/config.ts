@@ -8,6 +8,12 @@ export const SMOKE = {
   labels: ["root", "relay-1", "relay-2", "poet"] as const,
   /** Definition the scripted owner and relays delegate to (written into the temp agent dir). */
   definition: "smoke-relay",
+  /**
+   * False (the real run): the root reports as soon as the haiku arrives and calls no stop_agent;
+   * every child terminal must close by itself (delegation.closeOnResult). True: the root stops its
+   * child explicitly first (the stop_agent path, covered by test/smoke/script.test.ts).
+   */
+  rootStops: false,
   provider: "smoke-faux",
   model: "scripted",
   sessionPrefix: "pelegate-smoke-",
@@ -27,8 +33,12 @@ export const SMOKE = {
     rootReadyMs: 30_000,
     /** Prompt sent until the root's final report is in its session file. */
     scenarioMs: 120_000,
-    /** stop_agent finished until no pelegate terminal is live. */
-    stopSettleMs: 30_000,
+    /**
+     * Slack on top of the settings' own bound (closeOnResultDelayMs + stopGraceMs +
+     * stopVerifyTimeoutMs) for the last child terminal to go after the final report: hc and
+     * polling latency.
+     */
+    closeSlackMs: 5_000,
     /** Processes gone after `hc server stop` (then SIGKILL by pid, then this again). */
     reapMs: 10_000,
     pollMs: 250,

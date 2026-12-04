@@ -442,8 +442,19 @@ export async function runSmoke(
       `isolation ok: ${environs.size} process environments checked; PELEGATE_DEPTH ${depthsSeen.join(" ")}`,
     );
 
-    // 8. After the root's stop_agent, no pelegate terminal stays live, and stop removed them.
-    const stopBy = Date.now() + SMOKE.timeouts.stopSettleMs;
+    // 8. Close on result: with no stop_agent call, every child terminal ends and is removed by
+    // itself within the settings' bound once the root has the haiku.
+    const stopCalls = rootSession.entries.filter((entry) =>
+      JSON.stringify(entry.message?.content ?? "").includes('"name":"stop_agent"'),
+    );
+    check(
+      SMOKE.rootStops || stopCalls.length === 0,
+      `the root called stop_agent ${stopCalls.length} times; this run relies on close on result`,
+    );
+    const { closeOnResultDelayMs, stopGraceMs, stopVerifyTimeoutMs } = DEFAULTS.delegation;
+    const boundMs =
+      closeOnResultDelayMs + stopGraceMs + stopVerifyTimeoutMs + SMOKE.timeouts.closeSlackMs;
+    const stopBy = Date.now() + boundMs;
     for (;;) {
       const left = (await hc.list(true))
         .map((t) => seen.get(t.address) ?? t)
@@ -451,12 +462,14 @@ export async function runSmoke(
       if (!left.length) break;
       check(
         Date.now() < stopBy,
-        `pelegate terminals not removed ${SMOKE.timeouts.stopSettleMs} ms after the final report: ${left.map((t) => `${t.address}:${t.state}`).join(", ")}`,
+        `child terminals not closed ${boundMs} ms after the final report (closeOnResultDelayMs + stopGraceMs + stopVerifyTimeoutMs + slack): ${left.map((t) => `${t.address}:${t.labels?.["pelegate.label"]}:${t.state}`).join(", ")}`,
       );
       await sleep(SMOKE.timeouts.pollMs);
     }
     mark("childrenStopped");
-    log("stop ok: no pelegate terminal left in the isolated core (live or finished)");
+    log(
+      `close ok: all ${SMOKE.labels.length - 1} child terminals closed by themselves, no stop_agent call`,
+    );
   } catch (error) {
     failure = error;
     log(`FAILED: ${error instanceof Error ? error.message : String(error)}`);

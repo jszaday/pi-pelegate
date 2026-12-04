@@ -49,20 +49,33 @@ test("a relay waits after delegating, then passes the haiku up verbatim", () => 
   assert.deepEqual(decide(2, "r", history), [{ type: "text", text: poem }]);
 });
 
-test("the root reports the haiku, stops its child, then gives the final report", () => {
+test("by default the root gives its final report at once and calls no stop_agent", () => {
+  assert.equal(SMOKE.rootStops, false, "the real run relies on close on result");
   const poem = haiku("poet-run-1");
   const history = [user("go"), toolResult("delegate_agent"), user(envelope(poem))];
   const blocks = decide(0, "root", history);
+  assert.equal(blocks.length, 1);
+  assert.ok(!blocks.some((b) => b.type === "toolCall"), "no stop_agent");
+  const text = blocks[0]!.type === "text" ? blocks[0]!.text : "";
+  assert.ok(text.startsWith(FINAL_PREFIX), text);
+  assert.equal(extractHaiku(text), poem);
+});
+
+test("with rootStops the root reports the haiku, stops its child, then gives the final report", () => {
+  const poem = haiku("poet-run-1");
+  const history = [user("go"), toolResult("delegate_agent"), user(envelope(poem))];
+  const blocks = decide(0, "root", history, true);
   assert.deepEqual(blocks.at(-1), {
     type: "toolCall",
     name: "stop_agent",
     arguments: { agent: "relay-1" },
   });
-  const final = decide(0, "root", [
-    ...history,
-    { role: "assistant", content: blocks },
-    toolResult("stop_agent"),
-  ]);
+  const final = decide(
+    0,
+    "root",
+    [...history, { role: "assistant", content: blocks }, toolResult("stop_agent")],
+    true,
+  );
   assert.equal(final.length, 1);
   const text = final[0]!.type === "text" ? final[0]!.text : "";
   assert.ok(text.startsWith(FINAL_PREFIX), text);

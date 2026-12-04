@@ -10,8 +10,9 @@
 // Turn rules, decided from the last message only, so any unexpected wake-up gets a harmless reply:
 // - last is the tool result of delegate_agent: say we are waiting (the turn ends; the child root
 //   defers this agent's result while its own child is open).
-// - last carries a haiku block: a relay passes it up verbatim; the root reports it and calls
-//   stop_agent on its child.
+// - last carries a haiku block: a relay passes it up verbatim; the root gives its final report at
+//   once (its child's terminal closes by itself, delegation.closeOnResult), or, with `rootStops`,
+//   reports it and calls stop_agent on its child first.
 // - last is the tool result of stop_agent: the root's final report, with the haiku again.
 // - the first user message (no earlier tool call): below the poet's depth, delegate one level
 //   down; at the poet's depth, write the haiku.
@@ -69,7 +70,12 @@ function taskFor(depth: number): string {
   return `You are at depth ${depth}. ${chain} writes a haiku; return the haiku you get back unchanged.`;
 }
 
-export function decide(depth: number, runId: string, messages: readonly ScriptMessage[]): Block[] {
+export function decide(
+  depth: number,
+  runId: string,
+  messages: readonly ScriptMessage[],
+  rootStops: boolean = SMOKE.rootStops,
+): Block[] {
   const last = messages.at(-1);
   if (!last) return [{ type: "text", text: NOTED }];
   if (last.role === "toolResult" && last.toolName === "delegate_agent")
@@ -84,6 +90,7 @@ export function decide(depth: number, runId: string, messages: readonly ScriptMe
   const poem = last.role === "assistant" ? undefined : extractHaiku(textOf(last));
   if (poem !== undefined) {
     if (depth > 0) return [{ type: "text", text: poem }];
+    if (!rootStops) return [{ type: "text", text: `${FINAL_PREFIX}:\n${poem}` }];
     return [
       { type: "text", text: `The great-grandchild's haiku arrived:\n${poem}` },
       { type: "toolCall", name: "stop_agent", arguments: { agent: SMOKE.labels[1] } },
