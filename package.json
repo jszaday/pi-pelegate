@@ -11,6 +11,7 @@
     "format": "oxfmt",
     "format:check": "oxfmt --check",
     "docs:settings": "node scripts/gen-settings-doc.ts",
+    "hc:schema": "node scripts/refresh-hc-schema.ts",
     "check": "node scripts/check.mjs",
     "validate": "npm run format:check && npm run typecheck && npm run lint -- --deny-warnings && npm run check && npm run test"
   },
