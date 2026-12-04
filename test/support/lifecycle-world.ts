@@ -446,17 +446,20 @@ export class LifecycleWorld {
       logger: w.logger,
       settings: () => w.settings,
     });
+    // Wired as the owner root wires it: close on result goes through the delegation service.
+    const delegation = new Delegation(this.#delegationDeps(w.identity, w.settings, w.store));
     const status = new StatusTrackerService({
       ...w.deps,
       hc: w.hc,
       store: w.store,
       sessions: this.sessions,
       notifier: coalescer,
+      closeFinished: (label, runId, signal) => delegation.closeAfterResult(label, runId, signal),
     });
     const side: OwnerSide = {
       index: this.owners.length,
       coalescer,
-      delegation: new Delegation(this.#delegationDeps(w.identity, w.settings, w.store)),
+      delegation,
       messaging: new MessagingServiceImpl({
         ...w.deps,
         store: w.store,

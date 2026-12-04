@@ -16,6 +16,12 @@
 //   not demonstrably live on: a live `parent` terminal that is not ours means another pi process
 //   still owns it. The owner's liveness cannot be proven otherwise; reopen if orphans are reclaimed
 //   under a live owner.
+// - The orphan sweep (#sweepOrphans, at owner start and on every GC round) is separate from that
+//   TTL rule: a live terminal of this scope whose owner session is exited or being stopped, or has
+//   no mailbox state and no live parent terminal, cannot be told to stop by anyone, so it is
+//   fenced and its subtree reaped at once (shared/reap.ts), and the user is told once. Terminals
+//   owned by the scope's root session are never swept (they outlive the root by design), and
+//   nothing outside this scope's label is touched.
 
 import type { HcBackend, HcTerminal } from "../ports/hc.ts";
 import type { AgentState } from "../ports/records.ts";
@@ -25,8 +31,9 @@ import type { GcReport, Recovery, RecoveryReport, StatusTracker } from "../ports
 import { isAbortError } from "./shared/abort.ts";
 import type { CommonDeps } from "./shared/deps.ts";
 import { isHcError } from "./shared/hc-errors.ts";
-import { LABEL_OWNER, LABEL_RUN } from "./shared/hc-labels.ts";
+import { LABEL_LABEL, LABEL_OWNER, LABEL_RUN } from "./shared/hc-labels.ts";
 import { listOwnedAgents } from "./shared/owned-agents.ts";
+import { readScopeWorld, reapSubtree, targetOf, type ReapTarget } from "./shared/reap.ts";
 import { isTerminated, terminate } from "./shared/terminate.ts";
 import { traced } from "./shared/trace.ts";
 import { type ResumableAgent, recoveryNotice } from "./status-attention.ts";
@@ -171,6 +178,14 @@ export class RecoveryService implements Recovery {
       report.issues.push(
         `hc has ${report.unknownTerminals.length} live terminal${report.unknownTerminals.length === 1 ? "" : "s"} labelled for this session but no mailbox state (${report.unknownTerminals.slice(0, settings.health.attentionMaxListed).join(", ")}); they were left running. Inspect them with \`hc list\` and remove them by hand if they are not yours.`,
       );
+    try {
+      await this.#sweepOrphans(signal);
+    } catch (error) {
+      if (isAbortError(error) || signal?.aborted) throw error;
+      report.issues.push(
+        `The orphan sweep failed (${describe(error)}); orphaned agents may still run. Check hc, then restart pi to retry.`,
+      );
+    }
 
     return this.#finish(report, died, signal);
   }
@@ -270,6 +285,14 @@ export class RecoveryService implements Recovery {
       );
     }
 
+    try {
+      report.reclaimedOrphans.push(...(await this.#sweepOrphans(signal)));
+    } catch (error) {
+      if (isAbortError(error) || signal?.aborted) throw error;
+      report.issues.push(
+        `The orphan sweep failed (${describe(error)}); orphaned agents may still run. Check hc and run again.`,
+      );
+    }
     try {
       await this.#reclaimOrphans(report, signal);
     } catch (error) {
@@ -405,6 +428,73 @@ export class RecoveryService implements Recovery {
         );
       }
     }
+  }
+
+  /**
+   * Fences and reaps every orphaned subtree of this scope (see the header) and tells the user once.
+   * Returns the labels of the agents it closed.
+   */
+  async #sweepOrphans(signal?: AbortSignal): Promise<string[]> {
+    const { hc, store, clock, logger, settings, identity, notifier } = this.#d;
+    const sig = signal ?? new AbortController().signal;
+    const deps = { hc, store, clock, logger, settings, scopeId: identity.scopeId };
+    const world = await readScopeWorld(deps, sig);
+    const live = world.terminals.filter((t) => t.state === "live");
+    const liveRuns = new Set(
+      live.flatMap((t) => (t.labels[LABEL_RUN] ? [t.labels[LABEL_RUN]] : [])),
+    );
+    const bySession = new Map<string, MailboxEntry[]>();
+    for (const entry of world.scope) {
+      const list = bySession.get(entry.state.piSessionId) ?? [];
+      list.push(entry);
+      bySession.set(entry.state.piSessionId, list);
+    }
+    const ownerGone = async (owner: string, term: HcTerminal): Promise<boolean> => {
+      // The scope's root session owns its children for good (they outlive it, design 2.5).
+      if (owner === identity.scopeId) return false;
+      const runs = bySession.get(owner);
+      if (runs === undefined || runs.length === 0) {
+        if (term.parent === null || term.parent === undefined) return true;
+        const parent = await hc.get(term.parent, sig);
+        return parent === undefined || parent.state !== "live";
+      }
+      // A resumed session has several runs: the one still running, else the latest, decides.
+      const current =
+        runs.find((r) => liveRuns.has(r.state.runId)) ??
+        [...runs].sort((a, b) => b.state.updatedAt - a.state.updatedAt)[0]!;
+      if (liveRuns.has(current.state.runId) && current.state.stoppingAt === undefined) return false;
+      return current.state.lifecycle === "exited" || current.state.stoppingAt !== undefined;
+    };
+    const orphans: ReapTarget[] = [];
+    for (const term of live) {
+      const run = term.labels[LABEL_RUN];
+      const owner = term.labels[LABEL_OWNER];
+      if (run === undefined || owner === undefined) continue;
+      if (!(await ownerGone(owner, term))) continue;
+      const entry = world.scope.find((e) => e.state.runId === run);
+      orphans.push(
+        entry
+          ? targetOf(world, entry)
+          : { label: term.labels[LABEL_LABEL] ?? term.address, runId: run, terminal: term },
+      );
+    }
+    if (orphans.length === 0) return [];
+    // Reap from the top orphans only: an orphan under another orphan is in that one's subtree.
+    const orphanSessions = new Set(orphans.flatMap((o) => (o.state ? [o.state.piSessionId] : [])));
+    const roots = orphans.filter(
+      (o) => !orphanSessions.has(o.terminal?.labels[LABEL_OWNER] ?? o.state?.ownerSessionId ?? ""),
+    );
+    const out = await reapSubtree(deps, world, roots, { keepSettled: true, signal: sig });
+    for (const warning of out.warnings) logger.warn(warning);
+    if (out.stopped.length > 0) {
+      const text = `pelegate closed ${out.stopped.length} orphaned agent${out.stopped.length === 1 ? "" : "s"}: ${out.stopped.join(", ")}. Their owner had exited or was being stopped, so nothing could stop them; their sessions are kept for resume_agent.`;
+      try {
+        notifier.alert(text, "warning");
+      } catch (error) {
+        logger.warn("orphan sweep alert failed", { error: describe(error) });
+      }
+    }
+    return out.stopped;
   }
 
   /**

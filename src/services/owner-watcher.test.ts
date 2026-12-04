@@ -6,6 +6,7 @@ import { KINDS } from "../kinds/registry.ts";
 import type { AgentState } from "../ports/records.ts";
 import { ENVELOPE_NOTICE } from "./shared/envelope.ts";
 import {
+  childIdentity,
   OWNER_SESSION_ID,
   ownerIdentity,
   serviceWorld,
@@ -18,7 +19,7 @@ import {
   writeOwnerMessage,
   writeResult,
 } from "../../test/support/messaging-world.ts";
-import { settingsWith, uuid } from "../../test/support/store-fixtures.ts";
+import { agentState, settingsWith, uuid } from "../../test/support/store-fixtures.ts";
 import { OwnerWatcher } from "./owner-watcher.ts";
 
 function build(w: ServiceWorld, kinds = KINDS) {
@@ -485,4 +486,37 @@ test("one mailbox with a corrupt processed file does not stop the others; the ow
   pollWatchers(w);
   pollWatchers(w);
   assert.equal(w.notifier.alerts.length, 1, "reported once, not every pass");
+});
+
+test("a fenced agent's watcher holds its children's records: the stop does not wake it", async (t) => {
+  const w = world(t);
+  // This process is itself a child (owner session OWNER_SESSION_ID) whose owner is stopping it.
+  const self = w.store.locate(w.identity.scopeId, "self");
+  w.store.claim(self)();
+  const selfRun = uuid(777);
+  const fenced = agentState({
+    label: "self",
+    scopeId: w.identity.scopeId,
+    ownerSessionId: "grand-owner",
+    piSessionId: OWNER_SESSION_ID,
+    runId: selfRun,
+    stoppingAt: w.clock.now(),
+  });
+  w.store.writeState(self, fenced);
+  w.identity = childIdentity(
+    { sessionId: OWNER_SESSION_ID, scopeId: w.identity.scopeId, agentDir: w.identity.agentDir },
+    { mailbox: self, runId: selfRun, label: "self" },
+  );
+  w.deps.identity = w.identity;
+  const agent = addAgent(w, "kid");
+  const stored = writeResult(w, agent, { text: "kid exited" });
+  await started(t, w);
+  pollWatchers(w);
+  assert.deepEqual(w.notifier.delivered, [], "held while fenced");
+  assert.equal(w.store.isProcessed(agent.mailbox, "owner", stored.record.id), false);
+  // Negative control: without the fence the same record is delivered.
+  const { stoppingAt: _gone, ...unfenced } = fenced;
+  w.store.writeState(self, unfenced);
+  pollWatchers(w);
+  assert.equal(w.notifier.delivered.length, 1);
 });

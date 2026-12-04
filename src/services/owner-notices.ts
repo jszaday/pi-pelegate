@@ -100,13 +100,15 @@ export class CoalescingNotifier implements Notifier, Lifecycle {
   }
 
   /**
-   * Notices accepted but not yet handed to the wrapped notifier (waiting for the window, or for a
-   * retry after it threw). The owner watcher marks a record processed as soon as this notifier
-   * accepts it, so "processed" alone does not mean the session has seen it; a delegating child
-   * defers its settle while this is non-zero.
+   * Waking notices accepted but not yet handed to the wrapped notifier (waiting for the window, or
+   * for a retry after it threw). The owner watcher marks a record processed as soon as this
+   * notifier accepts it, so "processed" alone does not mean the session has seen it; a delegating
+   * child defers its settle while this is non-zero, because the notice's turn brings the next
+   * settle. A notice with `wake: false` starts no turn, so it is not counted: deferring on it would
+   * park the settle for good.
    */
   pending(): number {
-    return this.#pending.length;
+    return this.#pending.filter((n) => n.wake !== false).length;
   }
 
   deliver(notice: OwnerNotice): void {

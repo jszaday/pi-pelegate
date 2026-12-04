@@ -71,9 +71,59 @@ export function mergeLifecycle(lifecycle: AgentLifecycle, liveness: Liveness): A
     : lifecycle;
 }
 
+const FINISHED: readonly AgentLifecycle[] = ["settled", "exited"];
+
+/**
+ * When the agent finished, or undefined while it is not finished. Finished means the assignment is
+ * over and the owner has seen its end: the mailbox lifecycle is settled or exited, nothing is
+ * active, asked, unacknowledged or failing to write, and the owner acknowledged (marked processed)
+ * the result. The time is the state's last update. Terminal liveness does not matter, and neither
+ * do the agent's own children: a settled agent's assignment is over, and closing it reaps any
+ * descendant still live (structured concurrency).
+ */
+export function finishedAt(mailbox: MailboxFacts): number | undefined {
+  const { state } = mailbox;
+  if (!FINISHED.includes(state.lifecycle)) return undefined;
+  if (state.activeRequestId !== undefined || state.pendingAskId !== undefined) return undefined;
+  if (mailbox.completionPending || mailbox.unacknowledged !== undefined) return undefined;
+  if (state.resultError !== undefined) return undefined;
+  return state.updatedAt;
+}
+
+export type FinishedRowSettings = Pick<
+  Settings["ui"],
+  "showFinishedAgents" | "finishedRowLingerMs"
+>;
+
+/** A finished agent is left out of the widget and list_agents once its linger time has passed. */
+export function hidesFinished(
+  status: Pick<AgentStatus, "finishedAt">,
+  now: number,
+  settings: FinishedRowSettings,
+): boolean {
+  return (
+    !settings.showFinishedAgents &&
+    status.finishedAt !== undefined &&
+    now - status.finishedAt >= settings.finishedRowLingerMs
+  );
+}
+
+/**
+ * The owner may close this agent's terminal on result: it is finished (above) and hc still holds
+ * its terminal. A child waiting on its own children is never finished, because it keeps its active
+ * request until they settle (the settle barrier).
+ */
+export function closableOnSettle(status: Pick<AgentStatus, "finishedAt" | "liveness">): boolean {
+  return (
+    status.finishedAt !== undefined &&
+    (status.liveness === "live" || status.liveness === "finished")
+  );
+}
+
 export function mergeStatus(mailbox: MailboxFacts, hc: HcFacts): AgentStatus {
   const { state } = mailbox;
   const terminalId = hc.terminalId ?? state.terminalId;
+  const finished = finishedAt(mailbox);
   return {
     label: state.label,
     runId: state.runId,
@@ -90,6 +140,7 @@ export function mergeStatus(mailbox: MailboxFacts, hc: HcFacts): AgentStatus {
     ...(state.lastActivityAt !== undefined ? { lastActivityAt: state.lastActivityAt } : {}),
     ...(mailbox.parentLabel !== undefined ? { parentLabel: mailbox.parentLabel } : {}),
     depth: state.depth,
+    ...(finished !== undefined ? { finishedAt: finished } : {}),
   };
 }
 
@@ -116,6 +167,16 @@ export function controlState(input: {
 export function presentationState(status: AgentStatus, mailbox: MailboxFacts): PresentationState {
   const resultError = mailbox.state.resultError !== undefined;
   if (mailbox.completionPending || resultError) return "settling";
+  // The assignment is over and delivered: done, whether or not the terminal is still open (an
+  // idle settled child is not "settling", and a closed one is not "lost"). A live terminal that
+  // reports working is not done yet.
+  if (
+    FINISHED.includes(mailbox.state.lifecycle) &&
+    status.activeRequestId === undefined &&
+    mailbox.unacknowledged === undefined &&
+    !(status.liveness === "live" && normalizeActivity(status.activity) === "working")
+  )
+    return "done";
   if (status.liveness === "finished" || status.liveness === "removed") return "lost";
   if (status.lifecycle === "starting") return "starting";
   if (status.liveness === "unknown") return "unknown";

@@ -196,6 +196,14 @@ test("pending counts notices accepted but not yet handed on, through a failed fl
   assert.equal(notifier.pending(), 0, "handed on: nothing pending");
 });
 
+test("pending counts only notices that will start a turn", (t) => {
+  const { notifier } = build(t);
+  notifier.deliver(notice({ content: "summary", wake: false }));
+  assert.equal(notifier.pending(), 0, "a non-waking notice would never bring the next settle");
+  notifier.deliver(notice({ content: "result" }));
+  assert.equal(notifier.pending(), 1);
+});
+
 test("stop drops what it could not flush: pending is 0, and the loss is logged and alerted", async (t) => {
   const { w, notifier } = build(t);
   w.notifier.failDeliveryWith = new Error("pi is gone");

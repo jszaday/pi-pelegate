@@ -507,8 +507,9 @@ export function renderBreadcrumb(
   const visible = segments
     .map((segment) => ({ ...segment, text: sanitizeText(segment.text) }))
     .filter((segment) => segment.text);
-  const current = visible.at(-1) ?? { text: "?" };
-  if (width <= visibleWidth(marker)) return truncateToWidth(marker, width, "");
+  const current = visible.at(-1);
+  if (current === undefined || width <= visibleWidth(marker))
+    return truncateToWidth(marker, width, "");
   const prefix = `${marker}${themed(theme, "muted", " ")}`;
   const available = width - visibleWidth(prefix);
   if (available <= 0) return marker;

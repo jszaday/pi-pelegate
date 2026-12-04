@@ -229,7 +229,7 @@ export interface AgentState {
     failedAt: number;
   };
   /**
-   * The stop fence: set by the owner (stop_agent or close on settle) on every member of the
+   * The stop fence: set by the owner (stop_agent or close on result) on every member of the
    * subtree it is stopping, before anything is killed. An agent whose own state carries it starts
    * no agents and gets no notices about its children. A launch writes a fresh state without it.
    */

@@ -1,4 +1,4 @@
-import { cols, count, ms, rows, section } from "../fields.ts";
+import { bool, cols, count, ms, rows, section } from "../fields.ts";
 
 /** Herdsman's fixed row-cap layout for the status widgets; not user-tunable, so not schema keys. */
 export const UI_LAYOUT = {
@@ -26,6 +26,19 @@ export const uiSection = section({
     minimum: 100,
     maximum: 60000,
     description: "Smallest interval between status redraws.",
+  }),
+  showFinishedAgents: bool({
+    default: false,
+    description:
+      "Show finished agents (settled or exited, result acknowledged by the owner) in the status widget and list_agents. When false they are hidden after finishedRowLingerMs; list_agents include_finished shows them anyway.",
+    po: true,
+  }),
+  finishedRowLingerMs: ms({
+    default: 0,
+    minimum: 0,
+    maximum: 3600000,
+    description:
+      "Time a finished agent stays in the status widget and list_agents after its last state change, before it is hidden. 0 hides it as soon as its result is acknowledged.",
   }),
   taskMaxChars: count({
     default: 80,

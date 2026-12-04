@@ -238,3 +238,18 @@ test("sanitizer negative control: without it the same strings carry control char
   assert.doesNotMatch(sanitizeText(raw), /[\u0000-\u001f\u007f-\u009f]/u);
   assert.equal(sanitizeText(raw), "lab x");
 });
+
+test("an empty breadcrumb (the owner) renders the activity marker alone, not a '?' segment", () => {
+  const base = { agents: [], stale: false, unavailable: false };
+  const draw = (snapshot: AgentViewSnapshot) =>
+    renderStatusWidget({
+      snapshot,
+      local: "idle",
+      settings: DEFAULTS.ui,
+      now: 0,
+      width: 80,
+    })[0]!;
+  assert.equal(draw({ ...base, breadcrumb: [] }), "○");
+  // Negative control: no breadcrumb at all keeps herdsman's "?" placeholder (fixture parity).
+  assert.equal(draw(base), "○ ?");
+});

@@ -25,15 +25,20 @@ test("delegate, child ready, settle: the owner gets result:<label>#1 exactly onc
   // Nothing more arrives however long the owner keeps watching.
   await world.flush(6);
   assert.equal(world.seen().length, 1);
-  // list_agents, the widget snapshot and the mailbox agree.
+  // The owner consumed the result: the child's terminal closed on its own (close on result), and
+  // list_agents and the widget hide it as finished; include_finished shows it settled.
   const listing = expectOk(await world.owner.inspection.listAgents());
-  assert.equal(listing.agents.length, 1);
-  assert.equal(listing.agents[0]!.lifecycle, "settled");
-  assert.equal(listing.agents[0]!.liveness, "live");
-  const rows = world.owner.status.snapshot().agents;
-  assert.equal(rows.length, 1);
-  assert.equal(rows[0]!.label, "scout");
-  assert.equal(rows[0]!.activeRequestId, undefined);
+  assert.deepEqual(listing.agents, []);
+  assert.equal(listing.hiddenFinished, 1);
+  const all = expectOk(
+    await world.owner.inspection.listAgents(undefined, { includeFinished: true }),
+  );
+  assert.equal(all.agents.length, 1);
+  assert.equal(all.agents[0]!.lifecycle, "settled");
+  assert.equal(all.agents[0]!.liveness, "removed");
+  assert.equal(world.w.hc.callsTo("terminal.kill").length, 1, "closed without stop_agent");
+  assert.deepEqual(world.owner.status.snapshot().agents, []);
+  assert.equal(world.owner.status.snapshot().hiddenFinished, 1);
   const state = world.w.store.readState(child.mailbox)!;
   assert.equal(state.lifecycle, "settled");
   assert.equal(state.completedRequestId, delegated.requestId);

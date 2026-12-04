@@ -17,6 +17,7 @@ import type { ChildStartup } from "../ports/services.ts";
 import { serializeSettings } from "../settings/resolve.ts";
 import type { Settings } from "../settings/schema.ts";
 import { ChildRuntime, CONTEXT_RETIRED_ENTRY, type ChildRuntimeDeps } from "./child-runtime.ts";
+import { CoalescingNotifier } from "./owner-notices.ts";
 import { agentLabels } from "./shared/hc-labels.ts";
 import { ENVELOPE_NOTICE } from "./shared/envelope.ts";
 
@@ -1089,6 +1090,33 @@ test("settle: delegated work still open holds the result until the next settle",
   open = false;
   await fx.settle({ aborted: false, finalText: "all helpers reported" });
   assert.equal(fx.results()[0]!.text, "all helpers reported");
+});
+
+test("settle: a non-waking notice in the coalescing window does not park a deferred settle", async (t) => {
+  // child-root defers the settle while its coalescer holds a notice (`pending() > 0`), expecting
+  // that notice to start the next turn. A notice with wake=false (the owner-start recovery
+  // summary, status-attention.ts) starts none, so a deferral on it would wait forever.
+  let coalescer: CoalescingNotifier | undefined;
+  const fx = await fixture(t, {
+    deps: { shouldDeferSettle: () => (coalescer?.pending() ?? 0) > 0 },
+  });
+  const { w } = fx;
+  coalescer = new CoalescingNotifier({
+    inner: w.notifier,
+    clock: w.clock,
+    logger: w.logger,
+    settings: () => w.settings,
+  });
+  await coalescer.start();
+  t.after(() => coalescer!.stop());
+  ready(fx.startup);
+  coalescer.deliver({ kind: "attention", wake: false, content: "4 agents were marked exited" });
+  await fx.settle({ aborted: false, finalText: "the answer" });
+  w.clock.advance(w.settings.mailbox.noticeCoalesceMs);
+  assert.equal(fx.results().length, 1, "the result is written; nothing will start another turn");
+  // Negative control: a waking notice still defers, since its turn brings the next settle.
+  coalescer.deliver({ kind: "result", wake: true, content: "a child reported" });
+  assert.equal(coalescer.pending(), 1);
 });
 
 // ---- lifecycle, metadata ----------------------------------------------------------------------

@@ -128,10 +128,12 @@ test("exactly the planned fields are project-overridable", () => {
     FIELDS.filter((f) => f.projectOverridable).map((f) => f.key),
     [
       "delegation.contextRetirement",
+      "delegation.closeOnResult",
       "health.inactivityMs",
       "health.handoffAttentionAfterMs",
       "peers.enabled",
       "ui.statusWidgetMaxRows",
+      "ui.showFinishedAgents",
     ],
   );
 });

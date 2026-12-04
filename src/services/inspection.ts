@@ -7,6 +7,8 @@
 //   is passed on so a partial read is never presented as the whole screen.
 // - It refuses a terminal that is not provably the agent's: the `pelegate.run` label must equal
 //   the agent's run id (FM-18) and hc's core must be the one the agent was launched under (R17).
+// - `listAgents` hides finished agents the way the widget does (core `hidesFinished`) unless
+//   `includeFinished` is set, and counts them in `hiddenFinished`.
 // - `listAgents` hides disabled definitions, and for a child shows only the definitions it may
 //   delegate to; mailbox problems and an unreachable hc are warnings, not failures.
 // - Evidence refs are resolved by the evidence store, which also serves `result:<label>#<n>`.
@@ -20,10 +22,12 @@ import type {
   EvidenceReadRequest,
   InspectionService,
   InspectResult,
+  ListAgentsOptions,
   Outcome,
   StatusTracker,
   TranscriptResult,
 } from "../ports/services.ts";
+import { hidesFinished } from "../core/agent-state.ts";
 import { isAbortError } from "./shared/abort.ts";
 import type { CommonDeps } from "./shared/deps.ts";
 import { isHcError } from "./shared/hc-errors.ts";
@@ -53,8 +57,8 @@ export class AgentInspectionService implements InspectionService {
     this.#d = deps;
   }
 
-  listAgents(signal?: AbortSignal): Promise<Outcome<AgentListing>> {
-    return traced(this.#d, "inspection", "listAgents", () => this.#list(signal));
+  listAgents(signal?: AbortSignal, options?: ListAgentsOptions): Promise<Outcome<AgentListing>> {
+    return traced(this.#d, "inspection", "listAgents", () => this.#list(signal, options));
   }
 
   inspect(label: string, signal?: AbortSignal): Promise<Outcome<InspectResult>> {
@@ -73,7 +77,7 @@ export class AgentInspectionService implements InspectionService {
 
   // -- list_agents ----------------------------------------------------------------------------
 
-  async #list(signal?: AbortSignal): Promise<Outcome<AgentListing>> {
+  async #list(signal?: AbortSignal, options?: ListAgentsOptions): Promise<Outcome<AgentListing>> {
     const { status, catalog, identity, settings, store } = this.#d;
     const warnings: string[] = [];
     try {
@@ -114,8 +118,15 @@ export class AgentInspectionService implements InspectionService {
         `Agent definitions could not be read (${describe(error)}); the definition list is empty. Check the definition directories and retry.`,
       );
     }
+    // Finished agents (result consumed by the owner) are hidden like in the widget, unless asked.
+    const all = status.all();
+    const now = this.#d.clock.now();
+    const agents = options?.includeFinished
+      ? all
+      : all.filter((a) => !hidesFinished(a, now, settings.ui));
     return ok({
-      agents: status.all(),
+      agents,
+      ...(agents.length < all.length ? { hiddenFinished: all.length - agents.length } : {}),
       definitions,
       ...(settings.delegation.allowAgentModelOverrides
         ? { models: [...settings.delegation.allowedAgentModels] }

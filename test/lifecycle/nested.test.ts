@@ -6,7 +6,7 @@ import { existsSync } from "node:fs";
 import test from "node:test";
 import { expectOk, lifecycleWorld } from "../support/lifecycle-world.ts";
 
-test("stop on the child stops its grandchild first; terminals go, session files stay", async (t) => {
+test("stop on the child reaps it, then its grandchild; terminals go, session files stay", async (t) => {
   const world = lifecycleWorld(t);
   await world.startOwner();
   assert.equal(world.settings.delegation.maxAgentDepth, 4);
@@ -30,7 +30,11 @@ test("stop on the child stops its grandchild first; terminals go, session files 
   assert.deepEqual(stopped.stopped, ["lead", grand.label]);
   assert.deepEqual(stopped.removed.sort(), [lead.terminalId, grand.terminalId].sort());
   const kills = world.w.hc.callsTo("terminal.kill").map((c) => c.params.terminal);
-  assert.deepEqual(kills, [grand.terminalId, lead.terminalId], "the grandchild is killed first");
+  assert.deepEqual(
+    kills,
+    [lead.terminalId, grand.terminalId],
+    "top-down: the child is killed first",
+  );
   assert.deepEqual(await world.knownTerminals(), [], "both terminals are gone from hc");
   for (const sessionId of [lead.sessionId, grand.sessionId]) {
     const info = await world.sessions.locate({ sessionId });

@@ -358,6 +358,8 @@ export interface OwnerSideInput {
   retention: boolean;
   /** Top-level only: build the PeerService (else children's peers_unavailable stub). */
   peers?: { sessionName(): string | undefined };
+  /** pi's own idleness, for the widget header when this terminal reports no OSC 7501 status. */
+  localIdle?: () => boolean | undefined;
 }
 
 export class OwnerSide {
@@ -385,7 +387,6 @@ export class OwnerSide {
       settings: () => common.settings,
     });
     const notifier = this.coalescer;
-    this.status = new StatusTrackerService({ ...common, hc, store, sessions, notifier });
     this.delegation = new Delegation({
       ...common,
       hc,
@@ -398,6 +399,16 @@ export class OwnerSide {
       extensionPath: deps.extensionPath,
       asLeaf,
       ownerModel: input.ownerModel,
+    });
+    const delegation = this.delegation;
+    this.status = new StatusTrackerService({
+      ...common,
+      hc,
+      store,
+      sessions,
+      notifier,
+      closeFinished: (label, runId, signal) => delegation.closeAfterResult(label, runId, signal),
+      ...(input.localIdle ? { localIdle: input.localIdle } : {}),
     });
     this.messaging = new MessagingServiceImpl({ ...common, store, evidence, hc, notifier });
     this.recovery = new RecoveryService({
@@ -735,6 +746,15 @@ export function installOwnerRoot(pi: PiRootHost, deps: RootDeps): void {
   };
   pi.on("turn_start", capture);
   pi.on("model_select", capture);
+  // The header's own activity falls back to pi's idleness (StatusTracker.localActivity): redraw
+  // when a run starts or ends.
+  const activityChanged = (_event: unknown, ctx: ExtensionContext) => {
+    if (!session) return;
+    latestCtx = ctx;
+    session.side.status.localActivityChanged();
+  };
+  pi.on("agent_start", activityChanged);
+  pi.on("agent_end", activityChanged);
 
   const view = (): AgentView => {
     if (!session) throw new Error(NOT_STARTED);
@@ -806,6 +826,14 @@ export function installOwnerRoot(pi: PiRootHost, deps: RootDeps): void {
         ownerModel: () => modelToken(latestCtx ?? ctx),
         retention: true,
         peers: { sessionName: () => ctx.sessionManager.getSessionName() },
+        localIdle: () => {
+          try {
+            return (latestCtx ?? ctx).isIdle();
+          } catch {
+            // A stale context after a reload: unknown, not a crash in a redraw.
+            return undefined;
+          }
+        },
       });
       parts.side = side;
       const scope = scopeOf(identity);

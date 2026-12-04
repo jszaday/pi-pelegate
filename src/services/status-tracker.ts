@@ -15,7 +15,7 @@
 // - Only this owner's own children appear (R13). Grandchildren are not listed.
 
 import type { HcFacts } from "../core/agent-state.ts";
-import { mergeStatus, toViewRow } from "../core/agent-state.ts";
+import { closableOnSettle, hidesFinished, mergeStatus, toViewRow } from "../core/agent-state.ts";
 import {
   type AttentionReminder,
   assessHealth,
@@ -25,7 +25,7 @@ import {
   recordAttention,
 } from "../core/health.ts";
 import type { HcBackend, HcEvent, HcStreamItem, HcTerminal, TerminalId } from "../ports/hc.ts";
-import type { AgentState } from "../ports/records.ts";
+import type { AgentLifecycle, AgentState } from "../ports/records.ts";
 import type { Notifier } from "../ports/runtime.ts";
 import type { MailboxStore, SessionReader } from "../ports/store.ts";
 import type {
@@ -33,7 +33,9 @@ import type {
   AgentViewRow,
   AgentViewSnapshot,
   LocalActivity,
+  Outcome,
   StatusTracker,
+  StopResult,
 } from "../ports/services.ts";
 import type { Unsubscribe } from "../ports/runtime.ts";
 import { isAbortError } from "./shared/abort.ts";
@@ -42,6 +44,7 @@ import { isHcError } from "./shared/hc-errors.ts";
 import { LABEL_OWNER, LABEL_RUN } from "./shared/hc-labels.ts";
 import { LifecycleGuard } from "./shared/lifecycle-guard.ts";
 import { listOwnedAgents } from "./shared/owned-agents.ts";
+import { isFenced } from "./shared/stop-fence.ts";
 import { traced } from "./shared/trace.ts";
 import { tailBytes } from "./screen-excerpt.ts";
 import {
@@ -64,6 +67,9 @@ const HOLDER_LOSS_REASONS: readonly string[] = [
 
 const STARTING_LIFECYCLES: readonly string[] = ["starting", "accepted"];
 
+/** Lifecycles of an assignment still in progress (a grandchild's keeps its parent waiting). */
+const UNSETTLED: readonly AgentLifecycle[] = ["starting", "accepted", "running", "awaiting-owner"];
+
 /**
  * What the root must pass: CommonDeps plus
  * - `hc`: the shared HcBackend (the tracker opens its own subscriptions on it);
@@ -76,6 +82,20 @@ export interface StatusTrackerDeps extends CommonDeps {
   store: MailboxStore;
   sessions: SessionReader;
   notifier: Notifier;
+  /**
+   * Close on result (`delegation.closeOnResult`): stops a finished child's terminal and its
+   * live descendants (Delegation.closeAfterResult). Absent: nothing is ever closed here.
+   */
+  closeFinished?: (
+    label: string,
+    runId: string,
+    signal: AbortSignal,
+  ) => Promise<Outcome<StopResult>>;
+  /**
+   * pi's own idleness (`ctx.isIdle()`), for the header when this session's terminal reports no
+   * OSC 7501 status (a pi started by hand). Undefined when pi cannot say.
+   */
+  localIdle?: () => boolean | undefined;
 }
 
 interface Agent {
@@ -109,6 +129,9 @@ export class StatusTrackerService implements StatusTracker {
   #lossTimer: { cancel(): void } | undefined;
   #scanning = false;
   readonly #listeners = new Set<() => void>();
+  /** Close on result: pending timers by run id, and the finished states already tried. */
+  readonly #closeTimers = new Map<string, { cancel(): void }>();
+  readonly #closeTried = new Set<string>();
 
   constructor(deps: StatusTrackerDeps) {
     this.#d = deps;
@@ -166,6 +189,9 @@ export class StatusTrackerService implements StatusTracker {
     const guard = this.#guard;
     if (guard === undefined) return;
     guard.dispose();
+    for (const timer of this.#closeTimers.values()) timer.cancel();
+    this.#closeTimers.clear();
+    this.#closeTried.clear();
     this.#lossTimer = undefined;
     this.#lossBatch.clear();
     this.#listeners.clear();
@@ -174,7 +200,10 @@ export class StatusTrackerService implements StatusTracker {
   // -- AgentView ------------------------------------------------------------------------------
 
   snapshot(): AgentViewSnapshot {
-    const agents = [...this.#agents.values()]
+    const now = this.#d.clock.now();
+    const all = [...this.#agents.values()];
+    const shown = all.filter((a) => !hidesFinished(a.status, now, this.#d.settings.ui));
+    const agents = shown
       .map((a) => a.row)
       .sort(
         (a, b) =>
@@ -183,6 +212,9 @@ export class StatusTrackerService implements StatusTracker {
       );
     return {
       agents,
+      // The owner has no ancestry: an empty breadcrumb shows the activity marker alone, not "?".
+      breadcrumb: [],
+      ...(all.length > shown.length ? { hiddenFinished: all.length - shown.length } : {}),
       stale: this.#stale,
       unavailable: this.#unavailable,
       ...(this.#runStartedAt !== undefined ? { runStartedAt: this.#runStartedAt } : {}),
@@ -190,13 +222,24 @@ export class StatusTrackerService implements StatusTracker {
     };
   }
 
-  /** This session's own activity, from its own terminal's OSC 7501 status when it runs inside hc. */
+  /**
+   * This session's own activity: its own terminal's OSC 7501 status when it runs inside hc and
+   * reports one, else pi's own idleness (`localIdle`), else unknown.
+   */
   localActivity(): LocalActivity {
     const state = this.#own?.status?.state;
     if (state === "working") return "working";
     if (state === "blocked") return "blocked";
     if (state === "idle" || state === "done" || state === "error") return "idle";
+    const idle = this.#d.localIdle?.();
+    if (idle === true) return "idle";
+    if (idle === false) return "working";
     return "unknown";
+  }
+
+  /** pi started or ended a turn: redraw, since `localActivity` may have changed. */
+  localActivityChanged(): void {
+    this.#emit();
   }
 
   onChange(listener: () => void): Unsubscribe {
@@ -392,9 +435,12 @@ export class StatusTrackerService implements StatusTracker {
       return;
     }
     const next = new Map<string, MailboxView>();
+    const waiting = this.#ownersWaiting();
     for (const entry of entries) {
       try {
-        next.set(entry.state.label, readMailboxView(store, settings, entry.mailbox, entry.state));
+        const view = readMailboxView(store, settings, entry.mailbox, entry.state);
+        if (waiting.has(entry.state.piSessionId)) view.facts.waitingForChildren = true;
+        next.set(entry.state.label, view);
       } catch (error) {
         const previous = this.#views.get(entry.state.label);
         if (previous !== undefined) next.set(entry.state.label, previous);
@@ -411,6 +457,25 @@ export class StatusTrackerService implements StatusTracker {
     }
     for (const key of this.#reminders.keys()) {
       if (!runs.has(key.slice(0, key.indexOf(":")))) this.#reminders.delete(key);
+    }
+  }
+
+  /**
+   * Pi session ids that own an agent whose assignment is still in progress: a child of ours with
+   * one is waiting on its own children. One scope scan.
+   */
+  #ownersWaiting(): Set<string> {
+    const { store, identity, logger } = this.#d;
+    try {
+      return new Set(
+        store
+          .scan(identity.scopeId)
+          .entries.filter((e) => UNSETTLED.includes(e.state.lifecycle))
+          .map((e) => e.state.ownerSessionId),
+      );
+    } catch (error) {
+      logger.warn("could not scan the scope for grandchildren", { error: describe(error) });
+      return new Set();
     }
   }
 
@@ -511,7 +576,68 @@ export class StatusTrackerService implements StatusTracker {
     }
     this.#agents = next;
     this.#alertCoreMismatch();
+    this.#scheduleCloses();
     this.#emit();
+  }
+
+  // -- close on result ------------------------------------------------------------------------
+
+  /**
+   * A finished child whose terminal hc still holds is closed `closeOnResultDelayMs` after the
+   * owner consumed its result. Anything that makes it unfinished meanwhile (a steer, reply or
+   * resume) cancels the timer; Delegation.closeAfterResult re-checks before it kills. Each finished
+   * state is tried once, so a refused or failed close is not retried in a loop.
+   */
+  #scheduleCloses(): void {
+    const { closeFinished, settings } = this.#d;
+    const guard = this.#guard;
+    if (closeFinished === undefined || guard === undefined || guard.disposed) return;
+    const wanted = new Map<string, AgentStatus>();
+    if (settings.delegation.closeOnResult) {
+      for (const { status } of this.#agents.values()) {
+        if (!closableOnSettle(status)) continue;
+        if (this.#closeTried.has(`${status.runId}:${status.finishedAt}`)) continue;
+        wanted.set(status.runId, status);
+      }
+    }
+    for (const [run, timer] of this.#closeTimers) {
+      if (wanted.has(run)) continue;
+      timer.cancel();
+      this.#closeTimers.delete(run);
+    }
+    for (const [run, status] of wanted) {
+      if (this.#closeTimers.has(run)) continue;
+      const timer = guard.setTimeout(() => {
+        this.#closeTimers.delete(run);
+        void this.#guarded(() => this.#close(status, closeFinished));
+      }, settings.delegation.closeOnResultDelayMs);
+      this.#closeTimers.set(run, timer);
+    }
+  }
+
+  async #close(
+    seen: AgentStatus,
+    closeFinished: NonNullable<StatusTrackerDeps["closeFinished"]>,
+  ): Promise<void> {
+    const current = this.#agents.get(seen.label)?.status;
+    if (current?.runId !== seen.runId || !closableOnSettle(current)) return;
+    this.#closeTried.add(`${current.runId}:${current.finishedAt}`);
+    const out = await closeFinished(current.label, current.runId, this.#guard!.signal);
+    if (out.ok) {
+      this.#d.logger.info("closed a finished agent's terminal", {
+        label: current.label,
+        stopped: out.value.stopped,
+      });
+      for (const warning of out.value.warnings)
+        this.#d.logger.warn(warning, { label: current.label });
+    } else {
+      this.#d.logger.warn("close on result did not close the agent", {
+        label: current.label,
+        code: out.error.code,
+        message: out.error.message,
+      });
+    }
+    await this.refresh(this.#guard?.signal);
   }
 
   #trackBlocked(status: AgentStatus, now: number): void {
@@ -917,6 +1043,8 @@ export class StatusTrackerService implements StatusTracker {
 
   /** True when the Notifier accepted the notice. */
   #deliver(notice: Parameters<Notifier["deliver"]>[0]): boolean {
+    // Our owner is stopping us and our subtree: notices about our children would only wake us.
+    if (isFenced(this.#d.store, this.#d.identity)) return true;
     try {
       this.#d.notifier.deliver(notice);
       return true;
@@ -954,8 +1082,6 @@ function describe(error: unknown): string {
 
 // TODO(attention-restart-dedupe) P3: reminders are in memory, so a /reload re-announces an
 // unresolved condition once; persisting them needs a store location the owner may write.
-// TODO(status-waiting-children) P3: an agent blocked on its own children shows its hc activity;
-// core supports `waitingForChildren` but the owner does not scan grandchildren (R13).
 // TODO(status-progress-file) P3 (FM-30): progress is the last hc turn/working report or state
 // write; growth of the session file needs a stat port.
 // TODO(status-usage) P2 (FM-40): per-child and per-tree token or cost usage needs a usage field

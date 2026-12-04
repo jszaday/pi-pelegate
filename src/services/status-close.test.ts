@@ -1,0 +1,254 @@
+// StatusTracker: finished agents (hidden rows, "done"), close on result, waiting on children,
+// the owner header's own activity and the empty owner breadcrumb.
+
+import assert from "node:assert/strict";
+import test from "node:test";
+import { serviceWorld, type ServiceWorld } from "../../test/support/service-harness.ts";
+import { FakeSessions, launchAgent, settle } from "../../test/support/status-world.ts";
+import { settingsWith } from "../../test/support/store-fixtures.ts";
+import type { ResultRecord } from "../ports/records.ts";
+import type { Outcome, StopResult } from "../ports/services.ts";
+import { StatusTrackerService } from "./status-tracker.ts";
+
+type Patch = Parameters<typeof settingsWith>[0];
+
+interface Closer {
+  calls: Array<{ label: string; runId: string }>;
+  close(label: string, runId: string): Promise<Outcome<StopResult>>;
+}
+
+function closer(w: ServiceWorld): Closer {
+  const calls: Closer["calls"] = [];
+  return {
+    calls,
+    async close(label, runId) {
+      calls.push({ label, runId });
+      // Stand-in for Delegation.closeAfterResult: the terminal goes away.
+      const term = (await w.hc.list({ all: true })).terminals.find(
+        (t) => t.labels["pelegate.run"] === runId,
+      );
+      if (term) {
+        await w.hc.kill(term.address);
+        await w.hc.rm(term.address);
+      }
+      return { ok: true, value: { label, stopped: [label], removed: [], warnings: [] } };
+    },
+  };
+}
+
+function setup(
+  t: test.TestContext,
+  patch?: Patch,
+  extra: { localIdle?: () => boolean | undefined; noCloser?: boolean } = {},
+) {
+  const w = serviceWorld({ settings: settingsWith(patch) });
+  t.after(w.cleanup);
+  const close = closer(w);
+  const make = () => {
+    const tracker = new StatusTrackerService({
+      ...w.deps,
+      hc: w.hc,
+      store: w.store,
+      sessions: new FakeSessions(),
+      notifier: w.notifier,
+      ...(extra.noCloser ? {} : { closeFinished: (l, r) => close.close(l, r) }),
+      ...(extra.localIdle ? { localIdle: extra.localIdle } : {}),
+    });
+    t.after(() => tracker.stop());
+    return tracker;
+  };
+  return { w, close, tracker: make(), make };
+}
+
+async function started(tracker: StatusTrackerService): Promise<void> {
+  await tracker.start();
+  await settle();
+}
+
+/** A child that settled with `outcome` and whose result the owner has consumed (or not). */
+async function finished(
+  w: ServiceWorld,
+  options: { label?: string; outcome?: ResultRecord["outcome"]; consumed?: boolean } = {},
+) {
+  const label = options.label ?? "worker";
+  const a = await launchAgent(w, { label, lifecycle: "settled" });
+  const id = w.ids.uuid();
+  w.store.append(a.mailbox, "result", {
+    version: 1,
+    kind: "result",
+    id,
+    runId: a.runId,
+    ownerSessionId: w.identity.sessionId,
+    scopeId: w.identity.scopeId,
+    label,
+    createdAt: w.clock.now(),
+    requestId: a.requestId!,
+    piSessionId: `child-${label}`,
+    outcome: options.outcome ?? "completed",
+    text: "the haiku",
+    completedAt: w.clock.now(),
+  });
+  const state = w.store.readState(a.mailbox)!;
+  const next = { ...state, completedRequestId: a.requestId!, updatedAt: w.clock.now() };
+  delete next.activeRequestId;
+  w.store.writeState(a.mailbox, next);
+  if (options.consumed !== false) w.store.markProcessed(a.mailbox, "owner", id);
+  return { ...a, resultId: id };
+}
+
+test("a finished agent is hidden and counted; showFinishedAgents shows it as done", async (t) => {
+  const { w, tracker } = setup(t, { delegation: { closeOnResult: false } });
+  await finished(w);
+  await launchAgent(w, { label: "busy" });
+  await started(tracker);
+  const snap = tracker.snapshot();
+  assert.deepEqual(
+    snap.agents.map((a) => a.label),
+    ["busy"],
+  );
+  assert.equal(snap.hiddenFinished, 1);
+  assert.equal(tracker.status("worker")?.finishedAt, w.clock.now());
+  w.settings.ui.showFinishedAgents = true;
+  const shown = tracker.snapshot();
+  assert.equal(shown.agents.find((a) => a.label === "worker")?.state, "done");
+  assert.equal(shown.hiddenFinished, undefined);
+});
+
+test("a finished agent lingers for ui.finishedRowLingerMs, then hides", async (t) => {
+  const { w, tracker } = setup(t, {
+    delegation: { closeOnResult: false },
+    ui: { finishedRowLingerMs: 30000 },
+  });
+  await finished(w);
+  await started(tracker);
+  assert.equal(tracker.snapshot().agents[0]?.state, "done");
+  w.clock.advance(30000);
+  assert.deepEqual(tracker.snapshot().agents, []);
+});
+
+test("a result not yet consumed keeps the row as settling, not hidden or closed", async (t) => {
+  const { w, tracker, close } = setup(t);
+  await finished(w, { consumed: false });
+  await started(tracker);
+  await w.clock.advanceAsync(1000);
+  assert.equal(tracker.snapshot().agents[0]?.state, "settling");
+  assert.deepEqual(close.calls, []);
+});
+
+test("close on result: every outcome closes once the owner consumed the result", async (t) => {
+  const { w, tracker, close } = setup(t);
+  const labels = ["ok", "intr", "bad", "gone"];
+  const outcomes = ["completed", "interrupted", "failed", "exited"] as const;
+  for (const [i, label] of labels.entries()) await finished(w, { label, outcome: outcomes[i]! });
+  await started(tracker);
+  await w.clock.advanceAsync(0);
+  await settle();
+  assert.deepEqual(close.calls.map((c) => c.label).sort(), [...labels].sort());
+  // Closed terminals leave the rows done (hidden), not lost, and the state settled.
+  w.settings.ui.showFinishedAgents = true;
+  await tracker.refresh();
+  for (const row of tracker.snapshot().agents) assert.equal(row.state, "done", row.label);
+});
+
+test("close on result waits closeOnResultDelayMs; a resume in the delay cancels it", async (t) => {
+  // A settled agent refuses steer and reply (not_live, messaging.ts), so resume_agent is the one
+  // follow-up that can arrive: it reuses the mailbox with a new run and an active request.
+  const { w, tracker, close } = setup(t, { delegation: { closeOnResultDelayMs: 5000 } });
+  const a = await finished(w);
+  await started(tracker);
+  await w.clock.advanceAsync(4000);
+  assert.deepEqual(close.calls, []);
+  const state = w.store.readState(a.mailbox)!;
+  w.store.writeState(a.mailbox, {
+    ...state,
+    runId: w.ids.uuid(),
+    lifecycle: "starting",
+    activeRequestId: w.ids.uuid(),
+    updatedAt: w.clock.now(),
+  });
+  await tracker.refresh();
+  await w.clock.advanceAsync(5000);
+  await settle();
+  assert.deepEqual(close.calls, []);
+});
+
+test("close on result: without a resume the same delay closes", async (t) => {
+  const { w, tracker, close } = setup(t, { delegation: { closeOnResultDelayMs: 5000 } });
+  await finished(w);
+  await started(tracker);
+  await w.clock.advanceAsync(5000);
+  await settle();
+  assert.equal(close.calls.length, 1, "negative control for the resume test");
+});
+
+test("close on result: an unsettled child, a pending ask or a running one is never closed", async (t) => {
+  const { w, tracker, close } = setup(t);
+  await launchAgent(w, { label: "running" });
+  await launchAgent(w, {
+    label: "asking",
+    lifecycle: "awaiting-owner",
+    state: { pendingAskId: w.ids.uuid() },
+  });
+  await started(tracker);
+  await w.clock.advanceAsync(60000);
+  await settle();
+  assert.deepEqual(close.calls, []);
+});
+
+test("close on result: closeOnResult false keeps the terminal", async (t) => {
+  const { w, tracker, close } = setup(t, { delegation: { closeOnResult: false } });
+  const a = await finished(w);
+  await started(tracker);
+  await w.clock.advanceAsync(60000);
+  await settle();
+  assert.deepEqual(close.calls, []);
+  assert.equal(w.hc.peek(a.term!.address)?.state, "live");
+});
+
+test("close on result: after an owner restart a finished child still live is closed", async (t) => {
+  const { w, tracker, close, make } = setup(t, { delegation: { closeOnResultDelayMs: 5000 } });
+  await finished(w);
+  await started(tracker);
+  await tracker.stop(); // the owner goes away inside the delay
+  await w.clock.advanceAsync(5000);
+  assert.deepEqual(close.calls, []);
+  const again = make();
+  await started(again);
+  await w.clock.advanceAsync(5000);
+  await settle();
+  assert.equal(close.calls.length, 1);
+});
+
+test("a child waiting on its own children shows blocked, not unknown", async (t) => {
+  const { w, tracker } = setup(t);
+  const a = await launchAgent(w, { label: "relay" });
+  w.hc.setStatus(a.term!.address, { state: "idle" });
+  await launchAgent(w, { label: "poet", ownerSessionId: "child-relay" });
+  await started(tracker);
+  assert.equal(tracker.snapshot().agents.find((r) => r.label === "relay")?.state, "blocked");
+});
+
+test("negative control: with its child settled the same idle parent is unknown", async (t) => {
+  const { w, tracker } = setup(t);
+  const a = await launchAgent(w, { label: "relay" });
+  w.hc.setStatus(a.term!.address, { state: "idle" });
+  await launchAgent(w, { label: "poet", ownerSessionId: "child-relay", lifecycle: "settled" });
+  await started(tracker);
+  assert.equal(tracker.snapshot().agents.find((r) => r.label === "relay")?.state, "unknown");
+});
+
+test("the owner header falls back to pi's idleness and the breadcrumb is empty", async (t) => {
+  let idle: boolean | undefined = true;
+  const { tracker } = setup(t, {}, { localIdle: () => idle });
+  await started(tracker);
+  assert.equal(tracker.localActivity(), "idle");
+  idle = false;
+  let changed = 0;
+  tracker.onChange(() => (changed += 1));
+  tracker.localActivityChanged();
+  assert.equal(changed, 1);
+  assert.equal(tracker.localActivity(), "working");
+  idle = undefined;
+  assert.equal(tracker.localActivity(), "unknown");
+  assert.deepEqual(tracker.snapshot().breadcrumb, []);
+});

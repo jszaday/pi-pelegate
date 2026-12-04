@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { childIdentity } from "../../test/support/service-harness.ts";
+import type { AgentState } from "../ports/records.ts";
 import { agentLabels } from "./shared/hc-labels.ts";
 import {
   expectFailure,
@@ -42,7 +44,7 @@ test("stop interrupts, kills, removes after finished, keeps the mailbox and sess
   assert.equal(await world.w.hc.get(a.terminal!.address), undefined);
 });
 
-test("stop stops descendants deepest first, found by owner chain and labels, never by parent", async (t) => {
+test("stop reaps top-down, found by owner chain and labels, never by parent", async (t) => {
   const world = await newWorld(t, { settings: fast() });
   const child = await world.seed({ label: "child", sessionId: "s-child" });
   const grand = await world.seed({
@@ -77,10 +79,14 @@ test("stop stops descendants deepest first, found by owner chain and labels, nev
   });
   const out = expectOk(await drive(world, world.svc.stop("child")));
   assert.deepEqual(out.stopped, ["child", "grand", "stray"]);
+  // Top-down: a parent is killed before its children, so it cannot respawn what is reaped below it.
   const killed = world.w.hc.callsTo("terminal.kill").map((c) => c.params.terminal);
-  assert.deepEqual(killed, [stray.address, grand.terminal!.address, child.terminal!.address]);
+  assert.deepEqual(killed, [child.terminal!.address, grand.terminal!.address, stray.address]);
   assert.equal(world.w.hc.peek(bystander.address)?.state, "live");
   assert.equal(world.w.store.readState(grand.mailbox)?.lifecycle, "exited");
+  // Fenced before anything was killed.
+  assert.ok(world.w.store.readState(grand.mailbox)?.stoppingAt !== undefined);
+  assert.ok(world.w.store.readState(child.mailbox)?.stoppingAt !== undefined);
 });
 
 test("kill sent but finished never arrives: unconfirmed, not marked exited, not listed as stopped (FM-20)", async (t) => {
@@ -166,31 +172,90 @@ test("hc unavailable is reported with the start action; nothing is marked", asyn
   assert.equal(world.w.store.readState(a.mailbox)?.lifecycle, "running");
 });
 
-test("a descendant started while stopping is reported as a survivor (FM-17)", async (t) => {
+test("a grandchild respawned while stopping is reaped, not left as a survivor (FM-17)", async (t) => {
   const world = await newWorld(t, { settings: fast() });
   const a = await world.seed({ label: "worker", sessionId: "s-worker" });
+  const b = await world.seed({ label: "kid", owner: "s-worker", sessionId: "s-kid", depth: 2 });
   const realKill = world.w.hc.kill.bind(world.w.hc);
+  let late: string | undefined;
   world.w.hc.kill = async (id, signal) => {
     const result = await realKill(id, signal);
-    await world.w.hc.run({
-      argv: ["pi"],
-      cwd: WORK_DIR,
-      env: {},
-      labels: agentLabels({
-        runId: world.w.ids.uuid(),
-        ownerSessionId: "s-worker",
-        scopeId: SCOPE_ID,
-        label: "latecomer",
-      }),
-      outlive_parent: true,
-      no_notify: true,
-    });
+    // The kid, still alive while its parent dies, starts one more agent after the first walk.
+    if (id === a.terminal!.address) {
+      const t2 = await world.w.hc.run({
+        argv: ["pi"],
+        cwd: WORK_DIR,
+        env: {},
+        labels: agentLabels({
+          runId: world.w.ids.uuid(),
+          ownerSessionId: "s-kid",
+          scopeId: SCOPE_ID,
+          label: "latecomer",
+        }),
+        outlive_parent: true,
+        no_notify: true,
+      });
+      late = t2.address;
+    }
     return result;
   };
   const out = expectOk(await drive(world, world.svc.stop("worker")));
-  assert.deepEqual(out.stopped, ["worker"]);
-  assert.ok(out.warnings.some((w) => /latecomer.*still live/.test(w)));
-  assert.equal(world.w.store.readState(a.mailbox)?.lifecycle, "exited");
+  assert.deepEqual(out.stopped, ["worker", "kid", "latecomer"]);
+  assert.equal(world.w.hc.peek(late!), undefined, "the latecomer was reaped and removed");
+  assert.deepEqual(
+    world.w.hc.callsTo("terminal.kill").map((c) => c.params.terminal),
+    [a.terminal!.address, b.terminal!.address, late],
+  );
+  assert.equal(
+    out.warnings.some((w) => /still live/.test(w)),
+    false,
+  );
+});
+
+test("delegation.stopMaxRounds bounds the reap and reports what is pending", async (t) => {
+  const world = await newWorld(t, {
+    settings: settingsWith({
+      delegation: { stopGraceMs: 0, stopVerifyTimeoutMs: 1000, stopMaxRounds: 2 },
+    }),
+  });
+  await world.seed({ label: "l0", sessionId: "s0" });
+  await world.seed({ label: "l1", owner: "s0", sessionId: "s1", depth: 2 });
+  const deep = await world.seed({ label: "l2", owner: "s1", sessionId: "s2", depth: 3 });
+  const out = expectOk(await drive(world, world.svc.stop("l0")));
+  assert.deepEqual(out.stopped, ["l0", "l1"]);
+  assert.ok(out.warnings.some((w) => /stopMaxRounds \(2 levels\).*l2/.test(w)));
+  assert.equal(world.w.hc.peek(deep.terminal!.address)?.state, "live");
+  // Fenced all the same, so it starts nothing more.
+  assert.ok(world.w.store.readState(deep.mailbox)?.stoppingAt !== undefined);
+});
+
+test("a fenced agent cannot start or resume agents (owner_stopping)", async (t) => {
+  const world = await newWorld(t, { settings: fast() });
+  const self = await world.seed({ label: "self", sessionId: "s-self", terminal: "none" });
+  const write = (patch: Partial<AgentState>) => {
+    const release = world.w.store.claim(self.mailbox);
+    world.w.store.writeState(self.mailbox, { ...self.state, ...patch });
+    release();
+  };
+  world.w.identity = childIdentity(
+    { agentDir: world.w.dir, sessionId: "s-self" },
+    { mailbox: self.mailbox, runId: self.runId, label: "self" },
+  );
+  world.w.deps.identity = world.w.identity;
+  world.rebuild();
+  write({ stoppingAt: world.w.clock.now() });
+  const err = expectFailure(
+    await world.svc.delegate({ definition: "scout", task: "more" }),
+    "owner_stopping",
+  );
+  assert.match(err.message, /stopping you/);
+  assert.match(err.action, /Do not retry/);
+  expectFailure(await world.svc.resume({ session: "s-other", task: "more" }), "owner_stopping");
+  assert.equal(world.runs.length, 0);
+  // Negative control: without the fence the same call gets past the fence check.
+  write({});
+  const free = await world.svc.delegate({ definition: "scout", task: "more" });
+  assert.ok(free.ok || free.error.code !== "owner_stopping");
 });
 
 test("abort during stop returns aborted and does not mark exited", async (t) => {
@@ -226,4 +291,31 @@ test("stop after a launch frees its slot and the label stays reserved for resume
     "label_taken",
   );
   assert.ok(out.sessionId);
+});
+
+test("close on result keeps a settled state settled and reaps a live grandchild too", async (t) => {
+  const world = await newWorld(t, { settings: fast() });
+  const kid = await world.seed({ label: "kid", sessionId: "s-kid", lifecycle: "settled" });
+  // Somehow still live at close time (the settle barrier should prevent it): it ends too.
+  const grand = await world.seed({ label: "grand", owner: "s-kid", sessionId: "s-g", depth: 2 });
+  const out = expectOk(await drive(world, world.svc.closeAfterResult("kid", kid.runId)));
+  assert.deepEqual(out.stopped, ["kid", "grand"]);
+  assert.equal(world.w.hc.peek(kid.terminal!.address), undefined);
+  assert.equal(world.w.hc.peek(grand.terminal!.address), undefined);
+  assert.equal(world.w.store.readState(kid.mailbox)?.lifecycle, "settled");
+  assert.equal(world.w.store.readState(grand.mailbox)?.lifecycle, "exited", "cut short");
+});
+
+test("close on result refuses an agent that is not finished or was relaunched", async (t) => {
+  const world = await newWorld(t, { settings: fast() });
+  const busy = await world.seed({ label: "busy" });
+  const err = expectFailure(
+    await drive(world, world.svc.closeAfterResult("busy", busy.runId)),
+    "not_live",
+  );
+  assert.match(err.message, /no longer finished/);
+  const done = await world.seed({ label: "done", lifecycle: "settled" });
+  expectFailure(await drive(world, world.svc.closeAfterResult("done", "another-run")), "not_live");
+  assert.equal(world.w.hc.callsTo("terminal.kill").length, 0);
+  assert.equal(world.w.hc.peek(done.terminal!.address)?.state, "live");
 });

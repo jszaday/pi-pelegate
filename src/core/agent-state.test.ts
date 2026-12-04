@@ -3,7 +3,10 @@ import test from "node:test";
 import type { AgentState } from "../ports/records.ts";
 import { DEFAULTS } from "../settings/schema.ts";
 import {
+  closableOnSettle,
   controlState,
+  finishedAt,
+  hidesFinished,
   interruptRecovery,
   mergeLifecycle,
   mergeStatus,
@@ -153,11 +156,92 @@ test("presentationState: an ask makes the agent blocked, unless hc has not repor
   assert.equal(presentation(asking, hc({ activity: "unknown" })), "unknown");
 });
 
-test("presentationState: no assignment, idle agent settles; an unacknowledged handoff settles", () => {
+test("presentationState: a settled, delivered agent is done; an unacknowledged handoff settles", () => {
+  // Replaces herdsman's "no assignment, idle agent settles", which left a finished child
+  // showing "settling" forever and counted it as active in the header.
   const none = mailbox({}, { lifecycle: "settled", activeRequestId: undefined });
-  assert.equal(presentation(none, hc({ activity: "idle" })), "settling");
+  assert.equal(presentation(none, hc({ activity: "idle" })), "done");
+  assert.equal(presentation(none, hc({ activity: "unknown" })), "done");
+  assert.equal(presentation(none, hc({ activity: "working" })), "unknown", "still working");
   const handoff = mailbox({ unacknowledged: { id: "h", kind: "steer", createdAt: 1 } });
   assert.equal(presentation(handoff, hc()), "settling");
+  const steered = mailbox(
+    { unacknowledged: { id: "h", kind: "steer", createdAt: 1 } },
+    { lifecycle: "settled", activeRequestId: undefined },
+  );
+  assert.equal(presentation(steered, hc({ activity: "idle" })), "settling", "negative control");
+});
+
+test("presentationState: a closed terminal of a settled or exited agent is done, not lost", () => {
+  for (const lifecycle of ["settled", "exited"] as const) {
+    const m = mailbox({}, { lifecycle, activeRequestId: undefined });
+    assert.equal(presentation(m, hc({ liveness: "removed", activity: "unknown" })), "done");
+    assert.equal(presentation(m, hc({ liveness: "finished", activity: "unknown" })), "done");
+  }
+  // An unsettled assignment whose terminal vanished is still lost.
+  assert.equal(presentation(mailbox(), hc({ liveness: "removed" })), "lost");
+  // A result not yet delivered outranks done.
+  const pending = mailbox(
+    { completionPending: true },
+    { lifecycle: "settled", activeRequestId: undefined },
+  );
+  assert.equal(presentation(pending, hc({ liveness: "removed" })), "settling");
+});
+
+test("finishedAt: only a settled or exited agent whose result the owner acknowledged", () => {
+  const done = mailbox({}, { lifecycle: "settled", activeRequestId: undefined, updatedAt: 42 });
+  assert.equal(finishedAt(done), 42);
+  assert.equal(mergeStatus(done, hc({ activity: "idle" })).finishedAt, 42);
+  assert.equal(finishedAt(mailbox({}, { lifecycle: "exited", activeRequestId: undefined })), NOW);
+  const not: [string, MailboxFacts][] = [
+    ["running", mailbox()],
+    ["active request", mailbox({}, { lifecycle: "settled" })],
+    [
+      "result not acknowledged",
+      mailbox({ completionPending: true }, { lifecycle: "settled", activeRequestId: undefined }),
+    ],
+    [
+      "pending ask",
+      mailbox({}, { lifecycle: "awaiting-owner", activeRequestId: undefined, pendingAskId: "a" }),
+    ],
+    [
+      "steer waiting",
+      mailbox(
+        { unacknowledged: { id: "h", kind: "steer", createdAt: 1 } },
+        { lifecycle: "settled", activeRequestId: undefined },
+      ),
+    ],
+  ];
+  for (const [why, m] of not) {
+    assert.equal(finishedAt(m), undefined, why);
+    assert.equal("finishedAt" in mergeStatus(m, hc()), false, why);
+  }
+  // A settled agent's own children do not hold it open: closing it reaps them.
+  const withKids = mailbox(
+    { waitingForChildren: true },
+    { lifecycle: "settled", activeRequestId: undefined, updatedAt: 7 },
+  );
+  assert.equal(finishedAt(withKids), 7);
+});
+
+test("hidesFinished: after the linger time, unless finished agents are shown", () => {
+  const ui = { showFinishedAgents: false, finishedRowLingerMs: 1000 };
+  assert.equal(hidesFinished({ finishedAt: NOW - 1000 }, NOW, ui), true);
+  assert.equal(hidesFinished({ finishedAt: NOW - 999 }, NOW, ui), false, "still lingering");
+  assert.equal(hidesFinished({}, NOW, ui), false, "not finished");
+  assert.equal(
+    hidesFinished({ finishedAt: NOW - 1000 }, NOW, { ...ui, showFinishedAgents: true }),
+    false,
+  );
+  assert.equal(hidesFinished({ finishedAt: NOW }, NOW, { ...ui, finishedRowLingerMs: 0 }), true);
+});
+
+test("closableOnSettle: a finished agent whose terminal hc still holds", () => {
+  assert.equal(closableOnSettle({ finishedAt: 1, liveness: "live" }), true);
+  assert.equal(closableOnSettle({ finishedAt: 1, liveness: "finished" }), true);
+  assert.equal(closableOnSettle({ finishedAt: 1, liveness: "removed" }), false);
+  assert.equal(closableOnSettle({ finishedAt: 1, liveness: "unknown" }), false);
+  assert.equal(closableOnSettle({ liveness: "live" }), false);
 });
 
 test("presentationState: waiting on child work blocks an idle parent only", () => {

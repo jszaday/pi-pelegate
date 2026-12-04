@@ -33,6 +33,7 @@
 
 import { checkCapacity, checkScopeCapacity, occupiesSlot } from "../core/capacity.ts";
 import { deriveLabel, isValidLabel, parseResultRef } from "../core/correlation.ts";
+import { finishedAt } from "../core/agent-state.ts";
 import { checkDepth } from "../core/depth.ts";
 import { UUID_PATTERN } from "../kinds/common.ts";
 import type { AgentDefinition, DefinitionCatalog, LaunchPlan } from "../ports/definitions.ts";
@@ -73,12 +74,15 @@ import {
 } from "./shared/attachments.ts";
 import type { CommonDeps } from "./shared/deps.ts";
 import { isHcError, isHcUnreachableKind } from "./shared/hc-errors.ts";
-import { LABEL_LABEL, LABEL_OWNER, LABEL_RUN, LABEL_SCOPE } from "./shared/hc-labels.ts";
+import { LABEL_RUN, LABEL_SCOPE } from "./shared/hc-labels.ts";
 import { LifecycleGuard } from "./shared/lifecycle-guard.ts";
 import { findOwnedAgent } from "./shared/owned-agents.ts";
 import { fail, ok, type Failure } from "./shared/outcome.ts";
 import { isTerminated, terminate } from "./shared/terminate.ts";
 import { traced } from "./shared/trace.ts";
+import { isFenced } from "./shared/stop-fence.ts";
+import { readScopeWorld, reapSubtree, targetOf, walkSubtree } from "./shared/reap.ts";
+import { readMailboxView } from "./status-facts.ts";
 
 /** Request files: only this session's results, always the snapshot reference, abort rethrown. */
 const REQUEST_ATTACHMENTS: AttachmentOptions = {
@@ -219,6 +223,29 @@ export class Delegation implements DelegationService {
       "delegation",
       "stop",
       () => this.#guarded(signal, (sig) => this.#stop(label, sig)),
+      { label },
+    );
+  }
+
+  /**
+   * close on result (`delegation.closeOnResult`): stops the terminal of run `runId` of agent
+   * `label` once it is finished (core `finishedAt`: settled or exited, result consumed by the
+   * owner, nothing active, asked or unacknowledged), and of every descendant still live, with
+   * stop_agent's walk and sequence. Unlike stop_agent it re-checks that the agent is still that
+   * run and still finished first (`not_live` otherwise), and a settled state stays settled: only
+   * agents whose assignment was cut short are marked exited. Not on the DelegationService port:
+   * only the owner's close-on-settle timer calls it.
+   */
+  closeAfterResult(
+    label: string,
+    runId: string,
+    signal?: AbortSignal,
+  ): Promise<Outcome<StopResult>> {
+    return traced(
+      this.#d,
+      "delegation",
+      "closeAfterResult",
+      () => this.#guarded(signal, (sig) => this.#stop(label, sig, { runId })),
       { label },
     );
   }
@@ -398,6 +425,8 @@ export class Delegation implements DelegationService {
 
   async #delegate(request: DelegateRequest, signal: AbortSignal): Promise<Outcome<DelegateResult>> {
     const { settings, identity, hc } = this.#d;
+    const stopping = this.#stopFence();
+    if (stopping) return stopping;
     if (!request.definition?.trim())
       return fail(
         "invalid_request",
@@ -487,6 +516,8 @@ export class Delegation implements DelegationService {
 
   async #resume(request: ResumeRequest, signal: AbortSignal): Promise<Outcome<DelegateResult>> {
     const { settings, identity, hc, store } = this.#d;
+    const stopping = this.#stopFence();
+    if (stopping) return stopping;
     if (!request.task?.trim())
       return fail(
         "invalid_request",
@@ -1200,10 +1231,18 @@ export class Delegation implements DelegationService {
 
   // ---- stop -----------------------------------------------------------------------------------
 
-  async #stop(label: string, signal: AbortSignal): Promise<Outcome<StopResult>> {
+  async #stop(
+    label: string,
+    signal: AbortSignal,
+    close?: { runId: string },
+  ): Promise<Outcome<StopResult>> {
     const { identity, store, hc, sessions, settings, clock, logger } = this.#d;
     const root = findOwnedAgent(store, identity, label);
     if (!root.ok) return root;
+    if (close) {
+      const refused = this.#closeRefusal(root.value, close.runId);
+      if (refused) return refused;
+    }
     for (const run of this.#inFlight) {
       if (run === root.value.state.runId)
         return fail(
@@ -1213,56 +1252,13 @@ export class Delegation implements DelegationService {
           { label },
         );
     }
-    const world = await this.#world(signal);
-    interface Target {
-      label: string;
-      runId: string;
-      state?: AgentState;
-      mailbox?: MailboxId;
-      terminal?: HcTerminal;
-    }
-    const byRun = (runId: string) => world.terminals.find((t) => t.labels[LABEL_RUN] === runId);
-    const toTarget = (entry: MailboxEntry): Target => {
-      const terminal = byRun(entry.state.runId);
-      return {
-        label: entry.state.label,
-        runId: entry.state.runId,
-        state: entry.state,
-        mailbox: entry.mailbox,
-        ...(terminal ? { terminal } : {}),
-      };
-    };
-    // Descendants by the ownerSessionId chain of mailbox states and by pelegate.owner labels
-    // (never `parent`: outlive_parent children keep a stale pointer, design 4.6).
-    const levels: Target[][] = [[toTarget(root.value)]];
-    const seen = new Set<string>([root.value.state.runId]);
-    for (let frontier = levels[0]!; frontier.length > 0;) {
-      const owners = new Set(
-        frontier.flatMap((t) => (t.state?.piSessionId ? [t.state.piSessionId] : [])),
-      );
-      const next: Target[] = [];
-      for (const entry of world.scope) {
-        if (seen.has(entry.state.runId) || !owners.has(entry.state.ownerSessionId)) continue;
-        seen.add(entry.state.runId);
-        next.push(toTarget(entry));
-      }
-      for (const terminal of world.terminals) {
-        const run = terminal.labels[LABEL_RUN];
-        if (!run || seen.has(run) || !owners.has(terminal.labels[LABEL_OWNER] ?? "")) continue;
-        seen.add(run);
-        next.push({
-          label: terminal.labels[LABEL_LABEL] ?? terminal.address,
-          runId: run,
-          terminal,
-        });
-      }
-      if (next.length > 0) levels.push(next);
-      frontier = next;
-    }
+    const reap = { hc, store, clock, logger, settings, scopeId: identity.scopeId };
+    const world = await readScopeWorld(reap, signal);
+    const rootTarget = targetOf(world, root.value);
     // No terminal carries the run label: "gone" is only proof on the core the agent was launched
     // under. After an hc core change every list is empty, and marking live children exited would
     // let them overwrite it later and deliver a duplicate result (R17).
-    const foreign = levels
+    const foreign = walkSubtree(world, [rootTarget])
       .flat()
       .filter(
         (t) => !t.terminal && t.state?.coreId !== undefined && t.state.coreId !== world.coreId,
@@ -1274,85 +1270,10 @@ export class Delegation implements DelegationService {
         "Reconnect to the original core (hc server status shows the core id), then call stop_agent again; the agents may still be running there.",
         { labels: foreign.map((t) => t.label), coreId: world.coreId },
       );
-    const stopped: string[] = [];
-    const removed: TerminalId[] = [];
-    const warnings: string[] = [];
-    const unconfirmed: string[] = [];
-    // Deepest first, so a parent never outlives a child it could still steer.
-    for (const level of [...levels].reverse()) {
-      const results = await Promise.all(
-        level.map(async (target) => {
-          if (!target.terminal)
-            return {
-              target,
-              status: "gone" as const,
-              warnings: [] as string[],
-            };
-          const done = await terminate(
-            { hc, clock, logger, settings },
-            {
-              terminal: target.terminal.address,
-              runId: target.runId,
-              ...(target.state?.coreId === undefined
-                ? {}
-                : { expectedCoreId: target.state.coreId }),
-              interrupt: true,
-              signal,
-            },
-          );
-          return { target, status: done.status, warnings: done.warnings };
-        }),
-      );
-      for (const { target, status, warnings: notes } of results) {
-        warnings.push(...notes);
-        const address = target.terminal?.address;
-        if (status === "aborted") throw new DOMException("stop aborted", "AbortError");
-        if (status === "removed" || status === "gone") {
-          stopped.push(target.label);
-          if (status === "removed" && address) removed.push(address);
-          this.#markExited(target.mailbox, target.state);
-        } else if (status === "unverified") {
-          unconfirmed.push(target.label);
-          warnings.push(
-            `${target.label}: kill sent, exit unconfirmed (terminal ${address}); it is not marked exited. Check it with hc and retry stop_agent.`,
-          );
-        } else {
-          unconfirmed.push(target.label);
-          warnings.push(
-            `${target.label}: not stopped (terminal ${address}); see the notes above for why.`,
-          );
-        }
-      }
-    }
-    // Survivors (FM-17): anything of this subtree still live, such as an agent started while stopping.
-    const reported = new Set(
-      levels
-        .flat()
-        .flatMap((t) => (t.terminal && unconfirmed.includes(t.label) ? [t.terminal.address] : [])),
-    );
-    const after = await hc.list({ labels: { [LABEL_SCOPE]: identity.scopeId } }, signal);
-    const subtree = new Set(
-      levels.flat().flatMap((t) => (t.state?.piSessionId ? [t.state.piSessionId] : [])),
-    );
-    for (const terminal of after.terminals) {
-      if (terminal.state !== "live" || reported.has(terminal.address)) continue;
-      const inSubtree =
-        seen.has(terminal.labels[LABEL_RUN] ?? "") ||
-        subtree.has(terminal.labels[LABEL_OWNER] ?? "");
-      if (inSubtree)
-        warnings.push(
-          `Agent ${terminal.labels[LABEL_LABEL] ?? terminal.address} (terminal ${terminal.address}) is still live after stop; run stop_agent for it.`,
-        );
-    }
-    // The target comes first, then its descendants by depth.
-    const order = [
-      label,
-      ...levels
-        .slice(1)
-        .flat()
-        .map((t) => t.label),
-    ];
-    stopped.sort((a, b) => order.indexOf(a) - order.indexOf(b));
+    const { stopped, removed, warnings } = await reapSubtree(reap, world, [rootTarget], {
+      keepSettled: close !== undefined,
+      signal,
+    });
     let sessionFile = root.value.state.piSessionFile;
     if (!sessionFile) {
       try {
@@ -1371,22 +1292,50 @@ export class Delegation implements DelegationService {
     });
   }
 
-  /** The child is proven dead: record it. Never called after an unconfirmed kill. */
-  #markExited(mailbox: MailboxId | undefined, seen: AgentState | undefined): void {
-    if (!mailbox || !seen) return;
-    const { store, clock, logger } = this.#d;
+  /**
+   * A child whose own state carries the stop fence starts nothing: its owner is stopping it and
+   * its subtree (shared/reap.ts), and a new agent would outlive that stop.
+   */
+  #stopFence(): Failure | undefined {
+    const { identity, store } = this.#d;
+    if (!isFenced(store, identity)) return undefined;
+    return fail(
+      "owner_stopping",
+      "Your owner is stopping you and every agent you started, so no new agent can be started.",
+      "Do not retry. Finish your turn with what you have; your owner can resume your session later.",
+      { label: identity.child!.label },
+    );
+  }
+
+  /** close on result runs only for the same run, still finished; otherwise the reason. */
+  #closeRefusal(entry: MailboxEntry, runId: string): Failure | undefined {
+    const { store, settings } = this.#d;
+    const { state } = entry;
+    if (state.runId !== runId)
+      return fail(
+        "not_live",
+        `Agent ${JSON.stringify(state.label)} was relaunched (run ${state.runId}, not ${runId}), so the settled run's terminal is not closed.`,
+        "Nothing to do: the new run has its own close on result.",
+        { label: state.label },
+      );
+    let finished: number | undefined;
     try {
-      const state = store.readState(mailbox) ?? seen;
-      if (state.lifecycle === "exited") return;
-      store.writeState(mailbox, {
-        ...state,
-        lifecycle: "exited",
-        updatedAt: clock.now(),
-      });
+      finished = finishedAt(readMailboxView(store, settings, entry.mailbox, state).facts);
     } catch (error) {
-      logger.warn(`Could not mark ${seen.label} exited: ${errorText(error)}`, {
-        label: seen.label,
-      });
+      return fail(
+        "io",
+        `Agent ${JSON.stringify(state.label)}'s mailbox could not be read (${errorText(error)}), so its terminal was left open.`,
+        `Fix the mailbox file named above, or close it with stop_agent "${state.label}".`,
+        { label: state.label },
+      );
     }
+    if (finished === undefined)
+      return fail(
+        "not_live",
+        `Agent ${JSON.stringify(state.label)} is no longer finished (lifecycle ${state.lifecycle}; a steer, reply or resume reached it, or its result is not consumed yet), so its terminal stays open.`,
+        "Nothing to do: it closes on its next settle.",
+        { label: state.label },
+      );
+    return undefined;
   }
 }

@@ -30,8 +30,18 @@ export const pelegateCommand: CommandDef = {
         "hc or the agent store could not be read, so this list may be incomplete. Check that `hc server start` is running, then run /pelegate again.",
       );
     }
+    const hidden = snap.hiddenFinished ?? 0;
+    if (hidden > 0) {
+      notes.unshift(
+        `${hidden} finished agent${hidden === 1 ? "" : "s"} hidden. Set ui.showFinishedAgents to true to show them, or ask the model to call list_agents with include_finished.`,
+      );
+    }
     if (snap.agents.length === 0) {
-      notes.unshift("No agents. Ask the model to start one with the delegate_agent tool.");
+      notes.unshift(
+        hidden > 0
+          ? "No unfinished agents."
+          : "No agents. Ask the model to start one with the delegate_agent tool.",
+      );
     }
     const lines = snap.agents.map((a) => {
       const task = a.task ? truncate(oneLine(a.task), ctx.settings.ui.taskMaxChars) : "no task";

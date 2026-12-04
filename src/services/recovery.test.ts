@@ -64,7 +64,14 @@ test("recover: live terminals are reattached by label and left untouched", async
   assert.equal(refreshed.length, 1, "the status view is refreshed afterwards");
   for (const call of w.hc.callsTo("terminal.list")) {
     assert.equal(call.params.all, true, "finished terminals must be listed (F7)");
-    assert.deepEqual(call.params.labels, { "pelegate.owner": w.identity.sessionId });
+    // Reconciliation lists this owner's terminals; the orphan sweep lists this scope's only.
+    assert.ok(
+      [
+        JSON.stringify({ "pelegate.owner": w.identity.sessionId }),
+        JSON.stringify({ "pelegate.scope": w.identity.scopeId }),
+      ].includes(JSON.stringify(call.params.labels)),
+      JSON.stringify(call.params.labels),
+    );
     assert.equal("children_of" in call.params, false, "never reconcile by children_of (S1)");
   }
   assert.equal(w.hc.callsTo("terminal.kill").length, 0);
@@ -128,7 +135,7 @@ test("recover: a second run changes nothing and says nothing (idempotent)", asyn
   assert.equal(w.notifier.delivered.length, 1);
 });
 
-test("recover: a terminal hc no longer knows is exited too; a settled agent gets no synthetic result", async (t) => {
+test("recover: a terminal hc no longer knows is exited too; a settled agent stays settled with no synthetic result", async (t) => {
   const { w, recovery } = setup(t);
   const gone = await launchAgent(w, { label: "gone" });
   const settled = await launchAgent(w, {
@@ -141,10 +148,11 @@ test("recover: a terminal hc no longer knows is exited too; a settled agent gets
     await w.hc.rm(x.term!.address);
   }
   const report = await recovery.recover();
-  assert.deepEqual(report.exited, ["gone", "idle"]);
+  assert.deepEqual(report.exited, ["gone"]);
   assert.equal(results(w, gone.mailbox).length, 1);
   assert.deepEqual(results(w, settled.mailbox), []);
-  assert.equal(w.store.readState(settled.mailbox)?.lifecycle, "exited");
+  // Its terminal closed after it settled (close on result): it finished, it did not exit.
+  assert.equal(w.store.readState(settled.mailbox)?.lifecycle, "settled");
 });
 
 test("recover (FM-19): a state written before terminal.run (crash at that step) is exited with its unanswered request", async (t) => {
@@ -589,4 +597,51 @@ test("gc: an hc failure while reclaiming is an issue, and the other cleanups sti
   assert.equal(report.removedMailboxes, 1);
   assert.equal(w.store.readState(settled.mailbox), undefined);
   assert.ok(report.issues.some((m) => /could not be checked/.test(m) && /Check hc/.test(m)));
+});
+
+// -- orphan sweep ------------------------------------------------------------------------------
+
+test("sweep: a grandchild left live under an exited owner is fenced, reaped and reported once", async (t) => {
+  const { w, recovery } = setup(t, { delegation: { stopGraceMs: 0 } });
+  await launchAgent(w, { label: "lead", lifecycle: "exited", withTerminal: false });
+  const grand = await launchAgent(w, { label: "grand", ownerSessionId: "child-lead" });
+  const deeper = await launchAgent(w, { label: "deeper", ownerSessionId: "child-grand" });
+  // Outside this scope: never touched, even with the same dead owner.
+  const foreign = await launchAgent(w, {
+    label: "foreign",
+    ownerSessionId: "child-lead",
+    scopeId: "another-scope",
+  });
+  // Owned by the scope's root session: outlives the root by design, never swept.
+  const mine = await launchAgent(w, { label: "mine" });
+  await drive(w, () => recovery.recover());
+  assert.equal(w.hc.peek(grand.term!.address), undefined, "the orphan is reaped");
+  assert.equal(w.hc.peek(deeper.term!.address), undefined, "with its subtree");
+  assert.equal(w.hc.peek(foreign.term!.address)?.state, "live");
+  assert.equal(w.hc.peek(mine.term!.address)?.state, "live");
+  assert.ok(w.store.readState(grand.mailbox)?.stoppingAt !== undefined, "fenced first");
+  const alerts = w.notifier.alerts.filter((a) => /orphaned agent/.test(a.text));
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0]!.text, /closed 2 orphaned agents: grand, deeper/);
+  // A second sweep finds nothing and says nothing.
+  await drive(w, () => recovery.recover());
+  assert.equal(w.notifier.alerts.filter((a) => /orphaned agent/.test(a.text)).length, 1);
+});
+
+test("sweep negative control: a grandchild whose owner still runs is left alone", async (t) => {
+  const { w, recovery } = setup(t, { delegation: { stopGraceMs: 0 } });
+  await launchAgent(w, { label: "lead" });
+  const grand = await launchAgent(w, { label: "grand", ownerSessionId: "child-lead" });
+  await drive(w, () => recovery.recover());
+  assert.equal(w.hc.peek(grand.term!.address)?.state, "live");
+  assert.equal(w.hc.callsTo("terminal.kill").length, 0);
+});
+
+test("sweep: GC runs it too and lists the closed agents", async (t) => {
+  const { w, recovery } = setup(t, { delegation: { stopGraceMs: 0 } });
+  await launchAgent(w, { label: "lead", lifecycle: "exited", withTerminal: false });
+  const grand = await launchAgent(w, { label: "grand", ownerSessionId: "child-lead" });
+  const report = await drive(w, () => recovery.collectGarbage());
+  assert.deepEqual(report.reclaimedOrphans, ["grand"]);
+  assert.equal(w.hc.peek(grand.term!.address), undefined);
 });

@@ -81,6 +81,26 @@ export const delegationSection = section({
     description:
       "Time stop waits for hc to report the terminal finished after kill before giving up on removing it.",
   }),
+  stopMaxRounds: count({
+    default: 8,
+    minimum: 1,
+    maximum: 64,
+    description:
+      "Most levels one stop (stop_agent or close on result) reaps, top-down, re-reading the subtree after each level so agents started meanwhile are reaped too. When reached, the stop reports what is still live instead of looping.",
+  }),
+  closeOnResult: bool({
+    default: true,
+    description:
+      "Close a child's terminal, and any descendant still live, once the owner has consumed its result and closeOnResultDelayMs has passed (interrupt, stopGraceMs, kill, remove). Its mailbox, evidence and session file stay, so resume_agent continues it in a fresh terminal and read_evidence keeps working. False keeps settled children running until stop_agent.",
+    po: true,
+  }),
+  closeOnResultDelayMs: ms({
+    default: 0,
+    minimum: 0,
+    maximum: 600000,
+    description:
+      "Time a settled child's terminal stays open after the owner consumed its result. A steer, reply or resume arriving within it cancels the close. 0 closes at once; follow-ups go through resume_agent.",
+  }),
   orphanTtlMs: ms({
     default: 86400000,
     minimum: 0,

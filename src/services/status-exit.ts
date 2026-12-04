@@ -45,7 +45,13 @@ export interface SettleResult {
   /** The request the synthetic result answers. */
   requestId?: string;
   /** Why nothing was done: another run owns the mailbox, or the agent was already settled. */
-  skipped?: "superseded" | "already_exited" | "missing" | "core_unknown" | "core_mismatch";
+  skipped?:
+    | "superseded"
+    | "already_exited"
+    | "already_settled"
+    | "missing"
+    | "core_unknown"
+    | "core_mismatch";
 }
 
 const RUNNING_LIFECYCLES = ["starting", "accepted", "running", "awaiting-owner"];
@@ -145,6 +151,13 @@ export async function settleDeadAgent(
     clearExitedLeftovers(deps, mailbox, runId);
     return { marked: false, skipped: "already_exited" };
   }
+  // A settled agent whose terminal closed (close on result, or a stop after it settled) finished
+  // normally: it stays settled, so it reads as done rather than as an exit.
+  if (
+    before.lifecycle === "settled" &&
+    unansweredRequestId(deps.store, mailbox, before) === undefined
+  )
+    return { marked: false, skipped: "already_settled" };
 
   // The only await sits before the check-and-append below, which is synchronous, so two settlers
   // in this process cannot both append for one request.

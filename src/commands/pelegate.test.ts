@@ -128,6 +128,19 @@ test("empty list says there are no agents and how to start one", async () => {
   assert.doesNotMatch(withAgent, /No agents/);
 });
 
+test("hidden finished agents are counted with how to show them", async () => {
+  const [text, level] = await run({ hiddenFinished: 3 });
+  assert.equal(level, "info");
+  assert.match(text, /No unfinished agents\./);
+  assert.match(text, /3 finished agents hidden\. Set ui\.showFinishedAgents/);
+  assert.doesNotMatch(text, /delegate_agent tool/);
+  const [one] = await run({ agents: [row("a")], hiddenFinished: 1 });
+  assert.match(one, /1 finished agent hidden\./);
+  // negative control: nothing hidden, no count
+  const [none] = await run({ agents: [row("a")] });
+  assert.doesNotMatch(none, /hidden/);
+});
+
 test("unavailable warns with cause and action", async () => {
   const [text, level] = await run({
     unavailable: true,

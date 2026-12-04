@@ -103,8 +103,11 @@ test("duplicate hc finished and removed events settle the agent once", async (t)
     });
   world.w.hc.injectMissed();
   await world.flush(8);
-  await world.w.hc.kill(first.terminalId);
-  await world.w.hc.rm(first.terminalId);
+  // Close on result may already have removed the finished terminal once the exit was consumed.
+  if (world.w.hc.peek(first.terminalId) !== undefined) {
+    await world.w.hc.kill(first.terminalId);
+    await world.w.hc.rm(first.terminalId);
+  }
   world.w.hc.emit({ type: "removed", terminal: first.terminalId, data: {} });
   await world.flush(8);
   await world.owner.status.refresh();

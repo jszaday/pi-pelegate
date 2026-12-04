@@ -26,6 +26,7 @@
 //   `quarantine(mailbox, file)` that moves it to `rejected/`.
 // - After a Notifier that buffers (the CoalescingNotifier) returns, the notice is only in memory
 //   until its window closes; a crash inside that window loses it (see owner-notices.ts).
+// - A fenced child (its owner is stopping it, shared/reap.ts) delivers nothing; see #drainMailbox.
 
 import { correlate } from "../core/correlation.ts";
 import { inSequence, kindIndex, planDelivery } from "../core/delivery.ts";
@@ -38,6 +39,7 @@ import type { MailboxId, MailboxStore } from "../ports/store.ts";
 import type { CommonDeps } from "./shared/deps.ts";
 import { LifecycleGuard } from "./shared/lifecycle-guard.ts";
 import { listOwnedAgents } from "./shared/owned-agents.ts";
+import { isFenced } from "./shared/stop-fence.ts";
 import { formatOwnerRecord } from "./messaging-format.ts";
 
 export interface OwnerWatcherDeps extends CommonDeps {
@@ -163,6 +165,10 @@ export class OwnerWatcher implements Lifecycle {
 
   #drainMailbox(run: Run, mailbox: MailboxId): void {
     const { store, identity, settings } = this.#deps;
+    // Our owner is stopping us and our subtree (the stop fence): hold our children's records, so
+    // a "child exited" result cannot wake us into respawning it. A resume starts a fresh process
+    // without the fence, and the held records are delivered then.
+    if (isFenced(store, identity)) return;
     this.#retryMarks(run, mailbox);
     const state = store.readState(mailbox);
     // Not ours any more (state rewritten for another owner session): nothing to deliver.
