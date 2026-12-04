@@ -852,6 +852,11 @@ export class Delegation implements DelegationService {
       }
       if (!r.prior) return;
       store.delete(r.mailbox, "request", r.requestId);
+      // A result for the rolled-back request (a synthetic one written when the kill reported
+      // `finished`) answers nothing the owner asked for.
+      for (const stored of store.list(r.mailbox, ["result"]))
+        if (stored.record.requestId === r.requestId)
+          store.delete(r.mailbox, "result", stored.record.id);
       if (r.prior.bootstrap) store.writeBootstrap(r.mailbox, r.prior.bootstrap);
       store.writeState(r.mailbox, r.prior.state);
     } catch (error) {

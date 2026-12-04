@@ -9,7 +9,7 @@
 //   agent was launched under (R17); nothing here kills, removes or marks exited across cores.
 // - An agent whose terminal hc reports finished or removed is settled through `settleDeadAgent`
 //   (synthetic `exited` result, state `exited`), except while its launch is still inside
-//   `launch.startupTimeoutMs`: the launching call owns that rollback.
+//   the startup wait and its rollback (see `#launching`): the launching call owns that rollback.
 // - Attention reminders live in memory, so after a /reload an unresolved condition is announced
 //   again (TODO(attention-restart-dedupe) below).
 // - Only this owner's own children appear (R13). Grandchildren are not listed.
@@ -457,12 +457,18 @@ export class StatusTrackerService implements StatusTracker {
       : { liveness: "removed", activity: "unknown", ...recorded };
   }
 
-  /** The launching call still owns this agent's startup and rollback. */
+  /**
+   * The launching call still owns this agent's startup and rollback: its startup wait, then the
+   * rollback's stop (grace, verification and one status poll), whose kill reports `finished`.
+   */
   #launching(state: AgentState): boolean {
-    return (
-      state.lifecycle === "starting" &&
-      this.#d.clock.now() - state.updatedAt < this.#d.settings.launch.startupTimeoutMs
-    );
+    const { launch, delegation } = this.#d.settings;
+    const window =
+      launch.startupTimeoutMs +
+      delegation.stopGraceMs +
+      delegation.stopVerifyTimeoutMs +
+      launch.statusPollMs;
+    return state.lifecycle === "starting" && this.#d.clock.now() - state.updatedAt < window;
   }
 
   #project(): void {

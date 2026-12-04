@@ -282,7 +282,7 @@ test("status (FM-18): a finished event of a superseded run does not touch the ne
 });
 
 test("status: a launch inside the startup window is left to its launcher; later it is settled", async (t) => {
-  const { w, tracker } = setup(t);
+  const { w, tracker } = setup(t, { health: { staleScanMs: 1000 } });
   const a = await launchAgent(w, {
     lifecycle: "starting",
     childAccepted: false,
@@ -293,7 +293,14 @@ test("status: a launch inside the startup window is left to its launcher; later 
   await settle();
   assert.equal(w.store.readState(a.mailbox)?.lifecycle, "starting", "launch still owns this");
   assert.deepEqual(kinds(w, a.mailbox), []);
+  // The startup wait is over but the launcher's rollback (stop, verify, poll) is still running.
   await w.clock.advanceAsync(w.settings.launch.startupTimeoutMs);
+  await settle();
+  assert.equal(w.store.readState(a.mailbox)?.lifecycle, "starting", "rollback window");
+  assert.deepEqual(kinds(w, a.mailbox), []);
+  const { stopGraceMs, stopVerifyTimeoutMs } = w.settings.delegation;
+  await w.clock.advanceAsync(stopGraceMs + stopVerifyTimeoutMs + w.settings.launch.statusPollMs);
+  await w.clock.advanceAsync(w.settings.health.staleScanMs);
   await settle();
   assert.equal(w.store.readState(a.mailbox)?.lifecycle, "exited");
   assert.equal(kinds(w, a.mailbox).length, 1);

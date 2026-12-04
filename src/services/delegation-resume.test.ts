@@ -262,6 +262,36 @@ test("a failed resume restores the previous state and bootstrap and deletes its 
   expectOk(await resume(world, "result:worker#1"));
 });
 
+test("a failed resume also deletes a result written for its rolled-back request", async (t) => {
+  const world = await newWorld(t, {
+    settings: settingsWith({ launch: { startupTimeoutMs: 1000 } }),
+  });
+  const first = await settledAgent(world, "worker");
+  world.child = "silent";
+  world.onRun = () => {
+    // What the status tracker writes when the rollback's kill reports `finished`.
+    const request = world.w.store.list(first.mailbox, ["request"]).at(-1)!.record;
+    world.w.store.append(first.mailbox, "result", {
+      version: 1,
+      kind: "result",
+      id: world.w.ids.uuid(),
+      runId: request.runId,
+      ownerSessionId: OWNER_SESSION_ID,
+      scopeId: SCOPE_ID,
+      label: "worker",
+      createdAt: world.w.clock.now(),
+      requestId: request.id,
+      piSessionId: "p",
+      outcome: "exited",
+      completedAt: world.w.clock.now(),
+    });
+  };
+  const pending = resume(world, "result:worker#1");
+  await world.w.clock.advanceAsync(2000);
+  expectFailure(await pending, "startup_timeout");
+  assert.equal(world.w.store.list(first.mailbox, ["result"]).length, 1, "only the earlier result");
+});
+
 test("abort during resume rolls back to the previous mailbox", async (t) => {
   const world = await newWorld(t, {
     settings: settingsWith({ launch: { startupTimeoutMs: 600000 } }),
