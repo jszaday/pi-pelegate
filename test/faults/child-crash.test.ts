@@ -8,6 +8,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { expectOk, lifecycleWorld, type LifecycleWorld } from "../support/lifecycle-world.ts";
+import { settingsWith } from "../support/store-fixtures.ts";
 import { crashSide } from "./support/crash-owner.ts";
 
 async function delegated(world: LifecycleWorld) {
@@ -64,8 +65,13 @@ test("child killed by a signal mid-turn: the signal is in the failure text", asy
   assert.equal(world.w.store.readState(child.mailbox)!.lifecycle, "exited");
 });
 
-test("retained pane: a crashed child's finished terminal stays known to hc and shows as finished, not live", async (t) => {
-  const world = lifecycleWorld(t);
+test("retained pane (closeOnResult off): a crashed child's finished terminal stays known to hc and shows as finished, not live", async (t) => {
+  const world = lifecycleWorld(t, {
+    settings: settingsWith({
+      delegation: { closeOnResult: false },
+      ui: { showFinishedAgents: true },
+    }),
+  });
   const { out, child } = await delegated(world);
   world.w.hc.exit(out.terminalId, { exit_code: 139, reason: "exited" });
   await world.flush(8);
@@ -73,7 +79,9 @@ test("retained pane: a crashed child's finished terminal stays known to hc and s
   assert.equal(known.length, 1, "the pane is retained for inspection");
   assert.equal(known[0]!.state, "finished");
   assert.deepEqual(await world.liveTerminals(), []);
-  const listing = expectOk(await world.owner.inspection.listAgents());
+  const listing = expectOk(
+    await world.owner.inspection.listAgents(undefined, { includeFinished: true }),
+  );
   assert.equal(listing.agents.length, 1);
   assert.equal(listing.agents[0]!.lifecycle, "exited");
   assert.equal(listing.agents[0]!.liveness, "finished");
@@ -81,6 +89,21 @@ test("retained pane: a crashed child's finished terminal stays known to hc and s
   assert.equal(world.owner.status.snapshot().agents[0]!.state, "lost");
   // The mailbox, not the pane, is the durable record: it still holds the result.
   assert.equal(results(world, child.mailbox).length, 1);
+});
+
+test("crashed child with closeOnResult on (default): the finished pane is removed once its failure result is delivered", async (t) => {
+  const world = lifecycleWorld(t, { settings: settingsWith({ ui: { showFinishedAgents: true } }) });
+  const { out, child } = await delegated(world);
+  world.w.hc.exit(out.terminalId, { exit_code: 139, reason: "exited" });
+  await world.flush(8);
+  assert.deepEqual(await world.knownTerminals(), [], "no pane left behind");
+  assert.deepEqual(await world.liveTerminals(), []);
+  assert.equal(results(world, child.mailbox).length, 1, "the mailbox keeps the result");
+  assert.equal(
+    world.seenOf("result").length,
+    1,
+    "the failure was delivered once, before the close",
+  );
 });
 
 test("child pane removed mid-turn (hc no longer lists it): reported as gone, one failure result", async (t) => {
@@ -146,13 +169,14 @@ test("child run that ends in an error is an error result, not a success (FM-16)"
   assert.match(notices[0]!.content, /provider overloaded/);
 });
 
-test("child crashes after writing its result: result delivered once, outcome completed, no synthetic failure", async (t) => {
+test("child result delivered, then closed by close on result: result delivered once, outcome completed, no synthetic failure", async (t) => {
   const world = lifecycleWorld(t);
   const { out, child } = await delegated(world);
   await child.finish("all good");
   await world.flush(6);
   assert.equal(world.seenOf("result").length, 1);
-  world.w.hc.exit(out.terminalId, { exit_code: 139, reason: "exited" });
+  // Close on result removes the finished terminal itself: there is no pane left to crash.
+  assert.deepEqual(await world.knownTerminals(), [], "the pane was closed after the result");
   await world.flush(10);
   const notices = world.seenOf("result");
   assert.equal(notices.length, 1, JSON.stringify(world.seen().map((n) => n.content)));
@@ -163,21 +187,37 @@ test("child crashes after writing its result: result delivered once, outcome com
   assert.deepEqual(world.w.logger.at("error"), []);
 });
 
-// The result is safe, but the pane dying afterwards rewrites the finished assignment as `exited`
-// and the widget shows it as `lost`, as if the work had failed.
-// TODO(status-exit-settled) P2: src/services/status-exit.ts settleDeadAgent writes lifecycle
-// "exited" even when the state is `settled` (it has no unanswered request); only running
-// lifecycles should become exited (core/agent-state.ts mergeLifecycle does that). Current
-// behavior: lifecycle exited, presentation state lost, completedRequestId kept.
-test.todo("TODO(status-exit-settled) child pane dies after its result: state stays settled, widget not lost", async (t) => {
-  const world = lifecycleWorld(t);
+const keepPane = () =>
+  settingsWith({ delegation: { closeOnResult: false }, ui: { showFinishedAgents: true } });
+
+test("child crashes after writing its result (pane kept): result delivered once, outcome completed, no synthetic failure", async (t) => {
+  const world = lifecycleWorld(t, { settings: keepPane() });
+  const { out, child } = await delegated(world);
+  await child.finish("all good");
+  await world.flush(6);
+  assert.equal(world.seenOf("result").length, 1);
+  world.w.hc.exit(out.terminalId, { exit_code: 139, reason: "exited" });
+  await world.flush(10);
+  const notices = world.seenOf("result");
+  assert.equal(notices.length, 1, JSON.stringify(world.seen().map((n) => n.content)));
+  assert.equal(notices[0]!.details?.outcome, "completed");
+  assert.equal(results(world, child.mailbox).length, 1, "no synthetic result added");
+  assert.equal(world.w.store.readState(child.mailbox)!.completedRequestId, out.requestId);
+  assert.deepEqual(world.w.logger.at("error"), []);
+});
+
+// The result is safe; the pane dying afterwards must not rewrite the finished assignment as
+// `exited` (the widget would show it as `lost`, as if the work had failed).
+test("child pane dies after its result: state stays settled, widget shows done, not lost", async (t) => {
+  const world = lifecycleWorld(t, { settings: keepPane() });
   const { out, child } = await delegated(world);
   await child.finish("all good");
   await world.flush(6);
   world.w.hc.exit(out.terminalId, { exit_code: 139, reason: "exited" });
   await world.flush(10);
   assert.equal(world.w.store.readState(child.mailbox)!.lifecycle, "settled");
-  assert.notEqual(world.owner.status.snapshot().agents[0]!.state, "lost");
+  assert.equal(world.owner.status.snapshot().agents[0]!.state, "done");
+  assert.equal(world.seenOf("result").length, 1, "no failure notice for finished work");
 });
 
 test("child crashes after writing its result while the owner is down: restart delivers it once, outcome completed", async (t) => {
@@ -197,10 +237,10 @@ test("child crashes after writing its result while the owner is down: restart de
   assert.equal(world.seenOf("result").length, 1);
 });
 
-// Same cause as above, on the recovery path: the owner is told a finished agent "was found no
-// longer running and marked exited".
-test.todo("TODO(status-exit-settled) restart after the pane died post-result: no recovery notice for finished work", async (t) => {
-  const world = lifecycleWorld(t);
+// Same cause as above, on the recovery path: the owner must not be told a finished agent "was
+// found no longer running and marked exited".
+test("restart after the pane died post-result: no recovery notice for finished work", async (t) => {
+  const world = lifecycleWorld(t, { settings: keepPane() });
   const { out, child } = await delegated(world);
   await crashSide(world.owner);
   await child.finish("finished then died");

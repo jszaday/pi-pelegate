@@ -17,7 +17,9 @@ function orphanWorld(t: Parameters<typeof lifecycleWorld>[0]): LifecycleWorld {
   return lifecycleWorld(t, {
     settings: settingsWith({
       mailbox: { noticeCoalesceMs: 0, retentionMs: 3600000 },
-      delegation: { orphanTtlMs: 600000 },
+      // Close on result would close the idle finished children by itself: these tests are about
+      // the orphan sweep, so the children stay open until it reclaims them.
+      delegation: { orphanTtlMs: 600000, closeOnResult: false },
     }),
   });
 }
@@ -61,7 +63,9 @@ test("orphan gc: once the owner's terminal is gone for good and the TTL passed, 
   const report = await world.drive(other.collectGarbage());
   assert.deepEqual(report.reclaimedOrphans, ["scout"], JSON.stringify(report.issues));
   assert.deepEqual(await world.liveTerminals(), [], "no leaked terminal");
-  assert.equal(entryOf(world, "scout")!.state.lifecycle, "exited");
+  // The child had answered, so a stop leaves it settled (done); only unfinished work is exited.
+  assert.equal(entryOf(world, "scout")!.state.lifecycle, "settled");
+  assert.equal(recordsOf(world, "scout", "result").length, 1, "no synthetic result added");
   // Idempotent: a second sweep neither re-stops nor re-settles it.
   const kills = world.w.hc.callsTo("terminal.kill").length;
   const again = await world.drive(other.collectGarbage());
@@ -138,41 +142,33 @@ test("orphan gc: a result the dead owner never received survives the reclaim and
   assert.equal(world.seenOf("result").length, 1, "never delivered twice");
 });
 
-// TODO(gc-unprocessed-result) P2: `MailboxStore.collect` removes any settled or exited mailbox older
-// than the retention cutoff without checking that the owner processed its results, so a result the
-// owner never received (owner down for longer than `mailbox.retentionMs`) is deleted unseen.
-// Current behavior: the mailbox and its undelivered result are removed silently.
-test(
-  "retention after a long owner outage keeps a mailbox whose result was never delivered (TODO(gc-unprocessed-result))",
-  { todo: "collect ignores the owner's processed marks" },
-  async (t) => {
-    const world = orphanWorld(t);
-    await world.startOwner();
-    expectOk(
-      await world.drive(world.owner.delegation.delegate({ definition: "scout", task: "long" })),
-    );
-    const child = world.child("scout");
-    await child.startup;
-    await crashSide(world.owner);
-    await child.finish("never seen");
-    await world.flush(4);
-    const other = otherOwnerRecovery(world);
-    world.w.hc.exit(OWNER_TERMINAL);
-    world.w.clock.advance(
-      world.settings.mailbox.retentionMs + world.settings.delegation.orphanTtlMs,
-    );
-    await world.drive(other.collectGarbage());
-    world.w.clock.advance(world.settings.mailbox.retentionMs + 1);
-    await world.drive(other.collectGarbage());
-    assert.equal(mailboxes(world).length, 1, "the undelivered result's mailbox was removed");
-    const fresh = world.buildOwner();
-    await world.startOwner(fresh);
-    await world.flush(8);
-    assert.equal(world.seenOf("result").length, 1);
-  },
-);
+// `MailboxStore.collect` keeps a settled or exited mailbox whose owner-bound records the owner has
+// not processed, however old: the owner may just be away.
+test("retention after a long owner outage keeps a mailbox whose result was never delivered", async (t) => {
+  const world = orphanWorld(t);
+  await world.startOwner();
+  expectOk(
+    await world.drive(world.owner.delegation.delegate({ definition: "scout", task: "long" })),
+  );
+  const child = world.child("scout");
+  await child.startup;
+  await crashSide(world.owner);
+  await child.finish("never seen");
+  await world.flush(4);
+  const other = otherOwnerRecovery(world);
+  world.w.hc.exit(OWNER_TERMINAL);
+  world.w.clock.advance(world.settings.mailbox.retentionMs + world.settings.delegation.orphanTtlMs);
+  await world.drive(other.collectGarbage());
+  world.w.clock.advance(world.settings.mailbox.retentionMs + 1);
+  await world.drive(other.collectGarbage());
+  assert.equal(mailboxes(world).length, 1, "the undelivered result's mailbox was removed");
+  const fresh = world.buildOwner();
+  await world.startOwner(fresh);
+  await world.flush(8);
+  assert.equal(world.seenOf("result").length, 1);
+});
 
-test("orphan gc: a child whose terminal already vanished is only recorded as exited, nothing is killed", async (t) => {
+test("orphan gc: a child whose terminal already vanished is left settled, nothing is killed", async (t) => {
   const world = orphanWorld(t);
   const child = await idleChildOfCrashedOwner(world);
   const other = otherOwnerRecovery(world);
@@ -183,5 +179,10 @@ test("orphan gc: a child whose terminal already vanished is only recorded as exi
   const report = await world.drive(other.collectGarbage());
   assert.deepEqual(report.reclaimedOrphans, [], "nothing was running, so nothing was reclaimed");
   assert.equal(world.w.hc.callsTo("terminal.kill").length, 0);
-  assert.equal(entryOf(world, "scout")!.state.lifecycle, "exited");
+  assert.equal(
+    entryOf(world, "scout")!.state.lifecycle,
+    "settled",
+    "an answered child stays settled",
+  );
+  assert.equal(recordsOf(world, "scout", "result").length, 1, "no synthetic result added");
 });

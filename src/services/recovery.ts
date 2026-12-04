@@ -224,7 +224,8 @@ export class RecoveryService implements Recovery {
     if (this.#d.clock.now() - state.updatedAt < this.#d.settings.launch.startupTimeoutMs)
       return undefined;
     try {
-      if (this.#d.store.readStartup(mailbox) !== undefined) return undefined;
+      // A resumed mailbox still holds the previous run's outcome: only this run's counts.
+      if (this.#d.store.readStartup(mailbox)?.runId === state.runId) return undefined;
     } catch {
       // An unreadable startup file counts as no outcome.
     }

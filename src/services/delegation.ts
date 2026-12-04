@@ -708,7 +708,7 @@ export class Delegation implements DelegationService {
     plan: LaunchPlan,
     signal: AbortSignal,
   ): Promise<Outcome<Reserved>> {
-    const { store, identity, ids, clock, settings } = this.#d;
+    const { store, identity, ids, clock, settings, logger } = this.#d;
     let world = await this.#world(signal);
     if (target.mode === "resume") {
       // R11: one live terminal per session. Any agent of this scope on the session blocks it,
@@ -753,8 +753,14 @@ export class Delegation implements DelegationService {
       label = target.entry!.state.label;
     } else if (target.explicitLabel !== undefined) {
       label = target.explicitLabel;
-      const holder = world.scope.find((e) => e.state.label === label)?.state;
-      if (holder)
+      const held = world.scope.find((e) => e.state.label === label);
+      const holder = held?.state;
+      // A launch whose rollback a crash cut short leaves an exited mailbox that never started:
+      // nothing to resume or read, so the label is freed (an unprocessed result keeps it).
+      if (held && this.#isNeverStarted(held)) {
+        store.remove(held.mailbox);
+        logger.info("freed the label of a launch that never started", { label });
+      } else if (holder)
         return fail(
           "label_taken",
           `Label ${JSON.stringify(label)} belongs to an existing agent (${holder.lifecycle}, definition ${holder.definition}).`,
@@ -900,6 +906,26 @@ export class Delegation implements DelegationService {
             { label },
           );
     }
+  }
+
+  /**
+   * An exited mailbox of a launch that never reported startup and has no session file, whose
+   * results the owner has all processed (recovery's synthetic failure included).
+   */
+  #isNeverStarted(entry: MailboxEntry): boolean {
+    const { store } = this.#d;
+    const { state, mailbox } = entry;
+    if (state.lifecycle !== "exited" || state.piSessionFile !== undefined) return false;
+    try {
+      if (store.readStartup(mailbox)?.runId === state.runId) return false;
+    } catch {
+      // An unreadable startup file counts as no outcome.
+    }
+    // The owner was told: recovery's synthetic failure exists and has been processed.
+    const results = store.list(mailbox, ["result"]);
+    return (
+      results.length > 0 && results.every((r) => store.isProcessed(mailbox, "owner", r.record.id))
+    );
   }
 
   /** Undoes the mailbox writes of a launch: remove a fresh mailbox, restore a resumed one. */

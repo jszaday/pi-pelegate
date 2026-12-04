@@ -255,12 +255,18 @@ test("two concurrent resumes of one session: one launches, the other is refused,
 test("stop while a resume is still launching is refused with not_live and an action; the launch is unharmed", async (t) => {
   const l = await settledScout(t);
   l.world.childMode = "silent";
+  // Close on result already killed the finished run's terminal; only later calls count.
+  const killsBefore = l.world.w.hc.callsTo("terminal.kill").length;
   const resuming = l.world.owner.delegation.resume({ session: "result:scout#1", task: "again" });
   await l.world.settle();
   const refused = expectFailure(await l.world.owner.delegation.stop("scout"), "not_live");
   assert.match(refused.message, /still starting/);
   assert.match(refused.action, /Retry stop_agent/);
-  assert.equal(l.world.w.hc.callsTo("terminal.kill").length, 0, "the stop killed nothing");
+  assert.equal(
+    l.world.w.hc.callsTo("terminal.kill").length,
+    killsBefore,
+    "the stop killed nothing",
+  );
   const done = await l.world.drive(resuming);
   expectFailure(done, "startup_timeout");
   assert.deepEqual(await l.world.liveTerminals(), [], "the failed launch rolled back cleanly");
@@ -270,6 +276,8 @@ test("interrupt during a resume launch is recorded against the new run and never
   const l = await settledScout(t);
   l.world.childMode = "silent";
   const oldRun = l.world.w.store.readState(l.child.mailbox)!.runId;
+  // Close on result already interrupted the finished run's terminal; only later calls count.
+  const interruptsBefore = l.world.w.hc.callsTo("terminal.interrupt").length;
   const resuming = l.world.owner.delegation.resume({ session: "result:scout#1", task: "again" });
   await l.world.settle();
   const receipt = expectOk(
@@ -278,7 +286,7 @@ test("interrupt during a resume launch is recorded against the new run and never
   assert.equal(receipt.hc, undefined, "no key sent to a terminal that is not this run's");
   assert.equal(
     l.world.w.hc.callsTo("terminal.interrupt").length,
-    0,
+    interruptsBefore,
     "the finished terminal of the previous run got no interrupt",
   );
   const stored = records(l, "interrupt");

@@ -40,12 +40,16 @@ export async function launchedScout(t: Cleanup): Promise<Launched> {
   return { world, child, terminal: out.terminalId, sessionId: out.sessionId };
 }
 
-/** The child finishes its request, then its terminal ends: a settled agent that resume accepts. */
+/**
+ * The child finishes its request and its terminal ends: a settled agent that resume accepts.
+ * Close on result normally removes the terminal itself; one hc still lists is ended here.
+ */
 export async function settledScout(t: Cleanup): Promise<Launched> {
   const launched = await launchedScout(t);
   await launched.child.finish("first answer");
   await launched.world.flush();
-  launched.world.w.hc.exit(launched.terminal);
+  const left = (await launched.world.knownTerminals()).some((x) => x.address === launched.terminal);
+  if (left) launched.world.w.hc.exit(launched.terminal);
   await launched.world.flush(6);
   return launched;
 }

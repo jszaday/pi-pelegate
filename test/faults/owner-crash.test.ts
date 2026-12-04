@@ -71,12 +71,14 @@ test("owner crash with terminal.run answered by hc but the reply lost: one child
   assert.deepEqual(report.exited, []);
   const child = world.child("scout");
   assert.equal((await child.startup).status, "ready", "the orphaned launch still starts");
+  assert.equal((await world.liveTerminals()).length, 1, "one live terminal while it works");
   await child.finish("done anyway");
   await world.flush(8);
 
   assert.equal(world.runs.length, 1, "no duplicate launch");
   assert.equal(world.children.length, 1, "no duplicate child");
-  assert.equal((await world.liveTerminals()).length, 1);
+  // Close on result then closes the finished child's terminal; it is not relaunched.
+  assert.equal((await world.liveTerminals()).length, 0);
   assert.equal(resultsOf(world).length, 1);
   const results = world.seenOf("result");
   assert.equal(results.length, 1, JSON.stringify(world.seen().map((n) => n.content)));

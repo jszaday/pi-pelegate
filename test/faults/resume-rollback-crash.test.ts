@@ -2,7 +2,7 @@
 // failed launch, and hc restarts while the owner is down. A fresh owner starts over the same
 // mailbox and hc. Sources: pi-herdsman docs/concepts/lifecycle.md "Restart and recovery", FM-19
 // (mid-launch crash), FM-23/37 (never relaunch on its own), R11 (one live terminal per session),
-// R17 (another core id: touch nothing), TODO(status-exit-settled).
+// R17 (another core id: touch nothing).
 
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -255,40 +255,60 @@ test("owner crash after the rollback killed the terminal but before the mailbox 
   assert.equal(mailboxes(world).length, 1);
 });
 
-// TODO(crashed-rollback-label) P3: a launch whose rollback was cut off by a crash leaves an exited
-// mailbox with no session file; it holds an explicit label until retention collects it (default
-// seven days) and neither stop_agent nor resume_agent frees it. Current behavior: `label_taken`
-// ("belongs to an existing agent (exited ...)") with the generic action to omit the label.
-test(
-  "owner crash mid-rollback of a fresh launch: the label can be reused by the same name (TODO(crashed-rollback-label))",
-  { todo: "an exited ghost mailbox holds the label for the retention period" },
-  async (t) => {
-    const world = lifecycleWorld(t, { childMode: "silent" });
-    await world.startOwner();
-    await crashSide(world.owner);
-    const doomed = new CrashableOwner(world);
-    const restore = crashAt(world, doomed, "kill", { after: true });
-    doomed.delegation
-      .delegate({ definition: "scout", task: "job", label: "slow" })
-      .catch(() => undefined);
+// A launch whose rollback was cut off by a crash leaves an exited mailbox with no session file.
+// Once the owner has been told (the synthetic failure is processed), the label is free again;
+// while that result is unprocessed the mailbox, and so the label, is kept.
+async function crashedRollback(world: LifecycleWorld) {
+  await world.startOwner();
+  await crashSide(world.owner);
+  const doomed = new CrashableOwner(world);
+  const restore = crashAt(world, doomed, "kill", { after: true });
+  doomed.delegation
+    .delegate({ definition: "scout", task: "job", label: "slow" })
+    .catch(() => undefined);
+  await world.drive(
+    new Promise<void>((resolve) => {
+      const poll = (): void => (doomed.dead ? resolve() : void setImmediate(poll));
+      poll();
+    }),
+  );
+  restore();
+}
+
+test("owner crash mid-rollback of a fresh launch: the label can be reused by the same name", async (t) => {
+  const world = lifecycleWorld(t, { childMode: "silent" });
+  await crashedRollback(world);
+  const fresh = world.buildOwner();
+  await world.startOwner(fresh);
+  await world.flush(8);
+  assert.equal(entryOf(world, "slow")!.state.lifecycle, "exited", "the ghost holds the label");
+  world.childMode = "run";
+  expectOk(
     await world.drive(
-      new Promise<void>((resolve) => {
-        const poll = (): void => (doomed.dead ? resolve() : void setImmediate(poll));
-        poll();
-      }),
-    );
-    restore();
-    const fresh = world.buildOwner();
-    await world.startOwner(fresh);
-    await world.flush(8);
-    world.childMode = "run";
-    expectOk(
-      await world.drive(
-        fresh.delegation.delegate({ definition: "scout", task: "again", label: "slow" }),
-      ),
-    );
-  },
-);
+      fresh.delegation.delegate({ definition: "scout", task: "again", label: "slow" }),
+    ),
+  );
+});
+
+test("a crashed-rollback ghost with an unprocessed result keeps its label and its result (negative)", async (t) => {
+  const world = lifecycleWorld(t, { childMode: "silent" });
+  await crashedRollback(world);
+  const fresh = world.buildOwner();
+  await world.startOwner(fresh);
+  await world.flush(8);
+  const entry = entryOf(world, "slow")!;
+  const [first] = world.w.store.list(entry.mailbox, ["result"]);
+  assert.ok(first, "recovery wrote the synthetic failure");
+  world.w.store.append(entry.mailbox, "result", { ...first.record, id: world.w.ids.uuid() });
+  world.childMode = "run";
+  expectFailure(
+    await world.drive(
+      fresh.delegation.delegate({ definition: "scout", task: "again", label: "slow" }),
+    ),
+    "label_taken",
+  );
+  assert.equal(world.w.store.list(entry.mailbox, ["result"]).length, 2, "nothing was deleted");
+});
 
 test("owner crash as the rollback of a failed resume begins: the prior result survives and stop_agent clears the terminal", async (t) => {
   const world = lifecycleWorld(t);
@@ -319,34 +339,29 @@ test("owner crash as the rollback of a failed resume begins: the prior result su
   assert.equal(mailboxes(world).length, 1, "stop keeps the mailbox so the session stays resumable");
 });
 
-// TODO(stuck-resume-runid) P3: `RecoveryService.#stuckLaunch` treats any startup.json as proof the
-// launch started, but a resumed mailbox still holds the previous run's `ready` outcome, so a
-// silent resumed child is never reported (a fresh launch is: see the startup-timeout test above).
-test(
-  "owner crash mid-rollback of a resume: the silent resumed child is reported with its action (TODO(stuck-resume-runid))",
-  { todo: "recovery reads the previous run's startup.json" },
-  async (t) => {
-    const world = lifecycleWorld(t);
-    await finishedAgent(world);
-    world.childMode = "silent";
-    const doomed = new CrashableOwner(world);
-    const restore = crashAt(world, doomed, "list", { after: false, when: byRunLabel });
-    doomed.delegation.resume(resumeRequest).catch(() => undefined);
-    await world.drive(
-      new Promise<void>((resolve) => {
-        const poll = (): void => (doomed.dead ? resolve() : void setImmediate(poll));
-        poll();
-      }),
-    );
-    restore();
-    const fresh = world.buildOwner();
-    await world.startOwner(fresh);
-    const report = await fresh.recovery.recover();
-    const issue = report.issues.find((i) => /never reported that it started/.test(i));
-    assert.ok(issue, JSON.stringify(report.issues));
-    assert.match(issue, /stop_agent "scout"/);
-  },
-);
+// `RecoveryService.#stuckLaunch` must not take the previous run's startup.json (a resumed mailbox
+// keeps it) as proof the resumed launch started.
+test("owner crash mid-rollback of a resume: the silent resumed child is reported with its action", async (t) => {
+  const world = lifecycleWorld(t);
+  await finishedAgent(world);
+  world.childMode = "silent";
+  const doomed = new CrashableOwner(world);
+  const restore = crashAt(world, doomed, "list", { after: false, when: byRunLabel });
+  doomed.delegation.resume(resumeRequest).catch(() => undefined);
+  await world.drive(
+    new Promise<void>((resolve) => {
+      const poll = (): void => (doomed.dead ? resolve() : void setImmediate(poll));
+      poll();
+    }),
+  );
+  restore();
+  const fresh = world.buildOwner();
+  await world.startOwner(fresh);
+  const report = await fresh.recovery.recover();
+  const issue = report.issues.find((i) => /never reported that it started/.test(i));
+  assert.ok(issue, JSON.stringify(report.issues));
+  assert.match(issue, /stop_agent "scout"/);
+});
 
 // ---- hc restarts while the owner is down --------------------------------------------------------
 
