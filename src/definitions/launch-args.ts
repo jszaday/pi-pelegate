@@ -1,6 +1,6 @@
 // Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: pure pi CLI argument building for one definition; managed-agent, approval and coordinator launch options removed.
 
-import type { AgentDefinition } from "../ports/definitions.ts";
+import type { AgentDefinition, ContextFileRef } from "../ports/definitions.ts";
 import {
   configuredModel,
   configuredThinking,
@@ -9,12 +9,6 @@ import {
   normalizedToolNames,
   type ThinkingLevel,
 } from "./agent-definitions.ts";
-
-export interface ContextFileRef {
-  path: string;
-  /** `global` lives in pi's agent dir, `project` inside the project root, `ancestor` above it. */
-  kind: "global" | "project" | "ancestor";
-}
 
 export interface DefinitionLaunchInput {
   /** Assignment model, already checked against the override settings. */

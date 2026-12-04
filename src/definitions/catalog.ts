@@ -5,7 +5,9 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type {
   AgentDefinition,
+  ContextFileRef,
   DefinitionCatalog,
+  DefinitionFrontmatter,
   DefinitionListing,
   DefinitionOrigin,
   DefinitionSource,
@@ -24,8 +26,7 @@ import {
   validateFrontmatter,
   withDefaultEnabled,
 } from "./agent-definitions.ts";
-import { parseFrontmatter } from "./frontmatter.ts";
-import { definitionLaunchArgs, type ContextFileRef } from "./launch-args.ts";
+import { definitionLaunchArgs } from "./launch-args.ts";
 import { assertModelOverrideAllowed } from "./model-overrides.ts";
 
 const BODY_FILE_REFERENCE =
@@ -36,8 +37,16 @@ const PRIVATE_DIR_MODE = 0o700; // pelegate-protocol: prompt files must be reada
 const PRIVATE_FILE_MODE = 0o600; // pelegate-protocol: prompt files must be readable by the owner only
 const HOME_PREFIX = /^~[\\/]/u;
 
+/** Splits a definition file into YAML frontmatter and body; throws on malformed YAML. */
+export type FrontmatterParser = (content: string) => {
+  frontmatter: Record<string, unknown>;
+  body: string;
+};
+
 export interface DefinitionCatalogOptions {
   source: DefinitionSource;
+  /** pi's own parser, passed in by the root (definitions/ may not import pi). */
+  parseFrontmatter: FrontmatterParser;
   getSettings(): Pick<Settings, "delegation">;
   /** Extra user-global roots below `source.roots().global` in precedence (e.g. herdsman's old location). */
   extraGlobalRoots?(cwd: string): readonly string[];
@@ -117,8 +126,12 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
           throw new Error(
             `definition file is ${fileInfo.size} bytes, over delegation.definitionFileMaxBytes (${maxFileBytes})`,
           );
-        const parsed = parseFrontmatter(await readFile(path, "utf8"));
-        const { frontmatter } = parsed;
+        const parsed = options.parseFrontmatter(await readFile(path, "utf8"));
+        const frontmatter = parsed.frontmatter as DefinitionFrontmatter;
+        if (frontmatter === null || typeof frontmatter !== "object" || Array.isArray(frontmatter))
+          throw new Error(
+            "frontmatter must be a YAML mapping. Write `key: value` lines between the --- fences",
+          );
         validateFrontmatter(frontmatter, path, { allowBodyMode: true });
         const name = frontmatter.name as string;
         const earlier = found.get(name);

@@ -74,6 +74,13 @@ export interface DefinitionCatalog {
   plan(definition: AgentDefinition, options: LaunchPlanOptions): Promise<LaunchPlan>;
 }
 
+/** A context file (AGENTS.md style) pi would load for a cwd, classified relative to the project. */
+export interface ContextFileRef {
+  path: string;
+  /** `global` lives in pi's agent dir, `project` inside the project root, `ancestor` above it. */
+  kind: "global" | "project" | "ancestor";
+}
+
 export interface SkillRef {
   name: string;
   path: string;

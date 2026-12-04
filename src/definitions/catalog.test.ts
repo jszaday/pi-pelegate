@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { fileURLToPath } from "node:url";
 import type { DefinitionSource, SkillRef } from "../ports/definitions.ts";
 import { DEFAULTS, type Settings } from "../settings/schema.ts";
@@ -50,6 +51,7 @@ async function fixture(
   };
   fx.catalog = createDefinitionCatalog({
     source,
+    parseFrontmatter,
     getSettings: () => ({ delegation: fx.delegation }),
     tempRoot: join(dir, "tmp"),
     ...extra,
@@ -73,6 +75,7 @@ test("the bundled definitions are the general delegation agents and none of the 
       roots: () => ({ builtin: BUNDLED, global: join(dir, "g") }),
       resolveSkills: async () => [],
     },
+    parseFrontmatter,
     getSettings: () => ({ delegation: DEFAULTS.delegation }),
     tempRoot: dir,
   });
@@ -147,6 +150,7 @@ test("extra global roots rank above bundled and below the primary global root", 
       roots: () => ({ builtin: fx.bundled, global: fx.global }),
       resolveSkills: async () => [],
     },
+    parseFrontmatter,
     getSettings: () => ({ delegation: fx.delegation }),
     extraGlobalRoots: () => [fx.legacy],
   });
@@ -168,16 +172,18 @@ test("an invalid file is skipped with its path, cause and action; valid files st
   await put(fx.global, "good.md", md("name: good"));
   await put(fx.global, "broken-yaml.md", md("name: [oops"));
   await put(fx.global, "no-name.md", md("description: nameless"));
+  await put(fx.global, "list-root.md", "---\n- a\n- b\n---\n");
   const { definitions, warnings } = await fx.catalog.list(fx.dir);
   assert.deepEqual(
     definitions.map((d) => d.name),
     ["good"],
   );
-  assert.equal(warnings.length, 3);
+  assert.equal(warnings.length, 4);
+  assert.ok(warnings.some((w) => w.includes("list-root.md") && /must be a YAML mapping/.test(w)));
   const badWarning = warnings.find((w) => w.includes(bad))!;
   assert.match(badWarning, /field thinking: must be one of/);
   assert.match(badWarning, /was skipped; fix the file or remove it/);
-  assert.ok(warnings.some((w) => /unterminated flow collection/.test(w)));
+  assert.ok(warnings.some((w) => w.includes("broken-yaml.md") && /was skipped/.test(w)));
   assert.ok(warnings.some((w) => /field name: must be a non-empty string/.test(w)));
 });
 

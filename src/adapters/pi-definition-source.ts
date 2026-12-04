@@ -8,15 +8,10 @@ import {
   CONFIG_DIR_NAME,
   loadProjectContextFiles as piLoadProjectContextFiles,
   loadSkills as piLoadSkills,
+  parseFrontmatter as piParseFrontmatter,
 } from "@earendil-works/pi-coding-agent";
-import type { DefinitionSource, SkillRef } from "../ports/definitions.ts";
+import type { ContextFileRef, DefinitionSource, SkillRef } from "../ports/definitions.ts";
 import type { Settings } from "../settings/schema.ts";
-
-/** Structurally the definitions catalog's `ContextFileRef` (adapters may not import definitions/). */
-export interface ContextFileRef {
-  path: string;
-  kind: "global" | "project" | "ancestor";
-}
 
 export interface PiDefinitionSourceOptions {
   /** Directory holding the bundled definitions (`src/definitions/agents`). */
@@ -37,6 +32,8 @@ export interface PiDefinitionSourceOptions {
 export interface PiDefinitionSource extends DefinitionSource {
   /** herdsman's old user-global location, searched below pelegate's own. */
   legacyGlobalRoots(): string[];
+  /** pi's own frontmatter parser, for `createDefinitionCatalog({ parseFrontmatter })`. */
+  parseFrontmatter: typeof piParseFrontmatter;
   loadContextFiles(cwd: string): Promise<ContextFileRef[]>;
 }
 
@@ -93,6 +90,8 @@ export function createPiDefinitionSource(options: PiDefinitionSourceOptions): Pi
           : {}),
       };
     },
+
+    parseFrontmatter: piParseFrontmatter,
 
     legacyGlobalRoots() {
       return [join(agentDir, AGENTS_DIR)];

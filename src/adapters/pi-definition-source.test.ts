@@ -153,6 +153,7 @@ test("the adapter satisfies the catalog's options and an untrusted project stays
   await writeFile(join(project, "p.md"), "---\nname: p\n---\n");
   const catalog = createDefinitionCatalog({
     source,
+    parseFrontmatter: source.parseFrontmatter,
     getSettings: () => ({ delegation: DEFAULTS.delegation }),
     extraGlobalRoots: () => source.legacyGlobalRoots(),
     loadContextFiles: (cwd) => source.loadContextFiles(cwd),
