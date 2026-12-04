@@ -44,8 +44,10 @@ test("peerMessage: storage uses the peers.* limits and a prefix no core kind use
     assert.equal(typeof settings[section!]![field!], "number", key);
   }
   assert.equal(peerMessage.storage.directory, "inbox");
-  assert.ok(KINDS.every((k) => k.storage.prefix !== peerMessage.storage.prefix));
-  assert.ok(KINDS.every((k) => k.storage.directory !== peerMessage.storage.directory));
+  const core = KINDS.filter((k) => k !== peerMessage);
+  assert.equal(core.length, KINDS.length - 1, "the registry holds peerMessage exactly once");
+  assert.ok(core.every((k) => k.storage.prefix !== peerMessage.storage.prefix));
+  assert.ok(core.every((k) => k.storage.directory !== peerMessage.storage.directory));
   assert.deepEqual(peerMessage.delivery, {
     recipient: "peer",
     injection: "notify",

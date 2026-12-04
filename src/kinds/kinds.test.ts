@@ -145,9 +145,9 @@ test("kind-specific negative controls", () => {
   assert.equal(check("result", resultWithoutCompletedAt), false, "result without completedAt");
 });
 
-test("registry: names and prefixes are unique, peer kind is left to T6.1", () => {
+test("registry: names and prefixes are unique and include the peer kind", () => {
   const names = KINDS.map((k) => k.name);
-  assert.deepEqual([...names].sort(), Object.keys(VALID).sort());
+  assert.deepEqual([...names].sort(), [...Object.keys(VALID), "peerMessage"].sort());
   assert.equal(new Set(KINDS.map((k) => k.storage.prefix)).size, KINDS.length);
 });
 
@@ -171,12 +171,13 @@ test("registry: one directory per direction, matching the recipient", () => {
     assert.equal(k.delivery.dedupeById, true, k.name);
     assert.equal(
       k.delivery.injection === "notify",
-      k.delivery.recipient === "owner",
-      `${k.name}: owner-bound kinds notify, child-bound kinds inject`,
+      k.delivery.recipient !== "child",
+      `${k.name}: child-bound kinds inject, owner- and peer-bound kinds notify`,
     );
   }
   assert.deepEqual([...dirByRecipient.get("child")!], ["to-child"]);
   assert.deepEqual([...dirByRecipient.get("owner")!], ["to-owner"]);
+  assert.deepEqual([...dirByRecipient.get("peer")!], ["inbox"]);
 });
 
 test("registry: result and ask wake an idle owner; every kind states its wake flag", () => {

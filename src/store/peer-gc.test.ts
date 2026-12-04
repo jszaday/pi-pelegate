@@ -3,7 +3,6 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { peerMessage } from "../kinds/peer-message.ts";
 import { KINDS } from "../kinds/registry.ts";
 import type { PeerMessageRecord } from "../ports/records.ts";
 import { FakeClock } from "../../test/support/fake-clock.ts";
@@ -27,7 +26,7 @@ function workspace(t: { after(fn: () => unknown): void }, peersRoot?: (data: str
     mailboxRoot: join(data, "mailboxes"),
     peersRoot: peers,
     locksDir: join(data, "locks"),
-    kinds: [...KINDS, peerMessage],
+    kinds: KINDS,
     settings: () => settings,
     clock,
   });

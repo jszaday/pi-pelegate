@@ -143,6 +143,29 @@ Result: one line per agent and per definition (name, origin, enabled or disabled
 
 Failure cases: `hc` or the store unreadable (`hc_unavailable`, `io`); the listing still names what could be read where it can.
 
+### `list_peers`
+
+Purpose: list the other live top-level pi sessions in the same `hc` core on this machine that accept peer messages. Peers are independent sessions: they are not the caller's agents and not its owner. Messages from peers arrive on their own, so the caller must not poll.
+
+Parameters: none.
+
+Result: one line per peer with its name, session id, working directory and terminal id, or a note that no other peer sessions are running. Only sessions running pelegate inside `hc` are listed, so an empty list does not prove no other session exists. The structured details carry the same peers.
+
+Failure cases: peers are turned off by `peers.enabled`, the session is not running in an `hc` terminal, or the session is a delegated agent (`peers_unavailable`; peers are top-level only, so a child gets this error and the tool is hidden from its tool list); `hc` not running or incompatible (`hc_unavailable`); an unreadable listing (`io`); and an aborted call (`aborted`).
+
+### `message_peer`
+
+Purpose: send one task-relevant text to another local pi session from `list_peers`. The message is written to the peer's inbox and delivered into its conversation; an answer, if any, arrives later as a message.
+
+Parameters:
+
+- `peer` (string, required): the exact session id from `list_peers`, or a peer name that is unique among them.
+- `message` (string, required): the full text the peer needs. The peer does not see the caller's conversation.
+
+Result: a confirmation naming the peer, its session id and the record id. Delivery is at least once and deduplicated by record id.
+
+Failure cases: an empty `peer` or `message`, this session's own id, or a name shared by several live peers, in which case the candidates are listed (`invalid_request`); a message over `peers.messageMaxBytes` (`too_large`); an unknown peer (`not_found`); peers off, outside `hc`, or in a delegated agent (`peers_unavailable`, top-level only as for `list_peers`); `hc` not running (`hc_unavailable`); a failed inbox write (`io`).
+
 ## Child tools
 
 Child tools are registered only inside a child session (one launched by `delegate_agent` or `resume_agent`). They talk to the child's owner through the mailbox.

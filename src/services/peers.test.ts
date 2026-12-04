@@ -3,7 +3,6 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { peerMessage } from "../kinds/peer-message.ts";
 import { KINDS } from "../kinds/registry.ts";
 import type { Outcome, ServiceErrorCode } from "../ports/services.ts";
 import type { Settings } from "../settings/schema.ts";
@@ -66,7 +65,7 @@ function peersWorld(t: T, patch?: Parameters<typeof settingsWith>[0]): PeersWorl
     mailboxRoot: join(w.dir, "mailboxes"),
     peersRoot: join(w.dir, "peers"),
     locksDir: join(w.dir, "locks"),
-    kinds: [...KINDS, peerMessage],
+    kinds: KINDS,
     settings: () => settings,
     clock: w.clock,
     logger: w.logger,

@@ -178,6 +178,12 @@ Deferred items only. Priority: P2 important, P3 later.
 - Trigger: log volume from a persistently unreadable mailbox is seen.
 - Pointer: the comment block after `describe` in `src/services/status-tracker.ts`.
 
+## P3: `peer-sender-verify`
+
+- Current behavior: the sender name and session id in a peer record are the sender's own claim; they are not checked against the sender terminal's `pelegate.peer` hc label. The peer inbox is private to this user, so only the same user can write it.
+- Trigger: peers ever span users or machines (see the ssh and cross-machine peers entry).
+- Pointer: the header comment of `src/services/peers.ts` (delivered text and sender envelope).
+
 ## P3: temp-file sweep symlink race
 
 - Current behavior: `sweepStaleTemporaryFiles` in `src/store/fs-atomic.ts` checks once that the directory is not a symlink, then lstat-and-unlinks each temp name by path. A directory on that path swapped to a symlink after the check could make the unlink delete a file outside the store directory. Mailbox directories are private (0700). Callers are `#sweepTemporaryFiles` in `src/store/mailbox.ts` and the sweep in `src/store/evidence.ts`. This is inferred from reading the code; it has not been reproduced.

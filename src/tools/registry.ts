@@ -6,6 +6,8 @@ import { delegateAgent } from "./delegate-agent.ts";
 import { inspectAgent } from "./inspect-agent.ts";
 import { interruptAgent } from "./interrupt-agent.ts";
 import { listAgents } from "./list-agents.ts";
+import { listPeers } from "./list-peers.ts";
+import { messagePeer } from "./message-peer.ts";
 import { readAgentTranscript } from "./read-agent-transcript.ts";
 import { readEvidence } from "./read-evidence.ts";
 import { replyAgent } from "./reply-agent.ts";
@@ -24,4 +26,6 @@ export const TOOLS: readonly ToolDef[] = [
   readAgentTranscript,
   readEvidence,
   listAgents,
+  listPeers,
+  messagePeer,
 ];

@@ -17,7 +17,7 @@ pi -e <path-to-pelegate>/src/index.ts
 
 `package.json` also declares the extension (`src/index.ts`) and the skill directory (`skills/`) in its `pi` field. Children load the same extension automatically; you do not pass it to them. A session outside `hc` can still delegate, but its children have no parent terminal and peers are unavailable.
 
-Once loaded, the model gets the delegation tools (it starts with `list_agents`, then `delegate_agent`). Two commands are for you:
+Once loaded, the model gets the delegation tools (it starts with `list_agents`, then `delegate_agent`) and, in top-level sessions, `list_peers` and `message_peer`. Two commands are for you:
 
 - `/pelegate` lists the agents this session delegated to, with the `hc attach <terminal>` command to watch one.
 - `/pelegate-settings [prefix]` shows every effective setting and where it came from.
@@ -40,7 +40,7 @@ pelegate keeps herdsman's delegation and messaging model but not its supervision
 - **Depth.** `delegation.maxAgentDepth` defaults to 4, and `delegation.maxScopeAgents` caps live agents across the whole tree. At the depth limit a child runs as a leaf, with `delegate_agent` removed from its tools.
 - **Terminals, not panes.** Panes, splits, focus, workspaces, worktree management, projects and the Chief, Manager and Lead roles are not ported. Use `hc attach <terminal>` to watch an agent.
 - **Stop.** `stop_agent` interrupts, waits `delegation.stopGraceMs`, then kills and removes the terminal. The saved session stays resumable.
-- **Peers.** `list_peers` and `message_peer` are not available yet.
+- **Peers.** `list_peers` and `message_peer` reach other top-level sessions in the same `hc` core on this machine (`peers.enabled`). Delegated children get `peers_unavailable`, and sessions outside `hc` are not listed. Cross-machine peers are deferred (`TODO.md`).
 
 ## Development
 

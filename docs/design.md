@@ -6,7 +6,7 @@ pelegate is an extension for the pi coding agent that lets one pi session (the *
 
 Goals:
 
-- Port herdsman's owner-to-child delegation and messaging onto `hc`: the owner tools `delegate_agent`, `resume_agent`, `steer_agent`, `interrupt_agent`, `reply_agent`, `stop_agent`, `inspect_agent`, `read_agent_transcript`, `read_evidence` and `list_agents`; the child tools `await_owner`, `notify_owner` and `attach_handoff`; nested delegation limited by depth; recovery across owner restarts; and local `list_peers` and `message_peer`. The peer tools are not built yet (section 11); everything else here is implemented. The delegation tool is named `delegate_agent` where herdsman's was `agent`, and herdsman's `load_skill` tool is not ported: skills reach a child through pi's native `--skill` flag.
+- Port herdsman's owner-to-child delegation and messaging onto `hc`: the owner tools `delegate_agent`, `resume_agent`, `steer_agent`, `interrupt_agent`, `reply_agent`, `stop_agent`, `inspect_agent`, `read_agent_transcript`, `read_evidence` and `list_agents`; the child tools `await_owner`, `notify_owner` and `attach_handoff`; nested delegation limited by depth; recovery across owner restarts; and local `list_peers` and `message_peer`. The peer tools, kind, service and registry entries are built; only their composition-root wiring remains (section 11). The delegation tool is named `delegate_agent` where herdsman's was `agent`, and herdsman's `load_skill` tool is not ported: skills reach a child through pi's native `--skill` flag.
 - Keep one canonical message path, a durable file **mailbox** (a per-child directory of record files, described in section 3). `hc` handles process lifecycle, status, screen reads and interrupt, and nothing else.
 - Put every tunable number in one typebox schema, enforced mechanically, so no behavior hides in a literal.
 - Isolate layers with narrow seams, so adding a tool or a message kind is a local change.
@@ -167,7 +167,7 @@ Kept, with the `hc` operations used:
 
 Nested delegation and recovery are kept (sections 2.5 and 4.6).
 
-Peers (planned, not built; section 11): a top-level session running inside `hc` labels its own terminal `pelegate.peer=<sessionId>`, `pelegate.peer.name` and `pelegate.peer.cwd`, and removes them on shutdown. `list_peers` is a label-filtered `list` of live terminals. `message_peer` writes a `peerMessage` record to `<dataRoot>/peers/<sessionId>/inbox`, which the recipient's watcher delivers through `Notifier`. Outside `hc` the session is not listed. No supervision, presence leases or transport carry over.
+Peers (built except root wiring; section 11), top-level sessions only (a child gets `peers_unavailable` and the roots hide the tools there): a top-level session running inside `hc` labels its own terminal `pelegate.peer=<sessionId>`, `pelegate.peer.name` and `pelegate.peer.cwd`, and removes them on shutdown. `list_peers` is a label-filtered `list` of live terminals. `message_peer` writes a `peerMessage` record to `<dataRoot>/peers/<sessionId>/inbox`, which the recipient's watcher delivers through `Notifier`. Outside `hc` the session is not listed. No supervision, presence leases or transport carry over.
 
 Dropped: herdsman's `load_skill` tool (skills go to a child through pi's `--skill <path>`), the Chief, Manager, Lead and staff tools, message_manager and message_chief, projects, workspaces and worktree tools, the `/herdsman` menu and placement command, the herdr presentation module as a whole (only the render and format code that the two status widgets use is kept, below), the supervisor staff widget, and the herdr-only constants for pane ratios and foreground-process enumeration.
 
@@ -210,7 +210,7 @@ To add a message kind: create `src/kinds/<kind>.ts` with its schema, storage str
 
 ## 9. Work breakdown
 
-Status: phases 0 to 3 are built and merged (scaffold, settings, checks, ports, `hc` client, fake `hc`, store, kinds, definitions, core, services and the tool, command and widget adapters). The composition roots (T4.1, split between wiring and this documentation set), the smoke test and the peers remain.
+Status: phases 0 to 3 are built and merged (scaffold, settings, checks, ports, `hc` client, fake `hc`, store, kinds, definitions, core, services and the tool, command and widget adapters). The composition roots (T4.1, split between wiring and this documentation set), the smoke test and the peers root wiring remain.
 
 Each task owns disjoint files and ships its own tests. Workers export their definitions but do not edit registries: the lead adds every registry line at integration. T0.2 built the settings module with a fragment for every domain in `settings/sections/`; later tasks add keys to their own domain's fragment only (hc with T1.2, mailbox, evidence and lock with T1.4, health with T1.6, launch and delegation with T2.1, inspect and transcript with T2.4, ui with T3f, peers with T6.1). The live `hc` spike (T0.4 in the original plan) is finished and its findings are folded into section 4.
 
@@ -265,7 +265,7 @@ Each risk lists the mitigation and the trigger to revisit.
 
 Still open, with the current behavior:
 
-- **Peer tools.** `list_peers`, `message_peer`, their `peerMessage` kind and peer inbox collection are not built. Until they are, `docs/tools.md` and the skill do not list them, and the docs parity test would fail if they were registered without entries. Trigger: the peers task lands.
+- **Peer wiring.** `list_peers`, `message_peer`, the `peerMessage` kind, `PeerServiceImpl` and the file inbox collector are built and registered, and documented in `docs/tools.md` and the skill. What remains is composition-root wiring of `PeerService` (and hiding the tools in children), which the roots task owns. Trigger: the roots land; the two-session smoke scenario then decides whether this closes.
 - **Whether idle settled children should free capacity.** Capacity counts live, unsettled children only (section 3, step 1), so a settled child that is still running holds no slot. Reopen if users want a separate cap on resident children.
 - **Delivery receipts for owner notices** (`TODO(notice-receipt)`, P2). A notice sitting in the coalescing buffer or held behind an open dialog is lost if the owner process dies; closing this needs a receipt in the `Notifier` port.
 - **A poison record in a mailbox** (`TODO(owner-poison-record)`, P2). One unreadable record holds back the later records of its mailbox until the file is removed; the store has no skip-and-quarantine path.
