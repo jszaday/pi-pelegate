@@ -280,8 +280,8 @@ export type LocalActivity = "working" | "blocked" | "idle" | "unknown";
 
 /**
  * The read model the status widgets consume (amendment U1). ui/ and commands/ read only this.
- * Change notifications are not throttled here; the widget throttles to
- * `ui.presentationMinIntervalMs`.
+ * Change notifications are not throttled here; the widget coalesces redraws within
+ * `ui.redrawCoalesceMs` and animates its spinner on its own `ui.spinnerFrameMs` tick.
  */
 export interface AgentView {
   snapshot(): AgentViewSnapshot;
