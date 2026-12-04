@@ -108,6 +108,25 @@ test("resume by result ref continues the session file in its recorded cwd under 
   assert.equal(world.w.store.list(first.mailbox, ["result"]).length, 1);
 });
 
+test("resume keeps the session's last published usage until the child publishes again", async (t) => {
+  const world = await newWorld(t);
+  const first = await settledAgent(world, "worker");
+  const usage = { input: 8, output: 769, cacheRead: 0, cacheWrite: 0, cost: 0.157 };
+  world.w.store.writeState(first.mailbox, { ...world.w.store.readState(first.mailbox)!, usage });
+  expectOk(await resume(world, "result:worker#1"));
+  const state = world.w.store.readState(first.mailbox)!;
+  assert.equal(state.lifecycle, "starting");
+  assert.deepEqual(state.usage, usage);
+});
+
+test("a fresh agent on a reused label starts with no usage", async (t) => {
+  const world = await newWorld(t);
+  const out = expectOk(await world.svc.delegate({ definition: "scout", task: "job", label: "w" }));
+  const state = world.w.store.readState(world.w.store.locate(SCOPE_ID, "w"))!;
+  assert.equal(state.piSessionId, out.sessionId);
+  assert.equal(state.usage, undefined);
+});
+
 test("resume accepts an exact session path and a UUID, and rejects anything else", async (t) => {
   const world = await newWorld(t);
   const first = await settledAgent(world, "worker");

@@ -898,6 +898,12 @@ export class Delegation implements DelegationService {
         activeRequestId: requestId,
         lastActivityAt: now,
         updatedAt: now,
+        // A resumed session's usage is cumulative over its file: keep the last published total
+        // until the child's first pulse, so its row and the tree totals do not drop meanwhile.
+        ...(reserved.prior?.state.usage !== undefined &&
+        reserved.prior.state.piSessionId === sessionId
+          ? { usage: reserved.prior.state.usage }
+          : {}),
       };
       const record: RequestRecord = {
         version: 1,

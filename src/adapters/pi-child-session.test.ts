@@ -377,7 +377,7 @@ test("child session: usage sums the whole session file the way pi's footer does"
     "session_start",
     { reason: "startup" },
     fakeCtx(state, {
-      sessionManager: { getSessionId: () => "s", getEntries: () => entries },
+      sessionManager: { getSessionId: () => "s", getLeafId: () => "l", getEntries: () => entries },
     }),
   );
   const total = session.sessionUsage()!;
@@ -393,4 +393,48 @@ test("child session: usage ignores malformed numbers instead of publishing NaN",
     { type: "message", message: { role: "assistant", usage: { input: "x", output: -1 } } },
   ]);
   assert.deepEqual(total, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 });
+});
+
+test("child session: fractional token counts are rounded, so the state schema accepts them", () => {
+  const total = sessionUsageTotals([
+    {
+      type: "usage",
+      usage: { input: 1.4, output: 2.6, cacheRead: 0, cacheWrite: 0, cost: { total: 0.5 } },
+    },
+  ]);
+  assert.deepEqual(total, { input: 1, output: 3, cacheRead: 0, cacheWrite: 0, cost: 0.5 });
+});
+
+test("child session: usage is re-summed only when the session's leaf or entry count changes", () => {
+  const { pi, state, session } = setup();
+  let reads = 0;
+  let leaf = "l1";
+  const entries: unknown[] = [
+    {
+      type: "usage",
+      usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } },
+    },
+  ];
+  pi.emit(
+    "session_start",
+    { reason: "startup" },
+    fakeCtx(state, {
+      sessionManager: {
+        getSessionId: () => "s",
+        getLeafId: () => leaf,
+        getEntryCount: () => entries.length,
+        getEntries: () => {
+          reads += 1;
+          return [...entries];
+        },
+      },
+    }),
+  );
+  assert.equal(session.sessionUsage()?.input, 1);
+  assert.equal(session.sessionUsage()?.input, 1);
+  assert.equal(reads, 1, "an unchanged session is not walked again");
+  entries.push(entries[0]);
+  leaf = "l2";
+  assert.equal(session.sessionUsage()?.input, 2, "a new entry is counted");
+  assert.equal(reads, 2);
 });

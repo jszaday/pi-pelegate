@@ -35,7 +35,7 @@
 
 import type { HcFacts } from "../core/agent-state.ts";
 import { closableOnSettle, hidesFinished, mergeStatus, toViewRow } from "../core/agent-state.ts";
-import { descendantUsage, treeUsage, type UsageNode } from "../core/usage.ts";
+import { indexUsage, type UsageIndex } from "../core/usage.ts";
 import {
   type AttentionReminder,
   assessHealth,
@@ -134,8 +134,12 @@ export class StatusTrackerService implements StatusTracker {
   #descendants = new Map<string, Agent>();
   /** Terminals of this scope that this owner did not start. */
   #scopeTerms = new Map<TerminalId, HcTerminal>();
-  /** Every mailbox of the scope as a usage node, from the last scan. */
-  #usageNodes: UsageNode[] = [];
+  /** Tree usage of every mailbox of the scope, indexed once per scan. */
+  #usage: UsageIndex = indexUsage([]);
+  /** Runs of the descendants shown here; hc events of other runs in the scope are ignored. */
+  #descRuns = new Set<string>();
+  /** Pi sessions of this subtree: a new terminal owned by one of them is a new descendant. */
+  #subtreeSessions = new Set<string>();
   #own: HcTerminal | undefined;
   #goneRuns = new Set<string>();
   /** An authoritative terminal list has arrived since start. */
@@ -264,7 +268,7 @@ export class StatusTrackerService implements StatusTracker {
       unavailable: this.#unavailable,
       ...(this.#runStartedAt !== undefined ? { runStartedAt: this.#runStartedAt } : {}),
       ...(this.#refreshedAt !== undefined ? { refreshedAt: this.#refreshedAt } : {}),
-      ...withUsage(descendantUsage(this.#usageNodes, this.#d.identity.sessionId)),
+      ...withUsage(this.#usage.below(this.#d.identity.sessionId)),
     };
   }
 
@@ -413,6 +417,8 @@ export class StatusTrackerService implements StatusTracker {
    * so nothing here settles, notifies or closes.
    */
   #applyScopeEvent(term: HcTerminal, event: HcEvent, now: number): void {
+    // Outside this subtree (a peer's or an ancestor's terminal): keep the record, draw nothing.
+    const relevant = this.#descRuns.has(term.labels[LABEL_RUN] ?? "");
     switch (event.type) {
       case "status":
         this.#scopeTerms.set(term.address, { ...term, status: event.data.status, status_ms: now });
@@ -431,10 +437,10 @@ export class StatusTrackerService implements StatusTracker {
           this.#scopeTerms.set(term.address, { ...term, labels: event.data.labels });
         break;
       default:
-        void this.#guarded(() => this.#fetch(event.terminal));
+        if (relevant) void this.#guarded(() => this.#fetch(event.terminal));
         return;
     }
-    this.#project();
+    if (relevant) this.#project();
   }
 
   /** Splits a terminal list of the scope into this owner's terminals and everyone else's. */
@@ -476,11 +482,10 @@ export class StatusTrackerService implements StatusTracker {
     } else if (term.labels[LABEL_OWNER] !== this.#d.identity.sessionId) {
       if (term.labels[LABEL_SCOPE] !== this.#d.identity.scopeId) return;
       this.#scopeTerms.set(address, term);
-      // A descendant's first terminal: its state is already on disk (launch writes it first).
-      const run = term.labels[LABEL_RUN];
-      if (run !== undefined && ![...this.#descViews.values()].some((v) => v.state.runId === run))
-        this.#onStoreChange();
-      this.#project();
+      const run = term.labels[LABEL_RUN] ?? "";
+      if (this.#descRuns.has(run)) this.#project();
+      // A new descendant's first terminal: its state is already on disk (launch writes it first).
+      else if (this.#subtreeSessions.has(term.labels[LABEL_OWNER] ?? "")) this.#onStoreChange();
       return;
     } else if (term.labels[LABEL_OWNER] === this.#d.identity.sessionId) {
       this.#terms.set(address, term);
@@ -592,11 +597,13 @@ export class StatusTrackerService implements StatusTracker {
       return;
     }
     const entries = scope.filter((e) => e.state.ownerSessionId === identity.sessionId);
-    this.#usageNodes = scope.map(({ state }) => ({
-      sessionId: state.piSessionId,
-      ownerSessionId: state.ownerSessionId,
-      ...(state.usage !== undefined ? { usage: state.usage } : {}),
-    }));
+    this.#usage = indexUsage(
+      scope.map(({ state }) => ({
+        sessionId: state.piSessionId,
+        ownerSessionId: state.ownerSessionId,
+        ...(state.usage !== undefined ? { usage: state.usage } : {}),
+      })),
+    );
     const next = new Map<string, MailboxView>();
     // A child of ours with an assignment of its own in progress is waiting on its children.
     const waiting = new Set(
@@ -651,7 +658,24 @@ export class StatusTrackerService implements StatusTracker {
     for (const target of levels.slice(1).flat()) {
       if (target.state === undefined || target.mailbox === undefined) continue;
       try {
-        const view = readMailboxView(store, settings, target.mailbox, target.state);
+        // An unchanged state with nothing in flight reuses its view: only changed mailboxes are
+        // listed again. A pending result or unacknowledged record can change without a state
+        // write (the owner marks it processed), so such a view is always re-read.
+        const previous = this.#descViews.get(target.label);
+        const base =
+          previous !== undefined &&
+          previous.state.runId === target.state.runId &&
+          previous.state.updatedAt === target.state.updatedAt &&
+          !previous.facts.completionPending &&
+          previous.facts.unacknowledged === undefined
+            ? previous
+            : readMailboxView(store, settings, target.mailbox, target.state);
+        const { parentLabel: _p, waitingForChildren: _w, ...facts } = base.facts;
+        const view: MailboxView = {
+          ...base,
+          state: target.state,
+          facts: { ...facts, state: target.state },
+        };
         const parent = labelOf.get(target.state.ownerSessionId);
         if (parent !== undefined) view.facts.parentLabel = parent;
         if (waiting.has(target.state.piSessionId)) view.facts.waitingForChildren = true;
@@ -666,6 +690,8 @@ export class StatusTrackerService implements StatusTracker {
       }
     }
     this.#descViews = next;
+    this.#descRuns = new Set([...next.values()].map((v) => v.state.runId));
+    this.#subtreeSessions = new Set([...owned, ...next.values()].map((v) => v.state.piSessionId));
   }
 
   // -- projection -----------------------------------------------------------------------------
@@ -806,11 +832,7 @@ export class StatusTrackerService implements StatusTracker {
 
   /** An agent's own usage and its tree usage, each only when known. */
   #usageOf(state: AgentState): Pick<AgentStatus, "usage" | "treeUsage"> {
-    const tree = treeUsage(this.#usageNodes, {
-      sessionId: state.piSessionId,
-      ownerSessionId: state.ownerSessionId,
-      ...(state.usage !== undefined ? { usage: state.usage } : {}),
-    });
+    const tree = this.#usage.tree(state.piSessionId);
     return {
       ...(state.usage !== undefined ? { usage: state.usage } : {}),
       ...(tree !== undefined ? { treeUsage: tree } : {}),

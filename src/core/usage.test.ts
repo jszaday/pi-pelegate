@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { UsageTotals } from "../ports/records.ts";
-import { addUsage, descendantUsage, treeUsage, type UsageNode } from "./usage.ts";
+import { addUsage, descendantUsage, indexUsage, treeUsage, type UsageNode } from "./usage.ts";
 
 const use = (n: number): UsageTotals => ({
   input: n,
@@ -48,4 +48,26 @@ test("usage: a tree where nobody published usage has none, not zero", () => {
 test("usage: cyclic ownership is visited once and ends", () => {
   const nodes = [node("a", "root", 1), node("b", "a", 1), node("a", "b", 1)];
   assert.deepEqual(descendantUsage(nodes, "root"), use(2));
+});
+
+test("usage: an index computes every tree total reading each node's usage once", () => {
+  let reads = 0;
+  const nodes: UsageNode[] = [];
+  const size = 200;
+  for (let i = 0; i < size; i++) {
+    const n = { sessionId: `s${i}`, ownerSessionId: i === 0 ? "root" : `s${i - 1}` };
+    Object.defineProperty(n, "usage", {
+      enumerable: true,
+      get: () => {
+        reads += 1;
+        return use(1);
+      },
+    });
+    nodes.push(n);
+  }
+  const index = indexUsage(nodes);
+  for (const n of nodes) index.tree(n.sessionId);
+  assert.deepEqual(index.below("root"), use(size));
+  assert.deepEqual(index.tree(`s${size - 1}`), use(1));
+  assert.ok(reads <= size, `read usage ${reads} times for ${size} nodes`);
 });

@@ -34,28 +34,54 @@ export function addUsage(
   };
 }
 
+/** Tree totals over one set of nodes, each computed once (memoized). */
+export interface UsageIndex {
+  /** The node's own usage plus all of its descendants'. */
+  tree(sessionId: string): UsageTotals | undefined;
+  /** Usage of every descendant of `sessionId` (the session itself excluded). */
+  below(sessionId: string): UsageTotals | undefined;
+}
+
+/**
+ * Indexes `nodes` once, so every tree total costs O(nodes) together rather than per call. The
+ * first node of a session id gives its own usage; a session already on the current path is not
+ * entered again, so a cycle ends.
+ */
+export function indexUsage(nodes: readonly UsageNode[]): UsageIndex {
+  const own = new Map<string, UsageNode>();
+  const children = new Map<string, Set<string>>();
+  for (const node of nodes) {
+    if (!own.has(node.sessionId)) own.set(node.sessionId, node);
+    let set = children.get(node.ownerSessionId);
+    if (set === undefined) children.set(node.ownerSessionId, (set = new Set()));
+    set.add(node.sessionId);
+  }
+  const memo = new Map<string, UsageTotals | undefined>();
+  const active = new Set<string>();
+  const sumBelow = (id: string): UsageTotals | undefined => {
+    let total: UsageTotals | undefined;
+    for (const child of children.get(id) ?? [])
+      if (child !== id) total = addUsage(total, tree(child));
+    return total;
+  };
+  const tree = (id: string): UsageTotals | undefined => {
+    if (memo.has(id)) return memo.get(id);
+    if (active.has(id)) return undefined;
+    active.add(id);
+    const total = addUsage(own.get(id)?.usage, sumBelow(id));
+    active.delete(id);
+    memo.set(id, total);
+    return total;
+  };
+  return { tree, below: sumBelow };
+}
+
 /** Usage of every descendant of `sessionId` in `nodes` (the session itself excluded). */
 export function descendantUsage(
   nodes: readonly UsageNode[],
   sessionId: string,
 ): UsageTotals | undefined {
-  const byOwner = new Map<string, UsageNode[]>();
-  for (const node of nodes)
-    byOwner.set(node.ownerSessionId, [...(byOwner.get(node.ownerSessionId) ?? []), node]);
-  const seen = new Set([sessionId]);
-  let total: UsageTotals | undefined;
-  for (let frontier = [sessionId]; frontier.length > 0;) {
-    const next: string[] = [];
-    for (const owner of frontier)
-      for (const child of byOwner.get(owner) ?? []) {
-        if (seen.has(child.sessionId)) continue;
-        seen.add(child.sessionId);
-        total = addUsage(total, child.usage);
-        next.push(child.sessionId);
-      }
-    frontier = next;
-  }
-  return total;
+  return indexUsage(nodes).below(sessionId);
 }
 
 /** A node's own usage plus all of its descendants'. */

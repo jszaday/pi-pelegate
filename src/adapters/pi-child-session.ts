@@ -96,6 +96,8 @@ function entryUsage(entry: unknown): PiUsage | undefined {
 
 const finite = (value: unknown): number =>
   typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+/** Token counts are integers in the state schema; a provider's fractional count is rounded. */
+const tokens = (value: unknown): number => Math.round(finite(value));
 
 /** Cumulative usage of `entries`, summed as pi's footer sums it. */
 export function sessionUsageTotals(entries: readonly unknown[]): UsageTotals {
@@ -103,10 +105,10 @@ export function sessionUsageTotals(entries: readonly unknown[]): UsageTotals {
   for (const entry of entries) {
     const usage = entryUsage(entry);
     if (!usage) continue;
-    totals.input += finite(usage.input);
-    totals.output += finite(usage.output);
-    totals.cacheRead += finite(usage.cacheRead);
-    totals.cacheWrite += finite(usage.cacheWrite);
+    totals.input += tokens(usage.input);
+    totals.output += tokens(usage.output);
+    totals.cacheRead += tokens(usage.cacheRead);
+    totals.cacheWrite += tokens(usage.cacheWrite);
     totals.cost += finite(usage.cost?.total);
   }
   return totals;
@@ -126,6 +128,7 @@ export class PiChildSession implements ChildSession {
   readonly #off: Unsubscribe[] = [];
   #ctx: ExtensionContext | undefined;
   #observation: Observation = {};
+  #usageCache: { key: string; usage: UsageTotals } | undefined;
   #disposed = false;
 
   constructor(pi: PiChildHost) {
@@ -346,9 +349,18 @@ export class PiChildSession implements ChildSession {
     return mapUsage(this.#ctx?.getContextUsage());
   }
 
+  /**
+   * Re-summed only when the session, its leaf or its entry count changed (pi's footer caches the
+   * same way), so an idle child's pulse does not walk the whole file.
+   */
   sessionUsage(): UsageTotals | undefined {
     const manager = this.#ctx?.sessionManager;
-    return manager ? sessionUsageTotals(manager.getEntries()) : undefined;
+    if (!manager) return undefined;
+    const count = (manager as { getEntryCount?: () => number }).getEntryCount?.();
+    const key = `${manager.getSessionId()}\u0000${manager.getLeafId?.() ?? ""}\u0000${count ?? ""}`;
+    if (this.#usageCache?.key !== key)
+      this.#usageCache = { key, usage: sessionUsageTotals(manager.getEntries()) };
+    return { ...this.#usageCache.usage };
   }
 
   model(): { id: string; thinking?: string } | undefined {

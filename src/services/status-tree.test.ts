@@ -100,17 +100,16 @@ test("status tree: a grandchild appears within the reload window of its state wr
   assert.equal(rows(tracker).has("late"), false);
   const before = w.clock.now();
   await launchAgent(w, { label: "late", ownerSessionId: lead.state.piSessionId });
+  // One fake ms per real 10 ms: fs.watch gets real time, the reload timer fake time.
   for (let i = 0; i < 200 && !rows(tracker).has("late"); i++) {
     await new Promise<void>((resolve) => setTimeout(resolve, 10));
     await w.clock.advanceAsync(1);
   }
-  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
   assert.equal(rows(tracker).get("late")?.parentLabel, "lead");
+  // The footer goal: shown within one reload window plus one redraw window of the write.
   const took = w.clock.now() - before;
-  assert.ok(
-    took < w.settings.mailbox.watchFallbackPollMs,
-    `took ${took} ms, not under the ${w.settings.mailbox.watchFallbackPollMs} ms poll`,
-  );
+  const bound = w.settings.ui.statusReloadCoalesceMs + w.settings.ui.redrawCoalesceMs;
+  assert.ok(took <= bound, `took ${took} ms, over the ${bound} ms reload + redraw windows`);
 });
 
 test("status tree: a finished grandchild hides; a hidden parent's shown child moves up", async (t) => {
@@ -167,4 +166,90 @@ test("status tree: agents that publish no usage carry no usage at all", async (t
   assert.equal(tracker.status("old")?.treeUsage, undefined);
   assert.equal(rows(tracker).get("old")?.usage, undefined);
   assert.equal(tracker.snapshot().usage, undefined);
+});
+
+test("status tree: a settled descendant whose result is not yet consumed stays visible", async (t) => {
+  const { w, tracker } = setup(t);
+  const lead = await launchAgent(w, { label: "lead" });
+  const leaf = await launchAgent(w, {
+    label: "leaf",
+    ownerSessionId: lead.state.piSessionId,
+    lifecycle: "settled",
+  });
+  const settledState = {
+    ...leaf.state,
+    completedRequestId: leaf.requestId!,
+    updatedAt: w.clock.now(),
+  };
+  delete settledState.activeRequestId;
+  w.store.writeState(leaf.mailbox, settledState);
+  const resultId = w.ids.uuid();
+  w.store.append(leaf.mailbox, "result", {
+    version: 1,
+    id: resultId,
+    runId: leaf.runId,
+    ownerSessionId: lead.state.piSessionId,
+    scopeId: w.identity.scopeId,
+    label: "leaf",
+    createdAt: w.clock.now(),
+    kind: "result",
+    requestId: leaf.requestId!,
+    piSessionId: leaf.state.piSessionId,
+    outcome: "completed",
+    text: "done",
+    completedAt: w.clock.now(),
+  });
+  await tracker.start();
+  await settle();
+  assert.equal(rows(tracker).get("leaf")?.state, "settling", "its owner has not read the result");
+  // Negative control: once its owner (lead) marks the result processed, it hides, even though
+  // its state did not change (the cached view must not hold it).
+  w.store.markProcessed(leaf.mailbox, "owner", resultId);
+  await tracker.refresh();
+  assert.equal(rows(tracker).has("leaf"), false);
+});
+
+test("status tree: hc events of terminals outside this subtree do not redraw", async (t) => {
+  const { w, tracker } = setup(t);
+  const { leaf } = await chain(w);
+  const stranger = await launchAgent(w, { label: "stranger", ownerSessionId: "someone-else" });
+  await tracker.start();
+  await settle();
+  let changes = 0;
+  tracker.onChange(() => (changes += 1));
+  w.hc.setStatus(stranger.term!.address, { state: "working" });
+  await settle();
+  assert.equal(changes, 0, "a peer's status is not ours to draw");
+  // Negative control: a descendant's status redraws.
+  w.hc.setStatus(leaf.term!.address, { state: "working" });
+  await settle();
+  assert.ok(changes > 0);
+});
+
+test("status tree: a reload re-lists only descendant mailboxes whose state changed", async (t) => {
+  const { w, tracker } = setup(t);
+  const { lead, leaf } = await chain(w);
+  await tracker.start();
+  await settle();
+  const listed: string[] = [];
+  const list = w.store.list.bind(w.store);
+  w.store.list = ((mailbox: string, ...rest: unknown[]) => {
+    listed.push(mailbox);
+    return (list as (...a: unknown[]) => unknown)(mailbox, ...rest);
+  }) as typeof w.store.list;
+  w.store.writeState(lead.mailbox, {
+    ...lead.state,
+    contextPercent: 5,
+    updatedAt: w.clock.now() + 1,
+  });
+  await tracker.refresh();
+  assert.equal(listed.includes(leaf.mailbox), false, "the unchanged leaf is not read again");
+  w.store.writeState(leaf.mailbox, {
+    ...leaf.state,
+    contextPercent: 9,
+    updatedAt: w.clock.now() + 2,
+  });
+  await tracker.refresh();
+  assert.ok(listed.includes(leaf.mailbox), "a changed leaf is read again");
+  assert.equal(rows(tracker).get("leaf")?.contextPercent, 9);
 });
