@@ -1570,3 +1570,196 @@ test("start: resume reuses the mailbox; the owner's new state and request run, o
     "the earlier result is kept and the new one follows",
   );
 });
+
+// ---- review round: duplicate injection, reservation, stop, bounded retry, ordering ---------
+
+/** Makes the next `snapshotFile` wait until `release()`, to hold a tool call mid-await. */
+function gateSnapshot(fx: Awaited<ReturnType<typeof fixture>>) {
+  const evidence = fx.w.evidence as unknown as {
+    snapshotFile: (...a: unknown[]) => Promise<unknown>;
+  };
+  const real = evidence.snapshotFile.bind(evidence);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  evidence.snapshotFile = async (...a: unknown[]) => {
+    await gate;
+    return real(...a);
+  };
+  return release;
+}
+
+function notesFile(fx: Awaited<ReturnType<typeof fixture>>): string {
+  const file = join(fx.w.dir, "gated.txt");
+  mkdirSync(fx.w.dir, { recursive: true });
+  writeFileSync(file, "gated");
+  return file;
+}
+
+test("interrupt: a failed marker-clearing write after the send does not send the text again", async (t) => {
+  const session = new FlakySession();
+  const fx = await fixture(t, { session });
+  ready(fx.startup);
+  session.idle = false;
+  fx.send.interrupt(fx.firstRequest, "go elsewhere");
+  fx.rt.poll();
+  const send = session.sendUserMessage.bind(session);
+  session.sendUserMessage = (text, mode) => {
+    send(text, mode);
+    fx.faults.writeState = 1; // the clearing write that follows the send fails once
+  };
+  await fx.settle({ aborted: true });
+  assert.equal(session.injections.filter((i) => i.text.includes("go elsewhere")).length, 1);
+  assert.equal(fx.state().pendingInterrupt !== undefined, true, "marker still set, retry pending");
+  fx.w.clock.advance(fx.rt.effectiveSettings().mailbox.childRetryMs);
+  assert.equal(session.injections.filter((i) => i.text.includes("go elsewhere")).length, 1);
+  assert.equal(fx.state().pendingInterrupt, undefined);
+  assert.equal(fx.results().length, 0, "no interrupted result for a continuation that was sent");
+});
+
+test("interrupt: when the clearing write never lands, the text is still sent once and no result is written", async (t) => {
+  const session = new FlakySession();
+  const fx = await fixture(t, {
+    session,
+    settings: settingsWith({ mailbox: { resultWriteMaxAttempts: 2 } }),
+  });
+  ready(fx.startup);
+  session.idle = false;
+  fx.send.interrupt(fx.firstRequest, "again please");
+  fx.rt.poll();
+  const send = session.sendUserMessage.bind(session);
+  session.sendUserMessage = (text, mode) => {
+    send(text, mode);
+    fx.faults.writeState = 10;
+  };
+  await fx.settle({ aborted: true });
+  fx.w.clock.advance(fx.rt.effectiveSettings().mailbox.childRetryMs * 3);
+  await fx.rt.whenIdle();
+  assert.equal(session.injections.filter((i) => i.text.includes("again please")).length, 1);
+  assert.equal(fx.results().length, 0);
+  assert.ok(
+    fx.w.logger.at("error").some((l) => /interrupt marker could not be cleared/.test(l.message)),
+  );
+});
+
+test("awaitOwner: two concurrent calls write exactly one question", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  const release = gateSnapshot(fx);
+  const file = notesFile(fx);
+  const first = fx.rt.awaitOwner({ text: "one", files: [file] });
+  const second = await fx.rt.awaitOwner({ text: "two", files: [file] });
+  assert.ok(!second.ok && second.error.code === "ask_pending");
+  assert.equal(fx.asks().length, 0, "nothing visible to the owner while the first is preparing");
+  release();
+  const done = await first;
+  assert.ok(done.ok, JSON.stringify(done));
+  assert.equal(fx.asks().length, 1);
+});
+
+test("awaitOwner: a failed first call releases the reservation so a retry works", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  const bad = await fx.rt.awaitOwner({ text: "q", files: ["/does/not/exist.txt"] });
+  assert.ok(!bad.ok);
+  const again = await fx.rt.awaitOwner({ text: "q" });
+  assert.ok(again.ok, "a refused call must not leave the ask slot taken");
+});
+
+test("awaitOwner and notifyOwner: stop during a pending snapshot writes nothing", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  const release = gateSnapshot(fx);
+  const file = notesFile(fx);
+  const ask = fx.rt.awaitOwner({ text: "q", files: [file] });
+  const note = fx.rt.notifyOwner({ text: "n", files: [file] });
+  await fx.rt.stop();
+  release();
+  const [a, n] = [await ask, await note];
+  assert.ok(!a.ok && a.error.code === "not_live");
+  assert.match(a.error.action, /restarts/);
+  assert.ok(!n.ok && n.error.code === "not_live");
+  assert.equal(fx.asks().length, 0);
+  assert.equal(fx.owner().length, 0);
+  assert.equal(fx.state().pendingAskId, undefined);
+});
+
+test("delivery R4: a record that keeps failing is refused in lastAck after the attempt budget and no longer retried", async (t) => {
+  const session = new FlakySession();
+  const fx = await fixture(t, {
+    session,
+    settings: settingsWith({ mailbox: { resultWriteMaxAttempts: 3 } }),
+  });
+  ready(fx.startup);
+  const steer = fx.send.steer(fx.firstRequest, "never lands");
+  session.failSends = 100;
+  fx.rt.poll();
+  const step = fx.rt.effectiveSettings().mailbox.childRetryMs;
+  fx.w.clock.advance(step);
+  assert.equal(fx.state().lastAck?.recordId === steer.id, false, "still within the budget");
+  fx.w.clock.advance(step);
+  const ack = fx.state().lastAck;
+  assert.equal(ack?.recordId, steer.id);
+  assert.equal(ack?.accepted, false);
+  assert.equal(ack?.code, "delivery");
+  assert.match(ack?.message ?? "", /pi rejected the message/);
+  assert.match(ack?.message ?? "", /Send it again/);
+  assert.equal(fx.w.store.isProcessed(fx.mailbox, "child", steer.id), true);
+  const left = session.failSends;
+  fx.w.clock.advance(step * 10);
+  assert.equal(session.failSends, left, "no more attempts for the dropped record");
+});
+
+test("delivery R4: a record whose text already went in is never refused as undelivered", async (t) => {
+  const fx = await fixture(t, {
+    settings: settingsWith({ mailbox: { resultWriteMaxAttempts: 2 } }),
+  });
+  ready(fx.startup);
+  const steer = fx.send.steer(fx.firstRequest, "went in");
+  fx.faults.writeState = 100;
+  fx.rt.poll();
+  fx.w.clock.advance(fx.rt.effectiveSettings().mailbox.childRetryMs * 5);
+  fx.faults.writeState = 0;
+  fx.w.clock.advance(fx.rt.effectiveSettings().mailbox.childRetryMs);
+  assert.equal(fx.session.injections.filter((i) => i.text.includes("went in")).length, 1);
+  assert.equal(fx.state().lastAck?.recordId, steer.id);
+  assert.equal(fx.state().lastAck?.accepted, true);
+});
+
+test("delivery: a steer that arrives while the result is being built is refused, not started on top of it", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  // Hold the result build open with an unresolved evidence write.
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  const evidence = fx.w.evidence as unknown as { putText: (...a: unknown[]) => Promise<unknown> };
+  const real = evidence.putText.bind(evidence);
+  evidence.putText = async (...a: unknown[]) => {
+    await gate;
+    return real(...a);
+  };
+  fx.session.settle({ aborted: false, finalText: "x".repeat(200_000) });
+  await new Promise((resolve) => setImmediate(resolve)); // the settle handler is now building
+  const steer = fx.send.steer(fx.firstRequest, "late steer");
+  fx.rt.poll();
+  assert.equal(
+    fx.session.injections.filter((i) => i.text.includes("late steer")).length,
+    0,
+    "not injected on top of a settling run",
+  );
+  release();
+  await fx.rt.whenIdle();
+  assert.equal(fx.session.injections.filter((i) => i.text.includes("late steer")).length, 0);
+  assert.equal(fx.w.store.isProcessed(fx.mailbox, "child", steer.id), true);
+  assert.equal(fx.state().lastAck?.recordId, steer.id);
+  assert.equal(fx.state().lastAck?.accepted, false);
+});
+
+test("start: a failed ready write fails startup before any request is injected", async (t) => {
+  const fx = await fixture(t, { start: false });
+  fx.faults.writeStartup = 1;
+  const r = (await fx.rt.start()) as { status: string; message: string };
+  assert.equal(r.status, "failed");
+  assert.match(r.message, /startup\.json is read-only/);
+  assert.equal(fx.session.injections.length, 0, "pi is not left running an orphaned request");
+  fx.w.store.claim(fx.mailbox)();
+});

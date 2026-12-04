@@ -155,6 +155,10 @@ interface LiveInterrupt {
   recordId: string;
   text: string;
   attempts: number;
+  /** The continuation text reached the session; it must never be sent again. */
+  sent: boolean;
+  /** Failed attempts to clear the pending marker after the send. */
+  clearAttempts: number;
 }
 
 export class ChildRuntime implements ChildRuntimeService {
@@ -180,6 +184,7 @@ export class ChildRuntime implements ChildRuntimeService {
   readonly #retired = new Set<string>();
   readonly #listeners = new Set<() => void>();
   #askPending = false;
+  readonly #failures = new Map<string, number>();
 
   constructor(deps: ChildRuntimeDeps) {
     this.#deps = deps;
@@ -399,11 +404,11 @@ export class ChildRuntime implements ChildRuntimeService {
         this.#guard.callback((reason: "threshold" | "overflow") => this.#maybeRetire(reason)),
       );
       if (signalOff) this.#guard.own(signalOff);
-      this.#ready = true;
-      this.#tick();
       const state = this.#readState();
-      const firstRequest = store.list(this.#mailbox, ["request"])[0]?.record.id;
-      const requestId = state?.activeRequestId ?? state?.completedRequestId ?? firstRequest;
+      const requests = store.list(this.#mailbox, ["request"]);
+      const next = requests.find((r) => !this.#isProcessed(r.record.id))?.record.id;
+      const requestId =
+        state?.activeRequestId ?? next ?? state?.completedRequestId ?? requests[0]?.record.id;
       if (!requestId)
         throw new StartupFailure(
           stage,
@@ -421,6 +426,10 @@ export class ChildRuntime implements ChildRuntimeService {
           at: clock.now(),
           status: "ready",
         });
+      // The outcome is written before the first delivery: a failed write fails startup with no
+      // request injected, so pi is never left running an orphaned request.
+      this.#ready = true;
+      this.#tick();
       this.#changed();
       return { status: "ready", requestId };
     } catch (error) {
@@ -693,7 +702,8 @@ export class ChildRuntime implements ChildRuntimeService {
     }
     const delivery: DeliveryState = {
       idle: session.isIdle(),
-      completionPending: this.#pending !== undefined || state.resultError !== undefined,
+      completionPending:
+        this.#pending !== undefined || this.#finishing || state.resultError !== undefined,
       ...(state.activeRequestId !== undefined && !starting
         ? { activeRequestId: state.activeRequestId }
         : {}),
@@ -704,7 +714,40 @@ export class ChildRuntime implements ChildRuntimeService {
       if (reason !== "stale") continue;
       this.#refuseRecord(stored, state);
     }
-    for (const { stored } of plan.deliver) this.#deliver(stored.record as OwnerToChildRecord);
+    for (const { stored } of plan.deliver) {
+      try {
+        this.#deliver(stored.record as OwnerToChildRecord);
+        this.#failures.delete(stored.record.id);
+      } catch (error) {
+        this.#deliveryFailed(stored, error);
+      }
+    }
+  }
+
+  /**
+   * R4: a failed delivery is retried by the next tick. After `resultWriteMaxAttempts` consecutive
+   * failures (reused: it bounds the same kind of write-and-retry loop) the record is refused in
+   * `lastAck`, so the owner sees the cause, and no longer retried. A record whose text already
+   * reached the session is never refused: it keeps retrying the bookkeeping.
+   */
+  #deliveryFailed(stored: StoredRecord, error: unknown): void {
+    const id = stored.record.id;
+    const count = (this.#failures.get(id) ?? 0) + 1;
+    this.#failures.set(id, count);
+    if (count < this.#settings.mailbox.resultWriteMaxAttempts || this.#injected.has(id))
+      throw error;
+    const message = boundText(
+      `The ${stored.record.kind} record could not be delivered after ${count} attempts: ${errorText(error)}. It was dropped.`,
+      this.#settings.mailbox.errorTextMaxBytes,
+    );
+    this.#deps.logger.error("child-runtime: delivery gave up", { id, error: errorText(error) });
+    this.#mutate((s) => ({
+      ...s,
+      lastAck: this.#ack(id, false, "delivery", `${message} Send it again with the owner tools.`),
+    }));
+    this.#mark(id);
+    this.#failures.delete(id);
+    this.#changed();
   }
 
   #isProcessed(id: string): boolean {
@@ -795,7 +838,13 @@ export class ChildRuntime implements ChildRuntimeService {
           lastActivityAt: now,
           lastAck: this.#ack(record.id, true),
         }));
-        this.#interrupt = { recordId: record.id, text: injectedText(record), attempts: 0 };
+        this.#interrupt = {
+          recordId: record.id,
+          text: injectedText(record),
+          attempts: 0,
+          sent: false,
+          clearAttempts: 0,
+        };
         this.#mark(record.id);
         this.#beginInterrupt();
         this.#changed();
@@ -827,29 +876,51 @@ export class ChildRuntime implements ChildRuntimeService {
     const live = this.#interrupt;
     if (!live) return;
     const now = this.#deps.clock.now();
+    const max = this.#settings.mailbox.resultWriteMaxAttempts;
+    if (!live.sent) {
+      try {
+        this.#mutate((s) =>
+          s.pendingInterrupt?.recordId === live.recordId &&
+          s.pendingInterrupt.settledAt === undefined
+            ? { ...s, pendingInterrupt: { ...s.pendingInterrupt, settledAt: now } }
+            : s,
+        );
+        this.#deps.session.sendUserMessage(live.text, "prompt");
+        live.sent = true;
+      } catch (error) {
+        live.attempts++;
+        if (live.attempts >= max) {
+          // The run was cancelled and cannot be continued: report it instead of leaving it idle.
+          this.#interrupt = undefined;
+          this.#deps.logger.error("child-runtime: interrupt continuation failed", {
+            error: errorText(error),
+          });
+          this.#queueFinish({ aborted: true });
+          return;
+        }
+        this.#guard.setTimeout(
+          () => this.#continueInterrupt(),
+          this.#settings.mailbox.childRetryMs,
+        );
+        return;
+      }
+    }
+    // The text is in the session; only the bookkeeping is left, and it is best effort.
     try {
-      this.#mutate((s) =>
-        s.pendingInterrupt?.recordId === live.recordId && s.pendingInterrupt.settledAt === undefined
-          ? { ...s, pendingInterrupt: { ...s.pendingInterrupt, settledAt: now } }
-          : s,
-      );
-      this.#deps.session.sendUserMessage(live.text, "prompt");
-      this.#interrupt = undefined;
       this.#mutate((s) => ({
         ...without(s, "pendingInterrupt"),
         lifecycle: s.pendingAskId ? s.lifecycle : "running",
         lastActivityAt: this.#deps.clock.now(),
       }));
+      this.#interrupt = undefined;
       this.#changed();
     } catch (error) {
-      live.attempts++;
-      if (live.attempts >= this.#settings.mailbox.resultWriteMaxAttempts) {
-        // The run was cancelled and cannot be continued: report it instead of leaving it idle.
+      live.clearAttempts++;
+      if (live.clearAttempts >= max) {
         this.#interrupt = undefined;
-        this.#deps.logger.error("child-runtime: interrupt continuation failed", {
+        this.#deps.logger.error("child-runtime: the interrupt marker could not be cleared", {
           error: errorText(error),
         });
-        this.#queueFinish({ aborted: true });
         return;
       }
       this.#guard.setTimeout(() => this.#continueInterrupt(), this.#settings.mailbox.childRetryMs);
@@ -1035,6 +1106,9 @@ export class ChildRuntime implements ChildRuntimeService {
           resultError: record,
         }));
       } catch (stateError) {
+        // TODO(child-state-after-result): when the result append lands but every state write then
+        // fails, the state keeps activeRequestId and each retry re-appends the same result record
+        // until the attempt budget ends. Current behavior: no repair, the failure is only logged.
         this.#deps.logger.error("child-runtime: the result write failure could not be recorded", {
           error: errorText(stateError),
         });
@@ -1149,6 +1223,14 @@ export class ChildRuntime implements ChildRuntimeService {
     return ok({ ref, canonicalRef: canonicalResultRef(identity.scopeId, parsed.label, found.seq) });
   }
 
+  #stopped(tool: string): Outcome<never> {
+    return fail(
+      "not_live",
+      `The agent runtime stopped while ${tool} was preparing its message, so nothing was written.`,
+      "The agent is shutting down or reloading; send it again after the agent restarts.",
+    );
+  }
+
   #abortedFailure(): Outcome<never> {
     return fail(
       "aborted",
@@ -1174,6 +1256,8 @@ export class ChildRuntime implements ChildRuntimeService {
 
   awaitOwner(request: OwnerMessageRequest, signal?: AbortSignal): Promise<Outcome<AskReceipt>> {
     return traced(this.#deps, "child-runtime", "awaitOwner", async () => {
+      let reserved = false;
+      let kept = false;
       try {
         const bad = this.#bodyCheck(request.text, "await_owner");
         if (bad) return bad;
@@ -1185,10 +1269,14 @@ export class ChildRuntime implements ChildRuntimeService {
             "A question to the owner is already waiting for its reply.",
             "Wait for the reply; it resumes this assignment automatically.",
           );
+        // Reserved before the first await so a concurrent call is refused, not written beside it.
+        this.#askPending = true;
+        reserved = true;
         signal?.throwIfAborted();
         const attachments = await this.#attachments(request.files, signal);
         if (!attachments.ok) return attachments;
         signal?.throwIfAborted();
+        if (this.#guard.disposed) return this.#stopped("await_owner");
         const askId = this.#deps.ids.uuid();
         const requestId = assignment.value.activeRequestId!;
         const record: AskRecord = {
@@ -1220,12 +1308,14 @@ export class ChildRuntime implements ChildRuntimeService {
             "Retry await_owner; if it repeats, ask the owner to restart the agent.",
           );
         }
-        this.#askPending = true;
+        kept = true;
         this.#changed();
         return ok({ askId, requestId });
       } catch (error) {
         if (isAbortError(error)) return this.#abortedFailure();
         throw error;
+      } finally {
+        if (reserved && !kept) this.#askPending = false;
       }
     });
   }
@@ -1241,6 +1331,7 @@ export class ChildRuntime implements ChildRuntimeService {
         const attachments = await this.#attachments(request.files, signal);
         if (!attachments.ok) return attachments;
         signal?.throwIfAborted();
+        if (this.#guard.disposed) return this.#stopped("notify_owner");
         // TODO(child-notify-cap): P3. Herdsman refused an eighth undelivered notice; here the
         // owner-side coalescer bounds delivery and a child may write any number.
         const messageId = this.#deps.ids.uuid();
