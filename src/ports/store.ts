@@ -75,8 +75,15 @@ export interface MailboxStore {
   claim(mailbox: MailboxId): Release;
   /** Remove every record and state file, keeping the directory and the claim. */
   reset(mailbox: MailboxId): void;
-  /** Remove the mailbox entirely. Missing is not an error. */
-  remove(mailbox: MailboxId): void;
+  /**
+   * Remove the mailbox entirely. Missing is not an error.
+   *
+   * With `stillDead`, the store first takes the mailbox's sequence locks (the ones `append` and
+   * `markProcessed` take), calls `stillDead()` under them and removes only when it returns true,
+   * so a record appended after the caller's own check cannot be lost. Returns false when
+   * `stillDead` vetoed the removal and nothing was touched; true otherwise.
+   */
+  remove(mailbox: MailboxId, stillDead?: () => boolean): boolean;
 
   writeBootstrap(mailbox: MailboxId, record: BootstrapRecord): void;
   readBootstrap(mailbox: MailboxId): BootstrapRecord | undefined;

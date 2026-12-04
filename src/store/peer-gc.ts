@@ -16,6 +16,9 @@
 //   an mtime from a broken clock or a restored backup) is ignored: a processed message with such a
 //   createdAt counts as old, and such an mtime does not count as a recent write. Without this one
 //   bad clock pins the message or the dead inbox forever.
+// - Removal of a dead inbox re-checks those mtimes under the inbox's sequence locks (the `stillDead`
+//   argument of `MailboxStore.remove`), so a message appended between the check and the delete
+//   keeps the inbox.
 // - The dead-inbox grace uses the newest mtime of the inbox and its record directory, so a message
 //   written to a peer that is still starting (not yet labelled) is not removed under it.
 
@@ -184,10 +187,16 @@ export class FilePeerInboxCollector {
   }
 
   #removeDead(sessionId: string, path: string, input: PeerGcInput, report: PeerGcReport): void {
-    const newest = newestMtime([path, join(path, peerMessage.storage.directory)], this.#latest());
+    const paths = [path, join(path, peerMessage.storage.directory)];
+    const newest = newestMtime(paths, this.#latest());
     if (newest >= input.deadBefore) return;
-    this.#o.store.remove(this.#o.store.peerInbox(sessionId));
-    report.removedInboxes.push(sessionId);
+    // Re-checked under the inbox's sequence locks: a sender that appended after the check above
+    // (the peer re-registered) makes the inbox newer, and it is kept.
+    const removed = this.#o.store.remove(
+      this.#o.store.peerInbox(sessionId),
+      () => newestMtime(paths, this.#latest()) < input.deadBefore,
+    );
+    if (removed) report.removedInboxes.push(sessionId);
   }
 }
 

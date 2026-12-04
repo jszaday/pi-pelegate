@@ -428,44 +428,39 @@ test("GC with a stale live list: a message written to a just re-registered peer 
   assert.deepEqual(forced.removedInboxes, [BOB]);
 });
 
-test(
-  "GC removal racing a sender that just re-registered the peer: a message appended between the dead check and the delete survives",
-  {
-    todo: "TODO(faults-peer-gc-remove-race): P3. #removeDead checks the inbox mtimes, then store.remove() rmSyncs the whole directory without holding the sequence lock or re-checking, so a message appended in that window is lost although the sender saw a live peer",
-  },
-  (t) => {
-    const p = peerWorld(t);
-    const id = deadInbox(p, DEAD, 2 * DAY);
-    const late = peerRecord(77, ALICE, DEAD, Date.now());
-    const racing = new FilePeerInboxCollector({
-      peersRoot: p.peersRoot,
-      dataRoot: p.w.dir,
-      settings: () => p.settings,
-      store: new Proxy(p.store, {
-        get(target, prop) {
-          const value = Reflect.get(target, prop, target) as unknown;
-          if (prop === "remove")
-            return (box: string) => {
-              target.append(box, "peerMessage", late); // the re-registered peer's first message
-              return target.remove(box);
-            };
-          return typeof value === "function"
-            ? (value as (...a: unknown[]) => unknown).bind(target)
-            : value;
-        },
-      }),
-    });
-    racing.collect({
-      liveSessionIds: new Set(),
-      olderThan: 0,
-      deadBefore: Date.now() - p.settings.peers.deadInboxGraceMs,
-    });
-    assert.ok(
-      existsSync(id) && inboxNames(id).some((n) => n.includes(late.id)),
-      "the late message is kept",
-    );
-  },
-);
+test("GC removal racing a sender that just re-registered the peer: a message appended between the dead check and the delete survives", (t) => {
+  const p = peerWorld(t);
+  const id = deadInbox(p, DEAD, 2 * DAY);
+  const late = peerRecord(77, ALICE, DEAD, Date.now());
+  const racing = new FilePeerInboxCollector({
+    peersRoot: p.peersRoot,
+    dataRoot: p.w.dir,
+    settings: () => p.settings,
+    store: new Proxy(p.store, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target) as unknown;
+        if (prop === "remove")
+          return (box: string, stillDead?: () => boolean) => {
+            target.append(box, "peerMessage", late); // the re-registered peer's first message
+            return target.remove(box, stillDead);
+          };
+        return typeof value === "function"
+          ? (value as (...a: unknown[]) => unknown).bind(target)
+          : value;
+      },
+    }),
+  });
+  const report = racing.collect({
+    liveSessionIds: new Set(),
+    olderThan: 0,
+    deadBefore: Date.now() - p.settings.peers.deadInboxGraceMs,
+  });
+  assert.ok(
+    existsSync(id) && inboxNames(id).some((n) => n.includes(late.id)),
+    "the late message is kept",
+  );
+  assert.deepEqual(report.removedInboxes, [], "a vetoed removal is not reported as removed");
+});
 
 test("a peer whose labels were cleared behind its back is listed again at the next sweep", async (t) => {
   const p = peerWorld(t);

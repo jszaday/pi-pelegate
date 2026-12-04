@@ -723,7 +723,7 @@ test("collect deletes while it still holds the claim, so a concurrent resume is 
     } catch (error) {
       claimDuringRemove = error instanceof MailboxError ? error.code : String(error);
     }
-    remove(target);
+    return remove(target);
   };
   const report = ws.store.collect(ws.clock.now());
   assert.deepEqual(report.removed, [mb]);
@@ -906,6 +906,29 @@ test("collect checks for unprocessed results while it holds the claim", () => {
   } finally {
     w.cleanup();
   }
+});
+
+test("remove with stillDead checks under the sequence locks and removes only when it returns true", () => {
+  ws.store.append(box(), "request", request(1));
+  let lockedDuring: string[] = [];
+  const vetoed = ws.store.remove(box(), () => {
+    lockedDuring = readdirSync(ws.locksDir).filter((n) => n.startsWith("mailbox-seq-"));
+    return false;
+  });
+  assert.equal(vetoed, false);
+  assert.ok(
+    lockedDuring.length >= 2,
+    "the mailbox and its kind directories are locked during the check",
+  );
+  assert.equal(existsSync(box()), true, "a veto removes nothing");
+  assert.equal(readdirSync(ws.locksDir).filter((n) => n.startsWith("mailbox-seq-")).length, 0);
+  assert.equal(
+    ws.store.remove(box(), () => true),
+    true,
+  );
+  assert.equal(existsSync(box()), false);
+  // Without stillDead, behavior is unchanged: removed, missing is fine.
+  assert.equal(ws.store.remove(box()), true);
 });
 
 test("collect and remove refuse a mailbox that is a symlink and leave its target alone", () => {

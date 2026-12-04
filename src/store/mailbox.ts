@@ -233,9 +233,26 @@ export class FileMailboxStore implements MailboxStore {
     rmSync(join(path, REJECTED_DIR), { recursive: true, force: true });
   }
 
-  remove(mailbox: MailboxId): void {
+  remove(mailbox: MailboxId, stillDead?: () => boolean): boolean {
     const path = this.#assertManaged(mailbox);
     this.#assertNotLink(path);
+    if (!stillDead) {
+      this.#removeFiles(path);
+      return true;
+    }
+    // The locks `append` (a kind directory) and `markProcessed` (the mailbox) take, nested in a
+    // fixed order, so the check and the delete are atomic against every writer.
+    const locked = [path, ...this.#directories.map((directory) => join(path, directory))];
+    const run = (index: number): boolean =>
+      index < locked.length
+        ? this.#withSequenceLock(locked[index]!, () => run(index + 1))
+        : stillDead()
+          ? (this.#removeFiles(path), true)
+          : false;
+    return run(0);
+  }
+
+  #removeFiles(path: string): void {
     // TODO(mailbox-remove-toctou): assertNotLink runs before the state.json unlink, so a swap to a symlink in between can unlink one file at the link target; accepted because mailbox dirs are private 0700.
     // state.json goes first: its absence is the logical removal, the rest is cleanup.
     unlinkIfPresent(join(path, STATE_FILE));
