@@ -8,7 +8,7 @@
 // Negative control for each test is named in its last comment line.
 
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { KINDS } from "../../src/kinds/registry.ts";
@@ -103,44 +103,36 @@ test("torn record: valid JSON of the wrong shape in the middle is FILE_CORRUPT n
   }
 });
 
-test("torn record: a record cut mid-JSON holds back later ones, is reported once, and is delivered exactly once when completed", async (t) => {
-  // Source: FM-07 (unreadable record), FM-03 (no duplicate delivery after repair).
+test("torn record: a record cut mid-JSON is quarantined and reported once, and the valid records around it are delivered once", async (t) => {
+  // Source: FM-07 (unreadable record), FM-03 (no duplicate delivery).
   const w = world(t);
   const agent = addAgent(w, "worker");
   const first = writeResult(w, agent, { text: "first" });
   const second = writeResult(w, agent, { text: "second" });
   const third = writeResult(w, agent, { text: "third" });
   const file = resultFile(agent.mailbox, second.record.id);
+  const name = file.split("/").at(-1)!;
   const whole = readFileSync(file, "utf8");
   writeFileSync(file, whole.slice(0, Math.floor(whole.length / 2)));
 
   const watch = watcher(w);
   await watch.start();
   t.after(() => watch.stop());
-  assert.deepEqual(
-    texts(w),
-    [],
-    "a torn record blocks the batch: nothing is delivered out of order",
-  );
+  const delivered = texts(w);
+  assert.equal(delivered.length, 2, "the torn record does not block the batch");
+  assert.ok(delivered[0]!.includes("first") && delivered[1]!.includes("third"));
+  assert.equal(existsSync(file), false, "moved out of to-owner");
+  assert.equal(existsSync(join(agent.mailbox, "rejected", name)), true, "into rejected/");
   assert.equal(w.notifier.alerts.length, 1);
-  assert.ok(w.notifier.alerts[0]!.text.includes(file.split("/").at(-1)!), "names the file");
-  assert.match(w.notifier.alerts[0]!.text, /stop_agent/, "and the action");
+  assert.ok(w.notifier.alerts[0]!.text.includes(name), "names the file");
+  assert.match(w.notifier.alerts[0]!.text, /resume or stop the agent/, "and the action");
   pollWatchers(w);
   pollWatchers(w);
   assert.equal(w.notifier.alerts.length, 1, "the same fault is not re-reported on every poll");
-
-  // The writer finishes the record later: all three arrive once, in sequence order.
-  writeFileSync(file, whole);
-  pollWatchers(w);
-  const delivered = texts(w);
-  assert.equal(delivered.length, 3);
-  assert.ok(delivered[0]!.includes("first") && delivered[1]!.includes("second"));
-  assert.ok(delivered[2]!.includes("third"));
-  for (const s of [first, second, third])
-    assert.equal(w.store.isProcessed(agent.mailbox, "owner", s.record.id), true);
-  pollWatchers(w);
-  assert.equal(texts(w).length, 3, "no redelivery after the repair");
-  // Negative control: without the repair (see the first half) the count stays at zero.
+  assert.equal(texts(w).length, 2, "no redelivery");
+  assert.equal(w.store.isProcessed(agent.mailbox, "owner", first.record.id), true);
+  assert.equal(w.store.isProcessed(agent.mailbox, "owner", second.record.id), false);
+  assert.equal(w.store.isProcessed(agent.mailbox, "owner", third.record.id), true);
 });
 
 test("torn write: a partial temp file from a writer that died before rename is invisible; the retry of the same id lands once", () => {

@@ -260,35 +260,40 @@ test("a result whose request record is gone says so instead of failing", async (
   );
 });
 
-test("FM-07: an unreadable record raises one alert and one attention notice naming the file, and the loop survives", async (t) => {
+test("FM-07: an unreadable record is quarantined and reported once with cause and action, the loop survives, and later records arrive", async (t) => {
   const w = world(t);
   const bad = addAgent(w, "bad");
   const good = addAgent(w, "good");
   writeResult(w, bad, { text: "will be corrupted" });
-  const file = join(bad.mailbox, "to-owner");
-  const { readdirSync } = await import("node:fs");
-  const name = readdirSync(file).find((n) => n.includes("-result-"))!;
-  writeFileSync(join(file, name), "{broken");
+  const dir = join(bad.mailbox, "to-owner");
+  const { existsSync, readdirSync } = await import("node:fs");
+  const name = readdirSync(dir).find((n) => n.includes("-result-"))!;
+  writeFileSync(join(dir, name), "{broken");
+  writeOwnerMessage(w, bad, { text: "after the corrupt one" });
   await started(t, w);
   assert.equal(w.notifier.alerts.length, 1);
-  assert.ok(w.notifier.alerts[0]!.text.includes(name), "the alert names the file");
-  assert.match(w.notifier.alerts[0]!.text, /remove the mailbox with stop_agent/, "and the action");
+  const alert = w.notifier.alerts[0]!.text;
+  assert.ok(alert.includes(name), "the alert names the file");
+  assert.ok(alert.includes('"bad"') && alert.includes("result"), "the agent and the kind");
+  assert.ok(alert.includes(join(bad.mailbox, "rejected")), "and where the file now is");
+  assert.match(alert, /was lost.*ask the agent to send it again, or resume or stop the agent/);
+  assert.equal(existsSync(join(dir, name)), false, "moved out of to-owner");
+  assert.equal(existsSync(join(bad.mailbox, "rejected", name)), true);
   const attention = w.notifier.delivered.filter((n) => n.kind === "attention");
   assert.equal(attention.length, 1);
   assert.ok(attention[0]!.content.includes(name));
   assert.equal(attention[0]!.wake, true);
-  // The healthy mailbox still works, and the problem is not re-reported on every tick.
+  assert.ok(
+    w.notifier.delivered.some((n) => n.content.includes("after the corrupt one")),
+    "the later record of the same mailbox is not held back",
+  );
+  // The healthy mailbox still works, and nothing is re-reported on later ticks.
   writeResult(w, good, { text: "good news" });
   pollWatchers(w);
   pollWatchers(w);
   assert.ok(w.notifier.delivered.some((n) => n.from === "good"));
   assert.equal(w.notifier.alerts.length, 1, "reported once");
   assert.equal(w.notifier.delivered.filter((n) => n.kind === "attention").length, 1);
-  // Removing the file resumes the mailbox.
-  w.store.delete(bad.mailbox, "result", name.replace(/^\d+-result-/, "").replace(/\.json$/, ""));
-  writeOwnerMessage(w, bad, { text: "after the repair" });
-  pollWatchers(w);
-  assert.ok(w.notifier.delivered.some((n) => n.content.includes("after the repair")));
 });
 
 test("FM-07: a record over its size limit is reported the same way", async (t) => {

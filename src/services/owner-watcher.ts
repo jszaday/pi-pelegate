@@ -21,16 +21,17 @@
 //   child no longer waits for it. It is marked processed so it is not looked at again. The absence
 //   of `pendingAskId` in the state is deliberately not used: a child may write the record before
 //   its state.
-// - A record the store cannot read (corrupt JSON, over its size limit) makes `list` throw naming
-//   the file. The loop survives, the owner gets one alert and one attention notice per distinct
-//   problem (FM-07), and the mailbox resumes when the file is removed.
-//   TODO(owner-poison-record): P2. The store has no per-record skip or `rejected/` quarantine, so
-//   one unreadable record holds back the later records of its mailbox until the file is removed.
-//   Proposed store change: `list(mailbox, kinds, { onInvalid })` that reports and skips, plus a
-//   `quarantine(mailbox, file)` that moves it to `rejected/`.
-//   The fix must quarantine a bad record out of to-owner rather than skip it in place, because
-//   retention (`#hasUnprocessedResult` in the store) assumes a later record is never marked
-//   while an earlier result is undelivered.
+// - A record the store cannot read (corrupt JSON, schema mismatch, over its size limit) is moved
+//   by `list` into `<mailbox>/rejected/` (`onInvalid`), so it never holds back the later records of
+//   its mailbox, and it is never marked processed. Each quarantined record is reported to the owner
+//   exactly once, after the listing, with one alert and one attention notice naming the agent, the
+//   record kind and file, the cause, where the file now is, and the action. The report is best
+//   effort: the file has moved, so a later pass cannot see it again, and a crash between the move
+//   and the report leaves it unreported, but still in `rejected/` where it can be inspected; a
+//   persisted pending-report list was judged not worth its cost for a record that is already
+//   isolated. A listing that throws for another reason (an unreadable directory, a failed
+//   rename) still makes the loop survive, with one alert and one attention notice per distinct
+//   problem (FM-07), and the mailbox resumes when the problem is fixed.
 // - Marks land in sequence order per mailbox: each delivered record joins that mailbox's queue and
 //   only the head of the queue is marked once it has its receipt, so a later receipt waits for the
 //   earlier ones. Retention (`#hasUnprocessedResult` in the store) relies on this: it assumes a
@@ -54,7 +55,7 @@ import type { AnyKindDef } from "../kinds/contract.ts";
 import type { AnyRecord, KindName, StoredRecord } from "../ports/records.ts";
 import type { Notifier, OwnerNotice, TimerHandle, Unsubscribe } from "../ports/runtime.ts";
 import type { Lifecycle } from "../ports/services.ts";
-import type { MailboxId, MailboxStore } from "../ports/store.ts";
+import type { MailboxId, MailboxStore, RejectedRecord } from "../ports/store.ts";
 import type { CommonDeps } from "./shared/deps.ts";
 import { LifecycleGuard } from "./shared/lifecycle-guard.ts";
 import { listOwnedAgents } from "./shared/owned-agents.ts";
@@ -226,12 +227,18 @@ export class OwnerWatcher implements Lifecycle {
     }
 
     let records: StoredRecord[];
+    const rejected: RejectedRecord[] = [];
     try {
-      records = store.list(mailbox, this.#ownerKinds, { afterSeq: run.cursor.get(mailbox) ?? 0 });
+      records = store.list(mailbox, this.#ownerKinds, {
+        afterSeq: run.cursor.get(mailbox) ?? 0,
+        onInvalid: (record) => rejected.push(record),
+      });
     } catch (error) {
+      this.#reportRejected(label, rejected);
       this.#reportProblem(run, mailbox, label, errorText(error));
       return;
     }
+    this.#reportRejected(label, rejected);
     if (records.length === 0) {
       run.problems.delete(mailbox);
       return;
@@ -447,13 +454,21 @@ export class OwnerWatcher implements Lifecycle {
     }
   }
 
-  /** One alert and one attention notice per distinct problem (FM-07). */
-  #reportProblem(run: Run, mailbox: MailboxId, label: string, message: string): void {
-    if (run.problems.get(mailbox) === message) return;
-    run.problems.set(mailbox, message);
+  /** One alert and one attention notice per quarantined record; see the header. */
+  #reportRejected(label: string, rejected: readonly RejectedRecord[]): void {
+    for (const r of rejected) {
+      const text = `Agent "${label}" wrote a ${r.kind} record (${r.file}) that pelegate could not read: ${r.cause} The file was moved to ${r.quarantinedTo}, so that ${r.kind} (a result or message from the child) was lost. Inspect the file, then ask the agent to send it again, or resume or stop the agent; its other messages are delivered as normal.`;
+      this.#deps.logger.error("owner watcher: quarantined an unreadable mailbox record", {
+        label,
+        file: r.file,
+        cause: r.cause,
+      });
+      this.#notify(label, text);
+    }
+  }
+
+  #notify(label: string, text: string): void {
     const { notifier, logger } = this.#deps;
-    logger.error("owner watcher: unreadable mailbox record", { label, message });
-    const text = `Agent "${label}" has a mailbox record pelegate cannot read, so its later messages are held back. ${message}`;
     notifier.alert(text, "error");
     try {
       notifier.deliver({ kind: "attention", from: label, wake: true, content: text });
@@ -462,6 +477,15 @@ export class OwnerWatcher implements Lifecycle {
         error: errorText(error),
       });
     }
+  }
+
+  /** One alert and one attention notice per distinct problem (FM-07). */
+  #reportProblem(run: Run, mailbox: MailboxId, label: string, message: string): void {
+    if (run.problems.get(mailbox) === message) return;
+    run.problems.set(mailbox, message);
+    this.#deps.logger.error("owner watcher: unreadable mailbox record", { label, message });
+    const text = `Agent "${label}" has a mailbox record pelegate cannot read, so its later messages are held back. ${message}`;
+    this.#notify(label, text);
   }
 }
 
