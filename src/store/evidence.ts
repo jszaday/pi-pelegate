@@ -1,13 +1,21 @@
 // Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: evidence is a flat immutable snapshot store keyed by id (no project assignments or semantic evidence reservations), limits come from evidence.* settings, and `result:<label>#<n>` refs resolve through an injected source.
 
 import { createHash } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import {
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import { basename, join } from "node:path";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { UUID_PATTERN } from "../kinds/common.ts";
 import { parseResultRef } from "../kinds/result-ref.ts";
-import type { Clock, IdGen } from "../ports/runtime.ts";
+import type { Clock, IdGen, Logger } from "../ports/runtime.ts";
 import type {
   EvidenceItem,
   EvidencePage,
@@ -15,7 +23,13 @@ import type {
   EvidenceStore,
 } from "../ports/store.ts";
 import type { Settings } from "../settings/schema.ts";
-import { PRIVATE_DIR_MODE, readBoundedRegularFile, writeFileAtomically } from "./fs-atomic.ts";
+import {
+  PRIVATE_DIR_MODE,
+  readBoundedRegularFile,
+  realpathAllowingMissing,
+  sweepStaleTemporaryFiles,
+  writeFileAtomically,
+} from "./fs-atomic.ts";
 import { isNotFound } from "./paths.ts";
 
 const NEWLINE = 0x0a; // pelegate-protocol: line feed byte
@@ -49,13 +63,18 @@ export interface FileEvidenceStoreOptions {
   ids: IdGen;
   /** Lets `get` and `readPage` accept `result:<label>#<n>` as an id. */
   resultText?: ResultTextSource;
+  /** Receives a warning when collection refuses an entry that is not a plain snapshot directory. */
+  logger?: Logger;
 }
 
 export class FileEvidenceStore implements EvidenceStore {
   readonly #o: FileEvidenceStoreOptions;
+  /** The root as a real path, resolved once so containment checks compare real paths. */
+  readonly #root: string;
 
   constructor(options: FileEvidenceStoreOptions) {
     this.#o = options;
+    this.#root = realpathAllowingMissing(options.root);
   }
 
   async snapshotFile(path: string, signal?: AbortSignal): Promise<EvidenceItem> {
@@ -88,7 +107,7 @@ export class FileEvidenceStore implements EvidenceStore {
   #store(name: string, bytes: Buffer, source: string): EvidenceItem {
     assertText(bytes, source);
     const id = this.#o.ids.uuid();
-    const directory = join(this.#o.root, id);
+    const directory = join(this.#root, id);
     mkdirSync(directory, { recursive: true, mode: PRIVATE_DIR_MODE });
     const item: EvidenceItem = {
       id,
@@ -127,7 +146,7 @@ export class FileEvidenceStore implements EvidenceStore {
           `Evidence ${JSON.stringify(id)} was not found; it may have been collected, so ask the sender to attach it again`,
         );
       item = meta;
-      bytes = readBoundedRegularFile(join(this.#o.root, id, CONTENT_FILE), meta.bytes).bytes;
+      bytes = readBoundedRegularFile(join(this.#root, id, CONTENT_FILE), meta.bytes).bytes;
       if (createHash("sha256").update(bytes).digest("hex") !== meta.sha256)
         throw new Error(
           `Evidence ${id} failed its integrity check (content does not match its sha256); discard it and attach the file again`,
@@ -151,14 +170,19 @@ export class FileEvidenceStore implements EvidenceStore {
     const removed: string[] = [];
     let names: string[];
     try {
-      names = readdirSync(this.#o.root);
+      names = readdirSync(this.#root);
     } catch (error) {
       if (isNotFound(error)) return { removed };
       throw error;
     }
     for (const name of names) {
-      if (!ID.test(name) || referenced.has(name)) continue;
-      const directory = join(this.#o.root, name);
+      if (!ID.test(name)) continue;
+      const directory = join(this.#root, name);
+      if (!this.#isPlainSnapshotDirectory(directory)) continue;
+      if (referenced.has(name)) {
+        sweepStaleTemporaryFiles(directory, olderThan);
+        continue;
+      }
       let createdAt: number;
       try {
         const meta = this.#readMeta(name);
@@ -168,29 +192,46 @@ export class FileEvidenceStore implements EvidenceStore {
         if (isNotFound(error)) continue;
         createdAt = statSync(directory).mtimeMs;
       }
-      if (createdAt >= olderThan) continue;
+      if (createdAt >= olderThan) {
+        sweepStaleTemporaryFiles(directory, olderThan);
+        continue;
+      }
       rmSync(directory, { recursive: true, force: true });
       removed.push(name);
     }
     return { removed };
   }
 
+  /** False, with a warning, for a symlink or anything whose real path is not directly under the root. */
+  #isPlainSnapshotDirectory(directory: string): boolean {
+    try {
+      if (lstatSync(directory).isDirectory() && realpathSync(directory) === directory) return true;
+    } catch (error) {
+      if (isNotFound(error)) return false;
+      throw error;
+    }
+    this.#o.logger?.warn(
+      `evidence collection skipped ${directory}: it is a symbolic link or resolves outside the evidence root ${this.#root}; remove it by hand after checking where it points`,
+    );
+    return false;
+  }
+
   #readMeta(id: string): EvidenceItem | undefined {
     if (!ID.test(id)) return undefined;
-    const file = join(this.#o.root, id, META_FILE);
+    const file = join(this.#root, id, META_FILE);
     let value: unknown;
     try {
       value = JSON.parse(readFileSync(file, "utf8"));
     } catch (error) {
       if (isNotFound(error)) return undefined;
       throw new Error(
-        `Evidence metadata ${file} is unreadable (${(error as Error).message}); remove the directory ${join(this.#o.root, id)} and attach the file again`,
+        `Evidence metadata ${file} is unreadable (${(error as Error).message}); remove the directory ${join(this.#root, id)} and attach the file again`,
         { cause: error },
       );
     }
     if (!Value.Check(MetaSchema, value) || value.id !== id)
       throw new Error(
-        `Evidence metadata ${file} is malformed; remove the directory ${join(this.#o.root, id)} and attach the file again`,
+        `Evidence metadata ${file} is malformed; remove the directory ${join(this.#root, id)} and attach the file again`,
       );
     return value as EvidenceItem;
   }
@@ -257,6 +298,10 @@ function page(
         `byteOffset ${request.byteOffset} is outside the evidence (0..${bytes.length}); pass the nextByteOffset of the previous page`,
       );
     start = request.byteOffset;
+    if (start < bytes.length && isContinuation(bytes[start]!))
+      throw new Error(
+        `byteOffset ${start} falls inside a multi-byte UTF-8 character; pass the nextByteOffset of the previous page, which always lands on a character boundary`,
+      );
     firstLine = 1 + countNewlines(bytes, 0, start);
   } else {
     const offset = request.offset ?? 1;

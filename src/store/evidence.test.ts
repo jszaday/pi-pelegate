@@ -232,6 +232,19 @@ test("byteOffset reports the line it lands in; bad offsets are explained", async
   await assert.rejects(store.readPage(item.id, { limit: 0 }), /limit must be at least 1/);
 });
 
+test("a byteOffset inside a UTF-8 character is rejected; one on a boundary reads cleanly", async () => {
+  const store = evidence();
+  const item = await store.putText("u.txt", "aé€b\n");
+  // Bytes: a(0) é(1,2) €(3,4,5) b(6) \n(7).
+  for (const inside of [2, 4, 5])
+    await assert.rejects(
+      store.readPage(item.id, { byteOffset: inside }),
+      /byteOffset \d+ falls inside a multi-byte UTF-8 character.*nextByteOffset/,
+    );
+  assert.equal((await store.readPage(item.id, { byteOffset: 3 })).text, "€b\n");
+  assert.equal((await store.readPage(item.id, { byteOffset: 8 })).text, "");
+});
+
 test("an empty file reads as an empty untruncated page", async () => {
   const store = evidence();
   const item = await store.putText("empty.txt", "");
@@ -331,4 +344,53 @@ test("collect removes an unfinished snapshot (no meta) once it is older than the
   utimesSync(orphan, old, old);
   assert.deepEqual((await store.collect(1000, new Set())).removed, [uuid(555)]);
   assert.equal(existsSync(orphan), false);
+});
+
+test("collect refuses a symlinked snapshot directory and never deletes through it", async () => {
+  const warnings: string[] = [];
+  const store = new FileEvidenceStore({
+    root: join(dir, "evidence"),
+    settings: () => ws.settings,
+    clock: ws.clock,
+    ids: new FakeIds(),
+    logger: { debug() {}, info() {}, error() {}, warn: (message) => void warnings.push(message) },
+  });
+  const outside = join(dir, "outside");
+  mkdirSync(outside);
+  writeFileSync(join(outside, "keep.txt"), "precious");
+  mkdirSync(join(dir, "evidence"), { recursive: true });
+  const link = join(dir, "evidence", uuid(777));
+  symlinkSync(outside, link);
+  assert.deepEqual((await store.collect(Number.MAX_SAFE_INTEGER, new Set())).removed, []);
+  assert.equal(existsSync(join(outside, "keep.txt")), true);
+  assert.equal(existsSync(link), true);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0]!, /symbolic link or resolves outside.*remove it by hand/);
+});
+
+test("collect resolves the root once: a symlinked root still collects real snapshots", async () => {
+  const real = join(dir, "real-evidence");
+  mkdirSync(real);
+  symlinkSync(real, join(dir, "evidence"));
+  const store = evidence();
+  const item = await store.putText("a.txt", "a");
+  assert.equal(existsSync(join(real, item.id)), true);
+  assert.deepEqual((await store.collect(Number.MAX_SAFE_INTEGER, new Set())).removed, [item.id]);
+});
+
+test("collect sweeps stale temp files from kept snapshots but not fresh ones", async () => {
+  const store = evidence();
+  const item = await store.putText("a.txt", "a");
+  const directory = join(dir, "evidence", item.id);
+  const stale = join(directory, ".content.old.tmp");
+  const fresh = join(directory, ".content.new.tmp");
+  writeFileSync(stale, "x");
+  writeFileSync(fresh, "x");
+  const ancient = new Date(1000);
+  utimesSync(stale, ancient, ancient);
+  // Referenced, so the snapshot itself stays; only the debris older than the cutoff goes.
+  await store.collect(Date.now() - 60_000, new Set([item.id]));
+  assert.equal(existsSync(stale), false);
+  assert.equal(existsSync(fresh), true);
+  assert.equal(existsSync(join(directory, "content")), true);
 });
