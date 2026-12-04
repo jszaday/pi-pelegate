@@ -40,13 +40,40 @@ test("list_agents: negative control, assertJsonRoundTrip rejects a pattern", () 
   assert.throws(() => assertJsonRoundTrip(bad), /pattern/);
 });
 
-test("list_agents: metadata has no herdr or owner-tier wording", () => {
+// Terms that belong to herdsman's supervisor or herdr model and must not reach the model.
+const FORBIDDEN = /supervisor|coordinator|manager|workspace|herdr|herdsman|pane|worktree/i;
+
+test("list_agents: metadata and guidelines have no forbidden terms", () => {
   const t = registerOne(listAgents);
   assert.equal(t.tool.name, "list_agents");
   assert.doesNotMatch(
-    JSON.stringify([t.tool.description, t.tool.promptSnippet]),
-    /herdsman|pane|workspace|supervisor|coordinator|worktree|project/i,
+    JSON.stringify([t.tool.description, t.tool.promptSnippet, t.tool.promptGuidelines]),
+    FORBIDDEN,
   );
+});
+
+test("list_agents: negative control, the forbidden-term check catches a supervisor reference", () => {
+  assert.match("Ask the supervisor before you delegate.", FORBIDDEN);
+  assert.match("The herdr pane shows the agent.", FORBIDDEN);
+});
+
+test("list_agents: promptGuidelines port the delegation, ownership, handoff and unresolved guidance", () => {
+  const t = registerOne(listAgents);
+  const guidelines = t.tool.promptGuidelines ?? [];
+  assert.equal(guidelines.length, 4);
+  const text = guidelines.join("\n");
+  assert.match(text, /Delegate bounded execution work/);
+  assert.match(text, /execution ownership to the agent until it resolves/);
+  assert.match(text, /prefer resume_agent/);
+  assert.match(text, /inspect_agent/);
+  assert.match(text, /read_agent_transcript/);
+  assert.match(text, /end the turn without concluding/);
+  assert.equal(t.tool.promptSnippet, "Delegate and coordinate work with owned asynchronous agents");
+});
+
+test("list_agents: the guidelines name no tool outside this slice", () => {
+  const text = (registerOne(listAgents).tool.promptGuidelines ?? []).join("\n");
+  assert.doesNotMatch(text, /steer_agent|interrupt_agent|reply_agent|stop_agent/);
 });
 
 test("list_agents: every row shows label, definition, lifecycle, liveness, activity and terminal", async () => {
