@@ -168,10 +168,14 @@ export function presentationState(status: AgentStatus, mailbox: MailboxFacts): P
   const resultError = mailbox.state.resultError !== undefined;
   if (mailbox.completionPending || resultError) return "settling";
   // The assignment is over and delivered: done, whether or not the terminal is still open (an
-  // idle settled child is not "settling", and a closed one is not "lost"). A live terminal that
-  // reports working is not done yet.
+  // idle settled child is not "settling", and a closed one is not "lost"). Exited counts only when
+  // a stop marked it (it carries the stop fence); a crash, even with its synthetic result
+  // delivered, stays "lost". A live terminal that reports working is not done yet.
+  const ended =
+    mailbox.state.lifecycle === "settled" ||
+    (mailbox.state.lifecycle === "exited" && mailbox.state.stoppingAt !== undefined);
   if (
-    FINISHED.includes(mailbox.state.lifecycle) &&
+    ended &&
     status.activeRequestId === undefined &&
     mailbox.unacknowledged === undefined &&
     !(status.liveness === "live" && normalizeActivity(status.activity) === "working")

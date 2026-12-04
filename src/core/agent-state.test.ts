@@ -172,9 +172,12 @@ test("presentationState: a settled, delivered agent is done; an unacknowledged h
   assert.equal(presentation(steered, hc({ activity: "idle" })), "settling", "negative control");
 });
 
-test("presentationState: a closed terminal of a settled or exited agent is done, not lost", () => {
-  for (const lifecycle of ["settled", "exited"] as const) {
-    const m = mailbox({}, { lifecycle, activeRequestId: undefined });
+test("presentationState: a closed terminal of a settled agent, or one a stop exited, is done", () => {
+  const cases = [
+    mailbox({}, { lifecycle: "settled", activeRequestId: undefined }),
+    mailbox({}, { lifecycle: "exited", activeRequestId: undefined, stoppingAt: NOW }),
+  ];
+  for (const m of cases) {
     assert.equal(presentation(m, hc({ liveness: "removed", activity: "unknown" })), "done");
     assert.equal(presentation(m, hc({ liveness: "finished", activity: "unknown" })), "done");
   }
@@ -186,6 +189,12 @@ test("presentationState: a closed terminal of a settled or exited agent is done,
     { lifecycle: "settled", activeRequestId: undefined },
   );
   assert.equal(presentation(pending, hc({ liveness: "removed" })), "settling");
+});
+
+test("presentationState: a crashed agent (exited without a stop, synthetic result delivered) is lost", () => {
+  const crashed = mailbox({}, { lifecycle: "exited", activeRequestId: undefined });
+  assert.equal(presentation(crashed, hc({ liveness: "removed", activity: "unknown" })), "lost");
+  assert.equal(presentation(crashed, hc({ liveness: "finished", activity: "unknown" })), "lost");
 });
 
 test("finishedAt: only a settled or exited agent whose result the owner acknowledged", () => {

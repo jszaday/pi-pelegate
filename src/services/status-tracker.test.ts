@@ -196,12 +196,12 @@ test("status (R5): finished with an active request and no result appends one syn
   assert.equal(tracker.snapshot().agents[0]?.state, "settling");
   w.store.markProcessed(a.mailbox, "owner", result!.id);
   await tracker.refresh();
-  // Once the owner has read it, the exit is finished business: the row is hidden by default and
-  // reads as done, not lost, when finished rows are shown.
+  // Once the owner has read it, the exit is finished business: the row is hidden by default.
+  // Shown, a crash reads lost, not done (only a stop's exit is done).
   assert.deepEqual(tracker.snapshot().agents, []);
   assert.equal(tracker.snapshot().hiddenFinished, 1);
   w.settings.ui.showFinishedAgents = true;
-  assert.equal(tracker.snapshot().agents[0]?.state, "done");
+  assert.equal(tracker.snapshot().agents[0]?.state, "lost");
 });
 
 test("status (R5): duplicate finished events and a restarted tracker append the result once", async (t) => {
