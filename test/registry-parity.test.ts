@@ -17,10 +17,8 @@ import type { KindName } from "../src/ports/records.ts";
 import { TOOLS } from "../src/tools/registry.ts";
 import { rootWorld } from "./support/root-world.ts";
 
-// TODO(peers-wiring): the peers stream adds list_peers, message_peer and the peerMessage kind; until
-// the roots wire them they may exist unregistered. Remove each name once it is wired.
-const PENDING_TOOLS = new Set(["list_peers", "message_peer"]);
-const PENDING_KINDS = new Set<KindName>(["peerMessage"]);
+/** Peers are top-level only: a child root never registers these. */
+const PEER_TOOLS = ["list_peers", "message_peer"];
 
 /** Every KindName in the ports, checked for exhaustiveness by the compiler. */
 const KIND_NAMES = {
@@ -54,7 +52,7 @@ function assertCovers(actual: readonly string[], expected: readonly string[], wh
   const registered = new Set(actual);
   assert.equal(registered.size, actual.length, `${what}: names are unique`);
   for (const name of actual) assert.ok(expected.includes(name), `${what}: "${name}" has no module`);
-  const missing = expected.filter((n) => !registered.has(n) && !PENDING_TOOLS.has(n));
+  const missing = expected.filter((n) => !registered.has(n));
   assert.deepEqual(missing, [], `${what}: modules missing from the registry`);
 }
 
@@ -85,9 +83,7 @@ test("every kind has a contract with a delivery policy", () => {
     assert.equal(typeof k.delivery.recipient, "string", `${k.name}: delivery.recipient`);
     assert.equal(typeof k.delivery.wake, "boolean", `${k.name}: delivery.wake`);
   }
-  const missing = (Object.keys(KIND_NAMES) as KindName[]).filter(
-    (n) => !registered.has(n) && !PENDING_KINDS.has(n),
-  );
+  const missing = (Object.keys(KIND_NAMES) as KindName[]).filter((n) => !registered.has(n));
   assert.deepEqual(missing, [], "kinds without a contract in kinds/registry.ts");
 });
 
@@ -118,7 +114,16 @@ test("each root registers exactly its registries with pi", async (t) => {
   const mid = world.child("relay");
   const leaf = world.child("poet");
   assert.equal(mid.depth, 1);
-  assert.deepEqual([...mid.pi.tools.keys()], [...childTools, ...ownerTools], "child below max");
+  const childOwnerTools = ownerTools.filter((n) => !PEER_TOOLS.includes(n));
+  assert.ok(
+    PEER_TOOLS.every((n) => ownerTools.includes(n)),
+    "the owner root registers peer tools",
+  );
+  assert.deepEqual(
+    [...mid.pi.tools.keys()],
+    [...childTools, ...childOwnerTools],
+    "child below max: owner tools without the peer tools",
+  );
   assert.deepEqual([...mid.pi.commands.keys()], commands, "child commands");
   assert.equal(leaf.depth, 2);
   assert.deepEqual([...leaf.pi.tools.keys()], childTools, "child at max depth");

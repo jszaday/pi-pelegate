@@ -61,6 +61,7 @@ import type { LaunchHost } from "../services/launch.ts";
 import { MessagingServiceImpl } from "../services/messaging.ts";
 import { CoalescingNotifier } from "../services/owner-notices.ts";
 import { RecoveryService } from "../services/recovery.ts";
+import { PeerServiceImpl } from "../services/peers.ts";
 import { RetentionLifecycle } from "../services/retention.ts";
 import { StatusTrackerService } from "../services/status-tracker.ts";
 import type { CommonDeps } from "../services/shared/deps.ts";
@@ -68,7 +69,10 @@ import { fail } from "../services/shared/outcome.ts";
 import { FileEvidenceStore } from "../store/evidence.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
 import { resolveResultRef } from "../store/result-refs.ts";
+import { FilePeerInboxCollector } from "../store/peer-gc.ts";
 import { FileSessionReader } from "../store/session-reader.ts";
+import { listPeers } from "../tools/list-peers.ts";
+import { messagePeer } from "../tools/message-peer.ts";
 import { TOOLS } from "../tools/registry.ts";
 import { createOwnerStatusWidget, type StatusWidgetController } from "../ui/index.ts";
 import { registerAll as registerCommands } from "../adapters/pi-commands.ts";
@@ -292,14 +296,18 @@ export const prefixed = (settings: Settings, name: string): string =>
 
 /**
  * The tools a child's definition policy may never remove: its own child tools, plus every owner
- * tool when the definition may delegate onward (D2). Definitions name tools unprefixed; these are
- * the registered (prefixed) names.
+ * tool but the peer tools when the definition may delegate onward (D2). Definitions name tools
+ * unprefixed; these are the registered (prefixed) names.
  */
 export function requiredToolsFor(settings: Settings, definition: AgentDefinition): string[] {
   const own = CHILD_TOOLS.map((t) => prefixed(settings, t.name));
   if (!definitionDelegationEnabled(definition)) return own;
-  return [...own, ...TOOLS.map((t) => prefixed(settings, t.name))];
+  const owner = TOOLS.filter((t) => !PEER_TOOL_NAMES.has(t.name));
+  return [...own, ...owner.map((t) => prefixed(settings, t.name))];
 }
+
+/** Peers are top-level only (design section 6): a child never registers these tools. */
+export const PEER_TOOL_NAMES: ReadonlySet<string> = new Set([listPeers.name, messagePeer.name]);
 
 export function defaultCatalog(deps: RootDeps, input: CatalogInput): DefinitionCatalog {
   const source = createPiDefinitionSource({
@@ -320,17 +328,16 @@ export function defaultCatalog(deps: RootDeps, input: CatalogInput): DefinitionC
 }
 
 // ---------------------------------------------------------------------------------------------
-// Peers placeholder
+// Peers
 
-// TODO(peers-wiring): P1. PeerService is built by the peers stream. Current behavior: list_peers
-// and message_peer are not registered, and OwnerServices.peers answers peers_unavailable.
-export function peersNotWired(): PeerService {
+/** A child's PeerService: peers are top-level only (design section 6). */
+export function peersForChildren(): PeerService {
   const out = (): Promise<Outcome<never>> =>
     Promise.resolve(
       fail(
         "peers_unavailable",
-        "Peer messaging is not available in this pelegate build.",
-        "Use delegate_agent to work with other agents.",
+        "Peer messaging is only available to a top-level pi session, not to a delegated agent.",
+        "Report to your owner with notify_owner; your owner can message its peers.",
       ),
     );
   return { start: async () => undefined, stop: async () => undefined, list: out, message: out };
@@ -349,6 +356,8 @@ export interface OwnerSideInput {
   /** The current model as `provider/id`, inherited by fresh children (D1). */
   ownerModel(): string | undefined;
   retention: boolean;
+  /** Top-level only: build the PeerService (else children's peers_unavailable stub). */
+  peers?: { sessionName(): string | undefined };
 }
 
 export class OwnerSide {
@@ -359,6 +368,7 @@ export class OwnerSide {
   readonly recovery: RecoveryService;
   readonly inspection: AgentInspectionService;
   readonly retention: RetentionLifecycle | undefined;
+  readonly peers: PeerService;
   readonly services: OwnerServices;
   readonly #notifier: Notifier;
   #handedIn = 0;
@@ -429,12 +439,26 @@ export class OwnerSide {
     this.retention = input.retention
       ? new RetentionLifecycle({ ...common, recovery: this.recovery, notifier })
       : undefined;
-    // TODO(peers-wiring): construct PeerService and add list_peers/message_peer here
+    this.peers = input.peers
+      ? new PeerServiceImpl({
+          ...common,
+          hc,
+          store,
+          notifier,
+          collector: new FilePeerInboxCollector({
+            peersRoot: join(stores.dataRoot, "peers"),
+            dataRoot: stores.dataRoot,
+            store,
+            settings: () => common.settings,
+          }),
+          sessionName: input.peers.sessionName,
+        })
+      : peersForChildren();
     this.services = {
       delegation: this.delegation,
       messaging: this.messaging,
       inspection: this.inspection,
-      peers: peersNotWired(),
+      peers: this.peers,
     };
   }
 
@@ -459,10 +483,13 @@ export class OwnerSide {
     await this.messaging.start(signal);
     if (signal.aborted) return;
     await this.retention?.start(signal);
+    if (signal.aborted) return;
+    await this.peers.start(signal);
   }
 
   /** Stops the services (not the coalescer; the caller stops it next). Idempotent. */
   async stopServices(): Promise<void> {
+    await this.peers.stop();
     this.delegation.dispose();
     await this.retention?.stop();
     await this.messaging.stop();
@@ -690,6 +717,7 @@ export function installOwnerRoot(pi: PiRootHost, deps: RootDeps): void {
       deps,
       ownerModel: () => modelToken(latestCtx),
       retention: true,
+      peers: { sessionName: () => ctx.sessionManager.getSessionName() },
     });
     const scope = scopeOf(identity);
     const gate = (): GateInput => ({ settings, scope });

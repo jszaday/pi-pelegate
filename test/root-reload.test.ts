@@ -1,6 +1,6 @@
 // /reload safety of both composition roots (amendments F4, R1): session_shutdown stops everything
 // a session started (timers, mailbox watchers' polls, hc subscriptions and connections, pi
-// handlers, the widget), the per-runtime guard is released, and the next session_start (same
+// handlers, the widget, the peer labels and inbox watch), the per-runtime guard is released, and the next session_start (same
 // runtime or a reloaded one) registers the tools again.
 
 import assert from "node:assert/strict";
@@ -33,12 +33,15 @@ test("owner root: two reloads leak nothing and register the tools again", async 
   assert.ok(owner.pi.widgets.has("pelegate"), "widget shown");
   assert.ok(owner.pi.commands.has("pelegate"));
   assert.ok(world.clock.pending > 0, "the session runs timers (a check that can fail)");
+  const peerLabel = () => world.hc.peek(owner.terminal)?.labels["pelegate.peer"];
+  assert.equal(peerLabel(), owner.sessionId, "peers labelled the owner's terminal");
   for (let round = 1; round <= 2; round++) {
     const old = owner;
     owner = await world.reload(old);
     assertStopped(world, old, `reload ${round}`);
     assert.deepEqual([...owner.pi.tools.keys()], tools, `reload ${round}: tools registered again`);
     assert.deepEqual(owner.pi.notifications, [], `reload ${round}: no double-load notice`);
+    assert.equal(peerLabel(), owner.sessionId, `reload ${round}: peers started again`);
   }
   // A restart on the same runtime (no new factory call) re-registers too.
   const before = owner.pi.registrations.length;
@@ -50,6 +53,7 @@ test("owner root: two reloads leak nothing and register the tools again", async 
   await owner.pi.shutdown();
   assert.equal(world.clock.pending, 0, "no timer or mailbox poll left running");
   await owner.pi.shutdown(); // idempotent
+  assert.equal(peerLabel(), undefined, "peers removed their labels on shutdown");
 });
 
 test("child root: reloading a child mid-assignment leaks nothing and re-registers", async (t) => {

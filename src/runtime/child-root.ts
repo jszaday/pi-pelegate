@@ -56,7 +56,8 @@ import {
   openSession,
   NotifierSlot,
   OwnerSide,
-  peersNotWired,
+  PEER_TOOL_NAMES,
+  peersForChildren,
   registerCommandSet,
   registerToolSet,
   releaseRuntime,
@@ -100,7 +101,7 @@ function depthLimited(): OwnerServices {
       reply: out,
     },
     inspection: { listAgents: out, inspect: out, transcript: out, readEvidence: out },
-    peers: peersNotWired(),
+    peers: peersForChildren(),
   };
 }
 
@@ -251,7 +252,11 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
       const services = current.side?.services ?? depthLimited();
       const defs = [
         ...CHILD_TOOLS,
-        ...(delegates ? (TOOLS as readonly ToolDef<TSchema, ChildToolContext>[]) : []),
+        ...(delegates
+          ? (TOOLS as readonly ToolDef<TSchema, ChildToolContext>[]).filter(
+              (t) => !PEER_TOOL_NAMES.has(t.name),
+            )
+          : []),
       ];
       const gate = (): GateInput => ({ settings, scope });
       current.tools = registerToolSet<ChildToolContext>(
