@@ -166,6 +166,18 @@ Deferred items only. Priority: P2 important, P3 later.
 - Trigger: a lost state write or an agent started under a fenced owner is seen, or the MailboxStore port gains a compare-and-swap or lock.
 - Pointer: `TODO(stop-fence-race)` at `fence` in `src/services/shared/reap.ts`.
 
+## P3: `faults-peer-gc-remove-race`
+
+- Current behavior: peer GC's `#removeDead` checks the inbox mtimes, then `MailboxStore.remove` deletes the whole directory without the sequence lock or a re-check. A message appended in that window is lost although the sender saw a live peer.
+- Trigger: the frozen `MailboxStore` port change is approved (for example `remove(mailbox, stillDead?: () => boolean)` run under the sequence lock), or a lost peer message is seen.
+- Pointer: `#removeDead` in `src/store/peer-gc.ts`, `MailboxStore.remove` in `src/store/mailbox.ts`, and the todo test in `test/faults/peer-gc-faults.test.ts`.
+
+## P3: `delivery-lock-gc`
+
+- Current behavior: a crashed holder's `delivery-<sha>` lock directory stays when its mailbox is collected before the next claim. Growth is bounded by crashes.
+- Trigger: growth of the locks directory is seen, or a locks sweep is added for assignment locks too.
+- Pointer: `deliveryLockPath` in `src/runtime/owner-root.ts`.
+
 ## P3: `status-progress-file`
 
 - Current behavior: progress is the last `hc` turn or working report, or the last state write. Growth of the session file is not measured.
