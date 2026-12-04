@@ -1,0 +1,99 @@
+// Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: pure pi CLI argument building for one definition; managed-agent, approval and coordinator launch options removed.
+
+import type { AgentDefinition } from "../ports/definitions.ts";
+import {
+  configuredModel,
+  configuredThinking,
+  configuredToolPolicy,
+  contextInheritance,
+  normalizedToolNames,
+  type ThinkingLevel,
+} from "./agent-definitions.ts";
+
+export interface ContextFileRef {
+  path: string;
+  /** `global` lives in pi's agent dir, `project` inside the project root, `ancestor` above it. */
+  kind: "global" | "project" | "ancestor";
+}
+
+export interface DefinitionLaunchInput {
+  /** Assignment model, already checked against the override settings. */
+  model?: string;
+  /** Assignment thinking level. */
+  thinking?: ThinkingLevel;
+  /** File holding the definition body, when it has one. */
+  bodyPromptPath?: string;
+  /** Context files discovered for the child's cwd; used when inheritance is partial. */
+  contextFiles?: readonly ContextFileRef[];
+  /** Absolute paths of the definition's resolved skills. */
+  skillPaths?: readonly string[];
+  /** Tools the policy may never remove (the child's own pelegate tools). */
+  requiredTools?: readonly string[];
+}
+
+/** The pi CLI arguments one definition contributes: model, thinking, prompts, tools, skills, extensions. */
+export function definitionLaunchArgs(
+  definition: AgentDefinition,
+  input: DefinitionLaunchInput,
+): string[] {
+  const { frontmatter } = definition;
+  const args: string[] = [];
+  const model = input.model ?? configuredModel(frontmatter);
+  if (model !== undefined) args.push("--model", model);
+  // A model chosen at assignment time gets pi's default thinking for it, not the definition's.
+  const thinking =
+    input.thinking ?? (input.model === undefined ? configuredThinking(definition) : undefined);
+  if (thinking !== undefined) args.push("--thinking", thinking);
+
+  const mode = frontmatter.systemPromptMode ?? "append";
+  if (input.bodyPromptPath !== undefined)
+    args.push(
+      mode === "replace" ? "--system-prompt" : "--append-system-prompt",
+      input.bodyPromptPath,
+    );
+
+  const inheritance = contextInheritance(definition);
+  if (!inheritance.global || !inheritance.ancestor || !inheritance.project) {
+    args.push("--no-context-files");
+    for (const file of input.contextFiles ?? [])
+      if (inheritance[file.kind]) args.push("--append-system-prompt", file.path);
+  }
+
+  const requiredTools = [...new Set(input.requiredTools ?? [])];
+  const policy = configuredToolPolicy(definition, requiredTools);
+  const noTools =
+    frontmatter.noTools === true ||
+    (policy.explicit && normalizedToolNames(frontmatter.tools).length === 0);
+  if (noTools) args.push("--no-tools");
+  if (frontmatter.noBuiltinTools) args.push("--no-builtin-tools");
+  const excluded = [...policy.excluded];
+  if (policy.mode === "relative") {
+    const operations = [...normalizedToolNames(frontmatter.tools)];
+    for (const tool of requiredTools)
+      if (!operations.includes(`+${tool}`)) operations.push(`+${tool}`);
+    if (noTools && !operations.some((operation) => operation.startsWith("+mcp__"))) {
+      operations.push("+mcp__");
+      if (!excluded.includes("mcp__")) excluded.push("mcp__");
+    }
+    if (operations.length) args.push("--tools", operations.join(","));
+  } else if (noTools || policy.mode === "explicit") {
+    const selected = [...new Set([...policy.tools, ...requiredTools])];
+    if (selected.length) {
+      // Keeps pi from treating a closed allowlist as "no allowlist" while still excluding MCP tools.
+      if (!selected.some((tool) => tool.startsWith("mcp__"))) {
+        selected.push("mcp__");
+        if (!excluded.includes("mcp__")) excluded.push("mcp__");
+      }
+      args.push("--tools", selected.join(","));
+    }
+  }
+  if (excluded.length) args.push("--exclude-tools", excluded.join(","));
+
+  const noSkills = frontmatter.noSkills ?? frontmatter.inheritSkills !== true;
+  if (noSkills) args.push("--no-skills");
+  for (const path of input.skillPaths ?? []) args.push("--skill", path);
+
+  if (frontmatter.noExtensions) args.push("--no-extensions");
+  for (const extension of frontmatter.extensions ?? []) args.push("--extension", extension);
+  return args;
+}
