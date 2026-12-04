@@ -1,4 +1,4 @@
-// Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: admission and assignment calls take an explicit locks directory, wait-lock tests added.
+// Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: assignment calls take an explicit locks directory, wait-lock tests added.
 import assert, { deepEqual, equal, throws } from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import {
@@ -17,13 +17,10 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import {
-  acquireCoordinatorAdmission,
   claimAssignmentLock,
   waitForAssignmentLock,
   acquireProcessLock,
   claimProcessLock,
-  coordinatorAdmissionClaimIsCurrent,
-  coordinatorAdmissionLockPath,
   ProcessLockOccupiedError,
   readLiveProcessLock,
   readProcessLockStatus,
@@ -113,56 +110,6 @@ test("acquireProcessLock returns an exact claim", () => {
     lease.release();
   } finally {
     rmSync(path, { recursive: true, force: true });
-  }
-});
-
-test("Coordinator admission is profile/socket scoped, bounded, and verifies its generation", async () => {
-  const root = mkdtempSync(join(tmpdir(), "pelegate-admission-"));
-  const profile = join(root, "profile");
-  const otherProfile = join(root, "other-profile");
-  const socket = join(root, "herdr.sock");
-  const locks = join(root, "locks");
-  mkdirSync(profile);
-  symlinkSync(profile, join(root, "profile-alias"), "dir");
-  const lease = acquireCoordinatorAdmission(locks, profile, socket);
-  try {
-    equal(coordinatorAdmissionClaimIsCurrent(lease.claim, locks, profile, socket), true);
-    equal(
-      coordinatorAdmissionLockPath(locks, profile, socket),
-      coordinatorAdmissionLockPath(locks, profile, socket),
-    );
-    equal(
-      coordinatorAdmissionLockPath(locks, profile, socket) ===
-        coordinatorAdmissionLockPath(locks, otherProfile, socket),
-      false,
-    );
-    equal(
-      coordinatorAdmissionLockPath(locks, profile, socket),
-      coordinatorAdmissionLockPath(locks, join(root, "profile-alias"), socket),
-    );
-    equal(
-      coordinatorAdmissionLockPath(locks, profile, socket) ===
-        coordinatorAdmissionLockPath(locks, profile, `${socket}.other`),
-      false,
-    );
-    throws(
-      () => acquireCoordinatorAdmission(locks, profile, socket),
-      (error: unknown) => error instanceof ProcessLockOccupiedError,
-    );
-    const concurrentAttempt = Promise.resolve().then(() => {
-      try {
-        acquireCoordinatorAdmission(locks, profile, socket);
-        return "admitted";
-      } catch (error) {
-        if (!(error instanceof ProcessLockOccupiedError)) throw error;
-        return "busy";
-      }
-    });
-    equal(await concurrentAttempt, "busy");
-    equal(coordinatorAdmissionClaimIsCurrent(lease.claim, locks, profile, socket), true);
-  } finally {
-    lease.release();
-    rmSync(root, { recursive: true, force: true });
   }
 });
 
@@ -595,13 +542,6 @@ function assertOccupied(path: string): void {
     },
   );
 }
-
-test("Coordinator admission rejects a missing socket with cause and action", () => {
-  throws(
-    () => coordinatorAdmissionLockPath("/unused", "/unused", " "),
-    /socket path is required.*pass the socket path/,
-  );
-});
 
 test("waitForAssignmentLock acquires once the holder releases", async () => {
   const locks = mkdtempSync(join(tmpdir(), "pelegate-wait-"));

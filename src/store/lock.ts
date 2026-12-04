@@ -1,9 +1,8 @@
-// Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: storage-path and process.env coupling replaced by parameters, tunable wait/poll lifted to settings, numeric literals named and annotated (herdsman lock.ts used no proper-lockfile).
+// Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: storage-path coupling replaced by an explicit locks directory, coordinator admission dropped (out of scope), tunable wait/poll lifted to settings, numeric literals named and annotated (herdsman lock.ts used no proper-lockfile).
 import * as fs from "node:fs";
-import { realpathSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { isIncidentalMetadata, PRIVATE_DIR_MODE, PRIVATE_FILE_MODE } from "./fs-atomic.ts";
 
 const CLAIM_FIELD_COUNT = 2; // pelegate-protocol: owner record fields {pid, id} on disk
@@ -30,62 +29,6 @@ export function sessionActivationLockPath(locksDir: string, canonicalSessionPath
     locksDir,
     `session-${createHash("sha256").update(canonicalSessionPath).digest("hex")}`,
   );
-}
-
-/**
- * Coordinator admission is shared by sessions in one Pi profile and Herdr
- * socket. It is deliberately coarser than repository startup locks.
- * ponytail: serialize Coordinator admission per profile/socket; split by
- * verified repository only if launch contention becomes material.
- */
-export function coordinatorAdmissionLockPath(
-  locksDir: string,
-  agentDir: string,
-  socket: string,
-): string {
-  if (typeof socket !== "string" || !socket.trim() || socket.includes("\0"))
-    throw new Error(
-      "A herdr socket path is required for Coordinator admission; pass the socket path the caller read from its environment",
-    );
-  const scope = JSON.stringify([canonicalAdmissionProfile(resolve(agentDir)), resolve(socket)]);
-  return join(
-    locksDir,
-    `coordinator-admission-${createHash("sha256").update(scope).digest("hex")}`,
-  );
-}
-
-function canonicalAdmissionProfile(path: string): string {
-  try {
-    return realpathSync.native(path);
-  } catch (error) {
-    const parent = dirname(path);
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT" || parent === path) throw error;
-    return join(canonicalAdmissionProfile(parent), basename(path));
-  }
-}
-
-export function acquireCoordinatorAdmission(
-  locksDir: string,
-  agentDir: string,
-  socket: string,
-): ProcessLockLease {
-  return acquireProcessLock(coordinatorAdmissionLockPath(locksDir, agentDir, socket), {
-    name: "Coordinator admission",
-    occupiedMessage: "Coordinator admission is busy; no new execution was admitted",
-  });
-}
-
-export function coordinatorAdmissionClaimIsCurrent(
-  claim: ProcessLockClaim,
-  locksDir: string,
-  agentDir: string,
-  socket: string,
-): boolean {
-  const current = readProcessLockStatus(
-    coordinatorAdmissionLockPath(locksDir, agentDir, socket),
-    "Coordinator admission",
-  );
-  return current.live && current.claim.pid === claim.pid && current.claim.id === claim.id;
 }
 
 export function claimAssignmentLock(locksDir: string, mailbox: string): () => void {
