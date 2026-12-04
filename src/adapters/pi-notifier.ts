@@ -13,7 +13,12 @@
 //   to the log.
 //
 // Decision: `attach()` registers the event handlers and the root calls it once in `session_start`
-// and calls the returned function (or `dispose`) in `session_shutdown`, so /reload registers fresh.
+// and, in its own `session_shutdown` handling, stops the services and the CoalescingNotifier FIRST
+// (their flush needs this notifier) and only then calls the returned function (or `dispose`).
+// The adapter deliberately does not dispose itself on pi's `session_shutdown`: that would run
+// before the coalescer's flush and lose buffered notices already marked processed.
+// Known gap, TODO(notice-receipt) P2: notices held for an open dialog (up to dialogDeferMaxMs)
+// are marked processed before pi has them and are lost if pi exits meanwhile.
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type {
@@ -78,7 +83,6 @@ export class PiNotifier implements Notifier {
         this.#openDialogs = Math.max(0, this.#openDialogs - 1);
         if (this.#openDialogs === 0) this.#releaseHeld();
       }),
-      pi.on("session_shutdown", () => this.dispose()),
     );
     return () => this.dispose();
   }

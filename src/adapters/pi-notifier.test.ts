@@ -216,18 +216,38 @@ test("a held notice that pi rejects on release is alerted, and the rest still go
   assert.match(ctx.notes[0]!.text, /could not deliver a held result notice/);
 });
 
-test("detach (session_shutdown) removes every handler, flushes held notices, and rejects later deliveries", (t) => {
+test("pi's session_shutdown does not dispose the notifier: coalescer stop, then dispose, delivers buffered notices", async (t) => {
+  const { pi, notifier, ctx, clock, logger, settings } = build(t);
+  const { CoalescingNotifier } = await import("../services/owner-notices.ts");
+  const coalescer = new CoalescingNotifier({
+    inner: notifier,
+    clock,
+    logger,
+    settings: () => settings,
+  });
+  pi.emit("session_start", ctx.asContext());
+  coalescer.deliver(notice({ content: "buffered" }));
+  pi.emit("session_shutdown", ctx.asContext());
+  assert.ok(pi.listenerCount > 0, "the adapter stays attached until the root disposes it");
+  await coalescer.stop();
+  assert.deepEqual(
+    pi.sent.map((s) => s.message.content),
+    ["buffered"],
+  );
+  notifier.dispose();
+  assert.equal(pi.listenerCount, 0, "R1: /reload leaves no stale handler behind");
+  assert.throws(() => notifier.deliver(notice()), /shut down with the session/);
+  notifier.dispose();
+});
+
+test("dispose flushes notices held for a dialog", (t) => {
   const { pi, notifier, ctx } = build(t);
   pi.emit("session_start", ctx.asContext());
-  assert.ok(pi.listenerCount > 0);
   pi.emit("ui_prompt_start", ctx.asContext());
   notifier.deliver(notice({ content: "held at shutdown" }));
-  pi.emit("session_shutdown", ctx.asContext());
-  assert.equal(pi.listenerCount, 0, "R1: /reload leaves no stale handler behind");
+  notifier.dispose();
   assert.deepEqual(
     pi.sent.map((s) => s.message.content),
     ["held at shutdown"],
   );
-  assert.throws(() => notifier.deliver(notice()), /shut down with the session/);
-  notifier.dispose();
 });

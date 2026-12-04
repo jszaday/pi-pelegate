@@ -14,9 +14,11 @@
 //   `mailbox.deliveryRetryMs`, up to `mailbox.deliveryMaxAttempts` timed retries; then the owner is
 //   alerted, and the next `deliver` or `stop` tries again. Because `deliver` returns before the
 //   flush, the owner watcher marks a record processed while its notice is still in memory; a
-//   crash inside one window loses it (TODO(notice-receipt): P3; closing this needs a delivery
+//   crash inside one window loses it (TODO(notice-receipt): P2; it also covers a retry-exhausted queue and the PiNotifier dialog hold, which can last dialogDeferMaxMs; closing this needs a delivery
 //   receipt in the Notifier port).
-// - `stop` flushes what is queued, then ends the timers. After `stop`, notices pass straight
+// - `stop` flushes what is queued into the wrapped notifier, then ends the timers; stop it BEFORE
+//   disposing the PiNotifier (root order: services and this notifier stop, then PiNotifier.dispose).
+//   After `stop`, notices pass straight
 //   through until `start` runs again.
 
 import type { Clock, Logger, Notifier, NoticeKind, OwnerNotice } from "../ports/runtime.ts";
@@ -149,7 +151,7 @@ export class CoalescingNotifier implements Notifier, Lifecycle {
         }, deliveryRetryMs);
       } else if (this.#attempts === deliveryMaxAttempts) {
         this.#deps.inner.alert(
-          `pelegate could not deliver ${this.#pending.length} owner notice(s) after ${this.#attempts} tries: ${errorText(error)} They stay queued and are tried again with the next notice; list_agents shows each agent's state meanwhile.`,
+          `pelegate could not deliver ${this.#pending.length} owner notice(s) after ${this.#attempts} tries: ${errorText(error)} They are held in memory only: they are tried again with the next notice and are lost if pi restarts first, so run list_agents and read_evidence to see what the agents reported.`,
           "error",
         );
       }
