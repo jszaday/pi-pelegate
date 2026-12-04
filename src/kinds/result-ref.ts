@@ -41,3 +41,8 @@ export function formatResultRef(label: string, index: number): string {
     );
   return `result:${label}#${index}`;
 }
+
+/** The scope-qualified form stored in `ResultBinding.canonicalRef`: `<scopeId>/<label>#<n>`. */
+export function canonicalResultRef(scopeId: string, label: string, seq: number): string {
+  return `${scopeId}/${label}#${seq}`;
+}

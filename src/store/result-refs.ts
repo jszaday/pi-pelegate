@@ -8,10 +8,8 @@ import { parseResultRef } from "../kinds/result-ref.ts";
 import type { StoredRecord } from "../ports/records.ts";
 import type { MailboxStore } from "../ports/store.ts";
 
-/** The scope-qualified form stored in `ResultBinding.canonicalRef`: `<scopeId>/<label>#<n>`. */
-export function canonicalResultRef(scopeId: string, label: string, seq: number): string {
-  return `${scopeId}/${label}#${seq}`;
-}
+// The format lives in kinds; re-exported so store callers keep one import site.
+export { canonicalResultRef } from "../kinds/result-ref.ts";
 
 /** Finds the result record a `result:<label>#<n>` ref names within `scopeId`, if it exists. */
 export function resolveResultRef(

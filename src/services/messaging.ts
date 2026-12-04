@@ -36,11 +36,18 @@ import { isAbortError } from "./shared/abort.ts";
 import type { CommonDeps } from "./shared/deps.ts";
 import { isHcError, isHcErrorKind } from "./shared/hc-errors.ts";
 import { LABEL_RUN } from "./shared/hc-labels.ts";
+import { prepareAttachments, type AttachmentOptions } from "./shared/attachments.ts";
 import { findOwnedAgent } from "./shared/owned-agents.ts";
 import { fail, ok } from "./shared/outcome.ts";
 import { traced } from "./shared/trace.ts";
-import { buildMessage } from "./messaging-attachments.ts";
 import { OwnerWatcher } from "./owner-watcher.ts";
+
+/** Owner messages may cite any agent's result in scope, store embedded files inline, and fail on abort. */
+const OWNER_ATTACHMENTS: AttachmentOptions = {
+  results: "scope",
+  embedded: "inline",
+  abort: "fail",
+};
 
 /**
  * Everything the composition root passes:
@@ -122,7 +129,10 @@ export class MessagingServiceImpl implements MessagingService {
         if (!written.ok) return written;
         const hc = await this.#interruptTerminal(written.value, signal);
         if (!hc.ok) return hc;
-        return ok({ ...receipt(written.value), ...(hc.value ? { hc: hc.value } : {}) });
+        return ok({
+          ...receipt(written.value),
+          ...(hc.value ? { hc: hc.value } : {}),
+        });
       },
       { label: request.agent },
     );
@@ -199,11 +209,13 @@ export class MessagingServiceImpl implements MessagingService {
       }
     }
 
-    const built = await buildMessage(
+    const built = await prepareAttachments(
       this.#deps,
+      OWNER_ATTACHMENTS,
       HEADINGS[kind],
       request.message,
       request.files ?? [],
+      this.#deps.identity.cwd,
       signal,
     );
     if (!built.ok) return built;

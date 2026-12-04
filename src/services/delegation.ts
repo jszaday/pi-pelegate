@@ -63,9 +63,14 @@ import type {
   SessionReader,
 } from "../ports/store.ts";
 import { serializeSettings } from "../settings/resolve.ts";
-import { isSizeLimitError, prepareTask, type PreparedTask } from "./delegation-files.ts";
 import { buildLaunch, type LaunchHost } from "./launch.ts";
 import { isAbortError } from "./shared/abort.ts";
+import {
+  isSizeLimitError,
+  prepareAttachments,
+  type AttachmentOptions,
+  type PreparedMessage,
+} from "./shared/attachments.ts";
 import type { CommonDeps } from "./shared/deps.ts";
 import { isHcError } from "./shared/hc-errors.ts";
 import { LABEL_LABEL, LABEL_OWNER, LABEL_RUN, LABEL_SCOPE } from "./shared/hc-labels.ts";
@@ -74,6 +79,13 @@ import { findOwnedAgent } from "./shared/owned-agents.ts";
 import { fail, ok, type Failure } from "./shared/outcome.ts";
 import { isTerminated, terminate } from "./shared/terminate.ts";
 import { traced } from "./shared/trace.ts";
+
+/** Request files: only this session's results, always the snapshot reference, abort rethrown. */
+const REQUEST_ATTACHMENTS: AttachmentOptions = {
+  results: "session",
+  embedded: "reference",
+  abort: "throw",
+};
 
 /**
  * Everything the composition root wires. `settings` is the owner's resolved settings, which are
@@ -103,7 +115,7 @@ interface LaunchTarget {
   definition: AgentDefinition;
   cwd: string;
   explicitLabel?: string;
-  task: PreparedTask;
+  task: PreparedMessage;
   model?: string;
   thinking?: string;
   /** The child's depth. */
@@ -438,7 +450,15 @@ export class Delegation implements DelegationService {
     if (badCwd) return badCwd;
     const definition = await this.#definition(request.definition, cwd, depth.value, signal);
     if (!definition.ok) return definition;
-    const files = await prepareTask(this.#d, request.task, request.files ?? [], cwd, signal);
+    const files = await prepareAttachments(
+      this.#d,
+      REQUEST_ATTACHMENTS,
+      "Task",
+      request.task,
+      request.files ?? [],
+      cwd,
+      signal,
+    );
     if (!files.ok) return files;
     return this.#launch(
       {
@@ -516,7 +536,15 @@ export class Delegation implements DelegationService {
       signal,
     );
     if (!definition.ok) return definition;
-    const files = await prepareTask(this.#d, request.task, request.files ?? [], info.cwd, signal);
+    const files = await prepareAttachments(
+      this.#d,
+      REQUEST_ATTACHMENTS,
+      "Task",
+      request.task,
+      request.files ?? [],
+      info.cwd,
+      signal,
+    );
     if (!files.ok) return files;
     return this.#launch(
       {
@@ -1064,7 +1092,10 @@ export class Delegation implements DelegationService {
           if (!mine) gone ??= "is no longer known to hc";
           else if (mine.state === "finished") gone ??= describeFinish(mine);
         } else if (item.event.type === "finished") {
-          const data = item.event.data as { reason?: string | null; exit_code?: number | null };
+          const data = item.event.data as {
+            reason?: string | null;
+            exit_code?: number | null;
+          };
           gone ??=
             data.reason === "killed"
               ? "was killed"
@@ -1116,7 +1147,11 @@ export class Delegation implements DelegationService {
             "startup_timeout",
             `The child ${JSON.stringify(r.label)} (terminal ${terminal}) did not report startup within ${settings.launch.startupTimeoutMs} ms.${excerpt}`,
             "Check the screen output above (a trust prompt or a login can block pi), or raise launch.startupTimeoutMs, then retry.",
-            { label: r.label, terminalId: terminal, timeoutMs: settings.launch.startupTimeoutMs },
+            {
+              label: r.label,
+              terminalId: terminal,
+              timeoutMs: settings.launch.startupTimeoutMs,
+            },
           );
         }
         await clock.sleep(settings.launch.statusPollMs, signal);
@@ -1196,7 +1231,11 @@ export class Delegation implements DelegationService {
       const results = await Promise.all(
         level.map(async (target) => {
           if (!target.terminal)
-            return { target, status: "gone" as const, warnings: [] as string[] };
+            return {
+              target,
+              status: "gone" as const,
+              warnings: [] as string[],
+            };
           const done = await terminate(
             { hc, clock, logger, settings },
             {
@@ -1287,7 +1326,11 @@ export class Delegation implements DelegationService {
     try {
       const state = store.readState(mailbox) ?? seen;
       if (state.lifecycle === "exited") return;
-      store.writeState(mailbox, { ...state, lifecycle: "exited", updatedAt: clock.now() });
+      store.writeState(mailbox, {
+        ...state,
+        lifecycle: "exited",
+        updatedAt: clock.now(),
+      });
     } catch (error) {
       logger.warn(`Could not mark ${seen.label} exited: ${errorText(error)}`, {
         label: seen.label,
