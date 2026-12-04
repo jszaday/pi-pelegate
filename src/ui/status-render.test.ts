@@ -1,3 +1,4 @@
+/* oxlint-disable no-control-regex -- the sanitizer tests match control characters on purpose */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -5,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { visibleWidth as piVisibleWidth } from "@earendil-works/pi-tui";
 import type { AgentViewRow, AgentViewSnapshot } from "../ports/services.ts";
 import { DEFAULTS } from "../settings/schema.ts";
+import { sanitizeText } from "./herdsman-presentation.ts";
 import { renderStatusWidget } from "./status-render.ts";
 import { truncateToWidth, visibleWidth } from "./text-width.ts";
 
@@ -193,4 +195,46 @@ test("truncateToWidth cuts on cluster boundaries, keeps leading styling and adds
   assert.equal(truncateToWidth("abc", 0, "…"), "");
   for (const maxWidth of [1, 2, 3, 5, 8])
     assert.ok(visibleWidth(truncateToWidth("日本語ワーカーabc", maxWidth, "…")) <= maxWidth);
+});
+
+test("sanitizer: escape sequences, newlines and C1 controls in any AgentView string never reach the output", () => {
+  const evil = "\u001b[31mred\u001b]0;title\u0007\nnext\u009b31mc1\u0085end";
+  const snapshot: AgentViewSnapshot = {
+    agents: [
+      {
+        label: `lab${evil}`,
+        definition: `def${evil}`,
+        state: "working",
+        model: `m${evil}`,
+        thinking: `t${evil}`,
+        terminalId: `term${evil}`,
+        sessionId: `sess${evil}`,
+        task: `task${evil}`,
+      },
+    ],
+    stale: false,
+    unavailable: false,
+    breadcrumb: [{ text: `crumb${evil}`, role: `r${evil}` }],
+    ownTools: [`tool${evil}`],
+  };
+  const lines = renderStatusWidget({
+    snapshot,
+    local: "idle",
+    settings: DEFAULTS.ui,
+    now: 0,
+    width: 400,
+  });
+  assert.ok(lines.length >= 2);
+  for (const line of lines) {
+    assert.doesNotMatch(line, /[\u0000-\u001f\u007f-\u009f]/u, JSON.stringify(line));
+    assert.ok(!line.includes("title"), "OSC payload must be dropped");
+  }
+  assert.match(lines[1]!, /labred nextc1 end/u);
+});
+
+test("sanitizer negative control: without it the same strings carry control characters", () => {
+  const raw = "lab\u001b[31m\nx\u009b31m";
+  assert.match(raw, /[\u0000-\u001f\u007f-\u009f]/u);
+  assert.doesNotMatch(sanitizeText(raw), /[\u0000-\u001f\u007f-\u009f]/u);
+  assert.equal(sanitizeText(raw), "lab x");
 });

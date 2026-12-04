@@ -8,6 +8,7 @@ import type {
   LocalActivity,
   PresentationState,
 } from "../ports/services.ts";
+import { UI_LAYOUT } from "../settings/sections/ui.ts";
 import { truncateToWidth, visibleWidth } from "./text-width.ts";
 
 /** The theme calls the widgets use; pi's `Theme` satisfies it. */
@@ -26,12 +27,6 @@ const MS_PER_SECOND = 1000; // pelegate-protocol: unit conversion
 const SECONDS_PER_MINUTE = 60; // pelegate-protocol: unit conversion
 const MINUTES_PER_HOUR = 60; // pelegate-protocol: unit conversion
 const COLUMN_GAP = "  ";
-// Row-cap layout of herdsman's boundedWidgetRows: lines reserved for the header and the "… more" line, and the caps from which one or two agent rows are kept ahead of extra header lines.
-const CAP_FRAME_ROWS = 2; // pelegate-protocol: header line plus "… more" line
-const CAP_KEEP_TWO_FROM = 5; // pelegate-protocol: herdsman layout threshold
-const CAP_KEEP_ONE_FROM = 4; // pelegate-protocol: herdsman layout threshold
-const KEPT_TWO = 2; // pelegate-protocol: herdsman layout constant
-const PENULTIMATE_FROM_END = 2; // pelegate-protocol: index offset of the segment before the last
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPINNER_LENGTH = SPINNER.length;
 
@@ -110,21 +105,65 @@ function formatDuration(milliseconds: number): string {
   return `${Math.floor(minutes / MINUTES_PER_HOUR)}h ${minutes % MINUTES_PER_HOUR}m`;
 }
 
-/** Collapses control characters and whitespace; cuts to `maxCharacters` with an ellipsis. */
+/**
+ * The one sanitizer for every AgentView string that reaches the terminal. Removes escape
+ * sequences (7-bit CSI and OSC, 8-bit CSI U+009B), turns remaining control characters (C0, DEL,
+ * C1 U+0080-U+009F) into spaces and collapses whitespace.
+ */
+export function sanitizeText(value: string): string {
+  return value
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/gu, "")
+    .replace(/\x1b\][^\x07\x1b\u009c]*(?:\x07|\x1b\\|\u009c)/gu, "")
+    .replace(/\u009b[0-?]*[ -/]*[@-~]/gu, "")
+    .replace(/[\u0000-\u001f\u007f-\u009f]/gu, " ")
+    .replace(/\s+/gu, " ")
+    .trim();
+}
+
+/** Sanitizes, then cuts to `maxCharacters` with an ellipsis. */
 export function collapseDisplayText(
   value: string | undefined,
   maxCharacters: number,
 ): string | undefined {
   if (value === undefined) return undefined;
-  const normalized = value
-    .replace(/[\u0000-\u001f\u007f]/gu, " ")
-    .replace(/\s+/gu, " ")
-    .trim();
+  const normalized = sanitizeText(value);
   if (!normalized) return undefined;
   const characters = Array.from(normalized);
   return characters.length <= maxCharacters
     ? normalized
     : `${characters.slice(0, Math.max(0, maxCharacters - 1)).join("")}…`;
+}
+
+/** The snapshot with every string field sanitized. */
+export function sanitizeSnapshot<
+  T extends { agents: AgentViewRow[]; breadcrumb?: BreadcrumbSegment[]; ownTools?: string[] },
+>(snapshot: T): T {
+  const clean = (v: string | undefined) => (v === undefined ? undefined : sanitizeText(v));
+  return {
+    ...snapshot,
+    agents: snapshot.agents.map((a) => ({
+      ...a,
+      label: sanitizeText(a.label),
+      definition: sanitizeText(a.definition),
+      ...(a.terminalId !== undefined ? { terminalId: clean(a.terminalId)! } : {}),
+      ...(a.sessionId !== undefined ? { sessionId: clean(a.sessionId)! } : {}),
+      ...(a.model !== undefined ? { model: clean(a.model)! } : {}),
+      ...(a.thinking !== undefined ? { thinking: clean(a.thinking)! } : {}),
+      ...(a.parentLabel !== undefined ? { parentLabel: clean(a.parentLabel)! } : {}),
+      ...(a.task !== undefined ? { task: clean(a.task)! } : {}),
+    })),
+    ...(snapshot.breadcrumb
+      ? {
+          breadcrumb: snapshot.breadcrumb.map((b) => ({
+            ...b,
+            text: sanitizeText(b.text),
+            ...(b.sessionId !== undefined ? { sessionId: clean(b.sessionId)! } : {}),
+            ...(b.role !== undefined ? { role: clean(b.role)! } : {}),
+          })),
+        }
+      : {}),
+    ...(snapshot.ownTools ? { ownTools: snapshot.ownTools.map(sanitizeText) } : {}),
+  };
 }
 
 export type StatusTreeRow = { agent: AgentViewRow; tree: string };
@@ -424,11 +463,15 @@ export function boundedWidgetRows<T extends { text: string }>(
 ): T[] {
   if (header.length + agents.length <= maxRows) return [...header, ...agents];
   if (maxRows === 1) return header.slice(0, 1);
-  const capacity = maxRows - CAP_FRAME_ROWS;
+  const capacity = maxRows - UI_LAYOUT.capFrameRows;
   const reserve = agents.length
     ? Math.min(
         agents.length,
-        maxRows >= CAP_KEEP_TWO_FROM ? KEPT_TWO : maxRows >= CAP_KEEP_ONE_FROM ? 1 : 0,
+        maxRows >= UI_LAYOUT.capKeepTwoFrom
+          ? UI_LAYOUT.keptTwo
+          : maxRows >= UI_LAYOUT.capKeepOneFrom
+            ? 1
+            : 0,
       )
     : 0;
   const headerCount = Math.min(header.length - 1, capacity - reserve);
@@ -454,16 +497,6 @@ function tailTruncate(value: string, width: number): string {
   return truncateToWidth(value, width, "");
 }
 
-/** Strips terminal escape sequences and control characters from untrusted segment text. */
-function safeDisplaySegment(value: string): string {
-  return value
-    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/gu, "")
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/gu, "")
-    .replace(/[\u0000-\u001f\u007f]/gu, " ")
-    .replace(/\s+/gu, " ")
-    .trim();
-}
-
 export function renderBreadcrumb(
   segments: BreadcrumbSegment[],
   width: number,
@@ -472,7 +505,7 @@ export function renderBreadcrumb(
 ): string {
   if (width <= 0) return "";
   const visible = segments
-    .map((segment) => ({ ...segment, text: safeDisplaySegment(segment.text) }))
+    .map((segment) => ({ ...segment, text: sanitizeText(segment.text) }))
     .filter((segment) => segment.text);
   const current = visible.at(-1) ?? { text: "?" };
   if (width <= visibleWidth(marker)) return truncateToWidth(marker, width, "");
@@ -481,7 +514,7 @@ export function renderBreadcrumb(
   if (available <= 0) return marker;
   const currentText = tailTruncate(current.text, available);
   const included: BreadcrumbSegment[] = [{ ...current, text: currentText }];
-  for (let index = visible.length - PENULTIMATE_FROM_END; index >= 0; index--) {
+  for (let index = visible.length - UI_LAYOUT.penultimateFromEnd; index >= 0; index--) {
     const candidate = [visible[index]!, ...included];
     const candidateText = `${prefix}${candidate.map(({ text }) => text).join(" → ")}`;
     if (visibleWidth(candidateText) <= width) included.unshift(visible[index]!);

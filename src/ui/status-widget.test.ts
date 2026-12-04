@@ -214,3 +214,35 @@ test("the spinner frame advances once per redraw", () => {
   view.emit();
   assert.notEqual(host.lines()[1], first);
 });
+
+test("refresh re-reads settings: cap 0 to 3 shows the widget at once with an idle view", () => {
+  const { host, clock, settings, widget } = setup({ statusWidgetMaxRows: 0 });
+  widget.start();
+  assert.equal(host.installs, 0);
+  settings.statusWidgetMaxRows = 3;
+  widget.refresh();
+  assert.equal(host.installs, 1, "no wait for the throttle or a view change");
+  assert.equal(clock.pending, 0);
+  settings.statusWidgetMaxRows = 0;
+  widget.refresh();
+  assert.equal(host.clears, 1);
+});
+
+test("refresh negative control: without it a raised cap stays unseen", () => {
+  const { host, settings, widget } = setup({ statusWidgetMaxRows: 0 });
+  widget.start();
+  settings.statusWidgetMaxRows = 3;
+  assert.equal(host.installs, 0);
+});
+
+test("refresh reschedules a pending redraw when the interval setting changed", () => {
+  const { host, view, clock, settings, widget } = setup({ presentationMinIntervalMs: 5000 });
+  widget.start();
+  view.emit(withAgents(1));
+  assert.equal(host.renders, 1);
+  settings.presentationMinIntervalMs = 200;
+  widget.refresh();
+  clock.advance(200);
+  assert.equal(host.renders, 2);
+  assert.equal(clock.pending, 0);
+});

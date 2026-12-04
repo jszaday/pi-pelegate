@@ -31,7 +31,12 @@ export interface StatusWidgetDeps {
 export interface StatusWidgetController {
   /** Subscribes to the view and draws once. Does nothing after `dispose`. */
   start(): void;
-  /** Redraws now if the throttle allows, otherwise at its end. Does nothing after `dispose`. */
+  /**
+   * Redraws now if the throttle allows, otherwise at its end. Re-reads settings every call: the
+   * root calls it when settings change, which shows a widget hidden by a cap of 0, hides it when
+   * the cap becomes 0, and reschedules a pending redraw for a changed
+   * `ui.presentationMinIntervalMs`. Does nothing after `dispose`.
+   */
   refresh(): void;
   /** Clears the widget and unsubscribes. Idempotent. */
   dispose(): void;
@@ -102,7 +107,13 @@ function createController(variant: Variant, deps: StatusWidgetDeps): StatusWidge
   };
 
   const refresh = () => {
-    if (disposed || timer) return;
+    if (disposed) return;
+    // A pending trailing redraw is rescheduled, so a changed interval takes effect now.
+    timer?.cancel();
+    timer = undefined;
+    const shouldShow = deps.settings().statusWidgetMaxRows > 0;
+    // Showing or hiding the widget is not throttled.
+    if (shouldShow !== installed) return draw();
     const wait =
       lastDrawAt === undefined
         ? 0

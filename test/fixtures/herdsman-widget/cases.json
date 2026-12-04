@@ -991,7 +991,7 @@
             "definition": "worker",
             "sessionId": "session-plain",
             "startedAt": 1799999700000,
-            "task": "line one\ttab\u001b[31mred\u001b[0m"
+            "task": "line one\ttab\u0007bell"
           }
         ],
         "stale": false,
@@ -1006,7 +1006,7 @@
       },
       "expected": [
         "\u001b[32m●\u001b[39m\u001b[90m \u001b[39m\u001b[37m\u001b[1mowner\u001b[22m\u001b[39m\u001b[90m\u001b[39m\u001b[36m · 1h 30m\u001b[39m\u001b[90m  ● 2\u001b[39m",
-        "\u001b[90m├─ \u001b[39m\u001b[32m⠋ \u001b[39m\u001b[1mworker  \u001b[22m\u001b[90m  plain\u001b[39m   \u001b[90m5m 0s\u001b[39m  \u001b[90mline one tab [31mred [0m\u001b[39m",
+        "\u001b[90m├─ \u001b[39m\u001b[32m⠋ \u001b[39m\u001b[1mworker  \u001b[22m\u001b[90m  plain\u001b[39m   \u001b[90m5m 0s\u001b[39m  \u001b[90mline one tab bell\u001b[39m",
         "\u001b[90m└─ \u001b[39m\u001b[32m⠋ \u001b[39m\u001b[1mワーカー\u001b[22m\u001b[90m  日本語\u001b[39m  \u001b[90m5m 0s\u001b[39m  \u001b[90m調査 して 報告する\u001b[39m"
       ]
     },

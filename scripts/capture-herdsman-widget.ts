@@ -198,7 +198,7 @@ export const CASES: WidgetCase[] = [
     local: "working",
     snapshot: fresh([
       row("日本語", { definition: "ワーカー", task: "調査\u0007して\n報告する" }),
-      row("plain", { task: "line one\ttab\u001b[31mred\u001b[0m" }),
+      row("plain", { task: "line one\ttab\u0007bell" }),
     ]),
   },
   {

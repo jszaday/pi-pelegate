@@ -10,6 +10,7 @@ import {
   renderBreadcrumb,
   renderStatusRows,
   renderToolMetadata,
+  sanitizeSnapshot,
   type UiTheme,
 } from "./herdsman-presentation.ts";
 import { truncateToWidth, visibleWidth } from "./text-width.ts";
@@ -32,7 +33,8 @@ export interface StatusRenderInput {
  * out. A cap of 0 gives no lines. An `identityOnly` snapshot gives the header alone.
  */
 export function renderStatusWidget(input: StatusRenderInput): string[] {
-  const { snapshot: s, local, settings, theme } = input;
+  const { local, settings, theme } = input;
+  const s = sanitizeSnapshot(input.snapshot);
   const maxRows = settings.statusWidgetMaxRows;
   if (maxRows <= 0) return [];
   const availableWidth = Math.max(0, input.width);
