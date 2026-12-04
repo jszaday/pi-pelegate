@@ -649,6 +649,25 @@ test("collect sweeps stale temp files but never a fresh one, a link or a real re
   assert.equal(existsSync(record), true);
 });
 
+test("collect never sweeps a symlinked direction directory into an outside directory", () => {
+  const mb = box();
+  ws.store.writeState(mb, agentState({ lifecycle: "running", updatedAt: ws.clock.now() }));
+  ws.store.append(mb, "request", request(1));
+  const requests = join(mb, KINDS.find((def) => def.name === "request")!.storage.directory);
+  const outside = mkdtempSync(join(tmpdir(), "pelegate-outside-"));
+  try {
+    const victim = join(outside, ".x.tmp");
+    writeFileSync(victim, "outside the data root");
+    utimesSync(victim, new Date(1000), new Date(1000));
+    rmSync(requests, { recursive: true, force: true });
+    symlinkSync(outside, requests);
+    ws.store.collect(ws.clock.now() - 1);
+    assert.equal(existsSync(victim), true, "a file outside the data root is never deleted");
+  } finally {
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
 // -- watching -------------------------------------------------------------------------------
 
 test("watch falls back to polling every mailbox.watchFallbackPollMs and reports only changes", () => {

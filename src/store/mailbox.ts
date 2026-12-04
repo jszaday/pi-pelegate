@@ -218,6 +218,7 @@ export class FileMailboxStore implements MailboxStore {
   remove(mailbox: MailboxId): void {
     const path = this.#assertManaged(mailbox);
     this.#assertNotLink(path);
+    // TODO(mailbox-remove-toctou): assertNotLink runs before the state.json unlink, so a swap to a symlink in between can unlink one file at the link target; accepted because mailbox dirs are private 0700.
     // state.json goes first: its absence is the logical removal, the rest is cleanup.
     unlinkIfPresent(join(path, STATE_FILE));
     rmSync(path, { recursive: true, force: true });

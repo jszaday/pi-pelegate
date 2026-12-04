@@ -127,12 +127,14 @@ const TEMPORARY_FILE = /^\..+\.tmp$/;
 /**
  * Delete leftover `.<name>.<uuid>.tmp` regular files in `directory` last modified before
  * `olderThan` (epoch ms), the debris of a crash between temp creation and rename. A temp file
- * newer than the cutoff may be mid-write and is never touched; symlinks are never followed.
+ * newer than the cutoff may be mid-write and is never touched; symlinks are never followed, and
+ * a `directory` that is itself a symlink or not a directory is skipped (no names removed).
  * Returns the names removed.
  */
 export function sweepStaleTemporaryFiles(directory: string, olderThan: number): string[] {
   let names: string[];
   try {
+    if (!lstatSync(directory).isDirectory()) return [];
     names = readdirSync(directory);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];

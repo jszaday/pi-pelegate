@@ -129,3 +129,28 @@ test("sweepStaleTemporaryFiles removes only old regular temp files", () => {
   assert.deepEqual(readdirSync(dir).sort(), [basename(fresh), basename(link), "a.json"].sort());
   assert.deepEqual(sweepStaleTemporaryFiles(join(dir, "missing"), 2000), []);
 });
+
+test("sweepStaleTemporaryFiles skips a directory argument that is a symlink, and sweeps a real one", () => {
+  const outside = mkdtempSync(join(tmpdir(), "pelegate-outside-"));
+  try {
+    const victim = join(outside, ".x.tmp");
+    writeFileSync(victim, "x");
+    utimesSync(victim, new Date(1000), new Date(1000));
+    const linked = join(dir, "linked");
+    symlinkSync(outside, linked);
+    assert.deepEqual(sweepStaleTemporaryFiles(linked, 2000), []);
+    assert.deepEqual(readdirSync(outside), [".x.tmp"], "a file outside the directory is kept");
+    const real = join(dir, "real");
+    mkdirSync(real);
+    const stale = join(real, ".x.tmp");
+    writeFileSync(stale, "x");
+    utimesSync(stale, new Date(1000), new Date(1000));
+    assert.deepEqual(
+      sweepStaleTemporaryFiles(real, 2000),
+      [".x.tmp"],
+      "control: a real directory is swept",
+    );
+  } finally {
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
