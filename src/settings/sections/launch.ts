@@ -14,6 +14,11 @@ export const launchSection = section({
     description:
       "Pass --approve to children so a child in an untrusted cwd does not block on the project trust prompt. Never project-overridable.",
   }),
+  cleanEnv: bool({
+    default: true,
+    description:
+      "Start children with an exact environment (env -i plus the passthrough and PELEGATE_* variables) because hc merges the core's own environment into children. Never project-overridable.",
+  }),
   envPassthrough: strList({
     default: [
       "PATH",

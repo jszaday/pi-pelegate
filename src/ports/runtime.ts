@@ -147,6 +147,8 @@ export interface OwnerNotice {
   content: string;
   /** Agent label or peer name the notice concerns. */
   from?: string;
+  /** Whether the notice triggers a turn on an idle owner. Absent means true; false delivers without waking. */
+  wake?: boolean;
   details?: Readonly<Record<string, unknown>>;
 }
 
@@ -201,4 +203,8 @@ export interface ChildSession {
   sessionId(): string;
   sessionFile(): string | undefined;
   contextUsage(): ContextUsage | undefined;
+  /** The session's current model, when pi has one. */
+  model(): { id: string; thinking?: string } | undefined;
+  /** Appends a custom entry to the child's own pi session (used for the context-retired marker). */
+  appendEntry(customType: string, data: unknown): void;
 }

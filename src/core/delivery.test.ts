@@ -42,7 +42,7 @@ const result = (seq: number, id: string): StoredRecord => ({
     kind: "result",
     requestId: REQ,
     piSessionId: "p",
-    status: "completed",
+    outcome: "completed",
     completedAt: 1,
   },
 });

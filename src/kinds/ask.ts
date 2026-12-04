@@ -36,5 +36,6 @@ export const ask: KindDef<"ask"> = {
     dedupeById: true,
     ack: "none",
     retention: "collected",
+    wake: true,
   },
 };

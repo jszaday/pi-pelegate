@@ -72,7 +72,7 @@ const VALID: Record<Exclude<KindName, "peerMessage">, AnyRecord> = {
     kind: "result",
     requestId: REQ,
     piSessionId: "child-session",
-    status: "failed",
+    outcome: "failed",
     error: { code: "aborted", message: "interrupted by owner" },
     contextUsage: { tokens: null, contextWindow: 200000, percent: null },
     completedAt: 1700000000500,
@@ -127,12 +127,18 @@ test("kind-specific negative controls", () => {
   const { askId: _askId, ...replyWithoutAsk } = VALID.reply as { askId: string };
   assert.equal(check("reply", replyWithoutAsk), false, "reply without askId");
   assert.equal(check("ask", { ...VALID.ask, question: "" }), false, "empty question");
-  assert.equal(check("result", { ...VALID.result, status: "done" }), false, "unknown status");
+  assert.equal(check("result", { ...VALID.result, outcome: "done" }), false, "unknown outcome");
   assert.equal(
     check("result", { ...VALID.result, error: { code: "boom", message: "x" } }),
     false,
     "unknown error code",
   );
+  for (const outcome of ["completed", "failed", "interrupted", "exited"]) {
+    assert.equal(check("result", { ...VALID.result, outcome }), true, `outcome ${outcome}`);
+  }
+  const { outcome: _o, ...resultWithoutOutcome } = VALID.result as { outcome: string };
+  assert.equal(check("result", resultWithoutOutcome), false, "result without outcome");
+  assert.equal(check("result", { ...VALID.result, status: "completed" }), false, "legacy status");
   const { completedAt: _c, ...resultWithoutCompletedAt } = VALID.result as {
     completedAt: number;
   };
@@ -171,6 +177,13 @@ test("registry: one directory per direction, matching the recipient", () => {
   }
   assert.deepEqual([...dirByRecipient.get("child")!], ["to-child"]);
   assert.deepEqual([...dirByRecipient.get("owner")!], ["to-owner"]);
+});
+
+test("registry: result and ask wake an idle owner; every kind states its wake flag", () => {
+  for (const k of KINDS) assert.equal(typeof k.delivery.wake, "boolean", k.name);
+  for (const name of ["result", "ask"]) {
+    assert.equal(KINDS.find((k) => k.name === name)?.delivery.wake, true, name);
+  }
 });
 
 test("naming: round trip and lexical order equals sequence order", () => {

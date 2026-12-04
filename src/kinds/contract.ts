@@ -60,6 +60,11 @@ export interface DeliveryPolicy {
   /** `state`: the child records acceptance or refusal in `AgentState.lastAck`. */
   ack: "state" | "none";
   retention: Retention;
+  /**
+   * For `notify` injection: whether delivery triggers a turn on an idle owner. Ignored for other
+   * injections (a child prompt starts a turn by itself).
+   */
+  wake: boolean;
 }
 
 export interface KindDef<K extends KindName = KindName> {

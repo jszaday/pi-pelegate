@@ -2,10 +2,31 @@ import { bool, bytes, count, depth, ms, section, strList } from "../fields.ts";
 
 export const delegationSection = section({
   maxAgentDepth: depth({
-    default: 2,
+    default: 4,
     minimum: 0,
     maximum: 8,
     description: "Deepest allowed delegation nesting. 0 disables delegation.",
+  }),
+  maxScopeAgents: count({
+    default: 24,
+    minimum: 1,
+    maximum: 256,
+    description:
+      "Most live agents across all depths in one scope (one root owner's tree). With maxAgentDepth 4 and maxConcurrentChildren 8 this is what bounds the tree.",
+  }),
+  maxTurnsPerAssignment: count({
+    default: 0,
+    minimum: 0,
+    maximum: 100000,
+    description:
+      "Most agent turns a child may spend on one assignment before the owner is alerted and the child is interrupted. 0 disables the limit.",
+  }),
+  maxAssignmentWallClockMs: ms({
+    default: 0,
+    minimum: 0,
+    maximum: 604800000,
+    description:
+      "Longest a child may work on one assignment before the owner is alerted and the child is interrupted. 0 disables the limit.",
   }),
   maxConcurrentChildren: count({
     default: 8,
@@ -52,6 +73,13 @@ export const delegationSection = section({
     minimum: 0,
     maximum: 120000,
     description: "Time between interrupt and kill when stopping an agent.",
+  }),
+  stopVerifyTimeoutMs: ms({
+    default: 10000,
+    minimum: 1000,
+    maximum: 120000,
+    description:
+      "Time stop waits for hc to report the terminal finished after kill before giving up on removing it.",
   }),
   orphanTtlMs: ms({
     default: 86400000,

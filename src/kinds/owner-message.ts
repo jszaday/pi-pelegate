@@ -37,5 +37,6 @@ export const ownerMessage: KindDef<"ownerMessage"> = {
     dedupeById: true,
     ack: "none",
     retention: "processed",
+    wake: true,
   },
 };

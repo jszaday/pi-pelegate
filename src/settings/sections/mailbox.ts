@@ -44,12 +44,6 @@ export const mailboxSection = section({
     description:
       "Most processed record ids remembered per recipient side for at-least-once dedupe; the oldest are forgotten first.",
   }),
-  diagnosticLimit: count({
-    default: 256,
-    minimum: 16,
-    maximum: 65536,
-    description: "Most diagnostics kept per mailbox.",
-  }),
   issueLimit: count({
     default: 64,
     minimum: 1,
@@ -73,6 +67,19 @@ export const mailboxSection = section({
     minimum: 50,
     maximum: 60000,
     description: "Polling interval used when filesystem watching is unavailable.",
+  }),
+  noticeCoalesceMs: ms({
+    default: 500,
+    minimum: 0,
+    maximum: 10000,
+    description:
+      "Owner notices that arrive within this window are injected as one message. 0 disables coalescing.",
+  }),
+  gcIntervalMs: ms({
+    default: 3600000,
+    minimum: 60000,
+    maximum: 86400000,
+    description: "Interval of the periodic retention cleanup of settled mailboxes and evidence.",
   }),
   retentionMs: ms({
     default: 604800000,

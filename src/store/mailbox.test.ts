@@ -323,7 +323,7 @@ test("a synthetic kind registered at construction round-trips with no store chan
     storage: {
       directory: "to-moon",
       prefix: "synthetic-note",
-      sizeLimitKey: "mailbox.diagnosticLimit",
+      sizeLimitKey: "mailbox.startupLimitBytes",
     },
     delivery: {
       recipient: "peer",
@@ -331,6 +331,7 @@ test("a synthetic kind registered at construction round-trips with no store chan
       dedupeById: true,
       ack: "none",
       retention: "processed",
+      wake: true,
     },
   } as unknown as AnyKindDef;
   const store = new FileMailboxStore({
@@ -347,16 +348,16 @@ test("a synthetic kind registered at construction round-trips with no store chan
   assert.ok(existsSync(join(box(), "to-moon", `000000000001-synthetic-note-${uuid(77)}.json`)));
   assert.deepEqual(store.list(box(), ["synthetic" as never]), [{ seq: 1, record }]);
   assert.deepEqual(store.read(box(), "synthetic" as never, uuid(77)), { seq: 1, record });
-  // Its size limit key is honored: diagnosticLimit defaults to 256 bytes.
+  // Its size limit key is honored: startupLimitBytes defaults to 2048 bytes.
   assertMailboxError(
     () =>
       store.append(
         box(),
         "synthetic" as never,
-        { ...record, id: uuid(78), note: "n".repeat(300) } as never,
+        { ...record, id: uuid(78), note: "n".repeat(3000) } as never,
       ),
     "RECORD_TOO_LARGE",
-    /mailbox\.diagnosticLimit/,
+    /mailbox\.startupLimitBytes/,
   );
   store.delete(box(), "synthetic" as never, uuid(77));
   assert.deepEqual(store.list(box(), ["synthetic" as never]), []);

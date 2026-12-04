@@ -109,7 +109,7 @@ test("correlate groups records by request id and keeps the latest result", () =>
       kind: "result",
       requestId: REQ,
       piSessionId: "p",
-      status: "completed",
+      outcome: "completed",
       text: "late",
       completedAt: 10,
     },
@@ -118,7 +118,7 @@ test("correlate groups records by request id and keeps the latest result", () =>
       kind: "result",
       requestId: REQ,
       piSessionId: "p",
-      status: "failed",
+      outcome: "failed",
       completedAt: 5,
     },
   ];

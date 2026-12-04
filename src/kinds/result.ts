@@ -19,7 +19,12 @@ export const ResultSchema = Type.Object(
     kind: Type.Literal("result"),
     requestId: Uuid(),
     piSessionId: NonEmpty(),
-    status: Type.Union([Type.Literal("completed"), Type.Literal("failed")]),
+    outcome: Type.Union([
+      Type.Literal("completed"),
+      Type.Literal("failed"),
+      Type.Literal("interrupted"),
+      Type.Literal("exited"),
+    ]),
     text: Type.Optional(Type.String()),
     error: Type.Optional(
       Type.Object(
@@ -65,5 +70,6 @@ export const result: KindDef<"result"> = {
     dedupeById: true,
     ack: "none",
     retention: "collected",
+    wake: true,
   },
 };

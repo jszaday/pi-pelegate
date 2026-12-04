@@ -38,5 +38,6 @@ export const interrupt: KindDef<"interrupt"> = {
     dedupeById: true,
     ack: "state",
     retention: "processed",
+    wake: true,
   },
 };

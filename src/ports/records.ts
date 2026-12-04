@@ -105,12 +105,18 @@ export type ResultErrorCode =
   | "write_failure"
   | "aborted";
 
+/**
+ * How a request ended. `exited` is written by the owner, not the child, when hc reports the
+ * terminal finished with no result for the active request, so the owner is always told.
+ */
+export type ResultOutcome = "completed" | "failed" | "interrupted" | "exited";
+
 /** Child to owner: the settled outcome of one request. */
 export interface ResultRecord extends RecordEnvelope {
   kind: "result";
   requestId: string;
   piSessionId: string;
-  status: "completed" | "failed";
+  outcome: ResultOutcome;
   text?: string;
   error?: { code: ResultErrorCode; message: string };
   /** Handoff selected with `attach_handoff`. */
@@ -186,6 +192,8 @@ export interface AgentState {
   scopeId: string;
   label: string;
   terminalId?: string;
+  /** hc core id (`hello.core.id`) at launch; a different core later means the terminal id is foreign. */
+  coreId?: string;
   piSessionId: string;
   piSessionFile?: string;
   definition: string;
@@ -196,6 +204,10 @@ export interface AgentState {
   pendingAskId?: string;
   completedRequestId?: string;
   lastActivityAt?: number;
+  /** Widget fields the child runtime writes on each settle and periodically while working. */
+  model?: string;
+  thinking?: string;
+  contextPercent?: number;
   pendingInterrupt?: {
     recordId: string;
     requestId: string;
@@ -243,6 +255,8 @@ export type StartupOutcome = {
  */
 export interface BootstrapRecord {
   version: RecordVersion;
+  /** The owner's pelegate package version; a child with a different version refuses to start. */
+  pelegateVersion: string;
   runId: string;
   ownerSessionId: string;
   scopeId: string;

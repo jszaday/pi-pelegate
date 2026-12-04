@@ -39,5 +39,6 @@ export const reply: KindDef<"reply"> = {
     dedupeById: true,
     ack: "state",
     retention: "processed",
+    wake: true,
   },
 };

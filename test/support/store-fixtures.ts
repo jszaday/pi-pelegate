@@ -55,7 +55,7 @@ export function result(n: number, requestId: string, text = `answer ${n}`): Resu
     kind: "result",
     requestId,
     piSessionId: "child-session",
-    status: "completed",
+    outcome: "completed",
     text,
     completedAt: 1700000000000 + n,
   };
@@ -81,6 +81,7 @@ export function agentState(patch: Partial<AgentState> = {}): AgentState {
 export function bootstrap(): BootstrapRecord {
   return {
     version: 1,
+    pelegateVersion: "0.0.0-test",
     runId: RUN_ID,
     ownerSessionId: "owner-session",
     scopeId: "scope-session",

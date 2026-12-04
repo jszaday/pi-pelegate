@@ -15,6 +15,13 @@ export const healthSection = section({
     description: "Time an unanswered handoff may wait before attention is raised.",
     po: true,
   }),
+  blockedAttentionMs: ms({
+    default: 120000,
+    minimum: 5000,
+    maximum: 3600000,
+    description:
+      "Time a child may sit blocked at a prompt before the owner is notified with a screen excerpt.",
+  }),
   staleScanMs: ms({
     default: 30000,
     minimum: 1000,

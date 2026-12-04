@@ -33,5 +33,6 @@ export const request: KindDef<"request"> = {
     dedupeById: true,
     ack: "state",
     retention: "collected",
+    wake: true,
   },
 };

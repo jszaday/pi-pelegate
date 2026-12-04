@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { DEFAULTS } from "../settings/schema.ts";
-import { checkCapacity, countLiveChildren, occupiesSlot } from "./capacity.ts";
+import { checkCapacity, checkScopeCapacity, countLiveChildren, occupiesSlot } from "./capacity.ts";
 import { canDelegate, checkDepth, checkDepthConsistency, childDepth } from "./depth.ts";
 
 const depthOf = (maxAgentDepth: number) => ({ ...DEFAULTS.delegation, maxAgentDepth });
@@ -37,13 +37,16 @@ test("depth: a mismatch between told and recorded depth is refused", () => {
 
 const agent = (
   label: string,
-  lifecycle: "starting" | "running" | "settled" | "exited",
+  lifecycle: "starting" | "running" | "awaiting-owner" | "settled" | "exited",
   liveness: "live" | "finished" | "removed" | "unknown",
 ) => ({ label, lifecycle, liveness });
 
-test("capacity: gone and exited agents free their slot; unknown liveness holds it", () => {
+test("capacity: settled, exited and gone agents free their slot; unknown liveness holds it", () => {
   assert.equal(occupiesSlot(agent("a", "running", "live")), true);
-  assert.equal(occupiesSlot(agent("a", "settled", "live")), true);
+  assert.equal(occupiesSlot(agent("a", "awaiting-owner", "live")), true);
+  // R8 supersedes K1: a settled agent whose terminal still runs no longer holds a slot.
+  assert.equal(occupiesSlot(agent("a", "settled", "live")), false);
+  assert.equal(occupiesSlot(agent("a", "settled", "unknown")), false);
   assert.equal(occupiesSlot(agent("a", "running", "unknown")), true);
   assert.equal(occupiesSlot(agent("a", "exited", "live")), false);
   assert.equal(occupiesSlot(agent("a", "running", "finished")), false);
@@ -65,4 +68,24 @@ test("capacity: the cap refuses with the count, limit and what to do", () => {
   assert.equal(result.error.code, "capacity");
   assert.deepEqual(result.error.detail, { live: 2, limit: 2 });
   assert.match(result.error.action, /stop_agent|raise delegation\.maxConcurrentChildren/);
+});
+
+test("capacity: a settled agent does not count toward the concurrent cap", () => {
+  const settings = { ...DEFAULTS.delegation, maxConcurrentChildren: 1 };
+  assert.equal(checkCapacity([agent("a", "settled", "live")], settings).ok, true);
+  // Negative control: the same agent still running does fill the slot.
+  assert.equal(checkCapacity([agent("a", "running", "live")], settings).ok, false);
+});
+
+test("scope capacity: refuses at the limit with cause, action and counts", () => {
+  const settings = { ...DEFAULTS.delegation, maxScopeAgents: 3 };
+  assert.deepEqual(checkScopeCapacity(2, settings), { ok: true, value: 2 });
+  const result = checkScopeCapacity(3, settings);
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.equal(result.error.code, "capacity");
+  assert.match(result.error.message, /3 agents are live.*maxScopeAgents is 3/);
+  assert.match(result.error.action, /raise delegation\.maxScopeAgents/);
+  assert.deepEqual(result.error.detail, { liveInScope: 3, limit: 3 });
+  assert.equal(checkScopeCapacity(4, settings).ok, false);
 });

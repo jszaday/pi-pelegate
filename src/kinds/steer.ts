@@ -34,5 +34,6 @@ export const steer: KindDef<"steer"> = {
     dedupeById: true,
     ack: "state",
     retention: "processed",
+    wake: true,
   },
 };

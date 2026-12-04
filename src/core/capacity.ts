@@ -1,18 +1,24 @@
-// Concurrent-child cap (design section 3 step 1). Pure over agent statuses.
+// Concurrent-child cap and tree-wide cap (design section 3 step 1, amendment R8). Pure over agent
+// statuses.
 
 import type { AgentStatus, Outcome } from "../ports/services.ts";
 import type { Settings } from "../settings/schema.ts";
 
 export type CapacitySettings = Pick<Settings["delegation"], "maxConcurrentChildren">;
+export type ScopeCapacitySettings = Pick<Settings["delegation"], "maxScopeAgents">;
 
 /**
- * Whether an agent occupies a slot: its mailbox lifecycle is not `exited` and hc has not reported
- * its terminal finished or removed. A settled agent whose terminal still runs counts, because it
- * can be steered or resumed without a launch. `unknown` liveness counts (fail closed).
+ * Whether an agent occupies a slot: it is live and unsettled. A `settled` or `exited` mailbox
+ * lifecycle frees the slot, and so does hc reporting the terminal `finished` or `removed`; a settled
+ * agent can still be steered or resumed (resume re-runs the capacity check). `unknown` liveness
+ * counts (fail closed).
  */
 export function occupiesSlot(status: Pick<AgentStatus, "lifecycle" | "liveness">): boolean {
   return (
-    status.lifecycle !== "exited" && status.liveness !== "finished" && status.liveness !== "removed"
+    status.lifecycle !== "settled" &&
+    status.lifecycle !== "exited" &&
+    status.liveness !== "finished" &&
+    status.liveness !== "removed"
   );
 }
 
@@ -37,6 +43,27 @@ export function checkCapacity(
       action:
         "Wait for a running agent to finish, stop one with stop_agent, or raise delegation.maxConcurrentChildren.",
       detail: { live, limit: settings.maxConcurrentChildren },
+    },
+  };
+}
+
+/**
+ * The tree-wide cap: `liveInScope` is the number of live, unsettled agents at every depth in one
+ * scope (counted from hc `pelegate.scope` labels by the caller). `ok` while a new agent fits.
+ */
+export function checkScopeCapacity(
+  liveInScope: number,
+  settings: ScopeCapacitySettings,
+): Outcome<number> {
+  if (liveInScope < settings.maxScopeAgents) return { ok: true, value: liveInScope };
+  return {
+    ok: false,
+    error: {
+      code: "capacity",
+      message: `${liveInScope} agents are live across all depths of this scope and delegation.maxScopeAgents is ${settings.maxScopeAgents}.`,
+      action:
+        "Wait for agents in the tree to finish, stop one with stop_agent, or raise delegation.maxScopeAgents.",
+      detail: { liveInScope, limit: settings.maxScopeAgents },
     },
   };
 }

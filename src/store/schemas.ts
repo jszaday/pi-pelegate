@@ -36,6 +36,7 @@ export const AgentStateSchema = Type.Object(
     scopeId: NonEmpty(),
     label: NonEmpty(),
     terminalId: Type.Optional(NonEmpty()),
+    coreId: Type.Optional(NonEmpty()),
     piSessionId: NonEmpty(),
     piSessionFile: Type.Optional(NonEmpty()),
     definition: NonEmpty(),
@@ -46,6 +47,9 @@ export const AgentStateSchema = Type.Object(
     pendingAskId: Type.Optional(Uuid()),
     completedRequestId: Type.Optional(Uuid()),
     lastActivityAt: Type.Optional(Timestamp()),
+    model: Type.Optional(NonEmpty()),
+    thinking: Type.Optional(NonEmpty()),
+    contextPercent: Type.Optional(Type.Number({ minimum: 0 })),
     pendingInterrupt: Type.Optional(
       Type.Object(
         {
@@ -129,6 +133,7 @@ export type PortAssignableToStartupSchema = Assert<
 export const BootstrapSchema = Type.Object(
   {
     version: Version(),
+    pelegateVersion: NonEmpty(),
     runId: Uuid(),
     ownerSessionId: NonEmpty(),
     scopeId: NonEmpty(),
