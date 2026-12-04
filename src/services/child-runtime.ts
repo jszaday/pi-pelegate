@@ -64,7 +64,14 @@ import { fail, ok } from "./shared/outcome.ts";
 import { traced } from "./shared/trace.ts";
 import type { CommonDeps } from "./shared/deps.ts";
 import { buildResult, failedTooLarge, type ResultDraft } from "./child-result.ts";
-import { boundText, displayIdentity, injectedText, type OwnerToChildRecord } from "./child-text.ts";
+import {
+  boundText,
+  CONTEXT_RETIREMENT_INSTRUCTION,
+  CONTEXT_RETIREMENT_REMINDER,
+  displayIdentity,
+  injectedText,
+  type OwnerToChildRecord,
+} from "./child-text.ts";
 
 // TODO(child-cancel-session-switch): P3. Herdsman cancelled session_before_switch and
 // session_before_fork in a managed agent so its identity cannot be replaced; the ChildSession
@@ -73,6 +80,34 @@ import { boundText, displayIdentity, injectedText, type OwnerToChildRecord } fro
 
 /** Session entry written when the context is retired; the session reader looks for the same name. */
 export const CONTEXT_RETIRED_ENTRY = "pelegate-agent-context-retired";
+
+/** A hidden custom message: kept in the session, never shown, and part of the model's context. */
+export interface HiddenMessage {
+  customType: string;
+  content: string;
+  details: { sessionId: string };
+}
+
+/**
+ * What the pi adapter offers the retirement policy (the policy lives here, the pi events in the
+ * adapter). Every method is a thin mapping of one pi event or call:
+ * - `onBeforeCompact`: pi's `session_before_compact` for threshold and overflow compactions; a
+ *   `{ cancel: true }` return cancels the compaction.
+ * - `onCompactFailed`: pi's `session_compact_failed`.
+ * - `onContext`: pi's `context` event; a message the provider returns is appended to that request.
+ * - `sendHidden`: a hidden message stored in the session, not triggering a turn.
+ * - `guidanceVisible`: whether a hidden message of `customType` for `sessionId` is still in the
+ *   session's visible history.
+ */
+export interface RetirementHost {
+  onBeforeCompact(
+    listener: (reason: "threshold" | "overflow", willRetry: boolean) => { cancel: true } | void,
+  ): Unsubscribe;
+  onCompactFailed(listener: (reason: "threshold" | "overflow") => void): Unsubscribe;
+  onContext(provider: () => HiddenMessage | undefined): Unsubscribe;
+  sendHidden(message: HiddenMessage): void;
+  guidanceVisible(customType: string, sessionId: string): boolean;
+}
 
 /** The mailbox record version this build reads and writes (ports/records.ts `RecordVersion`). */
 const RECORD_VERSION = 1;
@@ -89,7 +124,8 @@ const OWNER_TO_CHILD: readonly KindName[] = ["request", "steer", "interrupt", "r
  *   from the launch contract; absent skips the assertion.
  * - `realCwd`: the canonical real path of the directory pi runs in, echoed in the ready outcome so
  *   the owner can verify it; absent or `undefined` leaves the directory unverified.
- * - `compactionSignal`: subscribes to pi's pre-compaction event (M2); absent disables retirement.
+ * - `retirement`: pi's compaction and context events for the retirement policy (M2); absent
+ *   disables retirement.
  * - `ownTools`: names of the tools this child can call, for its widget.
  * - `shouldDeferSettle`: true while this child has delegated work of its own that has not been
  *   delivered; the result is then held until the next settle.
@@ -103,7 +139,7 @@ export interface ChildRuntimeDeps extends CommonDeps {
   session: ChildSession;
   expectedModel?: () => string | undefined;
   realCwd?: () => string | undefined;
-  compactionSignal?: (listener: (reason: "threshold" | "overflow") => void) => Unsubscribe;
+  retirement?: RetirementHost;
   ownTools?: () => string[];
   shouldDeferSettle?: () => boolean;
   onSettings?: (settings: Settings) => void;
@@ -182,6 +218,10 @@ export class ChildRuntime implements ChildRuntimeService {
   readonly #retired = new Set<string>();
   readonly #listeners = new Set<() => void>();
   #askPending = false;
+  /** Guidance bridged into the next request, and the sessions already guided in this run. */
+  #pendingGuidance: HiddenMessage | undefined;
+  #queuedGuidanceSession: string | undefined;
+  #bridgedGuidanceSession: string | undefined;
   readonly #failures = new Map<string, number>();
 
   constructor(deps: ChildRuntimeDeps) {
@@ -398,10 +438,16 @@ export class ChildRuntime implements ChildRuntimeService {
         ),
       );
       this.#guard.setInterval(() => this.#pulse(), this.#settings.ui.presentationMinIntervalMs);
-      const signalOff = this.#deps.compactionSignal?.(
-        this.#guard.callback((reason: "threshold" | "overflow") => this.#maybeRetire(reason)),
-      );
-      if (signalOff) this.#guard.own(signalOff);
+      const host = this.#deps.retirement;
+      if (host) {
+        this.#guard.own(
+          host.onBeforeCompact((reason, willRetry) =>
+            this.#onBeforeCompact(host, reason, willRetry),
+          ),
+        );
+        this.#guard.own(host.onCompactFailed((reason) => this.#onCompactFailed(reason)));
+        this.#guard.own(host.onContext(() => this.#guidanceForContext()));
+      }
       const state = this.#readState();
       const requests = store.list(this.#mailbox, ["request"]);
       const next = requests.find((r) => !this.#isProcessed(r.record.id))?.record.id;
@@ -637,17 +683,84 @@ export class ChildRuntime implements ChildRuntimeService {
     this.#changed();
   }
 
-  // TODO(child-retirement-guidance): P2. Only the retirement marker is written (M2). Herdsman also
-  // cancelled threshold compaction for a retired session and bridged a guidance message into the
-  // next request; that needs pi event handlers the ChildSession port does not expose. Current
-  // behavior: pi compacts as usual and the session reader refuses to resume the session.
-  #maybeRetire(_reason: "threshold" | "overflow"): void {
-    if (!this.#settings.delegation.contextRetirement) return;
-    if (!this.#readState()?.activeRequestId) return;
+  /** Retirement applies when it is on and an assignment is active. */
+  #retirementApplies(): boolean {
+    return (
+      this.#settings.delegation.contextRetirement &&
+      this.#readState()?.activeRequestId !== undefined
+    );
+  }
+
+  /**
+   * Context pressure on a child with an active assignment retires its session (M2, herdsman's
+   * registerManagedAgentContextHandlers). The marker is written once. A threshold compaction is
+   * cancelled, so the session keeps its history and the model is told to hand off; an overflow
+   * compaction must run, so it is left alone and the guidance (or a reminder) follows. Guidance is
+   * stored as a hidden message and also bridged into the next request, which may already be
+   * assembled when the message arrives. A throw here is contained by the lifecycle guard in the
+   * adapter's caller; pi then compacts as usual.
+   */
+  #onBeforeCompact(
+    host: RetirementHost,
+    reason: "threshold" | "overflow",
+    willRetry: boolean,
+  ): { cancel: true } | undefined {
+    if (this.#guard.disposed || !this.#retirementApplies()) return undefined;
     const sessionId = this.#deps.session.sessionId();
-    if (this.#retired.has(sessionId)) return;
-    this.#retired.add(sessionId);
-    this.#deps.session.appendEntry(CONTEXT_RETIRED_ENTRY, { sessionId });
+    if (!this.#retired.has(sessionId)) {
+      this.#retired.add(sessionId);
+      this.#deps.session.appendEntry(CONTEXT_RETIRED_ENTRY, { sessionId });
+    }
+    const guided = host.guidanceVisible(CONTEXT_RETIRED_ENTRY, sessionId);
+    if (guided) this.#queuedGuidanceSession = undefined;
+    const message = (content: string): HiddenMessage => ({
+      customType: CONTEXT_RETIRED_ENTRY,
+      content,
+      details: { sessionId },
+    });
+    let sent: string | undefined;
+    if (!guided) {
+      if (this.#queuedGuidanceSession !== sessionId) sent = CONTEXT_RETIREMENT_INSTRUCTION;
+    } else if (reason === "overflow") sent = CONTEXT_RETIREMENT_REMINDER;
+    if (sent !== undefined) {
+      host.sendHidden(message(sent));
+      this.#queuedGuidanceSession = sessionId;
+    }
+    if (reason === "threshold") {
+      if (!guided && this.#bridgedGuidanceSession !== sessionId && !this.#pendingGuidance)
+        this.#pendingGuidance = message(CONTEXT_RETIREMENT_INSTRUCTION);
+      return { cancel: true };
+    }
+    if (willRetry)
+      this.#pendingGuidance = message(
+        guided ? CONTEXT_RETIREMENT_REMINDER : CONTEXT_RETIREMENT_INSTRUCTION,
+      );
+    return undefined;
+  }
+
+  #onCompactFailed(reason: "threshold" | "overflow"): void {
+    if (reason === "overflow") this.#clearGuidance();
+  }
+
+  #clearGuidance(): void {
+    this.#pendingGuidance = undefined;
+    this.#queuedGuidanceSession = undefined;
+    this.#bridgedGuidanceSession = undefined;
+  }
+
+  /** The pending guidance for the next request, consumed once, if retirement still applies. */
+  #guidanceForContext(): HiddenMessage | undefined {
+    const pending = this.#pendingGuidance;
+    if (!pending) return undefined;
+    this.#pendingGuidance = undefined;
+    if (
+      this.#guard.disposed ||
+      !this.#retirementApplies() ||
+      pending.details.sessionId !== this.#deps.session.sessionId()
+    )
+      return undefined;
+    this.#bridgedGuidanceSession = pending.details.sessionId;
+    return pending;
   }
 
   // -- delivery (the watcher) ---------------------------------------------------------------
@@ -951,6 +1064,7 @@ export class ChildRuntime implements ChildRuntimeService {
   // -- settle -------------------------------------------------------------------------------
 
   #queueSettle(info: Parameters<Parameters<ChildSession["onSettled"]>[0]>[0]): void {
+    this.#clearGuidance();
     this.#chain = this.#chain
       .then(() => (this.#guard.disposed ? undefined : this.#onSettled(info)))
       .catch((error: unknown) =>

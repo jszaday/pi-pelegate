@@ -13,9 +13,11 @@
 // - The model is reported as `provider/id`, as pi's `--model` flag spells it.
 
 import type {
+  ContextEvent,
   ExtensionAPI,
   ExtensionContext,
   SessionBeforeCompactEvent,
+  SessionCompactFailedEvent,
 } from "@earendil-works/pi-coding-agent";
 import type {
   ChildSession,
@@ -26,7 +28,17 @@ import type {
 } from "../ports/runtime.ts";
 
 /** The part of pi's ExtensionAPI this adapter uses. */
-export type PiChildHost = Pick<ExtensionAPI, "on" | "sendUserMessage" | "appendEntry">;
+export type PiChildHost = Pick<
+  ExtensionAPI,
+  "on" | "sendUserMessage" | "sendMessage" | "appendEntry"
+>;
+
+/** A hidden custom message (same shape as the child runtime's `HiddenMessage`). */
+export interface HiddenMessage {
+  customType: string;
+  content: string;
+  details: { sessionId: string };
+}
 
 interface Observation {
   outcome?: "completed" | "aborted" | "error";
@@ -58,7 +70,11 @@ const NO_CONTEXT =
 export class PiChildSession implements ChildSession {
   readonly #pi: PiChildHost;
   readonly #listeners = new Set<(info: SettledInfo) => void>();
-  readonly #compaction = new Set<(reason: "threshold" | "overflow") => void>();
+  readonly #compaction = new Set<
+    (reason: "threshold" | "overflow", willRetry: boolean) => { cancel: true } | void
+  >();
+  readonly #compactFailed = new Set<(reason: "threshold" | "overflow") => void>();
+  readonly #contextProviders = new Set<() => HiddenMessage | undefined>();
   readonly #off: Unsubscribe[] = [];
   #ctx: ExtensionContext | undefined;
   #observation: Observation = {};
@@ -67,11 +83,11 @@ export class PiChildSession implements ChildSession {
   constructor(pi: PiChildHost) {
     this.#pi = pi;
     const capture =
-      <E>(handler?: (event: E, ctx: ExtensionContext) => void) =>
-      (event: E, ctx: ExtensionContext) => {
-        if (this.#disposed) return;
+      <E, R = void>(handler?: (event: E, ctx: ExtensionContext) => R) =>
+      (event: E, ctx: ExtensionContext): R | undefined => {
+        if (this.#disposed) return undefined;
         this.#ctx = ctx;
-        handler?.(event, ctx);
+        return handler?.(event, ctx);
       };
     // Events that only refresh the context.
     for (const name of [
@@ -112,8 +128,50 @@ export class PiChildSession implements ChildSession {
       pi.on(
         "session_before_compact",
         capture((event: SessionBeforeCompactEvent) => {
+          if (event.reason === "manual") return undefined;
+          let cancel = false;
+          for (const listener of this.#compaction)
+            if (listener(event.reason, event.willRetry)?.cancel) cancel = true;
+          return cancel ? { cancel: true } : undefined;
+        }),
+      ),
+      pi.on(
+        "session_compact_failed",
+        capture((event: SessionCompactFailedEvent) => {
           if (event.reason === "manual") return;
-          for (const listener of this.#compaction) listener(event.reason);
+          for (const listener of this.#compactFailed) listener(event.reason);
+        }),
+      ),
+      pi.on(
+        "context",
+        capture((event: ContextEvent) => {
+          for (const provide of this.#contextProviders) {
+            const guidance = provide();
+            if (!guidance) continue;
+            const visible = event.messages.some(
+              (m) =>
+                (m as { role?: string; customType?: string }).role === "custom" &&
+                (m as { customType?: string }).customType === guidance.customType &&
+                (m as { details?: { sessionId?: string } }).details?.sessionId ===
+                  guidance.details.sessionId &&
+                contentText((m as { content?: unknown }).content) === guidance.content,
+            );
+            if (visible) return undefined;
+            return {
+              messages: [
+                ...event.messages,
+                {
+                  role: "custom" as const,
+                  customType: guidance.customType,
+                  content: guidance.content,
+                  display: false,
+                  details: guidance.details,
+                  timestamp: Date.now(),
+                },
+              ],
+            };
+          }
+          return undefined;
         }),
       ),
       pi.on(
@@ -143,12 +201,76 @@ export class PiChildSession implements ChildSession {
     for (const off of this.#off.splice(0)) off();
     this.#listeners.clear();
     this.#compaction.clear();
+    this.#compactFailed.clear();
+    this.#contextProviders.clear();
   }
 
-  /** pi is about to compact this session (threshold or overflow; manual compaction is not reported). */
-  onCompaction(listener: (reason: "threshold" | "overflow") => void): Unsubscribe {
+  /**
+   * pi is about to compact this session (threshold or overflow; manual compaction is not reported).
+   * A listener returning `{ cancel: true }` cancels the compaction.
+   */
+  onBeforeCompact(
+    listener: (reason: "threshold" | "overflow", willRetry: boolean) => { cancel: true } | void,
+  ): Unsubscribe {
     this.#compaction.add(listener);
     return () => this.#compaction.delete(listener);
+  }
+
+  /** A compaction pi started failed or was aborted. */
+  onCompactFailed(listener: (reason: "threshold" | "overflow") => void): Unsubscribe {
+    this.#compactFailed.add(listener);
+    return () => this.#compactFailed.delete(listener);
+  }
+
+  /** `provide` is asked on every request; a message it returns is appended to that request. */
+  onContext(provide: () => HiddenMessage | undefined): Unsubscribe {
+    this.#contextProviders.add(provide);
+    return () => this.#contextProviders.delete(provide);
+  }
+
+  /** Stores a hidden message in the session without starting a turn. */
+  sendHidden(message: HiddenMessage): void {
+    this.#pi.sendMessage(
+      {
+        customType: message.customType,
+        content: message.content,
+        display: false,
+        details: message.details,
+      },
+      { triggerTurn: false },
+    );
+  }
+
+  /** Whether a hidden message of `customType` for `sessionId` is in the session's visible history. */
+  guidanceVisible(customType: string, sessionId: string): boolean {
+    const branch = (this.#ctx?.sessionManager.getBranch() ?? []) as {
+      id?: string;
+      type?: string;
+      customType?: string;
+      firstKeptEntryId?: string;
+      details?: { sessionId?: string };
+    }[];
+    // Entries before the latest compaction's first kept entry are summarized away.
+    let from = 0;
+    for (let i = branch.length - 1; i >= 0; i--)
+      if (branch[i]!.type === "compaction") {
+        const kept = branch.findIndex((e) => e.id === branch[i]!.firstKeptEntryId);
+        from = kept >= 0 ? kept : i + 1;
+        break;
+      }
+    return branch
+      .slice(from)
+      .some(
+        (e) =>
+          e.type === "custom_message" &&
+          e.customType === customType &&
+          e.details?.sessionId === sessionId,
+      );
+  }
+
+  /** The retirement policy's view of this adapter (see the child runtime's `RetirementHost`). */
+  get retirement(): this {
+    return this;
   }
 
   #require(action: string): ExtensionContext {

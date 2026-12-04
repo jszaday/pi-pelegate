@@ -22,6 +22,10 @@ class FakePi {
   appendEntry(customType: string, data?: unknown): void {
     this.entries.push({ customType, data });
   }
+  readonly hidden: { message: unknown; options: unknown }[] = [];
+  sendMessage(message: unknown, options?: unknown): void {
+    this.hidden.push({ message, options });
+  }
   emit(name: string, event: unknown, ctx: ExtensionContext): void {
     for (const handler of this.handlers.get(name) ?? []) handler(event, ctx);
   }
@@ -176,16 +180,151 @@ test("child session: a later run does not inherit an earlier failure, and a retr
   assert.deepEqual(seen[1], { aborted: true });
 });
 
+/** Like `emit`, but returns what pi would get back from the first handler that returned one. */
+function emitResult(pi: FakePi, name: string, event: unknown, ctx: ExtensionContext): unknown {
+  for (const handler of pi.handlers.get(name) ?? []) {
+    const out = (handler as (e: unknown, c: ExtensionContext) => unknown)(event, ctx);
+    if (out !== undefined) return out;
+  }
+  return undefined;
+}
+
 test("child session: compaction is reported except manual, and listeners unsubscribe", () => {
   const { pi, ctx, session } = setup();
   const reasons: string[] = [];
-  const off = session.onCompaction((r) => reasons.push(r));
-  pi.emit("session_before_compact", { reason: "manual" }, ctx);
-  pi.emit("session_before_compact", { reason: "threshold" }, ctx);
-  pi.emit("session_before_compact", { reason: "overflow" }, ctx);
+  const off = session.onBeforeCompact((r) => void reasons.push(r));
+  pi.emit("session_before_compact", { reason: "manual", willRetry: false }, ctx);
+  pi.emit("session_before_compact", { reason: "threshold", willRetry: false }, ctx);
+  pi.emit("session_before_compact", { reason: "overflow", willRetry: true }, ctx);
   off();
-  pi.emit("session_before_compact", { reason: "overflow" }, ctx);
+  pi.emit("session_before_compact", { reason: "overflow", willRetry: true }, ctx);
   assert.deepEqual(reasons, ["threshold", "overflow"]);
+});
+
+test("child session: pi gets { cancel: true } only when a listener cancels, never for manual", () => {
+  const { pi, ctx, session } = setup();
+  const seen: [string, boolean][] = [];
+  session.onBeforeCompact((reason, willRetry) => {
+    seen.push([reason, willRetry]);
+    return reason === "threshold" ? { cancel: true } : undefined;
+  });
+  assert.deepEqual(
+    emitResult(pi, "session_before_compact", { reason: "threshold", willRetry: false }, ctx),
+    { cancel: true },
+  );
+  assert.equal(
+    emitResult(pi, "session_before_compact", { reason: "overflow", willRetry: true }, ctx),
+    undefined,
+    "negative control: an overflow decision does not cancel",
+  );
+  assert.equal(
+    emitResult(pi, "session_before_compact", { reason: "manual", willRetry: false }, ctx),
+    undefined,
+    "negative control: manual compaction is never offered to listeners",
+  );
+  assert.deepEqual(seen, [
+    ["threshold", false],
+    ["overflow", true],
+  ]);
+});
+
+const GUIDANCE = {
+  customType: "pelegate-agent-context-retired",
+  content: "hand off now",
+  details: { sessionId: "sess-1" },
+};
+
+test("child session: the context event appends the guidance once and keeps the messages", () => {
+  const { pi, ctx, session } = setup();
+  let pending: typeof GUIDANCE | undefined = GUIDANCE;
+  session.onContext(() => {
+    const out = pending;
+    pending = undefined;
+    return out;
+  });
+  const before = [{ role: "user", content: "hi" }];
+  const out = emitResult(pi, "context", { messages: before }, ctx) as {
+    messages: Record<string, unknown>[];
+  };
+  assert.equal(out.messages.length, 2);
+  assert.deepEqual(out.messages[0], before[0]);
+  assert.deepEqual(
+    { ...out.messages[1], timestamp: undefined },
+    {
+      role: "custom",
+      customType: GUIDANCE.customType,
+      content: GUIDANCE.content,
+      display: false,
+      details: GUIDANCE.details,
+      timestamp: undefined,
+    },
+  );
+  assert.equal(emitResult(pi, "context", { messages: before }, ctx), undefined, "nothing pending");
+  pending = GUIDANCE;
+  assert.equal(
+    emitResult(pi, "context", { messages: [...before, { role: "custom", ...GUIDANCE }] }, ctx),
+    undefined,
+    "negative control: guidance already in the request is not added twice",
+  );
+});
+
+test("child session: sendHidden stores a hidden message without a turn, and a compaction failure is reported", () => {
+  const { pi, ctx, session } = setup();
+  session.sendHidden(GUIDANCE);
+  assert.deepEqual(pi.hidden, [
+    {
+      message: {
+        customType: GUIDANCE.customType,
+        content: GUIDANCE.content,
+        display: false,
+        details: GUIDANCE.details,
+      },
+      options: { triggerTurn: false },
+    },
+  ]);
+  const failed: string[] = [];
+  session.onCompactFailed((r) => failed.push(r));
+  pi.emit("session_compact_failed", { reason: "overflow" }, ctx);
+  pi.emit("session_compact_failed", { reason: "manual" }, ctx);
+  assert.deepEqual(failed, ["overflow"]);
+});
+
+test("child session: guidance is visible only from the latest compaction's first kept entry on", () => {
+  const { pi, session, state } = setup();
+  const entry = (id: string, extra: Record<string, unknown> = {}) => ({
+    id,
+    type: "message",
+    ...extra,
+  });
+  const guided = {
+    id: "g",
+    type: "custom_message",
+    customType: GUIDANCE.customType,
+    details: GUIDANCE.details,
+  };
+  const branch: unknown[] = [entry("a"), guided, entry("b")];
+  const ctx = fakeCtx(state, {
+    sessionManager: {
+      getSessionId: () => "sess-1",
+      getSessionFile: () => "/sessions/a.jsonl",
+      getBranch: () => branch,
+    },
+  });
+  pi.emit("session_start", {}, ctx);
+  assert.equal(session.guidanceVisible(GUIDANCE.customType, "sess-1"), true);
+  assert.equal(session.guidanceVisible(GUIDANCE.customType, "other"), false, "another session");
+  branch.push({ id: "c", type: "compaction", firstKeptEntryId: "b" });
+  assert.equal(session.guidanceVisible(GUIDANCE.customType, "sess-1"), false, "summarized away");
+  branch.splice(0, branch.length, entry("a"), guided, {
+    id: "c",
+    type: "compaction",
+    firstKeptEntryId: "g",
+  });
+  assert.equal(
+    session.guidanceVisible(GUIDANCE.customType, "sess-1"),
+    true,
+    "kept by the compaction",
+  );
 });
 
 test("child session: dispose detaches every pi handler and silences listeners (negative control)", () => {

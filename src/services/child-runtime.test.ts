@@ -12,11 +12,18 @@ import {
 } from "../../test/support/service-harness.ts";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
 import type { AgentState, BootstrapRecord, ResultRecord, SteerRecord } from "../ports/records.ts";
-import type { InjectMode, SelfIdentity, SettledInfo } from "../ports/runtime.ts";
+import type { InjectMode, SelfIdentity, SettledInfo, Unsubscribe } from "../ports/runtime.ts";
 import type { ChildStartup } from "../ports/services.ts";
 import { serializeSettings } from "../settings/resolve.ts";
 import type { Settings } from "../settings/schema.ts";
-import { ChildRuntime, CONTEXT_RETIRED_ENTRY, type ChildRuntimeDeps } from "./child-runtime.ts";
+import {
+  ChildRuntime,
+  CONTEXT_RETIRED_ENTRY,
+  type ChildRuntimeDeps,
+  type HiddenMessage,
+  type RetirementHost,
+} from "./child-runtime.ts";
+import { CONTEXT_RETIREMENT_INSTRUCTION, CONTEXT_RETIREMENT_REMINDER } from "./child-text.ts";
 import { CoalescingNotifier } from "./owner-notices.ts";
 import { agentLabels } from "./shared/hc-labels.ts";
 import { ENVELOPE_NOTICE } from "./shared/envelope.ts";
@@ -1387,51 +1394,116 @@ test("attachHandoff: a cleared selection leaves the result without attachments, 
 
 // ---- retirement (M2) --------------------------------------------------------------------------
 
-test("M2: a compaction signal retires the session once, only with an active assignment and the setting on", async (t) => {
-  let fire: (reason: "threshold" | "overflow") => void = () => {};
-  const fx = await fixture(t, {
-    deps: {
-      compactionSignal: (listener) => {
-        fire = listener;
-        return () => {};
-      },
-    },
-  });
+/** The pi side of the retirement policy: scripted events in, recorded calls out. */
+class FakeRetirementHost implements RetirementHost {
+  before:
+    | ((reason: "threshold" | "overflow", willRetry: boolean) => { cancel: true } | void)
+    | undefined;
+  failed: ((reason: "threshold" | "overflow") => void) | undefined;
+  provider: (() => HiddenMessage | undefined) | undefined;
+  readonly sent: HiddenMessage[] = [];
+  visible = false;
+  onBeforeCompact(listener: NonNullable<FakeRetirementHost["before"]>): Unsubscribe {
+    this.before = listener;
+    return () => (this.before = undefined);
+  }
+  onCompactFailed(listener: (reason: "threshold" | "overflow") => void): Unsubscribe {
+    this.failed = listener;
+    return () => (this.failed = undefined);
+  }
+  onContext(provider: () => HiddenMessage | undefined): Unsubscribe {
+    this.provider = provider;
+    return () => (this.provider = undefined);
+  }
+  sendHidden(message: HiddenMessage): void {
+    this.sent.push(message);
+  }
+  guidanceVisible(): boolean {
+    return this.visible;
+  }
+  compact(reason: "threshold" | "overflow", willRetry = false) {
+    return this.before?.(reason, willRetry);
+  }
+}
+
+const retirementFixture = async (t: TestContext, settings?: Settings) => {
+  const host = new FakeRetirementHost();
+  const fx = await fixture(t, { ...(settings ? { settings } : {}), deps: { retirement: host } });
   ready(fx.startup);
-  fire("threshold");
-  fire("overflow");
-  assert.deepEqual(fx.session.entries, [
-    { customType: CONTEXT_RETIRED_ENTRY, data: { sessionId: "child-session" } },
-  ]);
-  await fx.settle();
-  const quiet = await fixture(t, {
-    deps: {
-      compactionSignal: (listener) => {
-        fire = listener;
-        return () => {};
-      },
+  return { host, fx };
+};
+
+const SESSION_MARKER = { customType: CONTEXT_RETIRED_ENTRY, data: { sessionId: "child-session" } };
+
+test("M2: a threshold compaction under retirement is cancelled and the guidance reaches the next request", async (t) => {
+  const { host, fx } = await retirementFixture(t);
+  assert.deepEqual(host.compact("threshold"), { cancel: true });
+  assert.deepEqual(fx.session.entries, [SESSION_MARKER]);
+  assert.deepEqual(host.sent, [
+    {
+      customType: CONTEXT_RETIRED_ENTRY,
+      content: CONTEXT_RETIREMENT_INSTRUCTION,
+      details: { sessionId: "child-session" },
     },
-  });
-  ready(quiet.startup);
-  await quiet.settle();
-  fire("overflow");
-  assert.deepEqual(quiet.session.entries, [], "no assignment, nothing retired");
+  ]);
+  const bridged = host.provider?.();
+  assert.equal(bridged?.content, CONTEXT_RETIREMENT_INSTRUCTION);
+  assert.equal(host.provider?.(), undefined, "the bridge is consumed once");
+  // A second threshold compaction of the same run neither repeats nor re-bridges the guidance.
+  assert.deepEqual(host.compact("threshold"), { cancel: true });
+  assert.equal(host.sent.length, 1);
+  assert.equal(host.provider?.(), undefined);
+  assert.equal(fx.session.entries.length, 1, "retired once");
 });
 
-test("M2 negative control: contextRetirement off writes no entry", async (t) => {
-  let fire: (reason: "threshold" | "overflow") => void = () => {};
-  const fx = await fixture(t, {
-    settings: settingsWith({ delegation: { contextRetirement: false } }),
-    deps: {
-      compactionSignal: (listener) => {
-        fire = listener;
-        return () => {};
-      },
-    },
-  });
-  ready(fx.startup);
-  fire("threshold");
+test("M2: an overflow compaction is not cancelled and a retry gets the instruction, then the reminder", async (t) => {
+  const { host, fx } = await retirementFixture(t);
+  assert.equal(host.compact("overflow", true), undefined, "overflow must compact");
+  assert.equal(host.sent[0]?.content, CONTEXT_RETIREMENT_INSTRUCTION);
+  assert.equal(host.provider?.()?.content, CONTEXT_RETIREMENT_INSTRUCTION);
+  // The guidance is now in the session history: the next overflow sends the short reminder.
+  host.visible = true;
+  assert.equal(host.compact("overflow", true), undefined);
+  assert.equal(host.sent[1]?.content, CONTEXT_RETIREMENT_REMINDER);
+  assert.equal(host.provider?.()?.content, CONTEXT_RETIREMENT_REMINDER);
+  // Without a retry nothing is bridged.
+  assert.equal(host.compact("overflow", false), undefined);
+  assert.equal(host.provider?.(), undefined);
+  assert.equal(fx.session.entries.length, 1);
+});
+
+test("M2: a settle or a failed overflow compaction drops the pending guidance", async (t) => {
+  const { host, fx } = await retirementFixture(t);
+  host.compact("threshold");
+  await fx.settle();
+  assert.equal(host.provider?.(), undefined, "settle clears the bridge");
+  const again = await retirementFixture(t);
+  again.host.compact("overflow", true);
+  again.host.failed?.("overflow");
+  assert.equal(again.host.provider?.(), undefined, "a failed overflow clears the bridge");
+  again.host.compact("overflow", false);
+  assert.equal(again.host.sent.length, 2, "and the instruction may be queued again");
+});
+
+test("M2 negative control: no assignment leaves pi's compaction alone", async (t) => {
+  const { host, fx } = await retirementFixture(t);
+  await fx.settle();
+  assert.equal(host.compact("threshold"), undefined);
+  assert.equal(host.compact("overflow", true), undefined);
   assert.deepEqual(fx.session.entries, []);
+  assert.deepEqual(host.sent, []);
+  assert.equal(host.provider?.(), undefined);
+});
+
+test("M2 negative control: contextRetirement off leaves pi's compaction alone", async (t) => {
+  const { host, fx } = await retirementFixture(
+    t,
+    settingsWith({ delegation: { contextRetirement: false } }),
+  );
+  assert.equal(host.compact("threshold"), undefined);
+  assert.equal(host.compact("overflow", true), undefined);
+  assert.deepEqual(fx.session.entries, []);
+  assert.deepEqual(host.sent, []);
 });
 
 // ---- view -------------------------------------------------------------------------------------

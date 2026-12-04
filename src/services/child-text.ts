@@ -91,3 +91,11 @@ export function injectedText(record: OwnerToChildRecord): string {
       : `${record.text}\n\nAttachments (read with read_evidence):\n${lines.map((l) => `- ${l}`).join("\n")}`;
   return envelope({ from: { role: "owner" }, kind: HEADINGS[record.kind], body });
 }
+
+/** Hidden guidance sent once when context pressure retires a session (herdsman's instruction, workspace and supervisor wording removed). */
+export const CONTEXT_RETIREMENT_INSTRUCTION =
+  "Context pressure has retired this session. Do not start new work or new agents. Finish the current coherent operation at the next safe point. Avoid nonessential tool calls and validation; perform only what is needed for a reliable handoff. Resolve already-running dependent work, then complete this assignment with a self-contained handoff covering completed work, current state, relevant files, validation performed, unresolved issues, and exact next steps. This session will not be continued or forked.";
+
+/** The short form sent again when an overflow compaction hits an already guided session. */
+export const CONTEXT_RETIREMENT_REMINDER =
+  "This session is retired. Do not start new work or agents. Finish the current assignment and return a self-contained handoff.";

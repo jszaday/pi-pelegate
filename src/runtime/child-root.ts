@@ -25,7 +25,7 @@
 // rebuilt for a restart on the same runtime also lacks pi's context until the next pi event.
 
 import { CHILD_TOOLS } from "../child-tools/registry.ts";
-import type { ChildSession, Clock, Logger, SelfIdentity, Unsubscribe } from "../ports/runtime.ts";
+import type { ChildSession, Clock, Logger, SelfIdentity } from "../ports/runtime.ts";
 import type { AgentView } from "../ports/services.ts";
 import type {
   ChildToolContext,
@@ -35,7 +35,7 @@ import type {
   ToolScope,
 } from "../ports/tool.ts";
 import type { Settings } from "../settings/schema.ts";
-import { ChildRuntime } from "../services/child-runtime.ts";
+import { ChildRuntime, type RetirementHost } from "../services/child-runtime.ts";
 import type { CommonDeps } from "../services/shared/deps.ts";
 import { fail } from "../services/shared/outcome.ts";
 import { listOwnedAgents } from "../services/shared/owned-agents.ts";
@@ -77,7 +77,8 @@ import {
 /** The child's pi session as the root needs it: the port plus teardown and pre-compaction events. */
 export interface ChildSessionHandle extends ChildSession {
   dispose(): void;
-  onCompaction?(listener: (reason: "threshold" | "overflow") => void): Unsubscribe;
+  /** The pi events and calls the retirement policy uses; absent disables retirement. */
+  retirement?: RetirementHost;
 }
 
 export interface ChildRootDeps extends RootDeps {
@@ -272,9 +273,7 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
         ...(expected !== undefined ? { expectedModel: () => expected } : {}),
         // The real path, so a symlinked directory is not reported as a mismatch (FM-56).
         realCwd: () => deps.endpointFs.realpath(ctx.cwd),
-        ...(session.onCompaction
-          ? { compactionSignal: (listener) => session.onCompaction!(listener) }
-          : {}),
+        ...(session.retirement ? { retirement: session.retirement } : {}),
         ownTools: () => [...(current.tools?.names ?? [])],
         shouldDeferSettle: () =>
           (parts.side?.coalescer.pending() ?? 0) > 0 || hasOpenDelegations(stores, identity),
