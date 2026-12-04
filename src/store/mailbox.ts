@@ -1,12 +1,14 @@
 // Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: records are laid out by the kind registry (directory, prefix, size limits) with sequence-numbered filenames, schemas are typebox, and workspace/pane renames, supervisor state and herdsman's per-kind switch statements are dropped.
 
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
+  existsSync,
   lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   unlinkSync,
@@ -34,6 +36,7 @@ import type {
   MailboxIssue,
   MailboxStore,
   RecipientSide,
+  RejectedRecord,
   Release,
 } from "../ports/store.ts";
 import type { Settings } from "../settings/schema.ts";
@@ -67,6 +70,8 @@ const STATE_FILE = "state.json";
 const STARTUP_FILE = "startup.json";
 const BOOTSTRAP_FILE = "bootstrap.json";
 const CLAIM_FILE = ".starting";
+/** Quarantine directory for record files `list` could not read; ignored by every listing and signature. */
+const REJECTED_DIR = "rejected";
 const SEQ_FILE = ".seq";
 const processedFile = (side: RecipientSide) => `processed-${side}.json`;
 /** Generous width of one JSON-quoted id plus its separator, bounding the processed-id file. */
@@ -224,6 +229,8 @@ export class FileMailboxStore implements MailboxStore {
       for (const name of listNames(join(path, directory)))
         if (parseRecordFileName(name)) unlinkIfPresent(join(path, directory, name));
     }
+    // A fresh start: the rejected records were already reported when they were quarantined.
+    rmSync(join(path, REJECTED_DIR), { recursive: true, force: true });
   }
 
   remove(mailbox: MailboxId): void {
@@ -383,7 +390,10 @@ export class FileMailboxStore implements MailboxStore {
   list<K extends KindName>(
     mailbox: MailboxId,
     kinds: readonly K[],
-    options: { afterSeq?: number } = {},
+    options: {
+      afterSeq?: number;
+      onInvalid?: (rejected: RejectedRecord) => void;
+    } = {},
   ): StoredRecord<K>[] {
     const path = this.#assertManaged(mailbox);
     const wanted = new Map<string, AnyKindDef>();
@@ -403,10 +413,45 @@ export class FileMailboxStore implements MailboxStore {
     found.sort((a, b) => a.seq - b.seq || a.file.localeCompare(b.file));
     const out: StoredRecord<K>[] = [];
     for (const { seq, file, def } of found) {
-      const record = this.#readRecord(file, def);
+      let record: RecordKindMap[KindName] | undefined;
+      try {
+        record = this.#readRecord(file, def);
+      } catch (error) {
+        if (!options.onInvalid || !(error instanceof MailboxError) || !isRejectable(error))
+          throw error;
+        const quarantinedTo = this.#quarantine(path, file);
+        if (quarantinedTo === undefined) continue; // already gone: another reader moved or removed it
+        options.onInvalid({
+          kind: def.name as KindName,
+          file: basename(file),
+          seq,
+          cause: error.message.replace(/; remove the mailbox with stop_agent.*$/, ""),
+          quarantinedTo,
+        });
+        continue;
+      }
       if (record) out.push({ seq, record } as StoredRecord<K>);
     }
     return out;
+  }
+
+  /** Moves a record file into `<mailbox>/rejected/` by rename; undefined when it vanished meanwhile. */
+  #quarantine(mailboxPath: string, file: string): string | undefined {
+    const directory = join(mailboxPath, REJECTED_DIR);
+    let target = join(directory, basename(file));
+    try {
+      ensureDirectory(directory);
+      if (existsSync(target)) target = `${target}.${randomUUID()}`;
+      renameSync(file, target);
+    } catch (error) {
+      if (isNotFound(error)) return undefined;
+      throw new MailboxError(
+        "FILE_CORRUPT",
+        `${file} is unreadable and could not be moved to ${directory} (${(error as Error).message}); fix the permissions of both directories or delete the file by hand`,
+        { cause: error },
+      );
+    }
+    return target;
   }
 
   read<K extends KindName>(mailbox: MailboxId, kind: K, id: string): StoredRecord<K> | undefined {
@@ -818,6 +863,11 @@ function describe(path: string, error: unknown): string {
     : `${path} is unreadable (${text.replace(/\s+/g, " ").trim()}); remove the mailbox with stop_agent or fix its permissions`;
 }
 
+/** Read failures that mean the file's content is bad, as opposed to the disk being unreadable. */
+function isRejectable(error: MailboxError): boolean {
+  return error.code === "FILE_CORRUPT" || error.code === "RECORD_TOO_LARGE";
+}
+
 function fileSignature(path: string): string {
   try {
     const info = statSync(path);
@@ -829,7 +879,7 @@ function fileSignature(path: string): string {
 
 function directorySignature(directory: string): string {
   return listNames(directory)
-    .filter((name) => !name.endsWith(".tmp"))
+    .filter((name) => !name.endsWith(".tmp") && name !== REJECTED_DIR)
     .sort()
     .map((name) => `${name}:${fileSignature(join(directory, name))}`)
     .join(",");

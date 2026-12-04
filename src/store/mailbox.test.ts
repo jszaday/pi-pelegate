@@ -12,6 +12,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
@@ -34,6 +35,7 @@ import {
   uuid,
   type StoreWorkspace,
 } from "../../test/support/store-fixtures.ts";
+import type { RejectedRecord } from "../ports/store.ts";
 import { FileMailboxStore, MailboxError } from "./mailbox.ts";
 import { CapturingLogger } from "../../test/support/service-harness.ts";
 import { MAILBOX_DIR_LENGTH } from "./paths.ts";
@@ -308,6 +310,150 @@ test("a corrupt record file fails list naming the file; deleting it unblocks the
   );
   ws.store.delete(box(), "request", uuid(1));
   assert.deepEqual(ws.store.list(box(), ["request"]), []);
+});
+
+// -- quarantine: list with onInvalid --------------------------------------------------------
+
+const toChild = (n: number) => join(box(), "to-child", `00000000000${n}-request-${uuid(n)}.json`);
+
+test("list with onInvalid quarantines a corrupt record into rejected/, reports it and goes on", () => {
+  for (const n of [1, 2, 3]) ws.store.append(box(), "request", request(n));
+  writeFileSync(toChild(2), "{broken");
+  const rejected: RejectedRecord[] = [];
+  const out = ws.store.list(box(), ["request"], {
+    onInvalid: (r) => rejected.push(r),
+  });
+  assert.deepEqual(
+    out.map((r) => r.seq),
+    [1, 3],
+  );
+  assert.equal(rejected.length, 1);
+  assert.equal(rejected[0]!.kind, "request");
+  assert.equal(rejected[0]!.file, `000000000002-request-${uuid(2)}.json`);
+  assert.equal(rejected[0]!.seq, 2);
+  assert.match(rejected[0]!.cause, /not valid JSON/);
+  assert.doesNotMatch(rejected[0]!.cause, /stop_agent/);
+  assert.equal(rejected[0]!.quarantinedTo, join(box(), "rejected", rejected[0]!.file));
+  assert.equal(readFileSync(rejected[0]!.quarantinedTo, "utf8"), "{broken");
+  assert.equal(
+    existsSync(toChild(2)),
+    false,
+    "moved out of the kind directory, not skipped in place",
+  );
+  assert.equal(statSync(join(box(), "rejected")).mode & 0o777, 0o700);
+  // Quarantined once: a second list reports nothing and still returns the good records.
+  const again: RejectedRecord[] = [];
+  assert.equal(ws.store.list(box(), ["request"], { onInvalid: (r) => again.push(r) }).length, 2);
+  assert.deepEqual(again, []);
+});
+
+test("list quarantines a schema-invalid and an over-limit record the same way", () => {
+  const tight = storeWorkspace(settingsWith({ mailbox: { protocolLimitBytes: 4096 } }));
+  try {
+    const mb = tight.store.locate("scope-session", "worker");
+    for (const n of [1, 2, 3]) tight.store.append(mb, "request", request(n));
+    const file = (n: number) => join(mb, "to-child", `00000000000${n}-request-${uuid(n)}.json`);
+    writeFileSync(file(1), JSON.stringify({ version: 1 }));
+    writeFileSync(file(2), JSON.stringify(request(2, "x".repeat(5000))));
+    const rejected: RejectedRecord[] = [];
+    const out = tight.store.list(mb, ["request"], {
+      onInvalid: (r) => rejected.push(r),
+    });
+    assert.deepEqual(
+      out.map((r) => r.seq),
+      [3],
+    );
+    assert.deepEqual(
+      rejected.map((r) => r.seq),
+      [1, 2],
+    );
+    assert.match(rejected[0]!.cause, /schema/);
+    assert.match(rejected[1]!.cause, /limit/);
+    assert.deepEqual(readdirSync(join(mb, "rejected")).length, 2);
+  } finally {
+    tight.cleanup();
+  }
+});
+
+test("a rejected name clash gets a unique suffix and keeps both files", () => {
+  ws.store.append(box(), "request", request(1));
+  mkdirSync(join(box(), "rejected"), { recursive: true });
+  const name = `000000000001-request-${uuid(1)}.json`;
+  writeFileSync(join(box(), "rejected", name), "older");
+  writeFileSync(toChild(1), "{broken");
+  const rejected: RejectedRecord[] = [];
+  ws.store.list(box(), ["request"], { onInvalid: (r) => rejected.push(r) });
+  assert.notEqual(rejected[0]!.quarantinedTo, join(box(), "rejected", name));
+  assert.equal(readFileSync(join(box(), "rejected", name), "utf8"), "older");
+  assert.equal(readFileSync(rejected[0]!.quarantinedTo, "utf8"), "{broken");
+});
+
+test("rejected/ is ignored by list, sequence numbering, watch and scan, and removed with the mailbox", () => {
+  ws.store.writeState(box(), agentState({ lifecycle: "settled" }));
+  ws.store.append(box(), "request", request(1));
+  writeFileSync(toChild(1), "{broken");
+  ws.store.list(box(), ["request"], { onInvalid: () => {} });
+  // Sequence numbers are never reused: the next record is 2, not 1.
+  assert.equal(ws.store.append(box(), "request", request(2)).seq, 2);
+  assert.deepEqual(
+    ws.store.list(box(), ["request"]).map((r) => r.seq),
+    [2],
+  );
+  assert.equal(ws.store.scan().entries.length, 1);
+  assert.equal(ws.store.scan().issues.length, 0);
+  ws.store.remove(box());
+  assert.equal(existsSync(box()), false);
+});
+
+test("watch does not fire for a change inside rejected/ alone", () => {
+  ws.store.writeState(box(), agentState());
+  mkdirSync(join(box(), "rejected"));
+  let calls = 0;
+  const stop = ws.store.watch(box(), () => calls++);
+  try {
+    writeFileSync(join(box(), "rejected", "x.json"), "x");
+    ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs * 3);
+    assert.equal(calls, 0);
+    // Negative control: a change next to it is seen.
+    ws.store.writeState(box(), agentState({ lifecycle: "settled" }));
+    ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs * 3);
+    assert.ok(calls > 0);
+  } finally {
+    stop();
+  }
+});
+
+test("reset clears rejected/ along with the records", () => {
+  ws.store.append(box(), "request", request(1));
+  writeFileSync(toChild(1), "{broken");
+  ws.store.list(box(), ["request"], { onInvalid: () => {} });
+  assert.equal(existsSync(join(box(), "rejected")), true);
+  ws.store.reset(box());
+  assert.equal(existsSync(join(box(), "rejected")), false);
+});
+
+test("collect removes a mailbox holding rejected/ records", () => {
+  ws.store.writeState(box(), agentState({ lifecycle: "settled", updatedAt: 1 }));
+  ws.store.append(box(), "request", request(1));
+  writeFileSync(toChild(1), "{broken");
+  ws.store.list(box(), ["request"], { onInvalid: () => {} });
+  assert.deepEqual(ws.store.collect(Date.now()).removed, [box()]);
+  assert.equal(existsSync(box()), false);
+});
+
+test("when the quarantine cannot be created, onInvalid is not called and list throws naming the action", () => {
+  ws.store.append(box(), "request", request(1));
+  writeFileSync(toChild(1), "{broken");
+  writeFileSync(join(box(), "rejected"), "a file where the directory belongs");
+  let called = false;
+  assertMailboxError(
+    () => ws.store.list(box(), ["request"], { onInvalid: () => (called = true) }),
+    "FILE_CORRUPT",
+    /could not be moved/,
+    /fix the permissions|delete the file/,
+  );
+  assert.equal(called, false);
+  assert.equal(existsSync(toChild(1)), true, "the file stays where it was");
 });
 
 test("temp files and unrelated files are ignored by list", () => {

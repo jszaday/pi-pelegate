@@ -29,6 +29,22 @@ export interface MailboxEntry {
   state: AgentState;
 }
 
+/**
+ * A record file `list` moved out of the way because it could not be read or validated. The file
+ * is in `<mailbox>/rejected/`; it is never listed again.
+ */
+export interface RejectedRecord {
+  kind: KindName;
+  /** The record's file name (basename) as it was in its kind directory. */
+  file: string;
+  /** Sequence number parsed from the file name. */
+  seq: number;
+  /** Why it was rejected (unparseable, schema mismatch, over the size limit); names no action. */
+  cause: string;
+  /** Absolute path the file was moved to, which differs from `<mailbox>/rejected/<file>` on a name clash. */
+  quarantinedTo: string;
+}
+
 export interface MailboxIssue {
   mailbox: MailboxId;
   /** File the problem is in, when known. */
@@ -78,11 +94,23 @@ export interface MailboxStore {
     kind: K,
     record: RecordKindMap[K],
   ): StoredRecord<K>;
-  /** Records of the given kinds in sequence order, optionally only those after `afterSeq`. */
+  /**
+   * Records of the given kinds in sequence order, optionally only those after `afterSeq`.
+   *
+   * Without `onInvalid`, an unreadable or invalid record file makes `list` throw. With it, such a
+   * file (unparseable, failing its schema, or over its size limit) is moved by atomic rename into
+   * `<mailbox>/rejected/` (a name clash gets a unique suffix), `onInvalid` is called with the
+   * details, and listing continues with later records. The file is quarantined, never skipped in
+   * place, so a later record is never delivered while an earlier one stays in the directory. If
+   * the rename itself fails, `onInvalid` is not called and `list` throws.
+   */
   list<K extends KindName>(
     mailbox: MailboxId,
     kinds: readonly K[],
-    options?: { afterSeq?: number },
+    options?: {
+      afterSeq?: number;
+      onInvalid?: (rejected: RejectedRecord) => void;
+    },
   ): StoredRecord<K>[];
   read<K extends KindName>(mailbox: MailboxId, kind: K, id: string): StoredRecord<K> | undefined;
   /** Delete one record. Missing is not an error. */
