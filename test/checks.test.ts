@@ -6,6 +6,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { checkLayers } from "../scripts/check-layers.ts";
 import { checkLiterals } from "../scripts/check-literals.ts";
+import { checkTodos } from "../scripts/check-todos.ts";
 import { formatFinding } from "../scripts/check-util.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -166,4 +167,45 @@ test("layers: non-literal dynamic import is reported", () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// The marker is assembled so this file carries no tag of its own.
+const MARK = ["TO", "DO"].join("");
+
+function todoRepo(t: { after(fn: () => void): void }, files: Record<string, string>): string {
+  const root = mkdtempSync(join(tmpdir(), "pelegate-todos-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const [path, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), text);
+  }
+  return root;
+}
+
+test("todos: the real repository's tags and TODO.md entries match", () => {
+  assert.deepEqual(checkTodos(join(here, "..")), []);
+});
+
+test("todos: a tag with no entry, an entry with no tag and a duplicate entry are flagged", (t) => {
+  const root = todoRepo(t, {
+    "TODO.md": [
+      "# TODO",
+      "## P2: ssh and cross-machine peers", // untagged: exempt
+      "## P3: `kept`",
+      "## P3: `stale`",
+      "## P3: `twice`",
+      "## P3: `twice`",
+      "",
+    ].join("\n"),
+    "src/a.ts": `// ${MARK}(kept) P3: fine\n// ${MARK}(missing) P3: no entry\n`,
+    "scripts/b.mjs": `// ${MARK}(twice)\n`,
+    "test/c.test.ts": `test.todo("${MARK}(kept)");\n`,
+  });
+  const findings = checkTodos(root);
+  const text = messages(findings);
+  assert.equal(findings.length, 3, text);
+  assert.match(text, /\(missing\) has no TODO\.md entry: add/);
+  assert.match(text, /entry `stale` has no .* remove the entry/);
+  assert.match(text, /2 entries for `twice`: merge/);
+  assert.match(formatFinding(findings[0]!, root), /^src\/a\.ts:2:\d+: /);
 });
