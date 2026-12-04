@@ -749,6 +749,7 @@ export class Delegation implements DelegationService {
     if (blocked) return blocked;
     const taken = new Set(world.scope.map((e) => e.state.label));
     let label: string;
+    let ghost = false;
     if (target.mode === "resume") {
       label = target.entry!.state.label;
     } else if (target.explicitLabel !== undefined) {
@@ -757,10 +758,10 @@ export class Delegation implements DelegationService {
       const holder = held?.state;
       // A launch whose rollback a crash cut short leaves an exited mailbox that never started:
       // nothing to resume or read, so the label is freed (an unprocessed result keeps it).
-      if (held && this.#isNeverStarted(held)) {
-        store.remove(held.mailbox);
-        logger.info("freed the label of a launch that never started", { label });
-      } else if (holder)
+      // Only noted here: the mailbox is cleared under the claim below, after a re-check, because
+      // another owner process may have taken the label since this world was read.
+      if (held && this.#isNeverStarted(held)) ghost = true;
+      else if (holder)
         return fail(
           "label_taken",
           `Label ${JSON.stringify(label)} belongs to an existing agent (${holder.lifecycle}, definition ${holder.definition}).`,
@@ -789,6 +790,24 @@ export class Delegation implements DelegationService {
             "Check that the pelegate data directory is writable, then retry.",
             { label },
           );
+    }
+    if (ghost) {
+      const state = store.readState(mailbox);
+      if (state && this.#isNeverStarted({ mailbox, state })) {
+        try {
+          store.reset(mailbox);
+        } catch (error) {
+          release();
+          return fail(
+            "io",
+            `Cannot free the label ${JSON.stringify(label)} held by an earlier launch that never started: ${errorText(error)}.`,
+            "Check that the pelegate data directory is writable, or remove that agent's mailbox by hand, then retry.",
+            { label },
+          );
+        }
+        logger.info("freed the label of a launch that never started", { label });
+      }
+      // Otherwise another owner took the label first: the leftovers check below refuses it.
     }
     const runId = ids.uuid();
     const requestId = ids.uuid();

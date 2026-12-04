@@ -20,6 +20,7 @@ import {
   LABEL_PEER_CWD,
   LABEL_PEER_NAME,
   PeerServiceImpl,
+  withoutAgentAdvice,
   type PeerInboxCollector,
 } from "./peers.ts";
 import { ENVELOPE_NOTICE } from "./shared/envelope.ts";
@@ -549,5 +550,26 @@ test("GC: issues reach the user as alerts from the periodic sweep", async (t) =>
   await p.w.clock.advanceAsync(0);
   assert.ok(
     alice.notifier.alerts.some((a) => /symbolic link/.test(a.text) && a.level === "warning"),
+  );
+});
+
+test("withoutAgentAdvice drops stop_agent but keeps the permissions and limit alternatives", () => {
+  const path = "/x/inbox/1-peer-message-a.json";
+  assert.equal(
+    withoutAgentAdvice(
+      `${path} is unreadable (EACCES: permission denied); remove the mailbox with stop_agent or fix its permissions`,
+    ),
+    `${path} is unreadable (EACCES: permission denied); fix its permissions.`,
+  );
+  assert.equal(
+    withoutAgentAdvice(
+      `${path} is 9 bytes, over its limit of 5; remove the mailbox with stop_agent or raise the matching mailbox.*LimitBytes setting`,
+    ),
+    `${path} is 9 bytes, over its limit of 5; raise the matching mailbox.*LimitBytes setting.`,
+  );
+  // Negative control: advice with no alternative leaves only the cause.
+  assert.equal(
+    withoutAgentAdvice(`${path} is not valid JSON (x); remove the mailbox with stop_agent`),
+    `${path} is not valid JSON (x).`,
   );
 });

@@ -82,9 +82,14 @@ export interface PeerServiceDeps extends CommonDeps {
   sessionName?: () => string | undefined;
 }
 
-/** The mailbox store's file errors end in advice for agent mailboxes (`stop_agent`); a peer inbox has none. */
-const withoutAgentAdvice = (text: string): string =>
-  text.replace(/;\s*remove the mailbox with stop_agent( or [^;]*)?$/, ".");
+/**
+ * The mailbox store's file errors end in advice for agent mailboxes (`stop_agent`); a peer inbox
+ * has none. Alternatives that apply to any file ("fix its permissions", "raise ... setting") stay.
+ */
+export const withoutAgentAdvice = (text: string): string =>
+  text.replace(/;\s*remove the mailbox with stop_agent(?: or ([^;]*))?$/, (_m, other?: string) =>
+    other ? `; ${other}.` : ".",
+  );
 
 const CONTROL = /\p{Cc}+/gu;
 const encoder = new TextEncoder();
