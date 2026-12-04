@@ -24,6 +24,8 @@ Parameters:
 
 Result: a confirmation naming the definition, label, request id and working directory, plus the `hc attach <terminal>` command the user can run to watch the agent, and any warnings. The structured details also carry the run id, terminal id and session id.
 
+Once the caller has received the agent's result, pelegate closes the agent's terminal by itself (`delegation.closeOnResult`, after `delegation.closeOnResultDelayMs`), together with any descendant still live. The mailbox, evidence and pi session file stay, so `read_evidence` keeps working and `resume_agent` continues the agent in a fresh terminal; that is how to follow up on a finished agent.
+
 Failure cases: an empty `task` or `definition`, or a malformed `label` or `thinking` value (`invalid_request`); `model`, `thinking` or `cwd` sent while their setting is off, or `cwd` from a child (`not_allowed`); an unknown definition (`not_found`); the depth limit (`depth_exceeded`); the per-owner or per-scope agent cap (`capacity`); a label already used by a live agent (`label_taken`); `hc` not running or incompatible (`hc_unavailable`); a child that failed to start or did not report in time (`launch_failed`, `startup_timeout`), after which the launch is rolled back; and an aborted call (`aborted`), also rolled back.
 
 ### `resume_agent`
@@ -84,13 +86,13 @@ Failure cases: as for `steer_agent`, and an agent with no pending question (`no_
 
 ### `stop_agent`
 
-Purpose: stop an agent the caller owns and its owned descendants, abandoning unfinished assignments. The sequence is `terminal.interrupt`, a wait of `delegation.stopGraceMs`, `terminal.kill`, then `terminal.rm` once the terminal has finished. The saved pi session is kept, so `resume_agent` can continue it later. It does not complete the work or restart it.
+Purpose: stop an agent the caller owns and its owned descendants, abandoning unfinished assignments. It is only for abandoning unfinished work: a finished agent's terminal closes by itself once the caller has its result (see `delegate_agent`). First every member of the subtree is fenced, so none can start an agent (`owner_stopping`) or be woken by notices about its children. Then the agents are reaped top-down, the target first, each with `terminal.interrupt`, a wait of `delegation.stopGraceMs`, `terminal.kill`, then `terminal.rm` once the terminal has finished; after each level the subtree is read again, so an agent started meanwhile is reaped too, up to `delegation.stopMaxRounds` levels. The saved pi session is kept, so `resume_agent` can continue it later. It does not complete the work or restart it.
 
 Parameters:
 
 - `agent` (string, required): label of an agent the caller owns.
 
-Result: the labels stopped, the terminals removed, the path of the kept session file (or a note that none was kept, so `resume_agent` cannot continue it), and any warnings.
+Result: the labels stopped, the terminals removed, the path of the kept session file (or a note that none was kept, so `resume_agent` cannot continue it), and any warnings: a kill whose exit could not be confirmed, or agents still pending when `delegation.stopMaxRounds` was reached.
 
 Failure cases: a malformed label (`invalid_request`); an unknown agent (`not_found`); an agent whose launch has not returned yet (`not_live`: retry after the launching call returns); `hc` unavailable (`hc_unavailable`); and a refusal when no terminal can be found under the connected core, which could mean the agent belongs to another core (the error says so and names the action).
 
@@ -135,11 +137,13 @@ Failure cases: an empty `ref` (`invalid_request`); an unknown ref or evidence id
 
 ### `list_agents`
 
-Purpose: list the agents the caller owns with their lifecycle, liveness, activity and terminal, and the agent definitions it may delegate to. When model overrides are enabled it also lists the models that may be passed. It is for control and recovery decisions, not progress polling: results arrive as messages. Its prompt guidance also carries pelegate's delegation rules (see the skill).
+Purpose: list the agents the caller owns with their lifecycle, liveness, activity and terminal, and the agent definitions it may delegate to. Finished agents (settled or exited, with their result already delivered to the caller) are hidden unless `include_finished` is set or `ui.showFinishedAgents` is on, and the listing says how many are hidden. When model overrides are enabled it also lists the models that may be passed. It is for control and recovery decisions, not progress polling: results arrive as messages. Its prompt guidance also carries pelegate's delegation rules (see the skill).
 
-Parameters: none.
+Parameters:
 
-Result: one line per agent and per definition (name, origin, enabled or disabled, model when set), the permitted models when applicable, and warnings such as unreadable mailboxes or definition files that were skipped.
+- `include_finished` (boolean, optional): also list finished agents.
+
+Result: one line per agent and per definition (name, origin, enabled or disabled, model when set), a line such as `3 finished hidden; call list_agents with include_finished: true to see them` when some are hidden, the permitted models when applicable, and warnings such as unreadable mailboxes or definition files that were skipped.
 
 Failure cases: `hc` or the store unreadable (`hc_unavailable`, `io`); the listing still names what could be read where it can.
 
@@ -218,7 +222,7 @@ Purpose: show the agents this session delegated to, with the `hc attach <termina
 
 Parameters: none.
 
-Result: one line per agent (label, state, definition, truncated task, terminal), an attach list, and notes. With no agents it says so and suggests asking the model to use `delegate_agent`.
+Result: one line per agent (label, state, definition, truncated task, terminal), an attach list, and notes. Finished agents are hidden as in `list_agents`, and a note gives their count and how to show them (`ui.showFinishedAgents`). With no agents it says so and suggests asking the model to use `delegate_agent`.
 
 Failure cases: reported as warnings, not errors. If `hc` could not be resolved, the output names `hc.socketPath` and `/reload`; if `hc` or the store could not be read, it says the list may be incomplete and to run `hc server start`.
 

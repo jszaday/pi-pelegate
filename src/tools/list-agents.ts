@@ -29,13 +29,23 @@ const UNRESOLVED_GUIDANCE =
   "Do not poll or actively wait solely for those agent results. " +
   "A lost agent remains unresolved; its terminal disappearing is not completion. Do not control, close, replace, or infer completion of an agent whose state is unknown. Do not take over an agent's unresolved assignment.";
 
-const listParameters = Type.Object({}, { additionalProperties: false });
+const listParameters = Type.Object(
+  {
+    include_finished: Type.Optional(
+      Type.Boolean({
+        description:
+          "Also list finished agents: settled or exited, with their result already delivered to you. They are hidden by default.",
+      }),
+    ),
+  },
+  { additionalProperties: false },
+);
 
 export const listAgents: ToolDef<typeof listParameters> = {
   name: "list_agents",
   label: "list agents",
   description:
-    "List the agents you own with their current state, and the agent definitions you may delegate to. When agent model overrides are enabled, the listing also shows the models you may pass. Do not use this for progress polling; results arrive as messages.",
+    "List the agents you own with their current state, and the agent definitions you may delegate to. Finished agents (their result already delivered to you) are hidden unless include_finished is true; their terminals close automatically, and resume_agent continues one. When agent model overrides are enabled, the listing also shows the models you may pass. Do not use this for progress polling; results arrive as messages.",
   promptSnippet: "Delegate and coordinate work with owned asynchronous agents",
   promptGuidelines: [
     DELEGATION_GUIDANCE,
@@ -44,8 +54,12 @@ export const listAgents: ToolDef<typeof listParameters> = {
     UNRESOLVED_GUIDANCE,
   ],
   parameters: listParameters,
-  async execute(_params, ctx, signal) {
-    return fromOutcome(await ctx.services.inspection.listAgents(signal), formatListing);
+  async execute(params, ctx, signal) {
+    const includeFinished = params.include_finished === true;
+    return fromOutcome(
+      await ctx.services.inspection.listAgents(signal, includeFinished ? { includeFinished } : {}),
+      formatListing,
+    );
   },
 };
 
@@ -53,7 +67,13 @@ export const listAgents: ToolDef<typeof listParameters> = {
 // outcome. AgentStatus has no outcome field, so nothing is rendered here.
 function formatListing(r: AgentListing): ToolResult {
   const lines: string[] = [];
-  if (r.agents.length === 0) lines.push("You own no agents. Start one with delegate_agent.");
+  const hidden = r.hiddenFinished ?? 0;
+  if (r.agents.length === 0)
+    lines.push(
+      hidden > 0
+        ? "You own no unfinished agents."
+        : "You own no agents. Start one with delegate_agent.",
+    );
   else {
     lines.push(`Agents you own (${r.agents.length}):`);
     for (const a of r.agents)
@@ -61,6 +81,10 @@ function formatListing(r: AgentListing): ToolResult {
         `- ${a.label}: definition ${a.definition}, lifecycle ${a.lifecycle}, liveness ${a.liveness}, activity ${a.activity}, terminal ${a.terminalId ?? "none"}.`,
       );
   }
+  if (hidden > 0)
+    lines.push(
+      `${hidden} finished hidden; call list_agents with include_finished: true to see them.`,
+    );
   if (r.definitions.length === 0) lines.push("No agent definitions are available.");
   else {
     lines.push(`Agent definitions (${r.definitions.length}):`);
@@ -86,6 +110,7 @@ function formatListing(r: AgentListing): ToolResult {
         terminalId: a.terminalId,
       })),
       definitions: r.definitions.map((d) => d.name),
+      hiddenFinished: hidden,
       warnings: r.warnings,
     },
   };

@@ -24,7 +24,7 @@ export const stopAgent: ToolDef<typeof stopParameters> = {
   name: "stop_agent",
   label: "stop agent",
   description:
-    "Stop an eligible directly owned agent and its owned descendants, abandoning unfinished assignments. Saved pi session history may remain eligible for explicit continuation with resume_agent. Does not complete or automatically restart the work.",
+    "Stop an eligible directly owned agent and its owned descendants, abandoning unfinished assignments. Use it only to abandon unfinished work: a finished agent's terminal closes by itself once you have its result. Saved pi session history may remain eligible for explicit continuation with resume_agent. Does not complete or automatically restart the work.",
   promptSnippet: undefined,
   promptGuidelines: undefined,
   parameters: stopParameters,

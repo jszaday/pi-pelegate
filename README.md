@@ -19,7 +19,7 @@ pi -e <path-to-pelegate>/src/index.ts
 
 Once loaded, the model gets the delegation tools (it starts with `list_agents`, then `delegate_agent`) and, in top-level sessions, `list_peers` and `message_peer`. Two commands are for you:
 
-- `/pelegate` lists the agents this session delegated to, with the `hc attach <terminal>` command to watch one.
+- `/pelegate` lists the agents this session delegated to, with the `hc attach <terminal>` command to watch one. A finished agent's terminal closes once its result has been delivered, and it drops off the list; `ui.showFinishedAgents` keeps finished agents listed.
 - `/pelegate-settings [prefix]` shows every effective setting and where it came from.
 
 The tools and commands are documented in `docs/tools.md` and the architecture in `docs/design.md`. `docs/prior-art.md` surveys other agent harnesses and the failure modes (`FM-nn`) pelegate mitigates. `skills/pelegate-guide/SKILL.md` is a skill that teaches a pi agent to use the tools well.
@@ -39,7 +39,7 @@ pelegate keeps herdsman's delegation and messaging model but not its supervision
 - **Model and directory overrides.** A `model` or `thinking` passed to `delegate_agent` is honored only when `delegation.allowAgentModelOverrides` is on; an inherited owner model is added by launch itself. `cwd` needs `delegation.allowAgentCwdOverride` and a top-level owner.
 - **Depth.** `delegation.maxAgentDepth` defaults to 4, and `delegation.maxScopeAgents` caps live agents across the whole tree. At the depth limit a child runs as a leaf, with `delegate_agent` removed from its tools.
 - **Terminals, not panes.** Panes, splits, focus, workspaces, worktree management, projects and the Chief, Manager and Lead roles are not ported. Use `hc attach <terminal>` to watch an agent.
-- **Stop.** `stop_agent` interrupts, waits `delegation.stopGraceMs`, then kills and removes the terminal. The saved session stays resumable.
+- **Stop.** A child's terminal closes by itself once its owner has its result (`delegation.closeOnResult`); `stop_agent` is only for abandoning unfinished work. It fences the subtree, then interrupts, waits `delegation.stopGraceMs`, kills and removes each terminal, top-down. The saved session stays resumable with `resume_agent`.
 - **Peers.** `list_peers` and `message_peer` reach other top-level sessions in the same `hc` core on this machine (`peers.enabled`). Delegated children get `peers_unavailable`, and sessions outside `hc` are not listed. Cross-machine peers are deferred (`TODO.md`).
 
 ## Development

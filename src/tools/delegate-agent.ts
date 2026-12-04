@@ -80,7 +80,7 @@ export const delegateAgent: ToolDef<DelegateSchema> = {
   name: "delegate_agent",
   label: "delegate agent",
   description:
-    "Start one fresh bounded assignment in its own terminal. Choose the most focused eligible agent definition capable of completing the full task using its effective tools. The agent roster describes potential child capabilities, not your own callable tools. Parent and child tool permissions are independent; delegation does not grant either session the other's tools. Prefer the most focused definition; use a general-purpose definition when broader capabilities are needed or no focused definition fits. The agent runs asynchronously: its result arrives as a message, so do not poll.",
+    "Start one fresh bounded assignment in its own terminal. Choose the most focused eligible agent definition capable of completing the full task using its effective tools. The agent roster describes potential child capabilities, not your own callable tools. Parent and child tool permissions are independent; delegation does not grant either session the other's tools. Prefer the most focused definition; use a general-purpose definition when broader capabilities are needed or no focused definition fits. The agent runs asynchronously: its result arrives as a message, so do not poll. Once you have its result its terminal closes by itself; follow up on a finished agent with resume_agent.",
   promptSnippet: "Delegate work to owned asynchronous agents",
   promptGuidelines: [
     "In `delegate_agent`, the `task` should state the purpose and the expected output.",

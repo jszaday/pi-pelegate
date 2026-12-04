@@ -29,10 +29,35 @@ const listing = (patch: Partial<AgentListing> = {}): AgentListing => ({
   ...patch,
 });
 
-test("list_agents: schema takes no parameters and survives a JSON round trip", () => {
+test("list_agents: schema takes only include_finished and survives a JSON round trip", () => {
   const t = registerOne(listAgents);
-  assert.deepEqual(t.properties(), []);
+  assert.deepEqual(t.properties(), ["include_finished"]);
   assertJsonRoundTrip(t.schema);
+});
+
+test("list_agents: include_finished reaches the service; omitted it is not set", async () => {
+  const h = makeToolContext();
+  const t = registerOne(listAgents, { ctx: h.ctx });
+  await t.run({ include_finished: true });
+  await t.run({});
+  const calls = h.stubs.inspection.callsOf("listAgents");
+  assert.deepEqual(calls[0]![1], { includeFinished: true });
+  assert.deepEqual(calls[1]![1], {});
+});
+
+test("list_agents: hidden finished agents are counted with how to see them", async () => {
+  const h = makeToolContext();
+  h.stubs.inspection.setResult("listAgents", {
+    ok: true,
+    value: listing({ agents: [], hiddenFinished: 3 }),
+  });
+  const run = await registerOne(listAgents, { ctx: h.ctx }).run({});
+  assert.match(run.text, /^You own no unfinished agents\.$/m);
+  assert.match(run.text, /^3 finished hidden; call list_agents with include_finished: true/m);
+  assert.equal((run.details as { hiddenFinished: number }).hiddenFinished, 3);
+  // Negative control: nothing hidden, no such line.
+  h.stubs.inspection.setResult("listAgents", { ok: true, value: listing() });
+  assert.doesNotMatch((await registerOne(listAgents, { ctx: h.ctx }).run({})).text, /hidden/);
 });
 
 test("list_agents: negative control, assertJsonRoundTrip rejects a pattern", () => {
