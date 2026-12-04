@@ -862,12 +862,17 @@ export class Delegation implements DelegationService {
     }
   }
 
-  #finishReservation(r: Reserved): void {
+  /** Idempotent: the claim is released before launch and again when the reservation ends. */
+  #releaseClaim(r: Reserved): void {
     try {
       r.release();
     } catch (error) {
       this.#d.logger.warn(`Could not release the mailbox claim of ${r.label}: ${errorText(error)}`);
     }
+  }
+
+  #finishReservation(r: Reserved): void {
+    this.#releaseClaim(r);
     this.#inFlight.delete(r.runId);
   }
 
@@ -915,6 +920,10 @@ export class Delegation implements DelegationService {
         outliveParent: settings.delegation.childrenOutliveOwner,
       });
       warnings = [...target.task.warnings, ...built.warnings];
+      // The child claims the mailbox as its first act (child-runtime), so the owner's startup
+      // claim must be gone before the terminal exists. The state and request are already written,
+      // so another owner process sees the label as taken; #inFlight covers this process.
+      this.#releaseClaim(r);
       try {
         terminal = await hc.run(built.params, signal);
       } catch (error) {
