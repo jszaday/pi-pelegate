@@ -99,7 +99,7 @@ export const delegationSection = section({
     minimum: 0,
     maximum: 600000,
     description:
-      "Time a settled child's terminal stays open after the owner consumed its result. A resume_agent call within it cancels the close (a settled agent refuses steer and reply). 0 closes at once.",
+      "Time a settled child's terminal stays open after the owner consumed its result. A resume_agent call within it closes the terminal at once and continues the session in a fresh one (a settled agent refuses steer and reply). 0 closes at once.",
   }),
   orphanTtlMs: ms({
     default: 86400000,

@@ -272,6 +272,24 @@ test("abort during stop returns aborted and does not mark exited", async (t) => 
   assert.equal(world.w.hc.callsTo("terminal.kill").length, 0);
 });
 
+test("an aborted stop lifts the fence from the agents it did not reap (review P1)", async (t) => {
+  const world = await newWorld(t, {
+    settings: settingsWith({ delegation: { stopGraceMs: 5000 } }),
+  });
+  const a = await world.seed({ label: "worker", sessionId: "s-worker" });
+  const kid = await world.seed({ label: "kid", owner: "s-worker", sessionId: "s-kid", depth: 2 });
+  const controller = new AbortController();
+  const pending = world.svc.stop("worker", controller.signal);
+  await world.w.clock.advanceAsync(100);
+  assert.ok(world.w.store.readState(kid.mailbox)?.stoppingAt, "fenced while the stop runs");
+  controller.abort();
+  expectFailure(await pending, "aborted");
+  // Left fenced, a live worker would hold its children's results and refuse delegate_agent.
+  assert.equal(world.w.store.readState(a.mailbox)?.stoppingAt, undefined);
+  assert.equal(world.w.store.readState(kid.mailbox)?.stoppingAt, undefined);
+  assert.equal(world.w.hc.peek(a.terminal!.address)?.state, "live");
+});
+
 test("stop after a launch frees its slot and the label stays reserved for resume", async (t) => {
   const world = await newWorld(t, {
     settings: settingsWith({ delegation: { stopGraceMs: 0, maxConcurrentChildren: 1 } }),

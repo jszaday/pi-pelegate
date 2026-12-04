@@ -645,3 +645,29 @@ test("sweep: GC runs it too and lists the closed agents", async (t) => {
   assert.deepEqual(report.reclaimedOrphans, ["grand"]);
   assert.equal(w.hc.peek(grand.term!.address), undefined);
 });
+
+test("owner start finishes a stop a restart cut short: fenced live agents are reaped once", async (t) => {
+  const { w, recovery } = setup(t, { delegation: { stopGraceMs: 0 } });
+  // A crash mid-stop, before this process started: worker and its child fenced, both live.
+  const before = w.clock.now() - 1;
+  const worker = await launchAgent(w, { label: "worker", state: { stoppingAt: before } });
+  const kid = await launchAgent(w, {
+    label: "kid",
+    ownerSessionId: "child-worker",
+    state: { stoppingAt: before },
+  });
+  // A fence this process set (a stop it is running now) is left to that stop.
+  const current = await launchAgent(w, { label: "current", state: { stoppingAt: w.clock.now() } });
+  // Negative control: an unfenced sibling is left running.
+  const other = await launchAgent(w, { label: "other" });
+  await drive(w, () => recovery.recover());
+  assert.equal(w.hc.peek(worker.term!.address), undefined);
+  assert.equal(w.hc.peek(kid.term!.address), undefined);
+  assert.equal(w.hc.peek(other.term!.address)?.state, "live");
+  assert.equal(w.hc.peek(current.term!.address)?.state, "live");
+  const alerts = w.notifier.alerts.filter((a) => /finished stopping/.test(a.text));
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0]!.text, /2 agents .*: worker, kid/);
+  await drive(w, () => recovery.recover());
+  assert.equal(w.notifier.alerts.filter((a) => /finished stopping/.test(a.text)).length, 1);
+});

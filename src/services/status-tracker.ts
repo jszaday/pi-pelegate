@@ -1043,8 +1043,10 @@ export class StatusTrackerService implements StatusTracker {
 
   /** True when the Notifier accepted the notice. */
   #deliver(notice: Parameters<Notifier["deliver"]>[0]): boolean {
-    // Our owner is stopping us and our subtree: notices about our children would only wake us.
-    if (isFenced(this.#d.store, this.#d.identity)) return true;
+    // Our owner is stopping us and our subtree: a notice now would only wake us. It is held, not
+    // dropped: false means "not sent", so the next scan retries it (and an aborted stop, which
+    // lifts the fence, gets it delivered).
+    if (isFenced(this.#d.store, this.#d.identity)) return false;
     try {
       this.#d.notifier.deliver(notice);
       return true;

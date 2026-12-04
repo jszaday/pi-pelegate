@@ -22,6 +22,13 @@
 //   fenced and its subtree reaped at once (shared/reap.ts), and the user is told once. Terminals
 //   owned by the scope's root session are never swept (they outlive the root by design), and
 //   nothing outside this scope's label is touched.
+// - A stop cut short by a crash or /reload mid-stop leaves its agents fenced (`stoppingAt`) and
+//   possibly live: fenced, such an agent holds its children's results and refuses to delegate, so
+//   it would never finish. Owner start (#finishStops, recovery only, never GC, which may run
+//   beside a live stop) finishes that stop for each live agent this session owns that carries the
+//   fence, and tells the user once. A settled state stays settled. Only fences set before this
+//   service was built count: a newer one belongs to a stop or close this process is running now,
+//   and reaping it twice would race that stop.
 
 import type { HcBackend, HcTerminal } from "../ports/hc.ts";
 import type { AgentState } from "../ports/records.ts";
@@ -65,9 +72,12 @@ export interface RecoveryDeps extends CommonDeps {
 
 export class RecoveryService implements Recovery {
   readonly #d: RecoveryDeps;
+  /** Fences older than this were set before this process started: their stop died with it. */
+  readonly #startedAt: number;
 
   constructor(deps: RecoveryDeps) {
     this.#d = deps;
+    this.#startedAt = deps.clock.now();
   }
 
   recover(signal?: AbortSignal): Promise<RecoveryReport> {
@@ -178,6 +188,14 @@ export class RecoveryService implements Recovery {
       report.issues.push(
         `hc has ${report.unknownTerminals.length} live terminal${report.unknownTerminals.length === 1 ? "" : "s"} labelled for this session but no mailbox state (${report.unknownTerminals.slice(0, settings.health.attentionMaxListed).join(", ")}); they were left running. Inspect them with \`hc list\` and remove them by hand if they are not yours.`,
       );
+    try {
+      await this.#finishStops(signal);
+    } catch (error) {
+      if (isAbortError(error) || signal?.aborted) throw error;
+      report.issues.push(
+        `Finishing a stop that a restart cut short failed (${describe(error)}); those agents stay fenced and cannot delegate. Stop them with stop_agent, or restart pi to retry.`,
+      );
+    }
     try {
       await this.#sweepOrphans(signal);
     } catch (error) {
@@ -428,6 +446,35 @@ export class RecoveryService implements Recovery {
         );
       }
     }
+  }
+
+  /** Finishes the stops a restart cut short (see the header). Returns the labels it stopped. */
+  async #finishStops(signal?: AbortSignal): Promise<string[]> {
+    const { hc, store, clock, logger, settings, identity, notifier } = this.#d;
+    const sig = signal ?? new AbortController().signal;
+    const deps = { hc, store, clock, logger, settings, scopeId: identity.scopeId };
+    const world = await readScopeWorld(deps, sig);
+    const roots = world.scope
+      .filter(
+        (e) =>
+          e.state.ownerSessionId === identity.sessionId &&
+          e.state.stoppingAt !== undefined &&
+          e.state.stoppingAt < this.#startedAt &&
+          world.terminals.some((t) => t.labels[LABEL_RUN] === e.state.runId && t.state === "live"),
+      )
+      .map((e) => targetOf(world, e));
+    if (roots.length === 0) return [];
+    const out = await reapSubtree(deps, world, roots, { keepSettled: true, signal: sig });
+    for (const warning of out.warnings) logger.warn(warning);
+    if (out.stopped.length > 0) {
+      const text = `pelegate finished stopping ${out.stopped.length} agent${out.stopped.length === 1 ? "" : "s"} whose stop a restart cut short: ${out.stopped.join(", ")}. Their sessions are kept for resume_agent.`;
+      try {
+        notifier.alert(text, "warning");
+      } catch (error) {
+        logger.warn("finished-stop alert failed", { error: describe(error) });
+      }
+    }
+    return out.stopped;
   }
 
   /**

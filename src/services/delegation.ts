@@ -709,10 +709,13 @@ export class Delegation implements DelegationService {
     signal: AbortSignal,
   ): Promise<Outcome<Reserved>> {
     const { store, identity, ids, clock, settings } = this.#d;
-    const world = await this.#world(signal);
+    let world = await this.#world(signal);
     if (target.mode === "resume") {
-      // R11: one live terminal per session. Any agent of this scope on the session blocks it.
+      // R11: one live terminal per session. Any agent of this scope on the session blocks it,
+      // except a settled one whose terminal is still open (inside closeOnResultDelayMs, or with
+      // closeOnResult off): its assignment is over, so it is closed now, then the session resumes.
       const session = target.session!;
+      let closed = false;
       for (const other of world.scope) {
         if (
           other.state.piSessionId !== session.sessionId &&
@@ -722,6 +725,12 @@ export class Delegation implements DelegationService {
         const liveness = this.#liveness(other.state, world.terminals);
         if (other.state.lifecycle === "exited" || liveness === "finished" || liveness === "removed")
           continue;
+        if (other.state.lifecycle === "settled" && liveness === "live") {
+          const refused = await this.#closeForResume(world, other, signal);
+          if (refused) return refused;
+          closed = true;
+          continue;
+        }
         const terminal = world.terminals.find((t) => t.labels[LABEL_RUN] === other.state.runId);
         return fail(
           "label_taken",
@@ -734,6 +743,7 @@ export class Delegation implements DelegationService {
           },
         );
       }
+      if (closed) world = await this.#world(signal);
     }
     const blocked = this.#checkCapacities(world);
     if (blocked) return blocked;
@@ -1293,6 +1303,31 @@ export class Delegation implements DelegationService {
   }
 
   /**
+   * Closes a settled run whose terminal is still open before its session is resumed (one live
+   * terminal per session, R11), reaping any descendant still live. A settled state stays settled.
+   * Returns the refusal when the old terminal could not be closed.
+   */
+  async #closeForResume(
+    world: World,
+    entry: MailboxEntry,
+    signal: AbortSignal,
+  ): Promise<Failure | undefined> {
+    const { hc, store, clock, logger, settings, identity } = this.#d;
+    const reap = { hc, store, clock, logger, settings, scopeId: identity.scopeId };
+    const out = await reapSubtree(reap, world, [targetOf(world, entry)], {
+      keepSettled: true,
+      signal,
+    });
+    if (!out.unconfirmed.includes(entry.state.label)) return undefined;
+    return fail(
+      "label_taken",
+      `Agent ${JSON.stringify(entry.state.label)} finished, but its terminal could not be closed (${out.warnings.join(" ")}), so the session was not resumed: it would run in two terminals.`,
+      `Check the terminal with hc list, stop it with stop_agent "${entry.state.label}", then retry resume_agent.`,
+      { label: entry.state.label },
+    );
+  }
+
+  /**
    * A child whose own state carries the stop fence starts nothing: its owner is stopping it and
    * its subtree (shared/reap.ts), and a new agent would outlive that stop.
    */
@@ -1332,7 +1367,7 @@ export class Delegation implements DelegationService {
     if (finished === undefined)
       return fail(
         "not_live",
-        `Agent ${JSON.stringify(state.label)} is no longer finished (lifecycle ${state.lifecycle}; a steer, reply or resume reached it, or its result is not consumed yet), so its terminal stays open.`,
+        `Agent ${JSON.stringify(state.label)} is no longer finished (lifecycle ${state.lifecycle}; a resume reached it, or its result is not consumed yet), so its terminal stays open.`,
         "Nothing to do: it closes on its next settle.",
         { label: state.label },
       );

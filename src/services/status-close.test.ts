@@ -3,7 +3,11 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { serviceWorld, type ServiceWorld } from "../../test/support/service-harness.ts";
+import {
+  childIdentity,
+  serviceWorld,
+  type ServiceWorld,
+} from "../../test/support/service-harness.ts";
 import { FakeSessions, launchAgent, settle } from "../../test/support/status-world.ts";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
 import type { ResultRecord } from "../ports/records.ts";
@@ -150,35 +154,16 @@ test("close on result: every outcome closes once the owner consumed the result",
   for (const row of tracker.snapshot().agents) assert.equal(row.state, "done", row.label);
 });
 
-test("close on result waits closeOnResultDelayMs; a resume in the delay cancels it", async (t) => {
-  // A settled agent refuses steer and reply (not_live, messaging.ts), so resume_agent is the one
-  // follow-up that can arrive: it reuses the mailbox with a new run and an active request.
-  const { w, tracker, close } = setup(t, { delegation: { closeOnResultDelayMs: 5000 } });
-  const a = await finished(w);
-  await started(tracker);
-  await w.clock.advanceAsync(4000);
-  assert.deepEqual(close.calls, []);
-  const state = w.store.readState(a.mailbox)!;
-  w.store.writeState(a.mailbox, {
-    ...state,
-    runId: w.ids.uuid(),
-    lifecycle: "starting",
-    activeRequestId: w.ids.uuid(),
-    updatedAt: w.clock.now(),
-  });
-  await tracker.refresh();
-  await w.clock.advanceAsync(5000);
-  await settle();
-  assert.deepEqual(close.calls, []);
-});
-
-test("close on result: without a resume the same delay closes", async (t) => {
+// A resume inside the delay goes through Delegation.resume: delegation-resume.test.ts.
+test("close on result waits closeOnResultDelayMs, then closes", async (t) => {
   const { w, tracker, close } = setup(t, { delegation: { closeOnResultDelayMs: 5000 } });
   await finished(w);
   await started(tracker);
-  await w.clock.advanceAsync(5000);
+  await w.clock.advanceAsync(4000);
+  assert.deepEqual(close.calls, [], "not before the delay");
+  await w.clock.advanceAsync(1000);
   await settle();
-  assert.equal(close.calls.length, 1, "negative control for the resume test");
+  assert.equal(close.calls.length, 1);
 });
 
 test("close on result: an unsettled child, a pending ask or a running one is never closed", async (t) => {
@@ -251,4 +236,39 @@ test("the owner header falls back to pi's idleness and the breadcrumb is empty",
   idle = undefined;
   assert.equal(tracker.localActivity(), "unknown");
   assert.deepEqual(tracker.snapshot().breadcrumb, []);
+});
+
+test("a fenced agent's tracker holds its notices and delivers them once the fence lifts", async (t) => {
+  const w = serviceWorld({ settings: settingsWith() });
+  t.after(w.cleanup);
+  // This process is itself a child whose owner is stopping it.
+  const self = w.store.locate(w.identity.scopeId, "self");
+  const selfRun = w.ids.uuid();
+  const own = await launchAgent(w, { label: "self", ownerSessionId: "grand-owner" });
+  const fenced = { ...w.store.readState(self)!, runId: selfRun, stoppingAt: w.clock.now() };
+  w.store.writeState(self, fenced);
+  w.hc.exit(own.term!.address);
+  w.identity = childIdentity(
+    { sessionId: w.identity.sessionId, scopeId: w.identity.scopeId, agentDir: w.identity.agentDir },
+    { mailbox: self, runId: selfRun, label: "self" },
+  );
+  w.deps.identity = w.identity;
+  const a = await launchAgent(w, { label: "kid" });
+  w.hc.setStatus(a.term!.address, { state: "working" });
+  const tracker = new StatusTrackerService({
+    ...w.deps,
+    hc: w.hc,
+    store: w.store,
+    sessions: new FakeSessions(),
+    notifier: w.notifier,
+  });
+  t.after(() => tracker.stop());
+  await started(tracker);
+  await w.clock.advanceAsync(w.settings.health.inactivityMs + w.settings.health.staleScanMs * 2);
+  const stale = () => w.notifier.delivered.filter((n) => n.details?.reason === "stale");
+  assert.equal(stale().length, 0, "held while fenced");
+  const { stoppingAt: _lifted, ...unfenced } = fenced;
+  w.store.writeState(self, unfenced);
+  await w.clock.advanceAsync(w.settings.health.staleScanMs * 2);
+  assert.equal(stale().length, 1, "held, not dropped: delivered at the next scan");
 });

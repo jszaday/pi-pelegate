@@ -14,9 +14,15 @@ import {
   type DelegationWorld,
 } from "./delegation-world.test.ts";
 import type { DelegateResult } from "../ports/services.ts";
+import { FakeSessions, settle } from "../../test/support/status-world.ts";
+import { StatusTrackerService } from "./status-tracker.ts";
 
 /** Launches an agent through delegate, lets it finish with one result, and ends its terminal. */
-async function settledAgent(world: DelegationWorld, label: string, patch: { cwd?: string } = {}) {
+async function settledAgent(
+  world: DelegationWorld,
+  label: string,
+  patch: { cwd?: string; open?: boolean } = {},
+) {
   const out = expectOk(await world.svc.delegate({ definition: "scout", task: "first job", label }));
   const mailbox = world.w.store.locate(SCOPE_ID, label);
   const file = `/agent/sessions/work/1_${out.sessionId}.jsonl`;
@@ -25,16 +31,19 @@ async function settledAgent(world: DelegationWorld, label: string, patch: { cwd?
     path: file,
     ...(patch.cwd ? { cwd: patch.cwd } : {}),
   });
-  world.w.store.writeState(mailbox, {
+  const settled = {
     ...world.w.store.readState(mailbox)!,
-    lifecycle: "settled",
+    lifecycle: "settled" as const,
     piSessionFile: file,
     completedRequestId: out.requestId,
-  });
+  };
+  if (patch.open) delete settled.activeRequestId;
+  world.w.store.writeState(mailbox, settled);
+  const resultId = world.w.ids.uuid();
   world.w.store.append(mailbox, "result", {
     version: 1,
     kind: "result",
-    id: world.w.ids.uuid(),
+    id: resultId,
     runId: out.runId,
     ownerSessionId: OWNER_SESSION_ID,
     scopeId: SCOPE_ID,
@@ -46,7 +55,10 @@ async function settledAgent(world: DelegationWorld, label: string, patch: { cwd?
     text: "done",
     completedAt: 1,
   });
-  world.w.hc.exit(out.terminalId);
+  if (patch.open) {
+    // Finished and consumed, but inside closeOnResultDelayMs: the terminal is still open.
+    world.w.store.markProcessed(mailbox, "owner", resultId);
+  } else world.w.hc.exit(out.terminalId);
   return { out, mailbox, info };
 }
 
@@ -332,4 +344,47 @@ test("resume is traced and returns a DelegateResult shape", async (t) => {
   assert.ok(
     world.w.trace.events.some((e) => e.op === "resume" && e.phase === "end" && e.outcome === "ok"),
   );
+});
+
+test("resume during closeOnResultDelayMs closes the settled terminal first; the pending close then does nothing (review P2)", async (t) => {
+  const world = await newWorld(t, {
+    settings: settingsWith({ delegation: { closeOnResultDelayMs: 5000, stopGraceMs: 0 } }),
+  });
+  const first = await settledAgent(world, "worker", { open: true });
+  const tracker = new StatusTrackerService({
+    ...world.w.deps,
+    hc: world.w.hc,
+    store: world.w.store,
+    sessions: new FakeSessions(),
+    notifier: world.w.notifier,
+    closeFinished: (label, runId, signal) => world.svc.closeAfterResult(label, runId, signal),
+  });
+  t.after(() => tracker.stop());
+  await tracker.start();
+  await settle();
+  await world.w.clock.advanceAsync(4000);
+  assert.equal(world.w.hc.peek(first.out.terminalId)?.state, "live", "inside the delay");
+  const pending = resume(world, "result:worker#1");
+  let done = false;
+  void pending.finally(() => (done = true));
+  for (let i = 0; i < 200 && !done; i++) await world.w.clock.advanceAsync(10);
+  const out = expectOk(await pending);
+  assert.equal(out.sessionId, first.out.sessionId);
+  assert.equal(world.w.hc.peek(first.out.terminalId), undefined, "closed before the relaunch");
+  assert.equal(world.w.store.readState(first.mailbox)?.runId, out.runId);
+  await tracker.refresh();
+  await world.w.clock.advanceAsync(5000);
+  await settle();
+  assert.equal(world.w.hc.peek(out.terminalId)?.state, "live", "the resumed run is not closed");
+  assert.equal(world.w.hc.callsTo("terminal.rm").length, 1, "only the settled run's terminal");
+});
+
+test("resume of a session whose earlier run is still working is refused (label_taken)", async (t) => {
+  // Negative control for the close-first path: only a settled run is closed for a resume.
+  const world = await newWorld(t);
+  const first = await settledAgent(world, "worker", { open: true });
+  const state = world.w.store.readState(first.mailbox)!;
+  world.w.store.writeState(first.mailbox, { ...state, lifecycle: "running" });
+  expectFailure(await resume(world, "result:worker#1"), "label_taken");
+  assert.equal(world.w.hc.peek(first.out.terminalId)?.state, "live");
 });

@@ -11,6 +11,11 @@
 //    fenced first), so an agent started after the first walk is reaped too.
 // 3. The loop ends when a re-read finds nothing new, or after `delegation.stopMaxRounds` levels,
 //    when what is still pending is reported instead of looping.
+// 4. An abort or a throw cancels the stop: the fence is lifted from every member not yet reaped,
+//    so a live agent is never left fenced (it would hold its children's results and refuse to
+//    delegate for good). A crash mid-stop leaves the fence; owner start finishes that stop
+//    (RecoveryService). The lift reads only the store: after an abort hc may be unreachable, and
+//    lifting the fence of an agent that did die is harmless.
 //
 // Descendants are found by the ownerSessionId chain of mailbox states and by pelegate.owner
 // labels, never by `parent`: outlive_parent children keep a stale pointer (design 4.6).
@@ -155,6 +160,25 @@ export function fence(deps: ReapDeps, targets: readonly ReapTarget[]): void {
   }
 }
 
+/** Cancels the fence of `targets` (same run only): the stop that set it did not finish. */
+export function unfence(deps: ReapDeps, targets: readonly ReapTarget[]): void {
+  for (const target of targets) {
+    if (!target.mailbox) continue;
+    try {
+      const state = deps.store.readState(target.mailbox);
+      if (!state || state.runId !== target.runId || state.stoppingAt === undefined) continue;
+      const next = { ...state };
+      delete next.stoppingAt;
+      deps.store.writeState(target.mailbox, next);
+    } catch (error) {
+      deps.logger.warn(
+        `Could not lift the stop fence of ${target.label} after the stop was cancelled: ${errorText(error)}. It cannot delegate until it is stopped or resumed.`,
+        { label: target.label },
+      );
+    }
+  }
+}
+
 /** The child is proven dead: record it. Never called after an unconfirmed kill. */
 function markExited(deps: ReapDeps, target: ReapTarget, keepSettled: boolean): void {
   const { mailbox, state: seen } = target;
@@ -181,8 +205,6 @@ export async function reapSubtree(
   roots: readonly ReapTarget[],
   options: ReapOptions,
 ): Promise<ReapReport> {
-  const { hc, clock, logger, settings } = deps;
-  const { signal } = options;
   const report: ReapReport = {
     stopped: [],
     removed: [],
@@ -191,7 +213,32 @@ export async function reapSubtree(
     order: [],
     boundHit: false,
   };
-  fence(deps, walkSubtree(world, roots).flat());
+  const fenced = walkSubtree(world, roots).flat();
+  const stoppedRuns = new Set<string>();
+  try {
+    await reapLevels(deps, world, roots, options, report, fenced, stoppedRuns);
+  } catch (error) {
+    unfence(
+      deps,
+      fenced.filter((t) => !stoppedRuns.has(t.runId)),
+    );
+    throw error;
+  }
+  return report;
+}
+
+async function reapLevels(
+  deps: ReapDeps,
+  world: ScopeWorld,
+  roots: readonly ReapTarget[],
+  options: ReapOptions,
+  report: ReapReport,
+  fenced: ReapTarget[],
+  stoppedRuns: Set<string>,
+): Promise<void> {
+  const { hc, clock, logger, settings } = deps;
+  const { signal } = options;
+  fence(deps, fenced);
   const seen = new Set(roots.map((r) => r.runId));
   const reaped: ReapTarget[] = [];
   let level: ReapTarget[] = [...roots];
@@ -205,6 +252,7 @@ export async function reapSubtree(
       );
       break;
     }
+    fenced.push(...level.filter((t) => !fenced.some((f) => f.runId === t.runId)));
     fence(deps, level);
     const live = level.filter((t) => t.terminal);
     report.order.push(...live.map((t) => t.runId));
@@ -230,6 +278,7 @@ export async function reapSubtree(
       if (status === "aborted") throw new DOMException("stop aborted", "AbortError");
       if (status === "removed" || status === "gone") {
         report.stopped.push(target.label);
+        stoppedRuns.add(target.runId);
         if (status === "removed" && address) report.removed.push(address);
         markExited(deps, target, options.keepSettled);
       } else if (status === "unverified") {
@@ -249,7 +298,6 @@ export async function reapSubtree(
     const fresh = await readScopeWorld(deps, signal);
     level = childrenIn(fresh, ownersOf(reaped), seen);
   }
-  return report;
 }
 
 function errorText(error: unknown): string {
