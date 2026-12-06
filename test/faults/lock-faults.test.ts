@@ -248,7 +248,7 @@ test("a sequence lock left by a dead writer or a recycled pid does not wedge app
 // -- two contenders ----------------------------------------------------------------------------
 
 test("four processes racing to break one stale lock: exactly one wins and the lock holds one owner", async (t) => {
-  // Source: acquireProcessLock quarantine rename; FM-58. Losers may see either `occupied` or the
+  // Source: acquireProcessLock in-place stale retirement; FM-58. Losers may see either `occupied` or the
   // transient verify error the test below pins as fixed; neither may
   // win, and nothing may crash.
   const dir = tempDir();
@@ -275,12 +275,11 @@ test("four processes racing to break one stale lock: exactly one wins and the lo
   assert.ok(existsSync(path));
 });
 
-// When a second contender quarantines the stale claim
-// between the first contender's liveness check and its re-verify (lock.ts, the lockOwnerEntry call
-// before the quarantine rename), the first gets "Unable to verify process lock" (cause ENOENT)
-// instead of ProcessLockOccupiedError, although every other ENOENT on this path is mapped to
-// occupied. Through FileMailboxStore.claim that is an io failure, not MAILBOX_CLAIM_OCCUPIED.
-// Seen in about a third of four-process races. Fix: treat ENOENT there as occupied.
+// When a second contender retires the stale claim before the first contender's observation of it
+// (lock.ts, the observeLockOwner call after a failed publication), the first must get
+// ProcessLockOccupiedError, not "Unable to verify process lock" (cause ENOENT): through
+// FileMailboxStore.claim the latter is an io failure, not MAILBOX_CLAIM_OCCUPIED. Seen in about a
+// third of four-process races.
 test("a contender that loses the stale-break race is told occupied", (t) => {
   const dir = tempDir();
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -289,8 +288,8 @@ test("a contender that loses the stale-break race is told occupied", (t) => {
   const original = fs.readdirSync;
   let calls = 0;
   t.mock.method(fs, "readdirSync", (...args: Parameters<typeof fs.readdirSync>) => {
-    // Third listing of the canonical lock = the re-verify; the other contender wins just before it.
-    if (args[0] === path && ++calls === 3) fs.renameSync(path, `${path}.taken`);
+    // Second listing of the canonical lock = the observation; the other contender wins just before it.
+    if (args[0] === path && ++calls === 2) fs.renameSync(path, `${path}.taken`);
     return original(...args);
   });
   syncBuiltinESMExports();
