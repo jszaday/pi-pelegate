@@ -11,6 +11,8 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
@@ -18,6 +20,7 @@ import { createHash } from "node:crypto";
 import {
   fsyncDirectory,
   isIncidentalMetadata,
+  makeDirectoryDurable,
   readBoundedRegularFile,
   realpathAllowingMissing,
   sweepStaleTemporaryFiles,
@@ -152,5 +155,109 @@ test("sweepStaleTemporaryFiles skips a directory argument that is a symlink, and
     );
   } finally {
     rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+/** Records every fsync by the path its descriptor was opened with; `fail` names a path whose fsync throws. */
+function recordFsyncs(t: import("node:test").TestContext, fail?: () => string | undefined) {
+  const fdPaths = new Map<number, string>();
+  const events: string[] = [];
+  const originalOpen = fs.openSync;
+  t.mock.method(fs, "openSync", (...args: Parameters<typeof fs.openSync>) => {
+    const fd = originalOpen(...args);
+    fdPaths.set(fd, String(args[0]));
+    return fd;
+  });
+  const originalFsync = fs.fsyncSync;
+  t.mock.method(fs, "fsyncSync", (fd: number) => {
+    const target = fdPaths.get(fd) ?? "";
+    events.push(target);
+    if (target === fail?.()) throw new Error(`fsync failed for ${target}`);
+    originalFsync(fd);
+  });
+  const originalRename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: string, to: string) => {
+    events.push("rename");
+    originalRename(from, to);
+  });
+  syncBuiltinESMExports();
+  return events;
+}
+const restore = (t: import("node:test").TestContext) => {
+  t.mock.restoreAll();
+  syncBuiltinESMExports();
+};
+const posix = process.platform !== "win32";
+
+test("writeFileAtomically fsyncs the file, renames, then fsyncs the directory", (t) => {
+  const events = recordFsyncs(t);
+  try {
+    writeFileAtomically(join(dir, "d.json"), "x");
+  } finally {
+    restore(t);
+  }
+  assert.deepEqual(
+    events.map((event) => (event.endsWith(".tmp") ? "fsync-file" : event)),
+    posix ? ["fsync-file", "rename", dir] : ["fsync-file", "rename"],
+  );
+});
+
+test("a directory fsync failure after the rename leaves a complete file and a retry succeeds", (t) => {
+  if (!posix) return t.skip("directories are not synced on Windows");
+  const path = join(dir, "e.json");
+  recordFsyncs(t, () => dir);
+  try {
+    assert.throws(() => writeFileAtomically(path, "kept"), /fsync failed/);
+    assert.equal(readFileSync(path, "utf8"), "kept");
+    assert.deepEqual(readdirSync(dir), ["e.json"]);
+  } finally {
+    restore(t);
+  }
+  writeFileAtomically(path, "kept");
+  assert.equal(readFileSync(path, "utf8"), "kept");
+});
+
+test("makeDirectoryDurable syncs every ancestor up to the anchor, then only the first time", (t) => {
+  if (!posix) return t.skip("directories are not synced on Windows");
+  const leaf = join(dir, "a", "b");
+  const events = recordFsyncs(t);
+  try {
+    makeDirectoryDurable(leaf, dir);
+    // Created: a (entry in dir) and b (entry in a); synced as their containing directories.
+    assert.deepEqual([...events].sort(), [dir, join(dir, "a")].sort());
+    events.length = 0;
+    makeDirectoryDurable(leaf, dir);
+    assert.deepEqual(events, [], "an already durable directory is not synced again");
+  } finally {
+    restore(t);
+  }
+});
+
+test("makeDirectoryDurable retries the sync after a failure even though the directories exist", (t) => {
+  if (!posix) return t.skip("directories are not synced on Windows");
+  const leaf = join(dir, "x", "y");
+  let failing: string | undefined = join(dir, "x");
+  const events = recordFsyncs(t, () => failing);
+  try {
+    assert.throws(() => makeDirectoryDurable(leaf, dir), /fsync failed/);
+    failing = undefined;
+    events.length = 0;
+    makeDirectoryDurable(leaf, dir);
+    assert.ok(events.includes(join(dir, "x")), "the failed directory is synced on retry");
+  } finally {
+    restore(t);
+  }
+});
+
+test("makeDirectoryDurable heals an existing directory chain left unsynced by an earlier process", (t) => {
+  if (!posix) return t.skip("directories are not synced on Windows");
+  const leaf = join(dir, "p", "q");
+  mkdirSync(leaf, { recursive: true });
+  const events = recordFsyncs(t);
+  try {
+    makeDirectoryDurable(leaf, dir);
+    assert.ok(events.includes(dir) && events.includes(join(dir, "p")), events.join(","));
+  } finally {
+    restore(t);
   }
 });
