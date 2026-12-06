@@ -2,6 +2,8 @@
 import assert, { deepEqual, equal, throws } from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import {
+  chmodSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -24,6 +26,8 @@ import {
   ProcessLockOccupiedError,
   ProcessLockUnverifiableError,
   readLiveProcessLock,
+  readManagerLockStatus,
+  readOptionalProcessLockStatus,
   readProcessLockStatus,
 } from "./lock.ts";
 
@@ -497,13 +501,33 @@ test("stale recovery rejects malformed evidence without touching it", () => {
   }
 });
 
-test("empty lock directories fail closed", () => {
+test("an empty lock directory is a retired generation and is recovered", () => {
   const path = temporaryPath();
   try {
     mkdirSync(path, 0o700);
-    throws(() => claimProcessLock(path), /Unable to verify/);
+    equal(readOptionalProcessLockStatus(path), undefined);
+    throws(() => readProcessLockStatus(path), /Unable to verify/);
+    const release = claimProcessLock(path);
+    assertOccupied(path);
+    release();
   } finally {
-    rmSync(path, { recursive: true, force: true });
+    rmSync(dirname(path), { recursive: true, force: true });
+  }
+});
+
+test("an empty lock directory with unsafe mode fails closed for integrity-verified locks", (t) => {
+  if (!process.getuid) return t.skip("POSIX ownership and mode checks only");
+  const path = temporaryPath();
+  try {
+    mkdirSync(path, 0o700);
+    chmodSync(path, 0o777);
+    throws(() => acquireProcessLock(path, { verifyIntegrity: true }), /Unable to verify/);
+    throws(() => readManagerLockStatus(path), /Unable to verify/);
+    lstatSync(path);
+    chmodSync(path, 0o700);
+    acquireProcessLock(path, { verifyIntegrity: true }).release();
+  } finally {
+    rmSync(dirname(path), { recursive: true, force: true });
   }
 });
 
@@ -643,72 +667,326 @@ test("assignment locks for different mailboxes are independent", () => {
   }
 });
 
-test("stale recovery restores a live claim published between the re-verify and the quarantine rename", (t) => {
+for (const [stage, afterListing] of [
+  ["before listing", false],
+  ["after listing", true],
+] as const) {
+  test(`stale recovery treats owner retirement ${stage} observation as contention`, (t) => {
+    const path = temporaryPath();
+    const id = randomUUID();
+    const originalReaddir = fs.readdirSync;
+    let listings = 0;
+    t.mock.method(fs, "readdirSync", (...args: Parameters<typeof fs.readdirSync>) => {
+      if (args[0] !== path || ++listings !== 2) return originalReaddir(...args);
+      if (!afterListing) rmSync(path, { recursive: true, force: true });
+      const entries = originalReaddir(...args);
+      if (afterListing) rmSync(path, { recursive: true, force: true });
+      return entries;
+    });
+    syncBuiltinESMExports();
+    try {
+      mkdirSync(path, 0o700);
+      writeFileSync(join(path, `2147483647-${id}`), JSON.stringify({ pid: 2147483647, id }));
+      throws(
+        () => claimProcessLock(path),
+        (error: unknown) => error instanceof ProcessLockOccupiedError,
+      );
+      equal(listings, afterListing ? 3 : 2);
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+      rmSync(dirname(path), { recursive: true, force: true });
+    }
+  });
+}
+
+test("a crash between retiring the stale owner and removing the directory strands nothing", () => {
   const path = temporaryPath();
   const id = randomUUID();
-  const originalRename = fs.renameSync;
-  let live: ReturnType<typeof acquireProcessLock> | undefined;
   try {
     mkdirSync(path, 0o700);
     writeFileSync(join(path, `2147483647-${id}`), JSON.stringify({ pid: 2147483647, id }));
-    t.mock.method(fs, "renameSync", (from: string, to: string) => {
-      if (from === path && to.endsWith(".stale") && !live) {
-        // A concurrent recovery finishes and publishes its live claim in the window.
-        rmSync(path, { recursive: true, force: true });
-        live = acquireProcessLock(path);
-      }
-      return originalRename(from, to);
-    });
+    throws(
+      () =>
+        claimProcessLock(path, {
+          afterStaleOwnerRetired: () => {
+            throw new Error("simulated crash");
+          },
+        }),
+      /simulated crash/,
+    );
+    deepEqual(readdirSync(path), []);
+    // Optional readers see no holder; only the claim-returning readers fail closed.
+    equal(readManagerLockStatus(path), undefined);
+    equal(readOptionalProcessLockStatus(path), undefined);
+    throws(() => readLiveProcessLock(path), /Unable to verify/);
+    claimProcessLock(path)();
+  } finally {
+    rmSync(dirname(path), { recursive: true, force: true });
+  }
+});
+
+test("stale recovery never retires a replacement generation", (t) => {
+  const path = temporaryPath();
+  const id = randomUUID();
+  const original = fs.unlinkSync;
+  let replacement: ReturnType<typeof acquireProcessLock> | undefined;
+  let competitorActed = false;
+  t.mock.method(fs, "unlinkSync", (...args: Parameters<typeof fs.unlinkSync>) => {
+    // A second recoverer verified the same stale claim and finishes first.
+    if (!competitorActed && String(args[0]) === join(path, `2147483647-${id}`)) {
+      competitorActed = true;
+      original(...args);
+      fs.rmdirSync(path);
+      replacement = acquireProcessLock(path);
+    }
+    return original(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    mkdirSync(path, 0o700);
+    writeFileSync(join(path, `2147483647-${id}`), JSON.stringify({ pid: 2147483647, id }));
+    throws(
+      () => claimProcessLock(path),
+      (error: unknown) => error instanceof ProcessLockOccupiedError,
+    );
+    equal(competitorActed, true);
+    deepEqual(readProcessLockStatus(path), { claim: replacement!.claim, live: true });
+    replacement!.release();
+  } finally {
+    t.mock.restoreAll();
     syncBuiltinESMExports();
+    rmSync(dirname(path), { recursive: true, force: true });
+  }
+});
+
+test("a second recoverer that verified the same stale claim cannot displace the first's live claim", (t) => {
+  const path = temporaryPath();
+  const id = randomUUID();
+  const stale = `2147483647-${id}`;
+  const originalRead = fs.readFileSync;
+  let first: ReturnType<typeof acquireProcessLock> | undefined;
+  let ran = false;
+  // The outer recoverer reads the stale claim, then the inner one recovers and publishes before the outer acts.
+  t.mock.method(fs, "readFileSync", (file: string, encoding: "utf8") => {
+    const content = originalRead(file, encoding);
+    if (!ran && file === join(path, stale)) {
+      ran = true;
+      first = acquireProcessLock(path);
+    }
+    return content;
+  });
+  syncBuiltinESMExports();
+  try {
+    mkdirSync(path, 0o700);
+    writeFileSync(join(path, stale), JSON.stringify({ pid: 2147483647, id }));
     throws(
       () => claimProcessLock(path),
       (error: unknown) => error instanceof ProcessLockOccupiedError,
     );
     t.mock.restoreAll();
     syncBuiltinESMExports();
-    deepEqual(readLiveProcessLock(path), live!.claim);
-    live!.release();
+    deepEqual(readProcessLockStatus(path), { claim: first!.claim, live: true });
+    first!.release();
     throws(() => readdirSync(path), { code: "ENOENT" });
   } finally {
     t.mock.restoreAll();
     syncBuiltinESMExports();
-    rmSync(path, { recursive: true, force: true });
+    rmSync(dirname(path), { recursive: true, force: true });
   }
 });
 
-test("failed restore of a displaced claim throws an error that names the quarantine path", (t) => {
+test("a competing acquisition at the tombstone yields exactly one lease", () => {
   const path = temporaryPath();
   const id = randomUUID();
-  const originalRename = fs.renameSync;
-  let quarantinePath: string | undefined;
-  let live: ReturnType<typeof acquireProcessLock> | undefined;
+  let competitor: ReturnType<typeof acquireProcessLock> | undefined;
   try {
     mkdirSync(path, 0o700);
     writeFileSync(join(path, `2147483647-${id}`), JSON.stringify({ pid: 2147483647, id }));
-    t.mock.method(fs, "renameSync", (from: string, to: string) => {
-      if (from === path && to.endsWith(".stale") && !live) {
-        quarantinePath = to;
-        // A live claim is published in the window, so the quarantined claim is not the stale one.
-        rmSync(path, { recursive: true, force: true });
-        live = acquireProcessLock(path);
-      }
-      if (from === quarantinePath && to === path) {
-        // A third process publishes a claim at the canonical name, so the restore hits ENOTEMPTY.
-        mkdirSync(path);
-        writeFileSync(join(path, "third"), "x");
-      }
-      return originalRename(from, to);
+    throws(
+      () =>
+        claimProcessLock(path, {
+          afterStaleOwnerRetired: () => {
+            competitor = acquireProcessLock(path);
+          },
+        }),
+      (error: unknown) => error instanceof ProcessLockOccupiedError,
+    );
+    deepEqual(readProcessLockStatus(path), { claim: competitor!.claim, live: true });
+    competitor!.release();
+  } finally {
+    rmSync(dirname(path), { recursive: true, force: true });
+  }
+});
+
+test("rmdir failures during recovery cleanup end as contention, other failures as recovery errors", (t) => {
+  const original = fs.rmdirSync;
+  for (const [code, occupied] of [
+    ["EPERM", true],
+    ["EBUSY", true],
+    ["ENOTEMPTY", true],
+    ["EIO", false],
+  ] as const) {
+    const path = temporaryPath();
+    const id = randomUUID();
+    t.mock.method(fs, "rmdirSync", (...args: Parameters<typeof fs.rmdirSync>) => {
+      if (String(args[0]) === path) throw Object.assign(new Error(code), { code });
+      return original(...args);
     });
     syncBuiltinESMExports();
-    throws(
-      () => claimProcessLock(path),
-      (error: unknown) =>
-        error instanceof ProcessLockOccupiedError &&
-        quarantinePath !== undefined &&
-        error.message.includes(`"${quarantinePath}"`) &&
-        error.message.includes("ENOTEMPTY"),
-    );
-    equal(quarantinePath !== undefined, true, "control: the displaced claim was quarantined");
+    try {
+      mkdirSync(path, 0o700);
+      writeFileSync(join(path, `2147483647-${id}`), JSON.stringify({ pid: 2147483647, id }));
+      // POSIX may publish over the empty directory; Windows cannot. Neither errors.
+      if (occupied) {
+        try {
+          claimProcessLock(path)();
+        } catch (error) {
+          if (!(error instanceof ProcessLockOccupiedError)) throw error;
+        }
+      } else throws(() => claimProcessLock(path), /Unable to recover/);
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+      rmSync(dirname(path), { recursive: true, force: true });
+    }
+  }
+});
+
+test("an unlink failure other than ENOENT while retiring the stale owner is a recovery error", (t) => {
+  const path = temporaryPath();
+  const id = randomUUID();
+  const original = fs.unlinkSync;
+  t.mock.method(fs, "unlinkSync", (...args: Parameters<typeof fs.unlinkSync>) => {
+    if (String(args[0]).startsWith(path)) throw Object.assign(new Error("EIO"), { code: "EIO" });
+    return original(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    mkdirSync(path, 0o700);
+    writeFileSync(join(path, `2147483647-${id}`), JSON.stringify({ pid: 2147483647, id }));
+    throws(() => claimProcessLock(path), /Unable to recover process lock/);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    rmSync(dirname(path), { recursive: true, force: true });
+  }
+});
+
+test("stale recovery never moves the canonical directory", (t) => {
+  const path = temporaryPath();
+  const id = randomUUID();
+  const original = fs.renameSync;
+  const moved: string[] = [];
+  t.mock.method(fs, "renameSync", (...args: Parameters<typeof fs.renameSync>) => {
+    if (String(args[0]) === path) moved.push(String(args[1]));
+    return original(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    mkdirSync(path, 0o700);
+    writeFileSync(join(path, `2147483647-${id}`), JSON.stringify({ pid: 2147483647, id }));
+    const lease = acquireProcessLock(path);
+    deepEqual(moved, [], "the stale claim was relocated instead of retired in place");
+    lease.release();
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    rmSync(dirname(path), { recursive: true, force: true });
+  }
+});
+
+test("no lock code path publishes an empty canonical directory", (t) => {
+  const path = temporaryPath();
+  const id = randomUUID();
+  const originalMkdir = fs.mkdirSync;
+  const originalRename = fs.renameSync;
+  t.mock.method(fs, "mkdirSync", (...args: Parameters<typeof fs.mkdirSync>) => {
+    if (String(args[0]) === path) throw new Error("canonical directory created empty");
+    return originalMkdir(...args);
+  });
+  t.mock.method(fs, "renameSync", (...args: Parameters<typeof fs.renameSync>) => {
+    if (String(args[1]) === path && fs.readdirSync(String(args[0])).length === 0)
+      throw new Error("empty directory renamed onto the canonical path");
+    return originalRename(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    claimProcessLock(path)();
+    originalMkdir(path, 0o700);
+    writeFileSync(join(path, `2147483647-${id}`), JSON.stringify({ pid: 2147483647, id }));
+    claimProcessLock(path)();
+    originalMkdir(path, 0o700);
+    claimProcessLock(path)();
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    rmSync(dirname(path), { recursive: true, force: true });
+  }
+});
+
+// Systematic interleaving: run competing acquisitions at every fs operation inside a stale
+// recovery (and, nested, inside the competitor's own recovery), so two or three actors have
+// verified the same stale claim. At most one may hold a lease, and nothing may be stranded.
+test("stale recovery interleaved with competing recoverers never yields two leases or a stranded lock", (t) => {
+  const names = ["readdirSync", "readFileSync", "renameSync", "unlinkSync", "rmdirSync"] as const;
+  const originals = Object.fromEntries(names.map((name) => [name, fs[name]])) as Record<
+    (typeof names)[number],
+    (...args: unknown[]) => unknown
+  >;
+  const path = temporaryPath();
+  const stale = `2147483647-${randomUUID()}`;
+  const actors: { count: number }[] = [];
+  let plan: number[] = [];
+  let leases: ReturnType<typeof acquireProcessLock>[] = [];
+  let opsOfFirstActor = 0;
+  const setup = () => {
+    rmSync(path, { recursive: true, force: true });
+    mkdirSync(path, 0o700);
+    writeFileSync(join(path, stale), JSON.stringify({ pid: 2147483647, id: stale.slice(11) }));
+  };
+  const actor = () => {
+    actors.push({ count: 0 });
+    try {
+      leases.push(acquireProcessLock(path));
+    } catch (error) {
+      if (!(error instanceof ProcessLockOccupiedError)) throw error;
+    } finally {
+      actors.pop();
+    }
+  };
+  for (const name of names)
+    t.mock.method(fs, name, (...args: unknown[]) => {
+      const depth = actors.length - 1;
+      if (depth >= 0 && String(args[0]).startsWith(dirname(path))) {
+        const self = actors[depth]!;
+        if (depth === 0) opsOfFirstActor = Math.max(opsOfFirstActor, self.count + 1);
+        if (self.count++ === plan[depth]) actor();
+      }
+      return originals[name]!(...args);
+    });
+  syncBuiltinESMExports();
+  try {
+    const run = (next: number[]) => {
+      plan = next;
+      leases = [];
+      setup();
+      actor();
+      equal(leases.length <= 1, true, `two leases for plan ${JSON.stringify(next)}`);
+      for (const lease of leases.splice(0)) lease.release();
+      // Nothing may be stranded: after every lease is released a fresh claim succeeds.
+      claimProcessLock(path)();
+    };
+    run([]);
+    const total = opsOfFirstActor;
+    equal(total > 5, true, "fs operations of a recovery were not observed");
+    for (let k = 0; k < total; k++) {
+      run([k]);
+      for (let j = 0; j < total; j++) {
+        run([k, j]);
+        for (let l = 0; l < total; l++) run([k, j, l]);
+      }
+    }
   } finally {
     t.mock.restoreAll();
     syncBuiltinESMExports();
