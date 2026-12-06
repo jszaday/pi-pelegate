@@ -5,7 +5,6 @@ import {
   chmodSync,
   existsSync,
   lstatSync,
-  mkdirSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -15,7 +14,7 @@ import {
   watch,
   type FSWatcher,
 } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import type { TSchema } from "typebox";
 import { Value } from "typebox/value";
 import type { AnyKindDef } from "../kinds/contract.ts";
@@ -41,7 +40,7 @@ import type {
 } from "../ports/store.ts";
 import type { Settings } from "../settings/schema.ts";
 import {
-  fsyncDirectory,
+  makeDirectoryDurable,
   PRIVATE_DIR_MODE,
   realpathAllowingMissing,
   sweepStaleTemporaryFiles,
@@ -208,6 +207,16 @@ export class FileMailboxStore implements MailboxStore {
     return join(parent, basename(path));
   }
 
+  /**
+   * Creates a managed directory and persists its creation back to the parent of its root, so a
+   * mailbox that was acknowledged survives a crash. Every managed path sits under one of the roots.
+   */
+  #ensureDirectory(path: string): void {
+    const root = path.startsWith(`${this.#peersRoot}${sep}`) ? this.#peersRoot : this.#mailboxRoot;
+    makeDirectoryDurable(path, dirname(root), PRIVATE_DIR_MODE);
+    chmodSync(path, PRIVATE_DIR_MODE);
+  }
+
   /** Refuses a mailbox that is a symlink: removing through it would act on its target. */
   #assertNotLink(path: string): void {
     try {
@@ -226,7 +235,7 @@ export class FileMailboxStore implements MailboxStore {
 
   claim(mailbox: MailboxId): Release {
     const path = this.#assertManaged(mailbox);
-    ensureDirectory(path);
+    this.#ensureDirectory(path);
     try {
       return claimProcessLock(join(path, CLAIM_FILE), {
         name: "mailbox startup claim",
@@ -246,7 +255,7 @@ export class FileMailboxStore implements MailboxStore {
 
   reset(mailbox: MailboxId): void {
     const path = this.#assertManaged(mailbox);
-    ensureDirectory(path);
+    this.#ensureDirectory(path);
     for (const name of [STATE_FILE, STARTUP_FILE, BOOTSTRAP_FILE, ...SIDES.map(processedFile)])
       unlinkIfPresent(join(path, name));
     for (const directory of this.#directories) {
@@ -357,7 +366,7 @@ export class FileMailboxStore implements MailboxStore {
         "RECORD_TOO_LARGE",
         `${file} would be ${byteLength(text)} bytes, over the ${limitKey} limit of ${limit}; shrink the content or raise ${limitKey}`,
       );
-    ensureDirectory(path);
+    this.#ensureDirectory(path);
     writeFileAtomically(file, text);
   }
 
@@ -402,7 +411,7 @@ export class FileMailboxStore implements MailboxStore {
         );
     }
     const directory = join(path, def.storage.directory);
-    ensureDirectory(directory);
+    this.#ensureDirectory(directory);
     const id = (record as { id: string }).id;
     return this.#withSequenceLock(directory, () => {
       let highest = this.#readCounter(directory);
@@ -423,7 +432,6 @@ export class FileMailboxStore implements MailboxStore {
       // The counter is written first: a crash between the two skips a number, never reuses one.
       writeFileAtomically(join(directory, SEQ_FILE), String(seq));
       writeFileAtomically(join(directory, name), text);
-      fsyncDirectory(directory);
       return { seq, record };
     });
   }
@@ -481,7 +489,7 @@ export class FileMailboxStore implements MailboxStore {
     const directory = join(mailboxPath, REJECTED_DIR);
     let target = join(directory, basename(file));
     try {
-      ensureDirectory(directory);
+      this.#ensureDirectory(directory);
       if (existsSync(target)) target = `${target}.${randomUUID()}`;
       renameSync(file, target);
     } catch (error) {
@@ -587,7 +595,7 @@ export class FileMailboxStore implements MailboxStore {
 
   markProcessed(mailbox: MailboxId, side: RecipientSide, id: string): void {
     const path = this.#assertManaged(mailbox);
-    ensureDirectory(path);
+    this.#ensureDirectory(path);
     this.#withSequenceLock(path, () => {
       const ids = this.#readProcessed(mailbox, side);
       if (ids.includes(id)) return;
@@ -867,11 +875,6 @@ export class FileMailboxStore implements MailboxStore {
 }
 
 // -- helpers ---------------------------------------------------------------------------------
-
-function ensureDirectory(path: string): void {
-  mkdirSync(path, { recursive: true, mode: PRIVATE_DIR_MODE });
-  chmodSync(path, PRIVATE_DIR_MODE);
-}
 
 function listNames(directory: string): string[] {
   try {

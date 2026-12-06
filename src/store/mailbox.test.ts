@@ -17,6 +17,8 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
@@ -1167,4 +1169,85 @@ test("files written atomically leave no temp files behind", () => {
     [],
   );
   assert.match(readFileSync(join(box(), "state.json"), "utf8"), /"lifecycle":"running"/);
+});
+
+// -- durability ----------------------------------------------------------------------------
+
+/** Records the path of every fsynced descriptor; `fail` names a path whose fsync throws. */
+function recordFsyncs(t: import("node:test").TestContext, fail?: () => string | undefined) {
+  const fdPaths = new Map<number, string>();
+  const synced: string[] = [];
+  const originalOpen = fs.openSync;
+  t.mock.method(fs, "openSync", (...args: Parameters<typeof fs.openSync>) => {
+    const fd = originalOpen(...args);
+    fdPaths.set(fd, String(args[0]));
+    return fd;
+  });
+  const originalFsync = fs.fsyncSync;
+  t.mock.method(fs, "fsyncSync", (fd: number) => {
+    const target = fdPaths.get(fd) ?? "";
+    synced.push(target);
+    if (target === fail?.()) throw new Error(`fsync failed for ${target}`);
+    originalFsync(fd);
+  });
+  syncBuiltinESMExports();
+  return synced;
+}
+const restoreFs = (t: import("node:test").TestContext) => {
+  t.mock.restoreAll();
+  syncBuiltinESMExports();
+};
+const posix = process.platform !== "win32";
+
+test("state writes sync the mailbox directory after the rename, not only appended records", (t) => {
+  if (!posix) return t.skip("directories are not synced on Windows");
+  ws.store.claim(box())();
+  const synced = recordFsyncs(t);
+  try {
+    ws.store.writeState(box(), agentState());
+  } finally {
+    restoreFs(t);
+  }
+  assert.equal(synced.at(-1), box());
+});
+
+test("a first claim persists the whole new mailbox directory chain before any record", (t) => {
+  if (!posix) return t.skip("directories are not synced on Windows");
+  const synced = recordFsyncs(t);
+  try {
+    ws.store.claim(box())();
+    ws.store.writeState(box(), agentState());
+  } finally {
+    restoreFs(t);
+  }
+  // mailboxes/<box> was created under the workspace dir: its entry and the root's entry are synced.
+  for (const directory of [ws.mailboxRoot, ws.dir])
+    assert.ok(synced.includes(directory), `startup must sync ${directory}: ${synced.join(",")}`);
+  assert.ok(synced.indexOf(ws.dir) < synced.findIndex((path) => path.endsWith(".tmp")));
+});
+
+test("a failed parent sync is retried although the directories now exist", (t) => {
+  if (!posix) return t.skip("directories are not synced on Windows");
+  let failing: string | undefined = ws.mailboxRoot;
+  const synced = recordFsyncs(t, () => failing);
+  try {
+    assert.throws(() => ws.store.claim(box()), /fsync failed/);
+    failing = undefined;
+    synced.length = 0;
+    ws.store.claim(box())();
+    assert.ok(synced.includes(ws.mailboxRoot), "the parent that failed is synced on retry");
+  } finally {
+    restoreFs(t);
+  }
+});
+
+test("peer inbox creation is persisted back to the peers root's parent", (t) => {
+  if (!posix) return t.skip("directories are not synced on Windows");
+  const synced = recordFsyncs(t);
+  try {
+    ws.store.claim(ws.store.peerInbox("sess-1"))();
+  } finally {
+    restoreFs(t);
+  }
+  for (const directory of [ws.peersRoot, ws.dir]) assert.ok(synced.includes(directory), directory);
 });

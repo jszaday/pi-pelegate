@@ -7,6 +7,7 @@ import {
   fstatSync,
   fsyncSync,
   lstatSync,
+  mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -28,7 +29,11 @@ export function isIncidentalMetadata(entry: Dirent): boolean {
   return entry.isFile() && INCIDENTAL_METADATA.has(entry.name.toLowerCase());
 }
 
-/** Write `content` to a sibling temp file, fsync it, then rename over `path`; the temp file never outlives the call. */
+/**
+ * Write `content` to a sibling temp file, fsync it, rename over `path`, then fsync the directory so the rename
+ * survives a crash. The temp file never outlives the call; a directory sync failure after the rename leaves the
+ * complete file in place and throws, so a retry rewrites it.
+ */
 export function writeFileAtomically(path: string, content: string, mode = PRIVATE_FILE_MODE): void {
   const directory = dirname(path);
   const temporaryPath = join(directory, `.${basename(path)}.${randomUUID()}.tmp`);
@@ -43,6 +48,7 @@ export function writeFileAtomically(path: string, content: string, mode = PRIVAT
     descriptor = undefined;
     chmodSync(temporaryPath, mode);
     renameSync(temporaryPath, path);
+    fsyncDirectory(directory);
   } finally {
     if (descriptor !== undefined) closeSync(descriptor);
     try {
@@ -70,6 +76,30 @@ export function fsyncDirectory(directory: string): void {
       // Cleanup must not replace the persistence outcome.
     }
   }
+}
+
+/** Directories whose creation was synced successfully by this process, so steady-state writes skip the sync. */
+const durableDirectories = new Set<string>();
+
+/**
+ * Create `directory` and persist the entries of every directory that may have been created: each ancestor
+ * from the directory's parent up to `anchor` (default: the parent of the topmost directory this call created).
+ * Pass the anchor for a store's own root so a chain left unsynced by an earlier crash is healed too. A failed
+ * sync throws without recording the directory, so a retry syncs again even though the directories now exist.
+ */
+export function makeDirectoryDurable(
+  directory: string,
+  anchor?: string,
+  mode = PRIVATE_DIR_MODE,
+): void {
+  const created = mkdirSync(directory, { recursive: true, mode });
+  if (created === undefined && durableDirectories.has(directory)) return;
+  const stop = anchor ?? dirname(created ?? directory);
+  for (let current = dirname(directory); ; current = dirname(current)) {
+    fsyncDirectory(current);
+    if (current === stop || dirname(current) === current) break;
+  }
+  durableDirectories.add(directory);
 }
 
 /**

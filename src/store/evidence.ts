@@ -1,16 +1,8 @@
 // Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: evidence is a flat immutable snapshot store keyed by id (no project assignments or semantic evidence reservations), limits come from evidence.* settings, and `result:<label>#<n>` refs resolve through an injected source.
 
 import { createHash } from "node:crypto";
-import {
-  lstatSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  statSync,
-} from "node:fs";
-import { basename, join } from "node:path";
+import { lstatSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { UUID_PATTERN } from "../kinds/common.ts";
@@ -24,6 +16,7 @@ import type {
 } from "../ports/store.ts";
 import type { Settings } from "../settings/schema.ts";
 import {
+  makeDirectoryDurable,
   PRIVATE_DIR_MODE,
   readBoundedRegularFile,
   realpathAllowingMissing,
@@ -108,7 +101,7 @@ export class FileEvidenceStore implements EvidenceStore {
     assertText(bytes, source);
     const id = this.#o.ids.uuid();
     const directory = join(this.#root, id);
-    mkdirSync(directory, { recursive: true, mode: PRIVATE_DIR_MODE });
+    makeDirectoryDurable(directory, dirname(this.#root), PRIVATE_DIR_MODE);
     const item: EvidenceItem = {
       id,
       name,
