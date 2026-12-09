@@ -73,25 +73,50 @@ test("events arriving before a listener subscribes are kept for it", (t) => {
   assert.deepEqual(texts, ["early"]);
 });
 
-test("open() empties queues left by an earlier process", (t) => {
-  const { session, queues } = make(t);
+test("open() empties stale injections but keeps settles for delivery", (t) => {
+  const { session, queues, clock } = make(t);
   queues.injections.append({ text: "stale", mode: "prompt", at: 1 });
-  queues.settled.append({ sessionId: "old", stopHookActive: false, at: 1, finalText: "stale" });
+  queues.settled.append({ sessionId: "old", stopHookActive: false, at: 1, finalText: "gap" });
   session.open();
   assert.equal(queues.injections.list().length, 0);
+  assert.equal(queues.settled.list().length, 1, "a Stop written while the server was down stays");
+  const texts: (string | undefined)[] = [];
+  session.onSettled((info) => texts.push(info.finalText));
+  clock.advance(250);
+  assert.deepEqual(texts, ["gap"]);
   assert.equal(queues.settled.list().length, 0);
 });
 
-test("a throwing listener is logged and the event is still consumed", (t) => {
+test("a throwing listener keeps the event for a retry, which delivers it once it works", (t) => {
+  const { session, queues, clock, logger } = make(t);
+  session.open();
+  let fail = true;
+  const texts: (string | undefined)[] = [];
+  session.onSettled((info) => {
+    if (fail) throw new Error("boom");
+    texts.push(info.finalText);
+  });
+  queues.settled.append({ sessionId: "sid", stopHookActive: false, at: 1, finalText: "r" });
+  clock.advance(250);
+  assert.ok(logger.lines.some((l) => /listener threw/.test(l.message)));
+  assert.equal(queues.settled.list().length, 1, "not lost");
+  assert.equal(session.isIdle(), true);
+  fail = false;
+  clock.advance(250);
+  assert.deepEqual(texts, ["r"]);
+  assert.equal(queues.settled.list().length, 0);
+});
+
+test("a listener that always throws is dropped after the attempt cap, with an error", (t) => {
   const { session, queues, clock, logger } = make(t);
   session.open();
   session.onSettled(() => {
     throw new Error("boom");
   });
   queues.settled.append({ sessionId: "sid", stopHookActive: false, at: 1, finalText: "r" });
-  clock.advance(250);
-  assert.ok(logger.lines.some((l) => /listener threw/.test(l.message)));
+  for (let i = 0; i < 10; i++) clock.advance(250);
   assert.equal(queues.settled.list().length, 0);
+  assert.ok(logger.lines.some((l) => /dropping a settle event/.test(l.message)));
 });
 
 test("unknowns are reported as unknown, and the session id is the one launched", (t) => {

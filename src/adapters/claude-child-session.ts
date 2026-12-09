@@ -12,8 +12,15 @@
 // - Each event in the settled queue is one `onSettled`: `aborted` is always false because Claude
 //   Code's Stop hook does not run on a user interrupt (TODO(claude-child-abort)). The event is
 //   removed after the listeners ran and remembered by name, so a failed removal is not replayed.
-// - `open()` empties both queues: entries left by an earlier process are not this run's, and the
-//   runtime re-injects every unprocessed record itself.
+// - A settle listener that throws leaves its event in the queue and is retried by the next poll, up
+//   to MAX_SETTLE_ATTEMPTS, after which the event is dropped with an error (a deterministic failure
+//   must not loop forever). Delivery is at-least-once.
+// - `open()` empties the injection queue (entries left by an earlier process are not this run's: the
+//   runtime re-injects every unprocessed record itself) but NOT the settled queue. If Claude Code
+//   restarts the MCP server mid-session, a Stop hook may have written a settle in the gap; that turn
+//   really ended, so it is delivered. An event the previous process already processed was removed
+//   then; a leftover whose removal failed is the one residual replay, and the runtime ignores a
+//   settle when no request is active.
 // - What Claude Code does not tell the MCP server is reported as unknown: no session file, usage,
 //   context usage or model, so none is published and the owner's model check cannot run.
 
@@ -31,6 +38,8 @@ import type { ClaudeQueues } from "./claude-queue.ts";
 
 /** How often the settled queue is read. */
 const SETTLED_POLL_MS = 250; // pelegate-protocol: settle latency bound, not a setting
+/** How many polls a throwing settle listener may fail on one event before it is dropped. */
+const MAX_SETTLE_ATTEMPTS = 5; // pelegate-protocol: bounds retries of a deterministic listener failure
 
 export interface ClaudeChildSessionOptions {
   /** The Claude Code session id this child was launched with (`--session-id`). */
@@ -44,6 +53,7 @@ export class ClaudeChildSession implements ChildSession {
   readonly #o: ClaudeChildSessionOptions;
   readonly #listeners = new Set<(info: SettledInfo) => void>();
   readonly #seen = new Set<string>();
+  readonly #attempts = new Map<string, number>();
   #idle = true;
   #timer: TimerHandle | undefined;
 
@@ -51,11 +61,10 @@ export class ClaudeChildSession implements ChildSession {
     this.#o = options;
   }
 
-  /** Takes the queues over (empties them) and starts reading settle events. Idempotent. */
+  /** Takes the queues over (empties the injections, keeps the settles) and starts reading. Idempotent. */
   open(): void {
     if (this.#timer) return;
     this.#o.queues.injections.clear();
-    this.#o.queues.settled.clear();
     this.#timer = this.#o.clock.setInterval(() => this.poll(), SETTLED_POLL_MS);
   }
 
@@ -72,21 +81,38 @@ export class ClaudeChildSession implements ChildSession {
     try {
       for (const { name, value } of this.#o.queues.settled.list()) {
         if (!this.#seen.has(name)) {
-          this.#seen.add(name);
-          this.#idle = true;
           const info: SettledInfo = {
             aborted: false,
             ...(value.finalText !== undefined ? { finalText: value.finalText } : {}),
           };
+          this.#idle = true;
+          let threw = false;
           for (const listener of this.#listeners) {
             try {
               listener(info);
             } catch (error) {
+              threw = true;
               this.#o.logger.error("claude-child-session: a settle listener threw", {
+                name,
                 error: error instanceof Error ? error.message : String(error),
               });
             }
           }
+          const attempts = (this.#attempts.get(name) ?? 0) + 1;
+          if (threw && attempts < MAX_SETTLE_ATTEMPTS) {
+            this.#attempts.set(name, attempts); // keep the entry: the next poll retries it
+            continue;
+          }
+          if (threw)
+            this.#o.logger.error(
+              "claude-child-session: dropping a settle event its listener rejected",
+              {
+                name,
+                attempts,
+              },
+            );
+          this.#attempts.delete(name);
+          this.#seen.add(name);
         }
         try {
           this.#o.queues.settled.remove(name);
