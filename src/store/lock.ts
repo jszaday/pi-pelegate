@@ -250,7 +250,7 @@ function observeLockOwner(
 }
 
 function processExists(pid: number): boolean {
-  // TODO(lock-pid-namespace): liveness is kill(pid, 0) plus boot id and start ticks, so a lock
+  // TODO(#40): liveness is kill(pid, 0) plus boot id and start ticks, so a lock
   // held by a process in another PID namespace (containers sharing a locks directory) looks dead
   // and can be recovered as stale while its holder is alive. Current behavior: same-namespace only.
   try {

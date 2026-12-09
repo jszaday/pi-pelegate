@@ -28,7 +28,7 @@
 // - Delivered text goes through the shared sender envelope as `peer:<name>` (amendment R14), with
 //   the not-user-approval notice. The name is the sender's own claim, carried in the record; the
 //   inbox is private to this user, so it is not cross-checked against hc labels.
-//   TODO(peer-sender-verify): P3. Verify `fromSessionId` against the sender terminal's
+//   TODO(#47): P3. Verify `fromSessionId` against the sender terminal's
 //   `pelegate.peer` label before delivery if peers ever span users or machines.
 // - A record addressed to another session (`toSessionId`) is not delivered; it is marked
 //   processed and logged, so it cannot block the inbox.

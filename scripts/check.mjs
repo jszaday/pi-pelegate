@@ -1,4 +1,4 @@
-// Runs the architecture checks against src/ and the TODO-tag parity check against the repository;
+// Runs the architecture checks against src/ and the deferred-work tag check (issue-numbered tags, no TODO.md) against the repository;
 // exits 1 on any finding.
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";

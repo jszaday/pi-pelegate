@@ -6,7 +6,7 @@
 
 - [ ] This is one logical change, and each commit builds and passes the checks on its own.
 - [ ] No drive-by changes: no unrelated cleanup, reformatting or tool churn.
-- [ ] Docs and `TODO.md` are updated in the same change (or nothing documented changed).
+- [ ] Docs are updated in the same change (or nothing documented changed). Deferred work is a linked issue, tagged `TODO(#<issue>)` in code.
 - [ ] No new runtime dependency or build step (or it was agreed in an issue, linked above).
 
 ## Checks

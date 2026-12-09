@@ -6,6 +6,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Changed
 
+- Deferred work is tracked as labelled GitHub issues instead of `TODO.md`, which is removed. Code sites are tagged `TODO(#<issue>)`, and `npm run check` rejects any other `TODO(...)` form and a leftover `TODO.md`.
 - **Breaking:** the bundled agent definitions are reduced to a single neutral `generalist`, a placeholder to disable or replace. It no longer sets `noExtensions`, tools or a prompt with workflow rules, so a child started from it keeps the user's extensions, skills and context files.
 
 ### Removed

@@ -215,7 +215,7 @@ export class OwnerWatcher implements Lifecycle {
     }
   }
 
-  // TODO(owner-poison-report-crash): the quarantine report is best effort; a crash after the move into rejected/ leaves it unreported.
+  // TODO(#53): the quarantine report is best effort; a crash after the move into rejected/ leaves it unreported.
   #drainMailbox(run: Run, mailbox: MailboxId): void {
     const { store, identity } = this.#deps;
     // Our owner is stopping us and our subtree (the stop fence): hold our children's records, so

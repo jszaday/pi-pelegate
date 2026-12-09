@@ -21,7 +21,7 @@
 // - Retention GC runs only in a top-level owner: the store's collect is data-root wide, and one
 //   sweeper per tree is enough.
 // - The default logger drops debug/info/warn and shows errors as a pi alert (re-entry guarded,
-//   since the notifier logs when it has no context). TODO(root-logging): P3. No persistent log;
+//   since the notifier logs when it has no context). TODO(#49): P3. No persistent log;
 //   warnings are not visible anywhere. Current behavior: only errors reach the user.
 
 import { createHash } from "node:crypto";
@@ -349,7 +349,7 @@ export function peersForChildren(): PeerService {
   return { start: async () => undefined, stop: async () => undefined, list: out, message: out };
 }
 
-// TODO(delivery-lock-gc): P3. A crashed holder's `delivery-<sha>` lock directory stays when its mailbox is collected before the next claim (bounded by crashes). Act when locks/ growth is observed, or when a locks sweep is added for assignment locks too.
+// TODO(#44): P3. A crashed holder's `delivery-<sha>` lock directory stays when its mailbox is collected before the next claim (bounded by crashes). Act when locks/ growth is observed, or when a locks sweep is added for assignment locks too.
 export function deliveryLockPath(locksDir: string, mailbox: string): string {
   return join(locksDir, `delivery-${createHash("sha256").update(mailbox).digest("hex")}`);
 }
@@ -548,7 +548,7 @@ export interface SessionBase {
  * context until the next event, and every alert raised while the session starts (settings issues,
  * an unreachable hc, a refused child contract, tool collisions) would be lost. Each session takes
  * the attached notifier; a later session on the same runtime gets a fresh one.
- * TODO(session-restart-context): P3. That fresh notifier (and the child's fresh ChildSession) has
+ * TODO(#50): P3. That fresh notifier (and the child's fresh ChildSession) has
  * no pi context until the next pi event; alerts until then go to the logger.
  */
 export class NotifierSlot {

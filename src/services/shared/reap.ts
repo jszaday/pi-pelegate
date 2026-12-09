@@ -142,7 +142,7 @@ export function walkSubtree(world: ScopeWorld, roots: readonly ReapTarget[]): Re
  * Sets the stop fence on each target's mailbox state (same run only). The state is otherwise
  * written by the child; re-reading it immediately before the write keeps the overlap to one
  * synchronous step.
- * TODO(stop-fence-race) P3: a child write between this read and write is lost; closing it needs
+ * TODO(#43) P3: a child write between this read and write is lost; closing it needs
  * a compare-and-swap or a lock in the MailboxStore port.
  */
 export function fence(deps: ReapDeps, targets: readonly ReapTarget[]): void {

@@ -182,30 +182,38 @@ function todoRepo(t: { after(fn: () => void): void }, files: Record<string, stri
   return root;
 }
 
-test("todos: the real repository's tags and TODO.md entries match", () => {
+test("todos: the real repository has only issue-numbered tags and no ledger file", () => {
   assert.deepEqual(checkTodos(join(here, "..")), []);
 });
 
-test("todos: a tag with no entry, an entry with no tag and a duplicate entry are flagged", (t) => {
+test("todos: issue-numbered tags pass", (t) => {
   const root = todoRepo(t, {
-    "TODO.md": [
-      "# TODO",
-      "## P2: ssh and cross-machine peers", // untagged: exempt
-      "## P3: `kept`",
-      "## P3: `stale`",
-      "## P3: `twice`",
-      "## P3: `twice`",
-      "",
-    ].join("\n"),
-    "src/a.ts": `// ${MARK}(kept) P3: fine\n// ${MARK}(missing) P3: no entry\n`,
-    "scripts/b.mjs": `// ${MARK}(twice)\n`,
-    "test/c.test.ts": `test.todo("${MARK}(kept)");\n`,
+    "src/a.ts": `// ${MARK}(#12) P3: fine\n`,
+    "scripts/b.mjs": `// ${MARK}(#7)\n`,
+    "test/c.test.ts": `test.todo("${MARK}(#345)");\n`,
+  });
+  assert.deepEqual(checkTodos(root), []);
+});
+
+test("todos: word tags, empty and non-numeric references are flagged", (t) => {
+  const root = todoRepo(t, {
+    "src/a.ts": `// ${MARK}(#12) fine\n// ${MARK}(some-tag) P3: word tag\n`,
+    "scripts/b.mjs": `// ${MARK}() empty\n// ${MARK}(#abc) not a number\n// ${MARK}(#12x) trailing text\n`,
+    "test/c.test.ts": `test.todo("${MARK}(12)");\n`,
   });
   const findings = checkTodos(root);
   const text = messages(findings);
-  assert.equal(findings.length, 3, text);
-  assert.match(text, /\(missing\) has no TODO\.md entry: add/);
-  assert.match(text, /entry `stale` has no .* remove the entry/);
-  assert.match(text, /2 entries for `twice`: merge/);
+  assert.equal(findings.length, 5, text);
+  assert.match(text, /\(some-tag\) is not a tracked tag: file a GitHub issue/);
   assert.match(formatFinding(findings[0]!, root), /^src\/a\.ts:2:\d+: /);
+});
+
+test("todos: a leftover ledger file is flagged", (t) => {
+  const root = todoRepo(t, {
+    [`${MARK}.md`]: "# ledger\n",
+    "src/a.ts": "export {};\n",
+  });
+  const findings = checkTodos(root);
+  assert.equal(findings.length, 1, messages(findings));
+  assert.match(messages(findings), /\.md is retired: file each deferred item as a GitHub issue/);
 });

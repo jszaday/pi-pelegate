@@ -598,7 +598,7 @@ export class RecoveryService implements Recovery {
   /**
    * The child's `parent` terminal is alive and is not this session's own: another pi process owns it.
    *
-   * TODO(orphan-owner-proof) P3: an owner running outside hc has no terminal, so its children have
+   * TODO(#26) P3: an owner running outside hc has no terminal, so its children have
    * no `parent`; they are treated as orphaned (owner dead) once orphanTtlMs passes, although the
    * owner may be alive. Settling the same agent from two processes is also not atomic. Current
    * behavior: parent liveness is the only proof of a living owner; a session-activity proof is
@@ -618,6 +618,6 @@ function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-// TODO(claim-break-port) P3 (FM-21): a startup claim held by a dead process is broken by the store's
+// TODO(#27) P3 (FM-21): a startup claim held by a dead process is broken by the store's
 // own process check; breaking one whose terminal hc reports finished while the holder pid lives
 // needs a MailboxStore method (not in the frozen port).
