@@ -281,13 +281,12 @@ test("a corrupt newly observed owner during acquisition stays unverifiable", (t)
   const firstPath = join(path, readdirSync(path)[0]!);
   const originalRead = fs.readFileSync;
   let swapped = false;
-  let second: ReturnType<typeof acquireProcessLock> | undefined;
   let secondPath: string | undefined;
   t.mock.method(fs, "readFileSync", (file: string, encoding: "utf8") => {
     if (file === firstPath && !swapped) {
       swapped = true;
       first.release();
-      second = acquireProcessLock(path);
+      acquireProcessLock(path);
       secondPath = join(path, readdirSync(path)[0]!);
       writeFileSync(secondPath, "not json");
     }
