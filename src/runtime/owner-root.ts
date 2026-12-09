@@ -78,6 +78,7 @@ import { messagePeer } from "../tools/message-peer.ts";
 import { COMMON_TOOLS } from "../tools/common-registry.ts";
 import { TOOLS } from "../tools/registry.ts";
 import { createOwnerStatusWidget, type StatusWidgetController } from "../ui/index.ts";
+import { createProcessSignaler } from "../adapters/process-signal.ts";
 import { registerAll as registerCommands } from "../adapters/pi-commands.ts";
 import { createPiDefinitionSource } from "../adapters/pi-definition-source.ts";
 import { PiNotifier } from "../adapters/pi-notifier.ts";
@@ -422,6 +423,7 @@ export class OwnerSide {
       settings: () => common.settings,
     });
     const notifier = this.coalescer;
+    const signalProcess = createProcessSignaler();
     this.delegation = new Delegation({
       ...common,
       hc,
@@ -433,9 +435,7 @@ export class OwnerSide {
       ...(deps.host.realpath
         ? { realpath: (path: string, signal?: AbortSignal) => deps.host.realpath!(path, signal) }
         : {}),
-      signalProcess: (pid, signal) => {
-        process.kill(pid, signal);
-      },
+      signalProcess,
       ownerEnv: deps.env,
       extensionPath: deps.extensionPath,
       asLeaf,
@@ -461,6 +461,7 @@ export class OwnerSide {
     });
     this.recovery = new RecoveryService({
       ...common,
+      signalProcess,
       hc,
       store,
       evidence,

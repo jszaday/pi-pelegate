@@ -46,7 +46,7 @@ import type {
   StartupEcho,
   StartupOutcome,
 } from "../ports/records.ts";
-import type { Env } from "../ports/runtime.ts";
+import type { Env, SignalProcess } from "../ports/runtime.ts";
 import type {
   DelegateRequest,
   DelegateResult,
@@ -85,6 +85,7 @@ import { traced } from "./shared/trace.ts";
 import { isFenced } from "./shared/stop-fence.ts";
 import {
   readScopeWorld,
+  reapDepsOf,
   reapSubtree,
   targetOf,
   walkSubtree,
@@ -126,10 +127,10 @@ export interface DelegationDeps extends CommonDeps {
    */
   realpath?(path: string, signal?: AbortSignal): Promise<string | undefined>;
   /**
-   * Signals a local process (`process.kill`), so stop and close can let a child holding running
-   * background tasks exit gracefully. Absent: such a child is killed through hc as before.
+   * Signals a child's process after proving the pid is its pi, so stop and close can let it shut
+   * down gracefully (and its pi-bg tasks with it). Absent: the child is killed through hc.
    */
-  signalProcess?(pid: number, signal: "SIGTERM"): void;
+  signalProcess?: SignalProcess;
 }
 
 interface LaunchTarget {
@@ -1413,16 +1414,7 @@ export class Delegation implements DelegationService {
   }
 
   #reapDeps(): ReapDeps {
-    const { hc, store, clock, logger, settings, identity, signalProcess } = this.#d;
-    return {
-      hc,
-      store,
-      clock,
-      logger,
-      settings,
-      scopeId: identity.scopeId,
-      ...(signalProcess ? { signalProcess } : {}),
-    };
+    return reapDepsOf(this.#d, this.#d.identity.scopeId);
   }
 
   /**

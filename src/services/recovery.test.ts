@@ -15,6 +15,7 @@ function setup(
   t: test.TestContext,
   patch?: Patch,
   worldOptions: Parameters<typeof serviceWorld>[0] = {},
+  extra: Partial<ConstructorParameters<typeof RecoveryService>[0]> = {},
 ) {
   const w = serviceWorld({ settings: settingsWith(patch), ...worldOptions });
   t.after(w.cleanup);
@@ -32,6 +33,7 @@ function setup(
         refreshed.push(w.clock.now());
       },
     },
+    ...extra,
   });
   return { w, sessions, recovery, refreshed };
 }
@@ -670,4 +672,80 @@ test("owner start finishes a stop a restart cut short: fenced live agents are re
   assert.match(alerts[0]!.text, /2 agents .*: worker, kid/);
   await drive(w, () => recovery.recover());
   assert.equal(w.notifier.alerts.filter((a) => /finished stopping/.test(a.text)).length, 1);
+});
+
+// -- graceful stop of live agents in the sweeps (issue #5) -------------------------------------
+
+test("gc: an orphan is drained with the same signaller, so it is not killed through hc", async (t) => {
+  const { w, recovery, signals } = (() => {
+    const signals = {
+      sent: [] as number[],
+      terminals: [] as Array<{ pid?: number | null; address: string }>,
+    };
+    const s = setup(
+      t,
+      undefined,
+      {},
+      {
+        signalProcess: (pid) => {
+          signals.sent.push(pid);
+          const term = signals.terminals.find((x) => x.pid === pid);
+          if (term) s.w.clock.setTimeout(() => s.w.hc.exit(term.address), 3000);
+          return { sent: true };
+        },
+      },
+    );
+    return { ...s, signals };
+  })();
+  const o = await orphan(w);
+  w.hc.setProgram(o.term!.address, "stuck");
+  signals.terminals.push(o.term!);
+  w.clock.advance(w.settings.delegation.orphanTtlMs + 1);
+  const report = await drive(w, () => recovery.collectGarbage());
+  assert.deepEqual(report.reclaimedOrphans, ["orphan"]);
+  assert.deepEqual(signals.sent, [o.term!.pid]);
+  assert.equal(w.hc.calls.filter((c) => c.method === "terminal.kill").length, 0);
+});
+
+test("owner start: finishing a cut-short stop drains the fenced agents too; no signaller, no misleading warning", async (t) => {
+  const log = {
+    sent: [] as number[],
+    terminals: [] as Array<{ pid?: number | null; address: string }>,
+  };
+  let wref: ServiceWorld | undefined;
+  const { w, recovery } = setup(
+    t,
+    { delegation: { stopGraceMs: 1000 } },
+    {},
+    {
+      signalProcess: (pid) => {
+        log.sent.push(pid);
+        const term = log.terminals.find((x) => x.pid === pid);
+        if (term) wref!.clock.setTimeout(() => wref!.hc.exit(term.address), 3000);
+        return { sent: true };
+      },
+    },
+  );
+  wref = w;
+  const before = w.clock.now() - 1;
+  const worker = await launchAgent(w, { label: "worker", state: { stoppingAt: before } });
+  w.hc.setProgram(worker.term!.address, "stuck");
+  log.terminals.push(worker.term!);
+  await drive(w, () => recovery.recover());
+  assert.deepEqual(log.sent, [worker.term!.pid]);
+  assert.equal(w.hc.calls.filter((c) => c.method === "terminal.kill").length, 0);
+  assert.equal(w.hc.peek(worker.term!.address), undefined);
+  // Negative control: without a signaller the same stop kills through hc and warns about nothing.
+  const bare = setup(t, { delegation: { stopGraceMs: 1000 } });
+  const b = await launchAgent(bare.w, {
+    label: "worker",
+    state: { stoppingAt: bare.w.clock.now() - 1 },
+  });
+  bare.w.hc.setProgram(b.term!.address, "stuck");
+  await drive(bare.w, () => bare.recovery.recover());
+  assert.equal(bare.w.hc.calls.filter((c) => c.method === "terminal.kill").length, 1);
+  assert.equal(
+    bare.w.logger.at("warn").some((l) => /gracefully/.test(l.message)),
+    false,
+  );
 });

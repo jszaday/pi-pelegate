@@ -79,7 +79,7 @@ export const delegationSection = section({
     minimum: 0,
     maximum: 120000,
     description:
-      "Time stop and close give an agent that last reported running background tasks (pi-bg) to exit on its own after SIGTERM, before hc kill. pi-bg's own shutdown (TERM, 3 s grace, then KILL) needs about 7 s, and hc kill ends the program about 1 s after the call. 0 skips this and kills as before.",
+      "Time stop and close give a live agent to exit on its own after SIGTERM, before hc kill, so pi-bg can stop its background tasks with their grace. pi-bg's own shutdown needs about 7 s, and hc kill ends the program about 1 s after the call. A healthy agent exits sooner. 0 skips this and kills as before.",
   }),
   stopVerifyTimeoutMs: ms({
     default: 10000,

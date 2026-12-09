@@ -122,21 +122,26 @@ test("stop_agent: reports background tasks and how their shutdown went; none, no
     value: {
       ...stopped,
       tasks: [
-        { label: "reviewer", count: 10, ids: ["bg1", "bg2"], exitedOnItsOwn: true },
-        { label: "child-a", count: 1, ids: ["bg7"], exitedOnItsOwn: false },
+        { label: "reviewer", count: 10, ids: ["bg1", "bg2"], outcome: "exited" },
+        { label: "child-a", count: 1, ids: ["bg7"], outcome: "killed" },
+        { label: "child-b", count: 2, ids: ["bg8", "bg9"], outcome: "unconfirmed" },
       ],
     },
   });
   const run = await registerOne(stopAgent, { ctx: h.ctx }).run({ agent: "reviewer" });
   assert.match(
     run.text,
-    /reviewer held 10 background tasks \(bg1, bg2 \(\+8 more\)\): its process exited on SIGTERM, so pi-bg stopped them with its TERM grace\./,
+    /reviewer held 10 background tasks \(bg1, bg2 \(\+8 more\)\): its process exited without being killed, so pi-bg stopped them with its TERM grace\./,
   );
   assert.match(
     run.text,
     /child-a held 1 background task \(bg7\): its process had to be killed, so they may have been killed without their grace\./,
   );
-  assert.equal((run.details as { tasks: unknown[] }).tasks.length, 2);
+  assert.match(
+    run.text,
+    /child-b held 2 background tasks \(bg8, bg9\): it was not confirmed stopped, so they may still be running\./,
+  );
+  assert.equal((run.details as { tasks: unknown[] }).tasks.length, 3);
   h.stubs.delegation.setResult("stop", { ok: true, value: stopped });
   assert.doesNotMatch(
     (await registerOne(stopAgent, { ctx: h.ctx }).run({ agent: "reviewer" })).text,

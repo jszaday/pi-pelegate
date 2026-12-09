@@ -35,6 +35,12 @@ export const stopAgent: ToolDef<typeof stopParameters> = {
   },
 };
 
+const TASK_OUTCOME = {
+  exited: "its process exited without being killed, so pi-bg stopped them with its TERM grace",
+  killed: "its process had to be killed, so they may have been killed without their grace",
+  unconfirmed: "it was not confirmed stopped, so they may still be running",
+} as const;
+
 const list = (items: readonly string[]) => (items.length > 0 ? items.join(", ") : "none");
 
 function formatStopped(r: StopResult) {
@@ -44,11 +50,7 @@ function formatStopped(r: StopResult) {
     `Removed terminals: ${list(r.removed)}.`,
     ...r.tasks.map(
       (t) =>
-        `${t.label} held ${t.count} background task${t.count === 1 ? "" : "s"} (${formatTaskIds(t)}): ${
-          t.exitedOnItsOwn
-            ? "its process exited on SIGTERM, so pi-bg stopped them with its TERM grace"
-            : "its process had to be killed, so they may have been killed without their grace"
-        }.`,
+        `${t.label} held ${t.count} background task${t.count === 1 ? "" : "s"} (${formatTaskIds(t)}): ${TASK_OUTCOME[t.outcome]}.`,
     ),
     r.sessionFile !== undefined
       ? `Saved session kept at ${r.sessionFile}; resume_agent can continue it.`

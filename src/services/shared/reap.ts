@@ -40,6 +40,23 @@ export interface ReapDeps {
   signalProcess?: TerminateDeps["signalProcess"];
 }
 
+/** The reap dependencies of a service, so every caller gives `terminate` the same signaller. */
+export function reapDepsOf(
+  d: Pick<ReapDeps, "hc" | "store" | "clock" | "logger" | "settings" | "signalProcess">,
+  scopeId: string,
+): ReapDeps {
+  const { hc, store, clock, logger, settings, signalProcess } = d;
+  return {
+    hc,
+    store,
+    clock,
+    logger,
+    settings,
+    scopeId,
+    ...(signalProcess ? { signalProcess } : {}),
+  };
+}
+
 /** One agent to reap: from a mailbox state, or only from a terminal's labels. */
 export interface ReapTarget {
   label: string;
@@ -268,13 +285,8 @@ async function reapLevels(
     const results = await Promise.all(
       level.map(async (target) => {
         if (!target.terminal)
-          return {
-            target,
-            status: "gone" as const,
-            notes: [] as string[],
-            drained: undefined as boolean | undefined,
-          };
-        const drainMs = target.state?.backgroundTasks ? settings.delegation.stopTasksGraceMs : 0;
+          return { target, status: "gone" as const, notes: [] as string[], killed: false };
+        const drainMs = settings.delegation.stopTasksGraceMs;
         const done = await terminate(
           { hc, clock, logger, settings, ...(signalProcess ? { signalProcess } : {}) },
           {
@@ -286,10 +298,10 @@ async function reapLevels(
             signal,
           },
         );
-        return { target, status: done.status, notes: done.warnings, drained: done.drained };
+        return { target, status: done.status, notes: done.warnings, killed: done.killed };
       }),
     );
-    for (const { target, status, notes, drained } of results) {
+    for (const { target, status, notes, killed } of results) {
       report.warnings.push(...notes);
       const address = target.terminal?.address;
       if (status === "aborted") throw new DOMException("stop aborted", "AbortError");
@@ -297,21 +309,16 @@ async function reapLevels(
         report.stopped.push(target.label);
         stoppedRuns.add(target.runId);
         if (status === "removed" && address) report.removed.push(address);
-        const held = target.state?.backgroundTasks;
-        if (held && target.terminal)
-          report.tasks.push({
-            label: target.label,
-            count: held.count,
-            ids: held.ids,
-            exitedOnItsOwn: drained === true,
-          });
+        noteTasks(report, target, killed ? "killed" : "exited");
         markExited(deps, target, options.keepSettled);
       } else if (status === "unverified") {
+        noteTasks(report, target, "unconfirmed");
         report.unconfirmed.push(target.label);
         report.warnings.push(
           `${target.label}: kill sent, exit unconfirmed (terminal ${address}); it is not marked exited. Check it with hc and retry stop_agent.`,
         );
       } else {
+        noteTasks(report, target, "unconfirmed");
         report.unconfirmed.push(target.label);
         report.warnings.push(
           `${target.label}: not stopped (terminal ${address}); see the notes above for why.`,
@@ -323,6 +330,13 @@ async function reapLevels(
     const fresh = await readScopeWorld(deps, signal);
     level = childrenIn(fresh, ownersOf(reaped), seen);
   }
+}
+
+/** Records what happened to the tasks a live agent last reported (none reported: nothing to say). */
+function noteTasks(report: ReapReport, target: ReapTarget, outcome: StoppedTasks["outcome"]): void {
+  const held = target.state?.backgroundTasks;
+  if (!held || !target.terminal) return;
+  report.tasks.push({ label: target.label, count: held.count, ids: held.ids, outcome });
 }
 
 function errorText(error: unknown): string {

@@ -175,6 +175,7 @@ function drainDeps(w: ServiceWorld, terminalOf: string, afterMs: number | undefi
     signalProcess(pid, signal) {
       sent.push({ pid, signal });
       if (afterMs !== undefined) w.clock.setTimeout(() => w.hc.exit(terminalOf), afterMs);
+      return { sent: true };
     },
   };
   return { deps, sent };
@@ -230,12 +231,29 @@ test("terminate: a program that outlasts drainMs is killed afterwards, with a wa
 test("terminate: failure classes of draining fall back to kill with cause and action", async (t) => {
   const w = serviceWorld();
   t.after(w.cleanup);
-  // No signalling available.
+  // No signaller wired: nothing to drain with, killed as before, and nothing to warn about.
   const a = await launch(w, "stuck");
   const noSignal = await runWith(w, depsOf(w), { terminal: a.address, runId: RUN, drainMs: 3000 });
   assert.equal(noSignal.killed, true);
-  assert.equal(noSignal.drained, false);
-  assert.match(noSignal.warnings[0]!, /no way to signal a process[\s\S]*bg_kill/);
+  assert.equal(noSignal.drained, undefined);
+  assert.deepEqual(noSignal.warnings, []);
+  // The signaller refuses (the pid is not proven to be this run's pi): killed, with its reason.
+  const d = await launch(w, "stuck", "44444444-4444-4444-8444-444444444444");
+  const refusing: TerminateDeps = {
+    ...depsOf(w),
+    signalProcess: () => ({ sent: false, reason: "pid is not this agent's pi" }),
+  };
+  const refused = await runWith(w, refusing, {
+    terminal: d.address,
+    runId: "44444444-4444-4444-8444-444444444444",
+    drainMs: 3000,
+  });
+  assert.equal(refused.killed, true);
+  assert.equal(refused.drained, false);
+  assert.match(
+    refused.warnings[0]!,
+    /cannot be shut down gracefully \(pid is not this agent's pi\)[\s\S]*bg_kill/,
+  );
   // The signal call throws (EPERM).
   const b = await launch(w, "stuck", "22222222-2222-4222-8222-222222222222");
   const throwing: TerminateDeps = {
@@ -251,7 +269,7 @@ test("terminate: failure classes of draining fall back to kill with cause and ac
   });
   assert.equal(eperm.killed, true);
   assert.equal(eperm.drained, false);
-  assert.match(eperm.warnings.join("\n"), /Could not send SIGTERM[\s\S]*EPERM/);
+  assert.match(eperm.warnings.join("\n"), /signalling it failed \(EPERM\)/);
   // hc reports no pid.
   const c = await launch(w, "stuck", "33333333-3333-4333-8333-333333333333");
   const { deps, sent } = drainDeps(w, c.address, 1000);
@@ -266,7 +284,7 @@ test("terminate: failure classes of draining fall back to kill with cause and ac
     drainMs: 3000,
   });
   assert.deepEqual(sent, []);
-  assert.match(noPid.warnings[0]!, /reported no pid/);
+  assert.match(noPid.warnings[0]!, /no usable pid/);
 });
 
 test("terminate: a terminal on another machine is never signalled by pid", async (t) => {
@@ -287,4 +305,20 @@ test("terminate: a terminal on another machine is never signalled by pid", async
   });
   assert.deepEqual(sent, []);
   assert.match(r.warnings[0]!, /another machine/);
+});
+
+test("terminate: pid 1 is never signalled", async (t) => {
+  const w = serviceWorld();
+  t.after(w.cleanup);
+  const term = await launch(w, "stuck");
+  const { deps, sent } = drainDeps(w, term.address, 1000);
+  const real = w.hc.get.bind(w.hc);
+  w.hc.get = async (id, signal) => {
+    const got = await real(id, signal);
+    return got ? { ...got, pid: 1 } : got;
+  };
+  const r = await runWith(w, deps, { terminal: term.address, runId: RUN, drainMs: 3000 });
+  assert.deepEqual(sent, []);
+  assert.equal(r.killed, true);
+  assert.match(r.warnings[0]!, /no usable pid for it \(1\)/);
 });

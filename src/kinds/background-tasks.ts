@@ -9,6 +9,10 @@
 import type { BackgroundTaskSummary } from "../ports/records.ts";
 import type { BackgroundTask } from "../ports/runtime.ts";
 
+/** A published task id: pi-bg ids look like `bg3`; anything else is not named (only counted). */
+export const BACKGROUND_TASK_ID_PATTERN = "^[A-Za-z0-9_-]{1,32}$"; // pelegate-protocol: bound of the published state field
+const ID_RE = new RegExp(BACKGROUND_TASK_ID_PATTERN);
+
 /** Most task ids a published summary names; `count` still reports every task. */
 export const BACKGROUND_TASK_IDS_MAX = 8; // pelegate-protocol: bound of the published state field
 
@@ -17,7 +21,13 @@ export function summarizeTasks(
   tasks: readonly BackgroundTask[],
 ): BackgroundTaskSummary | undefined {
   if (tasks.length === 0) return undefined;
-  return { count: tasks.length, ids: tasks.slice(0, BACKGROUND_TASK_IDS_MAX).map((t) => t.id) };
+  return {
+    count: tasks.length,
+    ids: tasks
+      .map((t) => t.id)
+      .filter((id) => ID_RE.test(id))
+      .slice(0, BACKGROUND_TASK_IDS_MAX),
+  };
 }
 
 export function sameSummary(

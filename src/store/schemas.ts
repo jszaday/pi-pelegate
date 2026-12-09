@@ -4,7 +4,7 @@
 
 import { Type, type Static } from "typebox";
 import type { AgentState, BootstrapRecord, StartupOutcome } from "../ports/records.ts";
-import { BACKGROUND_TASK_IDS_MAX } from "../kinds/background-tasks.ts";
+import { BACKGROUND_TASK_ID_PATTERN, BACKGROUND_TASK_IDS_MAX } from "../kinds/background-tasks.ts";
 import { NonEmpty, Timestamp, Uuid } from "../kinds/common.ts";
 import type { Assert, Equals } from "../kinds/contract.ts";
 
@@ -67,7 +67,9 @@ export const AgentStateSchema = Type.Object(
       Type.Object(
         {
           count: Type.Integer({ minimum: 1 }),
-          ids: Type.Array(NonEmpty(), { maxItems: BACKGROUND_TASK_IDS_MAX }),
+          ids: Type.Array(Type.String({ pattern: BACKGROUND_TASK_ID_PATTERN }), {
+            maxItems: BACKGROUND_TASK_IDS_MAX,
+          }),
         },
         Strict,
       ),
