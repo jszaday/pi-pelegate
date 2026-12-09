@@ -19,3 +19,13 @@ test("noteRunningTasks: command lines and descriptions are redacted and one line
   assert.ok(!runningTasks[0]!.command.includes("\n"));
   assert.match(runningTasks[0]!.command, /ci-deploy psql postgres:\/\/\[REDACTED\]@db\/x/);
 });
+
+test("noteRunningTasks: one task with a huge command and description stays near the budget", () => {
+  const huge = "z".repeat(50_000);
+  const { runningTasks } = noteRunningTasks(
+    [{ id: "bg1", command: huge, description: huge }],
+    1024,
+  );
+  const size = new TextEncoder().encode(JSON.stringify(runningTasks[0])).length;
+  assert.ok(size < 1024 + 200, `size ${size}`);
+});

@@ -25,12 +25,14 @@ export function noteRunningTasks(
   const notes: RunningTaskNote[] = [];
   let used = 0;
   for (const task of tasks) {
+    const command = boundText(oneLine(task.command), budgetBytes);
+    // The description gets what the command left, so one task never exceeds the budget by much.
+    const room = budgetBytes - encoder.encode(command).length;
+    const description = task.description ? boundText(oneLine(task.description), room) : "";
     const note: RunningTaskNote = {
       id: task.id,
-      command: boundText(oneLine(task.command), budgetBytes),
-      ...(task.description
-        ? { description: boundText(oneLine(task.description), budgetBytes) }
-        : {}),
+      command,
+      ...(description && room > 0 ? { description } : {}),
     };
     const size = encoder.encode(`${note.id} ${note.command} ${note.description ?? ""}`).length;
     if (notes.length > 0 && used + size > budgetBytes) break;

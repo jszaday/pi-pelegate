@@ -164,3 +164,15 @@ test("a running-tasks list from an unbounded record is cut to the result budget"
     "negative control: a small list is whole",
   );
 });
+
+test("a long running-tasks warning leaves room for the result text", () => {
+  const notice = formatOwnerRecord(
+    result({
+      text: "the answer",
+      runningTasks: [{ id: "bg3", command: "y".repeat(8000) }],
+    }),
+    { ...ctx, resultMaxBytes: 1024 },
+  )!;
+  assert.match(notice.content, /not final/);
+  assert.match(notice.content, /the answer/);
+});
