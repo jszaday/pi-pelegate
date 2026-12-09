@@ -101,31 +101,101 @@ test("the catalog loads the same definitions through either source", async (t) =
   assert.deepEqual(await list(neutral), viaPi);
 });
 
-test("an untrusted project contributes no root, and skills resolve to none with a named warning", async () => {
+async function skillFixture(t: test.TestContext) {
+  const dir = await mkdtemp(join(tmpdir(), "pelegate-neutral-skill-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const agentDir = join(dir, "agent");
+  const cwd = join(dir, "work");
+  const put = async (path: string, text: string) => {
+    await mkdir(join(path, ".."), { recursive: true });
+    await writeFile(path, text);
+  };
+  return { dir, agentDir, cwd, put };
+}
+
+const skillText = (name: string | undefined, description = "d") =>
+  `---\n${name ? `name: ${name}\n` : ""}description: ${description}\n---\nBody\n`;
+
+test("an untrusted project contributes no root and no project skills", async (t) => {
+  const { agentDir, cwd, put } = await skillFixture(t);
+  await put(join(cwd, ".pi", "skills", "proj", "SKILL.md"), skillText("proj"));
+  const source = createNeutralDefinitionSource({
+    bundledRoot: "/b",
+    agentDir,
+    configDirName: ".pi",
+    isProjectTrusted: () => false,
+  });
+  assert.equal("project" in source.roots(cwd), false);
+  assert.deepEqual(await source.resolveSkills([], cwd), []);
+  assert.deepEqual(await source.resolveSkills(["proj"], cwd), []);
+});
+
+test("skills resolve like pi: agent dir and project, same names, same precedence", async (t) => {
+  const { agentDir, cwd, put } = await skillFixture(t);
+  await put(join(agentDir, "skills", "alpha", "SKILL.md"), skillText(undefined));
+  await put(join(agentDir, "skills", "shared", "SKILL.md"), skillText("shared"));
+  await put(join(agentDir, "skills", "flat.md"), skillText("flat"));
+  await put(join(agentDir, "skills", "nested", "deep", "SKILL.md"), skillText("deep"));
+  await put(join(agentDir, "skills", "nested", "loose.md"), skillText("loose"));
+  await put(join(cwd, ".pi", "skills", "shared", "SKILL.md"), skillText("shared"));
+  await put(join(cwd, ".pi", "skills", "proj", "SKILL.md"), skillText("proj"));
+  const warnings: string[] = [];
+  const shared = { bundledRoot: "/b", agentDir, isProjectTrusted: () => true };
+  const neutral = createNeutralDefinitionSource({
+    ...shared,
+    configDirName: CONFIG_DIR_NAME,
+    onWarning: (m) => warnings.push(m),
+  });
+  const pi = createPiDefinitionSource({
+    ...shared,
+    getSettings: () => ({ delegation: DEFAULTS.delegation }),
+  });
+  const names = ["alpha", "shared", "flat", "deep", "loose", "proj", "missing"];
+  const viaNeutral = await neutral.resolveSkills(names, cwd);
+  assert.deepEqual(viaNeutral, await pi.resolveSkills(names, cwd));
+  assert.deepEqual(
+    viaNeutral.map((s) => s.name),
+    ["alpha", "shared", "flat", "deep", "proj"],
+  );
+  assert.equal(
+    viaNeutral.find((s) => s.name === "shared")!.path,
+    join(agentDir, "skills", "shared", "SKILL.md"),
+  );
+  assert.match(warnings.join("\n"), /Skill shared at .*work.*shadowed by .*agent/);
+});
+
+test("invalid skills warn with cause and action, and are skipped when undescribed", async (t) => {
+  const { agentDir, cwd, put } = await skillFixture(t);
+  await put(join(agentDir, "skills", "NoDesc", "SKILL.md"), "---\nname: nodesc\n---\nx\n");
+  await put(join(agentDir, "skills", "Bad_Name", "SKILL.md"), skillText("Bad_Name"));
   const warnings: string[] = [];
   const source = createNeutralDefinitionSource({
     bundledRoot: "/b",
-    agentDir: "/a",
+    agentDir,
     configDirName: ".pi",
-    isProjectTrusted: () => false,
-    onWarning: (message) => warnings.push(message),
+    isProjectTrusted: () => true,
+    onWarning: (m) => warnings.push(m),
   });
-  assert.equal("project" in source.roots("/w"), false);
-  assert.deepEqual(await source.resolveSkills([], "/w"), []);
-  assert.equal(warnings.length, 0);
-  assert.deepEqual(await source.resolveSkills(["s1", "s2"], "/w"), []);
-  assert.match(warnings[0]!, /Skills s1, s2 cannot be resolved outside pi.*remove skills/);
+  const out = await source.resolveSkills(["nodesc", "Bad_Name"], cwd);
+  assert.deepEqual(
+    out.map((s) => s.name),
+    ["Bad_Name"],
+  );
+  assert.match(warnings.join("\n"), /description is required. Add a description/);
+  assert.match(warnings.join("\n"), /lowercase a-z.*Rename the skill/);
 });
 
-test("a definition that lists skills fails its launch plan under the neutral source", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "pelegate-neutral-skill-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const root = join(dir, "agent", "pelegate", "agents");
-  await mkdir(root, { recursive: true });
-  await writeFile(join(root, "s.md"), "---\nname: s\nskills: [x]\n---\nBody\n");
+test("a definition listing a skill the neutral source finds plans, and one listing a missing skill fails", async (t) => {
+  const { dir, agentDir, put } = await skillFixture(t);
+  await put(join(agentDir, "skills", "x", "SKILL.md"), skillText("x"));
+  await put(join(agentDir, "pelegate", "agents", "s.md"), "---\nname: s\nskills: [x]\n---\nBody\n");
+  await put(
+    join(agentDir, "pelegate", "agents", "m.md"),
+    "---\nname: m\nskills: [nope]\n---\nBody\n",
+  );
   const source = createNeutralDefinitionSource({
     bundledRoot: join(dir, "none"),
-    agentDir: join(dir, "agent"),
+    agentDir,
     configDirName: ".pi",
     isProjectTrusted: () => false,
   });
@@ -134,6 +204,15 @@ test("a definition that lists skills fails its launch plan under the neutral sou
     parseFrontmatter: source.parseFrontmatter,
     getSettings: () => ({ delegation: DEFAULTS.delegation }),
   });
-  const definition = (await catalog.get("s", dir))!;
-  await assert.rejects(catalog.plan(definition, { cwd: dir }), /lists skills pi cannot find: x/);
+  const planned = await catalog.plan((await catalog.get("s", dir))!, {
+    cwd: dir,
+  });
+  t.after(() => planned.dispose());
+  const at = planned.args.indexOf("--skill");
+  assert.ok(at >= 0);
+  assert.equal(planned.args[at + 1], join(agentDir, "skills", "x", "SKILL.md"));
+  await assert.rejects(
+    catalog.plan((await catalog.get("m", dir))!, { cwd: dir }),
+    /lists skills pi cannot find: nope/,
+  );
 });
