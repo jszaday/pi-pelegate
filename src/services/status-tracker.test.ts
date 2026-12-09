@@ -171,6 +171,24 @@ test("status: `missed` triggers a fresh terminal.list with all: true", async (t)
   assert.deepEqual(lists.at(-1)?.params.labels, { "pelegate.scope": w.identity.scopeId });
 });
 
+test("status (#42): an agent missing from a partial snapshot is unknown, not removed, until the relist lands", async (t) => {
+  const { w, tracker } = setup(t);
+  await launchAgent(w);
+  const subscribe = w.hc.subscribe.bind(w.hc);
+  w.hc.subscribe = (filter, onItem) =>
+    subscribe(filter, (item) =>
+      onItem(
+        item.kind === "snapshot" && item.reason === "missed" ? { ...item, terminals: [] } : item,
+      ),
+    );
+  await started(tracker);
+  assert.equal(tracker.status("worker")?.liveness, "live");
+  w.hc.injectMissed();
+  assert.equal(tracker.status("worker")?.liveness, "unknown", "the partial snapshot is not proof");
+  await settle();
+  assert.equal(tracker.status("worker")?.liveness, "live", "the authoritative relist restores it");
+});
+
 test("status (R5): finished with an active request and no result appends one synthetic exited result", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w, { state: { piSessionFile: "/s/a.jsonl" } });
