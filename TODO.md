@@ -212,3 +212,9 @@ Deferred items only. Priority: P2 important, P3 later.
 - Current behavior: the MCP tools reuse the extension's descriptions unchanged, so they speak of "pi sessions" and say replies "arrive automatically as messages". For a Claude Code caller no inbound delivery exists yet, so a reply is only seen by asking the peer to write back and the caller running another tool.
 - Trigger: inbound delivery into Claude Code lands, or a caller misreads the wording.
 - Pointer: `MCP_TOOL_DEFS` in `src/cli/mcp-tools.ts`.
+
+## P3: `hook-clear-inbox`
+
+- Current behavior: Claude Code's `/clear` starts a new session id, so `hook rewake` arms under the new id and messages sent to the old id stay in its inbox until peer inbox collection removes them. The old id's watch lingers until its timeout.
+- Trigger: a user reports messages lost across `/clear`. A fix would drain or forward the old inbox on `SessionStart` with source `clear`, which needs the previous id (not in the hook payload) and a store method to move records.
+- Pointer: `TODO(hook-clear-inbox)` in `src/cli/main.ts`.

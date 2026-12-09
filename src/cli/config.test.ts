@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { resolveAgentDir, resolveName, resolveSession } from "./config.ts";
+import { resolveAgentDir, resolveHookSession, resolveName, resolveSession } from "./config.ts";
 
 const HOME = "/home/someone";
 
@@ -60,4 +60,18 @@ test("name: PELEGATE_CLI_NAME, else <host>-<terminal>, <host>-nohc outside hc", 
   assert.equal(resolveName({}, "cli", "t3"), "cli-t3");
   assert.equal(resolveName({}, "cli", undefined), "cli-nohc");
   assert.equal(resolveName({ PELEGATE_CLI_NAME: "" }, "cli", "t1"), "cli-t1");
+});
+
+test("the hook session id comes from the stdin payload first, then the environment", () => {
+  const env = { PELEGATE_CLI_SESSION_ID: "mine", CLAUDE_CODE_SESSION_ID: "env-claude" };
+  assert.deepEqual(resolveHookSession(env, "stdin-id"), {
+    ok: true,
+    value: { sessionId: "stdin-id", host: "claude" },
+  });
+  assert.deepEqual(resolveHookSession(env, undefined), resolveSession(env));
+  assert.deepEqual(resolveHookSession({ CLAUDE_CODE_SESSION_ID: "env-claude" }, undefined), {
+    ok: true,
+    value: { sessionId: "env-claude", host: "claude" },
+  });
+  assert.equal(resolveHookSession({}, undefined).ok, false);
 });
