@@ -27,7 +27,12 @@ export function piBgSource(env: NodeJS.ProcessEnv): PiBgSource {
     throw new Error(
       `smoke: ${refEnv}=${JSON.stringify(ref)} is not a branch or tag name; set it to one (for example ${defaultRef})`,
     );
-  return { kind: "ref", ref, url: env[urlEnv]?.trim() || defaultUrl };
+  const url = env[urlEnv]?.trim() || defaultUrl;
+  if (url.startsWith("-") || /\s/u.test(url))
+    throw new Error(
+      `smoke: ${urlEnv}=${JSON.stringify(url)} is not a repository URL or path; set it to one (for example ${defaultUrl})`,
+    );
+  return { kind: "ref", ref, url };
 }
 
 const run = (cmd: string, args: string[], cwd?: string): Promise<string> =>
@@ -57,7 +62,7 @@ export async function resolvePiBg(source: PiBgSource, base: string): Promise<PiB
     describe = `local checkout ${dir}`;
   } else {
     dir = join(base, "pi-bg");
-    await run("git", ["clone", "--depth", "1", "--branch", source.ref, source.url, dir]);
+    await run("git", ["clone", "--depth", "1", "--branch", source.ref, "--", source.url, dir]);
     await run("npm", ["ci", "--no-audit", "--no-fund"], dir);
     describe = `${source.url} ref ${source.ref}`;
   }

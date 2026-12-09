@@ -20,8 +20,12 @@ env:
   # The pi-bg ref to clone. jszaday/pi-bg#43 (pi-bg:query, which pelegate needs to see running
   # tasks) is not merged yet. Switch to `main` once it merges.
   PELEGATE_SMOKE_PIBG_REF: feat/task-events
-  # herdr-core version (no leading v); the installer checks the download against its manifest hash.
+  # herdr-core release and the SHA-256 of its linux-x86_64 tarball. The hash lives here, not on the
+  # release host, so a compromised host fails the check instead of running code. Bump both together:
+  # read the hash from https://releases.herdr.dev/core/<version>/manifest.json and compare it with
+  # the downloaded file.
   HC_VERSION: 0.1.23
+  HC_SHA256: c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d
 
 jobs:
   smoke:
@@ -40,9 +44,16 @@ jobs:
       # Pinned to the pi version in devDependencies.
       - run: npm i -g @earendil-works/pi-coding-agent@1.8.0
         timeout-minutes: 5
-      - run: curl -fsSL https://releases.herdr.dev/core/install.sh | sh
+      - name: Install herdr-core (checksum pinned in this file)
         timeout-minutes: 3
-      - run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        run: |
+          curl -fsSL "https://releases.herdr.dev/core/${HC_VERSION}/herdr-core-linux-x86_64.tar.gz" -o "$RUNNER_TEMP/hc.tar.gz"
+          echo "${HC_SHA256}  $RUNNER_TEMP/hc.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.local/bin" "$RUNNER_TEMP/hc"
+          tar -xzf "$RUNNER_TEMP/hc.tar.gz" -C "$RUNNER_TEMP/hc"
+          install -m 755 "$RUNNER_TEMP/hc/herdr-core" "$HOME/.local/bin/herdr-core"
+          ln -sf herdr-core "$HOME/.local/bin/hc"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - run: hc --version && pi --version
       - run: npm run smoke:pi-bg
         timeout-minutes: 8
