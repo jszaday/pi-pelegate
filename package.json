@@ -19,6 +19,9 @@
     "type": "git",
     "url": "git+https://github.com/jszaday/pi-pelegate.git"
   },
+  "bin": {
+    "pelegate": "./src/cli/main.ts"
+  },
   "files": [
     "src",
     "!src/**/*.test.ts",

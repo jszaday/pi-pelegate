@@ -188,3 +188,15 @@ Deferred items only. Priority: P2 important, P3 later.
 - Current behavior: the quarantine report is best effort. A crash between the move into `rejected/` and the report leaves the record unreported, and the file stays in `rejected/`.
 - Trigger: a lost record is found in `rejected/` with no report seen.
 - Pointer: `OwnerWatcher.#drainMailbox` in `src/services/owner-watcher.ts`.
+
+## P3: `cli-data-root`
+
+- Current behavior: the CLI keeps its mailboxes, peer inboxes and locks under pi's agent directory (`PI_CODING_AGENT_DIR`, else `~/.pi/agent`), at `<agentDir>/pelegate/`, so it shares them with pi sessions. `resolveAgentDir` duplicates pi's rule because the CLI may not import pi; a test pins the two together.
+- Trigger: the runtime is split from the pi extension, or a non-pi host needs a data root that does not depend on pi's directory.
+- Pointer: `resolveAgentDir` in `src/cli/config.ts`.
+
+## P3: `cli-peer-service-pi-wording`
+
+- Current behavior: `PeerServiceImpl` errors carry pi-specific actions (for example "run /reload", "start pi inside an hc terminal", "use notify_owner"), which the CLI prints unchanged. The CLI also reads settings from pi's `settings.json` files.
+- Trigger: the runtime is split from the pi extension, or a CLI user is confused by a pi-only action.
+- Pointer: `#unavailable` in `src/services/peers.ts`.
