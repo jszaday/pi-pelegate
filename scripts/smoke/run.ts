@@ -21,17 +21,21 @@ import { delimiter, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { DEFAULTS } from "../../src/settings/schema.ts";
-import { SMOKE } from "./config.ts";
+import { SMOKE, SMOKE_BG } from "./config.ts";
+import { runBgScenario } from "./bg-scenario.ts";
 import { isolatedEnv, type IsolatedEnv } from "./env.ts";
+import { check, entryText, readJsonl, walk, type SessionEntry } from "./files.ts";
 import { footerDepths } from "./footer.ts";
 import { hcCli, type Hc, type HcTerminal } from "./hc.ts";
 import { alive, cmdlineOf, environOf, processTree, reap } from "./procs.ts";
-import { extractHaiku, FINAL_PREFIX, haiku, textOf, type ScriptMessage } from "./script.ts";
+import { piBgSource, resolvePiBg, type PiBg } from "./pibg.ts";
+import { extractHaiku, FINAL_PREFIX, haiku, textOf } from "./script.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const WORKTREE = join(here, "..", "..");
 export const EXTENSION = join(WORKTREE, "src", "index.ts");
 export const FAUX_EXTENSION = join(here, "faux-ext.ts");
+export const FAUX_BG_EXTENSION = join(here, "faux-bg-ext.ts");
 
 export interface SmokeResult {
   ok: boolean;
@@ -41,11 +45,6 @@ export interface SmokeResult {
   timings: Record<string, number>;
   error?: string;
 }
-
-class Check extends Error {}
-const check = (condition: unknown, message: string): void => {
-  if (!condition) throw new Check(message);
-};
 
 function which(name: string, env: NodeJS.ProcessEnv): string {
   for (const dir of (env.PATH ?? "").split(delimiter)) {
@@ -61,7 +60,7 @@ function which(name: string, env: NodeJS.ProcessEnv): string {
 }
 
 /** Writes pi's settings (faux default model), pelegate's settings and the relay definition. */
-function writeAgentDir(iso: IsolatedEnv): void {
+function writeAgentDir(iso: IsolatedEnv, extraArgs: string[], passthrough: string[]): void {
   const { agentDir } = iso.dirs;
   const settings = {
     defaultProvider: SMOKE.provider,
@@ -70,8 +69,8 @@ function writeAgentDir(iso: IsolatedEnv): void {
     lastChangelogVersion: "1.8.0",
     pelegate: {
       launch: {
-        extraArgs: ["-e", FAUX_EXTENSION],
-        envPassthrough: [...DEFAULTS.launch.envPassthrough, "PELEGATE_TEST"],
+        extraArgs,
+        envPassthrough: [...DEFAULTS.launch.envPassthrough, "PELEGATE_TEST", ...passthrough],
       },
     },
   };
@@ -91,39 +90,19 @@ function writeAgentDir(iso: IsolatedEnv): void {
       "",
     ].join("\n"),
   );
+  writeFileSync(
+    join(agents, `${SMOKE_BG.definition}.md`),
+    [
+      "---",
+      `name: ${SMOKE_BG.definition}`,
+      "description: Smoke-test worker that starts a pi-bg background task",
+      "---",
+      "",
+      "You start the background task you are asked to and end your turn.",
+      "",
+    ].join("\n"),
+  );
 }
-
-function walk(dir: string, suffix: string): string[] {
-  if (!existsSync(dir)) return [];
-  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
-    const path = join(dir, entry.name);
-    if (entry.isDirectory()) return walk(path, suffix);
-    return entry.name.endsWith(suffix) ? [path] : [];
-  });
-}
-
-interface SessionEntry {
-  type?: string;
-  message?: ScriptMessage & { customType?: string };
-  customType?: string;
-  content?: unknown;
-}
-
-function readJsonl(path: string): SessionEntry[] {
-  return readFileSync(path, "utf8")
-    .split("\n")
-    .filter((line) => line.trim())
-    .flatMap((line) => {
-      try {
-        return [JSON.parse(line) as SessionEntry];
-      } catch {
-        return [];
-      }
-    });
-}
-
-const entryText = (entry: SessionEntry): string =>
-  entry.message ? textOf(entry.message) : textOf({ role: "custom", content: entry.content });
 
 /** The root's session: the only one whose assistant wrote the final report. */
 function findRootSession(agentDir: string): { path: string; entries: SessionEntry[] } | undefined {
@@ -175,8 +154,9 @@ function readMailboxes(agentDir: string): MailboxInfo[] {
 }
 
 export async function runSmoke(
-  options: { log?: (line: string) => void } = {},
+  options: { log?: (line: string) => void; scenario?: "depth3" | "pi-bg" } = {},
 ): Promise<SmokeResult> {
+  const bg = options.scenario === "pi-bg";
   const lines: string[] = [];
   const t0 = Date.now();
   const timings: Record<string, number> = {};
@@ -189,9 +169,12 @@ export async function runSmoke(
 
   const iso = isolatedEnv();
   log(`isolated: session=${iso.session} socket=${iso.socket} base=${iso.dirs.base}`);
+  // The pi-bg scenario: the task's log path goes to the scripted model and its children.
+  const bgLog = join(iso.dirs.work, SMOKE_BG.logFile);
+  if (bg) iso.env[SMOKE_BG.logEnv] = bgLog;
   const hc = hcCli(iso.env, which("hc", iso.env));
   const pi = which("pi", iso.env);
-  writeAgentDir(iso);
+  let pibg: PiBg | undefined;
 
   const seen = new Map<string, HcTerminal>();
   const pids = new Set<number>();
@@ -252,6 +235,15 @@ export async function runSmoke(
   process.once("SIGHUP", onSignal);
 
   try {
+    if (bg) {
+      pibg = await resolvePiBg(piBgSource(process.env), iso.dirs.base);
+      log(`pi-bg: ${pibg.describe} at ${pibg.sha}`);
+    }
+    writeAgentDir(
+      iso,
+      bg ? ["-e", FAUX_BG_EXTENSION, "-e", pibg!.entry] : ["-e", FAUX_EXTENSION],
+      bg ? [SMOKE_BG.logEnv] : [],
+    );
     // 1. Private core.
     await hc.run(["server", "start"], SMOKE.timeouts.serverStartMs);
     const status = await hc.json<{ pid: number; version: string; core: { id: string } }>([
@@ -287,7 +279,7 @@ export async function runSmoke(
       "-e",
       EXTENSION,
       "-e",
-      FAUX_EXTENSION,
+      bg ? FAUX_BG_EXTENSION : FAUX_EXTENSION,
       "--approve",
       "--model",
       `${SMOKE.provider}/${SMOKE.model}`,
@@ -312,194 +304,207 @@ export async function runSmoke(
     log("root idle; sending the prompt");
 
     // 3. The scenario.
-    await hc.run(["send", rootAddress, SMOKE.prompt]);
-    const doneBy = Date.now() + SMOKE.timeouts.scenarioMs;
-    let rootSession: ReturnType<typeof findRootSession>;
-    let lastCount = 0;
-    // The root footer, sampled each poll: the deepest level each child was shown at (presence).
-    const footer = new Map<string, number>();
-    const childLabels = SMOKE.labels.slice(1);
-    let footerTotal = "";
-    for (;;) {
-      const screen = await hc.run(["read", rootAddress]).catch(() => "");
-      for (const [label, depth] of footerDepths(screen, childLabels, SMOKE.definition))
-        footer.set(label, Math.max(footer.get(label) ?? 0, depth));
-      footerTotal = /· (\$\d+\.\d{3})/u.exec(screen)?.[1] ?? footerTotal;
-      const terminals = await snapshot();
-      if (terminals.length !== lastCount) {
-        lastCount = terminals.length;
-        log(
-          `terminals: ${terminals.map((t) => `${t.address}:${t.labels?.["pelegate.label"] ?? t.labels?.["pelegate.smoke"]}:${t.state}`).join(" ")}`,
+    if (bg) {
+      await runBgScenario({
+        hc,
+        iso,
+        rootAddress,
+        log,
+        mark,
+        snapshot,
+        environs,
+        logFile: bgLog,
+      });
+    } else {
+      await hc.run(["send", rootAddress, SMOKE.prompt]);
+      const doneBy = Date.now() + SMOKE.timeouts.scenarioMs;
+      let rootSession: ReturnType<typeof findRootSession>;
+      let lastCount = 0;
+      // The root footer, sampled each poll: the deepest level each child was shown at (presence).
+      const footer = new Map<string, number>();
+      const childLabels = SMOKE.labels.slice(1);
+      let footerTotal = "";
+      for (;;) {
+        const screen = await hc.run(["read", rootAddress]).catch(() => "");
+        for (const [label, depth] of footerDepths(screen, childLabels, SMOKE.definition))
+          footer.set(label, Math.max(footer.get(label) ?? 0, depth));
+        footerTotal = /· (\$\d+\.\d{3})/u.exec(screen)?.[1] ?? footerTotal;
+        const terminals = await snapshot();
+        if (terminals.length !== lastCount) {
+          lastCount = terminals.length;
+          log(
+            `terminals: ${terminals.map((t) => `${t.address}:${t.labels?.["pelegate.label"] ?? t.labels?.["pelegate.smoke"]}:${t.state}`).join(" ")}`,
+          );
+        }
+        rootSession = findRootSession(iso.dirs.agentDir);
+        if (rootSession) break;
+        check(
+          Date.now() < doneBy,
+          `the root's final report did not appear within ${SMOKE.timeouts.scenarioMs} ms`,
+        );
+        await sleep(SMOKE.timeouts.pollMs);
+      }
+      mark("finalReport");
+      log(`final report found in ${rootSession.path}`);
+      for (const [index, label] of childLabels.entries())
+        check(
+          footer.get(label) === index + 1,
+          `the root footer never showed ${label} nested at depth ${index + 1} (deepest seen: ${footer.get(label) ?? "never"})`,
+        );
+      check(footerTotal !== "", "the root footer never showed a usage total in its header");
+      log(
+        `footer ok: ${childLabels.map((l) => `${l}@${footer.get(l)}`).join(" ")}, total ${footerTotal}`,
+      );
+
+      // 4. Structure: four terminals with the right labels and parent links.
+      const byLabel = new Map<string, HcTerminal>();
+      for (const t of seen.values()) {
+        const label = t.labels?.["pelegate.label"];
+        if (label) byLabel.set(label, t);
+      }
+      const root = seen.get(rootAddress);
+      check(root, `the root terminal ${rootAddress} was never seen`);
+      check(
+        seen.size === SMOKE.labels.length,
+        `expected ${SMOKE.labels.length} terminals in the isolated core, saw ${seen.size}: ${[...seen.keys()].join(", ")}`,
+      );
+      let parent = root!;
+      const scope = byLabel.get(SMOKE.labels[1])?.labels?.["pelegate.scope"];
+      for (const label of SMOKE.labels.slice(1)) {
+        const t = byLabel.get(label);
+        check(t, `no terminal with pelegate.label=${label} appeared`);
+        for (const key of ["pelegate.run", "pelegate.owner", "pelegate.scope"])
+          check(t!.labels?.[key], `terminal ${t!.address} (${label}) lacks label ${key}`);
+        check(
+          t!.labels!["pelegate.scope"] === scope,
+          `terminal ${t!.address} (${label}) has scope ${t!.labels!["pelegate.scope"]}, expected ${scope}`,
+        );
+        check(
+          t!.parent === parent.address,
+          `terminal ${t!.address} (${label}) has parent ${t!.parent}, expected ${parent.address}`,
+        );
+        parent = t!;
+      }
+      log(
+        `structure ok: ${SMOKE.labels.map((l, i) => `${l}=${i === 0 ? rootAddress : byLabel.get(l)!.address}`).join(" ")}`,
+      );
+
+      // 5. The haiku: the poet's exact text reached the root as a delivered result and the report.
+      const poet = byLabel.get(SMOKE.labels[SMOKE.poetDepth])!;
+      const expected = haiku(poet.labels!["pelegate.run"]!);
+      const texts = rootSession.entries.map(entryText);
+      const delivered = texts.filter(
+        (text) => text.includes('kind="result"') && extractHaiku(text) === expected,
+      );
+      check(
+        delivered.length > 0,
+        `the root never received a result carrying the poet's haiku ${JSON.stringify(expected)}`,
+      );
+      const final = rootSession.entries.find(
+        (entry) =>
+          entry.message?.role === "assistant" && textOf(entry.message).startsWith(FINAL_PREFIX),
+      )!;
+      check(
+        extractHaiku(textOf(final.message!)) === expected,
+        `the root's final report does not carry the poet's exact haiku: ${textOf(final.message!)}`,
+      );
+      log(`haiku ok: ${JSON.stringify(expected)}`);
+
+      // 6. Depth: mailbox state and bootstrap, plus the live child environment.
+      const mailboxes = readMailboxes(iso.dirs.agentDir);
+      for (const [depth, label] of SMOKE.labels.entries()) {
+        if (depth === 0) continue;
+        const box = mailboxes.find((m) => m.state?.label === label || m.bootstrap?.label === label);
+        check(
+          box,
+          `no mailbox for ${label} under ${join(iso.dirs.agentDir, "pelegate", "mailboxes")}`,
+        );
+        check(
+          box!.bootstrap?.depth === depth,
+          `${label}'s bootstrap records depth ${box!.bootstrap?.depth}, expected ${depth}`,
+        );
+        check(
+          box!.state?.depth === depth,
+          `${label}'s agent state records depth ${box!.state?.depth}, expected ${depth}`,
+        );
+        // The faux model reports estimated tokens (and no cost), so every child's usage is above 0.
+        const u = box!.state?.usage;
+        check(
+          u !== undefined && u.input + u.output + u.cacheRead + u.cacheWrite > 0,
+          `${label}'s agent state carries no token usage (${JSON.stringify(u)}); the child runtime should publish it on settle`,
         );
       }
-      rootSession = findRootSession(iso.dirs.agentDir);
-      if (rootSession) break;
-      check(
-        Date.now() < doneBy,
-        `the root's final report did not appear within ${SMOKE.timeouts.scenarioMs} ms`,
+      log(
+        `mailboxes ok: ${mailboxes.length} under the temp data root (${mailboxes.map((m) => `${m.state?.label}:${m.state?.lifecycle}`).join(" ")})`,
       );
-      await sleep(SMOKE.timeouts.pollMs);
-    }
-    mark("finalReport");
-    log(`final report found in ${rootSession.path}`);
-    for (const [index, label] of childLabels.entries())
-      check(
-        footer.get(label) === index + 1,
-        `the root footer never showed ${label} nested at depth ${index + 1} (deepest seen: ${footer.get(label) ?? "never"})`,
-      );
-    check(footerTotal !== "", "the root footer never showed a usage total in its header");
-    log(
-      `footer ok: ${childLabels.map((l) => `${l}@${footer.get(l)}`).join(" ")}, total ${footerTotal}`,
-    );
 
-    // 4. Structure: four terminals with the right labels and parent links.
-    const byLabel = new Map<string, HcTerminal>();
-    for (const t of seen.values()) {
-      const label = t.labels?.["pelegate.label"];
-      if (label) byLabel.set(label, t);
-    }
-    const root = seen.get(rootAddress);
-    check(root, `the root terminal ${rootAddress} was never seen`);
-    check(
-      seen.size === SMOKE.labels.length,
-      `expected ${SMOKE.labels.length} terminals in the isolated core, saw ${seen.size}: ${[...seen.keys()].join(", ")}`,
-    );
-    let parent = root!;
-    const scope = byLabel.get(SMOKE.labels[1])?.labels?.["pelegate.scope"];
-    for (const label of SMOKE.labels.slice(1)) {
-      const t = byLabel.get(label);
-      check(t, `no terminal with pelegate.label=${label} appeared`);
-      for (const key of ["pelegate.run", "pelegate.owner", "pelegate.scope"])
-        check(t!.labels?.[key], `terminal ${t!.address} (${label}) lacks label ${key}`);
-      check(
-        t!.labels!["pelegate.scope"] === scope,
-        `terminal ${t!.address} (${label}) has scope ${t!.labels!["pelegate.scope"]}, expected ${scope}`,
-      );
-      check(
-        t!.parent === parent.address,
-        `terminal ${t!.address} (${label}) has parent ${t!.parent}, expected ${parent.address}`,
-      );
-      parent = t!;
-    }
-    log(
-      `structure ok: ${SMOKE.labels.map((l, i) => `${l}=${i === 0 ? rootAddress : byLabel.get(l)!.address}`).join(" ")}`,
-    );
-
-    // 5. The haiku: the poet's exact text reached the root as a delivered result and the report.
-    const poet = byLabel.get(SMOKE.labels[SMOKE.poetDepth])!;
-    const expected = haiku(poet.labels!["pelegate.run"]!);
-    const texts = rootSession.entries.map(entryText);
-    const delivered = texts.filter(
-      (text) => text.includes('kind="result"') && extractHaiku(text) === expected,
-    );
-    check(
-      delivered.length > 0,
-      `the root never received a result carrying the poet's haiku ${JSON.stringify(expected)}`,
-    );
-    const final = rootSession.entries.find(
-      (entry) =>
-        entry.message?.role === "assistant" && textOf(entry.message).startsWith(FINAL_PREFIX),
-    )!;
-    check(
-      extractHaiku(textOf(final.message!)) === expected,
-      `the root's final report does not carry the poet's exact haiku: ${textOf(final.message!)}`,
-    );
-    log(`haiku ok: ${JSON.stringify(expected)}`);
-
-    // 6. Depth: mailbox state and bootstrap, plus the live child environment.
-    const mailboxes = readMailboxes(iso.dirs.agentDir);
-    for (const [depth, label] of SMOKE.labels.entries()) {
-      if (depth === 0) continue;
-      const box = mailboxes.find((m) => m.state?.label === label || m.bootstrap?.label === label);
-      check(
-        box,
-        `no mailbox for ${label} under ${join(iso.dirs.agentDir, "pelegate", "mailboxes")}`,
-      );
-      check(
-        box!.bootstrap?.depth === depth,
-        `${label}'s bootstrap records depth ${box!.bootstrap?.depth}, expected ${depth}`,
-      );
-      check(
-        box!.state?.depth === depth,
-        `${label}'s agent state records depth ${box!.state?.depth}, expected ${depth}`,
-      );
-      // The faux model reports estimated tokens (and no cost), so every child's usage is above 0.
-      const u = box!.state?.usage;
-      check(
-        u !== undefined && u.input + u.output + u.cacheRead + u.cacheWrite > 0,
-        `${label}'s agent state carries no token usage (${JSON.stringify(u)}); the child runtime should publish it on settle`,
-      );
-    }
-    log(
-      `mailboxes ok: ${mailboxes.length} under the temp data root (${mailboxes.map((m) => `${m.state?.label}:${m.state?.lifecycle}`).join(" ")})`,
-    );
-
-    // 7. Isolation: every process the core ran names only the private socket.
-    const depthsSeen: string[] = [];
-    for (const [pid, { env, cmd }] of environs) {
-      const leaked = Object.entries(env).filter(
-        ([, value]) => value.includes("/herdr-core/") && !value.startsWith(iso.dirs.base),
-      );
-      check(
-        !leaked.length,
-        `pid ${pid} (${cmd}) references a herdr-core path outside the temp base: ${leaked.map(([k, v]) => `${k}=${v}`).join(" ")}`,
-      );
-      if (env.HC_TERMINAL_SOCKET)
-        check(
-          env.HC_TERMINAL_SOCKET === iso.socket,
-          `pid ${pid} (${cmd}) has HC_TERMINAL_SOCKET ${env.HC_TERMINAL_SOCKET}, expected ${iso.socket}`,
+      // 7. Isolation: every process the core ran names only the private socket.
+      const depthsSeen: string[] = [];
+      for (const [pid, { env, cmd }] of environs) {
+        const leaked = Object.entries(env).filter(
+          ([, value]) => value.includes("/herdr-core/") && !value.startsWith(iso.dirs.base),
         );
-      if (env.HC_SESSION)
         check(
-          env.HC_SESSION === iso.session,
-          `pid ${pid} (${cmd}) has HC_SESSION ${env.HC_SESSION}, expected ${iso.session}`,
+          !leaked.length,
+          `pid ${pid} (${cmd}) references a herdr-core path outside the temp base: ${leaked.map(([k, v]) => `${k}=${v}`).join(" ")}`,
         );
-      const label = [...seen.values()].find((t) => t.pid === pid)?.labels?.["pelegate.label"];
-      const depth = label ? SMOKE.labels.indexOf(label as (typeof SMOKE.labels)[number]) : -1;
-      if (depth > 0) {
-        check(
-          env.PELEGATE_DEPTH === String(depth),
-          `${label} (pid ${pid}) ran with PELEGATE_DEPTH=${env.PELEGATE_DEPTH}, expected ${depth}`,
-        );
-        depthsSeen.push(`${label}=${env.PELEGATE_DEPTH}`);
+        if (env.HC_TERMINAL_SOCKET)
+          check(
+            env.HC_TERMINAL_SOCKET === iso.socket,
+            `pid ${pid} (${cmd}) has HC_TERMINAL_SOCKET ${env.HC_TERMINAL_SOCKET}, expected ${iso.socket}`,
+          );
+        if (env.HC_SESSION)
+          check(
+            env.HC_SESSION === iso.session,
+            `pid ${pid} (${cmd}) has HC_SESSION ${env.HC_SESSION}, expected ${iso.session}`,
+          );
+        const label = [...seen.values()].find((t) => t.pid === pid)?.labels?.["pelegate.label"];
+        const depth = label ? SMOKE.labels.indexOf(label as (typeof SMOKE.labels)[number]) : -1;
+        if (depth > 0) {
+          check(
+            env.PELEGATE_DEPTH === String(depth),
+            `${label} (pid ${pid}) ran with PELEGATE_DEPTH=${env.PELEGATE_DEPTH}, expected ${depth}`,
+          );
+          depthsSeen.push(`${label}=${env.PELEGATE_DEPTH}`);
+        }
       }
-    }
-    check(
-      depthsSeen.length === SMOKE.poetDepth,
-      `captured the environment of ${depthsSeen.length} agent processes (${depthsSeen.join(" ")}), expected ${SMOKE.poetDepth}`,
-    );
-    log(
-      `isolation ok: ${environs.size} process environments checked; PELEGATE_DEPTH ${depthsSeen.join(" ")}`,
-    );
-
-    // 8. Close on result: with no stop_agent call, every child terminal ends and is removed by
-    // itself within the settings' bound once the root has the haiku.
-    const stopCalls = rootSession.entries.filter((entry) =>
-      JSON.stringify(entry.message?.content ?? "").includes('"name":"stop_agent"'),
-    );
-    check(
-      SMOKE.rootStops || stopCalls.length === 0,
-      `the root called stop_agent ${stopCalls.length} times; this run relies on close on result`,
-    );
-    const { closeOnResultDelayMs, stopGraceMs, stopVerifyTimeoutMs } = DEFAULTS.delegation;
-    const boundMs =
-      closeOnResultDelayMs + stopGraceMs + stopVerifyTimeoutMs + SMOKE.timeouts.closeSlackMs;
-    const stopBy = Date.now() + boundMs;
-    for (;;) {
-      const left = (await hc.list(true))
-        .map((t) => seen.get(t.address) ?? t)
-        .filter((t) => t.labels?.["pelegate.run"]);
-      if (!left.length) break;
       check(
-        Date.now() < stopBy,
-        `child terminals not closed ${boundMs} ms after the final report (closeOnResultDelayMs + stopGraceMs + stopVerifyTimeoutMs + slack): ${left.map((t) => `${t.address}:${t.labels?.["pelegate.label"]}:${t.state}`).join(", ")}`,
+        depthsSeen.length === SMOKE.poetDepth,
+        `captured the environment of ${depthsSeen.length} agent processes (${depthsSeen.join(" ")}), expected ${SMOKE.poetDepth}`,
       );
-      await sleep(SMOKE.timeouts.pollMs);
+      log(
+        `isolation ok: ${environs.size} process environments checked; PELEGATE_DEPTH ${depthsSeen.join(" ")}`,
+      );
+
+      // 8. Close on result: with no stop_agent call, every child terminal ends and is removed by
+      // itself within the settings' bound once the root has the haiku.
+      const stopCalls = rootSession.entries.filter((entry) =>
+        JSON.stringify(entry.message?.content ?? "").includes('"name":"stop_agent"'),
+      );
+      check(
+        SMOKE.rootStops || stopCalls.length === 0,
+        `the root called stop_agent ${stopCalls.length} times; this run relies on close on result`,
+      );
+      const { closeOnResultDelayMs, stopGraceMs, stopVerifyTimeoutMs } = DEFAULTS.delegation;
+      const boundMs =
+        closeOnResultDelayMs + stopGraceMs + stopVerifyTimeoutMs + SMOKE.timeouts.closeSlackMs;
+      const stopBy = Date.now() + boundMs;
+      for (;;) {
+        const left = (await hc.list(true))
+          .map((t) => seen.get(t.address) ?? t)
+          .filter((t) => t.labels?.["pelegate.run"]);
+        if (!left.length) break;
+        check(
+          Date.now() < stopBy,
+          `child terminals not closed ${boundMs} ms after the final report (closeOnResultDelayMs + stopGraceMs + stopVerifyTimeoutMs + slack): ${left.map((t) => `${t.address}:${t.labels?.["pelegate.label"]}:${t.state}`).join(", ")}`,
+        );
+        await sleep(SMOKE.timeouts.pollMs);
+      }
+      mark("childrenStopped");
+      log(
+        `close ok: all ${SMOKE.labels.length - 1} child terminals closed by themselves, no stop_agent call`,
+      );
     }
-    mark("childrenStopped");
-    log(
-      `close ok: all ${SMOKE.labels.length - 1} child terminals closed by themselves, no stop_agent call`,
-    );
   } catch (error) {
     failure = error;
     log(`FAILED: ${error instanceof Error ? error.message : String(error)}`);

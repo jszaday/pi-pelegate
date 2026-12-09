@@ -1,0 +1,57 @@
+name: Smoke (pi-bg)
+
+# Cross-repo smoke: real pi, pelegate and pi-bg on a private herdr-core, with a scripted faux model
+# (no API key). Not a required check: it clones pi-bg, so a pi-bg change can fail it. See
+# scripts/smoke/bg-scenario.ts.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 6 * * 1"
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: smoke-pi-bg-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The pi-bg ref to clone. jszaday/pi-bg#43 (pi-bg:query, which pelegate needs to see running
+  # tasks) is not merged yet. Switch to `main` once it merges.
+  PELEGATE_SMOKE_PIBG_REF: feat/task-events
+  # herdr-core version (no leading v); the installer checks the download against its manifest hash.
+  HC_VERSION: 0.1.23
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+        timeout-minutes: 5
+      # Pinned to the pi version in devDependencies.
+      - run: npm i -g @earendil-works/pi-coding-agent@1.8.0
+        timeout-minutes: 5
+      - run: curl -fsSL https://releases.herdr.dev/core/install.sh | sh
+        timeout-minutes: 3
+      - run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - run: hc --version && pi --version
+      - run: npm run smoke:pi-bg
+        timeout-minutes: 8
+        env:
+          PELEGATE_SMOKE: "1"
+          PELEGATE_SMOKE_LOG_DIR: ${{ runner.temp }}/smoke-logs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: smoke-pi-bg-logs
+          path: ${{ runner.temp }}/smoke-logs
+          if-no-files-found: ignore

@@ -28,7 +28,7 @@ export const NOTED = "Noted.";
 
 export type Block =
   | { type: "text"; text: string }
-  | { type: "toolCall"; name: string; arguments: Record<string, string> };
+  | { type: "toolCall"; name: string; arguments: Record<string, string | boolean> };
 
 /** Loosely typed transcript message: only the fields the script reads. */
 export interface ScriptMessage {
