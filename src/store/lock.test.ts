@@ -239,6 +239,75 @@ test("owner retirement after observation during acquisition is contention", (t) 
   }
 });
 
+test("release of a newly observed owner during acquisition is contention", (t) => {
+  const path = temporaryPath();
+  const first = acquireProcessLock(path);
+  const firstPath = join(path, readdirSync(path)[0]!);
+  const originalRead = fs.readFileSync;
+  let swapped = false;
+  let second: ReturnType<typeof acquireProcessLock> | undefined;
+  let secondPath: string | undefined;
+  let secondReleased = false;
+  t.mock.method(fs, "readFileSync", (file: string, encoding: "utf8") => {
+    if (file === firstPath && !swapped) {
+      swapped = true;
+      first.release();
+      second = acquireProcessLock(path);
+      secondPath = join(path, readdirSync(path)[0]!);
+    } else if (file === secondPath && !secondReleased) {
+      secondReleased = true;
+      second!.release();
+    }
+    return originalRead(file, encoding);
+  });
+  syncBuiltinESMExports();
+
+  try {
+    throws(
+      () => acquireProcessLock(path),
+      (error: unknown) => error instanceof ProcessLockOccupiedError,
+    );
+    equal(secondReleased, true);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    rmSync(dirname(path), { recursive: true, force: true });
+  }
+});
+
+test("a corrupt newly observed owner during acquisition stays unverifiable", (t) => {
+  const path = temporaryPath();
+  const first = acquireProcessLock(path);
+  const firstPath = join(path, readdirSync(path)[0]!);
+  const originalRead = fs.readFileSync;
+  let swapped = false;
+  let second: ReturnType<typeof acquireProcessLock> | undefined;
+  let secondPath: string | undefined;
+  t.mock.method(fs, "readFileSync", (file: string, encoding: "utf8") => {
+    if (file === firstPath && !swapped) {
+      swapped = true;
+      first.release();
+      second = acquireProcessLock(path);
+      secondPath = join(path, readdirSync(path)[0]!);
+      writeFileSync(secondPath, "not json");
+    }
+    return originalRead(file, encoding);
+  });
+  syncBuiltinESMExports();
+
+  try {
+    throws(
+      () => acquireProcessLock(path),
+      (error: unknown) => error instanceof ProcessLockUnverifiableError,
+    );
+    assert(secondPath);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    rmSync(dirname(path), { recursive: true, force: true });
+  }
+});
+
 test("replacement owner during acquisition remains protected", (t) => {
   const path = temporaryPath();
   const lease = acquireProcessLock(path);

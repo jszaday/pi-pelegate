@@ -12,6 +12,10 @@ All notable changes to this project are documented in this file. The format foll
 
 - **Breaking:** the bundled `implementer`, `researcher`, `reviewer`, `scout`, `ship` and `validator` definitions. Delegating to one now fails with the unknown-definition error; define it in `<agentDir>/pelegate/agents` or `.pi/pelegate/agents` (see the README, "Agent definitions").
 
+### Fixed
+
+- A mailbox append no longer fails with "Unable to verify mailbox sequence lock" when the lock holder releases while another sender is contending; this is now treated as contention and retried.
+
 ## [0.1.0] - 2026-12-04
 
 First release: a pi extension that ports agent delegation and messaging from pi-herdsman onto herdr-core (`hc`).
