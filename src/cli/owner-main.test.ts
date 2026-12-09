@@ -14,6 +14,7 @@ import type { PeerService } from "../ports/services.ts";
 import { TOOLS } from "../tools/registry.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
 import { createMcpServer } from "./mcp.ts";
+import { openOwnerWakeQueue, ownerWakeKey } from "../adapters/claude-owner-notifier.ts";
 import { openOwnerMcp } from "./owner-main.ts";
 
 const PI = "/opt/pi/bin/pi";
@@ -30,7 +31,7 @@ const noPeers: PeerService = {
 };
 
 /** An owner MCP over the fake hc and a temp agent dir; a launched child reports `ready` at once. */
-function fixture(t: TestContext, options: { projectTrusted?: boolean } = {}) {
+function fixture(t: TestContext, options: { projectTrusted?: boolean; terminalId?: string } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "pelegate-owner-main-"));
   const agentDir = join(dir, "agent");
   const cwd = join(dir, "work");
@@ -49,6 +50,16 @@ function fixture(t: TestContext, options: { projectTrusted?: boolean } = {}) {
     clock,
     logger,
   });
+  // The owner's own terminal ("t1" in the fake), the parent its children launch from.
+  if (options.terminalId !== undefined)
+    void hc.run({
+      argv: ["claude"],
+      cwd,
+      env: {},
+      labels: {},
+      outlive_parent: false,
+      no_notify: false,
+    });
   const runs: HcRunParams[] = [];
   const realRun = hc.run.bind(hc);
   hc.run = async (params, signal) => {
@@ -68,7 +79,13 @@ function fixture(t: TestContext, options: { projectTrusted?: boolean } = {}) {
     return terminal;
   };
   const alerts: string[] = [];
-  const identity = ownerIdentity({ sessionId: SESSION, scopeId: SESSION, cwd, agentDir });
+  const identity = ownerIdentity({
+    sessionId: SESSION,
+    scopeId: SESSION,
+    cwd,
+    agentDir,
+    ...(options.terminalId !== undefined ? { terminalId: options.terminalId } : {}),
+  });
   const owner = openOwnerMcp({
     env: { PATH: "/usr/bin" },
     extensionPath: "/opt/pelegate/src/index.ts",
@@ -212,6 +229,62 @@ test("a result written by a child reaches the owner wake queue through the watch
   const [entry] = x.owner.wake.list();
   assert.match(entry!.value.text, /found it in src\/a\.ts/);
   assert.equal(entry!.value.wake, true);
+});
+
+/** A child's result for the owner, written to its mailbox as the child's `result` injection would be. */
+async function childReplies(x: ReturnType<typeof fixture>) {
+  await x.owner.started;
+  const reply = await x.call("delegate_agent", { definition: "scout", task: "look", label: "kid" });
+  assert.notEqual(reply.isError, true, text(reply));
+  const run = x.runs[0]!;
+  x.store.append(run.env.PELEGATE_MAILBOX!, "result", {
+    version: 1,
+    kind: "result",
+    id: "99999999-9999-4999-8999-999999999999",
+    runId: run.env.PELEGATE_RUN_ID!,
+    ownerSessionId: SESSION,
+    scopeId: SESSION,
+    label: "kid",
+    createdAt: x.clock.now(),
+    requestId: "88888888-8888-4888-8888-888888888888",
+    piSessionId: "child-session",
+    outcome: "completed",
+    text: "found it after the clear",
+    completedAt: x.clock.now(),
+  });
+  await x.until(() => x.owner.wake.list().length > 0);
+}
+
+test("after /clear the hook, under a new session id, reads the notice the server queued under the old one", async (t) => {
+  const x = fixture(t, { terminalId: "t1" });
+  await childReplies(x);
+  const dataRoot = join(x.agentDir, "pelegate");
+  // The hook payload now carries a new session id; the terminal is the same.
+  const hook = openOwnerWakeQueue(
+    dataRoot,
+    ownerWakeKey({ sessionId: "after-clear-session", terminalId: "t1" }),
+  );
+  assert.match(hook.list()[0]!.value.text, /found it after the clear/);
+});
+
+test("without a terminal the hook's queue differs after /clear; another terminal never sees it", async (t) => {
+  const x = fixture(t, { terminalId: "t1" });
+  await childReplies(x);
+  const dataRoot = join(x.agentDir, "pelegate");
+  const other = openOwnerWakeQueue(
+    dataRoot,
+    ownerWakeKey({ sessionId: SESSION, terminalId: "t2" }),
+  );
+  assert.deepEqual(other.list(), []);
+  const noTerminal = openOwnerWakeQueue(
+    dataRoot,
+    ownerWakeKey({ sessionId: "after-clear-session" }),
+  );
+  assert.deepEqual(noTerminal.list(), []);
+  assert.notEqual(
+    ownerWakeKey({ sessionId: SESSION }),
+    ownerWakeKey({ sessionId: "after-clear-session" }),
+  );
 });
 
 test("project definitions load only when the project is trusted; negative control", async (t) => {
