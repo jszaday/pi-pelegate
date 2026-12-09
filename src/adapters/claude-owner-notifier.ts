@@ -4,10 +4,12 @@
 // queued text to stderr and exits 2, which is what wakes Claude Code.
 //
 // Decisions:
-// - The queue is `<dataRoot>/owner-wake/<sha256 of the session id>/`, written with the same atomic
-//   queue primitive as a child's injections. The session id is hashed because it comes from the
-//   environment and must not be able to name a path; the directory is checked to sit directly
-//   under the real `owner-wake` root.
+// - The queue is `<dataRoot>/owner-wake/<sha256 of the queue key>/`, written with the same atomic
+//   queue primitive as a child's injections. The key (`ownerWakeKey`) is the hc terminal id when
+//   the owner runs inside one, else the session id: Claude Code's `/clear` gives the hook a new
+//   session id while the MCP server keeps the one it was spawned with, and only the terminal is
+//   common to both. The key is hashed because it comes from the environment and must not be able to
+//   name a path; the directory is checked to sit directly under the real `owner-wake` root.
 // - `onDelivered` is called only after the file is durable (written, fsynced, renamed, directory
 //   synced), so the owner watcher marks a mailbox record processed only once the text cannot be
 //   lost. A failed write calls `onFailed` (the watcher keeps the record and retries); with no
@@ -45,18 +47,27 @@ export function parseOwnerWake(raw: unknown): OwnerWakeRecord | undefined {
   return { text, wake, kind, at };
 }
 
-// TODO(owner-wake-gc): the queue directory of a session that never returns (and any undelivered
-// entries in it) stays under `owner-wake/`. Current behavior: nothing collects it.
+// TODO(owner-wake-gc): the queue directory of a key that never returns (a session outside hc, or a
+// terminal that is gone; any undelivered entries in it) stays under `owner-wake/`. Current behavior: nothing collects it.
 const WAKE_ROOT = "owner-wake";
 
-/** The queue of the owner session `sessionId` under `dataRoot`; created on first write. */
+/**
+ * The key naming an owner's wake queue, shared by the MCP server (writer) and `hook rewake`
+ * (reader). Inside an hc terminal it is the terminal, which survives `/clear`; outside one it is
+ * the session id, so a `/clear` there still strands notices (documented in docs/cli.md).
+ */
+export function ownerWakeKey(who: { sessionId: string; terminalId?: string }): string {
+  return who.terminalId !== undefined ? `terminal:${who.terminalId}` : `session:${who.sessionId}`;
+}
+
+/** The wake queue named by `key` (see `ownerWakeKey`) under `dataRoot`; created on first write. */
 export function openOwnerWakeQueue(
   dataRoot: string,
-  sessionId: string,
+  key: string,
   warn?: (message: string) => void,
 ): FileQueue<OwnerWakeRecord> {
   const root = join(dataRoot, WAKE_ROOT);
-  const directory = join(root, createHash("sha256").update(sessionId).digest("hex"));
+  const directory = join(root, createHash("sha256").update(key).digest("hex"));
   const expected = join(realpathAllowingMissing(dataRoot), WAKE_ROOT);
   if (realpathAllowingMissing(root) !== expected)
     throw new Error(

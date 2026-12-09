@@ -286,15 +286,9 @@ Deferred items only. Priority: P2 important, P3 later.
 - Trigger: users want project definitions from a Claude owner without the env. Candidate: read pi's trust store.
 - Pointer: `projectTrusted` in `src/cli/main.ts` and `openOwnerMcp` in `src/cli/owner-main.ts`.
 
-## P2: `claude-owner-clear`
-
-- Current behavior: the owner MCP server writes its wake queue under the session id it was spawned with, and `hook rewake` reads the queue of the id in the hook payload; after `/clear` the two differ, so notices queue where no hook reads until the MCP server restarts (`/mcp` reconnect) or the old session resumes. Peer messages share the older `hook-clear-inbox` gap.
-- Trigger: a live test or user shows lost wakes after `/clear`. A fix is a pointer file written by the hook (keyed by terminal id or parent pid) that the server follows, or reading the queue of every session the server has served.
-- Pointer: `TODO(claude-owner-clear)` in `src/cli/owner-main.ts`.
-
 ## P3: `owner-wake-gc`
 
-- Current behavior: `<data root>/owner-wake/<hash of session id>/` directories of sessions that never come back, with any undelivered entries, are never collected.
+- Current behavior: `<data root>/owner-wake/<hash of queue key>/` directories (key: hc terminal id, or the session id outside hc) that never come back, with any undelivered entries, are never collected. A `/clear` inside hc no longer adds one.
 - Trigger: `owner-wake/` growth is observed, or retention gains a sweep for per-session directories.
 - Pointer: `TODO(owner-wake-gc)` in `src/adapters/claude-owner-notifier.ts`.
 

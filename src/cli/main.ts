@@ -19,7 +19,7 @@ import { createHcClient } from "../backend/hc-client.ts";
 import { claudeMcpConfig } from "../core/claude-launch.ts";
 import { resolveHcEndpoint } from "../backend/hc-endpoint.ts";
 import { hasChildContract, readProcessEnv } from "../adapters/env-reader.ts";
-import { openOwnerWakeQueue } from "../adapters/claude-owner-notifier.ts";
+import { openOwnerWakeQueue, ownerWakeKey } from "../adapters/claude-owner-notifier.ts";
 import { createNodeLaunchHost, nodeEndpointFs, nodeIds } from "../adapters/host.ts";
 import { createNodeClock } from "../adapters/node-clock.ts";
 import { KINDS } from "../kinds/registry.ts";
@@ -248,7 +248,7 @@ async function run(argv: string[]): Promise<number> {
       // Only a non-child `hook rewake` reads the owner wake queue; a failure to open it (a link
       // under the data root) is reported by rewakeExit as one stderr line.
       ...(hook && command.name === "hook" && command.action === "rewake"
-        ? { ownerWake: openOwnerWakeQueue(dataRoot, sessionId, (m) => logger.warn(m)) }
+        ? { ownerWake: openOwnerWakeQueue(dataRoot, ownerWakeKey(identity), (m) => logger.warn(m)) }
         : {}),
       serveMcp: async () => {
         const owner = ownerMcp
