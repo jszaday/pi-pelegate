@@ -200,3 +200,15 @@ Deferred items only. Priority: P2 important, P3 later.
 - Current behavior: `PeerServiceImpl` errors carry pi-specific actions (for example "run /reload", "start pi inside an hc terminal", "use notify_owner"), which the CLI prints unchanged. The CLI also reads settings from pi's `settings.json` files.
 - Trigger: the runtime is split from the pi extension, or a CLI user is confused by a pi-only action.
 - Pointer: `#unavailable` in `src/services/peers.ts`.
+
+## P3: `mcp-stateless-revision`
+
+- Current behavior: `pelegate mcp` speaks the initialize-handshake MCP revisions (2024-11-05 through 2025-11-25). A client that only speaks the stateless 2026-07-28 revision (no `initialize`, `server/discover`) gets JSON-RPC -32601.
+- Trigger: a target client drops handshake support.
+- Pointer: `createMcpServer` in `src/cli/mcp.ts`.
+
+## P3: `mcp-tool-wording`
+
+- Current behavior: the MCP tools reuse the extension's descriptions unchanged, so they speak of "pi sessions" and say replies "arrive automatically as messages". For a Claude Code caller no inbound delivery exists yet, so a reply is only seen by asking the peer to write back and the caller running another tool.
+- Trigger: inbound delivery into Claude Code lands, or a caller misreads the wording.
+- Pointer: `MCP_TOOL_DEFS` in `src/cli/mcp-tools.ts`.
