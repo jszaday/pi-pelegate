@@ -89,3 +89,9 @@ test("sanitizeErrorText: redacts credentials in any URL scheme and in env-style 
   assert.match(out, /postgres:\/\/\[REDACTED\]@db\/x/);
   assert.equal(sanitizeErrorText("npm test -- --grep tokenize"), "npm test -- --grep tokenize");
 });
+
+test("sanitizeErrorText: a very long run of scheme characters is scanned in linear time", () => {
+  // A quadratic scheme match would take minutes here and hit the test timeout.
+  const out = sanitizeErrorText("a.".repeat(300_000));
+  assert.equal(out.length, 600_000);
+});
