@@ -58,6 +58,7 @@ const SEQUENCE_DIGITS = 10; // pelegate-protocol: queue file name format
 
 const NAME = new RegExp(`^[0-9]{${SEQUENCE_DIGITS}}-[0-9a-f-]{36}\\.json$`);
 const REJECTED = ".rejected";
+const CLAIMED = ".claimed-";
 
 const isObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
@@ -89,6 +90,13 @@ export function parseSettled(raw: unknown): SettledEvent | undefined {
 export interface QueueEntry<T> {
   name: string;
   value: T;
+}
+
+/** An entry taken by `FileQueue.claim`, not yet delivered or restored. */
+export interface ClaimedEntry {
+  name: string;
+  from: string;
+  claimed: string;
 }
 
 export interface FileQueueOptions<T> {
@@ -160,6 +168,30 @@ export class FileQueue<T> {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
+  }
+
+  /**
+   * Takes one entry for delivery by renaming it out of the queue: of two readers (the Stop and
+   * rewake hooks run in parallel) exactly one wins. Returns undefined when the entry is already
+   * gone (another reader has it). The caller then calls `release`.
+   */
+  claim(name: string): ClaimedEntry | undefined {
+    if (!NAME.test(name)) throw new Error(`"${name}" is not a queue entry name of this build.`);
+    const from = join(this.#o.directory, name);
+    const to = `${from}${CLAIMED}${randomUUID()}`;
+    try {
+      renameSync(from, to);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
+    return { name, from, claimed: to };
+  }
+
+  /** Finishes a claim: `delivered` deletes the entry, `restore` puts it back for the next reader. */
+  release(entry: ClaimedEntry, outcome: "delivered" | "restore"): void {
+    if (outcome === "restore") renameSync(entry.claimed, entry.from);
+    else unlinkSync(entry.claimed);
   }
 
   /** Removes every entry; used when a new runtime takes the queue over. */

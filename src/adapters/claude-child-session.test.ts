@@ -151,3 +151,26 @@ test("abort survives a throwing listener and still reaches the others", (t) => {
   assert.deepEqual(seen, [{ aborted: true }]);
   assert.equal(logger.at("error").length, 1);
 });
+
+test("after abort a prompt cannot be delivered, with cause and action; a steer still queues", (t) => {
+  const { session, queues } = make(t);
+  session.abort();
+  assert.throws(
+    () => session.sendUserMessage("continue", "prompt"),
+    /nothing can wake it.*Action:/,
+  );
+  assert.equal(queues.injections.list().length, 0);
+  session.sendUserMessage("steer", "steer");
+  assert.equal(queues.injections.list().length, 1);
+});
+
+test("a real settle after abort lets prompts queue again", (t) => {
+  const { session, queues, clock } = make(t);
+  session.open();
+  session.onSettled(() => {});
+  session.abort();
+  queues.settled.append({ sessionId: "sid", stopHookActive: false, at: 1, finalText: "r" });
+  clock.advance(250);
+  session.sendUserMessage("again", "prompt");
+  assert.equal(queues.injections.list().length, 1);
+});
