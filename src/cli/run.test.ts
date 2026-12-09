@@ -101,6 +101,9 @@ async function world(t: T) {
     who,
     out: (s) => out.push(s),
     err: (s) => err.push(s),
+    serveMcp: async () => {
+      out.push("mcp served");
+    },
   };
   const tick = () => new Promise<void>((r) => setImmediate(r));
   return { w, pi, cli, deps, out, err, settings, tick };
@@ -255,4 +258,10 @@ test("a second message during one watch stays unprocessed for the next watch", a
     .filter((r) => !x.w.store.isProcessed(inbox, "peer", r.record.id));
   assert.equal(pending.length, 1);
   assert.equal((pending[0]!.record as { text: string }).text, "second");
+});
+
+test("mcp delegates to the injected server and exits 0", async (t) => {
+  const x = await world(t);
+  assert.equal(await runCommand({ name: "mcp" }, "json", x.deps), EXIT_OK);
+  assert.deepEqual(x.out, ["mcp served"]);
 });

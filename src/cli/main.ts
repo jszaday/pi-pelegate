@@ -2,9 +2,10 @@
 // The CLI composition root: the one file that reads `process.env`, builds the concrete runtime
 // (hc client, file mailbox store, peer service) and hands it to `runCommand`. It never imports pi;
 // the runtime it wires is the same one the extension uses, with a stdout Notifier in place of pi's.
-//   node src/cli/main.ts whoami | peers | message <peer> <text...> | watch [--timeout-ms N]
+//   node src/cli/main.ts whoami | peers | message <peer> <text...> | watch [--timeout-ms N] | mcp
 
 import { readFileSync } from "node:fs";
+import { createInterface } from "node:readline";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createHcClient } from "../backend/hc-client.ts";
@@ -20,6 +21,8 @@ import { FileMailboxStore } from "../store/mailbox.ts";
 import { FilePeerInboxCollector } from "../store/peer-gc.ts";
 import { parseArgs } from "./args.ts";
 import { resolveAgentDir, resolveName, resolveSession } from "./config.ts";
+import { createMcpServer, serveLines } from "./mcp.ts";
+import { mcpTools } from "./mcp-tools.ts";
 import { FirstNoticeNotifier } from "./notifier.ts";
 import { EXIT_USAGE, runCommand } from "./run.ts";
 
@@ -79,6 +82,15 @@ async function main(): Promise<number> {
     logger,
   });
   const notifier = new FirstNoticeNotifier((text, level) => console.error(`[${level}] ${text}`));
+  const identity = {
+    role: "owner" as const,
+    sessionId,
+    cwd,
+    agentDir,
+    scopeId: sessionId,
+    depth: 0,
+    ...(endpoint.callerTerminalId !== undefined ? { terminalId: endpoint.callerTerminalId } : {}),
+  };
   // TODO(cli-peer-service-pi-wording): the peer service's error actions are written for pi users
   // ("run /reload", "start pi inside an hc terminal"); the CLI prints them unchanged.
   const peers = new PeerServiceImpl({
@@ -87,15 +99,7 @@ async function main(): Promise<number> {
     logger,
     trace: { emit() {} },
     settings,
-    identity: {
-      role: "owner",
-      sessionId,
-      cwd,
-      agentDir,
-      scopeId: sessionId,
-      depth: 0,
-      ...(endpoint.callerTerminalId !== undefined ? { terminalId: endpoint.callerTerminalId } : {}),
-    },
+    identity,
     pelegateVersion: packageVersion(),
     hc,
     store,
@@ -125,6 +129,22 @@ async function main(): Promise<number> {
       },
       out: (text) => console.log(text),
       err: (text) => console.error(text),
+      serveMcp: async () => {
+        const server = createMcpServer({
+          tools: mcpTools({
+            settings,
+            identity,
+            peers,
+            clock,
+            insideHc: endpoint.callerTerminalId !== undefined,
+            log: (m) => logger.warn(m),
+          }),
+          info: { name: "pelegate", version: packageVersion() },
+          log: (m) => logger.warn(m),
+        });
+        const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+        await serveLines(server, input, (frame) => process.stdout.write(`${frame}\n`));
+      },
     });
   } finally {
     await hc.close();

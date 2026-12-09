@@ -40,6 +40,8 @@ export const LAYER_PATHS: Record<string, string[]> = {
   adapters: ["adapters/"],
   // The CLI's composition root; listed before `cli` because the first match wins.
   "cli-root": ["cli/main.ts"],
+  // The MCP adapter over the tool definitions; listed before `cli` for the same reason.
+  "cli-mcp-tools": ["cli/mcp-tools.ts"],
   cli: ["cli/"],
   roots: ["index.ts", "runtime/owner-root.ts", "runtime/child-root.ts"],
 };
@@ -151,6 +153,17 @@ export const LAYER_RULES: Record<string, LayerRule> = {
     env: false,
     otherPackages: false,
   },
+  // Adapts the extension's ToolDefs to MCP. Reuses tools/ (pi-free) and validates arguments with
+  // typebox as pi does for the extension; still no pi and no `process.env`.
+  "cli-mcp-tools": {
+    imports: ["ports", "settings", "presentation", "tools"],
+    typeImports: ["cli"],
+    node: false,
+    pi: "none",
+    typebox: "any",
+    env: false,
+    otherPackages: false,
+  },
   // The CLI composition root: wires the same concrete runtime as the owner root, minus pi.
   "cli-root": {
     imports: [
@@ -163,6 +176,7 @@ export const LAYER_RULES: Record<string, LayerRule> = {
       "services",
       "adapters",
       "cli",
+      "cli-mcp-tools",
     ],
     node: true,
     pi: "none",
