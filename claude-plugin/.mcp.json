@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "pelegate": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/scripts/pelegate-run",
+      "args": ["mcp"]
+    }
+  }
+}

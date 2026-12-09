@@ -26,6 +26,7 @@
     "src",
     "!src/**/*.test.ts",
     "skills",
+    "claude-plugin",
     "NOTICE"
   ],
   "type": "module",

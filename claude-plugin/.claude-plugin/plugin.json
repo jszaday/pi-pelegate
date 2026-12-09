@@ -1,0 +1,10 @@
+{
+  "name": "pelegate",
+  "version": "0.1.0",
+  "description": "pelegate for Claude Code: delegate to pi and Claude children, message peer sessions, and be woken by replies.",
+  "author": { "name": "pelegate contributors" },
+  "homepage": "https://github.com/jszaday/pi-pelegate#readme",
+  "repository": "https://github.com/jszaday/pi-pelegate",
+  "license": "Apache-2.0",
+  "keywords": ["delegation", "herdr-core", "subagents"]
+}
