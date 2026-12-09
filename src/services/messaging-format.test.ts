@@ -124,3 +124,18 @@ test("a result that handed back with running tasks says so and lists them", () =
   const plain = formatOwnerRecord(result({ text: "done" }), ctx)!;
   assert.doesNotMatch(plain.content, /background task/, "negative control: no tasks, no warning");
 });
+
+test("the running-tasks warning follows the header, ahead of a result that fills the budget", () => {
+  const long = "x".repeat(10000);
+  const notice = formatOwnerRecord(
+    result({ text: long, runningTasks: [{ id: "bg3", command: "npm test" }] }),
+    { ...ctx, resultMaxBytes: 800 },
+  )!;
+  const warning = notice.content.indexOf("not final");
+  assert.ok(warning > 0 && warning < notice.content.indexOf("xxxx"), "before the result text");
+  assert.ok(notice.content.indexOf("Agent ") < warning, "after the header line");
+  assert.ok(
+    new TextEncoder().encode(notice.content).length < 800 + 600,
+    "the warning is counted in the budget, not added on top",
+  );
+});

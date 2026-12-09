@@ -36,9 +36,14 @@ import type {
   Unsubscribe,
 } from "../ports/runtime.ts";
 import type { Settings } from "../settings/schema.ts";
+import { wakePiBg } from "./pi-bg-wake.ts";
+import type { PiEventEmitter } from "./pi-bg-tasks.ts";
 
 /** The part of pi's ExtensionAPI this adapter uses. */
-export type PiNotifierHost = Pick<ExtensionAPI, "sendMessage" | "on">;
+export type PiNotifierHost = Pick<ExtensionAPI, "sendMessage" | "on"> & {
+  /** pi's event bus; present on a real pi, used to wake a waiting pi-bg task. */
+  events?: PiEventEmitter;
+};
 
 export interface PiNotifierDeps {
   pi: PiNotifierHost;
@@ -198,6 +203,7 @@ export class PiNotifier implements Notifier {
         ...(streaming ? { deliverAs: wake ? "steer" : "followUp" } : {}),
       },
     );
+    wakePiBg(this.#deps.pi.events, `notice:${notice.kind}`);
     // pi's sendMessage is synchronous, but a host may return a promise; never leave it unhandled.
     if (result instanceof Promise) {
       result.then(

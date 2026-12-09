@@ -2019,6 +2019,16 @@ test("background: a new request is nudged again; open delegations postpone the n
   assert.ok(held.fx.session.beforeSettle(), "nudged once the hand-back is real");
 });
 
+test("background: a child whose context is retired is not nudged", async (t) => {
+  const host = new FakeRetirementHost();
+  const { fx, tasks } = await withTasks(t, { retirement: host });
+  tasks.tasks = [TASK];
+  host.compact("threshold");
+  assert.equal(fx.session.beforeSettle(), undefined);
+  await fx.settle();
+  assert.equal(fx.results()[0]!.runningTasks?.[0]?.id, "bg3", "the result still names the tasks");
+});
+
 test("background: a long task list is bounded and the rest counted", async (t) => {
   const { fx, tasks } = await withTasks(t);
   const many = Array.from({ length: 200 }, (_, i) => ({

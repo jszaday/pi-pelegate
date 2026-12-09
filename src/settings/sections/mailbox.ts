@@ -141,6 +141,6 @@ export const mailboxSection = section({
     minimum: 64,
     maximum: 8192,
     description:
-      "Longest error text a child writes into a startup outcome or a failed result; longer text is cut with a marker.",
+      "Longest error text a child writes into a startup outcome or a failed result; longer text is cut with a marker. Also bounds the running background task list a child names in its nudge and in a result.",
   }),
 });

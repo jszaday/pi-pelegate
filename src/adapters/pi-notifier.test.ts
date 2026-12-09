@@ -392,3 +392,35 @@ test("receipt: a receipt handler that throws is logged and does not fail the del
   });
   assert.ok(logger.at("error").some((l) => /mark failed/.test(String(l.fields?.error))));
 });
+
+test("a delivered notice wakes pi-bg after pi accepted it; a throwing bus does not fail it", (t) => {
+  const woke: unknown[] = [];
+  const pi = new FakePi();
+  const withBus = (emit: (c: string, d: unknown) => void) =>
+    Object.assign(pi, { events: { emit } }) as unknown as PiNotifierHost;
+  const make = (emit: (c: string, d: unknown) => void) => {
+    const settings = settingsWith();
+    const n = new PiNotifier({
+      pi: withBus(emit),
+      clock: new FakeClock(0),
+      logger: new CapturingLogger(),
+      settings: () => settings,
+    });
+    t.after(n.attach());
+    return n;
+  };
+  const ctx = new FakeContext();
+  const notifier = make((c, d) => woke.push([c, d, pi.sent.length]));
+  pi.emit("session_start", ctx.asContext());
+  notifier.deliver(notice());
+  assert.deepEqual(woke, [
+    ["pi-bg:wake", { v: 1, source: "pelegate", reason: "notice:result" }, 1],
+  ]);
+
+  let delivered = 0;
+  const bad = make(() => {
+    throw new Error("bus down");
+  });
+  bad.deliver(notice(), () => (delivered += 1));
+  assert.equal(delivered, 1, "negative control: a bus failure still counts as delivered");
+});
