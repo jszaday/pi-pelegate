@@ -16,6 +16,7 @@ import type { Clock, SelfIdentity } from "../ports/runtime.ts";
 import type { ChildRuntimeService, PeerService } from "../ports/services.ts";
 import { CHILD_TOOLS } from "../child-tools/registry.ts";
 import { COMMON_TOOLS } from "../tools/common-registry.ts";
+import { TOOLS } from "../tools/registry.ts";
 import { formatServiceError } from "../presentation/format.ts";
 import type { Settings } from "../settings/schema.ts";
 import { listPeers } from "../tools/list-peers.ts";
@@ -37,6 +38,12 @@ export const MCP_CHILD_TOOL_DEFS: readonly ToolDef<TSchema, ChildToolContext>[] 
   ...(COMMON_TOOLS as readonly ToolDef<TSchema, ChildToolContext>[]),
 ];
 
+/**
+ * The tools of a Claude Code owner: every owner tool the pi extension registers, plus the ones
+ * every agent gets. The same gate (`enabled`, schema functions) decides which are served.
+ */
+export const MCP_OWNER_TOOL_DEFS: readonly ToolDef[] = [...TOOLS, ...COMMON_TOOLS];
+
 export interface McpToolDeps {
   settings: Settings;
   /** The settings in force when a call runs (the owner's snapshot, in a child); default `settings`. */
@@ -46,6 +53,8 @@ export interface McpToolDeps {
   peers?: PeerService;
   /** Present exactly in child mode: serves MCP_CHILD_TOOL_DEFS with this runtime. */
   child?: ChildRuntimeService;
+  /** Present exactly in owner mode: serves MCP_OWNER_TOOL_DEFS over these services (their `peers` is the peer service). */
+  owner?: OwnerServices;
   clock: Clock;
   insideHc: boolean;
   log(message: string): void;
@@ -68,14 +77,18 @@ export function mcpTools(deps: McpToolDeps): McpTool[] {
     insideHc: deps.insideHc,
   };
   const gate = { settings: deps.settings, scope };
-  const services = {
-    delegation: absent("delegation"),
-    messaging: absent("messaging"),
-    inspection: absent("inspection"),
-    peers: deps.peers ?? absent("peers"),
-  } as OwnerServices;
+  const services =
+    deps.owner ??
+    ({
+      delegation: absent("delegation"),
+      messaging: absent("messaging"),
+      inspection: absent("inspection"),
+      peers: deps.peers ?? absent("peers"),
+    } as OwnerServices);
   let calls = 0;
-  const defs = (deps.child ? MCP_CHILD_TOOL_DEFS : MCP_TOOL_DEFS) as readonly ToolDef[];
+  const defs = (
+    deps.child ? MCP_CHILD_TOOL_DEFS : deps.owner ? MCP_OWNER_TOOL_DEFS : MCP_TOOL_DEFS
+  ) as readonly ToolDef[];
   return defs
     .filter((def) => def.enabled?.(gate) ?? true)
     .map((def) => {

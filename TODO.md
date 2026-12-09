@@ -271,5 +271,29 @@ Deferred items only. Priority: P2 important, P3 later.
 ## P3: `claude-child-delegate-onward`
 
 - Current behavior: a Claude Code child gets the child tools and `whoami` only, whatever its depth, so it cannot delegate onward even when the owner's bootstrap depth is below `delegation.maxAgentDepth`.
-- Trigger: a Claude child needs to delegate. It needs the owner side (`OwnerSide`, in `runtime/owner-root.ts`, a roots-layer file) built without pi.
+- Trigger: a Claude child needs to delegate. `OwnerSide` is now pi-free (`src/runtime/owner-side.ts`, built for the Claude owner by `openOwnerMcp` in `src/cli/owner-main.ts`); the child would need its wake queue and the owner tools gated by its allowed definitions.
 - Pointer: `openChildMcp` in `src/cli/child-main.ts`.
+
+## P3: `cli-owner-project-trust`
+
+- Current behavior: a Claude Code owner (`pelegate mcp` outside a child) loads project settings and project definitions (`<cwd>/.pi/pelegate/agents`) only when `PELEGATE_CLI_PROJECT_TRUSTED=1` is in its environment; otherwise it uses the bundled and global ones, because the CLI has no trust prompt.
+- Trigger: users want project definitions from a Claude owner without the env. Candidate: read pi's trust store.
+- Pointer: `projectTrusted` in `src/cli/main.ts` and `openOwnerMcp` in `src/cli/owner-main.ts`.
+
+## P2: `claude-owner-clear`
+
+- Current behavior: the owner MCP server writes its wake queue under the session id it was spawned with, and `hook rewake` reads the queue of the id in the hook payload; after `/clear` the two differ, so notices queue where no hook reads until the MCP server restarts (`/mcp` reconnect) or the old session resumes. Peer messages share the older `hook-clear-inbox` gap.
+- Trigger: a live test or user shows lost wakes after `/clear`. A fix is a pointer file written by the hook (keyed by terminal id or parent pid) that the server follows, or reading the queue of every session the server has served.
+- Pointer: `TODO(claude-owner-clear)` in `src/cli/owner-main.ts`.
+
+## P3: `owner-wake-gc`
+
+- Current behavior: `<data root>/owner-wake/<hash of session id>/` directories of sessions that never come back, with any undelivered entries, are never collected.
+- Trigger: `owner-wake/` growth is observed, or retention gains a sweep for per-session directories.
+- Pointer: `TODO(owner-wake-gc)` in `src/adapters/claude-owner-notifier.ts`.
+
+## P3: `claude-owner-ui-usage`
+
+- Current behavior: a Claude Code owner has no status widget, no owner model or usage, and children inherit no model (they use the definition's or a permitted override). `read_agent_transcript` and `resume_agent` of a Claude child fail as for any Claude child (`claude-resume`, `claude-child-session-metadata`).
+- Trigger: users want live status or usage in Claude Code, or a Claude-session reader exists.
+- Pointer: `TODO(claude-owner-ui-usage)` in `src/cli/owner-main.ts`.

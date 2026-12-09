@@ -77,6 +77,18 @@ test("`hook settings` prints settings whose command runs this checkout's main.ts
   assert.equal(command, `${shellQuote(process.execPath)} ${shellQuote(main)} hook rewake`);
 });
 
+test("`hook mcp-config` prints an mcpServers entry that runs this checkout's main.ts mcp", () => {
+  const main = fileURLToPath(new URL("./main.ts", import.meta.url));
+  const run = spawnSync(process.execPath, [main, "hook", "mcp-config"], {
+    encoding: "utf8",
+    env: {},
+  });
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(JSON.parse(run.stdout), {
+    mcpServers: { pelegate: { command: process.execPath, args: [main, "mcp"] } },
+  });
+});
+
 test("keepPeerLabels drops label removals but forwards real label sets and reads", async () => {
   const calls: string[] = [];
   const terminal = { address: "t1" };
