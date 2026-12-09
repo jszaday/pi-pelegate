@@ -1,0 +1,175 @@
+// The composition of a Claude Code owner (docs/cli.md, "Claude Code as an owner"), kept out of
+// main.ts so it can be tested with fake dependencies. main.ts, the only file that reads
+// `process.env`, builds the real ones and calls in here for `pelegate mcp` outside a delegated
+// child. It mirrors runtime/owner-root.ts without pi: the same `OwnerSide` (runtime/owner-side.ts)
+// over the same stores, with these differences:
+//
+// - notices go to a durable wake queue (adapters/claude-owner-notifier.ts) that `hook rewake`
+//   prints, because an MCP server cannot start a turn;
+// - definitions come from the neutral source (bundled, global and, only when the caller says the
+//   project is trusted, the project's `.pi/pelegate/agents`); skills are not resolved;
+// - no model is inherited by children, no status widget, no double-load guard;
+// - the peer inbox is watched by `hook rewake`, not here, so the peer service's start and stop are
+//   no-ops in this process (list_peers and message_peer still work).
+// The MCP server lives as long as the Claude session: the caller closes it on stdin end or SIGTERM.
+
+import {
+  ClaudeOwnerNotifier,
+  openOwnerWakeQueue,
+  type OwnerWakeRecord,
+} from "../adapters/claude-owner-notifier.ts";
+import type { FileQueue } from "../adapters/claude-queue.ts";
+import { createNeutralDefinitionSource } from "../adapters/neutral-definition-source.ts";
+import { createDefinitionCatalog } from "../definitions/catalog.ts";
+import type { HcBackend } from "../ports/hc.ts";
+import type { Clock, IdGen, Logger, SelfIdentity } from "../ports/runtime.ts";
+import type { PeerService } from "../ports/services.ts";
+import type { Settings } from "../settings/schema.ts";
+import {
+  OwnerSide,
+  boundedWait,
+  buildStores,
+  errorText,
+  requiredToolsFor,
+  runSteps,
+  type OwnerSideDeps,
+} from "../runtime/owner-side.ts";
+import type { McpTool } from "./mcp.ts";
+import { mcpTools } from "./mcp-tools.ts";
+
+/** pi's per-project config directory name; project definitions live in `<cwd>/.pi/pelegate/agents`. */
+const PROJECT_CONFIG_DIR = ".pi";
+
+export interface OwnerMcpDeps extends OwnerSideDeps {
+  agentDir: string;
+  cwd: string;
+  clock: Clock;
+  ids: IdGen;
+  logger: Logger;
+  pelegateVersion: string;
+  settings: Settings;
+  /** The owner's identity: role owner, the Claude session id as session and scope, depth 0. */
+  identity: SelfIdentity;
+  hc: HcBackend;
+  /** The CLI's peer service, for list_peers and message_peer. */
+  peers: PeerService;
+  /** Directory of the bundled agent definitions (`src/definitions/agents`). */
+  bundledAgentsDir: string;
+  /** Whether project-local definitions may be loaded (PELEGATE_CLI_PROJECT_TRUSTED=1). */
+  projectTrusted: boolean;
+  /** stderr, for alerts. */
+  alert(text: string, level: "info" | "warning" | "error"): void;
+}
+
+export interface OwnerMcp {
+  tools: McpTool[];
+  side: OwnerSide;
+  wake: FileQueue<OwnerWakeRecord>;
+  /** Resolves when the background start has finished; a failure is alerted, never thrown. */
+  started: Promise<void>;
+  /** Stops the services in owner-root's order. Idempotent. The caller closes hc afterwards. */
+  close(): Promise<void>;
+}
+
+export function openOwnerMcp(deps: OwnerMcpDeps): OwnerMcp {
+  const { logger, settings, identity } = deps;
+  const stores = buildStores({
+    agentDir: deps.agentDir,
+    scopeId: identity.scopeId,
+    settings: () => settings,
+    clock: deps.clock,
+    ids: deps.ids,
+    logger,
+  });
+  // TODO(claude-owner-clear): this server keeps the session id it was spawned with, while `hook
+  // rewake` reads the id Claude Code gives the hook, which changes on /clear. Current behavior:
+  // after /clear the hook watches a different wake queue than this server writes.
+  const wake = openOwnerWakeQueue(stores.dataRoot, identity.sessionId, (m) => logger.warn(m));
+  const notifier = new ClaudeOwnerNotifier({
+    queue: wake,
+    now: () => deps.clock.now(),
+    alert: deps.alert,
+  });
+  const source = createNeutralDefinitionSource({
+    bundledRoot: deps.bundledAgentsDir,
+    agentDir: deps.agentDir,
+    configDirName: PROJECT_CONFIG_DIR,
+    // Only this session's project is vouched for, and only when the caller said so.
+    isProjectTrusted: (cwd) => cwd === deps.cwd && deps.projectTrusted,
+    onWarning: (m) => logger.warn(m),
+  });
+  // TODO(cli-owner-project-trust): P3. Project definitions load only when PELEGATE_CLI_PROJECT_TRUSTED=1.
+  // Current behavior: otherwise none are loaded (the CLI has no trust prompt). Act when users want
+  // project definitions from a Claude owner without the env; candidate: read pi's trust store.
+  const catalog = createDefinitionCatalog({
+    source,
+    parseFrontmatter: source.parseFrontmatter,
+    getSettings: () => settings,
+    extraGlobalRoots: () => source.legacyGlobalRoots(),
+    requiredTools: (d) => requiredToolsFor(settings, d),
+  });
+  const side = new OwnerSide({
+    common: {
+      clock: deps.clock,
+      ids: deps.ids,
+      logger,
+      trace: { emit() {} },
+      settings,
+      identity,
+      pelegateVersion: deps.pelegateVersion,
+    },
+    hc: deps.hc,
+    stores,
+    notifier,
+    catalog,
+    deps,
+    // A Claude owner passes no model: a child takes the definition's, or a permitted override.
+    // TODO(claude-owner-ui-usage): no status widget, owner model or owner usage exists in Claude
+    // Code. Current behavior: agent status is read with list_agents and inspect_agent only.
+    ownerModel: () => undefined,
+    retention: true,
+    peerService: {
+      start: async () => undefined,
+      stop: async () => undefined,
+      list: (signal) => deps.peers.list(signal),
+      message: (input, signal) => deps.peers.message(input, signal),
+    },
+  });
+  const tools = mcpTools({
+    settings,
+    identity,
+    clock: deps.clock,
+    insideHc: identity.terminalId !== undefined,
+    log: (m) => logger.warn(m),
+    owner: side.services,
+  });
+  const abort = new AbortController();
+  const started = side.start(abort.signal).catch((error: unknown) => {
+    if (!abort.signal.aborted)
+      deps.alert(
+        `pelegate could not start its background services: ${errorText(error)}. Check that herdr-core is running (\`hc server status\`), then restart the pelegate MCP server (/mcp in Claude Code).`,
+        "error",
+      );
+  });
+  let closing: Promise<void> | undefined;
+  return {
+    tools,
+    side,
+    wake,
+    started,
+    close() {
+      closing ??= (async () => {
+        await runSteps(logger, [
+          ["abort the background start", () => abort.abort()],
+          [
+            "wait for the background start",
+            () => boundedWait(started, deps.clock, settings, logger),
+          ],
+          ["stop the services", () => side.stopServices()],
+          ["stop the notice coalescer", () => side.coalescer.stop()],
+        ]);
+      })();
+      return closing;
+    },
+  };
+}

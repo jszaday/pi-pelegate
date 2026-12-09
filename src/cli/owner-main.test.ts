@@ -1,0 +1,239 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { FakeClock } from "../../test/support/fake-clock.ts";
+import { FakeHc } from "../../test/support/fake-hc.ts";
+import { FakeIds } from "../../test/support/fake-ids.ts";
+import { CapturingLogger, ownerIdentity } from "../../test/support/service-harness.ts";
+import { settingsWith } from "../../test/support/store-fixtures.ts";
+import { KINDS } from "../kinds/registry.ts";
+import type { HcRunParams } from "../ports/hc.ts";
+import type { PeerService } from "../ports/services.ts";
+import { TOOLS } from "../tools/registry.ts";
+import { FileMailboxStore } from "../store/mailbox.ts";
+import { createMcpServer } from "./mcp.ts";
+import { openOwnerMcp } from "./owner-main.ts";
+
+const PI = "/opt/pi/bin/pi";
+const CLAUDE = "/opt/claude/bin/claude";
+const SESSION = "claude-owner-session";
+
+const noPeers: PeerService = {
+  start: async () => undefined,
+  stop: async () => undefined,
+  list: async () => ({ ok: true, value: { peers: [] } }) as never,
+  message: async () => {
+    throw new Error("unused");
+  },
+};
+
+/** An owner MCP over the fake hc and a temp agent dir; a launched child reports `ready` at once. */
+function fixture(t: TestContext, options: { projectTrusted?: boolean } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "pelegate-owner-main-"));
+  const agentDir = join(dir, "agent");
+  const cwd = join(dir, "work");
+  mkdirSync(cwd, { recursive: true });
+  mkdirSync(agentDir, { recursive: true });
+  const clock = new FakeClock(1700000000000);
+  const logger = new CapturingLogger();
+  const settings = settingsWith();
+  const hc = new FakeHc({ now: () => clock.now(), coreId: "core-1" });
+  const store = new FileMailboxStore({
+    mailboxRoot: join(agentDir, "pelegate", "mailboxes"),
+    peersRoot: join(agentDir, "pelegate", "peers"),
+    locksDir: join(agentDir, "pelegate", "locks"),
+    kinds: KINDS,
+    settings: () => settings,
+    clock,
+    logger,
+  });
+  const runs: HcRunParams[] = [];
+  const realRun = hc.run.bind(hc);
+  hc.run = async (params, signal) => {
+    const terminal = await realRun(params, signal);
+    if (params.env.PELEGATE_MAILBOX !== undefined) {
+      runs.push(params);
+      store.writeStartup(params.env.PELEGATE_MAILBOX, {
+        version: 1,
+        status: "ready",
+        runId: params.env.PELEGATE_RUN_ID!,
+        ownerSessionId: params.env.PELEGATE_OWNER_SESSION_ID!,
+        scopeId: params.env.PELEGATE_SCOPE!,
+        label: params.env.PELEGATE_LABEL!,
+        at: clock.now(),
+      });
+    }
+    return terminal;
+  };
+  const alerts: string[] = [];
+  const identity = ownerIdentity({ sessionId: SESSION, scopeId: SESSION, cwd, agentDir });
+  const owner = openOwnerMcp({
+    env: { PATH: "/usr/bin" },
+    extensionPath: "/opt/pelegate/src/index.ts",
+    bundledAgentsDir: join(import.meta.dirname, "..", "definitions", "agents"),
+    host: {
+      resolveCommand: async (command) =>
+        command === "pi" ? PI : command === "claude" ? CLAUDE : undefined,
+      pathKind: async (path) => (path === cwd ? "directory" : "missing"),
+    },
+    agentDir,
+    cwd,
+    clock,
+    ids: new FakeIds(),
+    logger,
+    pelegateVersion: "0.0.0-test",
+    settings,
+    identity,
+    hc,
+    peers: noPeers,
+    projectTrusted: options.projectTrusted ?? false,
+    alert: (text, level) => alerts.push(`${level}: ${text}`),
+  });
+  const server = createMcpServer({
+    tools: owner.tools,
+    info: { name: "pelegate", version: "0" },
+    log: () => undefined,
+  });
+  t.after(async () => {
+    await owner.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const rpc = async (method: string, params?: unknown) =>
+    JSON.parse((await server.handle(JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })))!);
+  const call = async (name: string, args: unknown) =>
+    (await rpc("tools/call", { name, arguments: args })).result as {
+      isError?: boolean;
+      content: { text: string }[];
+    };
+  /** Drives the fake clock and the event loop until `done`, as the watcher's poll would. */
+  const until = async (done: () => boolean) => {
+    for (let i = 0; i < 50 && !done(); i++) {
+      await new Promise<void>((r) => setImmediate(r));
+      clock.advance(settings.mailbox.watchFallbackPollMs);
+    }
+    assert.ok(done(), "condition not reached");
+  };
+  const writeDefinition = (root: string, name: string, extra = "") => {
+    mkdirSync(root, { recursive: true });
+    writeFileSync(
+      join(root, `${name}.md`),
+      `---\nname: ${name}\ndescription: ${name} agent\n${extra}---\nYou are ${name}.\n`,
+    );
+  };
+  return {
+    agentDir,
+    cwd,
+    clock,
+    hc,
+    store,
+    runs,
+    alerts,
+    owner,
+    rpc,
+    call,
+    until,
+    writeDefinition,
+  };
+}
+
+const text = (r: { content: { text: string }[] }) => r.content.map((c) => c.text).join("\n");
+
+test("the owner MCP lists every owner tool and whoami, with the peer tools among them", async (t) => {
+  const x = fixture(t);
+  const { tools } = (await x.rpc("tools/list")).result as { tools: { name: string }[] };
+  const names = tools.map((tool) => tool.name);
+  for (const def of TOOLS) assert.ok(names.includes(def.name), `${def.name} is served`);
+  assert.ok(names.includes("whoami"));
+  for (const name of ["delegate_agent", "resume_agent", "steer_agent", "stop_agent"])
+    assert.ok(names.includes(name), name);
+});
+
+test("whoami in owner mode reports the Claude session as owner scope at depth 0", async (t) => {
+  const x = fixture(t);
+  const reply = text(await x.call("whoami", {}));
+  assert.match(reply, new RegExp(SESSION));
+});
+
+test("delegate_agent through MCP launches a pi child with the pi argv and no inherited --model", async (t) => {
+  const x = fixture(t);
+  const reply = await x.call("delegate_agent", { definition: "scout", task: "look", label: "kid" });
+  assert.notEqual(reply.isError, true, text(reply));
+  const run = x.runs[0]!;
+  assert.equal(run.argv[3], PI);
+  assert.ok(run.argv.includes("--extension"));
+  assert.ok(run.argv.includes("/opt/pelegate/src/index.ts"));
+  assert.ok(!run.argv.includes("--model"), "a Claude owner has no model to inherit");
+  assert.equal(run.env.PELEGATE_OWNER_SESSION_ID, SESSION);
+  assert.equal(run.env.PELEGATE_SCOPE, SESSION);
+  assert.equal(run.env.PELEGATE_DEPTH, "1");
+});
+
+test("delegate_agent through MCP launches a Claude child with this process's node and main.ts", async (t) => {
+  const x = fixture(t);
+  x.writeDefinition(join(x.agentDir, "pelegate", "agents"), "claudey", "harness: claude\n");
+  const reply = await x.call("delegate_agent", { definition: "claudey", task: "go", label: "cl" });
+  assert.notEqual(reply.isError, true, text(reply));
+  const run = x.runs[0]!;
+  assert.equal(run.argv[3], CLAUDE);
+  assert.ok(!run.argv.includes("--extension"));
+  const mcpConfig = JSON.parse(run.argv[run.argv.indexOf("--mcp-config") + 1]!) as {
+    mcpServers: { pelegate: { command: string; args: string[] } };
+  };
+  assert.equal(mcpConfig.mcpServers.pelegate.command, process.execPath);
+  assert.equal(mcpConfig.mcpServers.pelegate.args[0], "/opt/pelegate/src/cli/main.ts");
+});
+
+test("a result written by a child reaches the owner wake queue through the watcher and notifier", async (t) => {
+  const x = fixture(t);
+  await x.owner.started;
+  const reply = await x.call("delegate_agent", { definition: "scout", task: "look", label: "kid" });
+  assert.notEqual(reply.isError, true, text(reply));
+  const run = x.runs[0]!;
+  assert.deepEqual(x.owner.wake.list(), [], "nothing queued before the child answers");
+  const mailbox = run.env.PELEGATE_MAILBOX!;
+  x.store.append(mailbox, "result", {
+    version: 1,
+    kind: "result",
+    id: "99999999-9999-4999-8999-999999999999",
+    runId: run.env.PELEGATE_RUN_ID!,
+    ownerSessionId: SESSION,
+    scopeId: SESSION,
+    label: "kid",
+    createdAt: x.clock.now(),
+    requestId: "88888888-8888-4888-8888-888888888888",
+    piSessionId: "child-session",
+    outcome: "completed",
+    text: "found it in src/a.ts",
+    completedAt: x.clock.now(),
+  });
+  await x.until(() => x.owner.wake.list().length > 0);
+  const [entry] = x.owner.wake.list();
+  assert.match(entry!.value.text, /found it in src\/a\.ts/);
+  assert.equal(entry!.value.wake, true);
+});
+
+test("project definitions load only when the project is trusted; negative control", async (t) => {
+  for (const [trusted, ok] of [
+    [false, false],
+    [true, true],
+  ] as const) {
+    const x = fixture(t, { projectTrusted: trusted });
+    x.writeDefinition(join(x.cwd, ".pi", "pelegate", "agents"), "projonly");
+    const reply = await x.call("delegate_agent", {
+      definition: "projonly",
+      task: "go",
+      label: "p",
+    });
+    assert.equal(reply.isError !== true, ok, `${trusted}: ${text(reply)}`);
+  }
+});
+
+test("close stops the services once and is idempotent", async (t) => {
+  const x = fixture(t);
+  await x.owner.started;
+  await x.owner.close();
+  await x.owner.close();
+  assert.deepEqual(x.alerts, []);
+});
