@@ -105,6 +105,7 @@ export type PiRootHost = Pick<
   | "sendMessage"
   | "sendUserMessage"
   | "appendEntry"
+  | "events"
 >;
 
 /**

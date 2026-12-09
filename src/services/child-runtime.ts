@@ -40,7 +40,7 @@ import type {
   StoredRecord,
 } from "../ports/records.ts";
 import type { HcBackend } from "../ports/hc.ts";
-import type { ChildSession, Unsubscribe } from "../ports/runtime.ts";
+import type { BackgroundTasks, ChildSession, Unsubscribe } from "../ports/runtime.ts";
 import type {
   AgentView,
   AgentViewSnapshot,
@@ -63,6 +63,7 @@ import { LifecycleGuard } from "./shared/lifecycle-guard.ts";
 import { fail, ok } from "./shared/outcome.ts";
 import { traced } from "./shared/trace.ts";
 import type { CommonDeps } from "./shared/deps.ts";
+import { backgroundNudge, noteRunningTasks } from "./child-background.ts";
 import { buildResult, failedTooLarge, type ResultDraft } from "./child-result.ts";
 import {
   boundText,
@@ -129,6 +130,9 @@ const OWNER_TO_CHILD: readonly KindName[] = ["request", "steer", "interrupt", "r
  * - `ownTools`: names of the tools this child can call, for its widget.
  * - `shouldDeferSettle`: true while this child has delegated work of its own that has not been
  *   delivered; the result is then held until the next settle.
+ * - `backgroundTasks`: what still runs in this process (pi-bg). A turn that ends with tasks running
+ *   gets one nudge per request; a result handed back with tasks running carries them. Absent means
+ *   none.
  * - `onSettings`: called with the effective settings once the bootstrap snapshot is applied.
  * - `kinds`: the kind registry (default `KINDS`).
  */
@@ -142,6 +146,7 @@ export interface ChildRuntimeDeps extends CommonDeps {
   retirement?: RetirementHost;
   ownTools?: () => string[];
   shouldDeferSettle?: () => boolean;
+  backgroundTasks?: BackgroundTasks;
   onSettings?: (settings: Settings) => void;
   kinds?: readonly AnyKindDef[];
 }
@@ -222,6 +227,8 @@ export class ChildRuntime implements ChildRuntimeService {
   #retryTimer: { cancel(): void } | undefined;
   #chain: Promise<void> = Promise.resolve();
   #finishing = false;
+  /** The request already nudged about running background tasks; one nudge per request. */
+  #nudgedRequestId: string | undefined;
   #pending: PendingResult | undefined;
   #interrupt: LiveInterrupt | undefined;
   #selection: { requestId: string; bindings: ResultBinding[] } | undefined;
@@ -443,6 +450,19 @@ export class ChildRuntime implements ChildRuntimeService {
       this.#guard.own(
         this.#deps.session.onSettled(this.#guard.callback((info) => this.#queueSettle(info))),
       );
+      const beforeSettle = this.#deps.session.onBeforeSettle?.(() => {
+        if (this.#guard.disposed) return undefined;
+        try {
+          return this.#nudgeBeforeSettle();
+        } catch (error) {
+          // A failed nudge must never block a settle: the result is handed back as is.
+          this.#deps.logger.warn("child-runtime: the background-task nudge failed", {
+            error: errorText(error),
+          });
+          return undefined;
+        }
+      });
+      if (beforeSettle) this.#guard.own(beforeSettle);
       this.#guard.own(
         this.#deps.store.watch(
           this.#mailbox,
@@ -1108,6 +1128,9 @@ export class ChildRuntime implements ChildRuntimeService {
       this.#deps.logger.warn("child-runtime: metadata write failed", { error: errorText(error) });
     }
     if (!state.activeRequestId) {
+      // TODO(#55): P2. A turn that settles after the result was written (pi-bg
+      // waking the child when a task it left running ends) has no active request, so its final text
+      // is dropped and the owner never sees it. Current behavior: dropped, pinned by a test.
       this.#tick();
       return;
     }
@@ -1142,6 +1165,28 @@ export class ChildRuntime implements ChildRuntimeService {
     await this.#finish(info, state);
   }
 
+  /**
+   * pi is about to settle the run. With tasks still running and this request not yet nudged, asks
+   * for one more turn that tells the model to wait for, stop or knowingly leave them; the next
+   * boundary settles, so a request is nudged once and never held for a long-lived task.
+   */
+  #nudgeBeforeSettle(): string | undefined {
+    const tasks = this.#deps.backgroundTasks?.running() ?? [];
+    if (tasks.length === 0) return undefined;
+    const state = this.#readState();
+    const requestId = state?.activeRequestId;
+    if (!requestId || state.pendingAskId || this.#pending || this.#finishing) return undefined;
+    if (this.#nudgedRequestId === requestId) return undefined;
+    // A child still waiting on its own delegations settles later; the nudge belongs to the real hand-back.
+    if (this.#deps.shouldDeferSettle?.()) return undefined;
+    this.#nudgedRequestId = requestId;
+    const { runningTasks, runningTasksOmitted } = noteRunningTasks(
+      tasks,
+      this.#settings.mailbox.errorTextMaxBytes,
+    );
+    return backgroundNudge(runningTasks, runningTasksOmitted);
+  }
+
   #queueFinish(info: { aborted: boolean }): void {
     this.#chain = this.#chain
       .then(() => {
@@ -1174,6 +1219,7 @@ export class ChildRuntime implements ChildRuntimeService {
         handoff: this.#selection?.requestId === requestId ? this.#selection.bindings : [],
       });
       const now = this.#deps.clock.now();
+      const tasks = this.#deps.backgroundTasks?.running() ?? [];
       const usage = info.contextUsage ?? this.#deps.session.contextUsage();
       const record: ResultRecord = {
         ...this.#envelope(this.#deps.ids.uuid()),
@@ -1185,6 +1231,9 @@ export class ChildRuntime implements ChildRuntimeService {
         ...(draft.error ? { error: draft.error } : {}),
         ...(draft.attachments.length > 0 ? { attachments: draft.attachments } : {}),
         ...(usage ? { contextUsage: usage } : {}),
+        ...(tasks.length > 0
+          ? noteRunningTasks(tasks, this.#settings.mailbox.errorTextMaxBytes)
+          : {}),
         completedAt: now,
       };
       this.#pending = { draft, record, attempts: 0 };

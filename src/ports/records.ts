@@ -122,7 +122,21 @@ export interface ResultRecord extends RecordEnvelope {
   /** Handoff selected with `attach_handoff`. */
   attachments?: Attachment[];
   contextUsage?: ContextUsage;
+  /**
+   * Background tasks still running in the child's process when it handed back (the child was
+   * nudged once and left them running). Absent means none; commands are bounded.
+   */
+  runningTasks?: RunningTaskNote[];
+  /** Tasks beyond the bounded `runningTasks` list. */
+  runningTasksOmitted?: number;
   completedAt: number;
+}
+
+/** One background task named in a result: enough for the owner to recognise it. */
+export interface RunningTaskNote {
+  id: string;
+  command: string;
+  description?: string;
 }
 
 /**

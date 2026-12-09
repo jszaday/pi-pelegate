@@ -139,6 +139,19 @@ test("kind-specific negative controls", () => {
   const { outcome: _o, ...resultWithoutOutcome } = VALID.result as { outcome: string };
   assert.equal(check("result", resultWithoutOutcome), false, "result without outcome");
   assert.equal(check("result", { ...VALID.result, status: "completed" }), false, "legacy status");
+  assert.equal(
+    check("result", { ...VALID.result, runningTasks: [{ id: "bg3", command: "npm test" }] }),
+    true,
+    "running tasks",
+  );
+  assert.equal(
+    check("result", {
+      ...VALID.result,
+      runningTasks: [{ id: "bg3", command: "x", state: "background" }],
+    }),
+    false,
+    "a running-task note takes no other fields",
+  );
   const { completedAt: _c, ...resultWithoutCompletedAt } = VALID.result as {
     completedAt: number;
   };

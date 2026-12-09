@@ -43,6 +43,19 @@ export const ResultSchema = Type.Object(
     ),
     attachments: Attachments(),
     contextUsage: Type.Optional(ContextUsageSchema),
+    runningTasks: Type.Optional(
+      Type.Array(
+        Type.Object(
+          {
+            id: NonEmpty(),
+            command: Type.String(),
+            description: Type.Optional(Type.String()),
+          },
+          { additionalProperties: false },
+        ),
+      ),
+    ),
+    runningTasksOmitted: Type.Optional(Type.Integer({ minimum: 1 })),
     completedAt: Timestamp(),
   },
   { additionalProperties: false },

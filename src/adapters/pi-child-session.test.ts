@@ -438,3 +438,48 @@ test("child session: usage is re-summed only when the session's leaf or entry co
   assert.equal(session.sessionUsage()?.input, 2, "a new entry is counted");
   assert.equal(reads, 2);
 });
+
+test("child session: before settle, a nudge becomes one custom message and a continuation", () => {
+  const { pi, ctx, session } = setup();
+  const calls: string[] = [];
+  let nudge: string | undefined = "wait for bg3";
+  session.onBeforeSettle(() => {
+    calls.push("asked");
+    return nudge;
+  });
+  const entries = [{ type: "custom", customType: "other" }];
+  const handler = [...(pi.handlers.get("agent_before_settle") ?? [])][0] as (
+    event: unknown,
+    ctx: ExtensionContext,
+  ) => unknown;
+  assert.deepEqual(handler({ entries }, ctx), {
+    entries: [
+      ...entries,
+      {
+        type: "custom_message",
+        customType: "pelegate-background-tasks",
+        content: "wait for bg3",
+        display: true,
+      },
+    ],
+    continue: true,
+  });
+  nudge = undefined;
+  assert.equal(handler({ entries }, ctx), undefined, "no nudge: the run settles");
+  assert.deepEqual(calls, ["asked", "asked"]);
+});
+
+test("child session: a throwing nudge listener never blocks the settle; dispose detaches it", () => {
+  const { pi, ctx, session } = setup();
+  session.onBeforeSettle(() => {
+    throw new Error("boom");
+  });
+  session.onBeforeSettle(() => "second listener");
+  const handler = [...(pi.handlers.get("agent_before_settle") ?? [])][0] as (
+    event: unknown,
+    ctx: ExtensionContext,
+  ) => { continue?: boolean } | undefined;
+  assert.equal(handler({ entries: [] }, ctx)?.continue, true, "the next listener still answers");
+  session.dispose();
+  assert.equal(pi.count(), 0);
+});

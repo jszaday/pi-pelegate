@@ -8,6 +8,9 @@
 // - `agent_settled` carries only `aborted`. The final text and any model error are taken from
 //   the last assistant `turn_end` of the run (reset on `agent_start`), so an earlier failed turn
 //   never leaks into a later run, and a completed retry supersedes an earlier error candidate.
+// - A run about to settle (`agent_before_settle`) asks the listeners for a nudge; the first text
+//   returned is appended as a custom message entry with `continue: true`, which pi answers with one
+//   more turn. The boundary is skipped for an aborted run, and a listener that throws is ignored, so a bug in a nudge never blocks a settle.
 // - While the session is streaming, a message needs `deliverAs`: `steer` for a steer, `followUp`
 //   for a prompt. An idle session takes it as a new turn.
 // - The model is reported as `provider/id`, as pi's `--model` flag spells it.
@@ -114,12 +117,16 @@ export function sessionUsageTotals(entries: readonly unknown[]): UsageTotals {
   return totals;
 }
 
+/** customType of the entry that carries a before-settle nudge into the session. */
+const NUDGE_TYPE = "pelegate-background-tasks";
+
 const NO_CONTEXT =
   "pi has not delivered a session event to pelegate yet, so the child session is not available";
 
 export class PiChildSession implements ChildSession {
   readonly #pi: PiChildHost;
   readonly #listeners = new Set<(info: SettledInfo) => void>();
+  readonly #beforeSettle = new Set<() => string | undefined>();
   readonly #compaction = new Set<
     (reason: "threshold" | "overflow", willRetry: boolean) => { cancel: true } | void
   >();
@@ -226,6 +233,33 @@ export class PiChildSession implements ChildSession {
         }),
       ),
       pi.on(
+        "agent_before_settle",
+        capture((event) => {
+          for (const listener of this.#beforeSettle) {
+            let nudge: string | undefined;
+            try {
+              nudge = listener();
+            } catch {
+              continue;
+            }
+            if (!nudge) continue;
+            return {
+              entries: [
+                ...event.entries,
+                {
+                  type: "custom_message" as const,
+                  customType: NUDGE_TYPE,
+                  content: nudge,
+                  display: true,
+                },
+              ],
+              continue: true,
+            };
+          }
+          return undefined;
+        }),
+      ),
+      pi.on(
         "agent_settled",
         capture((event: { aborted: boolean }, ctx) => {
           const seen = this.#observation;
@@ -251,6 +285,7 @@ export class PiChildSession implements ChildSession {
     this.#disposed = true;
     for (const off of this.#off.splice(0)) off();
     this.#listeners.clear();
+    this.#beforeSettle.clear();
     this.#compaction.clear();
     this.#compactFailed.clear();
     this.#contextProviders.clear();
@@ -335,6 +370,11 @@ export class PiChildSession implements ChildSession {
   onSettled(listener: (info: SettledInfo) => void): Unsubscribe {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
+  }
+
+  onBeforeSettle(listener: () => string | undefined): Unsubscribe {
+    this.#beforeSettle.add(listener);
+    return () => this.#beforeSettle.delete(listener);
   }
 
   sessionId(): string {

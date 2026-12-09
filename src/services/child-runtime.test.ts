@@ -6,6 +6,7 @@ import {
   childIdentity,
   OWNER_SESSION_ID,
   SCOPE_ID,
+  ScriptedBackgroundTasks,
   ScriptedChildSession,
   serviceWorld,
   TEST_VERSION,
@@ -1941,4 +1942,107 @@ test("start: a failed ready write fails startup before any request is injected",
   assert.match(r.message, /startup\.json is read-only/);
   assert.equal(fx.session.injections.length, 0, "pi is not left running an orphaned request");
   fx.w.store.claim(fx.mailbox)();
+});
+
+// -- background tasks left running (issue #4) -------------------------------------------------
+
+const TASK = { id: "bg3", command: "npm test", description: "suite" };
+
+async function withTasks(t: TestContext, extra: Partial<ChildRuntimeDeps> = {}) {
+  const tasks = new ScriptedBackgroundTasks();
+  const fx = await fixture(t, { deps: { backgroundTasks: tasks, ...extra } });
+  ready(fx.startup);
+  return { fx, tasks };
+}
+
+test("background: a turn ending with running tasks is nudged once, naming them", async (t) => {
+  const { fx, tasks } = await withTasks(t);
+  tasks.tasks = [TASK];
+  const nudge = fx.session.beforeSettle();
+  assert.ok(nudge?.includes("bg3: npm test (suite)"), String(nudge));
+  assert.match(nudge!, /bg_wait/);
+  assert.match(nudge!, /bg_kill/);
+  assert.match(nudge!, /on purpose/);
+  assert.equal(fx.session.beforeSettle(), undefined, "the same request is nudged once");
+  await fx.settle();
+  assert.equal(fx.results().length, 1, "the result is not held");
+  assert.equal(fx.results()[0]!.outcome, "completed");
+});
+
+test("background: after a nudge, a result with tasks still running carries them", async (t) => {
+  const { fx, tasks } = await withTasks(t);
+  tasks.tasks = [TASK, { id: "bg4", command: "npm run dev" }];
+  fx.session.beforeSettle();
+  await fx.settle({ aborted: false, finalText: "left the dev server up" });
+  const [result] = fx.results();
+  assert.equal(result!.text, "left the dev server up");
+  assert.deepEqual(result!.runningTasks, [
+    { id: "bg3", command: "npm test", description: "suite" },
+    { id: "bg4", command: "npm run dev" },
+  ]);
+  assert.equal(result!.runningTasksOmitted, undefined);
+});
+
+test("background: negative controls: none running, or pi-bg absent, never nudge or mark", async (t) => {
+  const { fx, tasks } = await withTasks(t);
+  assert.equal(fx.session.beforeSettle(), undefined);
+  await fx.settle();
+  assert.equal(fx.results()[0]!.runningTasks, undefined);
+  assert.ok(tasks.queries > 0, "the runtime asked");
+
+  const absent = await fixture(t);
+  ready(absent.startup);
+  assert.equal(absent.session.beforeSettle(), undefined);
+  await absent.settle();
+  assert.equal("runningTasks" in absent.results()[0]!, false);
+});
+
+test("background: a new request is nudged again; open delegations postpone the nudge", async (t) => {
+  const { fx, tasks } = await withTasks(t);
+  tasks.tasks = [TASK];
+  assert.ok(fx.session.beforeSettle());
+  fx.send.request("second task");
+  fx.rt.poll();
+  await fx.settle();
+  assert.equal(fx.session.injections.length, 2, "the second request is now active");
+  assert.ok(fx.session.beforeSettle(), "a later request gets its own nudge");
+
+  let defer = true;
+  const held = await withTasks(t, { shouldDeferSettle: () => defer });
+  held.tasks.tasks = [TASK];
+  assert.equal(
+    held.fx.session.beforeSettle(),
+    undefined,
+    "delegations open: the real hand-back is later",
+  );
+  defer = false;
+  assert.ok(held.fx.session.beforeSettle(), "nudged once the hand-back is real");
+});
+
+test("background: a long task list is bounded and the rest counted", async (t) => {
+  const { fx, tasks } = await withTasks(t);
+  const many = Array.from({ length: 200 }, (_, i) => ({
+    id: `bg${i}`,
+    command: "sleep ".repeat(50),
+  }));
+  tasks.tasks = many;
+  fx.session.beforeSettle();
+  await fx.settle();
+  const [result] = fx.results();
+  assert.ok(result!.runningTasks!.length >= 1);
+  assert.equal(result!.runningTasks!.length + result!.runningTasksOmitted!, many.length);
+  assert.ok(result!.runningTasks!.every((n) => !n.command.includes("\n")));
+});
+
+test("settle: a turn that settles after the result was written drops its text", async (t) => {
+  // TODO(#55): this pins the current behavior (issue #4, second bullet); when
+  // late turns are delivered, assert the second text reaches the owner instead.
+  const fx = await fixture(t);
+  ready(fx.startup);
+  await fx.settle({ aborted: false, finalText: "first" });
+  await fx.settle({ aborted: false, finalText: "late outcome" });
+  assert.deepEqual(
+    fx.results().map((r) => r.text),
+    ["first"],
+  );
 });

@@ -103,3 +103,24 @@ test("a request that is no longer known and a non-result kind are handled", () =
     "owner notices exist for owner kinds only",
   );
 });
+
+test("a result that handed back with running tasks says so and lists them", () => {
+  const notice = formatOwnerRecord(
+    result({
+      text: "tests started",
+      runningTasks: [
+        { id: "bg3", command: "npm test", description: "suite" },
+        { id: "bg4", command: "npm run dev" },
+      ],
+      runningTasksOmitted: 2,
+    }),
+    ctx,
+  )!;
+  assert.match(notice.content, /not final\. 4 background task\(s\) were still running/);
+  assert.match(notice.content, /- bg3: npm test \(suite\)/);
+  assert.match(notice.content, /- bg4: npm run dev/);
+  assert.match(notice.content, /- \.\.\. and 2 more/);
+  assert.match(notice.content, /resume_agent/);
+  const plain = formatOwnerRecord(result({ text: "done" }), ctx)!;
+  assert.doesNotMatch(plain.content, /background task/, "negative control: no tasks, no warning");
+});
