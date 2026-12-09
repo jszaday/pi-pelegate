@@ -17,6 +17,8 @@ import { KINDS } from "../../src/kinds/registry.ts";
 import type { DefinitionCatalog } from "../../src/ports/definitions.ts";
 import type {
   ChildContract,
+  BackgroundTask,
+  BackgroundTasks,
   ChildSession,
   ContextUsage,
   InjectMode,
@@ -130,6 +132,7 @@ export class ScriptedChildSession implements ChildSession {
   modelInfo: { id: string; thinking?: string } | undefined = { id: "test-model" };
   usage: ContextUsage | undefined;
   readonly #listeners = new Set<(info: SettledInfo) => void>();
+  readonly #beforeSettle = new Set<() => string | undefined>();
 
   readonly #id: string;
   readonly #file: string | undefined;
@@ -152,6 +155,10 @@ export class ScriptedChildSession implements ChildSession {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
   }
+  onBeforeSettle(listener: () => string | undefined): Unsubscribe {
+    this.#beforeSettle.add(listener);
+    return () => this.#beforeSettle.delete(listener);
+  }
   sessionId(): string {
     return this.#id;
   }
@@ -173,6 +180,24 @@ export class ScriptedChildSession implements ChildSession {
     this.idle = true;
     for (const listener of this.#listeners) listener(info);
   }
+
+  /**
+   * Fires the before-settle listeners as pi's `agent_before_settle` does: the first nudge text
+   * returned is injected as the continuation's opening message and returned; undefined settles.
+   */
+  beforeSettle(): string | undefined {
+    for (const listener of this.#beforeSettle) {
+      const nudge = listener();
+      if (nudge) {
+        this.nudges.push(nudge);
+        return nudge;
+      }
+    }
+    return undefined;
+  }
+
+  /** Every nudge `beforeSettle` returned, in order. */
+  readonly nudges: string[] = [];
 
   get listenerCount(): number {
     return this.#listeners.size;
@@ -285,4 +310,14 @@ export function serviceWorld(options: ServiceWorldOptions = {}): ServiceWorld {
     childSession: (id, file) => new ScriptedChildSession(id, file),
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
   };
+}
+
+/** A BackgroundTasks whose running list the test scripts. */
+export class ScriptedBackgroundTasks implements BackgroundTasks {
+  tasks: BackgroundTask[] = [];
+  queries = 0;
+  running(): readonly BackgroundTask[] {
+    this.queries += 1;
+    return this.tasks.map((t) => ({ ...t }));
+  }
 }

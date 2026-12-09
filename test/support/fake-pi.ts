@@ -45,6 +45,21 @@ export class FakePiHost implements PiRootHost {
   readonly entries: { customType: string; data: unknown }[] = [];
   readonly notifications: { text: string; level: string }[] = [];
   readonly widgets = new Map<string, unknown>();
+  /** pi's shared event bus: synchronous, one channel per name. */
+  readonly events: PiRootHost["events"] = (() => {
+    const channels = new Map<string, Set<(data: unknown) => void>>();
+    return {
+      emit: (channel: string, data: unknown) => {
+        for (const handler of Array.from(channels.get(channel) ?? [])) handler(data);
+      },
+      on: (channel: string, handler: (data: unknown) => void) => {
+        const set = channels.get(channel) ?? new Set();
+        channels.set(channel, set);
+        set.add(handler);
+        return () => set.delete(handler);
+      },
+    };
+  })();
   /** Called after every sendMessage, as a real pi would start a turn on `triggerTurn`. */
   onMessage?: (message: SentMessage) => void;
   idle = true;

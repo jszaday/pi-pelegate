@@ -14,6 +14,7 @@ import type {
   StoredRecord,
 } from "../ports/records.ts";
 import type { OwnerNotice } from "../ports/runtime.ts";
+import { runningTasksNotice } from "./child-background.ts";
 import { envelope } from "./shared/envelope.ts";
 
 export interface FormatContext {
@@ -80,6 +81,7 @@ function formatResult(stored: StoredRecord<"result">, ctx: FormatContext): Owner
     }
   }
   if (record.error) parts.push(`Error (${record.error.code}): ${record.error.message}`);
+  parts.push(...runningTasksNotice(record));
   if (record.outcome === "exited") {
     parts.push(
       `Check it with inspect_agent, or continue its session with resume_agent using ${ref}.`,

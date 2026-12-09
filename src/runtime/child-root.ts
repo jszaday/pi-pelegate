@@ -16,6 +16,8 @@
 // - `shouldDeferSettle` holds this child's result while one of its own children still has an
 //   active request or an undelivered result (unprocessed, or processed but still in the notice
 //   coalescer), so a delegating child answers only after its model has seen what came back.
+// - `backgroundTasks` asks pi-bg (over `pi.events`, lazily at each settle) what still runs; without
+//   pi-bg nothing is reported and settle behaves as before.
 // - A child whose contract does not parse stays a plain pi session and says why.
 // - Commands are registered for a child too; /pelegate shows its own children when it may delegate,
 //   else its own identity view.
@@ -26,7 +28,13 @@
 
 import { CHILD_TOOLS } from "../child-tools/registry.ts";
 import { launchModel } from "../core/launch-args.ts";
-import type { ChildSession, Clock, Logger, SelfIdentity } from "../ports/runtime.ts";
+import type {
+  BackgroundTasks,
+  ChildSession,
+  Clock,
+  Logger,
+  SelfIdentity,
+} from "../ports/runtime.ts";
 import type { AgentView } from "../ports/services.ts";
 import type {
   ChildToolContext,
@@ -44,6 +52,7 @@ import { COMMON_TOOLS } from "../tools/common-registry.ts";
 import { TOOLS } from "../tools/registry.ts";
 import { createChildStatusWidget, type StatusWidgetController } from "../ui/index.ts";
 import { parseChildIdentity } from "../adapters/env-reader.ts";
+import { PiBgTasks } from "../adapters/pi-bg-tasks.ts";
 import { PiChildSession } from "../adapters/pi-child-session.ts";
 import type { ToolRegistration } from "../adapters/pi-tools.ts";
 import type { TSchema } from "typebox";
@@ -86,6 +95,8 @@ export interface ChildSessionHandle extends ChildSession {
 export interface ChildRootDeps extends RootDeps {
   /** Builds the child session adapter (default: PiChildSession over `pi`). Called in the factory. */
   childSession?(pi: PiRootHost): ChildSessionHandle;
+  /** What still runs in this process (default: pi-bg over `pi.events`). */
+  backgroundTasks?(pi: PiRootHost): BackgroundTasks;
 }
 
 const LIVE = new Set(["starting", "accepted", "running", "awaiting-owner"]);
@@ -265,6 +276,7 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
         // The real path, so a symlinked directory is not reported as a mismatch (FM-56).
         realCwd: () => deps.endpointFs.realpath(ctx.cwd),
         ...(session.retirement ? { retirement: session.retirement } : {}),
+        backgroundTasks: (deps.backgroundTasks ?? ((host) => new PiBgTasks(host.events)))(pi),
         ownTools: () => [...(current.tools?.names ?? [])],
         shouldDeferSettle: () =>
           (parts.side?.coalescer.pending() ?? 0) > 0 || hasOpenDelegations(stores, identity),

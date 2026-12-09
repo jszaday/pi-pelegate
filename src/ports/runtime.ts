@@ -216,6 +216,13 @@ export interface ChildSession {
   isIdle(): boolean;
   /** Called on every pi `agent_settled`. */
   onSettled(listener: (info: SettledInfo) => void): Unsubscribe;
+  /**
+   * Called when pi is about to settle a run (`agent_before_settle`, not fired for an aborted run).
+   * A listener returning text asks pi for one more turn that starts with that text as a hidden
+   * user-role message; returning undefined lets the run settle. Optional so sessions without the
+   * boundary never continue.
+   */
+  onBeforeSettle?(listener: () => string | undefined): Unsubscribe;
   sessionId(): string;
   sessionFile(): string | undefined;
   contextUsage(): ContextUsage | undefined;
@@ -228,4 +235,21 @@ export interface ChildSession {
   model(): { id: string; thinking?: string } | undefined;
   /** Appends a custom entry to the child's own pi session (used for the context-retired marker). */
   appendEntry(customType: string, data: unknown): void;
+}
+
+/** A background task running in this process, as the child runtime reports it (pi-bg, if present). */
+export interface BackgroundTask {
+  id: string;
+  command: string;
+  /** The task's label, when it has one. */
+  description?: string;
+}
+
+/**
+ * What is still running in this pi process outside the model's turn. The pi-bg adapter answers
+ * from pi's event bus; an empty list means nothing is running or no provider is present.
+ */
+export interface BackgroundTasks {
+  /** Never throws. */
+  running(): readonly BackgroundTask[];
 }
