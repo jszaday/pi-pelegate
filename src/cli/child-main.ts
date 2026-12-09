@@ -10,6 +10,7 @@
 // A child at any depth gets the child tools and `whoami` only: no owner tools, so it cannot delegate
 // onward (TODO(claude-child-delegate-onward)).
 
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseChildIdentity } from "../adapters/env-reader.ts";
 import { ClaudeChildSession } from "../adapters/claude-child-session.ts";
@@ -23,7 +24,7 @@ import { ChildRuntime } from "../services/child-runtime.ts";
 import { FileEvidenceStore } from "../store/evidence.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
 import { resolveResultRef } from "../store/result-refs.ts";
-import { waitForInjection, recordSettle } from "./child-hook.ts";
+import { waitForInjection, waitForTools, recordSettle } from "./child-hook.ts";
 import type { HookInput } from "./hook.ts";
 import type { McpTool } from "./mcp.ts";
 import { mcpTools } from "./mcp-tools.ts";
@@ -33,6 +34,12 @@ import { EXIT_OK, EXIT_REWAKE } from "./run.ts";
 const REWAKE_POLL_MS = 250; // pelegate-protocol: wake latency bound, not a setting
 /** The final text a Stop hook records; JSON escaping at worst sextuples it, which stays under the queue cap. */
 const MAX_FINAL_TEXT_BYTES = 2 * 1024 * 1024; // pelegate-protocol: bounded so the settled file fits QUEUE_MAX_BYTES
+
+/** The longest `hook rewake` holds the first wake for the tool list; then it wakes regardless. */
+const TOOLS_WAIT_MS = 20_000; // pelegate-protocol: bound on a client that never lists tools
+/** Extra hold once the tools are listed, for Claude Code to register them before its next request. */
+// TODO(claude-child-tools-settle): not measured live; confirm or tune in a live run
+const TOOLS_SETTLE_MS = 500; // pelegate-protocol: client registration delay, unmeasured
 
 export interface ChildContext {
   env: Env;
@@ -61,6 +68,9 @@ export function childIdentityOf(
   return parsed.value;
 }
 
+/** The file the MCP server writes once it has answered `tools/list`; it lives in the mailbox. */
+const toolsListedMarker = (mailbox: string) => join(mailbox, "claude-tools-listed");
+
 function queuesOf(ctx: ChildContext, warn?: (m: string) => void): ClaudeQueues {
   const identity = childIdentityOf(ctx);
   return openClaudeQueues(
@@ -77,6 +87,8 @@ export interface ChildRewake {
   claimGuard(): (() => void) | undefined;
   /** stderr: the wake text, and the one-line failures. */
   err(text: string): void;
+  /** Overrides how long the first wake waits for the tool list (tests); the defaults above otherwise. */
+  toolsWait?: { maxMs: number; settleMs: number };
 }
 
 /** `hook rewake` in a child: exit 2 with the queued text on stderr, else 0. */
@@ -85,10 +97,19 @@ export async function childRewake(o: ChildRewake): Promise<number> {
   if (release === undefined) return EXIT_OK; // another watch is armed for this session
   try {
     const queues = queuesOf(o.ctx);
+    const marker = toolsListedMarker(childIdentityOf(o.ctx).child.mailbox);
+    const started = o.ctx.clock.now();
+    await waitForTools({
+      listed: () => existsSync(marker),
+      clock: o.ctx.clock,
+      maxMs: Math.min(o.toolsWait?.maxMs ?? TOOLS_WAIT_MS, o.timeoutMs),
+      pollMs: REWAKE_POLL_MS,
+      settleMs: o.toolsWait?.settleMs ?? TOOLS_SETTLE_MS,
+    });
     const outcome = await waitForInjection({
       source: queues.injections,
       clock: o.ctx.clock,
-      timeoutMs: o.timeoutMs,
+      timeoutMs: Math.max(0, o.timeoutMs - (o.ctx.clock.now() - started)),
       pollMs: REWAKE_POLL_MS,
       print: o.err,
     });
@@ -135,6 +156,8 @@ export interface ChildMcp {
   session: ClaudeChildSession;
   /** Resolves when startup has finished; a refusal is logged, never thrown. */
   started: Promise<ChildStartup | undefined>;
+  /** Records that `tools/list` was answered, which releases a waiting `hook rewake`. */
+  markToolsListed(): void;
   close(): Promise<void>;
 }
 
@@ -176,6 +199,8 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
     clock: ctx.clock,
     logger,
   });
+  const marker = toolsListedMarker(identity.child.mailbox);
+  rmSync(marker, { force: true }); // an earlier process's answer is not this one's
   session.open(); // before start(): it empties the queues the request is about to enter
   const rt = new ChildRuntime({
     clock: ctx.clock,
@@ -222,6 +247,9 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
     runtime: rt,
     session,
     started,
+    markToolsListed() {
+      writeFileSync(marker, "", { mode: 0o600 }); // pelegate-protocol: owner-only file mode
+    },
     async close() {
       abort.abort();
       await started;

@@ -256,6 +256,12 @@ Deferred items only. Priority: P2 important, P3 later.
 - Trigger: a live test shows steers acted on after the result, or lost answers. The likely fix is for `hook stop` to answer with a block decision carrying the queued text when the queue is non-empty, which needs a live check of Claude Code's Stop decision output.
 - Pointer: `SessionStart`/`Stop` wiring in `docs/cli.md` and `ClaudeChildSession.sendUserMessage` in `src/adapters/claude-child-session.ts`.
 
+## P2: `claude-child-tools-settle`
+
+- Current behavior: a child's first `hook rewake` waits (at most 20 s) for the MCP server to answer `tools/list`, then a further fixed 500 ms before waking Claude Code. The cause it addresses is inferred, not reproduced: in the live run the first turn began 160 ms after the MCP connection and its tool snapshot had no pelegate tool. The 500 ms and the inference are unmeasured.
+- Trigger: a live re-test of a Claude child that calls `notify_owner`/`await_owner` on its first turn. If the tools are still missing, raise the settle or find another gate; if they are present, measure the smallest settle that works.
+- Pointer: `waitForTools` in `src/cli/child-hook.ts`, `TOOLS_SETTLE_MS` in `src/cli/child-main.ts`.
+
 ## P3: `claude-child-session-metadata`
 
 - Current behavior: the MCP server of a Claude Code child is not told the transcript path, usage, context usage or model, so `sessionFile`, `contextUsage` and `model` return undefined. The owner sees no usage and no model echo, and the startup model assertion is skipped.
