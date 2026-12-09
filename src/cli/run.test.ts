@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import test from "node:test";
 import { KINDS } from "../kinds/registry.ts";
+import type { Logger } from "../ports/runtime.ts";
 import type { Outcome, PeerService } from "../ports/services.ts";
 import { PeerServiceImpl } from "../services/peers.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
@@ -12,7 +13,8 @@ import {
   serviceWorld,
 } from "../../test/support/service-harness.ts";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
-import { FirstNoticeNotifier } from "./notifier.ts";
+import { rewakeExit } from "./hook.ts";
+import { FirstNoticeNotifier, withoutRefusalAlerts, withoutRefusalLogs } from "./notifier.ts";
 import {
   EXIT_OK,
   EXIT_REWAKE,
@@ -22,7 +24,11 @@ import {
   type RunDeps,
 } from "./run.ts";
 import { keepPeerLabels, type PeerHc } from "./hook.ts";
-import { claimProcessLock, ProcessLockOccupiedError } from "../store/lock.ts";
+import {
+  claimProcessLock,
+  ProcessLockOccupiedError,
+  ProcessLockUnverifiableError,
+} from "../store/lock.ts";
 import type { WhoamiInfo } from "./format.ts";
 
 type T = { after(fn: () => unknown): void };
@@ -67,6 +73,7 @@ async function world(t: T) {
     name: string,
     notifier: RecordingNotifier | FirstNoticeNotifier,
     hc: PeerHc = w.hc,
+    logger?: Logger,
   ) {
     const term = await w.hc.run({
       argv: ["pi"],
@@ -78,6 +85,7 @@ async function world(t: T) {
     });
     const svc = new PeerServiceImpl({
       ...w.deps,
+      ...(logger === undefined ? {} : { logger }),
       identity: ownerIdentity({
         sessionId: id,
         scopeId: id,
@@ -452,4 +460,110 @@ test("hook mode leaves the peer labels on exit so a send in the re-arm gap resol
       assert.ok(sent.ok, "send during the re-arm gap succeeds");
     }
   }
+});
+
+test("the envelope is printed before the message is marked processed, and a failed print leaves it unprocessed", async (t) => {
+  const x = await world(t);
+  const inbox = x.w.store.peerInbox(CLI_ID);
+  const processed = () =>
+    x.w.store
+      .list(inbox, ["peerMessage"])
+      .filter((r) => x.w.store.isProcessed(inbox, "peer", r.record.id)).length;
+  const seenAtPrint: number[] = [];
+  let failures = 1;
+  const done = runCommand(rewakeCmd(), "json", {
+    ...x.deps,
+    err: (text) => {
+      seenAtPrint.push(processed());
+      if (failures-- > 0) throw new Error("EPIPE: stderr closed");
+      x.err.push(text);
+    },
+  });
+  await x.tick();
+  await x.pi.svc.message({ peer: CLI_ID, message: "the build is green" });
+  x.w.clock.advance(x.settings.mailbox.watchFallbackPollMs);
+  x.w.clock.advance(x.settings.mailbox.deliveryRetryMs); // the service retries the failed print
+  assert.equal(await done, EXIT_REWAKE);
+  assert.deepEqual(seenAtPrint, [0, 0], "nothing is marked processed while the print is pending");
+  assert.match(x.err[0]!, /the build is green/);
+  assert.equal(processed(), 1, "marked processed only after the print succeeded");
+});
+
+test("hook rewake prints only the delivered envelope when a second message is refused", async (t) => {
+  for (const quiet of [true, false]) {
+    const x = await world(t);
+    const err: string[] = [];
+    const logs: Logger = {
+      debug() {},
+      info() {},
+      warn: (m, f) => err.push(`warn: ${m} ${JSON.stringify(f)}`),
+      error: (m) => err.push(`error: ${m}`),
+    };
+    const alert = (text: string, level: string) => err.push(`[${level}] ${text}`);
+    const notifier = new FirstNoticeNotifier(quiet ? withoutRefusalAlerts(alert) : alert);
+    const cli = await x.peer(
+      CLI_ID,
+      "claude-t9",
+      notifier,
+      x.w.hc,
+      quiet ? withoutRefusalLogs(logs) : logs,
+    );
+    const done = runCommand(rewakeCmd(), "json", {
+      ...x.deps,
+      peers: cli.svc,
+      notifier,
+      err: (s) => err.push(s),
+    });
+    await x.tick();
+    await x.pi.svc.message({ peer: CLI_ID, message: `first-${quiet}` });
+    await x.pi.svc.message({ peer: CLI_ID, message: `second-${quiet}` });
+    x.w.clock.advance(x.settings.mailbox.watchFallbackPollMs);
+    assert.equal(await done, EXIT_REWAKE);
+    if (quiet) {
+      assert.equal(err.length, 1, "only the envelope reaches stderr");
+      assert.match(err[0]!, /first-true/);
+    } else {
+      assert.match(err.join("\n"), /already received/, "negative control: unfiltered, it leaks");
+    }
+    const inbox = x.w.store.peerInbox(CLI_ID);
+    const pending = x.w.store
+      .list(inbox, ["peerMessage"])
+      .filter((r) => !x.w.store.isProcessed(inbox, "peer", r.record.id))
+      .map((r) => (r.record as { text: string }).text);
+    assert.ok(pending.includes(`second-${quiet}`), "the second message stays for the next arm");
+    await cli.svc.stop();
+  }
+});
+
+test("hook rewake with a guard that cannot verify its lock throws, and rewakeExit turns that into exit 0 with cause and action", async (t) => {
+  const x = await world(t);
+  const err: string[] = [];
+  const code = await rewakeExit(
+    () =>
+      runCommand(rewakeCmd(), "json", {
+        ...x.deps,
+        claimRewakeGuard: () => {
+          throw new ProcessLockUnverifiableError(
+            "lock owner cannot be verified; remove /locks/hook-x",
+          );
+        },
+      }),
+    (s) => err.push(s),
+  );
+  assert.equal(code, EXIT_OK);
+  assert.equal(err.length, 1);
+  assert.match(err[0]!, /^pelegate hook: .*Action: /);
+});
+
+test("hook rewake exits 0 with cause and action when the session id is malformed (MailboxError)", async (t) => {
+  const x = await world(t);
+  const err: string[] = [];
+  const bad = await x.peer("../bad/id", "claude-bad", new FirstNoticeNotifier(() => {}));
+  const code = await rewakeExit(
+    () => runCommand(rewakeCmd(), "json", { ...x.deps, peers: bad.svc, err: (s) => err.push(s) }),
+    (s) => err.push(s),
+  );
+  assert.equal(code, EXIT_OK);
+  assert.equal(err.length, 1);
+  assert.match(err[0]!, /^pelegate hook: session id .* cannot name a peer inbox.* Action: /);
 });
