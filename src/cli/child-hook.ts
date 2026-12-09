@@ -98,6 +98,44 @@ export function capText(text: string, maxBytes: number): string {
   return `${new TextDecoder().decode(bytes.subarray(0, end))}${notice}`;
 }
 
+export interface DecideStop {
+  source: WakeSource;
+  /** Writes the Stop decision JSON to stdout; must throw if it could not. */
+  out(text: string): void;
+  /** Reports a delivered message that could not be removed (stderr). */
+  err(text: string): void;
+}
+
+/**
+ * The Stop hook's answer to queued injections. When the injection queue is non-empty the turn must
+ * not end: a steer or reply that arrived mid-turn would otherwise wait for the next arm of
+ * `hook rewake`, after the result was already sent. The queued texts leave as Claude Code's Stop
+ * block decision (`{"decision":"block","reason":<text>}` on stdout, exit 0), Claude continues with
+ * them as its next instruction, and no settle is recorded: the turn did not end, the continued one
+ * will. The text is printed before any entry is removed (at-least-once, as in `waitForInjection`).
+ * Returns whether it blocked. Claude Code ends the turn itself after eight blocks in a row.
+ */
+export function blockStopOnInjections(o: DecideStop): boolean {
+  const entries = o.source.list();
+  if (entries.length === 0) return false;
+  o.out(
+    JSON.stringify({
+      decision: "block",
+      reason: entries.map((e) => e.value.text).join("\n\n"),
+    }),
+  );
+  for (const { name } of entries) {
+    try {
+      o.source.remove(name);
+    } catch (error) {
+      o.err(
+        `pelegate hook stop: could not remove the delivered message ${name}: ${error instanceof Error ? error.message : String(error)} Action: none needed unless it appears again; then ignore the repeat.`,
+      );
+    }
+  }
+  return true;
+}
+
 export interface RecordSettle {
   input: HookInput;
   /** The session id to record when the payload has none. */
@@ -111,7 +149,8 @@ export interface RecordSettle {
 
 /**
  * Records that the turn ended. `stop_hook_active` is stored but does not change the decision: this
- * hook never blocks a stop, so a payload that says Claude is continuing because of a Stop hook means
+ * hook blocks a stop only for queued injections (`blockStopOnInjections`, which runs first and
+ * records nothing), so a payload that says Claude is continuing because of a Stop hook means
  * another hook did, and this turn really ended; skipping it would lose the result for good. A payload
  * with no `last_assistant_message` is still recorded (as an empty final text, which the runtime
  * reports as an `empty_result` failure) and said so, because a silent gap would leave the owner

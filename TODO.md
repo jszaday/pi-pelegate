@@ -250,12 +250,6 @@ Deferred items only. Priority: P2 important, P3 later.
 - Trigger: a live test shows an interrupted Claude child stays stuck, or a Claude Code release adds a hook for interrupted turns (a synthetic aborted settle from `abort()` is the likely fix, once the interrupt is confirmed to land).
 - Pointer: `abort` in `src/adapters/claude-child-session.ts`.
 
-## P2: `claude-child-steer-at-stop`
-
-- Current behavior: a steer or reply that arrives while a Claude Code child's turn runs sits in the injection queue until the next `Stop` re-arms `hook rewake`, because the armed hook has already woken once. The turn can end and its `result` be written before the steer is acted on; the later wake then runs a turn whose settle the runtime ignores (no active request).
-- Trigger: a live test shows steers acted on after the result, or lost answers. The likely fix is for `hook stop` to answer with a block decision carrying the queued text when the queue is non-empty, which needs a live check of Claude Code's Stop decision output.
-- Pointer: `SessionStart`/`Stop` wiring in `docs/cli.md` and `ClaudeChildSession.sendUserMessage` in `src/adapters/claude-child-session.ts`.
-
 ## P2: `claude-child-tools-settle`
 
 - Current behavior: a child's first `hook rewake` waits (at most 20 s) for the MCP server to answer `tools/list`, then a further fixed 500 ms before waking Claude Code. The cause it addresses is inferred, not reproduced: in the live run the first turn began 160 ms after the MCP connection and its tool snapshot had no pelegate tool. The 500 ms and the inference are unmeasured.
