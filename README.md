@@ -69,7 +69,7 @@ pelegate keeps herdsman's delegation and messaging model but not its supervision
 - **Depth.** `delegation.maxAgentDepth` defaults to 4, and `delegation.maxScopeAgents` caps live agents across the whole tree. At the depth limit a child runs as a leaf, with `delegate_agent` removed from its tools.
 - **Terminals, not panes.** Panes, splits, focus, workspaces, worktree management, projects and the Chief, Manager and Lead roles are not ported. Use `hc attach <terminal>` to watch an agent.
 - **Stop.** A child's terminal closes by itself once its owner has its result (`delegation.closeOnResult`); `stop_agent` is only for abandoning unfinished work. It fences the subtree, then interrupts, waits `delegation.stopGraceMs`, kills and removes each terminal, top-down. The saved session stays resumable with `resume_agent`.
-- **Peers.** `list_peers` and `message_peer` reach other top-level sessions in the same `hc` core on this machine (`peers.enabled`). Delegated children get `peers_unavailable`, and sessions outside `hc` are not listed. Cross-machine peers are deferred (`TODO.md`).
+- **Peers.** `list_peers` and `message_peer` reach other top-level sessions in the same `hc` core on this machine (`peers.enabled`). Delegated children get `peers_unavailable`, and sessions outside `hc` are not listed. Cross-machine peers are deferred (#22).
 
 ## Development
 

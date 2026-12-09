@@ -299,7 +299,7 @@ export class AgentInspectionService implements InspectionService {
           "Use the evidence id from an attachment you received, or `result:<label>#<n>`.",
           { ref },
         );
-      // TODO(evidence-cap-tombstone): a snapshot removed by evidence.totalMaxBytes gets this generic message, not the cap as cause.
+      // TODO(#52): a snapshot removed by evidence.totalMaxBytes gets this generic message, not the cap as cause.
       if ((await evidence.get(ref)) === undefined)
         return fail(
           "not_found",
@@ -345,5 +345,5 @@ function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-// TODO(list-issue-scope) P3: mailbox warnings in list_agents include unreadable mailboxes of other
+// TODO(#39) P3: mailbox warnings in list_agents include unreadable mailboxes of other
 // owners in the scope, because an unreadable state.json cannot be attributed to an owner.

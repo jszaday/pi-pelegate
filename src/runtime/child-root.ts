@@ -21,7 +21,7 @@
 //   else its own identity view.
 // - The child widget shows the identity line and, once this child may delegate and has agents,
 //   their rows from its own status tracker (the same nested tree the owner widget draws).
-// TODO(session-restart-context): P3 (see owner-root.ts NotifierSlot). The ChildSession adapter
+// TODO(#50): P3 (see owner-root.ts NotifierSlot). The ChildSession adapter
 // rebuilt for a restart on the same runtime also lacks pi's context until the next pi event.
 
 import { CHILD_TOOLS } from "../child-tools/registry.ts";

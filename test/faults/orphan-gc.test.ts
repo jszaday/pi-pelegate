@@ -2,7 +2,7 @@
 // (`RecoveryService.collectGarbage`, amendments A9/R13) stops a child only when its owner is really
 // gone, and cleaning up must not drop a result the owner never received. Sources: pi-herdsman
 // lifecycle.md (orphaned children), FM-18/27 (stop only what is provably idle and unowned),
-// TODO(orphan-owner-proof), amendments R13.
+// TODO(#26), amendments R13.
 
 import assert from "node:assert/strict";
 import test from "node:test";

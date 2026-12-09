@@ -167,7 +167,7 @@ export async function settleDeadAgent(
   if (!state) return { marked: false, skipped: "missing" };
   if (state.runId !== runId) return { marked: false, skipped: "superseded" };
   const now = deps.clock.now();
-  // TODO(settle-rollback-race) P3: a delegation stop (not a launch rollback: the tracker skips a
+  // TODO(#38) P3: a delegation stop (not a launch rollback: the tracker skips a
   // `starting` agent through its rollback, and a resume rollback deletes results of its request)
   // may still remove the mailbox or request right after this check; the state and request are
   // re-read here, immediately before the append, but no marker stops that race.

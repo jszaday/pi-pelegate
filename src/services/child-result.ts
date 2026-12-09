@@ -61,9 +61,9 @@ export function classifySettle(
     };
   }
   const text = info.finalText?.trim() ?? "";
-  // TODO(child-ask-error-in-empty-result): P3. Herdsman named a rejected await_owner attachment in
+  // TODO(#36): P3. Herdsman named a rejected await_owner attachment in
   // the empty-result message; here an empty result gives only the generic cause.
-  // TODO(child-handoff-required): P3 (FM-71). Definitions have no handoff-requirement field, so a
+  // TODO(#28): P3 (FM-71). Definitions have no handoff-requirement field, so a
   // completed result is never marked handoffMissing. Current behavior: delivered as is.
   if (!text)
     return {

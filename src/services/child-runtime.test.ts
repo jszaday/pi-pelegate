@@ -1660,7 +1660,7 @@ test("R1: /reload mid result retry, the old timer is dead and a restart does not
 test(
   "FM-71: a definition may require a handoff; a result without one is delivered with handoffMissing",
   {
-    todo: "TODO(child-handoff-required): definitions carry no handoff-requirement field yet, so a result never reports handoffMissing; current behavior is that every completed result is delivered as is",
+    todo: "TODO(#28): definitions carry no handoff-requirement field yet, so a result never reports handoffMissing; current behavior is that every completed result is delivered as is",
   },
   () => {
     assert.fail("handoffMissing is not implemented");

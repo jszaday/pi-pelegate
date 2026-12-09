@@ -160,6 +160,8 @@ const TEMPORARY_FILE = /^\..+\.tmp$/;
  * newer than the cutoff may be mid-write and is never touched; symlinks are never followed, and
  * a `directory` that is itself a symlink or not a directory is skipped (no names removed).
  * Returns the names removed.
+ * TODO(#48): the directory check runs once, then each name is unlinked by path, so a directory
+ * swapped to a symlink in between could redirect an unlink; accepted while directories are private.
  */
 export function sweepStaleTemporaryFiles(directory: string, olderThan: number): string[] {
   let names: string[];

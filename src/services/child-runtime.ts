@@ -73,7 +73,7 @@ import {
   type OwnerToChildRecord,
 } from "./child-text.ts";
 
-// TODO(child-cancel-session-switch): P3. Herdsman cancelled session_before_switch and
+// TODO(#29): P3. Herdsman cancelled session_before_switch and
 // session_before_fork in a managed agent so its identity cannot be replaced; the ChildSession
 // adapter registers no such handlers. Current behavior: a user at the child's terminal can switch
 // sessions, after which the runtime's session id no longer matches its state.
@@ -352,7 +352,7 @@ export class ChildRuntime implements ChildRuntimeService {
           `PELEGATE_DEPTH says ${identity.depth} but the owner's bootstrap says ${bootstrap.depth}; the bootstrap is authoritative.`,
           "Do not edit PELEGATE_DEPTH; ask the owner to stop this agent and start it again.",
         );
-      // TODO(child-fresh-session-check): P3. Herdsman also refused a reserved session that already
+      // TODO(#30): P3. Herdsman also refused a reserved session that already
       // held conversation; ChildSession cannot list entries. Current behavior: only the id is checked.
       if (
         bootstrap.childSessionId !== undefined &&
@@ -401,7 +401,7 @@ export class ChildRuntime implements ChildRuntimeService {
           "Ask the owner to stop this agent and resume it from its session file; the existing records were left untouched.",
           false,
         );
-      // TODO(child-model-drift-reload): P3. The model is asserted only on the first start; herdsman
+      // TODO(#31): P3. The model is asserted only on the first start; herdsman
       // also re-checked it before the first task after a native reload. Current behavior: a
       // restart accepts whatever model pi selected.
       if (existing.lifecycle === "starting") {
@@ -717,7 +717,7 @@ export class ChildRuntime implements ChildRuntimeService {
    * assembled when the message arrives. A throw here is not wrapped by the lifecycle guard: pi's
    * ExtensionRunner.emit catches it and reports an extension error, and pi then compacts as usual.
    */
-  // TODO(child-retired-delegation-block): herdsman blocks delegate_agent and resume_agent in a retired child; pelegate does not.
+  // TODO(#51): herdsman blocks delegate_agent and resume_agent in a retired child; pelegate does not.
   #onBeforeCompact(
     host: RetirementHost,
     reason: "threshold" | "overflow",
@@ -1092,7 +1092,7 @@ export class ChildRuntime implements ChildRuntimeService {
       );
   }
 
-  // TODO(child-lost-settle): P3. A settle that fires between stop() and the next start() (a /reload)
+  // TODO(#32): P3. A settle that fires between stop() and the next start() (a /reload)
   // is lost; the new instance does not infer it from an idle session, because pi reports idle
   // briefly before a just-injected run starts. Current behavior: the assignment stays active until
   // the next settle or until the owner notices through hc.
@@ -1259,7 +1259,7 @@ export class ChildRuntime implements ChildRuntimeService {
           resultError: record,
         }));
       } catch (stateError) {
-        // TODO(child-state-after-result): when the result append lands but every state write then
+        // TODO(#33): when the result append lands but every state write then
         // fails, the state keeps activeRequestId and each retry re-appends the same result record
         // until the attempt budget ends. Current behavior: no repair, the failure is only logged.
         this.#deps.logger.error("child-runtime: the result write failure could not be recorded", {
@@ -1485,7 +1485,7 @@ export class ChildRuntime implements ChildRuntimeService {
         if (!attachments.ok) return attachments;
         signal?.throwIfAborted();
         if (this.#guard.disposed) return this.#stopped("notify_owner");
-        // TODO(child-notify-cap): P3. Herdsman refused an eighth undelivered notice; here the
+        // TODO(#34): P3. Herdsman refused an eighth undelivered notice; here the
         // owner-side coalescer bounds delivery and a child may write any number.
         const messageId = this.#deps.ids.uuid();
         const requestId = assignment.value.activeRequestId!;
@@ -1522,7 +1522,7 @@ export class ChildRuntime implements ChildRuntimeService {
         selected.push(ref);
         bindings.push(binding.value);
       }
-      // TODO(child-handoff-persist): P3. The selection lives in memory, so a /reload between
+      // TODO(#35): P3. The selection lives in memory, so a /reload between
       // attach_handoff and the settle drops it. Current behavior: the result then has no handoff.
       this.#selection = bindings.length > 0 ? { requestId, bindings } : undefined;
       return ok({ requestId, selected });

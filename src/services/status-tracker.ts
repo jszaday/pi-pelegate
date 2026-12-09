@@ -11,7 +11,7 @@
 //   (synthetic `exited` result, state `exited`), except while its launch is still inside
 //   the startup wait and its rollback (see `#launching`): the launching call owns that rollback.
 // - Attention reminders live in memory, so after a /reload an unresolved condition is announced
-//   again (TODO(attention-restart-dedupe) below).
+//   again (TODO(#41) below).
 // - Only this owner's own children are tracked (R13): notices, close on result, `status`, `all`
 //   and list_agents see them alone. Deeper descendants are a display and usage set: found by the
 //   reap walk (`walkSubtree`: the ownerSessionId chain plus `pelegate.owner` labels, never hc
@@ -331,7 +331,7 @@ export class StatusTrackerService implements StatusTracker {
         // The subscribe snapshot may omit finished terminals, and `missed` means events were
         // lost: ask for the authoritative list (all: true) and re-check the core after a reconnect.
         void this.#guarded(() => this.#relist(this.#guard?.signal));
-        // TODO(status-partial-snapshot) P3: until the relist lands, an agent missing from a partial
+        // TODO(#42) P3: until the relist lands, an agent missing from a partial
         // snapshot shows as removed; nothing destructive follows, because settling waits for #relist.
         return;
       case "disconnected":
@@ -1370,8 +1370,8 @@ function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-// TODO(attention-restart-dedupe) P3: reminders are in memory, so a /reload re-announces an
+// TODO(#41) P3: reminders are in memory, so a /reload re-announces an
 // unresolved condition once; persisting them needs a store location the owner may write.
-// TODO(status-progress-file) P3 (FM-30): progress is the last hc turn/working report or state
+// TODO(#45) P3 (FM-30): progress is the last hc turn/working report or state
 // write; growth of the session file needs a stat port.
-// TODO(status-load-log-bound) P3: a mailbox that stays unreadable logs one warning per store change.
+// TODO(#46) P3: a mailbox that stays unreadable logs one warning per store change.

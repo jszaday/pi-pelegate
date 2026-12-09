@@ -26,8 +26,8 @@ These are seams: boundaries between parts of the system that other code relies o
 - **Gate on `npm run validate`.** It is exactly what CI runs: format check, typecheck, lint with warnings as errors, `npm run check` and the tests. Running the scripts one by one is not the same gate.
 - **Tests never touch a live hc.** The test environment isolates `HC_*` and refuses a non-temporary socket. The smoke tests are opt-in (`PELEGATE_SMOKE=1`) and run against a private hc core. Keep it that way.
 - **Flakes are bugs until shown otherwise.** Reproduce alone and under load, find the cause, and fix it (in product code if users can hit it). Don't raise a timeout, skip a Node version or rerun until green. File an issue for anything you can't fix in the change at hand.
-- **Deferred work is tagged.** Leave a `TODO(tag)` at the exact spot, with a matching entry in `TODO.md` whose heading is ``## P<n>: `tag` ``. `npm run check` fails if either side is missing.
-- **Docs move with the code.** Update `docs/`, `TODO.md` and the Unreleased section of `CHANGELOG.md` (Keep a Changelog; mark breaking changes) in the same change.
+- **Deferred work is an issue.** File a GitHub issue with a priority label (`p2`, `p3`) and an area label: its current behavior, why it matters, the trigger to act, and a source breadcrumb. Leave a `TODO(#<issue>)` at the exact spot in code. `npm run check` fails on any other `TODO(...)` form, and on a `TODO.md` file.
+- **Docs move with the code.** Update `docs/` and the Unreleased section of `CHANGELOG.md` (Keep a Changelog; mark breaking changes) in the same change.
 - **Issues first, then stable draft PRs.** Work from the simplest change outward, and stack PRs when one depends on another. Open a draft PR only once its shape is unlikely to change, to keep GitHub churn low. When you find a real bug along the way, file it and fix it rather than leaving a note.
 - **The repository is public.** Issues, PRs and commit text contain no local paths, session ids, machine details or secrets, and they state only results that were verified.
 - **Cross-project direction** for pelegate and pi-bg is tracked in issue #6, including the shared lifecycle model borrowed from [pomtree](https://github.com/pomtrees/pomtree).
@@ -37,5 +37,5 @@ These are seams: boundaries between parts of the system that other code relies o
 - `docs/design.md`: architecture, layers, the hc integration, the settings model, the test strategy, risks and open questions.
 - `docs/prior-art.md`: known failure modes (FM-nn) and the decisions that guard against them (Rnn).
 - `docs/tools.md` and `skills/pelegate-guide/`: the tool surface. A parity test checks their tool names against the registry.
-- `TODO.md`: deferred work, by priority.
+- GitHub issues: deferred work, labelled by priority and area. Code sites point at them with `TODO(#<issue>)`.
 - `NOTICE`: provenance. Files derived from pi-herdsman keep their attribution header.
