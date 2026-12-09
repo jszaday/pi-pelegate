@@ -25,7 +25,7 @@ import { FileMailboxStore } from "../store/mailbox.ts";
 import { FilePeerInboxCollector } from "../store/peer-gc.ts";
 import { parseArgs } from "./args.ts";
 import { resolveAgentDir, resolveHookSession, resolveName } from "./config.ts";
-import { hookSettings, parseHookInput } from "./hook.ts";
+import { hookSettings, keepPeerLabels, parseHookInput } from "./hook.ts";
 import { createMcpServer, serveLines } from "./mcp.ts";
 import { mcpTools } from "./mcp-tools.ts";
 import { FirstNoticeNotifier } from "./notifier.ts";
@@ -132,7 +132,7 @@ async function main(): Promise<number> {
     settings,
     identity,
     pelegateVersion: packageVersion(),
-    hc,
+    hc: command.name === "hook" ? keepPeerLabels(hc) : hc,
     store,
     notifier,
     collector: new FilePeerInboxCollector({

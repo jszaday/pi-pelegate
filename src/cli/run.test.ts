@@ -21,6 +21,7 @@ import {
   runCommand,
   type RunDeps,
 } from "./run.ts";
+import { keepPeerLabels, type PeerHc } from "./hook.ts";
 import { claimProcessLock, ProcessLockOccupiedError } from "../store/lock.ts";
 import type { WhoamiInfo } from "./format.ts";
 
@@ -61,7 +62,12 @@ async function world(t: T) {
     for (const s of started) await s.stop();
     w.cleanup();
   });
-  async function peer(id: string, name: string, notifier: RecordingNotifier | FirstNoticeNotifier) {
+  async function peer(
+    id: string,
+    name: string,
+    notifier: RecordingNotifier | FirstNoticeNotifier,
+    hc: PeerHc = w.hc,
+  ) {
     const term = await w.hc.run({
       argv: ["pi"],
       cwd: `/work/${name}`,
@@ -79,7 +85,7 @@ async function world(t: T) {
         agentDir: w.dir,
         terminalId: term.address,
       }),
-      hc: w.hc,
+      hc,
       store,
       notifier,
       collector,
@@ -416,4 +422,34 @@ test("hook rewake delivers the second of two back-to-back messages on the next a
   x.w.clock.advance(x.settings.mailbox.watchFallbackPollMs);
   assert.equal(await next, EXIT_REWAKE);
   assert.match(err[0]!, /second/);
+});
+
+test("hook mode leaves the peer labels on exit so a send in the re-arm gap resolves; plain watch unlabels", async (t) => {
+  for (const hookMode of [true, false]) {
+    const x = await world(t);
+    const notifier = new FirstNoticeNotifier(() => {});
+    const cli = await x.peer(
+      CLI_ID,
+      "claude-t9",
+      notifier,
+      hookMode ? keepPeerLabels(x.w.hc) : x.w.hc,
+    );
+    const deps: RunDeps = { ...x.deps, peers: cli.svc, notifier };
+    const done = runCommand(
+      hookMode ? rewakeCmd() : { name: "watch", timeoutMs: 60_000 },
+      "text",
+      deps,
+    );
+    await x.tick();
+    await x.pi.svc.message({ peer: CLI_ID, message: "wake" });
+    x.w.clock.advance(x.settings.mailbox.watchFallbackPollMs);
+    assert.equal(await done, hookMode ? EXIT_REWAKE : EXIT_OK);
+    const label = x.w.hc.peek(cli.terminal)!.labels["pelegate.peer"];
+    assert.equal(label, hookMode ? CLI_ID : undefined, `hookMode=${hookMode}`);
+    if (hookMode) {
+      // The gap: no watch is running, yet the sender still resolves this session.
+      const sent = await x.pi.svc.message({ peer: CLI_ID, message: "in the gap" });
+      assert.ok(sent.ok, "send during the re-arm gap succeeds");
+    }
+  }
 });
