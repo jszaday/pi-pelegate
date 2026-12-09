@@ -81,13 +81,19 @@ type Waited =
   | { kind: "unavailable"; outcome: Outcome<PeerListing> };
 
 /** Labels this terminal as a peer and waits for the first message or the timeout, then unlabels. */
-async function waitForNotice(timeoutMs: number, deps: RunDeps, announce: boolean): Promise<Waited> {
+async function waitForNotice(
+  timeoutMs: number,
+  deps: RunDeps,
+  announce: boolean,
+  write: (notice: OwnerNotice) => void,
+): Promise<Waited> {
   const { peers, notifier, clock, who } = deps;
   const timer: { handle?: TimerHandle } = {};
   const timedOut = new Promise<false>((resolve) => {
     timer.handle = clock.setTimeout(() => resolve(false), timeoutMs);
   });
   try {
+    notifier.arm(write);
     await peers.start();
     // `start` swallows an unavailable service (no hc, peers disabled); a probe tells us why.
     const probe = await peers.list();
@@ -97,15 +103,26 @@ async function waitForNotice(timeoutMs: number, deps: RunDeps, announce: boolean
         `watching as ${JSON.stringify(who.name)} (peer id ${who.peerId}) on terminal ${who.terminalId}`,
       );
     const got = await Promise.race([notifier.first, timedOut]);
-    return got === false ? { kind: "timeout" } : { kind: "notice", notice: got };
+    const notice = got === false ? notifier.delivered : got;
+    return notice === undefined ? { kind: "timeout" } : { kind: "notice", notice };
   } finally {
     timer.handle?.cancel();
-    await peers.stop();
+    // A message may already be printed (and marked processed); a failed cleanup must not turn
+    // that delivery into an error.
+    await peers
+      .stop()
+      .catch((error: unknown) =>
+        deps.err(
+          `pelegate: could not stop the peer service cleanly: ${error instanceof Error ? error.message : String(error)} Action: none needed; the next run relabels this terminal.`,
+        ),
+      );
   }
 }
 
 async function watch(timeoutMs: number, mode: OutputMode, deps: RunDeps): Promise<number> {
-  const waited = await waitForNotice(timeoutMs, deps, true);
+  const waited = await waitForNotice(timeoutMs, deps, true, (notice) =>
+    emit(deps, renderNotice(notice, mode)),
+  );
   switch (waited.kind) {
     case "unavailable":
       emit(deps, renderOutcome(waited.outcome, mode, peersText));
@@ -116,8 +133,7 @@ async function watch(timeoutMs: number, mode: OutputMode, deps: RunDeps): Promis
       );
       return EXIT_TIMEOUT;
     case "notice":
-      emit(deps, renderNotice(waited.notice, mode));
-      return EXIT_OK;
+      return EXIT_OK; // already printed by the notifier, before the message was marked processed
   }
 }
 
@@ -130,7 +146,9 @@ async function rewake(timeoutMs: number, deps: RunDeps): Promise<number> {
   const release = deps.claimRewakeGuard();
   if (release === undefined) return EXIT_OK; // another watch is armed for this session
   try {
-    const waited = await waitForNotice(timeoutMs, deps, false);
+    const waited = await waitForNotice(timeoutMs, deps, false, (notice) =>
+      deps.err(notice.content),
+    );
     switch (waited.kind) {
       case "unavailable":
         if (!waited.outcome.ok)
@@ -139,8 +157,7 @@ async function rewake(timeoutMs: number, deps: RunDeps): Promise<number> {
       case "timeout":
         return EXIT_OK;
       case "notice":
-        deps.err(waited.notice.content);
-        return EXIT_REWAKE;
+        return EXIT_REWAKE; // the envelope is already on stderr (printed before the processed mark)
     }
   } finally {
     release();

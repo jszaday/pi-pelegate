@@ -2,7 +2,16 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { hookSettings, keepPeerLabels, parseHookInput, shellQuote, type PeerHc } from "./hook.ts";
+import {
+  collectText,
+  hookSettings,
+  isRewakeInvocation,
+  keepPeerLabels,
+  parseHookInput,
+  rewakeExit,
+  shellQuote,
+  type PeerHc,
+} from "./hook.ts";
 
 test("parseHookInput reads session_id and source and ignores everything else", () => {
   assert.deepEqual(
@@ -81,4 +90,89 @@ test("keepPeerLabels drops label removals but forwards real label sets and reads
   assert.equal(calls.at(-1), 'label {"pelegate.peer":"abc"}');
   await kept.list({} as never);
   assert.equal(calls.at(-1), "list");
+});
+
+test("isRewakeInvocation matches `hook rewake` even with bad flags, and nothing else", () => {
+  assert.equal(isRewakeInvocation(["hook", "rewake"]), true);
+  assert.equal(isRewakeInvocation(["hook", "rewake", "--timeout-ms", "x"]), true);
+  assert.equal(isRewakeInvocation(["hook", "settings"]), false);
+  assert.equal(isRewakeInvocation(["watch"]), false);
+  assert.equal(isRewakeInvocation([]), false);
+});
+
+test("rewakeExit passes exit 2 (a delivery) and 0 through", async () => {
+  assert.equal(
+    await rewakeExit(
+      async () => 2,
+      () => assert.fail("no output"),
+    ),
+    2,
+  );
+  assert.equal(
+    await rewakeExit(
+      async () => 0,
+      () => assert.fail("no output"),
+    ),
+    0,
+  );
+});
+
+test("rewakeExit maps usage (64), service (2 is reserved) and other codes to 0", async () => {
+  for (const code of [64, 1, 3])
+    assert.equal(
+      await rewakeExit(
+        async () => code,
+        () => {},
+      ),
+      0,
+    );
+});
+
+test("rewakeExit turns a thrown error into one line with cause and action and exit 0", async () => {
+  const lines: string[] = [];
+  const code = await rewakeExit(
+    async () => {
+      throw new Error("lock owner cannot be verified.\nremove it");
+    },
+    (t) => lines.push(t),
+  );
+  assert.equal(code, 0);
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0]!.includes("\n"), false);
+  assert.match(lines[0]!, /^pelegate hook: lock owner cannot be verified\. remove it Action: /);
+});
+
+test("rewakeExit keeps an error's own action and handles a non-Error throw", async () => {
+  const lines: string[] = [];
+  await rewakeExit(
+    async () => Promise.reject(new Error("bad. Action: do x")),
+    (t) => lines.push(t),
+  );
+  await rewakeExit(
+    async () => Promise.reject("plain"),
+    (t) => lines.push(t),
+  );
+  assert.equal(lines[0], "pelegate hook: bad. Action: do x");
+  assert.match(lines[1]!, /^pelegate hook: plain Action: /);
+});
+
+test("collectText keeps a multibyte character split across chunks whole", async () => {
+  const bytes = Buffer.from("a\u20acb\u{1F600}", "utf8");
+  async function* split() {
+    for (let i = 0; i < bytes.length; i++) yield bytes.subarray(i, i + 1);
+  }
+  assert.equal(await collectText(split()), "a\u20acb\u{1F600}");
+  // Negative control: the old per-chunk String(chunk) corrupts the same input.
+  const naive = Array.from({ length: bytes.length }, (_, i) =>
+    String(bytes.subarray(i, i + 1)),
+  ).join("");
+  assert.notEqual(naive, "a\u20acb\u{1F600}");
+});
+
+test("collectText accepts string chunks", async () => {
+  async function* strings() {
+    yield "ab";
+    yield "cd";
+  }
+  assert.equal(await collectText(strings()), "abcd");
 });

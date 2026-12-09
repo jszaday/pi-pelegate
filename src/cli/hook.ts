@@ -2,6 +2,7 @@
 // JSON that registers `pelegate hook rewake`. No I/O; `main.ts` reads stdin and prints the result.
 
 import type { HcBackend } from "../ports/hc.ts";
+import { EXIT_OK, EXIT_REWAKE } from "./run.ts";
 
 /** The hook timeout, in seconds, written into the settings; `DEFAULT_REWAKE_TIMEOUT_MS` stays under it. */
 export const HOOK_TIMEOUT_SECONDS = 3600; // pelegate-protocol: Claude Code hook `timeout` is in seconds
@@ -74,4 +75,39 @@ export function keepPeerLabels(hc: PeerHc): PeerHc {
       return hc.label(terminal, labels, signal);
     },
   };
+}
+
+/** True for `hook rewake ...` argv (after node and the script), including one that fails to parse. */
+export function isRewakeInvocation(argv: readonly string[]): boolean {
+  return argv[0] === "hook" && argv[1] === "rewake";
+}
+
+/**
+ * Runs `hook rewake` so that it exits 2 only on a delivery and 0 for everything else: Claude Code
+ * treats any other nonzero code as a hook failure. A thrown error (a lock that cannot be verified,
+ * an unreadable inbox, a bad session id) becomes one stderr line with cause and action; usage and
+ * configuration codes from `run` map to 0 because their message is already printed.
+ */
+export async function rewakeExit(
+  run: () => Promise<number>,
+  err: (text: string) => void,
+): Promise<number> {
+  try {
+    return (await run()) === EXIT_REWAKE ? EXIT_REWAKE : EXIT_OK;
+  } catch (error) {
+    const cause = (error instanceof Error ? error.message : String(error)).replaceAll("\n", " ");
+    err(
+      `pelegate hook: ${cause}${cause.includes("Action:") ? "" : " Action: fix the cause above; the hook re-arms on the next Stop or SessionStart."}`,
+    );
+    return EXIT_OK;
+  }
+}
+
+/** Collects a byte stream as UTF-8 text; a multibyte character split across chunks stays whole. */
+export async function collectText(chunks: AsyncIterable<Uint8Array | string>): Promise<string> {
+  const decoder = new TextDecoder();
+  let text = "";
+  for await (const chunk of chunks)
+    text += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+  return text + decoder.decode();
 }

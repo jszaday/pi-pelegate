@@ -25,10 +25,17 @@ import { FileMailboxStore } from "../store/mailbox.ts";
 import { FilePeerInboxCollector } from "../store/peer-gc.ts";
 import { parseArgs } from "./args.ts";
 import { resolveAgentDir, resolveHookSession, resolveName } from "./config.ts";
-import { hookSettings, keepPeerLabels, parseHookInput } from "./hook.ts";
+import {
+  collectText,
+  hookSettings,
+  isRewakeInvocation,
+  keepPeerLabels,
+  parseHookInput,
+  rewakeExit,
+} from "./hook.ts";
 import { createMcpServer, serveLines } from "./mcp.ts";
 import { mcpTools } from "./mcp-tools.ts";
-import { FirstNoticeNotifier } from "./notifier.ts";
+import { FirstNoticeNotifier, withoutRefusalAlerts, withoutRefusalLogs } from "./notifier.ts";
 import { EXIT_USAGE, runCommand } from "./run.ts";
 
 const SETTINGS_INDENT = "  ";
@@ -42,17 +49,24 @@ function packageVersion(): string {
 /** The hook's stdin payload, or "" when stdin is a terminal or stays silent past the cap. */
 async function readHookStdin(): Promise<string> {
   if (process.stdin.isTTY) return "";
-  const read = (async () => {
-    let text = "";
-    for await (const chunk of process.stdin) text += String(chunk);
-    return text;
-  })();
+  const read = collectText(process.stdin);
   const cap = new Promise<string>((resolve) => setTimeout(() => resolve(""), STDIN_CAP_MS).unref());
   return Promise.race([read, cap]);
 }
 
 async function main(): Promise<number> {
-  const parsed = parseArgs(process.argv.slice(2)); // pelegate-protocol: node, script
+  const argv = process.argv.slice(2); // pelegate-protocol: node, script
+  // `hook rewake` exits 2 only on a delivery; any failure, even a parse error, exits 0 with a line.
+  if (isRewakeInvocation(argv))
+    return rewakeExit(
+      () => run(argv),
+      (t) => console.error(t),
+    );
+  return run(argv);
+}
+
+async function run(argv: string[]): Promise<number> {
+  const parsed = parseArgs(argv);
   if (!parsed.ok) {
     (parsed.help ? console.log : console.error)(parsed.message);
     return parsed.help ? 0 : EXIT_USAGE;
@@ -80,12 +94,15 @@ async function main(): Promise<number> {
   const debug = env.PELEGATE_CLI_DEBUG !== undefined && env.PELEGATE_CLI_DEBUG !== "";
   const line = (level: string, message: string, fields?: LogFields) =>
     console.error(`${level}: ${message}${fields ? ` ${JSON.stringify(fields)}` : ""}`);
-  const logger: Logger = {
+  const hook = command.name === "hook";
+  const baseLogger: Logger = {
     debug: (m, f) => debug && line("debug", m, f),
     info: (m, f) => debug && line("info", m, f),
     warn: (m, f) => line("warn", m, f),
     error: (m, f) => line("error", m, f),
   };
+  // In hook mode stderr is the wake text, so the second-message refusal must not reach it.
+  const logger = hook ? withoutRefusalLogs(baseLogger) : baseLogger;
   // Settings come from pi's files so the CLI honours the same `pelegate` keys; the project layer
   // is never applied (the CLI has no trust prompt).
   const { settings, issues } = loadSettings(
@@ -112,7 +129,8 @@ async function main(): Promise<number> {
     clock,
     logger,
   });
-  const notifier = new FirstNoticeNotifier((text, level) => console.error(`[${level}] ${text}`));
+  const printAlert = (text: string, level: string) => console.error(`[${level}] ${text}`);
+  const notifier = new FirstNoticeNotifier(hook ? withoutRefusalAlerts(printAlert) : printAlert);
   const identity = {
     role: "owner" as const,
     sessionId,
@@ -132,7 +150,7 @@ async function main(): Promise<number> {
     settings,
     identity,
     pelegateVersion: packageVersion(),
-    hc: command.name === "hook" ? keepPeerLabels(hc) : hc,
+    hc: hook ? keepPeerLabels(hc) : hc,
     store,
     notifier,
     collector: new FilePeerInboxCollector({
@@ -187,7 +205,12 @@ async function main(): Promise<number> {
           log: (m) => logger.warn(m),
         });
         const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
-        await serveLines(server, input, (frame) => process.stdout.write(`${frame}\n`));
+        await serveLines(
+          server,
+          input,
+          (frame) => process.stdout.write(`${frame}\n`),
+          (m) => logger.warn(m),
+        );
       },
     });
   } finally {
