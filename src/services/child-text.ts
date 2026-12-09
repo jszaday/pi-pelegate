@@ -55,7 +55,8 @@ export function sanitizeErrorText(raw: string): string {
       .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
       .replace(/\p{Cc}/gu, " ")
       .replace(/\b(Bearer|Basic)\s+[^\s,"';}]+/gi, "$1 [REDACTED]")
-      .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, "$1[REDACTED]@")
+      // The lookbehind starts a scheme only at the beginning of a run, which keeps the scan linear.
+      .replace(/(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, "$1[REDACTED]@")
       .replace(
         /([?&](?:api[_-]?key|(?:access[_-]?|refresh[_-]?)?token|secret|authorization|password|cookie)=)[^&#\s]*/gi,
         "$1[REDACTED]",
