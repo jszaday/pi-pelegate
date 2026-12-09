@@ -516,7 +516,7 @@ export class RecoveryService implements Recovery {
 
   /** Finishes the stops a restart cut short (see the header). Returns the labels it stopped. */
   async #finishStops(signal?: AbortSignal): Promise<string[]> {
-    const { hc, store, clock, logger, settings, identity, notifier } = this.#d;
+    const { logger, identity, notifier } = this.#d;
     const sig = signal ?? new AbortController().signal;
     const deps = reapDepsOf(this.#d, identity.scopeId);
     const world = await readScopeWorld(deps, sig);
@@ -548,7 +548,7 @@ export class RecoveryService implements Recovery {
    * Returns the labels of the agents it closed.
    */
   async #sweepOrphans(signal?: AbortSignal): Promise<string[]> {
-    const { hc, store, clock, logger, settings, identity, notifier } = this.#d;
+    const { hc, logger, identity, notifier } = this.#d;
     const sig = signal ?? new AbortController().signal;
     const deps = reapDepsOf(this.#d, identity.scopeId);
     const world = await readScopeWorld(deps, sig);
