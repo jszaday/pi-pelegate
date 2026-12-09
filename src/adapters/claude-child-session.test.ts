@@ -128,3 +128,26 @@ test("unknowns are reported as unknown, and the session id is the one launched",
   session.abort();
   session.appendEntry("x", {});
 });
+
+test("abort reports one aborted settle and idles the session", (t) => {
+  const { session } = make(t);
+  const seen: SettledInfo[] = [];
+  session.onSettled((info) => seen.push(info));
+  session.sendUserMessage("work", "prompt");
+  assert.equal(session.isIdle(), false);
+  session.abort();
+  assert.deepEqual(seen, [{ aborted: true }]);
+  assert.equal(session.isIdle(), true);
+});
+
+test("abort survives a throwing listener and still reaches the others", (t) => {
+  const { session, logger } = make(t);
+  const seen: SettledInfo[] = [];
+  session.onSettled(() => {
+    throw new Error("boom");
+  });
+  session.onSettled((info) => seen.push(info));
+  session.abort();
+  assert.deepEqual(seen, [{ aborted: true }]);
+  assert.equal(logger.at("error").length, 1);
+});
