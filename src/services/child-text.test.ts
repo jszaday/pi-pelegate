@@ -95,3 +95,8 @@ test("sanitizeErrorText: a very long run of scheme characters is scanned in line
   const out = sanitizeErrorText("a.".repeat(300_000));
   assert.equal(out.length, 600_000);
 });
+
+test("sanitizeErrorText: a URL attached to a short option keeps no password", () => {
+  const out = sanitizeErrorText("curl -xhttp://alice:bluebird@proxy:8080 https://example.com");
+  assert.ok(!out.includes("bluebird") && !out.includes("alice"), out);
+});

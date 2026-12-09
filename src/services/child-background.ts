@@ -60,16 +60,28 @@ export function backgroundNudge(notes: readonly RunningTaskNote[], omitted?: num
   ].join("\n");
 }
 
-/** The owner-facing lines for a result that handed back with tasks running; empty when none. */
+/**
+ * The owner-facing lines for a result that handed back with tasks running; empty when none. With
+ * `maxBytes` the task lines are dropped from the end (counted in the "and N more" line) until the
+ * warning fits; the header and the closing advice always stay.
+ */
 export function runningTasksNotice(
   record: Pick<ResultRecord, "runningTasks" | "runningTasksOmitted">,
+  maxBytes = Number.POSITIVE_INFINITY,
 ): string[] {
   const notes = record.runningTasks;
   if (!notes || notes.length === 0) return [];
   const total = notes.length + (record.runningTasksOmitted ?? 0);
-  return [
-    `Warning: this result is not final. ${total} background task(s) were still running in the agent's process when it handed back (it was asked once to wait for or stop them):`,
-    ...taskLines(notes, record.runningTasksOmitted),
-    "They may change the outcome. Check with inspect_agent or resume_agent (using the result ref) before relying on this result.",
-  ];
+  const header = `Warning: this result is not final. ${total} background task(s) were still running in the agent's process when it handed back (it was asked once to wait for or stop them):`;
+  const footer =
+    "They may change the outcome. Check with inspect_agent or resume_agent (using the result ref) before relying on this result.";
+  let used = encoder.encode(`${header}\n${footer}`).length;
+  const shown: RunningTaskNote[] = [];
+  for (const note of notes) {
+    const size = encoder.encode(`\n${taskLines([note], undefined)[0]}`).length;
+    if (used + size > maxBytes) break;
+    used += size;
+    shown.push(note);
+  }
+  return [header, ...taskLines(shown, total - shown.length || undefined), footer];
 }

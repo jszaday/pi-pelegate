@@ -69,20 +69,15 @@ function formatResult(stored: StoredRecord<"result">, ctx: FormatContext): Owner
       `Its request ${record.requestId} is not in the mailbox any more, so this result cannot be matched to a task.`,
     );
   }
-  // The warning comes first so a long result cannot bury it; it is cut to half the budget so it
-  // cannot bury the result either, and its bytes count against the budget.
-  const warning = runningTasksNotice(record);
+  // The warning comes first so a long result cannot bury it; it gets at most half the budget so it
+  // cannot bury the result either (its task lines are dropped to fit; a record written outside the
+  // store is not bounded at write time), and its bytes count against the budget.
   let remaining = ctx.resultMaxBytes;
+  const warning = runningTasksNotice(record, Math.floor(remaining / WARNING_SHARE_DIVISOR));
   if (warning.length > 0) {
-    // A record written outside the store is not bounded at write time, so the warning is cut too.
     const warningText = warning.join("\n");
-    const shownWarning = truncateUtf8(warningText, Math.floor(remaining / WARNING_SHARE_DIVISOR));
-    parts.push(
-      shownWarning.length < warningText.length
-        ? `${shownWarning}\n[Warning truncated; read the rest with read_evidence on ref ${ref}.]`
-        : shownWarning,
-    );
-    remaining = Math.max(0, remaining - bytesOf(shownWarning));
+    parts.push(warningText);
+    remaining = Math.max(0, remaining - bytesOf(warningText));
   }
   const text = record.text ?? "";
   if (text !== "") {
