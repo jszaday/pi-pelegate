@@ -24,7 +24,7 @@ Once loaded, the model gets the delegation tools (it starts with `list_agents`, 
 - `/pelegate` lists the agents this session delegated to, with the `hc attach <terminal>` command to watch one. A finished agent's terminal closes once its result has been delivered, and it drops off the list; `ui.showFinishedAgents` keeps finished agents listed.
 - `/pelegate-settings [prefix]` shows every effective setting and where it came from.
 
-The tools and commands are documented in `docs/tools.md` and the architecture in `docs/design.md`. `docs/cli.md` documents the `pelegate` command-line client for peer messaging. `docs/prior-art.md` surveys other agent harnesses and the failure modes (`FM-nn`) pelegate mitigates. `skills/pelegate-guide/SKILL.md` is a skill that teaches a pi agent to use the tools well.
+The tools and commands are documented in `docs/tools.md` and the architecture in `docs/design.md`. `docs/cli.md` documents the `pelegate` command-line client for peer messaging, and `docs/harness-agnostic.md` proposes splitting the runtime from the pi adapter. `docs/prior-art.md` surveys other agent harnesses and the failure modes (`FM-nn`) pelegate mitigates. `skills/pelegate-guide/SKILL.md` is a skill that teaches a pi agent to use the tools well.
 
 ## Settings
 
