@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { hookSettings, parseHookInput, shellQuote } from "./hook.ts";
+import { hookSettings, keepPeerLabels, parseHookInput, shellQuote, type PeerHc } from "./hook.ts";
 
 test("parseHookInput reads session_id and source and ignores everything else", () => {
   assert.deepEqual(
@@ -61,4 +61,24 @@ test("`hook settings` prints settings whose command runs this checkout's main.ts
   assert.equal(run.status, 0, run.stderr);
   const command = JSON.parse(run.stdout).hooks.SessionStart[0].hooks[0].command as string;
   assert.equal(command, `${shellQuote(process.execPath)} ${shellQuote(main)} hook rewake`);
+});
+
+test("keepPeerLabels drops label removals but forwards real label sets and reads", async () => {
+  const calls: string[] = [];
+  const terminal = { address: "t1" };
+  const hc = {
+    get: async () => (calls.push("get"), terminal),
+    list: async () => (calls.push("list"), { terminals: [] }),
+    label: async (_t: string, labels: Record<string, string>) => (
+      calls.push(`label ${JSON.stringify(labels)}`),
+      terminal
+    ),
+  } as unknown as PeerHc;
+  const kept = keepPeerLabels(hc);
+  await kept.label("t1", { "pelegate.peer": "", "pelegate.peer.name": "" });
+  assert.deepEqual(calls, ["get"], "a removal never reaches hc.label");
+  await kept.label("t1", { "pelegate.peer": "abc" });
+  assert.equal(calls.at(-1), 'label {"pelegate.peer":"abc"}');
+  await kept.list({} as never);
+  assert.equal(calls.at(-1), "list");
 });
