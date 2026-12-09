@@ -3,10 +3,13 @@
 // (hc client, file mailbox store, peer service) and hands it to `runCommand`. It never imports pi;
 // the runtime it wires is the same one the extension uses, with a stdout Notifier in place of pi's.
 //   node src/cli/main.ts whoami | peers | message <peer> <text...> | watch [--timeout-ms N] | mcp
+//   | hook rewake [--timeout-ms N] | hook settings
 
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { homedir } from "node:os";
+import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { createHcClient } from "../backend/hc-client.ts";
 import { resolveHcEndpoint } from "../backend/hc-endpoint.ts";
@@ -17,18 +20,35 @@ import { KINDS } from "../kinds/registry.ts";
 import type { LogFields, Logger } from "../ports/runtime.ts";
 import { fileReaders, loadSettings } from "../settings/sources.ts";
 import { PeerServiceImpl } from "../services/peers.ts";
+import { claimProcessLock, ProcessLockOccupiedError } from "../store/lock.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
 import { FilePeerInboxCollector } from "../store/peer-gc.ts";
 import { parseArgs } from "./args.ts";
-import { resolveAgentDir, resolveName, resolveSession } from "./config.ts";
+import { resolveAgentDir, resolveHookSession, resolveName } from "./config.ts";
+import { hookSettings, parseHookInput } from "./hook.ts";
 import { createMcpServer, serveLines } from "./mcp.ts";
 import { mcpTools } from "./mcp-tools.ts";
 import { FirstNoticeNotifier } from "./notifier.ts";
 import { EXIT_USAGE, runCommand } from "./run.ts";
 
+const SETTINGS_INDENT = "  ";
+const STDIN_CAP_MS = 2000; // pelegate-protocol: a hook's stdin is written at once; a silent one is ignored
+
 function packageVersion(): string {
   const raw = readFileSync(new URL("../../package.json", import.meta.url), "utf8");
   return (JSON.parse(raw) as { version: string }).version;
+}
+
+/** The hook's stdin payload, or "" when stdin is a terminal or stays silent past the cap. */
+async function readHookStdin(): Promise<string> {
+  if (process.stdin.isTTY) return "";
+  const read = (async () => {
+    let text = "";
+    for await (const chunk of process.stdin) text += String(chunk);
+    return text;
+  })();
+  const cap = new Promise<string>((resolve) => setTimeout(() => resolve(""), STDIN_CAP_MS).unref());
+  return Promise.race([read, cap]);
 }
 
 async function main(): Promise<number> {
@@ -37,8 +57,19 @@ async function main(): Promise<number> {
     (parsed.help ? console.log : console.error)(parsed.message);
     return parsed.help ? 0 : EXIT_USAGE;
   }
+  const command = parsed.args.command;
+  if (command.name === "hook" && command.action === "settings") {
+    const mainPath = fileURLToPath(import.meta.url);
+    console.log(
+      JSON.stringify(hookSettings({ nodePath: process.execPath, mainPath }), null, SETTINGS_INDENT),
+    );
+    return 0;
+  }
   const env = readProcessEnv();
-  const session = resolveSession(env);
+  // TODO(hook-clear-inbox): `/clear` gives the session a new id; a rewake armed under it leaves
+  // messages addressed to the old id in the old inbox. Current behavior: left until collection.
+  const hookInput = command.name === "hook" ? parseHookInput(await readHookStdin()) : {};
+  const session = resolveHookSession(env, hookInput.sessionId);
   if (!session.ok) {
     console.error(session.message);
     return EXIT_USAGE;
@@ -129,6 +160,19 @@ async function main(): Promise<number> {
       },
       out: (text) => console.log(text),
       err: (text) => console.error(text),
+      claimRewakeGuard: () => {
+        const path = join(
+          dataRoot,
+          "locks",
+          `hook-${createHash("sha256").update(sessionId).digest("hex")}`,
+        );
+        try {
+          return claimProcessLock(path, { name: "rewake watch" });
+        } catch (error) {
+          if (error instanceof ProcessLockOccupiedError) return undefined;
+          throw error;
+        }
+      },
       serveMcp: async () => {
         const server = createMcpServer({
           tools: mcpTools({

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { DEFAULT_WATCH_TIMEOUT_MS, parseArgs } from "./args.ts";
+import { HOOK_TIMEOUT_SECONDS } from "./hook.ts";
+import { DEFAULT_REWAKE_TIMEOUT_MS, DEFAULT_WATCH_TIMEOUT_MS, parseArgs } from "./args.ts";
 
 function ok(argv: string[]) {
   const r = parseArgs(argv);
@@ -90,4 +91,42 @@ test("mcp rejects arguments and --text, since stdout is the protocol channel", (
     assert.match(r.message, /`mcp` takes no arguments or options/);
     assert.match(r.message, /Action:/);
   }
+});
+
+test("hook rewake defaults the timeout below the hook timeout and parses --timeout-ms", () => {
+  assert.deepEqual(ok(["hook", "rewake"]).command, {
+    name: "hook",
+    action: "rewake",
+    timeoutMs: DEFAULT_REWAKE_TIMEOUT_MS,
+  });
+  assert.ok(DEFAULT_REWAKE_TIMEOUT_MS < HOOK_TIMEOUT_SECONDS * 1000);
+  assert.deepEqual(ok(["hook", "rewake", "--timeout-ms", "900"]).command, {
+    name: "hook",
+    action: "rewake",
+    timeoutMs: 900,
+  });
+});
+
+test("hook rewake rejects --text, a bad timeout and extra arguments", () => {
+  assert.match(
+    bad(["hook", "rewake", "--text"]).message,
+    /Unknown `hook rewake` argument "--text"/,
+  );
+  assert.match(bad(["hook", "rewake", "--timeout-ms", "0"]).message, /positive whole number/);
+  assert.match(bad(["hook", "rewake", "now"]).message, /Unknown `hook rewake` argument "now"/);
+});
+
+test("hook settings parses bare and rejects options; hook needs a known action", () => {
+  assert.deepEqual(ok(["hook", "settings"]), {
+    command: { name: "hook", action: "settings" },
+    output: "json",
+  });
+  for (const argv of [
+    ["hook", "settings", "--text"],
+    ["--text", "hook", "settings"],
+    ["hook", "settings", "x"],
+  ])
+    assert.match(bad(argv).message, /`hook settings` takes no arguments or options/);
+  assert.match(bad(["hook"]).message, /`hook` needs an action, got nothing\. Action:/);
+  assert.match(bad(["hook", "nope"]).message, /needs an action, got "nope"/);
 });
