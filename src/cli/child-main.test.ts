@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -17,6 +17,7 @@ import { agentLabels } from "../services/shared/hc-labels.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
 import { childRewake, childStop, openChildMcp, type ChildContext } from "./child-main.ts";
 import { parseHookInput } from "./hook.ts";
+import { createMcpServer, serveLines } from "./mcp.ts";
 
 const RUN = "11111111-1111-4111-8111-111111111111";
 const LABEL = "worker";
@@ -134,6 +135,9 @@ async function fixture(t: TestContext, options: { request?: boolean } = {}) {
   return { w, ctx, store, mailbox, queues, requestId, open, base, mailboxRoot };
 }
 
+/** For rewake tests that are not about the tool-list hold. */
+const NO_TOOLS_WAIT = { maxMs: 0, settleMs: 0 };
+
 const stopPayload = (extra: Record<string, unknown> = {}) =>
   parseHookInput(
     JSON.stringify({
@@ -175,6 +179,7 @@ test("hook rewake in child mode prints the queued text, then removes it, and exi
     ctx: f.ctx,
     timeoutMs: 5000,
     claimGuard: () => () => {},
+    toolsWait: NO_TOOLS_WAIT,
     err: (text) => seen.push({ text, queued: f.queues.injections.list().length }),
   });
   assert.equal(code, 2);
@@ -191,6 +196,7 @@ test("hook rewake in child mode exits 0 on timeout and prints nothing", async (t
     ctx: f.ctx,
     timeoutMs: 1000,
     claimGuard: () => () => {},
+    toolsWait: NO_TOOLS_WAIT,
     err: (text) => out.push(text),
   });
   await f.w.clock.advanceAsync(1100);
@@ -214,6 +220,7 @@ test("hook rewake keeps the entry when printing fails", async (t) => {
       ctx: f.ctx,
       timeoutMs: 1000,
       claimGuard: () => () => {},
+      toolsWait: NO_TOOLS_WAIT,
       err: () => {
         throw new Error("stderr closed");
       },
@@ -377,4 +384,77 @@ test("a mailbox that is a symlink is refused", async (t) => {
     () => childStop({ ctx: bad, input: stopPayload(), err: () => {} }),
     /does not exist or is not a plain directory/,
   );
+});
+
+test("the real server loop lists the child tools before start() has finished", async (t) => {
+  const f = await fixture(t);
+  const child = f.open();
+  const server = createMcpServer({
+    tools: child.tools,
+    info: { name: "pelegate", version: TEST_VERSION },
+    log: () => {},
+    onToolsListed: () => child.markToolsListed(),
+  });
+  const frames = [
+    { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } },
+    { jsonrpc: "2.0", method: "notifications/initialized" },
+    { jsonrpc: "2.0", id: 2, method: "tools/list" },
+  ];
+  const out: unknown[] = [];
+  await serveLines(
+    server,
+    (async function* () {
+      for (const frame of frames) yield JSON.stringify(frame);
+    })(),
+    (frame) => out.push(JSON.parse(frame)),
+  );
+  const list = out.find((r) => (r as { id: number }).id === 2) as {
+    result: { tools: { name: string; inputSchema: { type: string } }[] };
+  };
+  assert.deepEqual(list.result.tools.map((x) => x.name).sort(), [
+    "attach_handoff",
+    "await_owner",
+    "notify_owner",
+    "whoami",
+  ]);
+  for (const tool of list.result.tools) assert.equal(tool.inputSchema.type, "object");
+  assert.ok(existsSync(join(f.mailbox, "claude-tools-listed")), "the listing is recorded");
+  await child.started;
+});
+
+const rewakeOf = (f: Awaited<ReturnType<typeof fixture>>, out: string[], timeoutMs = 60_000) =>
+  childRewake({
+    ctx: f.ctx,
+    timeoutMs,
+    claimGuard: () => () => {},
+    err: (text) => out.push(text),
+  });
+
+test("hook rewake holds the first wake until the tools are listed, then delivers it", async (t) => {
+  const f = await fixture(t);
+  const child = f.open();
+  await child.started;
+  const out: string[] = [];
+  const done = rewakeOf(f, out);
+  await f.w.clock.advanceAsync(2000);
+  assert.deepEqual(out, [], "nothing is printed before tools/list was answered");
+  child.markToolsListed();
+  await f.w.clock.advanceAsync(2000);
+  assert.equal(await done, 2);
+  assert.match(out[0]!, /do the thing/);
+});
+
+test("hook rewake wakes anyway when the tools are never listed, and a stale marker does not count", async (t) => {
+  const f = await fixture(t);
+  writeFileSync(join(f.mailbox, "claude-tools-listed"), "");
+  const child = f.open(); // a new process clears an earlier process's marker
+  await child.started;
+  assert.ok(!existsSync(join(f.mailbox, "claude-tools-listed")));
+  const out: string[] = [];
+  const done = rewakeOf(f, out);
+  await f.w.clock.advanceAsync(10_000);
+  assert.deepEqual(out, [], "still held at 10 s");
+  await f.w.clock.advanceAsync(12_000);
+  assert.equal(await done, 2);
+  assert.equal(out.length, 1);
 });
