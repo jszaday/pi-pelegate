@@ -242,13 +242,19 @@ Deferred items only. Priority: P2 important, P3 later.
 ## P3: `claude-trust-prompt`
 
 - Current behavior: a Claude child in a never-trusted cwd stops at Claude Code's folder-trust dialog; the owner detects it by screen text (`CLAUDE_TRUST_PROMPT_PATTERNS`; confirmed live on Claude Code 2.1.340: the dialog text "Is this a project you created or one you trust?" matched and the launch failed with the screen excerpt and the action) and fails the launch with the action to run `claude` once in that directory.
-- Trigger: Claude Code gains a flag or setting to pre-trust a folder; or a later Claude Code release changes the dialog text (the comment in `src/core/claude-launch.ts` still says "not confirmed"; reword it when that file is next touched).
+- Trigger: Claude Code gains a flag or setting to pre-trust a folder; or a later Claude Code release changes the dialog text.
 
 ## P3: `claude-child-abort`
 
 - Current behavior: an interrupted Claude Code child settles as `aborted` and the runtime finishes the request as `interrupted` (the owner is told within seconds); the owner's continuation text is not delivered, because no `hook rewake` is armed after an interrupt (Claude Code's `Stop` hook does not run) and typing into the terminal is excluded by FM-10. The child idles at its prompt until a new request or a manual `hc attach`.
 - Trigger: users need interrupt-and-continue for Claude children. Re-evaluate then: (1) an FM-10 exception allowing `terminal.send` at one call site, without `force` (needs `test/contract/hc-methods-no-send.test.ts` and docs/prior-art.md FM-10 amended); (3) a post-interrupt hook event that can arm `hook rewake` (for example Notification `idle_prompt`, about 60 s after the turn; unprobed).
 - Pointer: `abort` and `sendUserMessage` in `src/adapters/claude-child-session.ts`.
+
+## P3: `claude-queue-claim-orphans`
+
+- Current behavior: `hook rewake` and `hook stop` claim injection entries by renaming them to `<name>.claimed-*`; a hard kill between claim and print leaves the claimed file in `claude-injections/`, and that message is lost (nothing restores or delivers it).
+- Trigger: a lost steer or reply is traced to a leftover `.claimed-*` file; then restore stale claims (older than the hook timeout) on the next claim.
+- Pointer: `TODO(claude-queue-claim-orphans)` in `src/adapters/claude-queue.ts`.
 
 ## P3: `claude-child-tools-settle`
 
