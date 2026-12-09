@@ -4,16 +4,18 @@
 // Decisions:
 // - The note lists tasks until `budgetBytes` of text is used (the first task is always listed), then
 //   counts the rest, so a child with hundreds of tasks cannot make a result unwritable.
-// - Commands are single-line and bounded: pi-bg passes the shell command verbatim, and a multi-line
-//   script would otherwise swamp the nudge and the owner's notice.
+// - Commands are single-line, bounded and credential-redacted: pi-bg passes the shell command
+//   verbatim, so a multi-line script would swamp the nudge and the owner's notice, and a token or
+//   password URL in it would reach the record and the owner's context.
 
 import type { ResultRecord, RunningTaskNote } from "../ports/records.ts";
 import type { BackgroundTask } from "../ports/runtime.ts";
-import { boundText } from "./child-text.ts";
+import { boundText, sanitizeErrorText } from "./child-text.ts";
 
 const encoder = new TextEncoder();
 
-const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
+// Redacts credentials (a command line can carry a token or a password URL) and collapses to one line.
+const oneLine = (text: string): string => sanitizeErrorText(text);
 
 /** Bounded notes for `tasks`, plus how many did not fit. */
 export function noteRunningTasks(

@@ -82,3 +82,10 @@ test("injectedText: a request states the child's label and, when known, depth; o
   const steer = { ...base, kind: "steer" as const, requestId: base.id, text: "more" };
   assert.doesNotMatch(injectedText(steer, 2), /You are agent/);
 });
+
+test("sanitizeErrorText: redacts credentials in any URL scheme and in env-style names", () => {
+  const out = sanitizeErrorText("psql postgres://user:pass@db/x DB_PASSWORD=hunter2 npm_token=abc");
+  assert.ok(!/user:pass|hunter2|=abc/.test(out), out);
+  assert.match(out, /postgres:\/\/\[REDACTED\]@db\/x/);
+  assert.equal(sanitizeErrorText("npm test -- --grep tokenize"), "npm test -- --grep tokenize");
+});
