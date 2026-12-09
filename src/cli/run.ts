@@ -15,6 +15,7 @@ import {
   type WhoamiInfo,
 } from "./format.ts";
 import type { FirstNoticeNotifier } from "./notifier.ts";
+import type { OwnerWakeRecord } from "../adapters/claude-owner-notifier.ts";
 
 export const EXIT_OK = 0;
 export const EXIT_SERVICE = 2; // pelegate-protocol: documented CLI exit code
@@ -22,6 +23,15 @@ export const EXIT_TIMEOUT = 3; // pelegate-protocol: documented CLI exit code
 /** `hook rewake` exit 2 means "a message was delivered, wake Claude" (Claude Code's asyncRewake contract). */
 export const EXIT_REWAKE = 2; // pelegate-protocol: Claude Code asyncRewake hook exit code
 export const EXIT_USAGE = 64; // pelegate-protocol: documented CLI exit code (EX_USAGE)
+
+/** How often `hook rewake` in owner mode reads the owner wake queue. */
+export const OWNER_WAKE_POLL_MS = 250; // pelegate-protocol: wake latency bound, not a setting
+
+/** The owner wake queue, as `hook rewake` reads it (a FileQueue satisfies this). */
+export interface OwnerWakeSource {
+  list(): { name: string; value: OwnerWakeRecord }[];
+  remove(name: string): void;
+}
 
 export interface RunDeps {
   peers: PeerService;
@@ -37,6 +47,11 @@ export interface RunDeps {
    * undefined when another watch holds it.
    */
   claimRewakeGuard(): (() => void) | undefined;
+  /**
+   * Present for a Claude Code owner: `hook rewake` also waits on this queue, and the first of the
+   * peer inbox and the queue to hold something is printed and ends the wait.
+   */
+  ownerWake?: OwnerWakeSource;
 }
 
 function emit(deps: RunDeps, r: Rendered): void {
@@ -78,36 +93,89 @@ export async function runCommand(
 
 type Waited =
   | { kind: "notice"; notice: OwnerNotice }
+  | { kind: "wake" }
   | { kind: "timeout" }
   | { kind: "unavailable"; outcome: Outcome<PeerListing> };
 
-/** Labels this terminal as a peer and waits for the first message or the timeout, then unlabels. */
+/**
+ * Prints the queued owner notices once one of them wants a wake, then removes them, and returns
+ * true. The text is printed before any entry is removed, so a failure in between repeats a notice
+ * (at-least-once) instead of losing one. Notices that do not wake (`wake: false`) ride along with
+ * the first waking one and otherwise stay queued. Returns false when stopped first: the abort, or
+ * the peer notice having been printed (the queue is then left untouched for the next watch).
+ */
+async function printWakeQueue(
+  source: OwnerWakeSource,
+  deps: RunDeps,
+  peerPrinted: () => boolean,
+  signal: AbortSignal,
+): Promise<boolean> {
+  for (;;) {
+    if (signal.aborted || peerPrinted()) return false;
+    const entries = source.list();
+    if (entries.some((entry) => entry.value.wake)) {
+      deps.err(entries.map((entry) => entry.value.text).join("\n\n"));
+      for (const { name } of entries) {
+        try {
+          source.remove(name);
+        } catch (error) {
+          deps.err(
+            `pelegate hook: could not remove the delivered notice ${name}: ${error instanceof Error ? error.message : String(error)} Action: none needed unless it appears again; then ignore the repeat.`,
+          );
+        }
+      }
+      return true;
+    }
+    await deps.clock.sleep(OWNER_WAKE_POLL_MS, signal).catch(() => undefined);
+  }
+}
+
+/**
+ * Labels this terminal as a peer and waits for the first message or the timeout, then unlabels.
+ * With `wake` (a Claude Code owner) the owner wake queue is waited on as well; the queue works even
+ * when the peer service is unavailable, in which case the peer problem is reported only if nothing
+ * else arrives.
+ */
 async function waitForNotice(
   timeoutMs: number,
   deps: RunDeps,
   announce: boolean,
   write: (notice: OwnerNotice) => void,
+  wake?: OwnerWakeSource,
 ): Promise<Waited> {
   const { peers, notifier, clock, who } = deps;
   const timer: { handle?: TimerHandle } = {};
   const timedOut = new Promise<false>((resolve) => {
     timer.handle = clock.setTimeout(() => resolve(false), timeoutMs);
   });
+  const stopWake = new AbortController();
+  const woken: Promise<"wake"> = wake
+    ? printWakeQueue(wake, deps, () => notifier.delivered !== undefined, stopWake.signal).then(
+        (printed) => (printed ? "wake" : new Promise<never>(() => undefined)),
+      )
+    : new Promise<never>(() => undefined);
+  woken.catch(() => undefined); // a failure surfaces through the race below, or is moot after it
+  let down: Outcome<PeerListing> | undefined;
   try {
     notifier.arm(write);
     await peers.start();
     // `start` swallows an unavailable service (no hc, peers disabled); a probe tells us why.
     const probe = await peers.list();
-    if (!probe.ok) return { kind: "unavailable", outcome: probe };
-    if (announce)
+    if (!probe.ok) {
+      if (wake === undefined) return { kind: "unavailable", outcome: probe };
+      down = probe;
+    } else if (announce)
       deps.err(
         `watching as ${JSON.stringify(who.name)} (peer id ${who.peerId}) on terminal ${who.terminalId}`,
       );
-    const got = await Promise.race([notifier.first, timedOut]);
+    const got = await Promise.race([notifier.first, timedOut, woken]);
+    if (got === "wake") return { kind: "wake" };
     const notice = got === false ? notifier.delivered : got;
-    return notice === undefined ? { kind: "timeout" } : { kind: "notice", notice };
+    if (notice !== undefined) return { kind: "notice", notice };
+    return down === undefined ? { kind: "timeout" } : { kind: "unavailable", outcome: down };
   } finally {
     timer.handle?.cancel();
+    stopWake.abort();
     // A message may already be printed (and marked processed); a failed cleanup must not turn
     // that delivery into an error.
     await peers
@@ -134,6 +202,7 @@ async function watch(timeoutMs: number, mode: OutputMode, deps: RunDeps): Promis
       );
       return EXIT_TIMEOUT;
     case "notice":
+    case "wake": // only `hook rewake` waits on the wake queue
       return EXIT_OK; // already printed by the notifier, before the message was marked processed
   }
 }
@@ -147,8 +216,12 @@ async function rewake(timeoutMs: number, deps: RunDeps): Promise<number> {
   const release = deps.claimRewakeGuard();
   if (release === undefined) return EXIT_OK; // another watch is armed for this session
   try {
-    const waited = await waitForNotice(timeoutMs, deps, false, (notice) =>
-      deps.err(notice.content),
+    const waited = await waitForNotice(
+      timeoutMs,
+      deps,
+      false,
+      (notice) => deps.err(notice.content),
+      deps.ownerWake,
     );
     switch (waited.kind) {
       case "unavailable":
@@ -158,7 +231,8 @@ async function rewake(timeoutMs: number, deps: RunDeps): Promise<number> {
       case "timeout":
         return EXIT_OK;
       case "notice":
-        return EXIT_REWAKE; // the envelope is already on stderr (printed before the processed mark)
+      case "wake":
+        return EXIT_REWAKE; // the text is already on stderr (printed before the processed mark)
     }
   } finally {
     release();

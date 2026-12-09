@@ -3,9 +3,11 @@
 // (hc client, file mailbox store, peer service) and hands it to `runCommand`. It never imports pi;
 // the runtime it wires is the same one the extension uses, with a stdout Notifier in place of pi's.
 //   node src/cli/main.ts whoami | peers | message <peer> <text...> | watch [--timeout-ms N] | mcp
-//   | hook rewake [--timeout-ms N] | hook stop | hook settings
+//   | hook rewake [--timeout-ms N] | hook stop | hook settings | hook mcp-config
 // With the PELEGATE_* child contract in the environment (a delegated Claude Code child), `mcp`,
-// `hook rewake` and `hook stop` run the child half in child-main.ts instead; see docs/cli.md.
+// `hook rewake` and `hook stop` run the child half in child-main.ts instead; without it, `mcp` runs
+// the Claude Code owner (owner-main.ts) and `hook rewake` also waits on the owner wake queue; see
+// docs/cli.md.
 
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -14,9 +16,11 @@ import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { createHcClient } from "../backend/hc-client.ts";
+import { claudeMcpConfig } from "../core/claude-launch.ts";
 import { resolveHcEndpoint } from "../backend/hc-endpoint.ts";
 import { hasChildContract, readProcessEnv } from "../adapters/env-reader.ts";
-import { nodeEndpointFs, nodeIds } from "../adapters/host.ts";
+import { openOwnerWakeQueue } from "../adapters/claude-owner-notifier.ts";
+import { createNodeLaunchHost, nodeEndpointFs, nodeIds } from "../adapters/host.ts";
 import { createNodeClock } from "../adapters/node-clock.ts";
 import { KINDS } from "../kinds/registry.ts";
 import type { LogFields, Logger } from "../ports/runtime.ts";
@@ -40,6 +44,7 @@ import {
 } from "./hook.ts";
 import { createMcpServer, serveLines } from "./mcp.ts";
 import { mcpTools } from "./mcp-tools.ts";
+import { openOwnerMcp } from "./owner-main.ts";
 import { FirstNoticeNotifier, withoutRefusalAlerts, withoutRefusalLogs } from "./notifier.ts";
 import { EXIT_USAGE, runCommand } from "./run.ts";
 
@@ -90,8 +95,23 @@ async function run(argv: string[]): Promise<number> {
     );
     return 0;
   }
+  if (command.name === "hook" && command.action === "mcp-config") {
+    const mainPath = fileURLToPath(import.meta.url);
+    console.log(
+      JSON.stringify(
+        claudeMcpConfig({ nodePath: process.execPath, mainPath }),
+        null,
+        SETTINGS_INDENT,
+      ),
+    );
+    return 0;
+  }
   const env = readProcessEnv();
   const childMode = hasChildContract(env);
+  const ownerMcp = command.name === "mcp" && !childMode;
+  // Project settings and definitions apply to a Claude owner only when the user vouches for the
+  // project (the CLI has no trust prompt); the open question is recorded in owner-main.ts.
+  const projectTrusted = ownerMcp && env.PELEGATE_CLI_PROJECT_TRUSTED === "1";
   // Outside a delegated child there is nothing to record when a turn ends.
   if (command.name === "hook" && command.action === "stop" && !childMode) return 0;
   // TODO(hook-clear-inbox): `/clear` gives the session a new id; a rewake armed under it leaves
@@ -118,12 +138,12 @@ async function run(argv: string[]): Promise<number> {
   // In hook mode stderr is the wake text, so the second-message refusal must not reach it.
   const logger = hook ? withoutRefusalLogs(baseLogger) : baseLogger;
   // Settings come from pi's files so the CLI honours the same `pelegate` keys; the project layer
-  // is never applied (the CLI has no trust prompt).
+  // is applied only for a Claude owner with PELEGATE_CLI_PROJECT_TRUSTED=1.
   const { settings, issues } = loadSettings(
-    fileReaders({ agentDir, projectDir: cwd, isProjectTrusted: () => false }),
+    fileReaders({ agentDir, projectDir: cwd, isProjectTrusted: () => projectTrusted }),
   );
   for (const issue of issues)
-    if (issue.layer !== "project")
+    if (issue.layer !== "project" || projectTrusted)
       logger.warn(`settings ${issue.key} (${issue.layer}): ${issue.message}`);
 
   const endpoint = resolveHcEndpoint(
@@ -229,26 +249,64 @@ async function run(argv: string[]): Promise<number> {
       out: (text) => console.log(text),
       err: (text) => console.error(text),
       claimRewakeGuard,
+      // Only a non-child `hook rewake` reads the owner wake queue; a failure to open it (a link
+      // under the data root) is reported by rewakeExit as one stderr line.
+      ...(hook && command.name === "hook" && command.action === "rewake"
+        ? { ownerWake: openOwnerWakeQueue(dataRoot, sessionId, (m) => logger.warn(m)) }
+        : {}),
       serveMcp: async () => {
+        const owner = ownerMcp
+          ? openOwnerMcp({
+              env,
+              extensionPath: fileURLToPath(new URL("../index.ts", import.meta.url)),
+              bundledAgentsDir: fileURLToPath(new URL("../definitions/agents", import.meta.url)),
+              host: createNodeLaunchHost(env),
+              agentDir,
+              cwd,
+              clock,
+              ids: nodeIds,
+              logger,
+              pelegateVersion: packageVersion(),
+              settings,
+              identity,
+              hc,
+              peers,
+              projectTrusted,
+              alert: printAlert,
+            })
+          : undefined;
         const server = createMcpServer({
-          tools: mcpTools({
-            settings,
-            identity,
-            peers,
-            clock,
-            insideHc: endpoint.callerTerminalId !== undefined,
-            log: (m) => logger.warn(m),
-          }),
+          tools:
+            owner?.tools ??
+            mcpTools({
+              settings,
+              identity,
+              peers,
+              clock,
+              insideHc: endpoint.callerTerminalId !== undefined,
+              log: (m) => logger.warn(m),
+            }),
           info: { name: "pelegate", version: packageVersion() },
           log: (m) => logger.warn(m),
         });
         const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
-        await serveLines(
-          server,
-          input,
-          (frame) => process.stdout.write(`${frame}\n`),
-          (m) => logger.warn(m),
-        );
+        // The Claude session ends the server by closing stdin or by SIGTERM; both close the input,
+        // which ends the serve loop and lets the owner services stop in order below.
+        const onSignal = () => input.close();
+        process.once("SIGTERM", onSignal);
+        process.once("SIGINT", onSignal);
+        try {
+          await serveLines(
+            server,
+            input,
+            (frame) => process.stdout.write(`${frame}\n`),
+            (m) => logger.warn(m),
+          );
+        } finally {
+          process.off("SIGTERM", onSignal);
+          process.off("SIGINT", onSignal);
+          await owner?.close();
+        }
       },
     });
   } finally {

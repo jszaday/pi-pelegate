@@ -30,6 +30,7 @@ import {
   ProcessLockUnverifiableError,
 } from "../store/lock.ts";
 import type { WhoamiInfo } from "./format.ts";
+import { openOwnerWakeQueue } from "../adapters/claude-owner-notifier.ts";
 
 type T = { after(fn: () => unknown): void };
 
@@ -566,4 +567,152 @@ test("hook rewake exits 0 with cause and action when the session id is malformed
   assert.equal(code, EXIT_OK);
   assert.equal(err.length, 1);
   assert.match(err[0]!, /^pelegate hook: session id .* cannot name a peer inbox.* Action: /);
+});
+
+// ---- hook rewake in owner mode: the peer inbox and the owner wake queue --------------------------
+
+const wakeRecord = (text: string, wake = true) => ({ text, wake, kind: "result", at: 1 });
+
+/** The owner wake queue of the world, with the stderr length seen at each removal. */
+function ownerWake(x: Awaited<ReturnType<typeof world>>) {
+  const queue = openOwnerWakeQueue(x.w.dir, "owner-1");
+  const removedAfter: number[] = [];
+  const source: RunDeps["ownerWake"] = {
+    list: () => queue.list(),
+    remove: (name) => {
+      removedAfter.push(x.err.length);
+      queue.remove(name);
+    },
+  };
+  return { queue, source, removedAfter };
+}
+
+test("owner hook rewake delivers a queued notice: printed first, removed after, exit 2", async (t) => {
+  const x = await world(t);
+  const wake = ownerWake(x);
+  wake.queue.append(wakeRecord("agent kid finished: the answer"));
+  const code = await runCommand(rewakeCmd(), "json", { ...x.deps, ownerWake: wake.source });
+  assert.equal(code, EXIT_REWAKE);
+  assert.deepEqual(x.err, ["agent kid finished: the answer"]);
+  assert.deepEqual(wake.removedAfter, [1], "the text was on stderr before the entry was removed");
+  assert.deepEqual(wake.queue.list(), []);
+  assert.equal(x.out.length, 0);
+});
+
+test("owner hook rewake wakes on a notice queued while it waits, and prints all queued text in order", async (t) => {
+  const x = await world(t);
+  const wake = ownerWake(x);
+  const done = runCommand(rewakeCmd(), "json", { ...x.deps, ownerWake: wake.source });
+  await x.tick();
+  wake.queue.append(wakeRecord("first"));
+  wake.queue.append(wakeRecord("second"));
+  x.w.clock.advance(250);
+  assert.equal(await done, EXIT_REWAKE);
+  assert.deepEqual(x.err, ["first\n\nsecond"]);
+  assert.deepEqual(wake.queue.list(), []);
+});
+
+test("owner hook rewake still delivers a peer message and leaves the wake queue alone", async (t) => {
+  const x = await world(t);
+  const wake = ownerWake(x);
+  const done = runCommand(rewakeCmd(), "json", { ...x.deps, ownerWake: wake.source });
+  await x.tick();
+  await x.pi.svc.message({ peer: CLI_ID, message: "ping from a peer" });
+  x.w.clock.advance(x.settings.mailbox.watchFallbackPollMs);
+  assert.equal(await done, EXIT_REWAKE);
+  assert.match(x.err.join("\n"), /ping from a peer/);
+  // A notice queued after the peer message won stays for the next arm.
+  wake.queue.append(wakeRecord("later"));
+  assert.equal(wake.queue.list().length, 1);
+  assert.deepEqual(wake.removedAfter, []);
+});
+
+test("owner hook rewake exits 0 silently on timeout with the queue empty", async (t) => {
+  const x = await world(t);
+  const wake = ownerWake(x);
+  const done = runCommand(rewakeCmd(5_000), "json", { ...x.deps, ownerWake: wake.source });
+  await x.tick();
+  x.w.clock.advance(5_000);
+  assert.equal(await done, EXIT_OK);
+  assert.deepEqual([x.out, x.err], [[], []]);
+});
+
+test("owner hook rewake: a notice with wake false alone does not wake; it rides with the next waking one", async (t) => {
+  const x = await world(t);
+  const wake = ownerWake(x);
+  wake.queue.append(wakeRecord("fyi only", false));
+  const quiet = runCommand(rewakeCmd(5_000), "json", { ...x.deps, ownerWake: wake.source });
+  await x.tick();
+  x.w.clock.advance(5_000);
+  assert.equal(await quiet, EXIT_OK);
+  assert.deepEqual(x.err, []);
+  assert.equal(wake.queue.list().length, 1, "kept for the next waking notice");
+  wake.queue.append(wakeRecord("result ready"));
+  assert.equal(
+    await runCommand(rewakeCmd(), "json", { ...x.deps, ownerWake: wake.source }),
+    EXIT_REWAKE,
+  );
+  assert.deepEqual(x.err, ["fyi only\n\nresult ready"]);
+  assert.deepEqual(wake.queue.list(), []);
+});
+
+test("negative control: without the owner wake source a queued notice is not delivered", async (t) => {
+  const x = await world(t);
+  const wake = ownerWake(x);
+  wake.queue.append(wakeRecord("never read"));
+  const done = runCommand(rewakeCmd(5_000), "json", x.deps);
+  await x.tick();
+  x.w.clock.advance(5_000);
+  assert.equal(await done, EXIT_OK);
+  assert.equal(wake.queue.list().length, 1);
+});
+
+test("owner hook rewake still delivers the wake queue when peers are unavailable, and says why only when nothing arrives", async (t) => {
+  const x = await world(t);
+  const wake = ownerWake(x);
+  const failing = {
+    list: async () => unavailable,
+    message: async () => unavailable,
+    start: async () => {},
+    stop: async () => {},
+  } satisfies PeerService;
+  wake.queue.append(wakeRecord("still reaches you"));
+  const woke = await runCommand(rewakeCmd(), "json", {
+    ...x.deps,
+    peers: failing,
+    ownerWake: wake.source,
+  });
+  assert.equal(woke, EXIT_REWAKE);
+  assert.deepEqual(x.err, ["still reaches you"]);
+  x.err.length = 0;
+  const done = runCommand(rewakeCmd(5_000), "json", {
+    ...x.deps,
+    peers: failing,
+    ownerWake: wake.source,
+  });
+  await x.tick();
+  x.w.clock.advance(5_000);
+  assert.equal(await done, EXIT_OK);
+  assert.match(x.err[0]!, /^pelegate hook: no hc here Action: start it inside hc/);
+});
+
+test("owner hook rewake: a wake queue that cannot be read throws, and rewakeExit maps it to exit 0 with cause and action", async (t) => {
+  const x = await world(t);
+  const err: string[] = [];
+  const code = await rewakeExit(
+    () =>
+      runCommand(rewakeCmd(), "json", {
+        ...x.deps,
+        err: (s) => err.push(s),
+        ownerWake: {
+          list: () => {
+            throw new Error("EACCES: permission denied");
+          },
+          remove: () => {},
+        },
+      }),
+    (s) => err.push(s),
+  );
+  assert.equal(code, EXIT_OK);
+  assert.match(err.join("\n"), /EACCES.*Action: /);
 });
