@@ -72,7 +72,7 @@ async function main(): Promise<number> {
       () => run(argv),
       (t) => console.error(t),
     );
-  // `hook stop` always exits 0 (it never blocks a stop); a failure says so on one stderr line.
+  // `hook stop` always exits 0 (it blocks a stop only to deliver queued injections); a failure says so on one stderr line.
   if (isStopInvocation(argv))
     return stopExit(
       () => run(argv),

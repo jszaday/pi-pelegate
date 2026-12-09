@@ -10,7 +10,7 @@
 // A child at any depth gets the child tools and `whoami` only: no owner tools, so it cannot delegate
 // onward (TODO(claude-child-delegate-onward)).
 
-import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { parseChildIdentity } from "../adapters/env-reader.ts";
 import { ClaudeChildSession } from "../adapters/claude-child-session.ts";
@@ -25,6 +25,7 @@ import { FileEvidenceStore } from "../store/evidence.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
 import { resolveResultRef } from "../store/result-refs.ts";
 import {
+  STOP_BLOCK_LIMIT,
   blockStopOnInjections,
   waitForInjection,
   waitForTools,
@@ -175,20 +176,45 @@ export interface ChildStop {
   out?(text: string): void;
 }
 
+/** The consecutive-block counter of `hook stop`; a file in the mailbox, since each hook is a process. */
+const stopBlocksFile = (mailbox: string) => join(mailbox, "claude-stop-blocks");
+
+function readStopBlocks(file: string): number {
+  try {
+    const n = Number(readFileSync(file, "utf8"));
+    return Number.isInteger(n) && n > 0 ? n : 0;
+  } catch {
+    return 0; // missing or unreadable: no earlier block is known
+  }
+}
+
 /**
  * `hook stop` in a child. With injections queued (a steer or reply that arrived mid-turn) it blocks
- * the stop with their text and records nothing; otherwise it records the finished turn where the MCP server's runtime reads it.
+ * the stop with their text and records nothing; otherwise it records the finished turn where the
+ * MCP server's runtime reads it. After `STOP_BLOCK_LIMIT` blocks in a row (`stop_hook_active` says
+ * Claude is continuing because of a Stop hook) it records the settle instead and leaves the queue
+ * for the next `hook rewake`, because Claude Code would override a further block. The text goes to
+ * stdout with a synchronous write, so a closed pipe throws before any entry is deleted.
  */
 export function childStop(o: ChildStop): void {
   const queues = queuesOf(o.ctx);
-  if (
+  const counter = stopBlocksFile(childIdentityOf(o.ctx).child.mailbox);
+  const inARow = o.input.stopHookActive === true ? readStopBlocks(counter) : 0;
+  if (inARow >= STOP_BLOCK_LIMIT) {
+    o.err(
+      `pelegate hook stop: Claude Code allows ${STOP_BLOCK_LIMIT + 1} stop blocks in a row, so this turn is recorded as finished and the queued message waits for the next wake. Action: none needed; steer again if it is not acted on.`,
+    );
+  } else if (
     blockStopOnInjections({
       source: queues.injections,
-      out: o.out ?? ((text) => process.stdout.write(text)),
+      out: o.out ?? ((text) => void writeSync(1, text)),
       err: o.err,
     })
-  )
+  ) {
+    writeFileSync(counter, String(inARow + 1), { mode: 0o600 }); // pelegate-protocol: owner-only file mode
     return;
+  }
+  rmSync(counter, { force: true });
   recordSettle({
     input: o.input,
     fallbackSessionId: o.ctx.sessionId,

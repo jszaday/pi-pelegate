@@ -124,7 +124,7 @@ export function isStopInvocation(argv: readonly string[]): boolean {
 
 /**
  * Runs `hook stop` so that it always exits 0: Claude Code treats any other nonzero code as a hook
- * failure, and this hook never blocks the stop. A thrown error becomes one stderr line with cause
+ * failure, and a child's hook blocks the stop only to deliver queued injections (by printing the decision, not by its exit code). A thrown error becomes one stderr line with cause
  * and action.
  */
 export async function stopExit(

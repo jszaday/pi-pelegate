@@ -244,11 +244,11 @@ Deferred items only. Priority: P2 important, P3 later.
 - Current behavior: a Claude child in a never-trusted cwd stops at Claude Code's folder-trust dialog; the owner detects it by screen text (`CLAUDE_TRUST_PROMPT_PATTERNS`, unconfirmed live) and fails the launch with the action to run `claude` once in that directory.
 - Trigger: Claude Code gains a flag or setting to pre-trust a folder; or a live run shows the phrases differ.
 
-## P2: `claude-child-abort`
+## P3: `claude-child-abort`
 
-- Current behavior: an interrupted Claude Code child settles as `aborted` (`abort()` in `src/adapters/claude-child-session.ts`) and the runtime queues the owner's continuation text, but nothing delivers it: Claude Code's `Stop` hook does not run on an interrupt, so no `hook rewake` is armed afterwards, and the child idles at its prompt (observed live; hc's Esc does land). The owner sees the interrupt accepted and no further progress.
-- Trigger: needs a way to wake an idle Claude after an interrupt. Options: type the continuation into the child's own terminal (`hc send`; `HcBackend` has no send method, so the client or a spawned `hc` is needed), or arm `hook rewake` from another hook event that fires while a turn runs (unverified which, if any).
-- Pointer: `abort` in `src/adapters/claude-child-session.ts`.
+- Current behavior: an interrupted Claude Code child settles as `aborted` and the runtime finishes the request as `interrupted` (the owner is told within seconds); the owner's continuation text is not delivered, because no `hook rewake` is armed after an interrupt (Claude Code's `Stop` hook does not run) and typing into the terminal is excluded by FM-10. The child idles at its prompt until a new request or a manual `hc attach`.
+- Trigger: users need interrupt-and-continue for Claude children. Re-evaluate then: (1) an FM-10 exception allowing `terminal.send` at one call site, without `force` (needs `test/contract/hc-methods-no-send.test.ts` and docs/prior-art.md FM-10 amended); (3) a post-interrupt hook event that can arm `hook rewake` (for example Notification `idle_prompt`, about 60 s after the turn; unprobed).
+- Pointer: `abort` and `sendUserMessage` in `src/adapters/claude-child-session.ts`.
 
 ## P2: `claude-child-tools-settle`
 
