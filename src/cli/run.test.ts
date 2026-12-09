@@ -627,6 +627,35 @@ test("owner hook rewake still delivers a peer message and leaves the wake queue 
   assert.deepEqual(wake.removedAfter, []);
 });
 
+test("owner hook rewake leaves the wake queue to the hook holding its guard, and releases the guard after", async (t) => {
+  const x = await world(t);
+  const wake = ownerWake(x);
+  wake.queue.append(wakeRecord("for the live session"));
+  let held = true;
+  let released = 0;
+  const claimWakeGuard = () => (held ? undefined : () => void released++);
+  // Another hook (the old session's, after /clear) reads the queue: this one must not consume it.
+  const blocked = runCommand(rewakeCmd(5_000), "json", {
+    ...x.deps,
+    ownerWake: wake.source,
+    claimWakeGuard,
+  });
+  await x.tick();
+  x.w.clock.advance(5_000);
+  assert.equal(await blocked, EXIT_OK);
+  assert.deepEqual(x.err, []);
+  assert.equal(wake.queue.list().length, 1, "left for the reader that holds the guard");
+  held = false;
+  const code = await runCommand(rewakeCmd(), "json", {
+    ...x.deps,
+    ownerWake: wake.source,
+    claimWakeGuard,
+  });
+  assert.equal(code, EXIT_REWAKE);
+  assert.deepEqual(x.err, ["for the live session"]);
+  assert.equal(released, 1);
+});
+
 test("owner hook rewake exits 0 silently on timeout with the queue empty", async (t) => {
   const x = await world(t);
   const wake = ownerWake(x);

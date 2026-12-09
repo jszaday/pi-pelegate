@@ -52,6 +52,13 @@ export interface RunDeps {
    * peer inbox and the queue to hold something is printed and ends the wait.
    */
   ownerWake?: OwnerWakeSource;
+  /**
+   * Claims the single-reader guard for the wake queue, which several sessions' hooks can share
+   * (the queue is keyed by terminal, so after `/clear` the old and new session both reach it).
+   * Returns its release, or undefined when another hook reads it; this watch then skips the queue
+   * but still serves the peer inbox. Absent: the queue is read unguarded.
+   */
+  claimWakeGuard?(): (() => void) | undefined;
 }
 
 function emit(deps: RunDeps, r: Rendered): void {
@@ -207,6 +214,14 @@ async function watch(timeoutMs: number, mode: OutputMode, deps: RunDeps): Promis
   }
 }
 
+/** The wake queue this watch may read, with the release of its guard (a no-op when none is held). */
+function claimWakeQueue(deps: RunDeps): { source?: OwnerWakeSource; release(): void } {
+  if (deps.ownerWake === undefined) return { release() {} };
+  if (deps.claimWakeGuard === undefined) return { source: deps.ownerWake, release() {} };
+  const release = deps.claimWakeGuard();
+  return release === undefined ? { release() {} } : { source: deps.ownerWake, release };
+}
+
 /**
  * One armed wait for a Claude Code asyncRewake hook. Exit 2 with the envelope on stderr wakes
  * Claude; every other path exits 0, and only an unavailable runtime says why (the operator has
@@ -215,13 +230,14 @@ async function watch(timeoutMs: number, mode: OutputMode, deps: RunDeps): Promis
 async function rewake(timeoutMs: number, deps: RunDeps): Promise<number> {
   const release = deps.claimRewakeGuard();
   if (release === undefined) return EXIT_OK; // another watch is armed for this session
+  const wake = claimWakeQueue(deps);
   try {
     const waited = await waitForNotice(
       timeoutMs,
       deps,
       false,
       (notice) => deps.err(notice.content),
-      deps.ownerWake,
+      wake.source,
     );
     switch (waited.kind) {
       case "unavailable":
@@ -235,6 +251,7 @@ async function rewake(timeoutMs: number, deps: RunDeps): Promise<number> {
         return EXIT_REWAKE; // the text is already on stderr (printed before the processed mark)
     }
   } finally {
+    wake.release();
     release();
   }
 }
