@@ -297,3 +297,15 @@ Deferred items only. Priority: P2 important, P3 later.
 - Current behavior: a Claude Code owner has no status widget, no owner model or usage, and children inherit no model (they use the definition's or a permitted override). `read_agent_transcript` and `resume_agent` of a Claude child fail as for any Claude child (`claude-resume`, `claude-child-session-metadata`).
 - Trigger: users want live status or usage in Claude Code, or a Claude-session reader exists.
 - Pointer: `TODO(claude-owner-ui-usage)` in `src/cli/owner-main.ts`.
+
+## P3: Claude plugin bundling
+
+- Current behavior: the Claude Code plugin (`claude-plugin/`) does not bundle pelegate; its launcher finds `src/cli/main.ts` next to the plugin (checkout or npm install), through `PELEGATE_MAIN`, or through a `pelegate` on `PATH`. A marketplace install that copies only the plugin directory fails with a cause and action until one of these is set.
+- Trigger: a marketplace release is wanted. The fix is a built single-file bundle, or a plugin `SessionStart` step that installs the package into `${CLAUDE_PLUGIN_DATA}`.
+- Pointer: `claude-plugin/scripts/pelegate-run`, `docs/claude-plugin.md`.
+
+## P3: Claude plugin Agent-tool block
+
+- Current behavior: the plugin cannot disable Claude Code's built-in Agent tool; no plugin-level permission or settings key is documented. The user passes `--disallowedTools Agent` or adds `Agent` to `permissions.deny`.
+- Trigger: users want it on by default. Candidate: an opt-in `PreToolUse` hook (matcher `Agent`, exit 2 with a pointer to `delegate_agent`) gated by an environment variable; untested live.
+- Pointer: `docs/claude-plugin.md`, "Milestone 6".
