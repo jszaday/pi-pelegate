@@ -18,6 +18,7 @@ import {
   type DelegationWorld,
 } from "./delegation-world.test.ts";
 import { definition } from "./delegation-world.test.ts";
+import { Delegation } from "./delegation.ts";
 
 const delegate = (
   world: DelegationWorld,
@@ -887,6 +888,91 @@ test("the diagnostic screen read happens once after launch.startDiagnosticTimeou
   await world.w.clock.advanceAsync(5000);
   assert.equal(world.w.hc.callsTo("terminal.read").length, 1, "exactly one diagnostic read");
   assert.ok(world.w.logger.at("info").some((l) => /loading extensions/.test(l.message)));
+  world.svc.dispose();
+  await pending;
+});
+
+// ---- Claude Code children ------------------------------------------------------------------------
+
+const CLAUDE_PATH = "/opt/claude/bin/claude";
+async function claudeWorld(t: Parameters<typeof newWorld>[0]) {
+  const world = await newWorld(t);
+  world.catalog.defs.set("claudey", definition("claudey", { harness: "claude" }));
+  world.commands.set("claude", CLAUDE_PATH);
+  world.svc = new Delegation({
+    ...world.deps,
+    claudeRuntime: {
+      nodePath: "/opt/node",
+      mainPath: "/opt/pelegate/src/cli/main.ts",
+    },
+  });
+  return world;
+}
+
+test("harness claude launches the resolved claude executable with no pi flags", async (t) => {
+  const world = await claudeWorld(t);
+  world.child = "ready";
+  expectOk(await delegate(world, { definition: "claudey", label: "cl" }));
+  const argv = world.runs[0]!.argv;
+  assert.equal(argv[3], CLAUDE_PATH);
+  assert.ok(argv.includes("--strict-mcp-config"));
+  assert.ok(!argv.includes("--extension") && !argv.includes("--approve"));
+  // Negative control: a pi definition in the same world still launches pi.
+  expectOk(await delegate(world, { label: "pi" }));
+  assert.equal(world.runs[1]!.argv[3], PI_PATH);
+});
+
+test("harness claude: a missing claude executable names launch.claudeCommand", async (t) => {
+  const world = await claudeWorld(t);
+  world.commands.delete("claude");
+  const err = expectFailure(await delegate(world, { definition: "claudey" }), "launch_failed");
+  assert.match(err.action, /launch\.claudeCommand/);
+});
+
+test("harness claude: resume is refused with a named error", async (t) => {
+  const world = await claudeWorld(t);
+  world.sessions.add({ sessionId: "11111111-1111-4111-8111-111111111111" });
+  await world.seed({
+    label: "old",
+    definition: "claudey",
+    lifecycle: "settled",
+    terminal: "none",
+    sessionId: "11111111-1111-4111-8111-111111111111",
+  });
+  const out = await world.svc.resume({
+    session: "11111111-1111-4111-8111-111111111111",
+    task: "again",
+  });
+  if (out.ok) assert.fail("resume of a Claude child should be refused");
+  assert.match(out.error.message, /resuming a Claude Code child is not supported/);
+});
+
+test("harness claude: a trust prompt on screen fails fast with the action to accept it", async (t) => {
+  const world = await claudeWorld(t);
+  world.child = "silent";
+  world.onRun = (terminal) =>
+    world.w.hc.setReadText(terminal.address, "Do you trust the files in this folder?\n1. Yes");
+  const started = world.w.clock.now();
+  const pending = delegate(world, { definition: "claudey", label: "trust" });
+  await world.w.clock.advanceAsync(world.w.settings.launch.startDiagnosticTimeoutMs * 2);
+  const err = expectFailure(await pending, "launch_failed");
+  assert.match(err.message, /folder-trust prompt/);
+  assert.match(err.action, /Run `claude` once in \/work and accept the trust prompt/);
+  assert.ok(world.w.clock.now() - started < world.w.settings.launch.startupTimeoutMs);
+  await world.assertClean("trust");
+});
+
+test("a pi child whose screen shows that phrase is not treated as a trust failure", async (t) => {
+  const world = await newWorld(t);
+  world.child = "silent";
+  world.onRun = (terminal) =>
+    world.w.hc.setReadText(terminal.address, "Do you trust the files in this folder?");
+  const pending = delegate(world, { label: "pitrust" });
+  await world.w.clock.advanceAsync(world.w.settings.launch.startDiagnosticTimeoutMs * 3);
+  let settled = false;
+  void pending.then(() => (settled = true));
+  await world.w.clock.advanceAsync(0);
+  assert.equal(settled, false);
   world.svc.dispose();
   await pending;
 });
