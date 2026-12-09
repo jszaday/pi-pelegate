@@ -36,7 +36,8 @@ export const stopAgent: ToolDef<typeof stopParameters> = {
 };
 
 const TASK_OUTCOME = {
-  exited: "its process exited without being killed, so pi-bg stopped them with its TERM grace",
+  exited:
+    "its process exited without this stop killing it; whether they shut down cleanly is unconfirmed",
   killed: "its process had to be killed, so they may have been killed without their grace",
   unconfirmed: "it was not confirmed stopped, so they may still be running",
 } as const;

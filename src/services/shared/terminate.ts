@@ -169,8 +169,8 @@ export async function terminate(
           const sentAt = clock.now();
           for (;;) {
             await clock.sleep(settings.launch.statusPollMs, signal);
-            const polled = await hc.get(terminal, signal);
-            if (polled === undefined) throw new Stop("gone", "");
+            // Re-proves identity every poll: a terminal relabelled to another run is left alone.
+            const polled = await verify();
             if (polled.state === "finished") {
               drained = true;
               current = polled;
@@ -200,8 +200,7 @@ export async function terminate(
     // Wait for `finished`: rm errors with kind `live` until then.
     const startedAt = clock.now();
     for (;;) {
-      const polled = await hc.get(terminal, signal);
-      if (polled === undefined) throw new Stop("gone", "");
+      const polled = await verify();
       if (polled.state === "finished") break;
       if (clock.now() - startedAt >= settings.delegation.stopVerifyTimeoutMs) {
         throw new Stop(
