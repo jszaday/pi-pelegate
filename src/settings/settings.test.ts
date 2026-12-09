@@ -371,3 +371,16 @@ test("docs/settings.md is up to date with the schema (run `npm run docs:settings
   const path = fileURLToPath(new URL("../../docs/settings.md", import.meta.url));
   assert.equal(readFileSync(path, "utf8"), renderSettingsDoc());
 });
+
+test("launch.claudeCommand defaults to claude, is global-overridable and never project-overridable", () => {
+  assert.equal(DEFAULTS.launch.claudeCommand, "claude");
+  assert.equal(FIELDS.find((f) => f.key === "launch.claudeCommand")?.projectOverridable, false);
+  const global = resolveSettings({ launch: { claudeCommand: "/opt/claude" } }, {}, true);
+  assert.equal(global.settings.launch.claudeCommand, "/opt/claude");
+  const project = resolveSettings({}, { launch: { claudeCommand: "evil" } }, true);
+  assert.equal(project.settings.launch.claudeCommand, "claude");
+  assert.match(
+    msgs(project),
+    /"launch\.claudeCommand" ignored because it is not project-overridable/,
+  );
+});
