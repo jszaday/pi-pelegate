@@ -24,7 +24,12 @@ import { ChildRuntime } from "../services/child-runtime.ts";
 import { FileEvidenceStore } from "../store/evidence.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
 import { resolveResultRef } from "../store/result-refs.ts";
-import { waitForInjection, waitForTools, recordSettle } from "./child-hook.ts";
+import {
+  blockStopOnInjections,
+  waitForInjection,
+  waitForTools,
+  recordSettle,
+} from "./child-hook.ts";
 import type { HookInput } from "./hook.ts";
 import type { McpTool } from "./mcp.ts";
 import { mcpTools } from "./mcp-tools.ts";
@@ -166,11 +171,24 @@ export interface ChildStop {
   ctx: ChildContext;
   input: HookInput;
   err(text: string): void;
+  /** stdout, where Claude Code reads the Stop decision; defaults to the process's. */
+  out?(text: string): void;
 }
 
-/** `hook stop` in a child: records the finished turn where the MCP server's runtime reads it. */
+/**
+ * `hook stop` in a child. With injections queued (a steer or reply that arrived mid-turn) it blocks
+ * the stop with their text and records nothing; otherwise it records the finished turn where the MCP server's runtime reads it.
+ */
 export function childStop(o: ChildStop): void {
   const queues = queuesOf(o.ctx);
+  if (
+    blockStopOnInjections({
+      source: queues.injections,
+      out: o.out ?? ((text) => process.stdout.write(text)),
+      err: o.err,
+    })
+  )
+    return;
   recordSettle({
     input: o.input,
     fallbackSessionId: o.ctx.sessionId,

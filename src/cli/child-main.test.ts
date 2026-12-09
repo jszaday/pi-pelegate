@@ -240,6 +240,7 @@ test("hook stop writes a settled event and the runtime writes a completed result
   const f = await fixture(t);
   const child = f.open();
   await child.started;
+  f.queues.injections.clear(); // hook rewake delivered the first request
   childStop({ ctx: f.ctx, input: stopPayload(), err: () => {} });
   assert.equal(f.queues.settled.list().length, 1);
   await f.w.clock.advanceAsync(300);
@@ -254,10 +255,88 @@ test("hook stop writes a settled event and the runtime writes a completed result
   assert.equal(f.queues.settled.list().length, 0, "the event is consumed");
 });
 
+test("hook stop blocks the stop with queued injections and records no settle", async (t) => {
+  const f = await fixture(t, { request: false });
+  f.queues.injections.append({ text: "use tabs", mode: "steer", at: 1 });
+  f.queues.injections.append({ text: "and no semicolons", mode: "steer", at: 2 });
+  const out: string[] = [];
+  childStop({ ctx: f.ctx, input: stopPayload(), err: () => {}, out: (x) => out.push(x) });
+  assert.equal(out.length, 1);
+  assert.deepEqual(JSON.parse(out[0]!), {
+    decision: "block",
+    reason: "use tabs\n\nand no semicolons",
+  });
+  assert.equal(f.queues.injections.list().length, 0, "removed after the print");
+  assert.equal(f.queues.settled.list().length, 0, "the turn did not end, so nothing settles");
+});
+
+test("a steer arriving as the child stops continues the turn, and the next stop settles", async (t) => {
+  const f = await fixture(t);
+  const child = f.open();
+  await child.started;
+  f.queues.injections.clear(); // hook rewake delivered the first request
+  f.store.append(f.mailbox, "steer", {
+    ...f.base(),
+    kind: "steer",
+    requestId: f.requestId,
+    text: "also add a test",
+  });
+  child.runtime.poll(); // the steer is queued after the model finished but before Stop ran
+  const out: string[] = [];
+  childStop({ ctx: f.ctx, input: stopPayload(), err: () => {}, out: (x) => out.push(x) });
+  assert.match(JSON.parse(out[0]!).reason, /also add a test/);
+  await f.w.clock.advanceAsync(300);
+  await child.runtime.whenIdle();
+  assert.equal(
+    f.store.list(f.mailbox, ["result"]).length,
+    0,
+    "no result before the steer is acted on",
+  );
+  childStop({
+    ctx: f.ctx,
+    input: stopPayload({ last_assistant_message: "done with test", stop_hook_active: true }),
+    err: () => {},
+    out: (x) => out.push(x),
+  });
+  assert.equal(out.length, 1, "the second stop does not block");
+  await f.w.clock.advanceAsync(300);
+  await child.runtime.whenIdle();
+  const result = f.store.list(f.mailbox, ["result"])[0]!.record;
+  assert.equal(result.kind === "result" && result.text, "done with test");
+});
+
+test("hook stop prints nothing and settles when no injection is queued", async (t) => {
+  const f = await fixture(t, { request: false });
+  const out: string[] = [];
+  childStop({ ctx: f.ctx, input: stopPayload(), err: () => {}, out: (x) => out.push(x) });
+  assert.deepEqual(out, []);
+  assert.equal(f.queues.settled.list().length, 1);
+});
+
+test("hook stop keeps the injection and records no settle when the decision cannot be written", async (t) => {
+  const f = await fixture(t, { request: false });
+  f.queues.injections.append({ text: "keep me", mode: "steer", at: 1 });
+  assert.throws(
+    () =>
+      childStop({
+        ctx: f.ctx,
+        input: stopPayload(),
+        err: () => {},
+        out: () => {
+          throw new Error("stdout closed");
+        },
+      }),
+    /stdout closed/,
+  );
+  assert.equal(f.queues.injections.list().length, 1);
+  assert.equal(f.queues.settled.list().length, 0);
+});
+
 test("hook stop with an empty final text yields a failed empty_result", async (t) => {
   const f = await fixture(t);
   const child = f.open();
   await child.started;
+  f.queues.injections.clear(); // hook rewake delivered the first request
   childStop({ ctx: f.ctx, input: stopPayload({ last_assistant_message: "" }), err: () => {} });
   await f.w.clock.advanceAsync(300);
   await child.runtime.whenIdle();
@@ -279,6 +358,7 @@ test("stop_hook_active is recorded and the turn still settles", async (t) => {
   const f = await fixture(t);
   const child = f.open();
   await child.started;
+  f.queues.injections.clear(); // hook rewake delivered the first request
   childStop({ ctx: f.ctx, input: stopPayload({ stop_hook_active: true }), err: () => {} });
   assert.equal(f.queues.settled.list()[0]!.value.stopHookActive, true);
   await f.w.clock.advanceAsync(300);
@@ -312,6 +392,7 @@ test("a reply record reaches the queue as a prompt after await_owner", async (t)
   const asked = await awaitOwner.call({ question: "which db?" });
   assert.equal(asked.isError, false, asked.text);
   const ask = f.store.list(f.mailbox, ["ask"])[0]!.record;
+  f.queues.injections.clear(); // hook rewake delivered the first request
   childStop({ ctx: f.ctx, input: stopPayload({ last_assistant_message: "asked" }), err: () => {} });
   await f.w.clock.advanceAsync(300);
   await child.runtime.whenIdle();
