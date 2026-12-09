@@ -206,6 +206,9 @@ async function run(argv: string[]): Promise<number> {
     depth: 0,
     ...(endpoint.callerTerminalId !== undefined ? { terminalId: endpoint.callerTerminalId } : {}),
   };
+  // The wake queue is shared by every session in this terminal (/clear changes the session id only).
+  const wakeKey = ownerWakeKey({ ...identity, hcEndpoint: endpoint.socketPath });
+  const claimWakeGuard = () => claimRewakeGuard(`wake:${wakeKey}`);
   // TODO(cli-peer-service-pi-wording): the peer service's error actions are written for pi users
   // ("run /reload", "start pi inside an hc terminal"); the CLI prints them unchanged.
   const peers = new PeerServiceImpl({
@@ -245,10 +248,11 @@ async function run(argv: string[]): Promise<number> {
       out: (text) => console.log(text),
       err: (text) => console.error(text),
       claimRewakeGuard,
+      claimWakeGuard,
       // Only a non-child `hook rewake` reads the owner wake queue; a failure to open it (a link
       // under the data root) is reported by rewakeExit as one stderr line.
       ...(hook && command.name === "hook" && command.action === "rewake"
-        ? { ownerWake: openOwnerWakeQueue(dataRoot, ownerWakeKey(identity), (m) => logger.warn(m)) }
+        ? { ownerWake: openOwnerWakeQueue(dataRoot, wakeKey, (m) => logger.warn(m)) }
         : {}),
       serveMcp: async () => {
         const owner = ownerMcp
@@ -266,6 +270,7 @@ async function run(argv: string[]): Promise<number> {
               settings,
               identity,
               hc,
+              hcEndpoint: endpoint.socketPath,
               peers,
               projectTrusted,
               alert: printAlert,

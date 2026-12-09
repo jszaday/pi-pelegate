@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { FakeClock } from "../../test/support/fake-clock.ts";
@@ -267,6 +269,62 @@ test("after /clear the hook, under a new session id, reads the notice the server
   assert.match(hook.list()[0]!.value.text, /found it after the clear/);
 });
 
+const MAIN = fileURLToPath(new URL("./main.ts", import.meta.url));
+
+/** Runs the real `hook rewake` as Claude Code would after /clear: a fresh session id on stdin. */
+function runRewakeHook(dir: string, terminalId: string, sessionId: string) {
+  const socket = join(dir, "hc.sock");
+  const env = {
+    PATH: process.env.PATH ?? "",
+    HOME: dir,
+    PI_CODING_AGENT_DIR: join(dir, "agent"),
+    HC_SOCKET: socket,
+    HC_TERMINAL_SOCKET: socket,
+    HC_TERMINAL_ID: terminalId,
+  };
+  return new Promise<{ code: number | null; stderr: string }>((resolve, reject) => {
+    const child = spawn(process.execPath, [MAIN, "hook", "rewake", "--timeout-ms", "3000"], {
+      env,
+    });
+    let stderr = "";
+    child.stderr.on("data", (d: Buffer) => (stderr += d.toString()));
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ code, stderr }));
+    child.stdin.end(
+      JSON.stringify({ session_id: sessionId, hook_event_name: "SessionStart", source: "clear" }),
+    );
+  });
+}
+
+test("the real hook rewake, given a new session id in the same terminal, delivers the server's notice", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pelegate-hook-clear-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // What the owner server (spawned under the old session) queued, keyed as it keys it.
+  const queue = openOwnerWakeQueue(
+    join(dir, "agent", "pelegate"),
+    ownerWakeKey({ sessionId: SESSION, terminalId: "t1", hcEndpoint: join(dir, "hc.sock") }),
+  );
+  queue.append({ text: "kid finished: after clear", wake: true, kind: "result", at: 1 });
+  const same = await runRewakeHook(dir, "t1", "new-session-after-clear");
+  assert.equal(same.code, 2, same.stderr);
+  assert.match(same.stderr, /kid finished: after clear/);
+  assert.deepEqual(queue.list(), []);
+});
+
+test("the real hook rewake in another terminal does not read the notice; negative control", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pelegate-hook-clear-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const queue = openOwnerWakeQueue(
+    join(dir, "agent", "pelegate"),
+    ownerWakeKey({ sessionId: SESSION, terminalId: "t1", hcEndpoint: join(dir, "hc.sock") }),
+  );
+  queue.append({ text: "kid finished: after clear", wake: true, kind: "result", at: 1 });
+  const other = await runRewakeHook(dir, "t2", "new-session-after-clear");
+  assert.notEqual(other.code, 2, other.stderr);
+  assert.doesNotMatch(other.stderr, /kid finished/);
+  assert.equal(queue.list().length, 1);
+});
+
 test("without a terminal the hook's queue differs after /clear; another terminal never sees it", async (t) => {
   const x = fixture(t, { terminalId: "t1" });
   await childReplies(x);
@@ -281,10 +339,6 @@ test("without a terminal the hook's queue differs after /clear; another terminal
     ownerWakeKey({ sessionId: "after-clear-session" }),
   );
   assert.deepEqual(noTerminal.list(), []);
-  assert.notEqual(
-    ownerWakeKey({ sessionId: SESSION }),
-    ownerWakeKey({ sessionId: "after-clear-session" }),
-  );
 });
 
 test("project definitions load only when the project is trusted; negative control", async (t) => {
