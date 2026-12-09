@@ -204,6 +204,26 @@ test("terminate: with drainMs the program is sent SIGTERM and exits on its own, 
   assert.equal(methods(w).at(-1), "terminal.rm");
 });
 
+test("terminate: a relabel during the drain wait is refused, never killed or removed", async (t) => {
+  const w = serviceWorld();
+  t.after(w.cleanup);
+  const term = await launch(w, "stuck");
+  const deps: TerminateDeps = {
+    ...depsOf(w),
+    signalProcess() {
+      // The terminal is reused by another run right after the signal.
+      w.clock.setTimeout(() => void w.hc.label(term.address, { [LABEL_RUN]: "other" }), 1000);
+      return { sent: true };
+    },
+  };
+  const r = await runWith(w, deps, { terminal: term.address, runId: RUN, drainMs: 10000 });
+  assert.equal(r.status, "refused");
+  assert.equal(r.killed, false);
+  assert.equal(methods(w).includes("terminal.kill"), false);
+  assert.equal(methods(w).includes("terminal.rm"), false);
+  assert.equal(w.hc.peek(term.address)?.state, "live");
+});
+
 test("terminate: negative control, without drainMs the same program is killed and nothing is signalled", async (t) => {
   const w = serviceWorld();
   t.after(w.cleanup);

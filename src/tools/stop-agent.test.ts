@@ -131,7 +131,7 @@ test("stop_agent: reports background tasks and how their shutdown went; none, no
   const run = await registerOne(stopAgent, { ctx: h.ctx }).run({ agent: "reviewer" });
   assert.match(
     run.text,
-    /reviewer held 10 background tasks \(bg1, bg2 \(\+8 more\)\): its process exited without being killed, so pi-bg stopped them with its TERM grace\./,
+    /reviewer held 10 background tasks \(bg1, bg2 \(\+8 more\)\): its process exited without this stop killing it; whether they shut down cleanly is unconfirmed\./,
   );
   assert.match(
     run.text,

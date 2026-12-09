@@ -110,8 +110,8 @@ export interface DelegateResult {
 
 /**
  * One agent that last reported background tasks, and how its stop went: `exited` when its process
- * ended without `terminal.kill` (before the stop, on interrupt or on SIGTERM, so pi-bg ran its TERM
- * grace), `killed` when it had to be killed (the tasks may have lost their grace), `unconfirmed`
+ * ended without `terminal.kill` (before the stop, on interrupt or on SIGTERM; pi-bg's TERM grace
+ * probably ran, but a crash or an outside kill gives no proof of it), `killed` when it had to be killed (the tasks may have lost their grace), `unconfirmed`
  * when it was not confirmed stopped (the tasks may still run).
  */
 export interface StoppedTasks {
