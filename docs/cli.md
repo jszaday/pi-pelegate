@@ -11,7 +11,7 @@ Run it as `node src/cli/main.ts <command>` from a checkout, or `npm link` the pa
 - `message <peer> <text...>`: send a message to a peer, given by session id or unique name. The words after the peer are joined with single spaces.
 - `watch [--timeout-ms N]`: label this terminal as a peer, print the first message delivered to it in its sender envelope, remove the label and exit. The default timeout is 30 minutes. Any further message stays in the inbox for the next `watch`.
 
-- `hook rewake [--timeout-ms N]` and `hook settings`: the Claude Code wake-up hook (see below).
+- `hook rewake [--timeout-ms N]`, `hook stop` and `hook settings`: the Claude Code hooks (see below).
 - `mcp`: serve `whoami`, `list_peers` and `message_peer` as an MCP server on stdio (see below).
 
 Output is JSON by default (the service outcome, `{ "ok": true, "value": ... }` or `{ "ok": false, "error": ... }`, on stdout). `--text` selects human text: results on stdout, errors on stderr as cause, `Action:` line and code. Put `--text` first, or right after `message`. For `watch`, JSON mode prints `{ kind, from, content, details }` and text mode prints the envelope text alone. Status lines (`watching as ...`) go to stderr.
@@ -54,6 +54,33 @@ or in a project `.mcp.json`:
 
 Run Claude Code inside an `hc` terminal, or every peer tool fails with `peers_unavailable`.
 
+## Claude Code as a delegated child
+
+A pi owner can launch a Claude Code session as a delegated child. The child receives the owner's request, steers and replies; its `await_owner` and `notify_owner` reach the owner; and when its turn ends its final answer becomes a `result` record, which the owner delivers as `result:<label>#N`, exactly as for a pi child. The same `ChildRuntime` runs it, over a `ClaudeChildSession` (`src/adapters/claude-child-session.ts`) instead of pi's; the composition is `src/cli/child-main.ts`.
+
+Child mode is selected by the `PELEGATE_*` contract in the environment (the same test the pi extension uses: any contract variable present). Outside child mode every command behaves as described elsewhere in this document, and `hook stop` is a silent no-op that exits 0.
+
+Launch contract (written by the owner, not by hand). `claude --session-id <uuid> --settings <json> --mcp-config <json> --strict-mcp-config --allowedTools mcp__pelegate__* [--model m]`, inside pelegate's clean-environment wrapper, so the session, its hooks and its MCP server carry `PELEGATE_CHILD`, `PELEGATE_MAILBOX`, `PELEGATE_RUN_ID`, `PELEGATE_OWNER_SESSION_ID`, `PELEGATE_SCOPE`, `PELEGATE_LABEL`, `PELEGATE_DEPTH`, `PELEGATE_DEFINITION`, `PELEGATE_ALLOWED_DEFINITIONS`, `PI_CODING_AGENT_DIR` and `HC_TERMINAL_ID`/`HC_TERMINAL_SOCKET`. No prompt is passed on the command line. The settings register `hook rewake` on `SessionStart` (asyncRewake, 3600 s), and `hook stop` (synchronous, 30 s) then `hook rewake` (asyncRewake) on `Stop`; the MCP config names one server, `pelegate`, running `pelegate mcp`. The `--session-id` uuid must be the one the owner reserved in the bootstrap record (`childSessionId`); a mismatch fails startup with the cause.
+
+The folder-trust requirement. Claude Code shows a trust dialog in a never-trusted working directory, and nothing can pre-answer it without editing the user's Claude Code configuration. Run `claude` once in the child's working directory and accept the dialog before delegating there. Pelegate fails a launch that is stuck at the dialog as `launch_failed` (the owner side detects it).
+
+How the pieces talk. Claude Code starts the MCP server, the hooks and the session as separate processes, so the child runtime (in the `pelegate mcp` process, which lives as long as the session) and the hooks exchange two file queues inside the child's mailbox directory (`src/adapters/claude-queue.ts`):
+
+- `claude-injections/`: when the runtime injects a request, steer or reply, `ClaudeChildSession.sendUserMessage` writes `{ text, mode, at }` here (atomic write, mode 0600 in a 0700 directory, names `<seq>-<uuid>.json` read in sequence order). In child mode `hook rewake` watches this queue, not the peer inbox: when entries exist it prints all of them on stderr, joined by a blank line, then removes them, then exits 2. It prints before it removes, so a failure in between repeats a message (at-least-once) and never loses one. Every other outcome (timeout, another watch armed, a failure) exits 0 with at most one line of cause and action. The first request arrives because `SessionStart` arms the hook while the runtime's start injects it.
+- `claude-settled/`: `hook stop` reads the Stop payload and writes `{ finalText: last_assistant_message, sessionId, transcriptPath, stopHookActive, at }` here and exits 0 always (a failure is one stderr line with cause and action). The adapter polls this queue (every 250 ms), reports each event to the runtime as a settle, and removes it. The runtime then writes the `result` record: `completed` with the final text, or `failed` with `empty_result` when the text is empty or the payload had none. A final text over 2 MiB is cut by the hook with a note, so the file stays under the queue's 16 MiB cap.
+- `stop_hook_active`. The flag is recorded but does not change the decision: this hook never blocks a stop, so a payload that says Claude is continuing because of a Stop hook means another hook blocked, and this turn really ended. Skipping it would lose the result for good.
+- The queues are emptied when the adapter opens (entries from an earlier process are not this run's; the runtime re-injects every unprocessed record itself). They are removed with the mailbox. `PELEGATE_MAILBOX` comes from the environment, so before use it must be a plain directory (not a symlink) directly under `<data root>/mailboxes`; anything else is refused with cause and action.
+
+Child-mode MCP tools. `pelegate mcp` serves `await_owner`, `notify_owner`, `attach_handoff` and `whoami`; the peer tools are hidden. The tools receive the real `ChildRuntime`, so a `notify_owner` writes an `ownerMessage` record and an `await_owner` writes an `ask` record, as in pi. There are no owner tools, so a Claude Code child cannot delegate onward (`TODO(claude-child-delegate-onward)`).
+
+Known limits:
+
+- No interrupt settle. Claude Code's `Stop` hook does not run on a user interrupt, so an interrupted turn produces no settle and the runtime's interrupt handling waits for one. The owner's `interrupt_agent` still sends hc's interrupt to the terminal (`TODO(claude-child-abort)`).
+- A steer sent while a turn runs waits for the next `Stop`: the hook that is armed has already woken once, and nothing re-arms until `Stop`. The turn can therefore end and its result be written before the steer is acted on (`TODO(claude-child-steer-at-stop)`).
+- After 55 idle minutes the armed `hook rewake` times out and nothing re-arms until the next `Stop`.
+- No model echo, usage, context usage or session file: the MCP server is not told them, so the owner sees none and the startup model assertion is skipped (`TODO(claude-child-session-metadata)`). The context-retired marker is not written (`TODO(claude-child-context-marker)`).
+- The final text is Claude Code's `last_assistant_message` for the last turn only.
+
 ## Claude Code integration
 
 Two pieces make a Claude Code session a full peer: the MCP server above (outbound and inspection) and the `asyncRewake` hook below (inbound). Run Claude Code inside an `hc` terminal.
@@ -92,4 +119,4 @@ What the MCP adapter (`src/cli/mcp-tools.ts`) could not take from the extension 
 
 ## Layout
 
-`src/cli/main.ts` is the composition root and the only file that reads `process.env` or constructs concrete classes (layer `cli-root`). `args.ts` (parsing), `config.ts` (agent dir, session id, name), `hook.ts` (hook stdin payload, settings JSON and the exit-code guard), `format.ts` (output), `notifier.ts` (the one-message notifier, which prints the message before it counts as delivered), `run.ts` (command orchestration over the `PeerService` port) and `mcp.ts` (the protocol server, generic over the tools it is given) are pure modules in layer `cli`, which may import only `ports/` and `settings/`; `mcp-tools.ts` is its own layer (`cli-mcp-tools`) that may also import `tools/` and `presentation/` and typebox; the rules are in `scripts/layers.config.ts`.
+`src/cli/main.ts` is the composition root and the only file that reads `process.env` or constructs concrete classes (layer `cli-root`). `args.ts` (parsing), `config.ts` (agent dir, session id, name), `hook.ts` (hook stdin payload, settings JSON and the exit-code guards), `child-hook.ts` (the delegated child's two hooks over injected queues), `format.ts` (output), `notifier.ts` (the one-message notifier, which prints the message before it counts as delivered), `run.ts` (command orchestration over the `PeerService` port) and `mcp.ts` (the protocol server, generic over the tools it is given) are pure modules in layer `cli`, which may import only `ports/` and `settings/`; `mcp-tools.ts` is its own layer (`cli-mcp-tools`) that may also import `tools/`, `child-tools/` and `presentation/` and typebox; `child-main.ts` is the delegated child's composition (`cli-child-root`: it builds the runtime from injected dependencies and never reads `process.env`), and `src/adapters/claude-queue.ts` and `claude-child-session.ts` form the `claude-adapters` layer (no pi, store helpers allowed); the rules are in `scripts/layers.config.ts`.

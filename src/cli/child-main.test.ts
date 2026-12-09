@@ -1,0 +1,380 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import {
+  OWNER_SESSION_ID,
+  SCOPE_ID,
+  TEST_VERSION,
+  serviceWorld,
+} from "../../test/support/service-harness.ts";
+import { openClaudeQueues } from "../adapters/claude-queue.ts";
+import { KINDS } from "../kinds/registry.ts";
+import type { Env } from "../ports/runtime.ts";
+import { serializeSettings } from "../settings/resolve.ts";
+import { agentLabels } from "../services/shared/hc-labels.ts";
+import { FileMailboxStore } from "../store/mailbox.ts";
+import { childRewake, childStop, openChildMcp, type ChildContext } from "./child-main.ts";
+import { parseHookInput } from "./hook.ts";
+
+const RUN = "11111111-1111-4111-8111-111111111111";
+const LABEL = "worker";
+const SESSION = "22222222-2222-4222-8222-222222222222";
+
+/** What the owner does before launching: mailbox, bootstrap, starting state, the first request. */
+async function fixture(t: TestContext, options: { request?: boolean } = {}) {
+  const w = serviceWorld();
+  const agentDir = mkdtempSync(join(tmpdir(), "pelegate-claude-child-"));
+  t.after(() => {
+    w.cleanup();
+    rmSync(agentDir, { recursive: true, force: true });
+  });
+  const mailboxRoot = join(agentDir, "pelegate", "mailboxes");
+  const store = new FileMailboxStore({
+    mailboxRoot,
+    peersRoot: join(agentDir, "pelegate", "peers"),
+    locksDir: join(agentDir, "pelegate", "locks"),
+    kinds: KINDS,
+    settings: () => w.settings,
+    clock: w.clock,
+  });
+  const mailbox = store.locate(SCOPE_ID, LABEL);
+  const term = await w.hc.run({
+    argv: ["claude"],
+    cwd: "/work",
+    env: {},
+    labels: agentLabels({
+      runId: RUN,
+      ownerSessionId: OWNER_SESSION_ID,
+      scopeId: SCOPE_ID,
+      label: LABEL,
+    }),
+    outlive_parent: true,
+    no_notify: true,
+  });
+  const release = store.claim(mailbox);
+  store.writeBootstrap(mailbox, {
+    version: 1,
+    pelegateVersion: TEST_VERSION,
+    runId: RUN,
+    ownerSessionId: OWNER_SESSION_ID,
+    scopeId: SCOPE_ID,
+    label: LABEL,
+    depth: 1,
+    definition: "scout",
+    allowedDefinitions: ["scout"],
+    childSessionId: SESSION,
+    settings: serializeSettings(w.settings),
+  });
+  store.writeState(mailbox, {
+    version: 1,
+    runId: RUN,
+    ownerSessionId: OWNER_SESSION_ID,
+    scopeId: SCOPE_ID,
+    label: LABEL,
+    coreId: "core-1",
+    piSessionId: SESSION,
+    definition: "scout",
+    cwd: "/work",
+    depth: 1,
+    lifecycle: "starting",
+    updatedAt: w.clock.now(),
+  });
+  release();
+  let n = 0;
+  const base = () => ({
+    version: 1 as const,
+    id: w.ids.uuid(),
+    runId: RUN,
+    ownerSessionId: OWNER_SESSION_ID,
+    scopeId: SCOPE_ID,
+    label: LABEL,
+    createdAt: w.clock.now() + n++,
+  });
+  let requestId = "";
+  if (options.request !== false) {
+    const r = { ...base(), kind: "request" as const, text: "do the thing" };
+    store.append(mailbox, "request", r);
+    requestId = r.id;
+  }
+  const env: Env = {
+    PELEGATE_CHILD: "1",
+    PELEGATE_MAILBOX: mailbox,
+    PELEGATE_RUN_ID: RUN,
+    PELEGATE_OWNER_SESSION_ID: OWNER_SESSION_ID,
+    PELEGATE_SCOPE: SCOPE_ID,
+    PELEGATE_LABEL: LABEL,
+    PELEGATE_DEPTH: "1",
+    PELEGATE_DEFINITION: "scout",
+    PELEGATE_ALLOWED_DEFINITIONS: "scout",
+  };
+  const ctx: ChildContext = {
+    env,
+    agentDir,
+    cwd: "/work",
+    clock: w.clock,
+    sessionId: SESSION,
+    terminalId: term.address,
+  };
+  const queues = openClaudeQueues(mailboxRoot, mailbox);
+  const open = (patch: Partial<ChildContext> = {}) => {
+    const child = openChildMcp({
+      ctx: { ...ctx, ...patch },
+      ids: w.ids,
+      logger: w.logger,
+      pelegateVersion: TEST_VERSION,
+      settings: w.settings,
+      hc: w.hc,
+      realCwd: () => "/work",
+    });
+    t.after(() => child.close());
+    return child;
+  };
+  return { w, ctx, store, mailbox, queues, requestId, open, base, mailboxRoot };
+}
+
+const stopPayload = (extra: Record<string, unknown> = {}) =>
+  parseHookInput(
+    JSON.stringify({
+      session_id: SESSION,
+      transcript_path: "/t/s.jsonl",
+      last_assistant_message: "all done",
+      stop_hook_active: false,
+      ...extra,
+    }),
+  );
+
+test("child-mode MCP lists the child tools and whoami, and hides the peer tools", async (t) => {
+  const f = await fixture(t);
+  const child = f.open();
+  const names = child.tools.map((tool) => tool.name).sort();
+  assert.deepEqual(names, ["attach_handoff", "await_owner", "notify_owner", "whoami"]);
+  assert.ok(!names.includes("list_peers") && !names.includes("message_peer"));
+});
+
+test("start() injects the request into the queue and leaves the session busy", async (t) => {
+  const f = await fixture(t);
+  const child = f.open();
+  const startup = await child.started;
+  assert.equal(startup?.status, "ready");
+  const queued = f.queues.injections.list();
+  assert.equal(queued.length, 1);
+  assert.equal(queued[0]!.value.mode, "prompt");
+  assert.match(queued[0]!.value.text, /do the thing/);
+  assert.equal(child.session.isIdle(), false);
+  assert.equal(f.store.readState(f.mailbox)!.lifecycle, "accepted");
+});
+
+test("hook rewake in child mode prints the queued text, then removes it, and exits 2", async (t) => {
+  const f = await fixture(t);
+  const child = f.open();
+  await child.started;
+  const seen: { text: string; queued: number }[] = [];
+  const code = await childRewake({
+    ctx: f.ctx,
+    timeoutMs: 5000,
+    claimGuard: () => () => {},
+    err: (text) => seen.push({ text, queued: f.queues.injections.list().length }),
+  });
+  assert.equal(code, 2);
+  assert.equal(seen.length, 1);
+  assert.match(seen[0]!.text, /do the thing/);
+  assert.equal(seen[0]!.queued, 1, "the entry still exists at print time");
+  assert.equal(f.queues.injections.list().length, 0, "and is removed after the print");
+});
+
+test("hook rewake in child mode exits 0 on timeout and prints nothing", async (t) => {
+  const f = await fixture(t, { request: false });
+  const out: string[] = [];
+  const done = childRewake({
+    ctx: f.ctx,
+    timeoutMs: 1000,
+    claimGuard: () => () => {},
+    err: (text) => out.push(text),
+  });
+  await f.w.clock.advanceAsync(1100);
+  assert.equal(await done, 0);
+  assert.deepEqual(out, []);
+});
+
+test("hook rewake exits 0 without waiting when another watch holds the guard", async (t) => {
+  const f = await fixture(t);
+  assert.equal(
+    await childRewake({ ctx: f.ctx, timeoutMs: 1000, claimGuard: () => undefined, err: () => {} }),
+    0,
+  );
+});
+
+test("hook rewake keeps the entry when printing fails", async (t) => {
+  const f = await fixture(t, { request: false });
+  f.queues.injections.append({ text: "keep me", mode: "steer", at: 1 });
+  await assert.rejects(
+    childRewake({
+      ctx: f.ctx,
+      timeoutMs: 1000,
+      claimGuard: () => () => {},
+      err: () => {
+        throw new Error("stderr closed");
+      },
+    }),
+    /stderr closed/,
+  );
+  assert.equal(f.queues.injections.list().length, 1);
+});
+
+test("hook stop writes a settled event and the runtime writes a completed result", async (t) => {
+  const f = await fixture(t);
+  const child = f.open();
+  await child.started;
+  childStop({ ctx: f.ctx, input: stopPayload(), err: () => {} });
+  assert.equal(f.queues.settled.list().length, 1);
+  await f.w.clock.advanceAsync(300);
+  await child.runtime.whenIdle();
+  const results = f.store.list(f.mailbox, ["result"]).map((s) => s.record);
+  assert.equal(results.length, 1);
+  const result = results[0]!;
+  assert.equal(result.kind === "result" && result.outcome, "completed");
+  assert.equal(result.kind === "result" && result.text, "all done");
+  assert.equal(f.store.readState(f.mailbox)!.lifecycle, "settled");
+  assert.equal(child.session.isIdle(), true);
+  assert.equal(f.queues.settled.list().length, 0, "the event is consumed");
+});
+
+test("hook stop with an empty final text yields a failed empty_result", async (t) => {
+  const f = await fixture(t);
+  const child = f.open();
+  await child.started;
+  childStop({ ctx: f.ctx, input: stopPayload({ last_assistant_message: "" }), err: () => {} });
+  await f.w.clock.advanceAsync(300);
+  await child.runtime.whenIdle();
+  const result = f.store.list(f.mailbox, ["result"])[0]!.record;
+  assert.equal(result.kind === "result" && result.outcome, "failed");
+  assert.equal(result.kind === "result" && result.error?.code, "empty_result");
+});
+
+test("hook stop without last_assistant_message is recorded as empty and says so", async (t) => {
+  const f = await fixture(t);
+  const lines: string[] = [];
+  childStop({ ctx: f.ctx, input: parseHookInput("{}"), err: (l) => lines.push(l) });
+  assert.equal(lines.length, 1);
+  assert.match(lines[0]!, /no last_assistant_message.*Action:/);
+  assert.equal(f.queues.settled.list()[0]!.value.finalText, "");
+});
+
+test("stop_hook_active is recorded and the turn still settles", async (t) => {
+  const f = await fixture(t);
+  const child = f.open();
+  await child.started;
+  childStop({ ctx: f.ctx, input: stopPayload({ stop_hook_active: true }), err: () => {} });
+  assert.equal(f.queues.settled.list()[0]!.value.stopHookActive, true);
+  await f.w.clock.advanceAsync(300);
+  await child.runtime.whenIdle();
+  assert.equal(f.store.list(f.mailbox, ["result"]).length, 1);
+});
+
+test("a steer record reaches the injection queue as a steer", async (t) => {
+  const f = await fixture(t);
+  const child = f.open();
+  await child.started;
+  f.queues.injections.clear();
+  f.store.append(f.mailbox, "steer", {
+    ...f.base(),
+    kind: "steer",
+    requestId: f.requestId,
+    text: "use tabs",
+  });
+  child.runtime.poll();
+  const queued = f.queues.injections.list();
+  assert.equal(queued.length, 1);
+  assert.equal(queued[0]!.value.mode, "steer");
+  assert.match(queued[0]!.value.text, /use tabs/);
+});
+
+test("a reply record reaches the queue as a prompt after await_owner", async (t) => {
+  const f = await fixture(t);
+  const child = f.open();
+  await child.started;
+  const awaitOwner = child.tools.find((tool) => tool.name === "await_owner")!;
+  const asked = await awaitOwner.call({ question: "which db?" });
+  assert.equal(asked.isError, false, asked.text);
+  const ask = f.store.list(f.mailbox, ["ask"])[0]!.record;
+  childStop({ ctx: f.ctx, input: stopPayload({ last_assistant_message: "asked" }), err: () => {} });
+  await f.w.clock.advanceAsync(300);
+  await child.runtime.whenIdle();
+  assert.equal(f.store.readState(f.mailbox)!.lifecycle, "awaiting-owner");
+  f.queues.injections.clear();
+  f.store.append(f.mailbox, "reply", {
+    ...f.base(),
+    kind: "reply",
+    requestId: f.requestId,
+    askId: ask.id,
+    text: "postgres",
+  });
+  child.runtime.poll();
+  const queued = f.queues.injections.list();
+  assert.equal(queued.length, 1);
+  assert.match(queued[0]!.value.text, /postgres/);
+});
+
+test("notify_owner writes an ownerMessage record", async (t) => {
+  const f = await fixture(t);
+  const child = f.open();
+  await child.started;
+  const notify = child.tools.find((tool) => tool.name === "notify_owner")!;
+  const sent = await notify.call({ message: "halfway there" });
+  assert.equal(sent.isError, false, sent.text);
+  const messages = f.store.list(f.mailbox, ["ownerMessage"]).map((s) => s.record);
+  assert.equal(messages.length, 1);
+  const message = messages[0]!;
+  assert.equal(message.kind === "ownerMessage" && message.text, "halfway there");
+});
+
+test("a Claude session id the owner did not reserve fails startup with the cause", async (t) => {
+  const f = await fixture(t);
+  const child = f.open({ sessionId: "33333333-3333-4333-8333-333333333333" });
+  const startup = await child.started;
+  assert.equal(startup?.status, "failed");
+  assert.equal(f.queues.injections.list().length, 0, "nothing is injected into a refused child");
+  assert.ok(f.w.logger.lines.some((l) => /did not start.*reserved pi session/.test(l.message)));
+});
+
+test("an environment that is not a child contract is refused with every missing name", async (t) => {
+  const f = await fixture(t);
+  assert.throws(
+    () =>
+      childStop({
+        ctx: { ...f.ctx, env: { PELEGATE_CHILD: "1" } },
+        input: stopPayload(),
+        err: () => {},
+      }),
+    /PELEGATE_MAILBOX is not set/,
+  );
+});
+
+test("a PELEGATE_MAILBOX outside the mailbox root is refused (data-root safety)", async (t) => {
+  const f = await fixture(t);
+  const outside = mkdtempSync(join(tmpdir(), "pelegate-outside-"));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  const bad = { ...f.ctx, env: { ...f.ctx.env, PELEGATE_MAILBOX: outside } };
+  assert.throws(
+    () => childStop({ ctx: bad, input: stopPayload(), err: () => {} }),
+    /not a directory directly under .*Action:/,
+  );
+  // Negative control: the same call with the real mailbox succeeds.
+  childStop({ ctx: f.ctx, input: stopPayload(), err: () => {} });
+  assert.equal(f.queues.settled.list().length, 1);
+});
+
+test("a mailbox that is a symlink is refused", async (t) => {
+  const f = await fixture(t);
+  const target = mkdtempSync(join(tmpdir(), "pelegate-target-"));
+  t.after(() => rmSync(target, { recursive: true, force: true }));
+  const link = join(f.mailboxRoot, "0".repeat(32));
+  symlinkSync(target, link);
+  const bad = { ...f.ctx, env: { ...f.ctx.env, PELEGATE_MAILBOX: link } };
+  assert.throws(
+    () => childStop({ ctx: bad, input: stopPayload(), err: () => {} }),
+    /does not exist or is not a plain directory/,
+  );
+});
