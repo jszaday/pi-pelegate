@@ -188,8 +188,8 @@ test("tasks column: a row with running background tasks shows a bounded cell; ot
   );
   const busy = lines.find((l) => l.includes("busy"))!;
   const quiet = lines.find((l) => l.includes("quiet"))!;
-  assert.match(busy, /⚙ bg1 bg2 \+3/);
-  assert.doesNotMatch(quiet, /⚙/);
+  assert.match(busy, /bg: bg1 bg2 \+3/);
+  assert.doesNotMatch(quiet, /bg:/);
   // Negative control: without any tasks the column does not exist.
-  assert.doesNotMatch(draw(snap([row()])).join("\n"), /⚙/);
+  assert.doesNotMatch(draw(snap([row()])).join("\n"), /bg:/);
 });

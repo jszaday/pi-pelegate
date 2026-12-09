@@ -245,7 +245,7 @@ export type StatusRow = {
   thinking: string;
   context: string;
   usage: string;
-  /** `bg3 bg4 +2`: the agent's running background tasks; "" when none. */
+  /** `bg: bg3 bg4 +2`: the agent's running background tasks; "" when none. */
   tasks: string;
   inactivity: string;
   task: string;
@@ -293,11 +293,11 @@ export function buildStatusRows(
   });
 }
 
-/** `⚙ bg3 bg4 +1`: the widget shows the count and the first ids; list_agents names up to eight. */
+/** `bg: bg3 bg4 +1`: the widget shows the count and the first ids; list_agents names up to eight. */
 function taskCell(summary: BackgroundTaskSummary): string {
   const shown = summary.ids.slice(0, UI_LAYOUT.taskCellIds);
   const more = summary.count - shown.length;
-  return `⚙ ${shown.join(" ")}${more > 0 ? ` +${more}` : ""}`;
+  return `bg: ${shown.join(" ")}${more > 0 ? ` +${more}` : ""}`;
 }
 
 export type StatusDisplayRow = Pick<StatusRow, "label" | "terminalId" | "sessionId" | "depth"> & {

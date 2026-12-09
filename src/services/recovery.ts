@@ -33,7 +33,7 @@
 import { KINDS } from "../kinds/registry.ts";
 import type { HcBackend, HcTerminal } from "../ports/hc.ts";
 import type { AgentState } from "../ports/records.ts";
-import type { Notifier } from "../ports/runtime.ts";
+import type { Notifier, SignalProcess } from "../ports/runtime.ts";
 import type {
   EvidenceStore,
   MailboxEntry,
@@ -47,7 +47,13 @@ import type { CommonDeps } from "./shared/deps.ts";
 import { isHcError } from "./shared/hc-errors.ts";
 import { LABEL_LABEL, LABEL_OWNER, LABEL_RUN } from "./shared/hc-labels.ts";
 import { listOwnedAgents } from "./shared/owned-agents.ts";
-import { readScopeWorld, reapSubtree, targetOf, type ReapTarget } from "./shared/reap.ts";
+import {
+  readScopeWorld,
+  reapDepsOf,
+  reapSubtree,
+  targetOf,
+  type ReapTarget,
+} from "./shared/reap.ts";
 import { isTerminated, terminate } from "./shared/terminate.ts";
 import { traced } from "./shared/trace.ts";
 import { type ResumableAgent, recoveryNotice } from "./status-attention.ts";
@@ -80,6 +86,8 @@ export interface RecoveryDeps extends CommonDeps {
   sessions: SessionReader;
   notifier: Notifier;
   status?: Pick<StatusTracker, "refresh">;
+  /** As `DelegationDeps.signalProcess`: the fence sweeps and the orphan sweep drain too. */
+  signalProcess?: SignalProcess;
 }
 
 export class RecoveryService implements Recovery {
@@ -474,12 +482,19 @@ export class RecoveryService implements Recovery {
         )
           continue;
         const result = await terminate(
-          { hc, clock, logger, settings },
+          {
+            hc,
+            clock,
+            logger,
+            settings,
+            ...(this.#d.signalProcess ? { signalProcess: this.#d.signalProcess } : {}),
+          },
           {
             terminal: term.address,
             runId: state.runId,
             ...(state.coreId !== undefined ? { expectedCoreId: state.coreId } : {}),
             interrupt: true,
+            drainMs: settings.delegation.stopTasksGraceMs,
             ...(signal !== undefined ? { signal } : {}),
           },
         );
@@ -503,7 +518,7 @@ export class RecoveryService implements Recovery {
   async #finishStops(signal?: AbortSignal): Promise<string[]> {
     const { hc, store, clock, logger, settings, identity, notifier } = this.#d;
     const sig = signal ?? new AbortController().signal;
-    const deps = { hc, store, clock, logger, settings, scopeId: identity.scopeId };
+    const deps = reapDepsOf(this.#d, identity.scopeId);
     const world = await readScopeWorld(deps, sig);
     const roots = world.scope
       .filter(
@@ -535,7 +550,7 @@ export class RecoveryService implements Recovery {
   async #sweepOrphans(signal?: AbortSignal): Promise<string[]> {
     const { hc, store, clock, logger, settings, identity, notifier } = this.#d;
     const sig = signal ?? new AbortController().signal;
-    const deps = { hc, store, clock, logger, settings, scopeId: identity.scopeId };
+    const deps = reapDepsOf(this.#d, identity.scopeId);
     const world = await readScopeWorld(deps, sig);
     const live = world.terminals.filter((t) => t.state === "live");
     const liveRuns = new Set(

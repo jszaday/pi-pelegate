@@ -253,3 +253,12 @@ export interface BackgroundTasks {
   /** Never throws. */
   running(): readonly BackgroundTask[];
 }
+
+/** `sent: false` carries why the pid was not signalled (nothing was). */
+export type SignalOutcome = { sent: true } | { sent: false; reason: string };
+
+/**
+ * Sends a signal to a child's process after proving the pid belongs to the run (the adapter checks
+ * the process's own environment); may also throw. Absent from a build or test world that cannot.
+ */
+export type SignalProcess = (pid: number, signal: "SIGTERM", runId: string) => SignalOutcome;

@@ -338,50 +338,67 @@ test("close on result refuses an agent that is not finished or was relaunched", 
   assert.equal(world.w.hc.peek(done.terminal!.address)?.state, "live");
 });
 
-// -- background tasks (pi-bg): graceful stop and the report (issue #5) ----------------------------
+// -- graceful stop and the background-task report (issue #5) ----------------------------------------
 
 const HELD = { count: 3, ids: ["bg1", "bg2", "bg3"] };
 
-test("stop: an agent holding background tasks exits on SIGTERM, is not killed, and the result names the tasks", async (t) => {
+/** A signaller that records pids and ends each signalled terminal `afterMs` later (never: undefined). */
+function signaller(
+  world: Awaited<ReturnType<typeof newWorld>>,
+  afterMs: number | undefined,
+  terminals: ReadonlyArray<{ pid?: number | null; address: string }> = [],
+) {
+  const sent: Array<{ pid: number; runId: string }> = [];
+  world.signalProcess = (pid, _signal, runId) => {
+    sent.push({ pid, runId });
+    const term = terminals.find((x) => x.pid === pid);
+    if (afterMs !== undefined && term)
+      world.w.clock.setTimeout(() => world.w.hc.exit(term.address), afterMs);
+    return { sent: true };
+  };
+  world.rebuild();
+  return sent;
+}
+
+const killCalls = (world: Awaited<ReturnType<typeof newWorld>>) =>
+  world.w.hc.calls.filter((c) => c.method === "terminal.kill").length;
+
+test("stop: a live agent is sent SIGTERM and exits on its own, so it is not killed; the result names its tasks", async (t) => {
   const world = await newWorld(t, { settings: fast() });
   const a = await world.seed({ label: "worker", backgroundTasks: HELD });
   world.w.hc.setProgram(a.terminal!.address, "stuck");
-  const sent: number[] = [];
-  world.signalProcess = (pid) => {
-    sent.push(pid);
-    world.w.clock.setTimeout(() => world.w.hc.exit(a.terminal!.address), 4000);
-  };
-  world.rebuild();
+  const sent = signaller(world, 4000, [a.terminal!]);
   const out = expectOk(await drive(world, world.svc.stop("worker")));
-  assert.deepEqual(sent, [a.terminal!.pid]);
+  assert.deepEqual(sent, [{ pid: a.terminal!.pid, runId: a.runId }]);
   assert.deepEqual(out.stopped, ["worker"]);
-  assert.deepEqual(out.tasks, [{ label: "worker", ...HELD, exitedOnItsOwn: true }]);
+  assert.deepEqual(out.tasks, [{ label: "worker", ...HELD, outcome: "exited" }]);
   assert.deepEqual(out.warnings, []);
-  assert.equal(
-    world.w.hc.calls.some((c) => c.method === "terminal.kill"),
-    false,
-    "hc kill would end the program about 1 s later, before pi-bg's grace",
-  );
+  assert.equal(killCalls(world), 0, "hc kill would end the program about 1 s later");
   assert.equal(world.w.store.readState(a.mailbox)?.lifecycle, "exited");
 });
 
-test("stop: negative control, an agent without tasks is killed as before and reports none", async (t) => {
+test("stop: an agent with no reported tasks drains too (no stale-summary gap) and reports no tasks", async (t) => {
   const world = await newWorld(t, { settings: fast() });
   const a = await world.seed({ label: "worker" });
   world.w.hc.setProgram(a.terminal!.address, "stuck");
-  const sent: number[] = [];
-  world.signalProcess = (pid) => void sent.push(pid);
-  world.rebuild();
+  const sent = signaller(world, 1000, [a.terminal!]);
   const out = expectOk(await drive(world, world.svc.stop("worker")));
-  assert.deepEqual(sent, []);
+  assert.equal(sent.length, 1);
   assert.deepEqual(out.tasks, []);
-  assert.equal(
-    world.w.hc.calls.some((c) => c.method === "terminal.kill"),
-    true,
-  );
+  assert.equal(killCalls(world), 0);
 });
 
-test("stop: a program that ignores SIGTERM is killed after stopTasksGraceMs, and the result says the tasks may have lost their grace", async (t) => {
+test("stop: negative control, without a signaller the agent is killed through hc and the stop still works", async (t) => {
+  const world = await newWorld(t, { settings: fast() });
+  const a = await world.seed({ label: "worker", backgroundTasks: HELD });
+  world.w.hc.setProgram(a.terminal!.address, "stuck");
+  const out = expectOk(await drive(world, world.svc.stop("worker")));
+  assert.equal(killCalls(world), 1);
+  assert.deepEqual(out.tasks, [{ label: "worker", ...HELD, outcome: "killed" }]);
+  assert.deepEqual(out.warnings, []);
+});
+
+test("stop: a program that ignores SIGTERM is killed after stopTasksGraceMs and the result says so", async (t) => {
   const world = await newWorld(t, {
     settings: settingsWith({
       delegation: { stopGraceMs: 0, stopVerifyTimeoutMs: 1000, stopTasksGraceMs: 2000 },
@@ -389,15 +406,14 @@ test("stop: a program that ignores SIGTERM is killed after stopTasksGraceMs, and
   });
   const a = await world.seed({ label: "worker", backgroundTasks: HELD });
   world.w.hc.setProgram(a.terminal!.address, "stuck");
-  world.signalProcess = () => {};
-  world.rebuild();
+  signaller(world, undefined);
   const out = expectOk(await drive(world, world.svc.stop("worker")));
   assert.deepEqual(out.stopped, ["worker"]);
-  assert.deepEqual(out.tasks, [{ label: "worker", ...HELD, exitedOnItsOwn: false }]);
+  assert.deepEqual(out.tasks, [{ label: "worker", ...HELD, outcome: "killed" }]);
   assert.match(out.warnings.join("\n"), /still live 2000 ms after SIGTERM/);
 });
 
-test("stop: stopTasksGraceMs 0 turns graceful draining off", async (t) => {
+test("stop: stopTasksGraceMs 0 turns draining off", async (t) => {
   const world = await newWorld(t, {
     settings: settingsWith({
       delegation: { stopGraceMs: 0, stopVerifyTimeoutMs: 1000, stopTasksGraceMs: 0 },
@@ -405,10 +421,60 @@ test("stop: stopTasksGraceMs 0 turns graceful draining off", async (t) => {
   });
   const a = await world.seed({ label: "worker", backgroundTasks: HELD });
   world.w.hc.setProgram(a.terminal!.address, "stuck");
-  const sent: number[] = [];
-  world.signalProcess = (pid) => void sent.push(pid);
-  world.rebuild();
-  const out = expectOk(await drive(world, world.svc.stop("worker")));
+  const sent = signaller(world, 1000, [a.terminal!]);
+  expectOk(await drive(world, world.svc.stop("worker")));
   assert.deepEqual(sent, []);
-  assert.deepEqual(out.tasks, [{ label: "worker", ...HELD, exitedOnItsOwn: false }]);
+  assert.equal(killCalls(world), 1);
+});
+
+test("stop: an agent that had already exited is reported as exited, not killed", async (t) => {
+  const world = await newWorld(t, { settings: fast() });
+  const a = await world.seed({ label: "worker", backgroundTasks: HELD, terminal: "finished" });
+  const sent = signaller(world, undefined);
+  const out = expectOk(await drive(world, world.svc.stop("worker")));
+  assert.deepEqual(sent, [], "nothing live to signal");
+  assert.deepEqual(out.tasks, [{ label: "worker", ...HELD, outcome: "exited" }]);
+  assert.equal(killCalls(world), 0);
+  void a;
+});
+
+test("stop: an agent whose kill is not confirmed is reported with its tasks as unconfirmed", async (t) => {
+  const world = await newWorld(t, { settings: fast() });
+  const a = await world.seed({ label: "worker", backgroundTasks: HELD });
+  world.w.hc.setProgram(a.terminal!.address, "stuck");
+  world.w.hc.kill = async (id) => (await world.w.hc.get(id))!;
+  signaller(world, undefined);
+  const out = expectOk(await drive(world, world.svc.stop("worker")));
+  assert.deepEqual(out.stopped, []);
+  assert.deepEqual(out.tasks, [{ label: "worker", ...HELD, outcome: "unconfirmed" }]);
+});
+
+test("stop: agents at one level drain in parallel, so a level costs one drain, not one per agent", async (t) => {
+  const world = await newWorld(t, { settings: fast() });
+  const parent = await world.seed({
+    label: "parent",
+    sessionId: "s-parent",
+    backgroundTasks: HELD,
+  });
+  const kids = [];
+  for (const label of ["a", "b", "c"])
+    kids.push(await world.seed({ label, owner: "s-parent", depth: 2, backgroundTasks: HELD }));
+  const all = [parent, ...kids];
+  for (const s of all) world.w.hc.setProgram(s.terminal!.address, "stuck");
+  // Each exits 4 s after SIGTERM: four serial drains would need 16 s; two levels need about 8 s.
+  const sent = signaller(
+    world,
+    4000,
+    all.map((s) => s.terminal!),
+  );
+  const started = world.w.clock.now();
+  const out = expectOk(await drive(world, world.svc.stop("parent")));
+  const took = world.w.clock.now() - started;
+  assert.equal(sent.length, 4);
+  assert.ok(took >= 8000 && took < 12000, `two overlapping levels, got ${took} ms`);
+  assert.deepEqual(
+    out.tasks.map((x) => x.outcome),
+    ["exited", "exited", "exited", "exited"],
+  );
+  assert.equal(killCalls(world), 0);
 });

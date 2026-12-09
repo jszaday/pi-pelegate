@@ -109,15 +109,16 @@ export interface DelegateResult {
 }
 
 /**
- * One stopped agent that last reported background tasks: `exitedOnItsOwn` is true when its process
- * ended after the graceful signal, so pi-bg ran its TERM-then-KILL shutdown; false when it had to
- * be killed, so the tasks may have been killed without their grace.
+ * One agent that last reported background tasks, and how its stop went: `exited` when its process
+ * ended without `terminal.kill` (before the stop, on interrupt or on SIGTERM, so pi-bg ran its TERM
+ * grace), `killed` when it had to be killed (the tasks may have lost their grace), `unconfirmed`
+ * when it was not confirmed stopped (the tasks may still run).
  */
 export interface StoppedTasks {
   label: string;
   count: number;
   ids: string[];
-  exitedOnItsOwn: boolean;
+  outcome: "exited" | "killed" | "unconfirmed";
 }
 
 export interface StopResult {
