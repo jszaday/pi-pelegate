@@ -1,15 +1,20 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   collectText,
   hookSettings,
   isRewakeInvocation,
+  isStopInvocation,
   keepPeerLabels,
   parseHookInput,
   rewakeExit,
   shellQuote,
+  stopExit,
   type PeerHc,
 } from "./hook.ts";
 
@@ -175,4 +180,76 @@ test("collectText accepts string chunks", async () => {
     yield "cd";
   }
   assert.equal(await collectText(strings()), "abcd");
+});
+
+test("parseHookInput reads the Stop payload fields", () => {
+  assert.deepEqual(
+    parseHookInput(
+      '{"session_id":"s","transcript_path":"/t.jsonl","last_assistant_message":"done","stop_hook_active":true,"hook_event_name":"Stop"}',
+    ),
+    {
+      sessionId: "s",
+      transcriptPath: "/t.jsonl",
+      lastAssistantMessage: "done",
+      stopHookActive: true,
+    },
+  );
+  // Negative control: wrongly typed fields are dropped, not coerced.
+  assert.deepEqual(
+    parseHookInput('{"last_assistant_message":7,"stop_hook_active":"yes","transcript_path":""}'),
+    {},
+  );
+});
+
+test("stopExit always exits 0 and turns a failure into one line with cause and action", async () => {
+  const lines: string[] = [];
+  assert.equal(
+    await stopExit(
+      async () => 0,
+      (t) => lines.push(t),
+    ),
+    0,
+  );
+  assert.equal(lines.length, 0);
+  assert.equal(
+    await stopExit(
+      async (): Promise<number> => {
+        throw new Error("disk full\nsecond line");
+      },
+      (t) => void lines.push(t),
+    ),
+    0,
+  );
+  assert.equal(lines.length, 1);
+  assert.match(lines[0]!, /^pelegate hook stop: disk full second line Action: /);
+  assert.ok(isStopInvocation(["hook", "stop"]) && !isStopInvocation(["hook", "rewake"]));
+});
+
+test("`hook stop` outside a delegated child is a silent no-op that exits 0", () => {
+  const main = fileURLToPath(new URL("./main.ts", import.meta.url));
+  const run = spawnSync(process.execPath, [main, "hook", "stop"], {
+    encoding: "utf8",
+    env: {},
+    input: '{"session_id":"s","last_assistant_message":"x"}',
+  });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stderr, "");
+  assert.equal(run.stdout, "");
+});
+
+test("`hook stop` in a child with a broken contract exits 0 with one line naming cause and action", () => {
+  const main = fileURLToPath(new URL("./main.ts", import.meta.url));
+  const dir = mkdtempSync(join(tmpdir(), "pelegate-stop-"));
+  try {
+    const run = spawnSync(process.execPath, [main, "hook", "stop"], {
+      encoding: "utf8",
+      env: { PELEGATE_CHILD: "1", PI_CODING_AGENT_DIR: dir, HOME: dir },
+      input: '{"session_id":"s","last_assistant_message":"x"}',
+    });
+    assert.equal(run.status, 0, run.stderr);
+    assert.match(run.stderr, /pelegate hook stop: .*PELEGATE_MAILBOX is not set.*Action:/);
+    assert.equal(run.stderr.trim().split("\n").length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

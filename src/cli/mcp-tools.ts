@@ -3,10 +3,19 @@
 // pi does that this adapter must redo is validating arguments against the schema before `execute`.
 // Everything the adapter could not reuse is listed in `docs/cli.md` (MCP reuse blockers).
 
+import type { TSchema } from "typebox";
 import { Value } from "typebox/value";
-import type { OwnerServices, ToolContext, ToolDef, ToolScope } from "../ports/tool.ts";
+import type {
+  ChildToolContext,
+  OwnerServices,
+  ToolContext,
+  ToolDef,
+  ToolScope,
+} from "../ports/tool.ts";
 import type { Clock, SelfIdentity } from "../ports/runtime.ts";
-import type { PeerService } from "../ports/services.ts";
+import type { ChildRuntimeService, PeerService } from "../ports/services.ts";
+import { CHILD_TOOLS } from "../child-tools/registry.ts";
+import { COMMON_TOOLS } from "../tools/common-registry.ts";
 import { formatServiceError } from "../presentation/format.ts";
 import type { Settings } from "../settings/schema.ts";
 import { listPeers } from "../tools/list-peers.ts";
@@ -19,10 +28,24 @@ import type { McpTool } from "./mcp.ts";
 /** The tools the CLI serves: the peer surface only. */
 export const MCP_TOOL_DEFS: readonly ToolDef[] = [whoami, listPeers, messagePeer];
 
+/**
+ * The tools of a delegated Claude Code child: the child tools plus the ones every agent gets. The
+ * peer tools are not served (a child talks to its owner, not to peers).
+ */
+export const MCP_CHILD_TOOL_DEFS: readonly ToolDef<TSchema, ChildToolContext>[] = [
+  ...CHILD_TOOLS,
+  ...(COMMON_TOOLS as readonly ToolDef<TSchema, ChildToolContext>[]),
+];
+
 export interface McpToolDeps {
   settings: Settings;
+  /** The settings in force when a call runs (the owner's snapshot, in a child); default `settings`. */
+  currentSettings?: () => Settings;
   identity: SelfIdentity;
-  peers: PeerService;
+  /** The peer service; absent in child mode, where no peer tool is served. */
+  peers?: PeerService;
+  /** Present exactly in child mode: serves MCP_CHILD_TOOL_DEFS with this runtime. */
+  child?: ChildRuntimeService;
   clock: Clock;
   insideHc: boolean;
   log(message: string): void;
@@ -39,54 +62,62 @@ const absent = (name: string) =>
   new Proxy({}, { get: () => () => unavailable(name) }) as OwnerServices[keyof OwnerServices];
 
 export function mcpTools(deps: McpToolDeps): McpTool[] {
-  const scope: ToolScope = { depth: 0, isChild: false, insideHc: deps.insideHc };
+  const scope: ToolScope = {
+    depth: deps.child ? deps.identity.depth : 0,
+    isChild: deps.child !== undefined,
+    insideHc: deps.insideHc,
+  };
   const gate = { settings: deps.settings, scope };
   const services = {
     delegation: absent("delegation"),
     messaging: absent("messaging"),
     inspection: absent("inspection"),
-    peers: deps.peers,
+    peers: deps.peers ?? absent("peers"),
   } as OwnerServices;
   let calls = 0;
-  return MCP_TOOL_DEFS.filter((def) => def.enabled?.(gate) ?? true).map((def) => {
-    const schema = typeof def.parameters === "function" ? def.parameters(gate) : def.parameters;
-    return {
-      name: def.name,
-      title: def.label,
-      description: def.description,
-      // typebox schemas carry symbol keys (`Kind`); a JSON round trip leaves the plain schema.
-      inputSchema: JSON.parse(JSON.stringify(schema)) as Record<string, unknown>,
-      async call(args) {
-        if (!Value.Check(schema, args)) {
-          const first = [...Value.Errors(schema, args)][0];
-          return {
-            isError: true,
-            text: formatServiceError({
-              code: "invalid_request",
-              message: `Arguments for ${def.name} are invalid${first ? `: ${first.instancePath || "(root)"} ${first.message}` : ""}.`,
-              action: `Call ${def.name} again with arguments that match its input schema.`,
-            }).text,
+  const defs = (deps.child ? MCP_CHILD_TOOL_DEFS : MCP_TOOL_DEFS) as readonly ToolDef[];
+  return defs
+    .filter((def) => def.enabled?.(gate) ?? true)
+    .map((def) => {
+      const schema = typeof def.parameters === "function" ? def.parameters(gate) : def.parameters;
+      return {
+        name: def.name,
+        title: def.label,
+        description: def.description,
+        // typebox schemas carry symbol keys (`Kind`); a JSON round trip leaves the plain schema.
+        inputSchema: JSON.parse(JSON.stringify(schema)) as Record<string, unknown>,
+        async call(args) {
+          if (!Value.Check(schema, args)) {
+            const first = [...Value.Errors(schema, args)][0];
+            return {
+              isError: true,
+              text: formatServiceError({
+                code: "invalid_request",
+                message: `Arguments for ${def.name} are invalid${first ? `: ${first.instancePath || "(root)"} ${first.message}` : ""}.`,
+                action: `Call ${def.name} again with arguments that match its input schema.`,
+              }).text,
+            };
+          }
+          const ctx: ToolContext | ChildToolContext = {
+            settings: deps.currentSettings?.() ?? deps.settings,
+            services,
+            scope,
+            identity: deps.identity,
+            clock: deps.clock,
+            toolCallId: `mcp-${++calls}`,
+            ...(deps.child ? { child: deps.child } : {}),
           };
-        }
-        const ctx: ToolContext = {
-          settings: deps.settings,
-          services,
-          scope,
-          identity: deps.identity,
-          clock: deps.clock,
-          toolCallId: `mcp-${++calls}`,
-        };
-        try {
-          const result = await def.execute(args, ctx, undefined);
-          return { text: result.text, isError: result.isError === true };
-        } catch (error) {
-          deps.log(`${def.name} threw: ${String(error)}`);
-          return {
-            isError: true,
-            text: `${def.name} failed unexpectedly: ${error instanceof Error ? error.message : String(error)}\nAction: retry; if it persists, run the server with PELEGATE_CLI_DEBUG=1 and read stderr.`,
-          };
-        }
-      },
-    };
-  });
+          try {
+            const result = await def.execute(args, ctx, undefined);
+            return { text: result.text, isError: result.isError === true };
+          } catch (error) {
+            deps.log(`${def.name} threw: ${String(error)}`);
+            return {
+              isError: true,
+              text: `${def.name} failed unexpectedly: ${error instanceof Error ? error.message : String(error)}\nAction: retry; if it persists, run the server with PELEGATE_CLI_DEBUG=1 and read stderr.`,
+            };
+          }
+        },
+      };
+    });
 }

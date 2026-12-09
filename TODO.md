@@ -243,3 +243,33 @@ Deferred items only. Priority: P2 important, P3 later.
 
 - Current behavior: a Claude child in a never-trusted cwd stops at Claude Code's folder-trust dialog; the owner detects it by screen text (`CLAUDE_TRUST_PROMPT_PATTERNS`, unconfirmed live) and fails the launch with the action to run `claude` once in that directory.
 - Trigger: Claude Code gains a flag or setting to pre-trust a folder; or a live run shows the phrases differ.
+
+## P2: `claude-child-abort`
+
+- Current behavior: a Claude Code child's `ClaudeChildSession.abort()` does nothing. Claude Code's `Stop` hook does not run on a user interrupt, so an interrupted turn produces no settle: the runtime keeps `pendingInterrupt` and never sends the continuation text. The owner's `interrupt_agent` still sends hc's interrupt to the terminal.
+- Trigger: a live test shows an interrupted Claude child stays stuck, or a Claude Code release adds a hook for interrupted turns (a synthetic aborted settle from `abort()` is the likely fix, once the interrupt is confirmed to land).
+- Pointer: `abort` in `src/adapters/claude-child-session.ts`.
+
+## P2: `claude-child-steer-at-stop`
+
+- Current behavior: a steer or reply that arrives while a Claude Code child's turn runs sits in the injection queue until the next `Stop` re-arms `hook rewake`, because the armed hook has already woken once. The turn can end and its `result` be written before the steer is acted on; the later wake then runs a turn whose settle the runtime ignores (no active request).
+- Trigger: a live test shows steers acted on after the result, or lost answers. The likely fix is for `hook stop` to answer with a block decision carrying the queued text when the queue is non-empty, which needs a live check of Claude Code's Stop decision output.
+- Pointer: `SessionStart`/`Stop` wiring in `docs/cli.md` and `ClaudeChildSession.sendUserMessage` in `src/adapters/claude-child-session.ts`.
+
+## P3: `claude-child-session-metadata`
+
+- Current behavior: the MCP server of a Claude Code child is not told the transcript path, usage, context usage or model, so `sessionFile`, `contextUsage` and `model` return undefined. The owner sees no usage and no model echo, and the startup model assertion is skipped.
+- Trigger: the owner needs usage or a verified model for Claude children. The Stop payload carries `transcript_path`, from which usage could be read, and the launch argv carries `--model`.
+- Pointer: `sessionFile`, `contextUsage` and `model` in `src/adapters/claude-child-session.ts`.
+
+## P3: `claude-child-context-marker`
+
+- Current behavior: `appendEntry` is a no-op for a Claude Code child, so no context-retired marker is written and retirement is not wired (no retirement host is passed to the runtime).
+- Trigger: context retirement is wanted for Claude children.
+- Pointer: `appendEntry` in `src/adapters/claude-child-session.ts`.
+
+## P3: `claude-child-delegate-onward`
+
+- Current behavior: a Claude Code child gets the child tools and `whoami` only, whatever its depth, so it cannot delegate onward even when the owner's bootstrap depth is below `delegation.maxAgentDepth`.
+- Trigger: a Claude child needs to delegate. It needs the owner side (`OwnerSide`, in `runtime/owner-root.ts`, a roots-layer file) built without pi.
+- Pointer: `openChildMcp` in `src/cli/child-main.ts`.
