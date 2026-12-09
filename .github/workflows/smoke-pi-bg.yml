@@ -18,8 +18,8 @@ concurrency:
 
 env:
   # The pi-bg ref to clone. jszaday/pi-bg#43 (pi-bg:query, which pelegate needs to see running
-  # tasks) is not merged yet. Switch to `main` once it merges.
-  PELEGATE_SMOKE_PIBG_REF: feat/task-events
+  # tasks) and #44 (pi-bg:wake) are merged, so `main` has both.
+  PELEGATE_SMOKE_PIBG_REF: main
   # herdr-core release and the SHA-256 of its linux-x86_64 tarball. The hash lives here, not on the
   # release host, so a compromised host fails the check instead of running code. Bump both together:
   # read the hash from https://releases.herdr.dev/core/<version>/manifest.json and compare it with
