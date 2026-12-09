@@ -133,6 +133,8 @@ export interface SeedOptions {
   depth?: number;
   coreId?: string;
   cwd?: string;
+  /** The running-task summary the agent last published. */
+  backgroundTasks?: AgentState["backgroundTasks"];
 }
 
 export interface Seeded {
@@ -151,6 +153,8 @@ export class DelegationWorld {
   /** Every terminal.run request. */
   readonly runs: HcRunParams[] = [];
   child: ChildMode = "ready";
+  /** Set before `rebuild()` to give the service a process signaller (graceful stop of tasks). */
+  signalProcess?: DelegationDeps["signalProcess"];
   deps!: DelegationDeps;
   svc!: Delegation;
   /** Called with each launched terminal after the child mode ran; tests hook extra effects here. */
@@ -282,6 +286,7 @@ export class DelegationWorld {
       },
       ownerModel: () => "owner/model",
       realpath: async (path) => this.realpaths.get(path) ?? path,
+      ...(this.signalProcess ? { signalProcess: this.signalProcess } : {}),
     };
     this.svc = new Delegation(this.deps);
     return this.svc;
@@ -306,6 +311,7 @@ export class DelegationWorld {
       cwd: opts.cwd ?? WORK_DIR,
       depth: opts.depth ?? 1,
       lifecycle: opts.lifecycle ?? "running",
+      ...(opts.backgroundTasks ? { backgroundTasks: opts.backgroundTasks } : {}),
       updatedAt: w.clock.now(),
     };
     const release = w.store.claim(mailbox);

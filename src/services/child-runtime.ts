@@ -63,6 +63,7 @@ import { LifecycleGuard } from "./shared/lifecycle-guard.ts";
 import { fail, ok } from "./shared/outcome.ts";
 import { traced } from "./shared/trace.ts";
 import type { CommonDeps } from "./shared/deps.ts";
+import { sameSummary, summarizeTasks } from "../kinds/background-tasks.ts";
 import { backgroundNudge, noteRunningTasks } from "./child-background.ts";
 import { buildResult, failedTooLarge, type ResultDraft } from "./child-result.ts";
 import {
@@ -683,16 +684,23 @@ export class ChildRuntime implements ChildRuntimeService {
     return next;
   }
 
-  #metadata(): Pick<AgentState, "model" | "thinking" | "contextPercent" | "usage"> {
+  #metadata(): Pick<
+    AgentState,
+    "model" | "thinking" | "contextPercent" | "usage" | "backgroundTasks"
+  > {
     const model = this.#deps.session.model();
     const percent = this.#deps.session.contextUsage()?.percent;
     // Cumulative usage of the session, published on the same pulse and settle as the rest.
     const usage = this.#deps.session.sessionUsage?.();
+    const tasks = summarizeTasks(this.#deps.backgroundTasks?.running() ?? []);
     return {
       ...(model ? { model: model.id } : {}),
       ...(model?.thinking ? { thinking: model.thinking } : {}),
       ...(percent !== null && percent !== undefined ? { contextPercent: Math.round(percent) } : {}),
       ...(usage ? { usage } : {}),
+      // Asked on every pulse, never cached: pi-bg answers only after its own session start, and
+      // tasks come and go between pulses.
+      ...(tasks ? { backgroundTasks: tasks } : {}),
     };
   }
 
@@ -702,14 +710,22 @@ export class ChildRuntime implements ChildRuntimeService {
     if (!state || state.runId !== this.#deps.identity.child?.runId) return;
     const working = !this.#deps.session.isIdle();
     const meta = this.#metadata();
-    const changed = (Object.keys(meta) as (keyof typeof meta)[]).some((k) =>
-      k === "usage" ? !sameUsage(state.usage, meta.usage) : state[k] !== meta[k],
-    );
+    const changed =
+      !sameSummary(state.backgroundTasks, meta.backgroundTasks) ||
+      (Object.keys(meta) as (keyof typeof meta)[]).some((k) =>
+        k === "backgroundTasks"
+          ? false
+          : k === "usage"
+            ? !sameUsage(state.usage, meta.usage)
+            : state[k] !== meta[k],
+      );
     const touch = working && state.activeRequestId !== undefined;
     if (!changed && !touch) return;
     this.#mutate((s) => ({
       ...s,
       ...meta,
+      // Absent from `meta` when nothing runs now: `#mutate` drops the key, clearing a stale summary.
+      backgroundTasks: meta.backgroundTasks,
       ...(touch
         ? {
             lastActivityAt: this.#deps.clock.now(),
@@ -1273,6 +1289,7 @@ export class ChildRuntime implements ChildRuntimeService {
           "pendingAskId",
           "lastActivityAt",
           "resultError",
+          "backgroundTasks",
         ),
         completedRequestId: pending.record.requestId,
         lifecycle: "settled",

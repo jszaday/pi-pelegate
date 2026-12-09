@@ -113,6 +113,7 @@ export const stubDelegation = (): Stub<DelegationService> =>
         label: "reviewer",
         stopped: ["reviewer"],
         removed: ["t-1"],
+        tasks: [],
         warnings: [],
       }),
   });

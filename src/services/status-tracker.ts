@@ -795,9 +795,11 @@ export class StatusTrackerService implements StatusTracker {
       const status: AgentStatus = {
         ...(lastActivityAt > 0 ? { ...merged, lastActivityAt } : merged),
         ...this.#usageOf(state),
+        ...tasksOf(state),
       };
       const row = toViewRow(status, view.facts, now, rowSettings, {
         ...(status.treeUsage !== undefined ? { usage: status.treeUsage } : {}),
+        ...tasksOf(state),
         sessionId: state.piSessionId,
         ...(state.model !== undefined ? { model: state.model } : {}),
         ...(state.thinking !== undefined ? { thinking: state.thinking } : {}),
@@ -831,8 +833,10 @@ export class StatusTrackerService implements StatusTracker {
       const status: AgentStatus = {
         ...mergeStatus(view.facts, this.#hcFacts(state, byRun)),
         ...this.#usageOf(state),
+        ...tasksOf(state),
       };
       const row = toViewRow(status, view.facts, now, rowSettings, {
+        ...tasksOf(state),
         sessionId: state.piSessionId,
         ...(state.model !== undefined ? { model: state.model } : {}),
         ...(state.thinking !== undefined ? { thinking: state.thinking } : {}),
@@ -911,6 +915,7 @@ export class StatusTrackerService implements StatusTracker {
       this.#d.logger.info("closed a finished agent's terminal", {
         label: current.label,
         stopped: out.value.stopped,
+        ...(out.value.tasks.length > 0 ? { tasks: out.value.tasks } : {}),
       });
       for (const warning of out.value.warnings)
         this.#d.logger.warn(warning, { label: current.label });
@@ -1361,6 +1366,11 @@ export class StatusTrackerService implements StatusTracker {
       if (guard.disposed) resolve();
     });
   }
+}
+
+/** The agent's published running-task summary, when it has one. */
+function tasksOf(state: AgentState): Pick<AgentStatus, "backgroundTasks"> {
+  return state.backgroundTasks !== undefined ? { backgroundTasks: state.backgroundTasks } : {};
 }
 
 function withUsage(usage: UsageTotals | undefined): { usage?: UsageTotals } {

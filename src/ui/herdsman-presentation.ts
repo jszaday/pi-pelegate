@@ -8,6 +8,7 @@ import type {
   LocalActivity,
   PresentationState,
 } from "../ports/services.ts";
+import type { BackgroundTaskSummary } from "../ports/records.ts";
 import { formatUsage } from "../presentation/usage.ts";
 import { UI_LAYOUT, type UsageDisplay } from "../settings/sections/ui.ts";
 import { truncateToWidth, visibleWidth } from "./text-width.ts";
@@ -244,6 +245,8 @@ export type StatusRow = {
   thinking: string;
   context: string;
   usage: string;
+  /** `bg3 bg4 +2`: the agent's running background tasks; "" when none. */
+  tasks: string;
   inactivity: string;
   task: string;
   /** Nesting depth in the tree: 0 for a top-level row. */
@@ -282,11 +285,19 @@ export function buildStatusRows(
       thinking: agent.thinking ?? "",
       context: Number.isInteger(agent.contextPercent) ? `${agent.contextPercent}%` : "",
       usage: formatUsage(agent.usage, options.usageDisplay ?? "off"),
+      tasks: agent.backgroundTasks ? taskCell(agent.backgroundTasks) : "",
       inactivity,
       task: collapseDisplayText(agent.task, options.taskMaxChars) ?? "",
       depth: Math.max(0, tree.length / TREE_MARK.length - 1),
     };
   });
+}
+
+/** `⚙ bg3 bg4 +1`: the widget shows the count and the first ids; list_agents names up to eight. */
+function taskCell(summary: BackgroundTaskSummary): string {
+  const shown = summary.ids.slice(0, UI_LAYOUT.taskCellIds);
+  const more = summary.count - shown.length;
+  return `⚙ ${shown.join(" ")}${more > 0 ? ` +${more}` : ""}`;
 }
 
 export type StatusDisplayRow = Pick<StatusRow, "label" | "terminalId" | "sessionId" | "depth"> & {
@@ -323,6 +334,7 @@ function statusColumns(rows: readonly StatusRow[]) {
     thinking: Math.max(0, ...rows.map((row) => visibleWidth(row.thinking))),
     context: Math.max(0, ...rows.map((row) => visibleWidth(row.context))),
     usage: Math.max(0, ...rows.map((row) => visibleWidth(row.usage))),
+    tasks: Math.max(0, ...rows.map((row) => visibleWidth(row.tasks))),
     inactivity: Math.max(0, ...rows.map((row) => visibleWidth(row.inactivity))),
   };
   return { definitionWidth, widths };
@@ -338,6 +350,7 @@ function layoutWidth(columns: ReturnType<typeof statusColumns>, layout: StatusLa
     ...(widths.thinking ? [widths.thinking] : []),
     ...(layout.usage && widths.usage ? [widths.usage] : []),
     ...(layout.context && widths.context ? [widths.context] : []),
+    ...(layout.context && widths.tasks ? [widths.tasks] : []),
     ...(widths.inactivity ? [widths.inactivity] : []),
   ];
   return (
@@ -393,6 +406,9 @@ function renderStatusLine(
       : []),
     ...(layout.context && widths.context
       ? [themed(theme, "muted", padVisible(row.context, widths.context))]
+      : []),
+    ...(layout.context && widths.tasks
+      ? [themed(theme, "warning", padVisible(row.tasks, widths.tasks))]
       : []),
     ...(widths.inactivity
       ? [themed(theme, "muted", padVisible(row.inactivity, widths.inactivity))]

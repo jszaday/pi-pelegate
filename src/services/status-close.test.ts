@@ -35,7 +35,7 @@ function closer(w: ServiceWorld): Closer {
         await w.hc.kill(term.address);
         await w.hc.rm(term.address);
       }
-      return { ok: true, value: { label, stopped: [label], removed: [], warnings: [] } };
+      return { ok: true, value: { label, stopped: [label], removed: [], tasks: [], warnings: [] } };
     },
   };
 }
@@ -290,7 +290,10 @@ test("stop waits for a close in flight, which then neither refreshes nor logs an
         steps.push("close started");
         release = () => {
           steps.push("close cleaned up");
-          resolve({ ok: true, value: { label, stopped: [], removed: [], warnings: [] } });
+          resolve({
+            ok: true,
+            value: { label, stopped: [], removed: [], tasks: [], warnings: [] },
+          });
         };
       }),
   });

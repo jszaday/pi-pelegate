@@ -178,3 +178,18 @@ test("height pressure: connectors are drawn for the cut tree, not the full one",
     /^│ {2}├─ /,
   );
 });
+
+test("tasks column: a row with running background tasks shows a bounded cell; others show none", () => {
+  const lines = draw(
+    snap([
+      row({ label: "busy", backgroundTasks: { count: 5, ids: ["bg1", "bg2", "bg3"] } }),
+      row({ label: "quiet" }),
+    ]),
+  );
+  const busy = lines.find((l) => l.includes("busy"))!;
+  const quiet = lines.find((l) => l.includes("quiet"))!;
+  assert.match(busy, /⚙ bg1 bg2 \+3/);
+  assert.doesNotMatch(quiet, /⚙/);
+  // Negative control: without any tasks the column does not exist.
+  assert.doesNotMatch(draw(snap([row()])).join("\n"), /⚙/);
+});

@@ -1,9 +1,11 @@
 // Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: description, promptSnippet and the delegation, ownership, handoff and unresolved-work guidance ported from list_agents; the guidance is trimmed to the tools in this slice, herdsman's health and generation rules are dropped, and the listing shows AgentStatus rows (with usage) and definitions only.
 
 import { Type } from "typebox";
+import type { BackgroundTaskSummary } from "../ports/records.ts";
 import type { AgentListing } from "../ports/services.ts";
 import type { ToolDef, ToolResult } from "../ports/tool.ts";
 import { fromOutcome } from "../presentation/format.ts";
+import { formatTaskIds } from "../presentation/background-tasks.ts";
 import { usageClause } from "../presentation/usage.ts";
 
 const DELEGATION_GUIDANCE =
@@ -64,6 +66,13 @@ export const listAgents: ToolDef<typeof listParameters> = {
   },
 };
 
+/** `, 2 background tasks running (bg3, bg4)`: what the agent last reported; "" when none. */
+function tasksClause(agent: { backgroundTasks?: BackgroundTaskSummary }): string {
+  const tasks = agent.backgroundTasks;
+  if (!tasks) return "";
+  return `, ${tasks.count} background task${tasks.count === 1 ? "" : "s"} running (${formatTaskIds(tasks)})`;
+}
+
 // The outcome rule (completed, failed, interrupted, exited) applies only when a result surfaces an
 // outcome. AgentStatus has no outcome field, so nothing is rendered here.
 function formatListing(r: AgentListing): ToolResult {
@@ -79,7 +88,7 @@ function formatListing(r: AgentListing): ToolResult {
     lines.push(`Agents you own (${r.agents.length}):`);
     for (const a of r.agents)
       lines.push(
-        `- ${a.label}: definition ${a.definition}, lifecycle ${a.lifecycle}, liveness ${a.liveness}, activity ${a.activity}, terminal ${a.terminalId ?? "none"}${usageClause(a)}.`,
+        `- ${a.label}: definition ${a.definition}, lifecycle ${a.lifecycle}, liveness ${a.liveness}, activity ${a.activity}, terminal ${a.terminalId ?? "none"}${usageClause(a)}${tasksClause(a)}.`,
       );
   }
   if (hidden > 0)
@@ -111,6 +120,7 @@ function formatListing(r: AgentListing): ToolResult {
         terminalId: a.terminalId,
         ...(a.usage !== undefined ? { usage: a.usage } : {}),
         ...(a.treeUsage !== undefined ? { treeUsage: a.treeUsage } : {}),
+        ...(a.backgroundTasks !== undefined ? { backgroundTasks: a.backgroundTasks } : {}),
       })),
       definitions: r.definitions.map((d) => d.name),
       hiddenFinished: hidden,

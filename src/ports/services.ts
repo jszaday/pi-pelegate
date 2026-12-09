@@ -12,7 +12,7 @@
 
 import type { DefinitionSummary } from "./definitions.ts";
 import type { HcInterruptResult, HcStatusState, TerminalId } from "./hc.ts";
-import type { AgentLifecycle, Attachment, UsageTotals } from "./records.ts";
+import type { AgentLifecycle, Attachment, BackgroundTaskSummary, UsageTotals } from "./records.ts";
 import type { EvidencePage, EvidencePageRequest, TranscriptEntry } from "./store.ts";
 import type { Unsubscribe } from "./runtime.ts";
 
@@ -108,12 +108,26 @@ export interface DelegateResult {
   warnings: string[];
 }
 
+/**
+ * One stopped agent that last reported background tasks: `exitedOnItsOwn` is true when its process
+ * ended after the graceful signal, so pi-bg ran its TERM-then-KILL shutdown; false when it had to
+ * be killed, so the tasks may have been killed without their grace.
+ */
+export interface StoppedTasks {
+  label: string;
+  count: number;
+  ids: string[];
+  exitedOnItsOwn: boolean;
+}
+
 export interface StopResult {
   label: string;
   /** Labels stopped, the target first, then descendants. */
   stopped: string[];
   /** Terminals removed from hc. */
   removed: TerminalId[];
+  /** Agents that held running background tasks, and how their shutdown went. Empty when none did. */
+  tasks: StoppedTasks[];
   /** Kept so resume_agent can continue it. */
   sessionFile?: string;
   warnings: string[];
@@ -213,6 +227,8 @@ export interface AgentStatus {
    * none of them published usage.
    */
   treeUsage?: UsageTotals;
+  /** Background tasks the agent last reported running in its process; absent means none. */
+  backgroundTasks?: BackgroundTaskSummary;
 }
 
 /**
@@ -253,6 +269,8 @@ export interface AgentViewRow {
   contextPercent?: number;
   /** The row's tree usage (`AgentStatus.treeUsage`). */
   usage?: UsageTotals;
+  /** The agent's own running background tasks (`AgentStatus.backgroundTasks`). */
+  backgroundTasks?: BackgroundTaskSummary;
   stale?: boolean;
   inactiveMs?: number;
   interruptRecovery?: InterruptRecovery;

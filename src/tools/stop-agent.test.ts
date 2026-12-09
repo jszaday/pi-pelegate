@@ -12,6 +12,7 @@ const stopped = {
   label: "reviewer",
   stopped: ["reviewer", "child-a"],
   removed: ["t-1", "t-2"],
+  tasks: [],
   sessionFile: "/home/test/.pi/agent/sessions/reviewer.jsonl",
   warnings: ["could not remove t-3"],
 };
@@ -52,7 +53,7 @@ test("stop_agent: without a kept session file, says resume_agent cannot continue
   const h = makeToolContext();
   h.stubs.delegation.setResult("stop", {
     ok: true,
-    value: { label: "reviewer", stopped: ["reviewer"], removed: [], warnings: [] },
+    value: { label: "reviewer", stopped: ["reviewer"], removed: [], tasks: [], warnings: [] },
   });
   const run = await registerOne(stopAgent, { ctx: h.ctx }).run({ agent: "reviewer" });
   assert.match(
@@ -112,4 +113,33 @@ test("stop_agent: a valid agent label passes the check", async () => {
   const t = registerOne(stopAgent, { ctx: h.ctx });
   assert.equal((await t.run({ agent: "review-auth_2" })).isError, false);
   assert.equal((await t.run({ agent: "a".repeat(33) })).isError, true);
+});
+
+test("stop_agent: reports background tasks and how their shutdown went; none, no line", async () => {
+  const h = makeToolContext();
+  h.stubs.delegation.setResult("stop", {
+    ok: true,
+    value: {
+      ...stopped,
+      tasks: [
+        { label: "reviewer", count: 10, ids: ["bg1", "bg2"], exitedOnItsOwn: true },
+        { label: "child-a", count: 1, ids: ["bg7"], exitedOnItsOwn: false },
+      ],
+    },
+  });
+  const run = await registerOne(stopAgent, { ctx: h.ctx }).run({ agent: "reviewer" });
+  assert.match(
+    run.text,
+    /reviewer held 10 background tasks \(bg1, bg2 \(\+8 more\)\): its process exited on SIGTERM, so pi-bg stopped them with its TERM grace\./,
+  );
+  assert.match(
+    run.text,
+    /child-a held 1 background task \(bg7\): its process had to be killed, so they may have been killed without their grace\./,
+  );
+  assert.equal((run.details as { tasks: unknown[] }).tasks.length, 2);
+  h.stubs.delegation.setResult("stop", { ok: true, value: stopped });
+  assert.doesNotMatch(
+    (await registerOne(stopAgent, { ctx: h.ctx }).run({ agent: "reviewer" })).text,
+    /background task/,
+  );
 });

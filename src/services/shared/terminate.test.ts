@@ -164,3 +164,127 @@ test("terminate: an aborted signal stops the sequence with status aborted", asyn
   assert.equal(w.hc.peek(term.address)?.state, "live");
   void makeHcError;
 });
+
+// -- draining: SIGTERM to the program, wait for it to exit, then (only if needed) kill ----------
+
+/** A signalProcess fake that records calls and, on SIGTERM, ends the terminal `afterMs` later. */
+function drainDeps(w: ServiceWorld, terminalOf: string, afterMs: number | undefined) {
+  const sent: Array<{ pid: number; signal: string }> = [];
+  const deps: TerminateDeps = {
+    ...depsOf(w),
+    signalProcess(pid, signal) {
+      sent.push({ pid, signal });
+      if (afterMs !== undefined) w.clock.setTimeout(() => w.hc.exit(terminalOf), afterMs);
+    },
+  };
+  return { deps, sent };
+}
+
+async function runWith(
+  w: ServiceWorld,
+  deps: TerminateDeps,
+  request: Parameters<typeof terminate>[1],
+) {
+  let done = false;
+  const p = terminate(deps, request).finally(() => (done = true));
+  while (!done) await w.clock.advanceAsync(500);
+  return p;
+}
+
+test("terminate: with drainMs the program is sent SIGTERM and exits on its own, so it is never killed", async (t) => {
+  const w = serviceWorld();
+  t.after(w.cleanup);
+  const term = await launch(w, "stuck");
+  const { deps, sent } = drainDeps(w, term.address, 4000);
+  const r = await runWith(w, deps, { terminal: term.address, runId: RUN, drainMs: 10000 });
+  assert.deepEqual(r, { status: "removed", killed: false, warnings: [], drained: true });
+  assert.deepEqual(sent, [{ pid: term.pid, signal: "SIGTERM" }]);
+  assert.equal(methods(w).includes("terminal.kill"), false);
+  assert.equal(methods(w).at(-1), "terminal.rm");
+});
+
+test("terminate: negative control, without drainMs the same program is killed and nothing is signalled", async (t) => {
+  const w = serviceWorld();
+  t.after(w.cleanup);
+  const term = await launch(w, "stuck");
+  const { deps, sent } = drainDeps(w, term.address, 4000);
+  const r = await runWith(w, deps, { terminal: term.address, runId: RUN });
+  assert.equal(r.killed, true);
+  assert.equal(r.drained, undefined);
+  assert.deepEqual(sent, []);
+});
+
+test("terminate: a program that outlasts drainMs is killed afterwards, with a warning naming the setting", async (t) => {
+  const w = serviceWorld();
+  t.after(w.cleanup);
+  const term = await launch(w, "stuck");
+  const { deps, sent } = drainDeps(w, term.address, undefined);
+  const r = await runWith(w, deps, { terminal: term.address, runId: RUN, drainMs: 3000 });
+  assert.equal(r.status, "removed");
+  assert.equal(r.killed, true);
+  assert.equal(r.drained, false);
+  assert.equal(sent.length, 1);
+  assert.match(r.warnings.join("\n"), /still live 3000 ms after SIGTERM[\s\S]*stopTasksGraceMs/);
+});
+
+test("terminate: failure classes of draining fall back to kill with cause and action", async (t) => {
+  const w = serviceWorld();
+  t.after(w.cleanup);
+  // No signalling available.
+  const a = await launch(w, "stuck");
+  const noSignal = await runWith(w, depsOf(w), { terminal: a.address, runId: RUN, drainMs: 3000 });
+  assert.equal(noSignal.killed, true);
+  assert.equal(noSignal.drained, false);
+  assert.match(noSignal.warnings[0]!, /no way to signal a process[\s\S]*bg_kill/);
+  // The signal call throws (EPERM).
+  const b = await launch(w, "stuck", "22222222-2222-4222-8222-222222222222");
+  const throwing: TerminateDeps = {
+    ...depsOf(w),
+    signalProcess() {
+      throw new Error("EPERM");
+    },
+  };
+  const eperm = await runWith(w, throwing, {
+    terminal: b.address,
+    runId: "22222222-2222-4222-8222-222222222222",
+    drainMs: 3000,
+  });
+  assert.equal(eperm.killed, true);
+  assert.equal(eperm.drained, false);
+  assert.match(eperm.warnings.join("\n"), /Could not send SIGTERM[\s\S]*EPERM/);
+  // hc reports no pid.
+  const c = await launch(w, "stuck", "33333333-3333-4333-8333-333333333333");
+  const { deps, sent } = drainDeps(w, c.address, 1000);
+  const real = w.hc.get.bind(w.hc);
+  w.hc.get = async (id, signal) => {
+    const got = await real(id, signal);
+    return got && id === c.address ? { ...got, pid: null } : got;
+  };
+  const noPid = await runWith(w, deps, {
+    terminal: c.address,
+    runId: "33333333-3333-4333-8333-333333333333",
+    drainMs: 3000,
+  });
+  assert.deepEqual(sent, []);
+  assert.match(noPid.warnings[0]!, /reported no pid/);
+});
+
+test("terminate: a terminal on another machine is never signalled by pid", async (t) => {
+  const w = serviceWorld();
+  t.after(w.cleanup);
+  const term = await launch(w, "stuck");
+  const { deps, sent } = drainDeps(w, term.address, 1000);
+  const real = w.hc.get.bind(w.hc);
+  // hc addresses remote terminals as machine/tN; only the address matters to the guard.
+  const remote = `box/${term.address}`;
+  w.hc.get = async (_id, signal) => ({ ...(await real(term.address, signal))!, address: remote });
+  w.hc.kill = async () => (await real(term.address))!;
+  const r = await runWith(w, deps, {
+    terminal: remote,
+    runId: RUN,
+    drainMs: 3000,
+    interrupt: false,
+  });
+  assert.deepEqual(sent, []);
+  assert.match(r.warnings[0]!, /another machine/);
+});

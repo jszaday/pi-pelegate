@@ -132,6 +132,12 @@ export interface ResultRecord extends RecordEnvelope {
   completedAt: number;
 }
 
+/** The running-task summary a child publishes in its state: how many, and the first few ids. */
+export interface BackgroundTaskSummary {
+  count: number;
+  ids: string[];
+}
+
 /** One background task named in a result: enough for the owner to recognise it. */
 export interface RunningTaskNote {
   id: string;
@@ -237,6 +243,11 @@ export interface AgentState {
   contextPercent?: number;
   /** The child's own cumulative usage; absent from children that predate it. */
   usage?: UsageTotals;
+  /**
+   * Background tasks (pi-bg) the child last saw running in its process; absent means none or no
+   * pi-bg. `ids` is bounded (`BACKGROUND_TASK_IDS_MAX`), `count` is the full number.
+   */
+  backgroundTasks?: BackgroundTaskSummary;
   pendingInterrupt?: {
     recordId: string;
     requestId: string;
