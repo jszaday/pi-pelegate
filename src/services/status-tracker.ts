@@ -144,6 +144,8 @@ export class StatusTrackerService implements StatusTracker {
   #goneRuns = new Set<string>();
   /** An authoritative terminal list has arrived since start. */
   #listed = false;
+  /** The last list was a subscribe snapshot, which may omit terminals; the relist replaces it. */
+  #partial = false;
   #unavailable = false;
   #stale = false;
   #coreId: string | undefined;
@@ -190,6 +192,7 @@ export class StatusTrackerService implements StatusTracker {
     this.#own = undefined;
     this.#goneRuns.clear();
     this.#listed = false;
+    this.#partial = false;
     this.#unavailable = false;
     // Nothing learned in an earlier run carries over: a stale core id would let a settle through.
     this.#coreId = undefined;
@@ -325,14 +328,13 @@ export class StatusTrackerService implements StatusTracker {
         this.#termSeq.clear();
         this.#setTerms(item.terminals);
         this.#listed = true;
+        this.#partial = true;
         this.#unavailable = false;
         this.#load();
         this.#project();
         // The subscribe snapshot may omit finished terminals, and `missed` means events were
         // lost: ask for the authoritative list (all: true) and re-check the core after a reconnect.
         void this.#guarded(() => this.#relist(this.#guard?.signal));
-        // TODO(#42) P3: until the relist lands, an agent missing from a partial
-        // snapshot shows as removed; nothing destructive follows, because settling waits for #relist.
         return;
       case "disconnected":
         this.#markUnavailable(item.error);
@@ -516,6 +518,7 @@ export class StatusTrackerService implements StatusTracker {
       this.#setTerms(listed.terminals);
       for (const t of listed.terminals) this.#goneRuns.delete(t.labels[LABEL_RUN] ?? "");
       this.#listed = true;
+      this.#partial = false;
       this.#unavailable = false;
       this.#stale = false;
       this.#refreshedAt = this.#d.clock.now();
@@ -730,6 +733,8 @@ export class StatusTrackerService implements StatusTracker {
     }
     if (this.#goneRuns.has(state.runId))
       return { liveness: "removed", activity: "unknown", ...recorded };
+    // Absent from a partial snapshot: not proof of removal until the relist lands.
+    if (this.#partial) return { liveness: "unknown", activity: "unknown", ...recorded };
     // Absent from an authoritative list. A launch still inside its startup window has no terminal
     // yet; anything else has none left.
     return this.#launching(state)
