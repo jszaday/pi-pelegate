@@ -39,6 +39,7 @@
     "hc:schema": "node scripts/refresh-hc-schema.ts",
     "check": "node scripts/check.mjs",
     "smoke": "node scripts/smoke.ts",
+    "smoke:pi-bg": "node scripts/smoke-pi-bg.ts",
     "validate": "npm run format:check && npm run typecheck && npm run lint -- --deny-warnings && npm run check && npm run test"
   },
   "devDependencies": {
