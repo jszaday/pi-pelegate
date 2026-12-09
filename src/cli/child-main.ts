@@ -83,8 +83,12 @@ function queuesOf(ctx: ChildContext, warn?: (m: string) => void): ClaudeQueues {
 export interface ChildRewake {
   ctx: ChildContext;
   timeoutMs: number;
-  /** The single-instance guard of this session's rewake watch; undefined means another holds it. */
-  claimGuard(): (() => void) | undefined;
+  /**
+   * The single-instance guard of this child's rewake watch, keyed on its mailbox (not the session
+   * id, which changes after `/clear` and would let two watches read one queue); undefined means
+   * another holds it.
+   */
+  claimGuard(key: string): (() => void) | undefined;
   /** stderr: the wake text, and the one-line failures. */
   err(text: string): void;
   /** Overrides how long the first wake waits for the tool list (tests); the defaults above otherwise. */
@@ -93,8 +97,8 @@ export interface ChildRewake {
 
 /** `hook rewake` in a child: exit 2 with the queued text on stderr, else 0. */
 export async function childRewake(o: ChildRewake): Promise<number> {
-  const release = o.claimGuard();
-  if (release === undefined) return EXIT_OK; // another watch is armed for this session
+  const release = o.claimGuard(childIdentityOf(o.ctx).child.mailbox);
+  if (release === undefined) return EXIT_OK; // another watch is armed for this child
   try {
     const queues = queuesOf(o.ctx);
     const marker = toolsListedMarker(childIdentityOf(o.ctx).child.mailbox);
@@ -117,6 +121,45 @@ export async function childRewake(o: ChildRewake): Promise<number> {
   } finally {
     release();
   }
+}
+
+/** The slice of an event emitter the shutdown wiring needs (`process` and `process.stdout` fit). */
+export interface Emitter {
+  on(event: string, listener: (...args: any[]) => void): unknown; // eslint-disable-line @typescript-eslint/no-explicit-any
+}
+
+/**
+ * Shuts a child's MCP process down cleanly: SIGTERM and SIGINT, and an async error on stdout (EPIPE
+ * when Claude Code closed the pipe), run `close` (runtime stop, session dispose) once and then exit.
+ * A stdout error says its cause and action on stderr first.
+ */
+export function watchChildShutdown(o: {
+  signals: Emitter;
+  stdout: Emitter;
+  close(): Promise<void>;
+  log(text: string): void;
+  exit(code: number): void;
+}): void {
+  let closing = false;
+  const shutdown = (code: number) => {
+    if (closing) return;
+    closing = true;
+    void o
+      .close()
+      .catch((error: unknown) =>
+        o.log(
+          `pelegate mcp: shutdown failed: ${error instanceof Error ? error.message : String(error)}. Action: none needed unless the owner reports this agent stuck; then stop and restart it.`,
+        ),
+      )
+      .finally(() => o.exit(code));
+  };
+  for (const signal of ["SIGTERM", "SIGINT"]) o.signals.on(signal, () => shutdown(EXIT_OK));
+  o.stdout.on("error", (error: unknown) => {
+    o.log(
+      `pelegate mcp: cannot write to stdout (${error instanceof Error ? error.message : String(error)}). Action: Claude Code closed the connection; restart the MCP server from the client.`,
+    );
+    shutdown(EXIT_OK);
+  });
 }
 
 export interface ChildStop {
@@ -228,6 +271,7 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
     child: rt,
   });
   const abort = new AbortController();
+  let closed: Promise<void> | undefined;
   const started = rt
     .start(abort.signal)
     .then((startup) => {
@@ -250,11 +294,14 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
     markToolsListed() {
       writeFileSync(marker, "", { mode: 0o600 }); // pelegate-protocol: owner-only file mode
     },
-    async close() {
-      abort.abort();
-      await started;
-      await rt.stop();
-      session.dispose();
+    close() {
+      closed ??= (async () => {
+        abort.abort();
+        await started;
+        await rt.stop();
+        session.dispose();
+      })();
+      return closed; // once: a signal and the end of input can both ask
     },
   };
 }

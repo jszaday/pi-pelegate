@@ -15,7 +15,13 @@ import type { Env } from "../ports/runtime.ts";
 import { serializeSettings } from "../settings/resolve.ts";
 import { agentLabels } from "../services/shared/hc-labels.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
-import { childRewake, childStop, openChildMcp, type ChildContext } from "./child-main.ts";
+import {
+  childRewake,
+  childStop,
+  openChildMcp,
+  watchChildShutdown,
+  type ChildContext,
+} from "./child-main.ts";
 import { parseHookInput } from "./hook.ts";
 import { createMcpServer, serveLines } from "./mcp.ts";
 
@@ -457,4 +463,48 @@ test("hook rewake wakes anyway when the tools are never listed, and a stale mark
   await f.w.clock.advanceAsync(12_000);
   assert.equal(await done, 2);
   assert.equal(out.length, 1);
+});
+
+test("SIGTERM and a stdout error close the child once and exit, with cause and action for the error", async () => {
+  const { EventEmitter } = await import("node:events");
+  const run = async (
+    trigger: (
+      signals: InstanceType<typeof EventEmitter>,
+      out: InstanceType<typeof EventEmitter>,
+    ) => void,
+  ) => {
+    const signals = new EventEmitter();
+    const stdout = new EventEmitter();
+    const log: string[] = [];
+    const exits: number[] = [];
+    let closes = 0;
+    watchChildShutdown({
+      signals,
+      stdout,
+      close: async () => void closes++,
+      log: (text) => log.push(text),
+      exit: (code) => exits.push(code),
+    });
+    trigger(signals, stdout);
+    trigger(signals, stdout);
+    await new Promise((resolve) => setImmediate(resolve));
+    return { log, exits, closes };
+  };
+  const term = await run((signals) => signals.emit("SIGTERM"));
+  assert.deepEqual([term.closes, term.exits, term.log], [1, [0], []]);
+  const epipe = await run((_, out) => out.emit("error", new Error("write EPIPE")));
+  assert.deepEqual([epipe.closes, epipe.exits], [1, [0]]);
+  assert.match(epipe.log[0]!, /write EPIPE.*Action:/);
+});
+
+test("the rewake guard is keyed on the mailbox, not the session id", async (t) => {
+  const f = await fixture(t, { request: false });
+  const keys: string[] = [];
+  await childRewake({
+    ctx: { ...f.ctx, sessionId: "33333333-3333-4333-8333-333333333333" },
+    timeoutMs: 1000,
+    claimGuard: (key) => (keys.push(key), undefined),
+    err: () => {},
+  });
+  assert.deepEqual(keys, [f.mailbox]);
 });
