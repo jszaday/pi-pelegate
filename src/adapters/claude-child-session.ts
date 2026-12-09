@@ -6,6 +6,10 @@
 // - `sendUserMessage` queues the text with its InjectMode and returns once it is durable. Claude
 //   Code receives it when `hook rewake` prints it, or, when the turn is about to end, as the Stop
 //   hook's block decision (`hook stop`); the mode does not change how.
+// - After `abort()` a `prompt` injection (the owner's continuation) throws with cause and action
+//   instead of queueing: nothing can wake the idle Claude Code, so the runtime exhausts its
+//   retries and finishes the request as `interrupted`, which tells the owner within seconds. A real
+//   settle clears the state. A steer still queues.
 // - `isIdle` is true from construction (a fresh Claude Code session waits for input) until the
 //   first injection, false from every injection until the next settle event. Claude Code reports
 //   no other state, so a text that reaches a session that is mid-turn leaves it non-idle.
@@ -57,6 +61,7 @@ export class ClaudeChildSession implements ChildSession {
   readonly #seen = new Set<string>();
   readonly #attempts = new Map<string, number>();
   #idle = true;
+  #interrupted = false;
   #timer: TimerHandle | undefined;
 
   constructor(options: ClaudeChildSessionOptions) {
@@ -88,6 +93,7 @@ export class ClaudeChildSession implements ChildSession {
             ...(value.finalText !== undefined ? { finalText: value.finalText } : {}),
           };
           this.#idle = true;
+          this.#interrupted = false;
           let threw = false;
           for (const listener of this.#listeners) {
             try {
@@ -133,21 +139,28 @@ export class ClaudeChildSession implements ChildSession {
   }
 
   sendUserMessage(text: string, mode: InjectMode): void {
+    if (this.#interrupted && mode === "prompt")
+      throw new Error(
+        "The interrupted Claude Code child is idle at its prompt and nothing can wake it: no hook is armed after an interrupt, and pelegate does not type into terminals. The owner's continuation text was not delivered. Action: send the text again as a new request, or run `hc attach` on the agent's terminal and type it.",
+      );
     this.#o.queues.injections.append({ text, mode, at: this.#o.clock.now() });
     this.#idle = false;
   }
 
   /**
    * The owner interrupted a turn. Claude Code's Stop hook does not run on an interrupt, so no settle
-   * will come from it: report the aborted settle here, which lets the runtime send its continuation
-   * text. If the interrupt did not land and the turn ends normally, its Stop settle arrives later
-   * and is handled as any other (the request is then finished with that turn's text).
+   * will come from it: report the aborted settle here, which makes the runtime send its
+   * continuation text. That text cannot be delivered (see `sendUserMessage`), so the runtime
+   * gives up on it after its retries and finishes the request as `interrupted`, which tells the
+   * owner. If the interrupt did not land and the turn ends normally, its Stop settle arrives later
+   * and is handled as any other.
    *
-   * TODO(claude-child-abort): P2. No `hook rewake` is armed after an interrupt, so the continuation
-   * text this settle makes the runtime queue is not delivered until something wakes Claude.
+   * TODO(claude-child-abort): P2. After an interrupt no `hook rewake` is armed and typing into the
+   * terminal is not allowed (FM-10), so the owner's continuation text is not delivered.
    */
   abort(): void {
     this.#idle = true;
+    this.#interrupted = true;
     const info: SettledInfo = { aborted: true };
     for (const listener of this.#listeners) {
       try {

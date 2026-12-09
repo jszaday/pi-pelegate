@@ -2,14 +2,62 @@
 // child"), as functions over injected queue handles so they test without Claude Code. No I/O of
 // their own: the composition root passes the queues, the clock and the output sinks.
 
-import type { InjectionRecord, SettledEvent } from "../adapters/claude-queue.ts";
+import type { ClaimedEntry, InjectionRecord, SettledEvent } from "../adapters/claude-queue.ts";
 import type { Clock } from "../ports/runtime.ts";
 import type { HookInput } from "./hook.ts";
 
 /** The read side of the injection queue, as `hook rewake` uses it. */
 export interface WakeSource {
   list(): { name: string; value: InjectionRecord }[];
-  remove(name: string): void;
+  /** Takes an entry exclusively; undefined when another reader (the other Stop hook) has it. */
+  claim(name: string): ClaimedEntry | undefined;
+  release(entry: ClaimedEntry, outcome: "delivered" | "restore"): void;
+}
+
+/**
+ * Claims every queued entry, prints their texts joined by a blank line, then deletes them. Of two
+ * readers racing for an entry one claims it, so a text is printed once; a failed print restores the
+ * claims (at-least-once for a print failure) and rethrows. A claim that cannot be deleted after a
+ * successful print is reported through `err`. Returns whether anything was printed.
+ */
+function deliverQueued(
+  source: WakeSource,
+  print: (text: string) => void,
+  err: (text: string) => void,
+  entries: { name: string; value: InjectionRecord }[],
+  scope: "hook rewake" | "hook stop",
+  format: (text: string) => string = (t) => t,
+): boolean {
+  const taken: { claim: ClaimedEntry; text: string }[] = [];
+  for (const { name, value } of entries) {
+    const claim = source.claim(name);
+    if (claim !== undefined) taken.push({ claim, text: value.text });
+  }
+  if (taken.length === 0) return false;
+  try {
+    print(format(taken.map((e) => e.text).join("\n\n")));
+  } catch (error) {
+    for (const { claim } of taken) {
+      try {
+        source.release(claim, "restore");
+      } catch (restoreError) {
+        err(
+          `pelegate ${scope}: could not put back the undelivered message ${claim.name}: ${restoreError instanceof Error ? restoreError.message : String(restoreError)} Action: ask the owner to steer or re-ask; the text is in ${claim.claimed}.`,
+        );
+      }
+    }
+    throw error;
+  }
+  for (const { claim } of taken) {
+    try {
+      source.release(claim, "delivered");
+    } catch (error) {
+      err(
+        `pelegate ${scope}: could not remove the delivered message ${claim.name}: ${error instanceof Error ? error.message : String(error)} Action: none needed unless it appears again; then ignore the repeat.`,
+      );
+    }
+  }
+  return true;
 }
 
 /** The write side of the settled queue, as `hook stop` uses it. */
@@ -38,19 +86,8 @@ export async function waitForInjection(o: WaitForInjection): Promise<"delivered"
   const deadline = o.clock.now() + o.timeoutMs;
   for (;;) {
     const entries = o.source.list();
-    if (entries.length > 0) {
-      o.print(entries.map((e) => e.value.text).join("\n\n"));
-      for (const { name } of entries) {
-        try {
-          o.source.remove(name);
-        } catch (error) {
-          o.print(
-            `pelegate hook: could not remove the delivered message ${name}: ${error instanceof Error ? error.message : String(error)} Action: none needed unless it appears again; then ignore the repeat.`,
-          );
-        }
-      }
+    if (entries.length > 0 && deliverQueued(o.source, o.print, o.print, entries, "hook rewake"))
       return "delivered";
-    }
     const left = deadline - o.clock.now();
     if (left <= 0) return "timeout";
     await o.clock.sleep(Math.min(o.pollMs, left));
@@ -98,6 +135,14 @@ export function capText(text: string, maxBytes: number): string {
   return `${new TextDecoder().decode(bytes.subarray(0, end))}${notice}`;
 }
 
+/**
+ * Most consecutive Stop blocks this hook issues. Claude Code applies an 8-consecutive-continuation
+ * cap (hooks reference: "after stop hooks have continued the turn eight times in a row, Claude Code
+ * overrides the next block and ends the turn"; the count resets when Claude calls a tool), and a
+ * text printed into an overridden block would be removed yet ignored. Seven leaves one spare.
+ */
+export const STOP_BLOCK_LIMIT = 7; // pelegate-protocol: Claude Code's Stop continuation cap is 8
+
 export interface DecideStop {
   source: WakeSource;
   /** Writes the Stop decision JSON to stdout; must throw if it could not. */
@@ -112,28 +157,16 @@ export interface DecideStop {
  * `hook rewake`, after the result was already sent. The queued texts leave as Claude Code's Stop
  * block decision (`{"decision":"block","reason":<text>}` on stdout, exit 0), Claude continues with
  * them as its next instruction, and no settle is recorded: the turn did not end, the continued one
- * will. The text is printed before any entry is removed (at-least-once, as in `waitForInjection`).
- * Returns whether it blocked. Claude Code ends the turn itself after eight blocks in a row.
+ * will. Entries are claimed exclusively and printed before they are deleted, so the parallel
+ * `hook rewake` cannot deliver the same text. Returns whether it blocked. The caller bounds
+ * consecutive blocks (`STOP_BLOCK_LIMIT`), because Claude Code overrides the ninth.
  */
 export function blockStopOnInjections(o: DecideStop): boolean {
   const entries = o.source.list();
   if (entries.length === 0) return false;
-  o.out(
-    JSON.stringify({
-      decision: "block",
-      reason: entries.map((e) => e.value.text).join("\n\n"),
-    }),
+  return deliverQueued(o.source, o.out, o.err, entries, "hook stop", (text) =>
+    JSON.stringify({ decision: "block", reason: text }),
   );
-  for (const { name } of entries) {
-    try {
-      o.source.remove(name);
-    } catch (error) {
-      o.err(
-        `pelegate hook stop: could not remove the delivered message ${name}: ${error instanceof Error ? error.message : String(error)} Action: none needed unless it appears again; then ignore the repeat.`,
-      );
-    }
-  }
-  return true;
 }
 
 export interface RecordSettle {

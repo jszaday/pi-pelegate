@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -15,6 +15,7 @@ import type { Env } from "../ports/runtime.ts";
 import { serializeSettings } from "../settings/resolve.ts";
 import { agentLabels } from "../services/shared/hc-labels.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
+import { STOP_BLOCK_LIMIT } from "./child-hook.ts";
 import {
   childRewake,
   childStop,
@@ -180,19 +181,21 @@ test("hook rewake in child mode prints the queued text, then removes it, and exi
   const f = await fixture(t);
   const child = f.open();
   await child.started;
-  const seen: { text: string; queued: number }[] = [];
+  const dir = f.queues.injections.directory;
+  const seen: { text: string; held: number }[] = [];
   const code = await childRewake({
     ctx: f.ctx,
     timeoutMs: 5000,
     claimGuard: () => () => {},
     toolsWait: NO_TOOLS_WAIT,
-    err: (text) => seen.push({ text, queued: f.queues.injections.list().length }),
+    err: (text) =>
+      seen.push({ text, held: readdirSync(dir).filter((n) => n.includes(".claimed-")).length }),
   });
   assert.equal(code, 2);
   assert.equal(seen.length, 1);
   assert.match(seen[0]!.text, /do the thing/);
-  assert.equal(seen[0]!.queued, 1, "the entry still exists at print time");
-  assert.equal(f.queues.injections.list().length, 0, "and is removed after the print");
+  assert.equal(seen[0]!.held, 1, "the entry is claimed, not yet deleted, at print time");
+  assert.equal(readdirSync(dir).length, 0, "and is deleted after the print");
 });
 
 test("hook rewake in child mode exits 0 on timeout and prints nothing", async (t) => {
@@ -305,7 +308,7 @@ test("a steer arriving as the child stops continues the turn, and the next stop 
   assert.equal(result.kind === "result" && result.text, "done with test");
 });
 
-test("an interrupt record settles the interrupted turn and queues the continuation", async (t) => {
+test("an interrupted child finishes as interrupted and nothing is queued for its idle prompt", async (t) => {
   const f = await fixture(t);
   const child = f.open();
   await child.started;
@@ -317,13 +320,75 @@ test("an interrupt record settles the interrupted turn and queues the continuati
     text: "do this instead",
   });
   child.runtime.poll();
-  await f.w.clock.advanceAsync(300);
+  await f.w.clock.advanceAsync(10_000);
   await child.runtime.whenIdle();
-  const queued = f.queues.injections.list();
-  assert.equal(queued.length, 1, "the continuation is queued without any Stop hook");
-  assert.equal(queued[0]!.value.mode, "prompt");
-  assert.match(queued[0]!.value.text, /do this instead/);
-  assert.equal(f.store.list(f.mailbox, ["result"]).length, 0, "an interrupt is not a result");
+  assert.equal(f.queues.injections.list().length, 0, "no hook can wake the idle prompt");
+  const result = f.store.list(f.mailbox, ["result"])[0]!.record;
+  assert.equal(result.kind === "result" && result.outcome, "interrupted", "the owner is told");
+});
+
+test("the stop and rewake hooks deliver a queued text once between them", async (t) => {
+  const f = await fixture(t, { request: false });
+  f.queues.injections.append({ text: "only once", mode: "steer", at: 1 });
+  const printed: string[] = [];
+  const stopOut: string[] = [];
+  childStop({ ctx: f.ctx, input: stopPayload(), err: () => {}, out: (x) => stopOut.push(x) });
+  assert.equal(stopOut.length, 1);
+  // The rewake hook finds the queue empty (a stale listing would lose its claim): no second print.
+  const done = childRewake({
+    ctx: f.ctx,
+    timeoutMs: 600,
+    claimGuard: () => () => {},
+    toolsWait: NO_TOOLS_WAIT,
+    err: (x) => printed.push(x),
+  });
+  await f.w.clock.advanceAsync(700);
+  assert.equal(await done, 0);
+  assert.deepEqual(printed, [], "no second delivery and no ENOENT report");
+});
+
+test("a claimed entry cannot be claimed again until it is restored", async (t) => {
+  const f = await fixture(t, { request: false });
+  f.queues.injections.append({ text: "x", mode: "steer", at: 1 });
+  const name = f.queues.injections.list()[0]!.name;
+  const first = f.queues.injections.claim(name);
+  assert.ok(first);
+  assert.equal(f.queues.injections.claim(name), undefined, "the second reader loses");
+  f.queues.injections.release(first, "restore");
+  assert.ok(f.queues.injections.claim(name), "a restored entry can be claimed again");
+});
+
+test("hook stop keeps the queue and blocks nothing when stdout is closed (EPIPE)", async (t) => {
+  const f = await fixture(t, { request: false });
+  f.queues.injections.append({ text: "keep", mode: "steer", at: 1 });
+  assert.throws(() =>
+    childStop({
+      ctx: f.ctx,
+      input: stopPayload(),
+      err: () => {},
+      out: () => {
+        throw Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+      },
+    }),
+  );
+  assert.equal(f.queues.injections.list().length, 1, "restored for the next reader");
+});
+
+test("after the Claude Code block cap hook stop settles and leaves the queue", async (t) => {
+  const f = await fixture(t, { request: false });
+  const out: string[] = [];
+  const stop = (extra: Record<string, unknown>) => {
+    f.queues.injections.append({ text: "more", mode: "steer", at: 1 });
+    childStop({ ctx: f.ctx, input: stopPayload(extra), err: () => {}, out: (x) => out.push(x) });
+  };
+  stop({}); // a fresh stop blocks once
+  for (let i = 1; i < STOP_BLOCK_LIMIT; i++) stop({ stop_hook_active: true });
+  assert.equal(out.length, STOP_BLOCK_LIMIT, "blocked up to the limit");
+  assert.equal(f.queues.settled.list().length, 0);
+  stop({ stop_hook_active: true }); // one more would be overridden by Claude Code
+  assert.equal(out.length, STOP_BLOCK_LIMIT, "no further block");
+  assert.equal(f.queues.settled.list().length, 1, "the turn is recorded as finished");
+  assert.equal(f.queues.injections.list().length, 1, "the text waits for the next wake");
 });
 
 test("hook stop prints nothing and settles when no injection is queued", async (t) => {
