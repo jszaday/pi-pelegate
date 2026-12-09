@@ -76,10 +76,13 @@ export function runningTasksNotice(
   const footer =
     "They may change the outcome. Check with inspect_agent or resume_agent (using the result ref) before relying on this result.";
   let used = encoder.encode(`${header}\n${footer}`).length;
+  const moreBytes = encoder.encode(`\n- ... and ${total} more`).length;
   const shown: RunningTaskNote[] = [];
-  for (const note of notes) {
+  for (const [i, note] of notes.entries()) {
     const size = encoder.encode(`\n${taskLines([note], undefined)[0]}`).length;
-    if (used + size > maxBytes) break;
+    // Room for the "and N more" line is kept unless this is the last task and nothing was omitted.
+    const reserve = i < total - 1 ? moreBytes : 0;
+    if (used + size + reserve > maxBytes) break;
     used += size;
     shown.push(note);
   }
