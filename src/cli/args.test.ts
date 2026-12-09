@@ -75,3 +75,19 @@ test("no command, an unknown command and --help", () => {
   const help = bad(["--help"]);
   assert.ok(!help.ok && help.help);
 });
+
+test("mcp parses with no arguments", () => {
+  assert.deepEqual(ok(["mcp"]), { command: { name: "mcp" }, output: "json" });
+});
+
+test("mcp rejects arguments and --text, since stdout is the protocol channel", () => {
+  for (const argv of [
+    ["mcp", "x"],
+    ["mcp", "--text"],
+    ["--text", "mcp"],
+  ]) {
+    const r = bad(argv);
+    assert.match(r.message, /`mcp` takes no arguments or options/);
+    assert.match(r.message, /Action:/);
+  }
+});

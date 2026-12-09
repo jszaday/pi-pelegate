@@ -7,7 +7,8 @@ export type Command =
   | { name: "whoami" }
   | { name: "peers" }
   | { name: "message"; peer: string; text: string }
-  | { name: "watch"; timeoutMs: number };
+  | { name: "watch"; timeoutMs: number }
+  | { name: "mcp" };
 
 export interface ParsedArgs {
   command: Command;
@@ -27,13 +28,14 @@ export const USAGE = [
   "  peers                        list the other live peer sessions",
   "  message <peer> <text...>     send a message to a peer (session id or unique name)",
   "  watch [--timeout-ms N]       label this terminal as a peer, print the first message, exit",
+  "  mcp                          serve whoami, list_peers and message_peer as an MCP server on stdio",
   "--text prints human-readable output instead of JSON. Put it first, or right after `message`.",
   "exit codes: 0 ok, 2 service failure, 3 watch timed out, 64 usage or configuration error",
 ].join("\n");
 
 const usage = (message: string): ParseResult => ({ ok: false, help: false, message });
 
-const SUBCOMMANDS = ["whoami", "peers", "message", "watch"];
+const SUBCOMMANDS = ["whoami", "peers", "message", "watch", "mcp"];
 
 export function parseArgs(argv: readonly string[]): ParseResult {
   const [first, ...rest] = argv;
@@ -73,6 +75,13 @@ export function parseArgs(argv: readonly string[]): ParseResult {
         );
       return { ok: true, args: { command: { name: "message", peer, text }, output } };
     }
+    case "mcp":
+      // stdout is the protocol channel, so there is no output mode to select.
+      if (output === "text" || tail.length > 0)
+        return usage(
+          `\`mcp\` takes no arguments or options, got ${JSON.stringify([...(output === "text" ? ["--text"] : []), ...tail].join(" "))}. Action: run plain \`pelegate mcp\`.`,
+        );
+      return { ok: true, args: { command: { name: "mcp" }, output } };
     case "watch": {
       let timeoutMs = DEFAULT_WATCH_TIMEOUT_MS;
       for (let i = 0; i < tail.length; i++) {

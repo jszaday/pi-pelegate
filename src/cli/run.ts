@@ -27,6 +27,8 @@ export interface RunDeps {
   who: WhoamiInfo;
   out(text: string): void;
   err(text: string): void;
+  /** Serves the MCP protocol on stdio until stdin ends; the composition root owns the streams. */
+  serveMcp(): Promise<void>;
 }
 
 function emit(deps: RunDeps, r: Rendered): void {
@@ -53,6 +55,9 @@ export async function runCommand(
       emit(deps, renderOutcome(outcome, mode, receiptText));
       return outcome.ok ? EXIT_OK : EXIT_SERVICE;
     }
+    case "mcp":
+      await deps.serveMcp();
+      return EXIT_OK;
     case "watch":
       return watch(command.timeoutMs, mode, deps);
   }
