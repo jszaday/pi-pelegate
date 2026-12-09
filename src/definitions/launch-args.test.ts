@@ -219,7 +219,7 @@ test("an invalid thinking level in the definition fails with the allowed levels"
   );
 });
 
-test("harness claude contributes only the model; skills and extensions are rejected", () => {
+test("harness claude contributes only the model without a body; skills and extensions are rejected", () => {
   const claude = (frontmatter: Record<string, unknown>) =>
     ({
       name: "c",
@@ -239,5 +239,33 @@ test("harness claude contributes only the model; skills and extensions are rejec
   assert.throws(
     () => definitionLaunchArgs(claude({ extensions: ["x"] }), {}),
     /field extensions: not supported with harness claude/,
+  );
+});
+
+test("harness claude passes the body inline as --append-system-prompt, even in replace mode", () => {
+  const claude = (frontmatter: Record<string, unknown>) =>
+    ({
+      name: "c",
+      path: "/c.md",
+      origin: "global",
+      frontmatter: { harness: "claude", model: "opus", ...frontmatter },
+      body: "",
+    }) as AgentDefinition;
+  const expected = ["--model", "opus", "--append-system-prompt", "Be brief."];
+  assert.deepEqual(definitionLaunchArgs(claude({}), { bodyPrompt: "Be brief." }), expected);
+  assert.deepEqual(
+    definitionLaunchArgs(claude({ systemPromptMode: "replace" }), {
+      bodyPrompt: "Be brief.",
+    }),
+    expected,
+  );
+  // Negative controls: no body adds nothing; pi ignores bodyPrompt and keeps its file flag.
+  assert.deepEqual(definitionLaunchArgs(claude({}), { bodyPrompt: "" }), ["--model", "opus"]);
+  assert.equal(
+    definitionLaunchArgs(
+      { ...claude({}), frontmatter: { name: "p" } },
+      { bodyPrompt: "x" },
+    ).includes("x"),
+    false,
   );
 });
