@@ -30,13 +30,40 @@ The tools and commands are documented in `docs/tools.md` and the architecture in
 
 Settings live under the `pelegate` key of pi's global `settings.json`; a trusted project's `.pi/settings.json` may override only keys marked as project-overridable. Every key, default, bound and unit is in `docs/settings.md`, which is generated from the schema. A bad value is reported by `/pelegate-settings` and falls back to the next layer, so one typo never disables delegation.
 
+## Agent definitions
+
+pelegate bundles one definition, `generalist`, as a blank placeholder: its prompt is one neutral sentence and its description says to replace it. Disable it and define your own. Definitions are markdown files with YAML frontmatter and the prompt as the body, read from the locations listed under "Definition locations" below; a later location overrides an earlier one by `name`.
+
+To disable the built-in, add a file with the same name and `enabled: false` to your global (`<agentDir>/pelegate/agents`) or trusted-project (`<cwd>/.pi/pelegate/agents`) directory. A disabled definition is listed as disabled and cannot be delegated to.
+
+```markdown
+---
+name: generalist
+enabled: false
+---
+```
+
+To add one, put another file in the same directory:
+
+```markdown
+---
+name: reviewer
+description: Reviews a diff and reports findings; never edits.
+tools: [read, bash]
+---
+
+Review the change you are given. Report each finding with the file and the evidence.
+```
+
+The bundled `generalist` sets only `inheritProjectContext` and `inheritSkills`, because pelegate's loader otherwise defaults to no context files (`--no-context-files`) and no skills (`--no-skills`). It sets no `tools`, `noExtensions`, `noSkills` or `extensions`, so the child gets pi's default tools and discovers the user's extensions. Every other field is documented in `src/definitions/agent-definitions.ts`. Earlier versions bundled `implementer`, `researcher`, `reviewer`, `scout`, `ship` and `validator`; recreate any you used as your own definitions.
+
 ## Migrating from pi-herdsman
 
 pelegate keeps herdsman's delegation and messaging model but not its supervision features. The differences you will meet:
 
 - **Tool name.** `delegate_agent` replaces herdsman's `agent` tool. A definition that lists `agent` in `tools` or `excludeTools`, or mentions it in its prompt, must say `delegate_agent` instead. The `agents` allowlist field is unchanged.
 - **Skills.** herdsman's `load_skill` tool is not ported. Skills reach a child through pi's native `--skill <path>`, driven by the definition's `skills` field.
-- **Definition locations.** pelegate searches, lowest precedence first: the bundled definitions in `src/definitions/agents`; herdsman's old global directory `<agentDir>/agents` (still read, so existing definitions keep working); pelegate's global directory `<agentDir>/pelegate/agents`; and, for a trusted project, `<cwd>/.pi/pelegate/agents`. herdsman's project directory `<cwd>/.pi/agents` and its private-repository layer are not read: move or copy those definitions to the new project path.
+- **Definition locations.** pelegate searches, lowest precedence first: the bundled definition in `src/definitions/agents`; herdsman's old global directory `<agentDir>/agents` (still read, so existing definitions keep working); pelegate's global directory `<agentDir>/pelegate/agents`; and, for a trusted project, `<cwd>/.pi/pelegate/agents`. herdsman's project directory `<cwd>/.pi/agents` and its private-repository layer are not read: move or copy those definitions to the new project path.
 - **Frontmatter and YAML.** Definitions are parsed with pi's own frontmatter parser instead of herdsman's reader. A file that does not parse, or whose frontmatter is not a YAML mapping, is skipped with a warning that names the file and the fix, rather than failing discovery as a whole. `list_agents` shows the warnings.
 - **Model and directory overrides.** A `model` or `thinking` passed to `delegate_agent` is honored only when `delegation.allowAgentModelOverrides` is on; an inherited owner model is added by launch itself. `cwd` needs `delegation.allowAgentCwdOverride` and a top-level owner.
 - **Depth.** `delegation.maxAgentDepth` defaults to 4, and `delegation.maxScopeAgents` caps live agents across the whole tree. At the depth limit a child runs as a leaf, with `delegate_agent` removed from its tools.
@@ -55,4 +82,4 @@ npm run validate
 
 ## License
 
-Apache-2.0. pelegate is derived from pi-herdsman by Jeffrey Boadi; files copied or adapted from it (source files, the bundled agent definitions and the skill) carry a note naming the original, and `NOTICE` records the derivation.
+Apache-2.0. pelegate is derived from pi-herdsman by Jeffrey Boadi; files copied or adapted from it (source files, the bundled agent definition and the skill) carry a note naming the original, and `NOTICE` records the derivation.

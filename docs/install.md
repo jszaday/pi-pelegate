@@ -1,6 +1,6 @@
 # Installing pelegate
 
-pelegate is a pi package: its `package.json` has a `pi` field naming the extension (`src/index.ts`) and the skill directory (`skills/`). pi loads the TypeScript directly, so there is no build step. Bundled agent definitions (`src/definitions/agents`) are read from the package itself.
+pelegate is a pi package: its `package.json` has a `pi` field naming the extension (`src/index.ts`) and the skill directory (`skills/`). pi loads the TypeScript directly, so there is no build step. The bundled agent definition (`src/definitions/agents`) is read from the package itself.
 
 ## Install from git
 
