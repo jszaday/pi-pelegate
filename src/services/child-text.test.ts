@@ -100,3 +100,32 @@ test("sanitizeErrorText: a URL attached to a short option keeps no password", ()
   const out = sanitizeErrorText("curl -xhttp://alice:bluebird@proxy:8080 https://example.com");
   assert.ok(!out.includes("bluebird") && !out.includes("alice"), out);
 });
+
+test("sanitizeErrorText: redacts suffixed env names, space-separated flags and userinfo with an @", () => {
+  for (const secret of [
+    "PGPASSWORD=hunter2",
+    "AWS_SECRET_ACCESS_KEY=abcd1234",
+    "STRIPE_SECRET_KEY=sk_live_abc",
+    "authToken=abc123",
+    "psql --password hunter2",
+    "curl -u bob:pw https://x",
+    "postgres://user:p@ss@host/db",
+  ]) {
+    const out = sanitizeErrorText(`run ${secret} now`);
+    assert.match(out, /\[REDACTED\]/, secret);
+    assert.ok(
+      !/hunter2|abcd1234|sk_live|abc123|bob:pw|:p@ss|\bpw\b/.test(out),
+      `${secret} -> ${out}`,
+    );
+  }
+  for (const plain of [
+    "npm test -- --grep tokenize",
+    "git clone ssh://host/a/b",
+    "ls /etc/passwd",
+  ]) {
+    assert.equal(sanitizeErrorText(plain), plain, "negative control: ordinary text is kept");
+  }
+  const t = Date.now();
+  sanitizeErrorText("token".repeat(100_000));
+  assert.ok(Date.now() - t < 5000, "a long run of keywords is scanned in linear time");
+});

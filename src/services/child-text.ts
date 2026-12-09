@@ -55,18 +55,26 @@ export function sanitizeErrorText(raw: string): string {
       .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
       .replace(/\p{Cc}/gu, " ")
       .replace(/\b(Bearer|Basic)\s+[^\s,"';}]+/gi, "$1 [REDACTED]")
-      // Anchored on the literal "://", so the scan stays linear and a URL attached to an option
-      // (`-xhttp://u:p@host`) is still found; the scheme is not needed to redact the userinfo.
-      .replace(/(:\/\/)[^\s/@]+@/g, "$1[REDACTED]@")
+      // Userinfo of any URL, up to the last "@" before the path: anchored on the literal "://", so
+      // the scan stays linear and a URL attached to an option (`-xhttp://u:p@host`) is still found.
+      .replace(/(:\/\/)[^\s/]*@/g, "$1[REDACTED]@")
+      // `curl -u user:pass` and `--password value` (the space-separated forms).
+      .replace(/(\s(?:-u|--user)\s+)[^\s:]+:\S+/g, "$1[REDACTED]")
+      .replace(
+        /(--[A-Za-z-]{0,30}(?:password|passwd|token|secret|api-?key)\s+)(?!\[REDACTED\])\S+/gi,
+        "$1[REDACTED]",
+      )
       .replace(
         /([?&](?:api[_-]?key|(?:access[_-]?|refresh[_-]?)?token|secret|authorization|password|cookie)=)[^&#\s]*/gi,
         "$1[REDACTED]",
       )
+      // A name holding a keyword, with a bounded suffix (`PGPASSWORD=`, `AWS_SECRET_ACCESS_KEY=`);
+      // the bound keeps a long run of keywords from scanning quadratically.
       .replace(
-        /(["']?(?<![A-Za-z0-9])(?:api[_-]?key|(?:access[_-]?|refresh[_-]?)?token|secret|authorization|password|cookie)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}]+)/gi,
+        /((?:api[_-]?key|token|secret|authorization|password|passwd|cookie)[A-Za-z0-9_]{0,40}["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}]+)/gi,
         "$1[REDACTED]",
       )
-      .replace(/\b(?:sk-|pk-|ghp_|github_pat_|xox[baprs]-)[A-Za-z0-9_-]+/g, "[REDACTED]")
+      .replace(/\b(?:sk[-_]|pk[-_]|ghp_|github_pat_|xox[baprs]-)[A-Za-z0-9_-]+/g, "[REDACTED]")
       .replace(/\s+/g, " ")
       .trim()
   );

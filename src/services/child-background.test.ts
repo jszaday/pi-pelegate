@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { noteRunningTasks } from "./child-background.ts";
+import { noteRunningTasks, runningTasksNotice } from "./child-background.ts";
 
 test("noteRunningTasks: command lines and descriptions are redacted and one line", () => {
   const { runningTasks } = noteRunningTasks(
@@ -28,4 +28,20 @@ test("noteRunningTasks: one task with a huge command and description stays near 
   );
   const size = new TextEncoder().encode(JSON.stringify(runningTasks[0])).length;
   assert.ok(size < 1024 + 200, `size ${size}`);
+});
+
+test("runningTasksNotice: drops task lines to fit maxBytes, counts them, and stays within it", () => {
+  const runningTasks = Array.from({ length: 6 }, (_, i) => ({
+    id: `bg${i}`,
+    command: `sleep ${"9".repeat(40)}`,
+  }));
+  const whole = runningTasksNotice({ runningTasks });
+  const size = (lines: string[]) => new TextEncoder().encode(lines.join("\n")).length;
+  const max = size(whole) - 100;
+  const cut = runningTasksNotice({ runningTasks }, max);
+  assert.ok(size(cut) <= max, `${size(cut)} > ${max}`);
+  const shown = cut.filter((l) => l.startsWith("- bg")).length;
+  assert.match(cut.join("\n"), new RegExp(`- \\.\\.\\. and ${6 - shown} more`));
+  assert.match(cut[0]!, /6 background task/);
+  assert.match(cut.at(-1)!, /resume_agent/);
 });
