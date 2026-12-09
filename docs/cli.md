@@ -76,7 +76,7 @@ Child-mode MCP tools. `pelegate mcp` serves `await_owner`, `notify_owner`, `atta
 Known limits:
 
 - No interrupt settle. Claude Code's `Stop` hook does not run on a user interrupt, so an interrupted turn produces no settle and the runtime's interrupt handling waits for one. The owner's `interrupt_agent` still sends hc's interrupt to the terminal (`TODO(claude-child-abort)`).
-- A steer sent while a turn runs waits for the next `Stop`: the hook that is armed has already woken once, and nothing re-arms until `Stop`. The turn can therefore end and its result be written before the steer is acted on (`TODO(claude-child-steer-at-stop)`).
+- A steer or reply that arrives while a turn runs is delivered as `hook stop`'s block decision: when the injection queue is non-empty at `Stop`, the hook prints `{"decision":"block","reason":<queued texts>}` on stdout (exit 0) and removes the entries after printing, and records no settle, so Claude continues with the text and the turn that follows settles the request. One arriving after that check, and before the re-armed `hook rewake` reads the queue, still reaches Claude as a later wake after the result was written (a window of milliseconds, whose settle the runtime ignores). Claude Code ends a turn itself after eight blocks in a row.
 - After 55 idle minutes the armed `hook rewake` times out and nothing re-arms until the next `Stop`.
 - No model echo, usage, context usage or session file: the MCP server is not told them, so the owner sees none and the startup model assertion is skipped (`TODO(claude-child-session-metadata)`). The context-retired marker is not written (`TODO(claude-child-context-marker)`).
 - The final text is Claude Code's `last_assistant_message` for the last turn only.
