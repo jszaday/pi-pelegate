@@ -13,7 +13,15 @@ import {
 } from "../../test/support/service-harness.ts";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
 import { FirstNoticeNotifier } from "./notifier.ts";
-import { EXIT_OK, EXIT_SERVICE, EXIT_TIMEOUT, runCommand, type RunDeps } from "./run.ts";
+import {
+  EXIT_OK,
+  EXIT_REWAKE,
+  EXIT_SERVICE,
+  EXIT_TIMEOUT,
+  runCommand,
+  type RunDeps,
+} from "./run.ts";
+import { claimProcessLock, ProcessLockOccupiedError } from "../store/lock.ts";
 import type { WhoamiInfo } from "./format.ts";
 
 type T = { after(fn: () => unknown): void };
@@ -104,9 +112,10 @@ async function world(t: T) {
     serveMcp: async () => {
       out.push("mcp served");
     },
+    claimRewakeGuard: () => () => {},
   };
   const tick = () => new Promise<void>((r) => setImmediate(r));
-  return { w, pi, cli, deps, out, err, settings, tick };
+  return { w, pi, cli, deps, out, err, settings, tick, peer };
 }
 
 test("whoami prints the identity without touching the service", async (t) => {
@@ -264,4 +273,147 @@ test("mcp delegates to the injected server and exits 0", async (t) => {
   const x = await world(t);
   assert.equal(await runCommand({ name: "mcp" }, "json", x.deps), EXIT_OK);
   assert.deepEqual(x.out, ["mcp served"]);
+});
+
+const rewakeCmd = (timeoutMs = 60_000) => ({ name: "hook", action: "rewake", timeoutMs }) as const;
+
+/** The real guard: a process lock under the world's directory, as main.ts builds it. */
+function lockGuard(dir: string): RunDeps["claimRewakeGuard"] {
+  return () => {
+    try {
+      return claimProcessLock(join(dir, "locks", "hook-test"), { name: "rewake watch" });
+    } catch (error) {
+      if (error instanceof ProcessLockOccupiedError) return undefined;
+      throw error;
+    }
+  };
+}
+
+test("hook rewake delivers a message as exit 2 with the envelope on stderr and nothing on stdout", async (t) => {
+  const x = await world(t);
+  const done = runCommand(rewakeCmd(), "json", x.deps);
+  await x.tick();
+  await x.pi.svc.message({ peer: CLI_ID, message: "the build is green" });
+  x.w.clock.advance(x.settings.mailbox.watchFallbackPollMs);
+  assert.equal(await done, EXIT_REWAKE);
+  assert.equal(x.out.length, 0);
+  assert.equal(x.err.length, 1, "no `watching as` status line on the idle path");
+  assert.match(x.err[0]!, /<pelegate from="peer:pelegate" kind="peerMessage">/);
+  assert.match(x.err[0]!, /the build is green/);
+  assert.equal(x.w.hc.peek(x.cli.terminal)!.labels["pelegate.peer"], undefined, "unlabelled");
+});
+
+test("hook rewake exits 0 silently on timeout, never 2 without a message", async (t) => {
+  const x = await world(t);
+  const done = runCommand(rewakeCmd(5_000), "json", x.deps);
+  await x.tick();
+  x.w.clock.advance(5_000);
+  assert.equal(await done, EXIT_OK);
+  assert.deepEqual([x.out, x.err], [[], []]);
+  assert.equal(x.w.hc.peek(x.cli.terminal)!.labels["pelegate.peer"], undefined);
+});
+
+test("hook rewake exits 0 with a one-line cause and action when peers are unavailable", async (t) => {
+  const x = await world(t);
+  let stopped = 0;
+  const failing = {
+    list: async () => unavailable,
+    message: async () => unavailable,
+    start: async () => {},
+    stop: async () => void stopped++,
+  } satisfies PeerService;
+  const code = await runCommand(rewakeCmd(), "json", { ...x.deps, peers: failing });
+  assert.equal(code, EXIT_OK);
+  assert.equal(x.err.length, 1);
+  assert.match(
+    x.err[0]!,
+    /^pelegate hook: no hc here Action: start it inside hc \(code: peers_unavailable\)$/,
+  );
+  assert.equal(x.out.length, 0);
+  assert.equal(stopped, 1);
+});
+
+test("hook rewake exits 0 quietly without waiting when another watch holds the guard", async (t) => {
+  const x = await world(t);
+  let started = 0;
+  const counting = {
+    list: (...a: Parameters<PeerService["list"]>) => x.deps.peers.list(...a),
+    message: (...a: Parameters<PeerService["message"]>) => x.deps.peers.message(...a),
+    start: async () => void started++,
+    stop: async () => {},
+  } satisfies PeerService;
+  const code = await runCommand(rewakeCmd(), "json", {
+    ...x.deps,
+    peers: counting,
+    claimRewakeGuard: () => undefined,
+  });
+  assert.equal(code, EXIT_OK);
+  assert.deepEqual([x.out, x.err, started], [[], [], 0]);
+});
+
+test("two concurrent hook rewakes for one session run one watch; without the guard they run two", async (t) => {
+  for (const guarded of [true, false]) {
+    const x = await world(t);
+    let started = 0;
+    const counting: PeerService = {
+      list: (...a) => x.deps.peers.list(...a),
+      message: (...a) => x.deps.peers.message(...a),
+      start: async () => {
+        started++;
+        await x.deps.peers.start();
+      },
+      stop: () => x.deps.peers.stop(),
+    };
+    const deps: RunDeps = {
+      ...x.deps,
+      peers: counting,
+      claimRewakeGuard: guarded ? lockGuard(x.w.dir) : () => () => {},
+    };
+    const first = runCommand(rewakeCmd(5_000), "json", deps);
+    const second = runCommand(rewakeCmd(5_000), "json", deps);
+    await x.tick();
+    await x.tick();
+    assert.equal(started, guarded ? 1 : 2, `guarded=${guarded}`);
+    x.w.clock.advance(5_000);
+    assert.deepEqual(await Promise.all([first, second]), [EXIT_OK, EXIT_OK]);
+  }
+});
+
+test("hook rewake releases the guard on every path, so the next re-arm can claim it", async (t) => {
+  const x = await world(t);
+  const deps: RunDeps = { ...x.deps, claimRewakeGuard: lockGuard(x.w.dir) };
+  const done = runCommand(rewakeCmd(), "json", deps);
+  await x.tick();
+  await x.pi.svc.message({ peer: CLI_ID, message: "one" });
+  x.w.clock.advance(x.settings.mailbox.watchFallbackPollMs);
+  assert.equal(await done, EXIT_REWAKE);
+  const again = deps.claimRewakeGuard();
+  assert.ok(again, "released after a delivery");
+  again();
+});
+
+test("hook rewake delivers the second of two back-to-back messages on the next arm", async (t) => {
+  const x = await world(t);
+  const first = runCommand(rewakeCmd(), "json", x.deps);
+  await x.tick();
+  await x.pi.svc.message({ peer: CLI_ID, message: "first" });
+  await x.pi.svc.message({ peer: CLI_ID, message: "second" });
+  x.w.clock.advance(x.settings.mailbox.watchFallbackPollMs);
+  assert.equal(await first, EXIT_REWAKE);
+  assert.match(x.err[0]!, /first/);
+  assert.doesNotMatch(x.err.join(""), /second/);
+  // Every `pelegate hook rewake` process builds its own service and notifier.
+  const notifier = new FirstNoticeNotifier(() => {});
+  const cli = await x.peer(CLI_ID, "claude-t9", notifier);
+  const err: string[] = [];
+  const next = runCommand(rewakeCmd(), "json", {
+    ...x.deps,
+    peers: cli.svc,
+    notifier,
+    err: (s) => err.push(s),
+  });
+  await x.tick();
+  x.w.clock.advance(x.settings.mailbox.watchFallbackPollMs);
+  assert.equal(await next, EXIT_REWAKE);
+  assert.match(err[0]!, /second/);
 });

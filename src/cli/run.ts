@@ -1,10 +1,11 @@
 // Runs one parsed command against injected services and returns an exit code. All I/O goes
 // through `out`/`err`, so the whole flow is testable with fakes.
 
-import type { Clock, TimerHandle } from "../ports/runtime.ts";
-import type { PeerService } from "../ports/services.ts";
+import type { Clock, OwnerNotice, TimerHandle } from "../ports/runtime.ts";
+import type { Outcome, PeerListing, PeerService } from "../ports/services.ts";
 import type { Command, OutputMode } from "./args.ts";
 import {
+  errorText,
   peersText,
   receiptText,
   renderNotice,
@@ -18,6 +19,8 @@ import type { FirstNoticeNotifier } from "./notifier.ts";
 export const EXIT_OK = 0;
 export const EXIT_SERVICE = 2; // pelegate-protocol: documented CLI exit code
 export const EXIT_TIMEOUT = 3; // pelegate-protocol: documented CLI exit code
+/** `hook rewake` exit 2 means "a message was delivered, wake Claude" (Claude Code's asyncRewake contract). */
+export const EXIT_REWAKE = 2; // pelegate-protocol: Claude Code asyncRewake hook exit code
 export const EXIT_USAGE = 64; // pelegate-protocol: documented CLI exit code (EX_USAGE)
 
 export interface RunDeps {
@@ -29,6 +32,11 @@ export interface RunDeps {
   err(text: string): void;
   /** Serves the MCP protocol on stdio until stdin ends; the composition root owns the streams. */
   serveMcp(): Promise<void>;
+  /**
+   * Claims the single-instance guard for this session's rewake watch. Returns its release, or
+   * undefined when another watch holds it.
+   */
+  claimRewakeGuard(): (() => void) | undefined;
 }
 
 function emit(deps: RunDeps, r: Rendered): void {
@@ -60,10 +68,20 @@ export async function runCommand(
       return EXIT_OK;
     case "watch":
       return watch(command.timeoutMs, mode, deps);
+    case "hook":
+      // `hook settings` prints a static file and is handled by the composition root.
+      if (command.action === "settings") return EXIT_OK;
+      return rewake(command.timeoutMs, deps);
   }
 }
 
-async function watch(timeoutMs: number, mode: OutputMode, deps: RunDeps): Promise<number> {
+type Waited =
+  | { kind: "notice"; notice: OwnerNotice }
+  | { kind: "timeout" }
+  | { kind: "unavailable"; outcome: Outcome<PeerListing> };
+
+/** Labels this terminal as a peer and waits for the first message or the timeout, then unlabels. */
+async function waitForNotice(timeoutMs: number, deps: RunDeps, announce: boolean): Promise<Waited> {
   const { peers, notifier, clock, who } = deps;
   const timer: { handle?: TimerHandle } = {};
   const timedOut = new Promise<false>((resolve) => {
@@ -73,24 +91,58 @@ async function watch(timeoutMs: number, mode: OutputMode, deps: RunDeps): Promis
     await peers.start();
     // `start` swallows an unavailable service (no hc, peers disabled); a probe tells us why.
     const probe = await peers.list();
-    if (!probe.ok) {
-      emit(deps, renderOutcome(probe, mode, peersText));
-      return EXIT_SERVICE;
-    }
-    deps.err(
-      `watching as ${JSON.stringify(who.name)} (peer id ${who.peerId}) on terminal ${who.terminalId}`,
-    );
+    if (!probe.ok) return { kind: "unavailable", outcome: probe };
+    if (announce)
+      deps.err(
+        `watching as ${JSON.stringify(who.name)} (peer id ${who.peerId}) on terminal ${who.terminalId}`,
+      );
     const got = await Promise.race([notifier.first, timedOut]);
-    if (got === false) {
+    return got === false ? { kind: "timeout" } : { kind: "notice", notice: got };
+  } finally {
+    timer.handle?.cancel();
+    await peers.stop();
+  }
+}
+
+async function watch(timeoutMs: number, mode: OutputMode, deps: RunDeps): Promise<number> {
+  const waited = await waitForNotice(timeoutMs, deps, true);
+  switch (waited.kind) {
+    case "unavailable":
+      emit(deps, renderOutcome(waited.outcome, mode, peersText));
+      return EXIT_SERVICE;
+    case "timeout":
       deps.err(
         `watch: no message within ${timeoutMs} ms. Action: run \`pelegate watch\` again, or raise --timeout-ms.`,
       );
       return EXIT_TIMEOUT;
+    case "notice":
+      emit(deps, renderNotice(waited.notice, mode));
+      return EXIT_OK;
+  }
+}
+
+/**
+ * One armed wait for a Claude Code asyncRewake hook. Exit 2 with the envelope on stderr wakes
+ * Claude; every other path exits 0, and only an unavailable runtime says why (the operator has
+ * something to fix), so exit 2 never occurs without a message. Idle paths are silent.
+ */
+async function rewake(timeoutMs: number, deps: RunDeps): Promise<number> {
+  const release = deps.claimRewakeGuard();
+  if (release === undefined) return EXIT_OK; // another watch is armed for this session
+  try {
+    const waited = await waitForNotice(timeoutMs, deps, false);
+    switch (waited.kind) {
+      case "unavailable":
+        if (!waited.outcome.ok)
+          deps.err(`pelegate hook: ${errorText(waited.outcome.error).replaceAll("\n", " ")}`);
+        return EXIT_OK;
+      case "timeout":
+        return EXIT_OK;
+      case "notice":
+        deps.err(waited.notice.content);
+        return EXIT_REWAKE;
     }
-    emit(deps, renderNotice(got, mode));
-    return EXIT_OK;
   } finally {
-    timer.handle?.cancel();
-    await peers.stop();
+    release();
   }
 }

@@ -53,3 +53,15 @@ export function resolveSession(env: Env): Resolved<CliSession> {
 export function resolveName(env: Env, host: SessionHost, terminalId: string | undefined): string {
   return env.PELEGATE_CLI_NAME || `${host}-${terminalId ?? "nohc"}`;
 }
+
+/**
+ * The hook variant: the session id in the hook's stdin payload wins over the environment, since
+ * Claude Code writes the id of the session the hook fired for (it changes on `/clear`).
+ */
+export function resolveHookSession(
+  env: Env,
+  stdinSessionId: string | undefined,
+): Resolved<CliSession> {
+  if (stdinSessionId) return { ok: true, value: { sessionId: stdinSessionId, host: "claude" } };
+  return resolveSession(env);
+}
