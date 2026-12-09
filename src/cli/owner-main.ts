@@ -16,6 +16,7 @@
 import {
   ClaudeOwnerNotifier,
   openOwnerWakeQueue,
+  ownerWakeKey,
   type OwnerWakeRecord,
 } from "../adapters/claude-owner-notifier.ts";
 import type { FileQueue } from "../adapters/claude-queue.ts";
@@ -81,10 +82,10 @@ export function openOwnerMcp(deps: OwnerMcpDeps): OwnerMcp {
     ids: deps.ids,
     logger,
   });
-  // TODO(claude-owner-clear): this server keeps the session id it was spawned with, while `hook
-  // rewake` reads the id Claude Code gives the hook, which changes on /clear. Current behavior:
-  // after /clear the hook watches a different wake queue than this server writes.
-  const wake = openOwnerWakeQueue(stores.dataRoot, identity.sessionId, (m) => logger.warn(m));
+  // This server keeps the session id it was spawned with while `hook rewake` gets a new one after
+  // /clear, so the queue is keyed by the hc terminal both share (ownerWakeKey); outside hc it falls
+  // back to the session id and a /clear strands notices (docs/cli.md).
+  const wake = openOwnerWakeQueue(stores.dataRoot, ownerWakeKey(identity), (m) => logger.warn(m));
   const notifier = new ClaudeOwnerNotifier({
     queue: wake,
     now: () => deps.clock.now(),
