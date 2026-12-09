@@ -146,6 +146,8 @@ export class StatusTrackerService implements StatusTracker {
   #listed = false;
   /** The last list was a subscribe snapshot, which may omit terminals; the relist replaces it. */
   #partial = false;
+  /** Last logged read failure per `kind:label`, so a mailbox that stays unreadable warns once. */
+  #unreadable = new Map<string, string>();
   #unavailable = false;
   #stale = false;
   #coreId: string | undefined;
@@ -191,6 +193,7 @@ export class StatusTrackerService implements StatusTracker {
     this.#scopeTerms = new Map();
     this.#own = undefined;
     this.#goneRuns.clear();
+    this.#unreadable.clear();
     this.#listed = false;
     this.#partial = false;
     this.#unavailable = false;
@@ -618,13 +621,16 @@ export class StatusTrackerService implements StatusTracker {
         const view = readMailboxView(store, settings, entry.mailbox, entry.state);
         if (waiting.has(entry.state.piSessionId)) view.facts.waitingForChildren = true;
         next.set(entry.state.label, view);
+        this.#unreadable.delete(`agent:${entry.state.label}`);
       } catch (error) {
         const previous = this.#views.get(entry.state.label);
         if (previous !== undefined) next.set(entry.state.label, previous);
-        logger.warn("could not read an agent's mailbox", {
-          label: entry.state.label,
-          error: describe(error),
-        });
+        this.#warnUnreadable(
+          "agent",
+          "could not read an agent's mailbox",
+          entry.state.label,
+          error,
+        );
       }
     }
     this.#views = next;
@@ -637,6 +643,15 @@ export class StatusTrackerService implements StatusTracker {
     }
   }
 
+  /** Warns when a mailbox's read failure is new or changed; silent while the same cause persists. */
+  #warnUnreadable(kind: string, message: string, label: string, error: unknown): void {
+    const cause = describe(error);
+    const key = `${kind}:${label}`;
+    if (this.#unreadable.get(key) === cause) return;
+    this.#unreadable.set(key, cause);
+    this.#d.logger.warn(message, { label, error: cause });
+  }
+
   /**
    * Reads every descendant below our own children: the reap walk over the scope's mailboxes and
    * terminals. A mailbox that cannot be read keeps its previous view.
@@ -646,7 +661,7 @@ export class StatusTrackerService implements StatusTracker {
     owned: readonly MailboxEntry[],
     waiting: ReadonlySet<string>,
   ): void {
-    const { store, settings, logger } = this.#d;
+    const { store, settings } = this.#d;
     const world: ScopeWorld = {
       coreId: this.#coreId ?? "",
       terminals: [...this.#terms.values(), ...this.#scopeTerms.values()],
@@ -683,13 +698,16 @@ export class StatusTrackerService implements StatusTracker {
         if (parent !== undefined) view.facts.parentLabel = parent;
         if (waiting.has(target.state.piSessionId)) view.facts.waitingForChildren = true;
         next.set(target.label, view);
+        this.#unreadable.delete(`descendant:${target.label}`);
       } catch (error) {
         const previous = this.#descViews.get(target.label);
         if (previous !== undefined) next.set(target.label, previous);
-        logger.warn("could not read a descendant's mailbox", {
-          label: target.label,
-          error: describe(error),
-        });
+        this.#warnUnreadable(
+          "descendant",
+          "could not read a descendant's mailbox",
+          target.label,
+          error,
+        );
       }
     }
     this.#descViews = next;
@@ -1379,4 +1397,3 @@ function describe(error: unknown): string {
 // unresolved condition once; persisting them needs a store location the owner may write.
 // TODO(#45) P3 (FM-30): progress is the last hc turn/working report or state
 // write; growth of the session file needs a stat port.
-// TODO(#46) P3: a mailbox that stays unreadable logs one warning per store change.
