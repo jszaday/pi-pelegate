@@ -422,6 +422,9 @@ export function acquireProcessLock(
           try {
             readProcessLockOwner(claimDir, currentOwner, verifyIntegrity);
           } catch (checkError) {
+            // The new owner was released between observation and read: contention, not damage.
+            if ((checkError as NodeJS.ErrnoException).code === "ENOENT")
+              throw new ProcessLockOccupiedError(occupiedMessage);
             throw new ProcessLockUnverifiableError(verifyMessage, { cause: checkError });
           }
 
