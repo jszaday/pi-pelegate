@@ -1,0 +1,122 @@
+// The pi-bg scenario's steps (design section 7), run inside runSmoke's private core once the root
+// pi is idle: the root delegates a worker, the worker starts a pi-bg task that traps TERM and ends
+// its turn, the owner's hand-back must read as not final and list the task, the root stops the
+// worker, and the task must log a clean exit and leave no process behind.
+
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { SMOKE, SMOKE_BG } from "./config.ts";
+import type { IsolatedEnv } from "./env.ts";
+import { check, entryText, readJsonl, walk, type SessionEntry } from "./files.ts";
+import type { Hc, HcTerminal } from "./hc.ts";
+import { alive } from "./procs.ts";
+import { BG_FINAL_PREFIX, NOT_FINAL } from "./script-bg.ts";
+
+export interface BgContext {
+  hc: Hc;
+  iso: IsolatedEnv;
+  rootAddress: string;
+  log: (line: string) => void;
+  mark: (name: string) => void;
+  /** Lists the core's terminals and records their pids and environments. */
+  snapshot: () => Promise<HcTerminal[]>;
+  /** Command line of every process seen, by pid. */
+  environs: ReadonlyMap<number, { env: Record<string, string>; cmd: string }>;
+  logFile: string;
+}
+
+/** The root's session: the one that holds the scenario prompt as a user message. */
+function findRootSession(agentDir: string): SessionEntry[] | undefined {
+  for (const path of walk(join(agentDir, "sessions"), ".jsonl")) {
+    const entries = readJsonl(path);
+    if (entries.some((e) => e.message?.role === "user" && entryText(e) === SMOKE_BG.prompt))
+      return entries;
+  }
+  return undefined;
+}
+
+const isFinal = (e: SessionEntry): boolean =>
+  e.message?.role === "assistant" && entryText(e).startsWith(BG_FINAL_PREFIX);
+
+export async function runBgScenario(ctx: BgContext): Promise<void> {
+  const { hc, iso, log } = ctx;
+  await hc.run(["send", ctx.rootAddress, SMOKE_BG.prompt]);
+  const doneBy = Date.now() + SMOKE_BG.timeouts.scenarioMs;
+  let entries: SessionEntry[] = [];
+  for (;;) {
+    await ctx.snapshot();
+    entries = findRootSession(iso.dirs.agentDir) ?? [];
+    const result = entries.find((e) => entryText(e).includes('kind="result"'));
+    // Fail at once on a hand-back without the warning: the root would not stop the worker.
+    if (result)
+      check(
+        entryText(result).includes(NOT_FINAL),
+        `the worker's hand-back lacks "${NOT_FINAL}", so pelegate did not see the running task (does this pi-bg answer pi-bg:query? it needs jszaday/pi-bg#43): ${entryText(result)}`,
+      );
+    if (entries.some(isFinal)) break;
+    check(
+      Date.now() < doneBy,
+      `the root's final report did not appear within ${SMOKE_BG.timeouts.scenarioMs} ms`,
+    );
+    await sleep(SMOKE.timeouts.pollMs);
+  }
+  ctx.mark("finalReport");
+
+  // The hand-back: not final, and it lists the task.
+  const handBack = entryText(entries.find((e) => entryText(e).includes('kind="result"')) ?? {});
+  const taskId = /^- (bg\d+):/mu.exec(handBack)?.[1];
+  check(
+    taskId,
+    `the hand-back does not list a background task id (expected "- bgN: ..."): ${handBack}`,
+  );
+  check(
+    handBack.includes(SMOKE_BG.marker),
+    `the hand-back lists ${taskId} but not the task's command (marker ${SMOKE_BG.marker}): ${handBack}`,
+  );
+  log(`hand-back ok: not final, lists ${taskId}`);
+
+  // The stop report names the task and says pi-bg stopped it with its TERM grace.
+  const stop = entries.find(
+    (e) => e.message?.role === "toolResult" && e.message.toolName === "stop_agent",
+  );
+  check(stop, "the root never got a stop_agent result");
+  const stopText = entryText(stop!);
+  check(
+    stopText.includes(`held 1 background task (${taskId})`),
+    `the stop report does not name ${taskId} as the worker's one task: ${stopText}`,
+  );
+  check(
+    stopText.includes("pi-bg stopped them with its TERM grace"),
+    `the stop report does not say the worker exited and pi-bg stopped its task gracefully: ${stopText}`,
+  );
+  log(`stop report ok: names ${taskId}, graceful`);
+
+  // The task ran its TERM trap.
+  check(existsSync(ctx.logFile), `the task never wrote ${ctx.logFile}: its TERM trap did not run`);
+  check(
+    readFileSync(ctx.logFile, "utf8").includes(SMOKE_BG.cleanExit),
+    `${ctx.logFile} lacks ${SMOKE_BG.cleanExit}: ${readFileSync(ctx.logFile, "utf8")}`,
+  );
+  log(`task log ok: ${SMOKE_BG.cleanExit}`);
+
+  // No process of the task is left, and the worker's terminal is closed.
+  const taskPids = [...ctx.environs].filter(([, p]) => p.cmd.includes(SMOKE_BG.marker));
+  check(
+    taskPids.length > 0,
+    `no process with ${SMOKE_BG.marker} in its command line was ever seen, so its exit cannot be asserted`,
+  );
+  const closeBy = Date.now() + SMOKE_BG.timeouts.closeMs;
+  for (;;) {
+    const left = (await hc.list(true)).filter((t) => t.labels?.["pelegate.run"]);
+    const running = taskPids.filter(([pid]) => alive(pid)).map(([pid]) => pid);
+    if (!left.length && !running.length) break;
+    check(
+      Date.now() < closeBy,
+      `${SMOKE_BG.timeouts.closeMs} ms after the stop, terminals ${left.map((t) => t.address).join(", ") || "none"} and task pids ${running.join(", ") || "none"} are still live`,
+    );
+    await sleep(SMOKE.timeouts.pollMs);
+  }
+  ctx.mark("childrenStopped");
+  log(`close ok: worker terminal closed, task pids ${taskPids.map(([p]) => p).join(" ")} gone`);
+}

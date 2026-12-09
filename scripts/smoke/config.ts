@@ -48,3 +48,35 @@ export const SMOKE = {
   /** Failure dumps go to $PELEGATE_SMOKE_LOG_DIR, else this directory under os.tmpdir(). */
   logDirName: "pelegate-smoke-logs",
 } as const;
+
+/** The pi-bg scenario (scripts/smoke-pi-bg.ts; script-bg.ts, bg-scenario.ts). */
+export const SMOKE_BG = {
+  definition: "smoke-bg",
+  /** Label the scripted root gives the child that starts the background task. */
+  label: "worker",
+  prompt: "Delegate a worker that starts a background task and ends its turn, then stop it.",
+  task: "Start one background task with bash and run_in_background, then end your turn.",
+  /** Env var that carries the task's log path from the harness to the scripted model (and its child). */
+  logEnv: "PI_SMOKE_BG_LOG",
+  logFile: "bg-clean-exit.log",
+  /** The task's TERM trap writes this to the log. */
+  cleanExit: "clean-exit",
+  /** A no-op word at the start of the task's command, to find its process by command line. */
+  marker: "pelegate-smoke-bg-task",
+  /** Where the pi-bg source comes from; read from the environment of the smoke command. */
+  pibg: {
+    pathEnv: "PELEGATE_SMOKE_PIBG_PATH",
+    refEnv: "PELEGATE_SMOKE_PIBG_REF",
+    urlEnv: "PELEGATE_SMOKE_PIBG_URL",
+    defaultRef: "main",
+    defaultUrl: "https://github.com/jszaday/pi-bg",
+    /** `git clone` and `npm ci` of a cloned pi-bg. */
+    cloneMs: 180_000,
+  },
+  timeouts: {
+    /** Prompt sent until the root's final report is in its session file. */
+    scenarioMs: 120_000,
+    /** Child terminals gone after the final report. */
+    closeMs: 15_000,
+  },
+} as const;
