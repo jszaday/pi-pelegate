@@ -57,6 +57,34 @@ export async function waitForInjection(o: WaitForInjection): Promise<"delivered"
   }
 }
 
+export interface WaitForTools {
+  /** Whether the MCP server has answered `tools/list` for this session. */
+  listed(): boolean;
+  clock: Clock;
+  /** The longest wait; the wake goes ahead after it whatever the answer. */
+  maxMs: number;
+  pollMs: number;
+  /** Extra wait once listed, for the client to register the tools before its next request. */
+  settleMs: number;
+}
+
+/**
+ * Holds the first wake until Claude Code has listed the pelegate tools. The `SessionStart` hook
+ * can fire within about 150 ms of the MCP connection, and a first turn that starts before the tool
+ * list arrives has no `notify_owner`/`await_owner` to call (the request is then refused as
+ * unactionable). Returns whether the tools were listed; false means the wake goes ahead anyway.
+ */
+export async function waitForTools(o: WaitForTools): Promise<boolean> {
+  const deadline = o.clock.now() + o.maxMs;
+  while (!o.listed()) {
+    const left = deadline - o.clock.now();
+    if (left <= 0) return false;
+    await o.clock.sleep(Math.min(o.pollMs, left));
+  }
+  await o.clock.sleep(o.settleMs);
+  return true;
+}
+
 /** Cuts `text` to at most `maxBytes` of UTF-8, at a character boundary, noting the cut. */
 export function capText(text: string, maxBytes: number): string {
   const encoder = new TextEncoder();

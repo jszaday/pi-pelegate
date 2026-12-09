@@ -357,6 +357,7 @@ async function runChild(
     tools: child.tools,
     info: { name: "pelegate", version: packageVersion() },
     log: (m) => logger.warn(m),
+    onToolsListed: () => child.markToolsListed(),
   });
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
   try {
