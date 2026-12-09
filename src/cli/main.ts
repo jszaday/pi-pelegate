@@ -3,7 +3,9 @@
 // (hc client, file mailbox store, peer service) and hands it to `runCommand`. It never imports pi;
 // the runtime it wires is the same one the extension uses, with a stdout Notifier in place of pi's.
 //   node src/cli/main.ts whoami | peers | message <peer> <text...> | watch [--timeout-ms N] | mcp
-//   | hook rewake [--timeout-ms N] | hook settings
+//   | hook rewake [--timeout-ms N] | hook stop | hook settings
+// With the PELEGATE_* child contract in the environment (a delegated Claude Code child), `mcp`,
+// `hook rewake` and `hook stop` run the child half in child-main.ts instead; see docs/cli.md.
 
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -13,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { createHcClient } from "../backend/hc-client.ts";
 import { resolveHcEndpoint } from "../backend/hc-endpoint.ts";
-import { readProcessEnv } from "../adapters/env-reader.ts";
+import { hasChildContract, readProcessEnv } from "../adapters/env-reader.ts";
 import { nodeEndpointFs, nodeIds } from "../adapters/host.ts";
 import { createNodeClock } from "../adapters/node-clock.ts";
 import { KINDS } from "../kinds/registry.ts";
@@ -23,15 +25,18 @@ import { PeerServiceImpl } from "../services/peers.ts";
 import { claimProcessLock, ProcessLockOccupiedError } from "../store/lock.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
 import { FilePeerInboxCollector } from "../store/peer-gc.ts";
-import { parseArgs } from "./args.ts";
+import { parseArgs, type Command } from "./args.ts";
+import { childRewake, childStop, openChildMcp } from "./child-main.ts";
 import { resolveAgentDir, resolveHookSession, resolveName } from "./config.ts";
 import {
   collectText,
   hookSettings,
   isRewakeInvocation,
+  isStopInvocation,
   keepPeerLabels,
   parseHookInput,
   rewakeExit,
+  stopExit,
 } from "./hook.ts";
 import { createMcpServer, serveLines } from "./mcp.ts";
 import { mcpTools } from "./mcp-tools.ts";
@@ -62,6 +67,12 @@ async function main(): Promise<number> {
       () => run(argv),
       (t) => console.error(t),
     );
+  // `hook stop` always exits 0 (it never blocks a stop); a failure says so on one stderr line.
+  if (isStopInvocation(argv))
+    return stopExit(
+      () => run(argv),
+      (t) => console.error(t),
+    );
   return run(argv);
 }
 
@@ -80,6 +91,9 @@ async function run(argv: string[]): Promise<number> {
     return 0;
   }
   const env = readProcessEnv();
+  const childMode = hasChildContract(env);
+  // Outside a delegated child there is nothing to record when a turn ends.
+  if (command.name === "hook" && command.action === "stop" && !childMode) return 0;
   // TODO(hook-clear-inbox): `/clear` gives the session a new id; a rewake armed under it leaves
   // messages addressed to the old id in the old inbox. Current behavior: left until collection.
   const hookInput = command.name === "hook" ? parseHookInput(await readHookStdin()) : {};
@@ -120,6 +134,42 @@ async function run(argv: string[]): Promise<number> {
   const name = resolveName(env, session.value.host, endpoint.callerTerminalId);
   const { sessionId } = session.value;
   const dataRoot = join(agentDir, "pelegate");
+  const claimRewakeGuard = (): (() => void) | undefined => {
+    const path = join(
+      dataRoot,
+      "locks",
+      `hook-${createHash("sha256").update(sessionId).digest("hex")}`,
+    );
+    try {
+      return claimProcessLock(path, { name: "rewake watch" });
+    } catch (error) {
+      if (error instanceof ProcessLockOccupiedError) return undefined;
+      throw error;
+    }
+  };
+  if (childMode && (command.name === "mcp" || command.name === "hook")) {
+    try {
+      return await runChild(command, {
+        ctx: {
+          env,
+          agentDir,
+          cwd,
+          clock,
+          sessionId: command.name === "mcp" ? (env.CLAUDE_CODE_SESSION_ID ?? sessionId) : sessionId,
+          ...(endpoint.callerTerminalId !== undefined
+            ? { terminalId: endpoint.callerTerminalId }
+            : {}),
+        },
+        hc,
+        logger,
+        settings,
+        hookInput,
+        claimRewakeGuard,
+      });
+    } finally {
+      await hc.close();
+    }
+  }
   const store = new FileMailboxStore({
     mailboxRoot: join(dataRoot, "mailboxes"),
     peersRoot: join(dataRoot, "peers"),
@@ -178,19 +228,7 @@ async function run(argv: string[]): Promise<number> {
       },
       out: (text) => console.log(text),
       err: (text) => console.error(text),
-      claimRewakeGuard: () => {
-        const path = join(
-          dataRoot,
-          "locks",
-          `hook-${createHash("sha256").update(sessionId).digest("hex")}`,
-        );
-        try {
-          return claimProcessLock(path, { name: "rewake watch" });
-        } catch (error) {
-          if (error instanceof ProcessLockOccupiedError) return undefined;
-          throw error;
-        }
-      },
+      claimRewakeGuard,
       serveMcp: async () => {
         const server = createMcpServer({
           tools: mcpTools({
@@ -216,6 +254,64 @@ async function run(argv: string[]): Promise<number> {
   } finally {
     await hc.close();
   }
+}
+
+/** The delegated-child commands (the PELEGATE_* contract is in the environment). */
+async function runChild(
+  command: Command,
+  deps: {
+    ctx: Parameters<typeof childRewake>[0]["ctx"];
+    hc: ReturnType<typeof createHcClient>;
+    logger: Logger;
+    settings: Parameters<typeof openChildMcp>[0]["settings"];
+    hookInput: ReturnType<typeof parseHookInput>;
+    claimRewakeGuard: () => (() => void) | undefined;
+  },
+): Promise<number> {
+  const { ctx, logger } = deps;
+  if (command.name === "hook" && command.action === "rewake")
+    return childRewake({
+      ctx,
+      timeoutMs: command.timeoutMs,
+      claimGuard: deps.claimRewakeGuard,
+      err: (text) => console.error(text),
+    });
+  if (command.name === "hook") {
+    childStop({ ctx, input: deps.hookInput, err: (text) => console.error(text) });
+    return 0;
+  }
+  let child: ReturnType<typeof openChildMcp>;
+  try {
+    child = openChildMcp({
+      ctx,
+      ids: nodeIds,
+      logger,
+      pelegateVersion: packageVersion(),
+      settings: deps.settings,
+      hc: deps.hc,
+      realCwd: () => nodeEndpointFs.realpath(ctx.cwd),
+    });
+  } catch (error) {
+    console.error(`pelegate mcp: ${error instanceof Error ? error.message : String(error)}`);
+    return EXIT_USAGE;
+  }
+  const server = createMcpServer({
+    tools: child.tools,
+    info: { name: "pelegate", version: packageVersion() },
+    log: (m) => logger.warn(m),
+  });
+  const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  try {
+    await serveLines(
+      server,
+      input,
+      (frame) => process.stdout.write(`${frame}\n`),
+      (m) => logger.warn(m),
+    );
+  } finally {
+    await child.close();
+  }
+  return 0;
 }
 
 process.exitCode = await main();

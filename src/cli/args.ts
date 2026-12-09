@@ -10,6 +10,7 @@ export type Command =
   | { name: "watch"; timeoutMs: number }
   | { name: "mcp" }
   | { name: "hook"; action: "settings" }
+  | { name: "hook"; action: "stop" }
   | { name: "hook"; action: "rewake"; timeoutMs: number };
 
 export interface ParsedArgs {
@@ -36,6 +37,7 @@ export const USAGE = [
   "  mcp                          serve whoami, list_peers and message_peer as an MCP server on stdio",
   "  hook rewake [--timeout-ms N] run by a Claude Code asyncRewake hook: wait for a message, exit 2 with it on stderr",
   "  hook settings                print a Claude Code settings JSON that registers the rewake hook",
+  "  hook stop                    run by a Claude Code Stop hook: in a delegated child, record the finished turn for the owner; else a no-op",
   "--text prints human-readable output instead of JSON. Put it first, or right after `message`.",
   "exit codes: 0 ok, 2 service failure, 3 watch timed out, 64 usage or configuration error",
 ].join("\n");
@@ -97,11 +99,11 @@ export function parseArgs(argv: readonly string[]): ParseResult {
     }
     case "hook": {
       const [action, ...flags] = tail;
-      if (action === "settings") {
-        // The output is a settings file, so there is no output mode to select.
+      if (action === "settings" || action === "stop") {
+        // The output is a settings file (or nothing, for stop), so there is no output mode to select.
         if (output === "text" || flags.length > 0)
           return usage(
-            `\`hook settings\` takes no arguments or options, got ${JSON.stringify([...(output === "text" ? ["--text"] : []), ...flags].join(" "))}. Action: run plain \`pelegate hook settings\`.`,
+            `\`hook ${action}\` takes no arguments or options, got ${JSON.stringify([...(output === "text" ? ["--text"] : []), ...flags].join(" "))}. Action: run plain \`pelegate hook ${action}\`.`,
           );
         return { ok: true, args: { command: { name: "hook", action }, output } };
       }
@@ -115,7 +117,7 @@ export function parseArgs(argv: readonly string[]): ParseResult {
         };
       }
       return usage(
-        `\`hook\` needs an action, got ${action === undefined ? "nothing" : JSON.stringify(action)}. Action: run \`pelegate hook rewake\` or \`pelegate hook settings\`.`,
+        `\`hook\` needs an action, got ${action === undefined ? "nothing" : JSON.stringify(action)}. Action: run \`pelegate hook rewake\`, \`pelegate hook stop\` or \`pelegate hook settings\`.`,
       );
     }
     default:
