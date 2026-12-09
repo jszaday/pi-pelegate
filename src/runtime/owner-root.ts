@@ -87,7 +87,7 @@ import {
   type ToolCallInfo,
   type ToolRegistration,
 } from "../adapters/pi-tools.ts";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { TSchema } from "typebox";
 
 // ---------------------------------------------------------------------------------------------
@@ -434,6 +434,10 @@ export class OwnerSide {
         : {}),
       ownerEnv: deps.env,
       extensionPath: deps.extensionPath,
+      claudeRuntime: {
+        nodePath: process.execPath,
+        mainPath: join(dirname(deps.extensionPath), "cli", "main.ts"),
+      },
       asLeaf,
       ownerModel: input.ownerModel,
     });

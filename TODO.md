@@ -218,3 +218,23 @@ Deferred items only. Priority: P2 important, P3 later.
 - Current behavior: Claude Code's `/clear` starts a new session id, so `hook rewake` arms under the new id and messages sent to the old id stay in its inbox until peer inbox collection removes them. The old id's watch lingers until its timeout.
 - Trigger: a user reports messages lost across `/clear`. A fix would drain or forward the old inbox on `SessionStart` with source `clear`, which needs the previous id (not in the hook payload) and a store method to move records.
 - Pointer: `TODO(hook-clear-inbox)` in `src/cli/main.ts`.
+
+## P3: `claude-settings-single-source`
+
+- Current behavior: the Claude hook settings JSON is built twice: `claudeSettings` in `src/core/claude-launch.ts` (launch) and `hookSettings` in `src/cli/hook.ts` (the layer rules forbid core importing cli), so the two must be kept in step by hand.
+- Trigger: either copy changes, or the layer rules allow a shared pure module.
+
+## P3: `claude-resume`
+
+- Current behavior: `resume_agent` of an agent whose definition has `harness: claude` fails with `launch_failed` ("resuming a Claude Code child is not supported yet"); pi session files are the only resumable kind.
+- Trigger: the Claude child runtime can reopen a session (`claude --resume <id>` with the same settings and MCP flags) and the session reader can locate Claude sessions.
+
+## P3: `claude-definition-args`
+
+- Current behavior: a `harness: claude` definition contributes only `--model`; its body prompt, tool policy, context inheritance and thinking level are ignored, and `skills` or `extensions` are rejected.
+- Trigger: a Claude definition needs its body as the system prompt or a tool allowlist.
+
+## P3: `claude-trust-prompt`
+
+- Current behavior: a Claude child in a never-trusted cwd stops at Claude Code's folder-trust dialog; the owner detects it by screen text (`CLAUDE_TRUST_PROMPT_PATTERNS`, unconfirmed live) and fails the launch with the action to run `claude` once in that directory.
+- Trigger: Claude Code gains a flag or setting to pre-trust a folder; or a live run shows the phrases differ.

@@ -34,6 +34,17 @@ export function definitionLaunchArgs(
   const args: string[] = [];
   const model = input.model ?? configuredModel(frontmatter);
   if (model !== undefined) args.push("--model", model);
+  if (frontmatter.harness === "claude") {
+    // Claude Code takes only the model from a definition. TODO(claude-definition-args): the body
+    // prompt, tool policy, context inheritance and thinking level are not mapped yet; skills and
+    // extensions are pi concepts and rejected.
+    for (const field of ["skills", "extensions"] as const)
+      if ((frontmatter[field]?.length ?? 0) > 0)
+        throw new Error(
+          `agent ${definition.name} field ${field}: not supported with harness claude. Remove ${field} from the definition or set harness: pi.`,
+        );
+    return args;
+  }
   // A model chosen at assignment time gets pi's default thinking for it, not the definition's.
   const thinking =
     input.thinking ?? (input.model === undefined ? configuredThinking(definition) : undefined);

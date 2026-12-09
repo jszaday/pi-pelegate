@@ -270,7 +270,8 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
       throw new Error(
         `Thinking level ${JSON.stringify(request.thinking)} is not valid. Use one of off, minimal, low, medium, high, xhigh, max.`,
       );
-    const skillNames = definition.frontmatter.skills ?? [];
+    const skillNames =
+      definition.frontmatter.harness === "claude" ? [] : (definition.frontmatter.skills ?? []);
     const skillRefs = skillNames.length ? await source.resolveSkills(skillNames, request.cwd) : [];
     const resolved = new Set(skillRefs.map((skill) => skill.name));
     const missingSkills = skillNames.filter((name) => !resolved.has(name));

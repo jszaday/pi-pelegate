@@ -218,3 +218,26 @@ test("an invalid thinking level in the definition fails with the allowed levels"
     /Use one of off, minimal/,
   );
 });
+
+test("harness claude contributes only the model; skills and extensions are rejected", () => {
+  const claude = (frontmatter: Record<string, unknown>) =>
+    ({
+      name: "c",
+      path: "/c.md",
+      origin: "global",
+      frontmatter: { harness: "claude", ...frontmatter },
+      body: "",
+    }) as AgentDefinition;
+  assert.deepEqual(
+    definitionLaunchArgs(claude({ model: "opus", thinking: "high", noTools: true }), {}),
+    ["--model", "opus"],
+  );
+  assert.throws(
+    () => definitionLaunchArgs(claude({ skills: ["x"] }), {}),
+    /field skills: not supported with harness claude/,
+  );
+  assert.throws(
+    () => definitionLaunchArgs(claude({ extensions: ["x"] }), {}),
+    /field extensions: not supported with harness claude/,
+  );
+});

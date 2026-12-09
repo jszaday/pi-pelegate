@@ -18,6 +18,12 @@
 import type { HcLabels, HcRunParams, TerminalId } from "../ports/hc.ts";
 import type { Env, PelegateEnvName } from "../ports/runtime.ts";
 import type { Settings } from "../settings/schema.ts";
+import {
+  CLAUDE_ENV_ALWAYS,
+  CLAUDE_ENV_CREDENTIALS,
+  claudeArgs,
+  type ClaudeRuntimePaths,
+} from "../core/claude-launch.ts";
 import { agentLabels, type AgentLabelValues } from "./shared/hc-labels.ts";
 
 /** The `env` executable that wraps a clean-environment launch. */
@@ -61,8 +67,12 @@ export interface LaunchContract {
 
 export interface LaunchInput {
   settings: LaunchSettings;
-  /** Absolute path of the pi executable (resolved by the caller). */
+  /** Absolute path of the executable of the child's harness (resolved by the caller): pi or claude. */
   piPath: string;
+  /** Which program `piPath` is; absent means pi. */
+  harness?: "pi" | "claude";
+  /** Claude harness only: the node and `main.ts` paths its hooks and MCP server run. */
+  claudeRuntime?: ClaudeRuntimePaths;
   /** Absolute path of pelegate's `src/index.ts`, passed as `--extension`. */
   extensionPath: string;
   session: LaunchSession;
@@ -138,9 +148,15 @@ export function childEnv(input: LaunchInput): { env: Record<string, string>; war
   const warnings: string[] = [];
   const reserved = new Set(launch.keepTerminalEnv);
   const env: Record<string, string> = {};
+  // A Claude child always keeps PATH and HOME (credentials, helpers) and its own credential names,
+  // even when launch.envPassthrough was narrowed; the pi variables are meaningless to it.
+  const claude = input.harness === "claude";
+  const passthrough = claude
+    ? [...launch.envPassthrough, ...CLAUDE_ENV_ALWAYS, ...CLAUDE_ENV_CREDENTIALS]
+    : launch.envPassthrough;
   for (const [name, value] of Object.entries(input.ownerEnv)) {
     if (value === undefined) continue;
-    if (!launch.envPassthrough.some((pattern) => matchesEnvPattern(pattern, name))) continue;
+    if (!passthrough.some((pattern) => matchesEnvPattern(pattern, name))) continue;
     if (name.startsWith("PELEGATE_") || reserved.has(name) || name.startsWith("HC_")) continue;
     if (!VARIABLE_NAME.test(name)) {
       warnings.push(
@@ -150,9 +166,11 @@ export function childEnv(input: LaunchInput): { env: Record<string, string>; war
     }
     env[name] = value;
   }
-  env.PI_CODING_AGENT_DIR = input.agentDir;
-  env.PI_PROGRAM_STATUS = "1";
-  env.PI_SUBAGENT_CHILD = "1";
+  if (!claude) {
+    env.PI_CODING_AGENT_DIR = input.agentDir;
+    env.PI_PROGRAM_STATUS = "1";
+    env.PI_SUBAGENT_CHILD = "1";
+  }
   Object.assign(env, contractEnv(input.contract));
   return { env, warnings };
 }
@@ -161,15 +179,30 @@ export function buildLaunch(input: LaunchInput): LaunchBuild {
   const { launch } = input.settings;
   const { env, warnings } = childEnv(input);
   const modelFromPlan = input.definitionArgs.includes("--model");
-  const piArgs = [
-    "--extension",
-    input.extensionPath,
-    ...sessionArgs(input.session),
-    ...(launch.approveProject ? ["--approve"] : []),
-    ...(modelFromPlan || input.ownerModel === undefined ? [] : ["--model", input.ownerModel]),
-    ...input.definitionArgs,
-    ...launch.extraArgs,
-  ];
+  let piArgs: string[];
+  if (input.harness === "claude") {
+    if (input.session.mode !== "fresh" || !input.claudeRuntime)
+      throw new Error(
+        "A Claude child launches fresh with the node and main.ts paths; resume of Claude children is not supported (TODO(claude-resume)). This is an internal error: report it.",
+      );
+    piArgs = claudeArgs({
+      sessionId: input.session.sessionId,
+      paths: input.claudeRuntime,
+      ...(input.ownerModel === undefined ? {} : { ownerModel: input.ownerModel }),
+      definitionArgs: input.definitionArgs,
+      extraArgs: launch.extraArgs,
+    });
+  } else {
+    piArgs = [
+      "--extension",
+      input.extensionPath,
+      ...sessionArgs(input.session),
+      ...(launch.approveProject ? ["--approve"] : []),
+      ...(modelFromPlan || input.ownerModel === undefined ? [] : ["--model", input.ownerModel]),
+      ...input.definitionArgs,
+      ...launch.extraArgs,
+    ];
+  }
   let argv: string[];
   if (launch.cleanEnv) {
     // A kept name hc is not known to set is passed only when the owner has it too: env -S would

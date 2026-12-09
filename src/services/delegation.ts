@@ -66,6 +66,7 @@ import type {
   SessionReader,
 } from "../ports/store.ts";
 import { serializeSettings } from "../settings/resolve.ts";
+import { looksLikeClaudeTrustPrompt, type ClaudeRuntimePaths } from "../core/claude-launch.ts";
 import { buildLaunch, type LaunchHost } from "./launch.ts";
 import { isAbortError } from "./shared/abort.ts";
 import {
@@ -110,6 +111,8 @@ export interface DelegationDeps extends CommonDeps {
   ownerEnv: Env;
   /** Absolute path of pelegate's `src/index.ts`, passed to children as `--extension`. */
   extensionPath: string;
+  /** The node and `src/cli/main.ts` paths a Claude child's hooks and MCP server run; required to launch `harness: claude`. */
+  claudeRuntime?: ClaudeRuntimePaths;
   /** definitions/ `asLeaf`: the definition as it must run at the depth limit (D2). */
   asLeaf(definition: AgentDefinition): AgentDefinition;
   /** The owner's current model as `provider/id`, inherited by fresh children without a model (D1). */
@@ -308,6 +311,28 @@ export class Delegation implements DelegationService {
     const run = this.#queue.then(fn, fn);
     this.#queue = run.catch(() => undefined);
     return run;
+  }
+
+  /** The screen's raw tail text, or undefined when it cannot be read. */
+  async #screenText(terminal: TerminalId): Promise<string | undefined> {
+    try {
+      return (await this.#d.hc.read(terminal, { lines: this.#d.settings.inspect.lines })).text;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** A Claude child stuck on its folder-trust dialog fails fast; no flag pre-answers it. */
+  async #trustPromptFailure(r: Reserved, terminal: TerminalId): Promise<Outcome<true> | undefined> {
+    if (r.target.definition.frontmatter.harness !== "claude") return undefined;
+    const text = await this.#screenText(terminal);
+    if (text === undefined || !looksLikeClaudeTrustPrompt(text)) return undefined;
+    return fail(
+      "launch_failed",
+      `The Claude Code child ${JSON.stringify(r.label)} (terminal ${terminal}) is waiting on its folder-trust prompt for ${r.target.cwd}.${await this.#screenExcerpt(terminal)}`,
+      `Run \`claude\` once in ${r.target.cwd} and accept the trust prompt, then retry.`,
+      { label: r.label, terminalId: terminal, cwd: r.target.cwd },
+    );
   }
 
   async #screenExcerpt(terminal: TerminalId): Promise<string> {
@@ -657,14 +682,32 @@ export class Delegation implements DelegationService {
 
   async #launch(target: LaunchTarget, signal: AbortSignal): Promise<Outcome<DelegateResult>> {
     const { host, catalog, settings } = this.#d;
-    const piPath = await host.resolveCommand(settings.launch.piCommand, signal);
+    const claude = target.definition.frontmatter.harness === "claude";
+    if (claude && target.mode === "resume")
+      return fail(
+        "launch_failed",
+        `Agent ${target.definition.name} runs on Claude Code, and resuming a Claude Code child is not supported yet.`,
+        "Start a fresh agent and attach the earlier work as files.",
+        { definition: target.definition.name },
+      ); // TODO(claude-resume)
+    if (claude && !this.#d.claudeRuntime)
+      return fail(
+        "launch_failed",
+        `Agent ${target.definition.name} runs on Claude Code, but this runtime has no path to pelegate's CLI.`,
+        "Report this as a bug: the owner root must supply claudeRuntime.",
+        { definition: target.definition.name },
+      );
+    const command = claude ? settings.launch.claudeCommand : settings.launch.piCommand;
+    const piPath = await host.resolveCommand(command, signal);
     signal.throwIfAborted();
     if (!piPath)
       return fail(
         "launch_failed",
-        `The pi executable ${JSON.stringify(settings.launch.piCommand)} was not found or is not executable.`,
-        "Install pi, or set launch.piCommand in your global pelegate settings to its absolute path.",
-        { command: settings.launch.piCommand },
+        `The ${claude ? "claude" : "pi"} executable ${JSON.stringify(command)} was not found or is not executable.`,
+        claude
+          ? "Install Claude Code, or set launch.claudeCommand in your global pelegate settings to its absolute path."
+          : "Install pi, or set launch.piCommand in your global pelegate settings to its absolute path.",
+        { command },
       );
     let plan: LaunchPlan;
     try {
@@ -1023,6 +1066,9 @@ export class Delegation implements DelegationService {
       const built = buildLaunch({
         settings,
         piPath,
+        ...(target.definition.frontmatter.harness === "claude"
+          ? { harness: "claude" as const, claudeRuntime: this.#d.claudeRuntime! }
+          : {}),
         extensionPath,
         session:
           target.mode === "fresh"
@@ -1257,6 +1303,7 @@ export class Delegation implements DelegationService {
     let gone: string | undefined;
     let eventsDown = false;
     let diagnosed = false;
+    let nextTrustCheck = startedAt + settings.launch.startDiagnosticTimeoutMs;
     const subscription = hc.subscribe(
       { terminal },
       this.#guard.callback((item: Parameters<Parameters<HcBackend["subscribe"]>[1]>[0]) => {
@@ -1303,6 +1350,16 @@ export class Delegation implements DelegationService {
             "Read the screen output above for the cause, fix it (a missing program, a bad flag or a crash in pi's startup), then retry.",
             { label: r.label, terminalId: terminal },
           );
+        }
+        if (clock.now() >= nextTrustCheck) {
+          nextTrustCheck = clock.now() + settings.launch.startDiagnosticTimeoutMs;
+          const trust = await this.#trustPromptFailure(r, terminal);
+          signal.throwIfAborted();
+          if (trust) {
+            const late = this.#readStartup(r);
+            if (late) return await this.#startupOutcome(late, r, terminal);
+            return trust;
+          }
         }
         if (!diagnosed && clock.now() - startedAt >= settings.launch.startDiagnosticTimeoutMs) {
           diagnosed = true;
