@@ -68,7 +68,7 @@ async function put(root: string, file: string, text: string): Promise<string> {
 
 const md = (frontmatter: string, body = "") => `---\n${frontmatter}\n---\n${body}`;
 
-test("the bundled definitions are the general delegation agents and none of the supervisor roles", async () => {
+test("the bundled catalog is exactly one neutral generalist that inherits pi's defaults", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pelegate-def-test-"));
   const catalog = createDefinitionCatalog({
     source: {
@@ -84,21 +84,25 @@ test("the bundled definitions are the general delegation agents and none of the 
     assert.deepEqual(warnings, []);
     assert.deepEqual(
       definitions.map((d) => d.name),
-      ["generalist", "implementer", "researcher", "reviewer", "scout", "ship", "validator"],
+      ["generalist"],
     );
-    for (const definition of definitions) {
-      assert.equal(definition.origin, "builtin");
-      assert.equal(definition.frontmatter.enabled, true);
-      const text = JSON.stringify(definition);
-      assert.doesNotMatch(
-        text,
-        /herdsman|supervisor|coordinator|manager|chief|codemode|powershell/i,
-        definition.name,
-      );
-      const plan = await catalog.plan(definition, { cwd: dir });
-      assert.ok(plan.args.includes("--no-context-files"), definition.name);
-      await plan.dispose();
-    }
+    const [generalist] = definitions;
+    assert.equal(generalist!.origin, "builtin");
+    assert.equal(generalist!.frontmatter.enabled, true);
+    assert.match(generalist!.frontmatter.description ?? "", /placeholder/i);
+    assert.doesNotMatch(JSON.stringify(generalist), /herdsman|supervisor|coordinator|codemode/i);
+    const plan = await catalog.plan(generalist!, { cwd: dir });
+    // Negative control: the former generalist emitted all of these.
+    for (const flag of [
+      "--no-extensions",
+      "--no-skills",
+      "--tools",
+      "--exclude-tools",
+      "--no-tools",
+      "--no-context-files",
+    ])
+      assert.ok(!plan.args.includes(flag), flag);
+    await plan.dispose();
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

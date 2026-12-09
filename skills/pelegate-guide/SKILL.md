@@ -33,7 +33,7 @@ Each unresolved unit of work has one executor. After a successful delegation, st
 ## Pick the appropriate scope
 
 - **Work locally** when the task is small, inseparable from work you must own, or delegation would add more coordination than value.
-- **Delegate to an agent** when bounded work benefits from a separate context or responsibility. Choose the most focused eligible definition from `list_agents`; use a general-purpose one when no focused one fits. Do not assume a fixed roster.
+- **Delegate to an agent** when bounded work benefits from a separate context or responsibility. Choose the most focused eligible definition from `list_agents`; use a general-purpose one when no focused one fits. Do not assume a fixed roster: the only bundled definition is a blank `generalist`, and the user adds or replaces definitions (README, "Agent definitions"). If a named definition does not exist, say so and suggest defining it instead of substituting.
 - **Nested delegation** only when the delegated work itself benefits from decomposition. A child can delegate only below `delegation.maxAgentDepth` (default 4), only to definitions its own definition allows, and the whole tree is capped by `delegation.maxScopeAgents`.
 - **Resume** with `resume_agent` when a known, eligible historical session carries substantial context for the next task; otherwise start fresh and pass the earlier handoff as `files`. Retired sessions cannot be resumed while `delegation.contextRetirement` is on.
 

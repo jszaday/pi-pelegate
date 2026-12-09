@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- **Breaking:** the bundled agent definitions are reduced to a single neutral `generalist`, a placeholder to disable or replace. It no longer sets `noExtensions`, tools or a prompt with workflow rules, so a child started from it keeps the user's extensions, skills and context files.
+
+### Removed
+
+- **Breaking:** the bundled `implementer`, `researcher`, `reviewer`, `scout`, `ship` and `validator` definitions. Delegating to one now fails with the unknown-definition error; define it in `<agentDir>/pelegate/agents` or `.pi/pelegate/agents` (see the README, "Agent definitions").
+
 ## [0.1.0] - 2026-12-04
 
 First release: a pi extension that ports agent delegation and messaging from pi-herdsman onto herdr-core (`hc`).
