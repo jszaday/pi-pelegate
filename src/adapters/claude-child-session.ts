@@ -4,13 +4,15 @@
 //
 // Decisions:
 // - `sendUserMessage` queues the text with its InjectMode and returns once it is durable. Claude
-//   Code receives it when `hook rewake` prints it; the mode does not change how (a steer arriving
-//   mid-turn waits for the next arm, see TODO(claude-child-steer-at-stop)).
+//   Code receives it when `hook rewake` prints it, or, when the turn is about to end, as the Stop
+//   hook's block decision (`hook stop`); the mode does not change how.
 // - `isIdle` is true from construction (a fresh Claude Code session waits for input) until the
 //   first injection, false from every injection until the next settle event. Claude Code reports
 //   no other state, so a text that reaches a session that is mid-turn leaves it non-idle.
-// - Each event in the settled queue is one `onSettled`: `aborted` is always false because Claude
-//   Code's Stop hook does not run on a user interrupt (TODO(claude-child-abort)). The event is
+// - Each event in the settled queue is one `onSettled` with `aborted` false: Claude Code's Stop
+//   hook does not run on a user interrupt, so an interrupted turn writes no event. `abort()`, which
+//   the runtime calls when the owner interrupts a non-idle session (after hc has sent the terminal
+//   its interrupt), reports that turn itself as one `onSettled({ aborted: true })`. The event is
 //   removed after the listeners ran and remembered by name, so a failed removal is not replayed.
 // - A settle listener that throws leaves its event in the queue and is retried by the next poll, up
 //   to MAX_SETTLE_ATTEMPTS, after which the event is dropped with an error (a deterministic failure
@@ -135,10 +137,28 @@ export class ClaudeChildSession implements ChildSession {
     this.#idle = false;
   }
 
-  // TODO(claude-child-abort): P2. Claude Code's Stop hook does not run on a user interrupt, so an
-  // interrupted turn produces no settle and the runtime keeps waiting for one. Current behavior:
-  // no-op; the owner's interrupt_agent already sends hc's interrupt to the terminal.
-  abort(): void {}
+  /**
+   * The owner interrupted a turn. Claude Code's Stop hook does not run on an interrupt, so no settle
+   * will come from it: report the aborted settle here, which lets the runtime send its continuation
+   * text. If the interrupt did not land and the turn ends normally, its Stop settle arrives later
+   * and is handled as any other (the request is then finished with that turn's text).
+   *
+   * TODO(claude-child-abort): P2. No `hook rewake` is armed after an interrupt, so the continuation
+   * text this settle makes the runtime queue is not delivered until something wakes Claude.
+   */
+  abort(): void {
+    this.#idle = true;
+    const info: SettledInfo = { aborted: true };
+    for (const listener of this.#listeners) {
+      try {
+        listener(info);
+      } catch (error) {
+        this.#o.logger.error("claude-child-session: a settle listener threw on abort", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+  }
 
   isIdle(): boolean {
     return this.#idle;

@@ -305,6 +305,27 @@ test("a steer arriving as the child stops continues the turn, and the next stop 
   assert.equal(result.kind === "result" && result.text, "done with test");
 });
 
+test("an interrupt record settles the interrupted turn and queues the continuation", async (t) => {
+  const f = await fixture(t);
+  const child = f.open();
+  await child.started;
+  f.queues.injections.clear(); // hook rewake delivered the first request
+  f.store.append(f.mailbox, "interrupt", {
+    ...f.base(),
+    kind: "interrupt",
+    requestId: f.requestId,
+    text: "do this instead",
+  });
+  child.runtime.poll();
+  await f.w.clock.advanceAsync(300);
+  await child.runtime.whenIdle();
+  const queued = f.queues.injections.list();
+  assert.equal(queued.length, 1, "the continuation is queued without any Stop hook");
+  assert.equal(queued[0]!.value.mode, "prompt");
+  assert.match(queued[0]!.value.text, /do this instead/);
+  assert.equal(f.store.list(f.mailbox, ["result"]).length, 0, "an interrupt is not a result");
+});
+
 test("hook stop prints nothing and settles when no injection is queued", async (t) => {
   const f = await fixture(t, { request: false });
   const out: string[] = [];

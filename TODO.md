@@ -246,8 +246,8 @@ Deferred items only. Priority: P2 important, P3 later.
 
 ## P2: `claude-child-abort`
 
-- Current behavior: a Claude Code child's `ClaudeChildSession.abort()` does nothing. Claude Code's `Stop` hook does not run on a user interrupt, so an interrupted turn produces no settle: the runtime keeps `pendingInterrupt` and never sends the continuation text. The owner's `interrupt_agent` still sends hc's interrupt to the terminal.
-- Trigger: a live test shows an interrupted Claude child stays stuck, or a Claude Code release adds a hook for interrupted turns (a synthetic aborted settle from `abort()` is the likely fix, once the interrupt is confirmed to land).
+- Current behavior: an interrupted Claude Code child settles as `aborted` (`abort()` in `src/adapters/claude-child-session.ts`) and the runtime queues the owner's continuation text, but nothing delivers it: Claude Code's `Stop` hook does not run on an interrupt, so no `hook rewake` is armed afterwards, and the child idles at its prompt (observed live; hc's Esc does land). The owner sees the interrupt accepted and no further progress.
+- Trigger: needs a way to wake an idle Claude after an interrupt. Options: type the continuation into the child's own terminal (`hc send`; `HcBackend` has no send method, so the client or a spawned `hc` is needed), or arm `hook rewake` from another hook event that fires while a turn runs (unverified which, if any).
 - Pointer: `abort` in `src/adapters/claude-child-session.ts`.
 
 ## P2: `claude-child-tools-settle`
