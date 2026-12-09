@@ -1176,7 +1176,11 @@ export class ChildRuntime implements ChildRuntimeService {
     const state = this.#readState();
     const requestId = state?.activeRequestId;
     if (!requestId || state.pendingAskId || this.#pending || this.#finishing) return undefined;
+    // One nudge per request. The memory is per runtime instance, so a /reload mid-request can nudge
+    // once more: acceptable, since it is still one extra turn and never an indefinite hold.
     if (this.#nudgedRequestId === requestId) return undefined;
+    // A retired child is already out of context room; an extra turn would only add pressure.
+    if (this.#retired.has(this.#deps.session.sessionId())) return undefined;
     // A child still waiting on its own delegations settles later; the nudge belongs to the real hand-back.
     if (this.#deps.shouldDeferSettle?.()) return undefined;
     this.#nudgedRequestId = requestId;

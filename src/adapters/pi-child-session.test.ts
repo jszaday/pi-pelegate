@@ -452,7 +452,7 @@ test("child session: before settle, a nudge becomes one custom message and a con
     event: unknown,
     ctx: ExtensionContext,
   ) => unknown;
-  assert.deepEqual(handler({ entries }, ctx), {
+  assert.deepEqual(handler({ entries, outcome: "completed" }, ctx), {
     entries: [
       ...entries,
       {
@@ -465,7 +465,11 @@ test("child session: before settle, a nudge becomes one custom message and a con
     continue: true,
   });
   nudge = undefined;
-  assert.equal(handler({ entries }, ctx), undefined, "no nudge: the run settles");
+  assert.equal(
+    handler({ entries, outcome: "completed" }, ctx),
+    undefined,
+    "no nudge: the run settles",
+  );
   assert.deepEqual(calls, ["asked", "asked"]);
 });
 
@@ -479,7 +483,57 @@ test("child session: a throwing nudge listener never blocks the settle; dispose 
     event: unknown,
     ctx: ExtensionContext,
   ) => { continue?: boolean } | undefined;
-  assert.equal(handler({ entries: [] }, ctx)?.continue, true, "the next listener still answers");
+  assert.equal(
+    handler({ entries: [], outcome: "completed" }, ctx)?.continue,
+    true,
+    "the next listener still answers",
+  );
   session.dispose();
   assert.equal(pi.count(), 0);
+});
+
+test("child session: only a completed run is nudged; an errored or aborted one settles", () => {
+  const { pi, ctx, session } = setup();
+  let asked = 0;
+  session.onBeforeSettle(() => {
+    asked += 1;
+    return "wait";
+  });
+  const handler = [...(pi.handlers.get("agent_before_settle") ?? [])][0] as (
+    event: unknown,
+    ctx: ExtensionContext,
+  ) => unknown;
+  for (const outcome of ["error", "aborted", undefined])
+    assert.equal(handler({ entries: [], outcome }, ctx), undefined, String(outcome));
+  assert.equal(asked, 0, "the listener is not even asked");
+  assert.ok(handler({ entries: [], outcome: "completed" }, ctx), "negative control: completed");
+});
+
+test("child session: an injected message wakes pi-bg; a throwing bus never fails the injection", () => {
+  const woke: unknown[] = [];
+  const pi = new FakePi();
+  const host = Object.assign(pi, {
+    events: { emit: (c: string, d: unknown) => woke.push([c, d]) },
+  });
+  const session = new PiChildSession(host as unknown as PiChildHost);
+  const state: CtxState = { idle: true, aborts: 0, usage: undefined };
+  pi.emit("session_start", {}, fakeCtx(state));
+  session.sendUserMessage("steer text", "steer");
+  assert.deepEqual(woke, [["pi-bg:wake", { v: 1, source: "pelegate", reason: "inject:steer" }]]);
+  session.sendHidden({ customType: "x", content: "y", details: { sessionId: "s" } });
+  assert.equal(woke.length, 1, "negative control: hidden guidance does not wake");
+
+  const throwing = new FakePi();
+  const bad = new PiChildSession(
+    Object.assign(throwing, {
+      events: {
+        emit: () => {
+          throw new Error("bus down");
+        },
+      },
+    }) as unknown as PiChildHost,
+  );
+  throwing.emit("session_start", {}, fakeCtx(state));
+  bad.sendUserMessage("still delivered", "prompt");
+  assert.equal(throwing.sent.length, 1);
 });

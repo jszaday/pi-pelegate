@@ -9,7 +9,8 @@
 //   the last assistant `turn_end` of the run (reset on `agent_start`), so an earlier failed turn
 //   never leaks into a later run, and a completed retry supersedes an earlier error candidate.
 // - A run about to settle (`agent_before_settle`) asks the listeners for a nudge; the first text
-//   returned is appended as a custom message entry with `continue: true`, which pi answers with one
+//   returned is appended as a visible custom message entry (`display: true`, so the child's
+//   terminal shows why it took another turn) with `continue: true`, which pi answers with one
 //   more turn. The boundary is skipped for an aborted run, and a listener that throws is ignored, so a bug in a nudge never blocks a settle.
 // - While the session is streaming, a message needs `deliverAs`: `steer` for a steer, `followUp`
 //   for a prompt. An idle session takes it as a new turn.
@@ -29,6 +30,8 @@ import {
   type SessionCompactFailedEvent,
   type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
+import { wakePiBg } from "./pi-bg-wake.ts";
+import type { PiEventEmitter } from "./pi-bg-tasks.ts";
 import type { UsageTotals } from "../ports/records.ts";
 import type {
   ChildSession,
@@ -42,7 +45,10 @@ import type {
 export type PiChildHost = Pick<
   ExtensionAPI,
   "on" | "sendUserMessage" | "sendMessage" | "appendEntry"
->;
+> & {
+  /** pi's event bus; present on a real pi, used to wake a waiting pi-bg task. */
+  events?: PiEventEmitter;
+};
 
 /** A hidden custom message (same shape as the child runtime's `HiddenMessage`). */
 export interface HiddenMessage {
@@ -235,6 +241,9 @@ export class PiChildSession implements ChildSession {
       pi.on(
         "agent_before_settle",
         capture((event) => {
+          // A run that just failed gets no extra model call for a nudge, and an aborted run never
+          // reaches this boundary.
+          if ((event as { outcome?: string }).outcome !== "completed") return undefined;
           for (const listener of this.#beforeSettle) {
             let nudge: string | undefined;
             try {
@@ -357,6 +366,7 @@ export class PiChildSession implements ChildSession {
       text,
       streaming ? { deliverAs: mode === "steer" ? "steer" : "followUp" } : undefined,
     );
+    wakePiBg(this.#pi.events, `inject:${mode}`);
   }
 
   abort(): void {

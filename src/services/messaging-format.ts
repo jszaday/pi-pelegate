@@ -68,8 +68,14 @@ function formatResult(stored: StoredRecord<"result">, ctx: FormatContext): Owner
       `Its request ${record.requestId} is not in the mailbox any more, so this result cannot be matched to a task.`,
     );
   }
-  const text = record.text ?? "";
+  // The warning comes first so a long result cannot bury it; its bytes count against the budget.
+  const warning = runningTasksNotice(record);
   let remaining = ctx.resultMaxBytes;
+  if (warning.length > 0) {
+    parts.push(...warning);
+    remaining = Math.max(0, remaining - bytesOf(warning.join("\n")));
+  }
+  const text = record.text ?? "";
   if (text !== "") {
     const shown = truncateUtf8(text, remaining);
     remaining -= bytesOf(shown);
@@ -81,7 +87,6 @@ function formatResult(stored: StoredRecord<"result">, ctx: FormatContext): Owner
     }
   }
   if (record.error) parts.push(`Error (${record.error.code}): ${record.error.message}`);
-  parts.push(...runningTasksNotice(record));
   if (record.outcome === "exited") {
     parts.push(
       `Check it with inspect_agent, or continue its session with resume_agent using ${ref}.`,

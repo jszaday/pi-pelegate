@@ -218,8 +218,8 @@ export interface ChildSession {
   onSettled(listener: (info: SettledInfo) => void): Unsubscribe;
   /**
    * Called when pi is about to settle a run (`agent_before_settle`, not fired for an aborted run).
-   * A listener returning text asks pi for one more turn that starts with that text as a hidden
-   * user-role message; returning undefined lets the run settle. Optional so sessions without the
+   * A listener returning text asks pi for one more turn that starts with that text as a visible
+   * custom message; it is asked only when the run completed (not on error or abort); returning undefined lets the run settle. Optional so sessions without the
    * boundary never continue.
    */
   onBeforeSettle?(listener: () => string | undefined): Unsubscribe;

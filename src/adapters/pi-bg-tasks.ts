@@ -1,4 +1,4 @@
-// BackgroundTasks over pi-bg's event contract v1 (design section 2.4): the consumer emits
+// BackgroundTasks over pi-bg's event contract v1 (docs/design.md, "Background tasks at hand-back"): the consumer emits
 // `pi-bg:query` on pi's shared in-process event bus and pi-bg fills `reply` synchronously.
 //
 // Decisions:
