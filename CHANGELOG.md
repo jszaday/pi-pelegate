@@ -16,6 +16,7 @@ All notable changes to this project are documented in this file. The format foll
 ### Fixed
 
 - An agent missing from a partial hc snapshot now shows as unknown, not removed, until the authoritative relist lands. (#42)
+- A mailbox that stays unreadable now logs one warning per cause until it reads fine again, instead of one per store change. (#46)
 - A mailbox append no longer fails with "Unable to verify mailbox sequence lock" when the lock holder releases while another sender is contending; this is now treated as contention and retried.
 
 ## [0.1.0] - 2026-12-04

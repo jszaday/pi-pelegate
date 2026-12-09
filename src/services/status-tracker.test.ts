@@ -189,6 +189,31 @@ test("status (#42): an agent missing from a partial snapshot is unknown, not rem
   assert.equal(tracker.status("worker")?.liveness, "live", "the authoritative relist restores it");
 });
 
+test("status (#46): a mailbox that stays unreadable warns once, and again after it recovers", async (t) => {
+  const { w, tracker } = setup(t);
+  await launchAgent(w);
+  await started(tracker);
+  const list = w.store.list.bind(w.store);
+  const warnings = () =>
+    w.logger.at("warn").filter((l) => /could not read an agent's mailbox/.test(l.message)).length;
+  const breakList = (message: string) => {
+    w.store.list = () => {
+      throw new Error(message);
+    };
+  };
+  breakList("disk gone");
+  for (let i = 0; i < 3; i += 1) await tracker.refresh();
+  assert.equal(warnings(), 1, "the same cause logs once");
+  breakList("bad permissions");
+  await tracker.refresh();
+  assert.equal(warnings(), 2, "a different cause logs again");
+  w.store.list = list;
+  await tracker.refresh();
+  breakList("disk gone");
+  await tracker.refresh();
+  assert.equal(warnings(), 3, "a recovered mailbox that fails again logs again");
+});
+
 test("status (R5): finished with an active request and no result appends one synthetic exited result", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w, { state: { piSessionFile: "/s/a.jsonl" } });
