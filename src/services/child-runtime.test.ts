@@ -1955,6 +1955,35 @@ async function withTasks(t: TestContext, extra: Partial<ChildRuntimeDeps> = {}) 
   return { fx, tasks };
 }
 
+test("background: running tasks are published as a bounded summary on the pulse and cleared when they end", async (t) => {
+  const { fx, tasks } = await withTasks(t);
+  const pulse = fx.rt.effectiveSettings().ui.presentationMinIntervalMs;
+  fx.w.clock.advance(pulse);
+  assert.equal(fx.state().backgroundTasks, undefined, "nothing running, nothing published");
+  tasks.tasks = Array.from({ length: 12 }, (_, i) => ({ id: `bg${i + 1}`, command: "sleep 1" }));
+  fx.w.clock.advance(pulse);
+  assert.deepEqual(fx.state().backgroundTasks, {
+    count: 12,
+    ids: ["bg1", "bg2", "bg3", "bg4", "bg5", "bg6", "bg7", "bg8"],
+  });
+  const stamp = fx.state().updatedAt;
+  fx.w.clock.advance(pulse * 3);
+  assert.equal(fx.state().updatedAt, stamp, "an unchanged summary writes nothing");
+  tasks.tasks = [];
+  fx.w.clock.advance(pulse);
+  assert.equal(fx.state().backgroundTasks, undefined, "stale summary is removed, not kept");
+});
+
+test("background: a settle clears the summary when the tasks are gone and keeps it when they remain", async (t) => {
+  const { fx, tasks } = await withTasks(t);
+  tasks.tasks = [TASK];
+  fx.w.clock.advance(fx.rt.effectiveSettings().ui.presentationMinIntervalMs);
+  assert.deepEqual(fx.state().backgroundTasks, { count: 1, ids: ["bg3"] });
+  tasks.tasks = [];
+  await fx.settle();
+  assert.equal(fx.state().backgroundTasks, undefined);
+});
+
 test("background: a turn ending with running tasks is nudged once, naming them", async (t) => {
   const { fx, tasks } = await withTasks(t);
   tasks.tasks = [TASK];

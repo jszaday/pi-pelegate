@@ -74,6 +74,13 @@ export const delegationSection = section({
     maximum: 120000,
     description: "Time between interrupt and kill when stopping an agent.",
   }),
+  stopTasksGraceMs: ms({
+    default: 10000,
+    minimum: 0,
+    maximum: 120000,
+    description:
+      "Time stop and close give an agent that last reported running background tasks (pi-bg) to exit on its own after SIGTERM, before hc kill. pi-bg's own shutdown (TERM, 3 s grace, then KILL) needs about 7 s, and hc kill ends the program about 1 s after the call. 0 skips this and kills as before.",
+  }),
   stopVerifyTimeoutMs: ms({
     default: 10000,
     minimum: 1000,

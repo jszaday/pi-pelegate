@@ -337,3 +337,78 @@ test("close on result refuses an agent that is not finished or was relaunched", 
   assert.equal(world.w.hc.callsTo("terminal.kill").length, 0);
   assert.equal(world.w.hc.peek(done.terminal!.address)?.state, "live");
 });
+
+// -- background tasks (pi-bg): graceful stop and the report (issue #5) ----------------------------
+
+const HELD = { count: 3, ids: ["bg1", "bg2", "bg3"] };
+
+test("stop: an agent holding background tasks exits on SIGTERM, is not killed, and the result names the tasks", async (t) => {
+  const world = await newWorld(t, { settings: fast() });
+  const a = await world.seed({ label: "worker", backgroundTasks: HELD });
+  world.w.hc.setProgram(a.terminal!.address, "stuck");
+  const sent: number[] = [];
+  world.signalProcess = (pid) => {
+    sent.push(pid);
+    world.w.clock.setTimeout(() => world.w.hc.exit(a.terminal!.address), 4000);
+  };
+  world.rebuild();
+  const out = expectOk(await drive(world, world.svc.stop("worker")));
+  assert.deepEqual(sent, [a.terminal!.pid]);
+  assert.deepEqual(out.stopped, ["worker"]);
+  assert.deepEqual(out.tasks, [{ label: "worker", ...HELD, exitedOnItsOwn: true }]);
+  assert.deepEqual(out.warnings, []);
+  assert.equal(
+    world.w.hc.calls.some((c) => c.method === "terminal.kill"),
+    false,
+    "hc kill would end the program about 1 s later, before pi-bg's grace",
+  );
+  assert.equal(world.w.store.readState(a.mailbox)?.lifecycle, "exited");
+});
+
+test("stop: negative control, an agent without tasks is killed as before and reports none", async (t) => {
+  const world = await newWorld(t, { settings: fast() });
+  const a = await world.seed({ label: "worker" });
+  world.w.hc.setProgram(a.terminal!.address, "stuck");
+  const sent: number[] = [];
+  world.signalProcess = (pid) => void sent.push(pid);
+  world.rebuild();
+  const out = expectOk(await drive(world, world.svc.stop("worker")));
+  assert.deepEqual(sent, []);
+  assert.deepEqual(out.tasks, []);
+  assert.equal(
+    world.w.hc.calls.some((c) => c.method === "terminal.kill"),
+    true,
+  );
+});
+
+test("stop: a program that ignores SIGTERM is killed after stopTasksGraceMs, and the result says the tasks may have lost their grace", async (t) => {
+  const world = await newWorld(t, {
+    settings: settingsWith({
+      delegation: { stopGraceMs: 0, stopVerifyTimeoutMs: 1000, stopTasksGraceMs: 2000 },
+    }),
+  });
+  const a = await world.seed({ label: "worker", backgroundTasks: HELD });
+  world.w.hc.setProgram(a.terminal!.address, "stuck");
+  world.signalProcess = () => {};
+  world.rebuild();
+  const out = expectOk(await drive(world, world.svc.stop("worker")));
+  assert.deepEqual(out.stopped, ["worker"]);
+  assert.deepEqual(out.tasks, [{ label: "worker", ...HELD, exitedOnItsOwn: false }]);
+  assert.match(out.warnings.join("\n"), /still live 2000 ms after SIGTERM/);
+});
+
+test("stop: stopTasksGraceMs 0 turns graceful draining off", async (t) => {
+  const world = await newWorld(t, {
+    settings: settingsWith({
+      delegation: { stopGraceMs: 0, stopVerifyTimeoutMs: 1000, stopTasksGraceMs: 0 },
+    }),
+  });
+  const a = await world.seed({ label: "worker", backgroundTasks: HELD });
+  world.w.hc.setProgram(a.terminal!.address, "stuck");
+  const sent: number[] = [];
+  world.signalProcess = (pid) => void sent.push(pid);
+  world.rebuild();
+  const out = expectOk(await drive(world, world.svc.stop("worker")));
+  assert.deepEqual(sent, []);
+  assert.deepEqual(out.tasks, [{ label: "worker", ...HELD, exitedOnItsOwn: false }]);
+});

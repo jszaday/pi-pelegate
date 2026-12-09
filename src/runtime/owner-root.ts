@@ -433,6 +433,9 @@ export class OwnerSide {
       ...(deps.host.realpath
         ? { realpath: (path: string, signal?: AbortSignal) => deps.host.realpath!(path, signal) }
         : {}),
+      signalProcess: (pid, signal) => {
+        process.kill(pid, signal);
+      },
       ownerEnv: deps.env,
       extensionPath: deps.extensionPath,
       asLeaf,

@@ -16,6 +16,8 @@ export const UI_LAYOUT = {
   keptTwo: 2,
   /** Index offset (from the end) of the breadcrumb segment before the current one. */
   penultimateFromEnd: 2,
+  /** Background task ids the status widget's task cell names before `+N`. */
+  taskCellIds: 2,
 } as const;
 
 export const uiSection = section({

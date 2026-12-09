@@ -26,7 +26,8 @@ import type { Clock, Logger } from "../../ports/runtime.ts";
 import type { MailboxEntry, MailboxId, MailboxStore } from "../../ports/store.ts";
 import type { Settings } from "../../settings/schema.ts";
 import { LABEL_LABEL, LABEL_OWNER, LABEL_RUN, LABEL_SCOPE } from "./hc-labels.ts";
-import { terminate } from "./terminate.ts";
+import { terminate, type TerminateDeps } from "./terminate.ts";
+import type { StoppedTasks } from "../../ports/services.ts";
 
 export interface ReapDeps {
   hc: Pick<HcBackend, "hello" | "list" | "get" | "interrupt" | "kill" | "rm">;
@@ -35,6 +36,8 @@ export interface ReapDeps {
   logger: Logger;
   settings: Pick<Settings, "delegation" | "launch">;
   scopeId: string;
+  /** Lets `terminate` signal a child's process so its background tasks shut down gracefully. */
+  signalProcess?: TerminateDeps["signalProcess"];
 }
 
 /** One agent to reap: from a mailbox state, or only from a terminal's labels. */
@@ -65,6 +68,8 @@ export interface ReapReport {
   /** Labels of agents now stopped, roots first, then by level. */
   stopped: string[];
   removed: TerminalId[];
+  /** Stopped agents that last reported background tasks, with how their shutdown went. */
+  tasks: StoppedTasks[];
   /** Labels whose kill could not be confirmed or that were not stopped. */
   unconfirmed: string[];
   warnings: string[];
@@ -211,6 +216,7 @@ export async function reapSubtree(
   const report: ReapReport = {
     stopped: [],
     removed: [],
+    tasks: [],
     unconfirmed: [],
     warnings: [],
     order: [],
@@ -239,7 +245,7 @@ async function reapLevels(
   fenced: ReapTarget[],
   stoppedRuns: Set<string>,
 ): Promise<void> {
-  const { hc, clock, logger, settings } = deps;
+  const { hc, clock, logger, settings, signalProcess } = deps;
   const { signal } = options;
   fence(deps, fenced);
   const seen = new Set(roots.map((r) => r.runId));
@@ -261,21 +267,29 @@ async function reapLevels(
     report.order.push(...live.map((t) => t.runId));
     const results = await Promise.all(
       level.map(async (target) => {
-        if (!target.terminal) return { target, status: "gone" as const, notes: [] as string[] };
+        if (!target.terminal)
+          return {
+            target,
+            status: "gone" as const,
+            notes: [] as string[],
+            drained: undefined as boolean | undefined,
+          };
+        const drainMs = target.state?.backgroundTasks ? settings.delegation.stopTasksGraceMs : 0;
         const done = await terminate(
-          { hc, clock, logger, settings },
+          { hc, clock, logger, settings, ...(signalProcess ? { signalProcess } : {}) },
           {
             terminal: target.terminal.address,
             runId: target.runId,
             ...(target.state?.coreId === undefined ? {} : { expectedCoreId: target.state.coreId }),
             interrupt: true,
+            ...(drainMs > 0 ? { drainMs } : {}),
             signal,
           },
         );
-        return { target, status: done.status, notes: done.warnings };
+        return { target, status: done.status, notes: done.warnings, drained: done.drained };
       }),
     );
-    for (const { target, status, notes } of results) {
+    for (const { target, status, notes, drained } of results) {
       report.warnings.push(...notes);
       const address = target.terminal?.address;
       if (status === "aborted") throw new DOMException("stop aborted", "AbortError");
@@ -283,6 +297,14 @@ async function reapLevels(
         report.stopped.push(target.label);
         stoppedRuns.add(target.runId);
         if (status === "removed" && address) report.removed.push(address);
+        const held = target.state?.backgroundTasks;
+        if (held && target.terminal)
+          report.tasks.push({
+            label: target.label,
+            count: held.count,
+            ids: held.ids,
+            exitedOnItsOwn: drained === true,
+          });
         markExited(deps, target, options.keepSettled);
       } else if (status === "unverified") {
         report.unconfirmed.push(target.label);

@@ -83,7 +83,13 @@ import { fail, ok, type Failure } from "./shared/outcome.ts";
 import { isTerminated, terminate } from "./shared/terminate.ts";
 import { traced } from "./shared/trace.ts";
 import { isFenced } from "./shared/stop-fence.ts";
-import { readScopeWorld, reapSubtree, targetOf, walkSubtree } from "./shared/reap.ts";
+import {
+  readScopeWorld,
+  reapSubtree,
+  targetOf,
+  walkSubtree,
+  type ReapDeps,
+} from "./shared/reap.ts";
 import { readMailboxView } from "./status-facts.ts";
 
 /** Request files: only this session's results, always the snapshot reference, abort rethrown. */
@@ -119,6 +125,11 @@ export interface DelegationDeps extends CommonDeps {
    * Absent: the child's echoed working directory is not verified (services have no fs access).
    */
   realpath?(path: string, signal?: AbortSignal): Promise<string | undefined>;
+  /**
+   * Signals a local process (`process.kill`), so stop and close can let a child holding running
+   * background tasks exit gracefully. Absent: such a child is killed through hc as before.
+   */
+  signalProcess?(pid: number, signal: "SIGTERM"): void;
 }
 
 interface LaunchTarget {
@@ -1344,7 +1355,7 @@ export class Delegation implements DelegationService {
     signal: AbortSignal,
     close?: { runId: string },
   ): Promise<Outcome<StopResult>> {
-    const { identity, store, hc, sessions, settings, clock, logger } = this.#d;
+    const { identity, store, sessions } = this.#d;
     const root = findOwnedAgent(store, identity, label);
     if (!root.ok) return root;
     if (close) {
@@ -1360,7 +1371,7 @@ export class Delegation implements DelegationService {
           { label },
         );
     }
-    const reap = { hc, store, clock, logger, settings, scopeId: identity.scopeId };
+    const reap = this.#reapDeps();
     const world = await readScopeWorld(reap, signal);
     const rootTarget = targetOf(world, root.value);
     // No terminal carries the run label: "gone" is only proof on the core the agent was launched
@@ -1378,7 +1389,7 @@ export class Delegation implements DelegationService {
         "Reconnect to the original core (hc server status shows the core id), then call stop_agent again; the agents may still be running there.",
         { labels: foreign.map((t) => t.label), coreId: world.coreId },
       );
-    const { stopped, removed, warnings } = await reapSubtree(reap, world, [rootTarget], {
+    const { stopped, removed, tasks, warnings } = await reapSubtree(reap, world, [rootTarget], {
       keepSettled: close !== undefined,
       signal,
     });
@@ -1395,9 +1406,23 @@ export class Delegation implements DelegationService {
       label,
       stopped,
       removed,
+      tasks,
       ...(sessionFile ? { sessionFile } : {}),
       warnings,
     });
+  }
+
+  #reapDeps(): ReapDeps {
+    const { hc, store, clock, logger, settings, identity, signalProcess } = this.#d;
+    return {
+      hc,
+      store,
+      clock,
+      logger,
+      settings,
+      scopeId: identity.scopeId,
+      ...(signalProcess ? { signalProcess } : {}),
+    };
   }
 
   /**
@@ -1410,8 +1435,7 @@ export class Delegation implements DelegationService {
     entry: MailboxEntry,
     signal: AbortSignal,
   ): Promise<Failure | undefined> {
-    const { hc, store, clock, logger, settings, identity } = this.#d;
-    const reap = { hc, store, clock, logger, settings, scopeId: identity.scopeId };
+    const reap = this.#reapDeps();
     const out = await reapSubtree(reap, world, [targetOf(world, entry)], {
       keepSettled: true,
       signal,

@@ -233,3 +233,27 @@ test("list_agents: usage is listed per agent; an agent without usage shows none"
   assert.deepEqual(agents[0]!["treeUsage"], usage);
   assert.equal("usage" in agents[1]!, false);
 });
+
+test("list_agents: an agent's running background tasks show count and ids; none, no clause", async () => {
+  const h = makeToolContext();
+  h.stubs.inspection.setResult("listAgents", {
+    ok: true,
+    value: listing({
+      agents: [
+        status({ backgroundTasks: { count: 12, ids: ["bg1", "bg2", "bg3"] } }),
+        status({ label: "solo", backgroundTasks: { count: 1, ids: ["bg9"] } }),
+        status({ label: "idle" }),
+      ],
+    }),
+  });
+  const run = await registerOne(listAgents, { ctx: h.ctx }).run({});
+  assert.match(
+    run.text,
+    /reviewer:.*, 12 background tasks running \(bg1, bg2, bg3 \(\+9 more\)\)\./,
+  );
+  assert.match(run.text, /solo:.*, 1 background task running \(bg9\)\./);
+  assert.doesNotMatch(run.text, /idle:.*background/);
+  const details = run.details as { agents: Array<{ backgroundTasks?: unknown }> };
+  assert.deepEqual(details.agents[0]!.backgroundTasks, { count: 12, ids: ["bg1", "bg2", "bg3"] });
+  assert.equal(details.agents[2]!.backgroundTasks, undefined);
+});

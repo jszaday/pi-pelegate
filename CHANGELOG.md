@@ -4,6 +4,11 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Added
+
+- A parent now sees the pi-bg background tasks a child is running (count and first ids) in the status widget and `list_agents`.
+- `delegation.stopTasksGraceMs`: stopping or closing an agent that reported running background tasks first sends its process SIGTERM and waits for it to exit, so pi-bg stops the tasks with its TERM grace instead of the terminal kill ending them after about a second. `stop_agent` reports which agents held tasks and whether they exited on their own.
+
 ### Changed
 
 - Deferred work is tracked as labelled GitHub issues instead of `TODO.md`, which is removed. Code sites are tagged `TODO(#<issue>)`, and `npm run check` rejects any other `TODO(...)` form and a leftover `TODO.md`.
