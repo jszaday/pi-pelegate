@@ -30,7 +30,7 @@ import { claimProcessLock, ProcessLockOccupiedError } from "../store/lock.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
 import { FilePeerInboxCollector } from "../store/peer-gc.ts";
 import { parseArgs, type Command } from "./args.ts";
-import { childRewake, childStop, openChildMcp } from "./child-main.ts";
+import { childRewake, childStop, openChildMcp, watchChildShutdown } from "./child-main.ts";
 import { resolveAgentDir, resolveHookSession, resolveName } from "./config.ts";
 import {
   collectText,
@@ -154,12 +154,8 @@ async function run(argv: string[]): Promise<number> {
   const name = resolveName(env, session.value.host, endpoint.callerTerminalId);
   const { sessionId } = session.value;
   const dataRoot = join(agentDir, "pelegate");
-  const claimRewakeGuard = (): (() => void) | undefined => {
-    const path = join(
-      dataRoot,
-      "locks",
-      `hook-${createHash("sha256").update(sessionId).digest("hex")}`,
-    );
+  const claimRewakeGuard = (key: string = sessionId): (() => void) | undefined => {
+    const path = join(dataRoot, "locks", `hook-${createHash("sha256").update(key).digest("hex")}`);
     try {
       return claimProcessLock(path, { name: "rewake watch" });
     } catch (error) {
@@ -323,7 +319,7 @@ async function runChild(
     logger: Logger;
     settings: Parameters<typeof openChildMcp>[0]["settings"];
     hookInput: ReturnType<typeof parseHookInput>;
-    claimRewakeGuard: () => (() => void) | undefined;
+    claimRewakeGuard: (key?: string) => (() => void) | undefined;
   },
 ): Promise<number> {
   const { ctx, logger } = deps;
@@ -360,6 +356,13 @@ async function runChild(
     onToolsListed: () => child.markToolsListed(),
   });
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  watchChildShutdown({
+    signals: process,
+    stdout: process.stdout,
+    close: () => child.close(),
+    log: (text) => console.error(text),
+    exit: (code) => process.exit(code),
+  });
   try {
     await serveLines(
       server,
