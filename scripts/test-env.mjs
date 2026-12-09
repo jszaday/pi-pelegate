@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import fs, { mkdtempSync, rmSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -26,3 +27,9 @@ process.on("exit", () => {
   for (const dir of [agentDir, socketDir, runtimeDir])
     rmSync(dir, { recursive: true, force: true });
 });
+
+// Make fsync a no-op in tests. Nothing here depends on durability, and on a real disk the lock and
+// mailbox suites fsync thousands of times: ~40 s and ~25 s on ext4, which exceeds `--test-timeout` for
+// the whole file on Node 22 (see issue #11). Tests that assert fsync calls wrap this stub and still see them.
+fs.fsyncSync = function fsyncSyncStub() {};
+syncBuiltinESMExports();
