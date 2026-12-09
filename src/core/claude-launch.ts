@@ -116,8 +116,9 @@ export const CLAUDE_ENV_CREDENTIALS = [
 
 // TODO(claude-trust-prompt): no flag or setting pre-trusts a folder; the owner detects the dialog by these phrases.
 /**
- * Phrases of Claude Code's folder-trust dialog. NOT confirmed against a live run (no flag pre-answers
- * the dialog); a screen matching any of them is reported as a trust prompt.
+ * Phrases of Claude Code's folder-trust dialog. Confirmed live against Claude Code 2.1.340: a Claude child
+ * launched in an untrusted directory stopped at the dialog and pelegate failed the launch as `launch_failed`
+ * (no flag pre-answers the dialog); a screen matching any of them is reported as a trust prompt.
  */
 export const CLAUDE_TRUST_PROMPT_PATTERNS: readonly RegExp[] = [
   /do you trust the files in this folder/i,
