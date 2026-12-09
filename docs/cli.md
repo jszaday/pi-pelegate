@@ -74,7 +74,7 @@ A single-instance guard per session id (a process lock under `<data root>/locks/
 Known limits:
 
 - One message per wake. A second message stays in the inbox and is delivered on the next arm (at-least-once), which `Stop` provides after the first wake's turn ends.
-- Between a watch ending and the next arm (about a second, while Claude's turn runs) the terminal has no peer label, so a sender gets `not_found` instead of queueing: a sender that fires two messages back to back sees the second refused, and retries after the wake. Observed live.
+- Between a watch ending and the next arm (about a second) no watch is running, but `hook rewake` leaves the terminal's `pelegate.peer*` labels in place, so a sender still resolves the session and the message waits in the inbox for the next arm. The labels are removed only by a plain `watch`; a label on a finished terminal is ignored by `peers`, and a session that ends while its terminal stays live leaves a stale label until that terminal finishes.
 - After 55 idle minutes the watch times out and nothing re-arms until the next `Stop`, so a session idle longer than that stops waking until it is prompted once.
 - `/clear` starts a new session id (`SessionStart` with source `clear`), so messages sent to the old id stay in its inbox; the old session's watch lingers until it times out. See `TODO(hook-clear-inbox)`.
 - Hooks are fixed at launch (above), and `hook rewake` needs `hc` and `peers.enabled` like every peer command.
