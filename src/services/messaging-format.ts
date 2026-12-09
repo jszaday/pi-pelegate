@@ -32,6 +32,7 @@ export interface FormatContext {
 
 const UTF8_CONTINUATION_MASK = 0xc0; // pelegate-protocol: the top two bits of a UTF-8 byte
 const UTF8_CONTINUATION = 0x80; // pelegate-protocol: bit pattern 10xxxxxx marks a continuation byte
+const WARNING_SHARE_DIVISOR = 2; // pelegate-protocol: the warning and the result text split the budget evenly
 const encoder = new TextEncoder();
 const bytesOf = (text: string): number => encoder.encode(text).length;
 
@@ -68,13 +69,14 @@ function formatResult(stored: StoredRecord<"result">, ctx: FormatContext): Owner
       `Its request ${record.requestId} is not in the mailbox any more, so this result cannot be matched to a task.`,
     );
   }
-  // The warning comes first so a long result cannot bury it; its bytes count against the budget.
+  // The warning comes first so a long result cannot bury it; it is cut to half the budget so it
+  // cannot bury the result either, and its bytes count against the budget.
   const warning = runningTasksNotice(record);
   let remaining = ctx.resultMaxBytes;
   if (warning.length > 0) {
     // A record written outside the store is not bounded at write time, so the warning is cut too.
     const warningText = warning.join("\n");
-    const shownWarning = truncateUtf8(warningText, remaining);
+    const shownWarning = truncateUtf8(warningText, Math.floor(remaining / WARNING_SHARE_DIVISOR));
     parts.push(
       shownWarning.length < warningText.length
         ? `${shownWarning}\n[Warning truncated; read the rest with read_evidence on ref ${ref}.]`
