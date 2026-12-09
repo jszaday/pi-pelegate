@@ -15,8 +15,10 @@ export interface DefinitionLaunchInput {
   model?: string;
   /** Assignment thinking level. */
   thinking?: ThinkingLevel;
-  /** File holding the definition body, when it has one. */
+  /** File holding the definition body, when it has one (pi). */
   bodyPromptPath?: string;
+  /** The expanded definition body as text (Claude: it goes inline in argv). */
+  bodyPrompt?: string;
   /** Context files discovered for the child's cwd; used when inheritance is partial. */
   contextFiles?: readonly ContextFileRef[];
   /** Absolute paths of the definition's resolved skills. */
@@ -35,14 +37,18 @@ export function definitionLaunchArgs(
   const model = input.model ?? configuredModel(frontmatter);
   if (model !== undefined) args.push("--model", model);
   if (frontmatter.harness === "claude") {
-    // Claude Code takes only the model from a definition. TODO(claude-definition-args): the body
-    // prompt, tool policy, context inheritance and thinking level are not mapped yet; skills and
-    // extensions are pi concepts and rejected.
+    // Claude Code gets the model and the body (appended to its system prompt, whatever
+    // systemPromptMode says: replacing it would drop Claude Code's own tool instructions).
+    // `claude --help` lists no file variant, so the text is inline in argv and visible in `ps`,
+    // like the inline --settings JSON. TODO(claude-definition-args): tool policy, context
+    // inheritance and thinking level are not mapped yet; skills and extensions are pi concepts and
+    // rejected.
     for (const field of ["skills", "extensions"] as const)
       if ((frontmatter[field]?.length ?? 0) > 0)
         throw new Error(
           `agent ${definition.name} field ${field}: not supported with harness claude. Remove ${field} from the definition or set harness: pi.`,
         );
+    if (input.bodyPrompt) args.push("--append-system-prompt", input.bodyPrompt);
     return args;
   }
   // A model chosen at assignment time gets pi's default thinking for it, not the definition's.

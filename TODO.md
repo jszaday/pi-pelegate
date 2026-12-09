@@ -231,8 +231,13 @@ Deferred items only. Priority: P2 important, P3 later.
 
 ## P3: `claude-definition-args`
 
-- Current behavior: a `harness: claude` definition contributes only `--model`; its body prompt, tool policy, context inheritance and thinking level are ignored, and `skills` or `extensions` are rejected.
-- Trigger: a Claude definition needs its body as the system prompt or a tool allowlist.
+- Current behavior: a `harness: claude` definition contributes `--model` and its body as inline `--append-system-prompt <body>` (always append, whatever `systemPromptMode` says; `claude --help` lists no `--append-system-prompt-file`, so a long body is visible in `ps` and bounded by the argv limit); its tool policy, context inheritance and thinking level are ignored, and `skills` or `extensions` are rejected.
+- Trigger: a Claude definition needs a tool allowlist, `systemPromptMode: replace`, or `claude --help` gains a prompt-file flag (then switch to it to keep the body out of `ps`).
+
+## P2: `neutral-definition-skills`
+
+- Current behavior: the pi-free definition source (`src/adapters/neutral-definition-source.ts`, for a Claude Code owner's MCP server) cannot use pi's skill loader: `resolveSkills` returns none and reports a named warning through `onWarning`, so launching a definition that lists `skills` fails with "lists skills pi cannot find". Context files are not loaded either (the Claude child path ignores them).
+- Trigger: a Claude owner delegates to a pi definition with skills; then port the skill lookup (SKILL.md discovery under the agent dir and project) into the neutral source.
 
 ## P3: `claude-trust-prompt`
 
