@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -215,4 +215,61 @@ test("a definition listing a skill the neutral source finds plans, and one listi
     catalog.plan((await catalog.get("m", dir))!, { cwd: dir }),
     /lists skills pi cannot find: nope/,
   );
+});
+
+test("skill frontmatter pi's YAML accepts is not refused (block scalars, nested keys) and what it refuses is skipped (bare colon)", async (t) => {
+  const { agentDir, cwd, put } = await skillFixture(t);
+  const skills = join(agentDir, "skills");
+  const wrap = (yaml: string) => `---\n${yaml}\n---\nBody\n`;
+  await put(join(skills, "colon", "SKILL.md"), wrap("description: Use when: editing"));
+  await put(
+    join(skills, "folded", "SKILL.md"),
+    wrap("name: fold-name\ndescription: >\n  one\n  two"),
+  );
+  await put(join(skills, "literal", "SKILL.md"), wrap("description: |-\n  one\n  two"));
+  await put(
+    join(skills, "nested", "SKILL.md"),
+    wrap("metadata:\n  author: x\n  tags: [a, b]\ndescription: 'it''s ok' # c\nname: nested"),
+  );
+  await put(join(skills, "numeric", "SKILL.md"), wrap("name: 123\ndescription: d"));
+  await put(join(skills, "nodesc", "SKILL.md"), wrap("description:\n  nested: x"));
+  const shared = { bundledRoot: "/b", agentDir, isProjectTrusted: () => true };
+  const neutral = createNeutralDefinitionSource({ ...shared, configDirName: CONFIG_DIR_NAME });
+  const pi = createPiDefinitionSource({
+    ...shared,
+    getSettings: () => ({ delegation: DEFAULTS.delegation }),
+  });
+  const names = ["colon", "fold-name", "literal", "nested", "123", "numeric", "nodesc"];
+  const viaPi = await pi.resolveSkills(names, cwd);
+  assert.deepEqual(
+    (await neutral.resolveSkills(names, cwd)).map((s) => s.name),
+    viaPi.map((s) => s.name),
+  );
+  assert.deepEqual(
+    viaPi.map((s) => s.name),
+    ["fold-name", "literal", "nested", "numeric"],
+  );
+});
+
+test("a symlinked duplicate of a loaded skill is dropped silently, and a long description warns but loads", async (t) => {
+  const { agentDir, cwd, put } = await skillFixture(t);
+  await put(join(agentDir, "skills", "dup", "SKILL.md"), skillText("dup"));
+  await put(join(agentDir, "skills", "long", "SKILL.md"), skillText("long", "x".repeat(1025)));
+  await mkdir(join(cwd, ".pi", "skills"), { recursive: true });
+  await symlink(join(agentDir, "skills", "dup"), join(cwd, ".pi", "skills", "dup"));
+  const warnings: string[] = [];
+  const source = createNeutralDefinitionSource({
+    bundledRoot: "/b",
+    agentDir,
+    configDirName: ".pi",
+    isProjectTrusted: () => true,
+    onWarning: (m) => warnings.push(m),
+  });
+  const out = await source.resolveSkills(["dup", "long"], cwd);
+  assert.deepEqual(
+    out.map((s) => s.name),
+    ["dup", "long"],
+  );
+  assert.deepEqual(warnings.length, 1);
+  assert.match(warnings[0]!, /description exceeds 1024 characters \(1025\). Shorten it/);
 });
