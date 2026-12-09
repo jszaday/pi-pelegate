@@ -104,4 +104,9 @@ test("pi-bg source: default ref, ref and url overrides, path wins, bad ref refus
     path: "/a/b",
   });
   assert.throws(() => piBgSource({ PELEGATE_SMOKE_PIBG_REF: "--upload-pack=x" }), /branch or tag/u);
+  assert.throws(
+    () => piBgSource({ PELEGATE_SMOKE_PIBG_URL: "--upload-pack=touch /tmp/x" }),
+    /repository URL/u,
+  );
+  assert.throws(() => piBgSource({ PELEGATE_SMOKE_PIBG_URL: "a b" }), /repository URL/u);
 });

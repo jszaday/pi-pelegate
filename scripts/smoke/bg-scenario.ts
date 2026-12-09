@@ -76,7 +76,8 @@ export async function runBgScenario(ctx: BgContext): Promise<void> {
   );
   log(`hand-back ok: not final, lists ${taskId}`);
 
-  // The stop report names the task and says pi-bg stopped it with its TERM grace.
+  // The stop report names the task and says the worker exited without being killed; that the task
+  // itself shut down cleanly is proven below by its log.
   const stop = entries.find(
     (e) => e.message?.role === "toolResult" && e.message.toolName === "stop_agent",
   );
@@ -87,10 +88,10 @@ export async function runBgScenario(ctx: BgContext): Promise<void> {
     `the stop report does not name ${taskId} as the worker's one task: ${stopText}`,
   );
   check(
-    stopText.includes("pi-bg stopped them with its TERM grace"),
-    `the stop report does not say the worker exited and pi-bg stopped its task gracefully: ${stopText}`,
+    stopText.includes("its process exited without this stop killing it"),
+    `the stop report does not say the worker exited without being killed: ${stopText}`,
   );
-  log(`stop report ok: names ${taskId}, graceful`);
+  log(`stop report ok: names ${taskId}, worker not killed`);
 
   // The task ran its TERM trap.
   check(existsSync(ctx.logFile), `the task never wrote ${ctx.logFile}: its TERM trap did not run`);
