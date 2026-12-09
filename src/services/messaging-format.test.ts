@@ -149,20 +149,23 @@ test("a running-tasks list from an unbounded record is cut to the result budget"
     }),
     { ...ctx, resultMaxBytes: 800 },
   )!;
-  assert.match(notice.content, /\[Warning truncated; read the rest with read_evidence/);
+  assert.match(notice.content, /not final\. 1 background task\(s\)/);
+  assert.match(
+    notice.content,
+    /- \.\.\. and 1 more/,
+    "the dropped task is counted, not pointed at",
+  );
+  assert.match(notice.content, /resume_agent/, "the closing advice stays");
+  assert.doesNotMatch(notice.content, /read_evidence/, "no pointer to a place that lacks the list");
   assert.ok(
-    new TextEncoder().encode(notice.content).length < 800 + 1000,
+    new TextEncoder().encode(notice.content).length < 800 + 700,
     "the notice stays near the budget however large the record",
   );
   const small = formatOwnerRecord(
     result({ text: "done", runningTasks: [{ id: "bg3", command: "npm test" }] }),
     ctx,
   )!;
-  assert.doesNotMatch(
-    small.content,
-    /Warning truncated/,
-    "negative control: a small list is whole",
-  );
+  assert.doesNotMatch(small.content, /and \d+ more/, "negative control: a small list is whole");
 });
 
 test("a long running-tasks warning leaves room for the result text", () => {
