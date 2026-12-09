@@ -174,15 +174,34 @@ export async function serveLines(
   server: McpServer,
   lines: AsyncIterable<string>,
   write: (frame: string) => void,
+  log: (message: string) => void = () => {},
 ): Promise<void> {
   const pending = new Set<Promise<void>>();
-  for await (const line of lines) {
+  const iterator = lines[Symbol.asyncIterator]();
+  let stop!: () => void;
+  const stopped = new Promise<"stopped">((resolve) => (stop = () => resolve("stopped")));
+  let failed = false;
+  while (!failed) {
+    const next = await Promise.race([iterator.next(), stopped]);
+    if (next === "stopped" || next.done) break;
+    const line = next.value;
     if (line.trim() === "") continue;
-    const task = server.handle(line).then((frame) => {
-      if (frame !== undefined) write(frame);
-    });
+    const task = server
+      .handle(line)
+      .then((frame) => {
+        if (frame !== undefined) write(frame);
+      })
+      .catch((error: unknown) => {
+        if (failed) return;
+        failed = true;
+        log(
+          `pelegate mcp: could not write a response: ${error instanceof Error ? error.message : String(error)} Action: the client closed the connection; restart the MCP server from the client.`,
+        );
+        stop();
+      });
     pending.add(task);
     void task.finally(() => pending.delete(task));
   }
+  if (failed) void iterator.return?.();
   await Promise.all(pending);
 }

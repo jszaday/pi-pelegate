@@ -174,3 +174,28 @@ test("serveLines frames one response per line, skips blanks and notifications, s
   const parsed = out.map((f) => JSON.parse(f));
   assert.deepEqual(parsed.map((p) => p.id).sort(), [1, 2, null]);
 });
+
+test("serveLines logs a failed write with cause and action, stops serving and resolves", async () => {
+  const { server } = make();
+  const written: string[] = [];
+  const logs: string[] = [];
+  let reads = 0;
+  async function* input() {
+    reads++;
+    yield JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" });
+    reads++;
+    await new Promise(() => {}); // the client is gone: stdin would never end on its own
+  }
+  await serveLines(
+    server,
+    input(),
+    () => {
+      throw new Error("write EPIPE");
+    },
+    (m) => logs.push(m),
+  );
+  assert.deepEqual(written, []);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0]!, /write EPIPE.*Action: /);
+  assert.equal(reads, 2);
+});
