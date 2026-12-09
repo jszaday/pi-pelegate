@@ -241,8 +241,8 @@ Deferred items only. Priority: P2 important, P3 later.
 
 ## P3: `claude-trust-prompt`
 
-- Current behavior: a Claude child in a never-trusted cwd stops at Claude Code's folder-trust dialog; the owner detects it by screen text (`CLAUDE_TRUST_PROMPT_PATTERNS`, unconfirmed live) and fails the launch with the action to run `claude` once in that directory.
-- Trigger: Claude Code gains a flag or setting to pre-trust a folder; or a live run shows the phrases differ.
+- Current behavior: a Claude child in a never-trusted cwd stops at Claude Code's folder-trust dialog; the owner detects it by screen text (`CLAUDE_TRUST_PROMPT_PATTERNS`; confirmed live on Claude Code 2.1.340: the dialog text "Is this a project you created or one you trust?" matched and the launch failed with the screen excerpt and the action) and fails the launch with the action to run `claude` once in that directory.
+- Trigger: Claude Code gains a flag or setting to pre-trust a folder; or a later Claude Code release changes the dialog text (the comment in `src/core/claude-launch.ts` still says "not confirmed"; reword it when that file is next touched).
 
 ## P3: `claude-child-abort`
 
@@ -250,10 +250,10 @@ Deferred items only. Priority: P2 important, P3 later.
 - Trigger: users need interrupt-and-continue for Claude children. Re-evaluate then: (1) an FM-10 exception allowing `terminal.send` at one call site, without `force` (needs `test/contract/hc-methods-no-send.test.ts` and docs/prior-art.md FM-10 amended); (3) a post-interrupt hook event that can arm `hook rewake` (for example Notification `idle_prompt`, about 60 s after the turn; unprobed).
 - Pointer: `abort` and `sendUserMessage` in `src/adapters/claude-child-session.ts`.
 
-## P2: `claude-child-tools-settle`
+## P3: `claude-child-tools-settle`
 
-- Current behavior: a child's first `hook rewake` waits (at most 20 s) for the MCP server to answer `tools/list`, then a further fixed 500 ms before waking Claude Code. The cause it addresses is inferred, not reproduced: in the live run the first turn began 160 ms after the MCP connection and its tool snapshot had no pelegate tool. The 500 ms and the inference are unmeasured.
-- Trigger: a live re-test of a Claude child that calls `notify_owner`/`await_owner` on its first turn. If the tools are still missing, raise the settle or find another gate; if they are present, measure the smallest settle that works.
+- Current behavior: a child's first `hook rewake` waits (at most 20 s) for the MCP server to answer `tools/list`, then a further fixed 500 ms before waking Claude Code. Samples (Claude Code 2.1.340, six children, haiku): the marker was written 112 ms after the hook started; the wake followed 639 ms and 501 ms after the hook started (marker already present) in the other runs, so the delay is the 500 ms plus up to one 250 ms poll. One child with the settle set to 0 (marker gate kept) called `notify_owner` on its first turn successfully (n=1), so the marker gate alone may suffice, but the original failure (first turn 160 ms after connection, no pelegate tool) was never reproduced, and one success does not bound the race. No Claude Code event reports that its tool list is registered.
+- Trigger: n of at least 10 first-turn runs with the settle at 0 and at 500 showing a difference (a run whose first turn lacks the tool counts against 0); or startup latency of Claude children becomes a complaint. Until then the value stays: it costs half a second once per child.
 - Pointer: `waitForTools` in `src/cli/child-hook.ts`, `TOOLS_SETTLE_MS` in `src/cli/child-main.ts`.
 
 ## P3: `claude-child-session-metadata`
