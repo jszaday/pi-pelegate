@@ -56,8 +56,15 @@ const WAKE_ROOT = "owner-wake";
  * (reader). Inside an hc terminal it is the terminal, which survives `/clear`; outside one it is
  * the session id, so a `/clear` there still strands notices (documented in docs/cli.md).
  */
-export function ownerWakeKey(who: { sessionId: string; terminalId?: string }): string {
-  return who.terminalId !== undefined ? `terminal:${who.terminalId}` : `session:${who.sessionId}`;
+export function ownerWakeKey(who: {
+  sessionId: string;
+  terminalId?: string;
+  /** The hc endpoint (socket path): terminal ids repeat across cores sharing a data root. */
+  hcEndpoint?: string;
+}): string {
+  return who.terminalId !== undefined
+    ? `terminal:${who.hcEndpoint ?? ""}:${who.terminalId}`
+    : `session:${who.sessionId}`;
 }
 
 /** The wake queue named by `key` (see `ownerWakeKey`) under `dataRoot`; created on first write. */

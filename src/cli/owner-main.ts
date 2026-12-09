@@ -52,6 +52,8 @@ export interface OwnerMcpDeps extends OwnerSideDeps {
   /** The owner's identity: role owner, the Claude session id as session and scope, depth 0. */
   identity: SelfIdentity;
   hc: HcBackend;
+  /** The hc endpoint (socket path) the hook resolves too; part of the wake queue key. */
+  hcEndpoint?: string;
   /** The CLI's peer service, for list_peers and message_peer. */
   peers: PeerService;
   /** Directory of the bundled agent definitions (`src/definitions/agents`). */
@@ -85,7 +87,14 @@ export function openOwnerMcp(deps: OwnerMcpDeps): OwnerMcp {
   // This server keeps the session id it was spawned with while `hook rewake` gets a new one after
   // /clear, so the queue is keyed by the hc terminal both share (ownerWakeKey); outside hc it falls
   // back to the session id and a /clear strands notices (docs/cli.md).
-  const wake = openOwnerWakeQueue(stores.dataRoot, ownerWakeKey(identity), (m) => logger.warn(m));
+  const wake = openOwnerWakeQueue(
+    stores.dataRoot,
+    ownerWakeKey({
+      ...identity,
+      ...(deps.hcEndpoint !== undefined ? { hcEndpoint: deps.hcEndpoint } : {}),
+    }),
+    (m) => logger.warn(m),
+  );
   const notifier = new ClaudeOwnerNotifier({
     queue: wake,
     now: () => deps.clock.now(),
