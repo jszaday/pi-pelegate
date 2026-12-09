@@ -55,13 +55,13 @@ export function sanitizeErrorText(raw: string): string {
       .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
       .replace(/\p{Cc}/gu, " ")
       .replace(/\b(Bearer|Basic)\s+[^\s,"';}]+/gi, "$1 [REDACTED]")
-      .replace(/((?:https?:\/\/))[^\s/@]+@/gi, "$1[REDACTED]@")
+      .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, "$1[REDACTED]@")
       .replace(
         /([?&](?:api[_-]?key|(?:access[_-]?|refresh[_-]?)?token|secret|authorization|password|cookie)=)[^&#\s]*/gi,
         "$1[REDACTED]",
       )
       .replace(
-        /(["']?\b(?:api[_-]?key|(?:access[_-]?|refresh[_-]?)?token|secret|authorization|password|cookie)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}]+)/gi,
+        /(["']?(?<![A-Za-z0-9])(?:api[_-]?key|(?:access[_-]?|refresh[_-]?)?token|secret|authorization|password|cookie)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}]+)/gi,
         "$1[REDACTED]",
       )
       .replace(/\b(?:sk-|pk-|ghp_|github_pat_|xox[baprs]-)[A-Za-z0-9_-]+/g, "[REDACTED]")

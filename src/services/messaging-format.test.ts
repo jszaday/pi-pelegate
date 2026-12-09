@@ -139,3 +139,28 @@ test("the running-tasks warning follows the header, ahead of a result that fills
     "the warning is counted in the budget, not added on top",
   );
 });
+
+test("a running-tasks list from an unbounded record is cut to the result budget", () => {
+  const huge = "y".repeat(200_000);
+  const notice = formatOwnerRecord(
+    result({
+      text: "done",
+      runningTasks: [{ id: "bg3", command: huge, description: huge }],
+    }),
+    { ...ctx, resultMaxBytes: 800 },
+  )!;
+  assert.match(notice.content, /\[Warning truncated; read the rest with read_evidence/);
+  assert.ok(
+    new TextEncoder().encode(notice.content).length < 800 + 1000,
+    "the notice stays near the budget however large the record",
+  );
+  const small = formatOwnerRecord(
+    result({ text: "done", runningTasks: [{ id: "bg3", command: "npm test" }] }),
+    ctx,
+  )!;
+  assert.doesNotMatch(
+    small.content,
+    /Warning truncated/,
+    "negative control: a small list is whole",
+  );
+});

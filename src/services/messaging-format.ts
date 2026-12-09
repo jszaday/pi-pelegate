@@ -72,8 +72,15 @@ function formatResult(stored: StoredRecord<"result">, ctx: FormatContext): Owner
   const warning = runningTasksNotice(record);
   let remaining = ctx.resultMaxBytes;
   if (warning.length > 0) {
-    parts.push(...warning);
-    remaining = Math.max(0, remaining - bytesOf(warning.join("\n")));
+    // A record written outside the store is not bounded at write time, so the warning is cut too.
+    const warningText = warning.join("\n");
+    const shownWarning = truncateUtf8(warningText, remaining);
+    parts.push(
+      shownWarning.length < warningText.length
+        ? `${shownWarning}\n[Warning truncated; read the rest with read_evidence on ref ${ref}.]`
+        : shownWarning,
+    );
+    remaining = Math.max(0, remaining - bytesOf(shownWarning));
   }
   const text = record.text ?? "";
   if (text !== "") {
