@@ -8,5 +8,6 @@
     "allowImportingTsExtensions": true,
     "types": ["node"]
   },
-  "include": ["src", "scripts", "test"]
+  "include": ["packages/*/src", "packages/*/test", "packages/*/scripts", "scripts", "test"],
+  "exclude": ["test/fixtures/checks/layers/pi-undeclared-subpath"]
 }

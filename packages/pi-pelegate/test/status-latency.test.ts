@@ -1,0 +1,191 @@
+// End-to-end latency of the owner status widget on the fake clock: the real StatusTracker over the
+// fake hc and the real mailbox store, feeding the real owner widget. Each test drives one event and
+// counts the fake milliseconds until the rendered lines reflect it.
+
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { Component } from "@earendil-works/pi-tui";
+import { agentLabels } from "pelegate/services/shared/hc-labels";
+import { StatusTrackerService } from "pelegate/services/status-tracker";
+import type { UiTheme } from "../src/ui/herdsman-presentation.ts";
+import { createOwnerStatusWidget, type WidgetHost } from "../src/ui/status-widget.ts";
+import { serviceWorld, type ServiceWorld } from "pelegate/testing/service-harness";
+import { FakeSessions, launchAgent, type Launched, settle } from "pelegate/testing/status-world";
+import { settingsWith } from "pelegate/testing/store-fixtures";
+
+const plainTheme: UiTheme = { fg: (_color, text) => text, bold: (text) => text };
+type Factory = (tui: { requestRender(): void }, theme: UiTheme) => Component;
+
+/** A pi host that renders on every requestRender, as pi's TUI does on its next frame. */
+class RenderingHost implements WidgetHost {
+  component: Component | undefined;
+  lines: string[] = [];
+  renders = 0;
+  readonly width = 120;
+  setWidget(_key: string, content: Factory | undefined): void {
+    this.component = content?.({ requestRender: () => this.#render() }, plainTheme);
+    this.#render();
+  }
+  #render(): void {
+    this.renders++;
+    this.lines = [...(this.component?.render(this.width) ?? [])];
+  }
+}
+
+/** Fake ms per step while waiting for a render; small enough to resolve the latencies measured. */
+const STEP_MS = 10;
+/** Real ms granted to fs.watch per step, so watcher events land before the fake clock moves on. */
+const FS_GRACE_MS = 5;
+/** Give up after this much fake time: the widget never showed the change. */
+const GIVE_UP_MS = 40_000;
+
+const realPause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+async function world(t: test.TestContext, patch: Parameters<typeof settingsWith>[0] = {}) {
+  const w = serviceWorld({ settings: settingsWith(patch) });
+  t.after(w.cleanup);
+  const tracker = new StatusTrackerService({
+    ...w.deps,
+    hc: w.hc,
+    store: w.store,
+    sessions: new FakeSessions(),
+    notifier: w.notifier,
+  });
+  t.after(() => tracker.stop());
+  await tracker.start();
+  await settle();
+  const host = new RenderingHost();
+  const widget = createOwnerStatusWidget({
+    host,
+    view: tracker,
+    clock: w.clock,
+    settings: () => w.settings.ui,
+  });
+  t.after(() => widget.dispose());
+  widget.start();
+  return { w, tracker, host, widget };
+}
+
+/** Fake ms from now until the rendered lines satisfy `shown`. */
+async function latency(w: ServiceWorld, host: RenderingHost, shown: (lines: string[]) => boolean) {
+  const start = w.clock.now();
+  await realPause(FS_GRACE_MS);
+  await settle();
+  while (!shown(host.lines)) {
+    assert.ok(
+      w.clock.now() - start < GIVE_UP_MS,
+      `the widget never showed the change; last lines:\n${host.lines.join("\n")}`,
+    );
+    await w.clock.advanceAsync(STEP_MS);
+    await realPause(FS_GRACE_MS);
+    await settle();
+  }
+  return w.clock.now() - start;
+}
+
+const row = (lines: string[], label: string) => lines.slice(1).find((l) => l.includes(label));
+
+/** The child settles its assignment: the result record and the settled state. */
+function childSettles(w: ServiceWorld, a: Launched): string {
+  const id = w.ids.uuid();
+  w.store.append(a.mailbox, "result", {
+    version: 1,
+    id,
+    runId: a.runId,
+    ownerSessionId: w.identity.sessionId,
+    scopeId: w.identity.scopeId,
+    label: a.label,
+    requestId: a.requestId!,
+    createdAt: w.clock.now(),
+    kind: "result",
+    piSessionId: a.state.piSessionId,
+    outcome: "completed",
+    text: "done",
+    completedAt: w.clock.now(),
+  });
+  const { activeRequestId: _active, ...rest } = a.state;
+  w.store.writeState(a.mailbox, {
+    ...rest,
+    lifecycle: "settled",
+    completedRequestId: a.requestId!,
+    updatedAt: w.clock.now(),
+  });
+  return id;
+}
+
+const SPINNER = /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/u;
+const SECOND_MS = 1000;
+
+/** Distinct spinner frames the rendered row showed over `spanMs` of fake time. */
+async function spinnerFrames(w: ServiceWorld, host: RenderingHost, spanMs: number) {
+  const seen: string[] = [];
+  for (let at = 0; at < spanMs; at += STEP_MS) {
+    const glyph = SPINNER.exec(row(host.lines, "worker") ?? "")?.[0];
+    if (glyph !== undefined && glyph !== seen.at(-1)) seen.push(glyph);
+    await w.clock.advanceAsync(STEP_MS);
+  }
+  return seen.length;
+}
+
+/** Delegation's launch order: the agent state first, then its terminal. */
+async function launchLikeDelegation(w: ServiceWorld): Promise<Launched> {
+  const a = await launchAgent(w, { withTerminal: false });
+  const term = await w.hc.run({
+    argv: ["pi"],
+    cwd: "/work",
+    env: {},
+    labels: agentLabels({
+      runId: a.runId,
+      ownerSessionId: w.identity.sessionId,
+      scopeId: w.identity.scopeId,
+      label: a.label,
+    }),
+    outlive_parent: true,
+    no_notify: true,
+  });
+  return { ...a, term };
+}
+
+test("latency: each event renders within its window, spinners animate, idle leaves no timer", async (t) => {
+  const { w, host } = await world(t);
+  const ui = w.settings.ui;
+  // An hc event is applied at once; a mailbox change is read after the reload window, and fs.watch
+  // gets one step of real time to report it.
+  const hcBound = ui.redrawCoalesceMs;
+  const mailboxBound = ui.statusReloadCoalesceMs + ui.redrawCoalesceMs + STEP_MS;
+  const idleTimers = w.clock.pending;
+  const took: Record<string, number> = {};
+
+  const a = await launchLikeDelegation(w);
+  took.launched = await latency(w, host, (l) => row(l, "worker") !== undefined);
+
+  await w.clock.advanceAsync(STEP_MS);
+  w.hc.setStatus(a.term!.address, { state: "working" });
+  took.working = await latency(w, host, (l) => SPINNER.test(row(l, "worker") ?? ""));
+  const frames = await spinnerFrames(w, host, SECOND_MS);
+
+  w.hc.setStatus(a.term!.address, { state: "blocked", kind: "permission" });
+  took.blocked = await latency(w, host, (l) => /blocked/u.test(row(l, "worker") ?? ""));
+
+  await w.clock.advanceAsync(STEP_MS);
+  const resultId = childSettles(w, a);
+  took.settled = await latency(w, host, (l) => /◌/u.test(row(l, "worker") ?? ""));
+
+  await w.clock.advanceAsync(STEP_MS);
+  w.store.markProcessed(a.mailbox, "owner", resultId);
+  took.hidden = await latency(w, host, (l) => row(l, "worker") === undefined);
+  // The blocked spell scheduled one attention scan; it is the tracker's, not the footer's.
+  await w.clock.advanceAsync(w.settings.health.blockedAttentionMs);
+
+  t.diagnostic(JSON.stringify({ latencyMs: took, framesPerSecond: frames }));
+  assert.ok(took.launched! <= mailboxBound, `launch rendered after ${took.launched} ms`);
+  assert.ok(took.working! <= hcBound, `working rendered after ${took.working} ms`);
+  assert.ok(took.blocked! <= hcBound, `blocked rendered after ${took.blocked} ms`);
+  assert.ok(took.settled! <= mailboxBound, `settle rendered after ${took.settled} ms`);
+  assert.ok(took.hidden! <= mailboxBound, `hiding rendered after ${took.hidden} ms`);
+  assert.ok(
+    frames >= Math.floor(SECOND_MS / ui.spinnerFrameMs) - 1,
+    `${frames} spinner frames in a second at ${ui.spinnerFrameMs} ms per frame`,
+  );
+  assert.equal(w.clock.pending, idleTimers, "no widget or watch timer left with no agent shown");
+});

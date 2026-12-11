@@ -20,51 +20,76 @@ export interface LayerRule {
 }
 
 /**
- * Path (relative to src/) to layer. A trailing "/" is a directory prefix, otherwise an exact file.
- * First match wins. Files matching nothing fail the check.
+ * The packages checked, by directory name under `packages/`. A package may import only the packages
+ * listed for it (`PACKAGE_DEPS`), and only through their `exports` map.
  */
-export const LAYER_PATHS: Record<string, string[]> = {
-  settings: ["settings/"],
-  ports: ["ports/"],
-  kinds: ["kinds/"],
-  backend: ["backend/"],
-  store: ["store/"],
-  definitions: ["definitions/"],
-  core: ["core/"],
-  services: ["services/"],
-  presentation: ["presentation/"],
-  tools: ["tools/"],
-  "child-tools": ["child-tools/"],
-  commands: ["commands/"],
-  ui: ["ui/"],
-  // The Claude Code child's file queues and ChildSession; listed before `adapters` (first match wins).
-  "claude-adapters": [
-    "adapters/claude-queue.ts",
-    "adapters/claude-queue.test.ts",
-    "adapters/claude-child-session.ts",
-    "adapters/claude-child-session.test.ts",
-    "adapters/claude-owner-notifier.ts",
-    "adapters/claude-owner-notifier.test.ts",
-  ],
-  adapters: ["adapters/"],
-  // The CLI's composition root; listed before `cli` because the first match wins.
-  "cli-root": ["cli/main.ts"],
-  // The delegated-child half of the CLI's composition, with fake-able dependencies (no process.env).
-  "cli-child-root": ["cli/child-main.ts", "cli/child-main.test.ts"],
-  // The Claude Code owner's composition, with fake-able dependencies (no process.env).
-  "cli-owner-root": ["cli/owner-main.ts", "cli/owner-main.test.ts"],
-  // The MCP adapter over the tool definitions; listed before `cli` for the same reason.
-  "cli-mcp-tools": ["cli/mcp-tools.ts"],
-  cli: ["cli/"],
-  // The pi-free owner side (stores, OwnerSide) that the pi owner root and the CLI owner both build.
-  "owner-side": ["runtime/owner-side.ts"],
-  roots: ["index.ts", "runtime/owner-root.ts", "runtime/child-root.ts"],
+export const PACKAGES: Record<string, { npmName: string }> = {
+  pelegate: { npmName: "pelegate" },
+  "pi-pelegate": { npmName: "@jszaday/pi-pelegate" },
 };
 
+/** Package boundary: nothing in `pelegate` imports `pi-pelegate` or pi; `pi-pelegate` imports `pelegate`. */
+export const PACKAGE_DEPS: Record<string, string[]> = {
+  pelegate: [],
+  "pi-pelegate": ["pelegate"],
+};
+
+/**
+ * `<package>/<path relative to that package's src/>` to layer. A trailing "/" is a directory prefix,
+ * otherwise an exact file. First match wins. Files matching nothing fail the check.
+ */
+export const LAYER_PATHS: Record<string, string[]> = {
+  // ---- pelegate: the host-neutral runtime, CLI and experimental Claude Code integration ----
+  settings: ["pelegate/settings/"],
+  ports: ["pelegate/ports/"],
+  kinds: ["pelegate/kinds/"],
+  backend: ["pelegate/backend/"],
+  store: ["pelegate/store/"],
+  definitions: ["pelegate/definitions/"],
+  core: ["pelegate/core/"],
+  services: ["pelegate/services/"],
+  presentation: ["pelegate/presentation/"],
+  tools: ["pelegate/tools/"],
+  "child-tools": ["pelegate/child-tools/"],
+  // The Claude Code child's file queues and ChildSession; listed before `adapters` (first match wins).
+  "claude-adapters": [
+    "pelegate/adapters/claude-queue.ts",
+    "pelegate/adapters/claude-queue.test.ts",
+    "pelegate/adapters/claude-child-session.ts",
+    "pelegate/adapters/claude-child-session.test.ts",
+    "pelegate/adapters/claude-owner-notifier.ts",
+    "pelegate/adapters/claude-owner-notifier.test.ts",
+  ],
+  adapters: ["pelegate/adapters/"],
+  // The CLI's composition root; listed before `cli` because the first match wins.
+  "cli-root": ["pelegate/cli/main.ts"],
+  // The delegated-child half of the CLI's composition, with fake-able dependencies (no process.env).
+  "cli-child-root": ["pelegate/cli/child-main.ts", "pelegate/cli/child-main.test.ts"],
+  // The Claude Code owner's composition, with fake-able dependencies (no process.env).
+  "cli-owner-root": ["pelegate/cli/owner-main.ts", "pelegate/cli/owner-main.test.ts"],
+  // The MCP adapter over the tool definitions; listed before `cli` for the same reason.
+  "cli-mcp-tools": ["pelegate/cli/mcp-tools.ts"],
+  cli: ["pelegate/cli/"],
+  // The host-neutral owner side (stores, OwnerSide) that the pi owner root and the CLI owner both build.
+  "owner-side": ["pelegate/runtime/owner-side.ts"],
+  // `pelegate/experimental/claude`: the experimental Claude Code integration's public surface.
+  experimental: ["pelegate/experimental/"],
+  // ---- pi-pelegate: the pi extension ----
+  commands: ["pi-pelegate/commands/"],
+  ui: ["pi-pelegate/ui/"],
+  "pi-adapters": ["pi-pelegate/adapters/"],
+  "pi-roots": [
+    "pi-pelegate/index.ts",
+    "pi-pelegate/runtime/owner-root.ts",
+    "pi-pelegate/runtime/child-root.ts",
+  ],
+};
+
+// Neutral presentation: formatting shared by the tool layers. No pi: pelegate has no pi dependency.
 const presentation = {
   imports: ["ports", "settings", "kinds"],
   node: false,
-  pi: "type",
+  pi: "none",
   typebox: "any",
   env: false,
   otherPackages: false,
@@ -148,12 +173,18 @@ export const LAYER_RULES: Record<string, LayerRule> = {
     ...presentation,
     imports: ["ports", "settings", "kinds", "presentation"],
   },
-  commands: { ...presentation, imports: ["ports", "settings", "presentation"] },
-  ui: { ...presentation, imports: ["ports", "settings", "presentation"] },
+  // pi-pelegate's slash commands and status widget: pi types only, over pelegate's ports and formatting.
+  commands: {
+    ...presentation,
+    pi: "type",
+    imports: ["ports", "settings", "presentation"],
+  },
+  ui: { ...presentation, pi: "type", imports: ["ports", "settings", "presentation"] },
+  // pelegate's host-neutral adapters (node, clock, ids, neutral definition source): no pi.
   adapters: {
     imports: ["ports", "settings", "kinds"],
     node: true,
-    pi: "any",
+    pi: "none",
     typebox: "any",
     env: true,
     otherPackages: false,
@@ -193,6 +224,7 @@ export const LAYER_RULES: Record<string, LayerRule> = {
   // The CLI composition root: wires the same concrete runtime as the owner root, minus pi.
   "cli-root": {
     imports: [
+      "definitions",
       "settings",
       "ports",
       "kinds",
@@ -272,7 +304,26 @@ export const LAYER_RULES: Record<string, LayerRule> = {
     env: false,
     otherPackages: false,
   },
-  roots: {
+  // pi-pelegate's adapters over pi's API; they may import pelegate's ports, settings and kinds.
+  "pi-adapters": {
+    imports: ["ports", "settings", "kinds"],
+    node: true,
+    pi: "any",
+    typebox: "any",
+    env: true,
+    otherPackages: false,
+  },
+  // The experimental Claude Code surface: a barrel over the Claude adapters and launch code.
+  experimental: {
+    imports: ["claude-adapters", "core"],
+    node: false,
+    pi: "none",
+    typebox: "none",
+    env: false,
+    otherPackages: false,
+  },
+  // pi-pelegate's composition roots: the pi extension entry and the owner and child roots.
+  "pi-roots": {
     imports: [
       "settings",
       "ports",
@@ -288,8 +339,9 @@ export const LAYER_RULES: Record<string, LayerRule> = {
       "commands",
       "ui",
       "adapters",
+      "pi-adapters",
       "owner-side",
-      "roots",
+      "pi-roots",
     ],
     node: true,
     pi: "any",
@@ -305,7 +357,7 @@ export const LAYER_RULES: Record<string, LayerRule> = {
  */
 export const PORT_VALUE_ALLOWLIST: string[] = [];
 
-/** Package specifier prefixes treated as "pi". */
+/** Package specifier prefixes treated as "pi". pelegate's layers all forbid them (the package boundary). */
 export const PI_PACKAGES = ["@earendil-works/pi-"];
 export const TYPEBOX_PACKAGES = ["typebox"];
 

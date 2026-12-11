@@ -1,6 +1,6 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { spliceMarkdown } from "../src/cli/help.ts";
+import { spliceMarkdown } from "../packages/pelegate/src/cli/help.ts";
 
 const path = fileURLToPath(new URL("../docs/cli.md", import.meta.url));
 const next = spliceMarkdown(readFileSync(path, "utf8"));

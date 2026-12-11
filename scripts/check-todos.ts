@@ -1,5 +1,5 @@
 // Deferred-work tags in code point at GitHub issues:
-// - every tag written as MARK(...) in src/, scripts/ or test/ must be MARK(#<issue number>);
+// - every tag written as MARK(...) in packages/, scripts/ or test/ must be MARK(#<issue number>);
 //   any other form (a word tag, an empty tag, a non-numeric reference) is a finding;
 // - the retired TODO.md ledger must not exist: deferred work lives in issues.
 // The marker is assembled from parts so this file does not tag itself.
@@ -10,7 +10,7 @@ import { type Finding, lineCol } from "./check-util.ts";
 const MARK = ["TO", "DO"].join("");
 const BAD_TAG = new RegExp(`${MARK}\\((?!#\\d+\\))[^)\\n]*\\)?`, "g");
 const LEDGER = `${MARK}.md`;
-const SCANNED = ["src", "scripts", "test"];
+const SCANNED = ["packages", "scripts", "test"];
 const EXTENSIONS = [".ts", ".mjs"];
 
 function listFiles(dir: string): string[] {
@@ -18,7 +18,7 @@ function listFiles(dir: string): string[] {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const full = join(dir, entry.name);
     if (entry.isDirectory()) {
-      if (entry.name !== "node_modules") out.push(...listFiles(full));
+      if (entry.name !== "node_modules" && entry.name !== "dist") out.push(...listFiles(full));
     } else if (entry.isFile() && EXTENSIONS.some((e) => entry.name.endsWith(e))) out.push(full);
   }
   return out.sort();

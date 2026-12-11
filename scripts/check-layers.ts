@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { builtinModules } from "node:module";
-import { dirname, relative, resolve, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseSync } from "oxc-parser";
 import { type Finding, isTestFile, lineCol, listTsFiles, walk } from "./check-util.ts";
 import * as defaultConfig from "./layers.config.ts";
@@ -8,6 +9,8 @@ import * as defaultConfig from "./layers.config.ts";
 export type LayersConfig = Pick<
   typeof defaultConfig,
   | "LAYER_PATHS"
+  | "PACKAGES"
+  | "PACKAGE_DEPS"
   | "LAYER_RULES"
   | "PORT_VALUE_ALLOWLIST"
   | "PI_PACKAGES"
@@ -22,13 +25,56 @@ const TYPE_DECLS = new Set([
   "TSModuleDeclaration",
 ]);
 
-export function classify(rel: string, config: LayersConfig = defaultConfig): string | undefined {
+/** The layer of `rel` (a path relative to the src/ of package `pkg`), or undefined. */
+export function classify(
+  rel: string,
+  config: LayersConfig = defaultConfig,
+  pkg = "pelegate",
+): string | undefined {
+  const key = `${pkg}/${rel}`;
   for (const [layer, paths] of Object.entries(config.LAYER_PATHS)) {
     for (const p of paths) {
-      if (p.endsWith("/") ? rel.startsWith(p) : rel === p) return layer;
+      if (p.endsWith("/") ? key.startsWith(p) : key === p) return layer;
     }
   }
   return undefined;
+}
+
+const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+
+/**
+ * Resolves `subpath` (`./ports/x`) through a package.json `exports` map of plain string targets,
+ * longest matching prefix first; returns the target path (`./src/ports/x.ts`) or undefined.
+ */
+function resolveExport(exportsMap: Record<string, unknown>, subpath: string): string | undefined {
+  let best: { target: string; prefixLength: number } | undefined;
+  for (const [key, target] of Object.entries(exportsMap)) {
+    if (typeof target !== "string") continue;
+    const star = key.indexOf("*");
+    if (star < 0) {
+      if (key === subpath) return target;
+      continue;
+    }
+    const prefix = key.slice(0, star);
+    const suffix = key.slice(star + 1);
+    if (
+      subpath.startsWith(prefix) &&
+      subpath.endsWith(suffix) &&
+      subpath.length >= key.length - 1 &&
+      (best === undefined || prefix.length > best.prefixLength)
+    ) {
+      const matched = subpath.slice(prefix.length, subpath.length - suffix.length);
+      best = { target: target.replace("*", matched), prefixLength: prefix.length };
+    }
+  }
+  return best?.target;
+}
+
+export interface CheckLayersOptions {
+  /** The package whose src/ is scanned (a key of PACKAGES); default "pelegate". */
+  pkg?: string;
+  /** Repository root, where packages/<name>/package.json is found. */
+  repoRoot?: string;
 }
 
 type ImportKind = { spec: string; offset: number; typeOnly: boolean; dynamic?: boolean };
@@ -55,8 +101,14 @@ function isEnvProperty(p: any): boolean {
   return key === "env";
 }
 
-/** Scan `srcDir` (the src/ root). Test files are exempt. */
-export function checkLayers(srcDir: string, config: LayersConfig = defaultConfig): Finding[] {
+/** Scan `srcDir` (the src/ root of package `options.pkg`). Test files are exempt. */
+export function checkLayers(
+  srcDir: string,
+  config: LayersConfig = defaultConfig,
+  options: CheckLayersOptions = {},
+): Finding[] {
+  const pkg = options.pkg ?? "pelegate";
+  const repoRoot = options.repoRoot ?? REPO_ROOT;
   const findings: Finding[] = [];
   const srcRoot = resolve(srcDir);
   for (const file of listTsFiles(srcRoot)) {
@@ -71,7 +123,7 @@ export function checkLayers(srcDir: string, config: LayersConfig = defaultConfig
         message,
       });
     };
-    const layer = classify(rel, config);
+    const layer = classify(rel, config, pkg);
     if (!layer) {
       report(
         0,
@@ -164,6 +216,92 @@ export function checkLayers(srcDir: string, config: LayersConfig = defaultConfig
       }
     });
 
+    const checkEdge = (
+      targetLayer: string | undefined,
+      spec: string,
+      imp: ImportKind,
+      where: number,
+    ) => {
+      if (!targetLayer) {
+        report(
+          where,
+          `import "${spec}" targets a file in no layer; add it to LAYER_PATHS in scripts/layers.config.ts`,
+        );
+      } else if (targetLayer !== layer) {
+        if (rule.imports.includes(targetLayer)) {
+          if (rule.typesOnly && !imp.typeOnly) {
+            report(
+              where,
+              `value import of "${spec}" in types-only layer "${layer}"; use \`import type\``,
+            );
+          }
+        } else if (rule.typeImports?.includes(targetLayer)) {
+          if (!imp.typeOnly) {
+            report(
+              where,
+              `layer "${layer}" may import layer "${targetLayer}" only as a type ("${spec}"); use \`import type\``,
+            );
+          }
+        } else {
+          report(
+            where,
+            `forbidden import: layer "${layer}" -> "${targetLayer}" ("${spec}"); route through a port in src/ports/ or amend the edge table in scripts/layers.config.ts`,
+          );
+        }
+      }
+    };
+
+    /** An import of another workspace package: allowed only if listed, and only through its exports. */
+    const checkPackageImport = (spec: string, imp: ImportKind, where: number): boolean => {
+      const target = Object.entries(config.PACKAGES).find(
+        ([, { npmName }]) => spec === npmName || spec.startsWith(`${npmName}/`),
+      );
+      if (!target) return false;
+      const [targetPkg, { npmName }] = target;
+      if (targetPkg === pkg) {
+        report(where, `"${spec}" is this package importing itself by name; use a relative import`);
+        return true;
+      }
+      if (!config.PACKAGE_DEPS[pkg]?.includes(targetPkg)) {
+        report(
+          where,
+          `package boundary: ${pkg} may not import "${spec}" (package ${targetPkg}); ${pkg} depends on ${config.PACKAGE_DEPS[pkg]?.join(", ") || "no workspace package"}`,
+        );
+        return true;
+      }
+      let exportsMap: Record<string, unknown>;
+      try {
+        const manifest = JSON.parse(
+          readFileSync(join(repoRoot, "packages", targetPkg, "package.json"), "utf8"),
+        ) as { exports?: Record<string, unknown> };
+        exportsMap = manifest.exports ?? {};
+      } catch (error) {
+        report(
+          where,
+          `cannot read packages/${targetPkg}/package.json: ${(error as Error).message}`,
+        );
+        return true;
+      }
+      const subpath = spec === npmName ? "." : `.${spec.slice(npmName.length)}`;
+      const file = resolveExport(exportsMap, subpath);
+      if (file === undefined) {
+        report(
+          where,
+          `"${spec}" is not in the exports of ${targetPkg}; import only its published subpaths, or add the subpath to packages/${targetPkg}/package.json deliberately`,
+        );
+      } else if (file === "./package.json") {
+        // The manifest is data, not a layer.
+      } else if (!file.startsWith("./src/")) {
+        report(
+          where,
+          `"${spec}" resolves to ${file}, outside ${targetPkg}'s src/; src may not import it`,
+        );
+      } else {
+        checkEdge(classify(file.slice("./src/".length), config, targetPkg), spec, imp, where);
+      }
+      return true;
+    };
+
     for (const imp of imports) {
       const where = imp.offset;
       const spec = imp.spec;
@@ -179,41 +317,18 @@ export function checkLayers(srcDir: string, config: LayersConfig = defaultConfig
               `src imports test code ("${spec}"); src may never depend on ${outsideTop}/, so move the shared code into src/ or the test into test/`,
             );
           } else {
-            report(where, `import "${spec}" escapes src/; keep all imports inside src/`);
+            report(
+              where,
+              `import "${spec}" escapes the src/ of package ${pkg}; keep imports inside src/, and reach another workspace package only through its exports (package boundary)`,
+            );
           }
           continue;
         }
-        const targetLayer = classify(target, config);
-        if (!targetLayer) {
-          report(
-            where,
-            `import "${spec}" targets a file in no layer; add it to LAYER_PATHS in scripts/layers.config.ts`,
-          );
-        } else if (targetLayer !== layer) {
-          if (rule.imports.includes(targetLayer)) {
-            if (rule.typesOnly && !imp.typeOnly) {
-              report(
-                where,
-                `value import of "${spec}" in types-only layer "${layer}"; use \`import type\``,
-              );
-            }
-          } else if (rule.typeImports?.includes(targetLayer)) {
-            if (!imp.typeOnly) {
-              report(
-                where,
-                `layer "${layer}" may import layer "${targetLayer}" only as a type ("${spec}"); use \`import type\``,
-              );
-            }
-          } else {
-            report(
-              where,
-              `forbidden import: layer "${layer}" -> "${targetLayer}" ("${spec}"); route through a port in src/ports/ or amend the edge table in scripts/layers.config.ts`,
-            );
-          }
-        }
+        checkEdge(classify(target, config, pkg), spec, imp, where);
         continue;
       }
       // Bare specifier.
+      if (checkPackageImport(spec, imp, where)) continue;
       const isNode = spec.startsWith("node:") || NODE_BUILTINS.has(spec.split("/")[0] ?? "");
       const isPi = config.PI_PACKAGES.some((p) => spec.startsWith(p));
       const isTypebox = config.TYPEBOX_PACKAGES.some((p) => spec === p || spec.startsWith(`${p}/`));

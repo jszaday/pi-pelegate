@@ -1,0 +1,415 @@
+// The child composition root (design section 3 steps 4 to 7). Runs when the PELEGATE_* contract is
+// in the environment: verifies identity and runs the ChildRuntime, registers the child tools, and,
+// when the owner's bootstrap puts this child below `delegation.maxAgentDepth`, the owner tools and
+// the owner side as well, so it can delegate onward.
+//
+// Decisions:
+// - The child's settings are the owner's bootstrap snapshot (A8): the ChildRuntime applies it in
+//   `start`, and the store reads `runtime.effectiveSettings()`. The local files supply only `ui.*`.
+// - Tools are registered in the runtime's `onSettings` callback: it runs once the snapshot is
+//   applied and before the owner's request is injected, so the first turn already sees them. The
+//   owner tools depend on the depth recorded in the owner's bootstrap, never on PELEGATE_DEPTH or
+//   local settings (R19); the runtime refuses a PELEGATE_DEPTH that disagrees with it.
+// - The ChildSession adapter is built in the factory (it only registers pi handlers), before this
+//   root's own `session_start` handler, so it has pi's context when the request is injected. pi
+//   snapshots handlers per event, so one built inside `session_start` would miss that event.
+// - `shouldDeferSettle` holds this child's result while one of its own children still has an
+//   active request or an undelivered result (unprocessed, or processed but still in the notice
+//   coalescer), so a delegating child answers only after its model has seen what came back.
+// - `backgroundTasks` asks pi-bg (over `pi.events`, lazily at each settle) what still runs; without
+//   pi-bg nothing is reported and settle behaves as before.
+// - A child whose contract does not parse stays a plain pi session and says why.
+// - Commands are registered for a child too; /pelegate shows its own children when it may delegate,
+//   else its own identity view.
+// - The child widget shows the identity line and, once this child may delegate and has agents,
+//   their rows from its own status tracker (the same nested tree the owner widget draws).
+// TODO(#50): P3 (see owner-root.ts NotifierSlot). The ChildSession adapter
+// rebuilt for a restart on the same runtime also lacks pi's context until the next pi event.
+
+import { CHILD_TOOLS } from "pelegate/child-tools/registry";
+import { launchModel } from "pelegate/core/launch-args";
+import type {
+  BackgroundTasks,
+  ChildSession,
+  Clock,
+  Logger,
+  SelfIdentity,
+} from "pelegate/ports/runtime";
+import type { AgentView } from "pelegate/ports/services";
+import type {
+  ChildToolContext,
+  GateInput,
+  OwnerServices,
+  ToolDef,
+  ToolScope,
+} from "pelegate/ports/tool";
+import type { Settings } from "pelegate/settings/schema";
+import { ChildRuntime, type RetirementHost } from "pelegate/services/child-runtime";
+import type { CommonDeps } from "pelegate/services/shared/deps";
+import { fail } from "pelegate/services/shared/outcome";
+import { listOwnedAgents } from "pelegate/services/shared/owned-agents";
+import { COMMON_TOOLS } from "pelegate/tools/common-registry";
+import { TOOLS } from "pelegate/tools/registry";
+import { createChildStatusWidget, type StatusWidgetController } from "../ui/index.ts";
+import { parseChildIdentity } from "pelegate/adapters/env-reader";
+import { PiBgTasks } from "../adapters/pi-bg-tasks.ts";
+import { PiChildSession } from "../adapters/pi-child-session.ts";
+import { createProcessSignaler } from "pelegate/adapters/process-signal";
+import type { ToolRegistration } from "../adapters/pi-tools.ts";
+import type { TSchema } from "typebox";
+import {
+  buildStores,
+  claimRuntime,
+  defaultCatalog,
+  defaultRuntimeKey,
+  alertingLogger,
+  boundedWait,
+  runSteps,
+  startFailed,
+  stayInactive,
+  modelToken,
+  NOT_STARTED,
+  openSession,
+  NotifierSlot,
+  OwnerSide,
+  PEER_TOOL_NAMES,
+  peersForChildren,
+  registerCommandSet,
+  registerToolSet,
+  releaseRuntime,
+  requiredToolsFor,
+  scopeOf,
+  type CatalogInput,
+  type PiRootHost,
+  type RootDeps,
+  type SessionBase,
+  type Stores,
+} from "./owner-root.ts";
+
+/** The child's pi session as the root needs it: the port plus teardown and pre-compaction events. */
+export interface ChildSessionHandle extends ChildSession {
+  dispose(): void;
+  /** The pi events and calls the retirement policy uses; absent disables retirement. */
+  retirement?: RetirementHost;
+}
+
+export interface ChildRootDeps extends RootDeps {
+  /** Builds the child session adapter (default: PiChildSession over `pi`). Called in the factory. */
+  childSession?(pi: PiRootHost): ChildSessionHandle;
+  /** What still runs in this process (default: pi-bg over `pi.events`). */
+  backgroundTasks?(pi: PiRootHost): BackgroundTasks;
+}
+
+const LIVE = new Set(["starting", "accepted", "running", "awaiting-owner"]);
+
+/** Services a child at the depth limit hands its tools: every call says why it cannot delegate. */
+function depthLimited(): OwnerServices {
+  const out = async () =>
+    fail(
+      "depth_exceeded",
+      "This agent is at the delegation depth limit, so it has no agents of its own.",
+      "Do the work yourself, or report back to your owner with notify_owner.",
+    );
+  return {
+    delegation: { delegate: out, resume: out, stop: out },
+    messaging: {
+      start: async () => undefined,
+      stop: async () => undefined,
+      steer: out,
+      interrupt: out,
+      reply: out,
+    },
+    inspection: { listAgents: out, inspect: out, transcript: out, readEvidence: out },
+    peers: peersForChildren(),
+  };
+}
+
+/** True while an agent this child launched is still working or its result is not yet delivered. */
+export function hasOpenDelegations(
+  stores: Pick<Stores, "store">,
+  identity: Pick<SelfIdentity, "scopeId" | "sessionId">,
+): boolean {
+  const { store } = stores;
+  return listOwnedAgents(store, identity).entries.some(
+    (entry) =>
+      (entry.state.activeRequestId !== undefined && LIVE.has(entry.state.lifecycle)) ||
+      store
+        .list(entry.mailbox, ["result"])
+        .some((r) => !store.isProcessed(entry.mailbox, "owner", r.record.id)),
+  );
+}
+
+/**
+ * Whether this child gets the owner tools and services (R19): only the owner's bootstrap decides
+ * its depth. Without a readable bootstrap it fails closed and says why.
+ */
+export function ownerToolsAllowed(
+  bootstrap: { depth: number } | undefined,
+  settings: Pick<Settings, "delegation">,
+): { allowed: boolean; problem?: string } {
+  if (bootstrap === undefined)
+    return {
+      allowed: false,
+      problem:
+        "pelegate could not read the owner's bootstrap record for this agent, so its depth is unknown and it may not delegate. Ask the owner to stop this agent and start it again.",
+    };
+  return { allowed: bootstrap.depth < settings.delegation.maxAgentDepth };
+}
+
+interface ChildParts {
+  base?: SessionBase;
+  runtime?: ChildRuntime;
+  widget?: StatusWidgetController;
+  abort?: AbortController;
+  started?: Promise<void>;
+  side?: OwnerSide;
+  session?: ChildSessionHandle;
+}
+
+interface ChildSessionState {
+  key: object;
+  logger: Logger;
+  parts: ChildParts;
+  /** Set once the snapshot is applied (in `onSettings`). */
+  settings?: Settings;
+  tools?: ToolRegistration;
+}
+
+/** The wiring order, with the runtime stopped after the owner side and before the coalescer. */
+async function closeChild(parts: ChildParts, key: object, logger: Logger, clock: Clock) {
+  const { base, runtime, widget, abort, started, side, session } = parts;
+  try {
+    await runSteps(logger, [
+      ["abort the background start", () => abort?.abort()],
+      [
+        "wait for the background start",
+        async () => {
+          if (started && base) await boundedWait(started, clock, base.resolved.settings, logger);
+        },
+      ],
+      ["dispose the widget", () => widget?.dispose()],
+      ["stop the owner services", () => side?.stopServices()],
+      ["stop the child runtime", () => runtime?.stop()],
+      ["stop the notice coalescer", () => side?.coalescer.stop()],
+      ["detach the pi notifier", () => base?.detachNotifier()],
+      ["dispose the child session", () => session?.dispose()],
+      ["close the hc client", () => base?.link.hc.close()],
+    ]);
+  } finally {
+    releaseRuntime(key);
+  }
+}
+
+/** Registers the child root's handlers on `pi`. Nothing else happens until `session_start`. */
+export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
+  const makeSession = deps.childSession ?? ((host: PiRootHost) => new PiChildSession(host));
+  // Built before the session_start handler below; see the header.
+  let childSession: ChildSessionHandle | undefined = makeSession(pi);
+  const slot = new NotifierSlot(pi, deps);
+  let state: ChildSessionState | undefined;
+  let stopping: Promise<void> | undefined;
+
+  pi.on("session_start", async (_event, ctx) => {
+    if (stopping) await stopping;
+    if (state) return;
+    const key = (deps.runtimeKey ?? defaultRuntimeKey)(ctx);
+    if (!claimRuntime(key)) {
+      stayInactive(ctx, slot);
+      childSession?.dispose();
+      childSession = undefined;
+      return;
+    }
+    const parts: ChildParts = {};
+    let logger: Logger = deps.logger ?? alertingLogger(() => undefined);
+    try {
+      const base = openSession(slot, deps, ctx, key);
+      parts.base = base;
+      logger = base.logger;
+      const sessionFile = ctx.sessionManager.getSessionFile();
+      const parsed = parseChildIdentity(deps.env, {
+        sessionId: ctx.sessionManager.getSessionId(),
+        ...(sessionFile !== undefined ? { sessionFile } : {}),
+        cwd: ctx.cwd,
+        agentDir: base.agentDir,
+        dataRoot: base.dataRoot,
+        ...(base.link.endpoint?.callerTerminalId !== undefined
+          ? { terminalId: base.link.endpoint.callerTerminalId }
+          : {}),
+      });
+      if (!parsed.ok) {
+        base.notifier.alert(`${parsed.error.message} ${parsed.error.action}`, "error");
+        await closeChild(parts, key, logger, deps.clock);
+        return;
+      }
+      const identity = parsed.value;
+      const session = (childSession ??= makeSession(pi));
+      parts.session = session;
+      let runtime: ChildRuntime | undefined;
+      const local = base.resolved.settings;
+      const effective = (): Settings => runtime?.effectiveSettings() ?? local;
+      const stores = buildStores({
+        dataRoot: base.dataRoot,
+        agentDir: base.agentDir,
+        scopeId: identity.scopeId,
+        settings: effective,
+        clock: deps.clock,
+        ids: deps.ids,
+        logger: base.logger,
+      });
+      const common = (settings: Settings): CommonDeps => ({
+        clock: deps.clock,
+        ids: deps.ids,
+        logger: base.logger,
+        trace: base.trace,
+        settings,
+        identity,
+        pelegateVersion: deps.pelegateVersion,
+      });
+      const scope: ToolScope = scopeOf(identity);
+      const expected = launchModel(deps.argv);
+      const current: ChildSessionState = { key, logger, parts };
+
+      runtime = new ChildRuntime({
+        ...common(local),
+        store: stores.store,
+        evidence: stores.evidence,
+        hc: base.link.hc,
+        session,
+        ...(expected !== undefined ? { expectedModel: () => expected } : {}),
+        // The real path, so a symlinked directory is not reported as a mismatch (FM-56).
+        realCwd: () => deps.endpointFs.realpath(ctx.cwd),
+        ...(session.retirement ? { retirement: session.retirement } : {}),
+        backgroundTasks: (deps.backgroundTasks ?? ((host) => new PiBgTasks(host.events)))(pi),
+        ownTools: () => [...(current.tools?.names ?? [])],
+        shouldDeferSettle: () =>
+          (parts.side?.coalescer.pending() ?? 0) > 0 || hasOpenDelegations(stores, identity),
+        onSettings: (settings) => onSnapshot(settings),
+      });
+      const rt = runtime;
+      parts.runtime = rt;
+
+      const onSnapshot = (settings: Settings): void => {
+        if (current.settings || state !== current) return;
+        current.settings = settings;
+        const gateResult = ownerToolsAllowed(
+          stores.store.readBootstrap(identity.child!.mailbox),
+          settings,
+        );
+        if (gateResult.problem !== undefined) base.notifier.alert(gateResult.problem, "error");
+        const delegates = gateResult.allowed;
+        if (delegates) {
+          const catalogInput: CatalogInput = {
+            agentDir: base.agentDir,
+            cwd: ctx.cwd,
+            isProjectTrusted: () => ctx.isProjectTrusted(),
+            settings: () => settings,
+            requiredTools: (d) => requiredToolsFor(settings, d),
+          };
+          parts.side = new OwnerSide({
+            common: common(settings),
+            hc: base.link.hc,
+            stores,
+            notifier: base.notifier,
+            catalog: (deps.catalog ?? ((i) => defaultCatalog(deps, i)))(catalogInput),
+            deps,
+            signalProcess: createProcessSignaler(),
+            // ChildSession.model() is `provider/id`, as pi's --model spells it (pi-child-session.ts).
+            ownerModel: () => session.model()?.id ?? modelToken(ctx),
+            retention: false,
+          });
+        }
+        const services = parts.side?.services ?? depthLimited();
+        const defs = [
+          ...CHILD_TOOLS,
+          ...(COMMON_TOOLS as readonly ToolDef<TSchema, ChildToolContext>[]),
+          ...(delegates
+            ? (TOOLS as readonly ToolDef<TSchema, ChildToolContext>[]).filter(
+                (t) => !PEER_TOOL_NAMES.has(t.name),
+              )
+            : []),
+        ];
+        const gate = (): GateInput => ({ settings, scope });
+        current.tools = registerToolSet<ChildToolContext>(
+          pi,
+          defs,
+          (info) => {
+            if (state !== current) throw new Error(NOT_STARTED);
+            return {
+              settings,
+              services,
+              scope,
+              identity,
+              clock: deps.clock,
+              toolCallId: info.toolCallId,
+              child: rt,
+            };
+          },
+          gate,
+          settings,
+          deps,
+          base.notifier,
+        );
+        current.tools.refresh();
+        parts.widget?.refresh();
+      };
+
+      const view = (): AgentView => {
+        if (state !== current) throw new Error(NOT_STARTED);
+        return parts.side?.status ?? rt.view;
+      };
+      registerCommandSet(pi, () => ({
+        settings: current.settings ?? local,
+        resolved: base.resolved,
+        scope,
+        identity,
+        view: view(),
+        ...(base.link.endpoint ? { endpoint: base.link.endpoint } : {}),
+      }));
+      const widget = createChildStatusWidget({
+        host: ctx.ui,
+        view: rt.view,
+        clock: deps.clock,
+        settings: () => effective().ui,
+        subtree: () => parts.side?.status,
+      });
+      parts.widget = widget;
+      widget.start();
+      widget.refresh();
+      const abort = new AbortController();
+      parts.abort = abort;
+      state = current;
+      parts.started = (async () => {
+        const startup = await rt.start(abort.signal);
+        if (startup.status === "failed") {
+          if (!abort.signal.aborted)
+            base.notifier.alert(`${startup.message} ${startup.action}`, "error");
+          return;
+        }
+        if (parts.side && !abort.signal.aborted) await parts.side.start(abort.signal);
+      })().catch((error: unknown) => {
+        if (!abort.signal.aborted)
+          base.notifier.alert(
+            `pelegate could not start this agent's runtime: ${error instanceof Error ? error.message : String(error)}. Ask the owner to stop this agent and start it again.`,
+            "error",
+          );
+      });
+    } catch (error) {
+      state = undefined;
+      if (parts.session) childSession = undefined;
+      startFailed(ctx, logger, error);
+      stopping = closeChild(parts, key, logger, deps.clock);
+      await stopping;
+      stopping = undefined;
+    }
+  });
+
+  pi.on("session_shutdown", async () => {
+    const current = state;
+    if (!current) return;
+    state = undefined;
+    childSession = undefined;
+    stopping = closeChild(current.parts, current.key, current.logger, deps.clock);
+    await stopping;
+    stopping = undefined;
+  });
+}
