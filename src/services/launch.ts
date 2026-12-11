@@ -18,6 +18,9 @@
 import type { HcLabels, HcRunParams, TerminalId } from "../ports/hc.ts";
 import type { Env, PelegateEnvName } from "../ports/runtime.ts";
 import type { Settings } from "../settings/schema.ts";
+// TODO(#82): P3. The neutral launch imports the Claude Code launch code directly and branches on
+// `harness`. Current behavior: both harnesses are built here; a launch strategy per harness would
+// let the experimental one move out.
 import {
   CLAUDE_ENV_ALWAYS,
   CLAUDE_ENV_CREDENTIALS,
