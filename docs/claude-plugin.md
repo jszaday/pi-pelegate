@@ -1,27 +1,27 @@
 # Claude Code plugin
 
-`claude-plugin/` is a Claude Code plugin that sets up pelegate in one step: it bundles the MCP server (`pelegate mcp`) and the `asyncRewake` hooks (`pelegate hook rewake` on `SessionStart` and `Stop`, timeout 3600 s, the same block `pelegate hook settings` prints). Loading it replaces the hand-written `claude mcp add`, `--settings` and `--mcp-config` steps in `docs/cli.md`. The behaviour of the tools, the wake queue and the hooks is documented there; this page covers only the packaging, the Agent-tool question and the live check.
+`claude-plugin/` (in the `pelegate` package; experimental) is a Claude Code plugin that sets up pelegate in one step: it bundles the MCP server (`pelegate mcp`) and the `asyncRewake` hooks (`pelegate hook rewake` on `SessionStart` and `Stop`, timeout 3600 s, the same block `pelegate hook settings` prints). Loading it replaces the hand-written `claude mcp add`, `--settings` and `--mcp-config` steps in `docs/cli.md`. The behaviour of the tools, the wake queue and the hooks is documented there; this page covers only the packaging, the Agent-tool question and the live check.
 
 ## Use it
 
 Run Claude Code inside an `hc` terminal, in a folder you have trusted, and load the plugin for the session:
 
 ```sh
-claude --plugin-dir /path/to/pi-pelegate/claude-plugin --allowedTools 'mcp__plugin_pelegate_pelegate__*'
+claude --plugin-dir /path/to/pi-pelegate/packages/pelegate/claude-plugin --allowedTools 'mcp__plugin_pelegate_pelegate__*'
 ```
 
-The plugin is also in the npm package (`claude-plugin/`), so `--plugin-dir node_modules/@jszaday/pi-pelegate/claude-plugin` works for an install. The name `pelegate` is the plugin name, so the tools are `mcp__plugin_pelegate_pelegate__<tool>` (the doc's `mcp__plugin_<plugin>_<server>__<tool>` form) and `/mcp` shows the server as `plugin:pelegate:pelegate`. The `--allowedTools` pattern is optional; without it Claude Code asks before each tool. Do not run `claude plugin install` for a checkout: `${CLAUDE_PLUGIN_ROOT}` would then be a copy outside the checkout (see the assumption below). Hooks and MCP servers are fixed when the session starts; `/reload-plugins` reconnects a changed server but a new session is the reliable way to pick up the hooks.
+The plugin is also in the `pelegate` npm package (`claude-plugin/`), so `--plugin-dir "$(npm root -g)/pelegate/claude-plugin"` works for a global install. The whole Claude Code integration, this plugin included, is experimental: it may change in any release. The name `pelegate` is the plugin name, so the tools are `mcp__plugin_pelegate_pelegate__<tool>` (the doc's `mcp__plugin_<plugin>_<server>__<tool>` form) and `/mcp` shows the server as `plugin:pelegate:pelegate`. The `--allowedTools` pattern is optional; without it Claude Code asks before each tool. Do not run `claude plugin install` for a checkout: `${CLAUDE_PLUGIN_ROOT}` would then be a copy outside the checkout (see the assumption below). Hooks and MCP servers are fixed when the session starts; `/reload-plugins` reconnects a changed server but a new session is the reliable way to pick up the hooks.
 
 ## How the paths resolve
 
 Plugin hooks and MCP servers refer to their own files through `${CLAUDE_PLUGIN_ROOT}`, which Claude Code substitutes in hook `command` and `args` and in MCP `command`, `args` and `env` (plugins reference, "Environment variables"). Both the hooks and the MCP server therefore run `${CLAUDE_PLUGIN_ROOT}/scripts/pelegate-run` with `args` (exec form: no shell, so no quoting). That script (`claude-plugin/scripts/pelegate-run`, POSIX sh) is the one place that finds the two things the plugin cannot name:
 
-- pelegate's `src/cli/main.ts`: `$PELEGATE_MAIN`, else `../src/cli/main.ts` relative to the plugin (true for a checkout or an npm install, where the plugin sits in the package), else the `pelegate` binary on `PATH` (resolved with `readlink -f`).
+- pelegate's CLI entry: `$PELEGATE_MAIN`, else `../src/cli/main.ts` relative to the plugin (a checkout), else `../dist/cli/main.js` (an npm install of `pelegate`, where the plugin sits in the package), else the `pelegate` binary on `PATH` (resolved with `readlink -f`).
 - `node`: `$PELEGATE_NODE`, else `node` on `PATH`, else the newest match under mise, nvm, fnm and volta, `/opt/homebrew`, `/usr/local` and `/usr`. Hook and MCP processes do not reliably have a version-managed `node` on `PATH`.
 
 It then puts node's directory first on `PATH` and runs `node main.ts "$@"`. The `PATH` step matters beyond the launcher: the server's children inherit it, and a pi child starts through `#!/usr/bin/env node`. In the first live run, without it, `delegate_agent` failed with `env: 'node': No such file or directory (exit 127)`.
 
-Assumption, stated plainly: the plugin does not bundle pelegate. The relative lookup only works while the plugin directory stays inside a pi-pelegate tree, so a marketplace install, which copies the plugin alone, needs `PELEGATE_MAIN` or `pelegate` on `PATH`. A bundled build is not attempted (#80). When the launcher cannot find node or `main.ts` it prints the cause and the action on stderr and exits 0 for a hook (a hook must never wedge a session) or 1 for the MCP server. The launcher lives in `scripts/`, not `bin/`, because `bin/` is put on the Bash tool's `PATH` and `claude plugin validate` warns about it.
+Assumption, stated plainly: the plugin does not bundle pelegate. The relative lookup only works while the plugin directory stays inside a `pelegate` package or checkout, so a marketplace install, which copies the plugin alone, needs `PELEGATE_MAIN` or `pelegate` on `PATH`. A bundled build is not attempted (#80). When the launcher cannot find node or the CLI entry it prints the cause and the action on stderr and exits 0 for a hook (a hook must never wedge a session) or 1 for the MCP server. The launcher lives in `scripts/`, not `bin/`, because `bin/` is put on the Bash tool's `PATH` and `claude plugin validate` warns about it.
 
 No skill or command is shipped: the tool descriptions and the child preamble carry the usage, and the existing `skills/pelegate-guide` is written for pi.
 

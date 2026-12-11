@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Restructure (two packages)
+
+- **Breaking for anything importing from source:** the repository is now an npm workspace of two packages released in lockstep. `pelegate` is the host-neutral runtime, the `pelegate` CLI and the experimental Claude Code integration; it has no pi dependency. `@jszaday/pi-pelegate` is the pi extension and depends on `pelegate` at the exact same version. Import paths change: code under `src/` moved to `packages/pelegate/src` or `packages/pi-pelegate/src`, and `pi-pelegate` imports `pelegate` only through its `exports` map, for example `pelegate/services/launch` (decision and layout: #60, `docs/design.md` section 2.1). Installing `@jszaday/pi-pelegate` from npm or `git:github.com/jszaday/pi-pelegate` works as before (the private root `package.json` carries the `pi` field); a local `pi install <checkout>` needs `npm ci` first.
+- `pelegate` is published as its own package with the `pelegate` binary (`npm install --global pelegate`). In the repository its `bin` and `exports` point at TypeScript source, so development and git installs need no build; the packed tarball points at compiled `dist/` (`prepack` rewrites the manifest, `postpack` restores it). The Claude Code integration is labelled experimental in the package docs and in `pelegate --help`, and is importable as `pelegate/experimental/claude`.
+- The layer table in `scripts/layers.config.ts` covers both packages and enforces the package boundary: nothing in `pelegate` imports `pi-pelegate` or pi. `npm run version:sync -- <version>` sets all versions and the exact `pelegate` pin; `npm run check` fails when they disagree. `npm run pack:smoke` and new CI jobs pack both packages, install the tarballs into an empty directory and run the installed CLI.
+- A Claude Code owner launches a pi child with `--extension` only when `@jszaday/pi-pelegate` resolves next to `pelegate`; otherwise the flag is omitted and pi's own configuration must load the extension. `npm test` now names its globs, so helper and fixture files under `test/` are no longer run as tests (the reported test count drops by those files, not by tests).
+- The tests that need pi moved to `pi-pelegate`: tool registration through the pi host, and the parity tests against pi's frontmatter parser, settings loader and agent directory.
+
 ### Added
 
 - CLI help from one command table (`src/cli/commands.ts`): `pelegate --help`, `pelegate help <command>`, `-h`/`--help` after any command, `-V`/`--version`, and an unknown option exits 64 with a "did you mean" hint. The command reference in `docs/cli.md` is generated from the table (`npm run docs:cli`) and checked by a test. The Claude Code commands are labelled experimental.
