@@ -177,7 +177,11 @@ test("whoami in owner mode reports the Claude session as owner scope at depth 0"
 
 test("delegate_agent through MCP launches a pi child with the pi argv and no inherited --model", async (t) => {
   const x = fixture(t);
-  const reply = await x.call("delegate_agent", { definition: "scout", task: "look", label: "kid" });
+  const reply = await x.call("delegate_agent", {
+    definition: "generalist",
+    task: "look",
+    label: "kid",
+  });
   assert.notEqual(reply.isError, true, text(reply));
   const run = x.runs[0]!;
   assert.equal(run.argv[3], PI);
@@ -207,7 +211,11 @@ test("delegate_agent through MCP launches a Claude child with this process's nod
 test("a result written by a child reaches the owner wake queue through the watcher and notifier", async (t) => {
   const x = fixture(t);
   await x.owner.started;
-  const reply = await x.call("delegate_agent", { definition: "scout", task: "look", label: "kid" });
+  const reply = await x.call("delegate_agent", {
+    definition: "generalist",
+    task: "look",
+    label: "kid",
+  });
   assert.notEqual(reply.isError, true, text(reply));
   const run = x.runs[0]!;
   assert.deepEqual(x.owner.wake.list(), [], "nothing queued before the child answers");
@@ -236,7 +244,11 @@ test("a result written by a child reaches the owner wake queue through the watch
 /** A child's result for the owner, written to its mailbox as the child's `result` injection would be. */
 async function childReplies(x: ReturnType<typeof fixture>) {
   await x.owner.started;
-  const reply = await x.call("delegate_agent", { definition: "scout", task: "look", label: "kid" });
+  const reply = await x.call("delegate_agent", {
+    definition: "generalist",
+    task: "look",
+    label: "kid",
+  });
   assert.notEqual(reply.isError, true, text(reply));
   const run = x.runs[0]!;
   x.store.append(run.env.PELEGATE_MAILBOX!, "result", {

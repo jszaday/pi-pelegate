@@ -20,6 +20,7 @@ import {
   type OwnerWakeRecord,
 } from "../adapters/claude-owner-notifier.ts";
 import type { FileQueue } from "../adapters/claude-queue.ts";
+import { createProcessSignaler } from "../adapters/process-signal.ts";
 import { createNeutralDefinitionSource } from "../adapters/neutral-definition-source.ts";
 import { createDefinitionCatalog } from "../definitions/catalog.ts";
 import type { HcBackend } from "../ports/hc.ts";
@@ -108,7 +109,7 @@ export function openOwnerMcp(deps: OwnerMcpDeps): OwnerMcp {
     isProjectTrusted: (cwd) => cwd === deps.cwd && deps.projectTrusted,
     onWarning: (m) => logger.warn(m),
   });
-  // TODO(cli-owner-project-trust): P3. Project definitions load only when PELEGATE_CLI_PROJECT_TRUSTED=1.
+  // TODO(#77): P3. Project definitions load only when PELEGATE_CLI_PROJECT_TRUSTED=1.
   // Current behavior: otherwise none are loaded (the CLI has no trust prompt). Act when users want
   // project definitions from a Claude owner without the env; candidate: read pi's trust store.
   const catalog = createDefinitionCatalog({
@@ -133,8 +134,9 @@ export function openOwnerMcp(deps: OwnerMcpDeps): OwnerMcp {
     notifier,
     catalog,
     deps,
+    signalProcess: createProcessSignaler(),
     // A Claude owner passes no model: a child takes the definition's, or a permitted override.
-    // TODO(claude-owner-ui-usage): no status widget, owner model or owner usage exists in Claude
+    // TODO(#79): no status widget, owner model or owner usage exists in Claude
     // Code. Current behavior: agent status is read with list_agents and inspect_agent only.
     ownerModel: () => undefined,
     retention: true,

@@ -5,13 +5,12 @@
 
 import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
-import { createProcessSignaler } from "../adapters/process-signal.ts";
 import { CHILD_TOOLS } from "../child-tools/registry.ts";
 import { asLeaf, definitionDelegationEnabled } from "../definitions/agent-definitions.ts";
 import { KINDS } from "../kinds/registry.ts";
 import type { AgentDefinition, DefinitionCatalog } from "../ports/definitions.ts";
 import type { HcBackend } from "../ports/hc.ts";
-import type { Clock, Env, IdGen, Logger, Notifier } from "../ports/runtime.ts";
+import type { Clock, Env, IdGen, Logger, Notifier, SignalProcess } from "../ports/runtime.ts";
 import type { Outcome, PeerService } from "../ports/services.ts";
 import type { OwnerServices } from "../ports/tool.ts";
 import type { Settings } from "../settings/schema.ts";
@@ -168,6 +167,8 @@ export interface OwnerSideInput {
    * owns the inbox watch, so its MCP server passes a service whose start and stop do nothing).
    */
   peerService?: PeerService;
+  /** Proves a pid is a run's process before signalling it (adapters/process-signal.ts); without it a stop falls back to hc. */
+  signalProcess?: SignalProcess;
   /** pi's own idleness, for the widget header when this terminal reports no OSC 7501 status. */
   localIdle?: () => boolean | undefined;
 }
@@ -197,7 +198,7 @@ export class OwnerSide {
       settings: () => common.settings,
     });
     const notifier = this.coalescer;
-    const signalProcess = createProcessSignaler();
+    const { signalProcess } = input;
     this.delegation = new Delegation({
       ...common,
       hc,
@@ -209,7 +210,7 @@ export class OwnerSide {
       ...(deps.host.realpath
         ? { realpath: (path: string, signal?: AbortSignal) => deps.host.realpath!(path, signal) }
         : {}),
-      signalProcess,
+      ...(signalProcess ? { signalProcess } : {}),
       ownerEnv: deps.env,
       extensionPath: deps.extensionPath,
       claudeRuntime: {
@@ -239,7 +240,7 @@ export class OwnerSide {
     });
     this.recovery = new RecoveryService({
       ...common,
-      signalProcess,
+      ...(signalProcess ? { signalProcess } : {}),
       hc,
       store,
       evidence,
