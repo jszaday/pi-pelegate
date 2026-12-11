@@ -4,7 +4,7 @@
 //
 // Supported: initialize, notifications/initialized, ping, tools/list, tools/call. The handshake
 // revisions up to 2025-11-25 are negotiated.
-// TODO(mcp-stateless-revision): the 2026-07-28 revision drops the handshake for per-request version
+// TODO(#63): the 2026-07-28 revision drops the handshake for per-request version
 // negotiation and `server/discover`; it is not implemented, so such a client gets -32601.
 
 export interface McpTool {

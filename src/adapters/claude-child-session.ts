@@ -155,7 +155,7 @@ export class ClaudeChildSession implements ChildSession {
    * owner. If the interrupt did not land and the turn ends normally, its Stop settle arrives later
    * and is handled as any other.
    *
-   * TODO(claude-child-abort): P2. After an interrupt no `hook rewake` is armed and typing into the
+   * TODO(#71): P2. After an interrupt no `hook rewake` is armed and typing into the
    * terminal is not allowed (FM-10), so the owner's continuation text is not delivered.
    */
   abort(): void {
@@ -186,7 +186,7 @@ export class ClaudeChildSession implements ChildSession {
     return this.#o.sessionId;
   }
 
-  // TODO(claude-child-session-metadata): P3. The MCP server is not told the transcript path, usage,
+  // TODO(#74): P3. The MCP server is not told the transcript path, usage,
   // context usage or model. Current behavior: all four are unknown, so the owner sees no usage and
   // no model echo, and the startup model assertion is skipped. The Stop payload carries
   // `transcript_path`; a later change can read usage from it.
@@ -200,7 +200,7 @@ export class ClaudeChildSession implements ChildSession {
     return undefined;
   }
 
-  // TODO(claude-child-context-marker): P3. The context-retired marker has no Claude Code
+  // TODO(#75): P3. The context-retired marker has no Claude Code
   // equivalent here. Current behavior: no-op; retirement is not wired for Claude children.
   appendEntry(_customType: string, _data: unknown): void {}
 }

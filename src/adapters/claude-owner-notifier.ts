@@ -47,7 +47,7 @@ export function parseOwnerWake(raw: unknown): OwnerWakeRecord | undefined {
   return { text, wake, kind, at };
 }
 
-// TODO(owner-wake-gc): the queue directory of a key that never returns (a session outside hc, or a
+// TODO(#78): the queue directory of a key that never returns (a session outside hc, or a
 // terminal that is gone; any undelivered entries in it) stays under `owner-wake/`. Current behavior: nothing collects it.
 const WAKE_ROOT = "owner-wake";
 

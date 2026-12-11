@@ -58,7 +58,7 @@ const SEQUENCE_DIGITS = 10; // pelegate-protocol: queue file name format
 
 const NAME = new RegExp(`^[0-9]{${SEQUENCE_DIGITS}}-[0-9a-f-]{36}\\.json$`);
 const REJECTED = ".rejected";
-// TODO(claude-queue-claim-orphans): a claim left by a hard kill between claim and print is never restored. Current behavior: that message is lost.
+// TODO(#72): a claim left by a hard kill between claim and print is never restored. Current behavior: that message is lost.
 const CLAIMED = ".claimed-";
 
 const isObject = (v: unknown): v is Record<string, unknown> =>

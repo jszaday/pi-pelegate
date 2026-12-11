@@ -183,7 +183,7 @@ export function buildLaunch(input: LaunchInput): LaunchBuild {
   if (input.harness === "claude") {
     if (input.session.mode !== "fresh" || !input.claudeRuntime)
       throw new Error(
-        "A Claude child launches fresh with the node and main.ts paths; resume of Claude children is not supported (TODO(claude-resume)). This is an internal error: report it.",
+        "A Claude child launches fresh with the node and main.ts paths; resume of Claude children is not supported (TODO(#67)). This is an internal error: report it.",
       );
     piArgs = claudeArgs({
       sessionId: input.session.sessionId,

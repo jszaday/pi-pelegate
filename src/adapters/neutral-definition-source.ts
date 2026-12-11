@@ -51,8 +51,8 @@ export function createNeutralDefinitionSource(
       return [join(options.agentDir, AGENTS_DIR)];
     },
 
-    // TODO(neutral-definition-context-files): P3. No AGENTS.md-style context files are loaded here, and
-    // skill discovery skips pi's ignore-file filtering and settings skill paths; see TODO.md.
+    // TODO(#69): P3. No AGENTS.md-style context files are loaded here, and
+    // skill discovery skips pi's ignore-file filtering and settings skill paths.
     // Skills are for pi children (a Claude definition never reaches this: its skills are an error
     // upstream), so the lookup mirrors pi's default discovery without pi; see neutral-skills.ts.
     async resolveSkills(names, cwd): Promise<SkillRef[]> {

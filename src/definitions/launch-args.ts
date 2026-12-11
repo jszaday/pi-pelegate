@@ -40,7 +40,7 @@ export function definitionLaunchArgs(
     // Claude Code gets the model and the body (appended to its system prompt, whatever
     // systemPromptMode says: replacing it would drop Claude Code's own tool instructions).
     // `claude --help` lists no file variant, so the text is inline in argv and visible in `ps`,
-    // like the inline --settings JSON. TODO(claude-definition-args): tool policy, context
+    // like the inline --settings JSON. TODO(#68): tool policy, context
     // inheritance and thinking level are not mapped yet; skills and extensions are pi concepts and
     // rejected.
     for (const field of ["skills", "extensions"] as const)

@@ -701,7 +701,7 @@ export class Delegation implements DelegationService {
         `Agent ${target.definition.name} runs on Claude Code, and resuming a Claude Code child is not supported yet.`,
         "Start a fresh agent and attach the earlier work as files.",
         { definition: target.definition.name },
-      ); // TODO(claude-resume)
+      ); // TODO(#67)
     if (claude && !this.#d.claudeRuntime)
       return fail(
         "launch_failed",
