@@ -4,7 +4,15 @@
 // exported, and the installed pi-pelegate resolves `pelegate` to the same installed copy.
 //   node scripts/pack-smoke.ts        (also `npm run pack:smoke`)
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -51,7 +59,8 @@ try {
   const install = join(work, "install");
   mkdirSync(install);
   writeFileSync(join(install, "package.json"), '{ "name": "smoke", "private": true }\n');
-  // pi packages are peer dependencies the host (pi) supplies; they are not installed here.
+  // pi packages are peer dependencies the host (pi) supplies; they are not installed here, and typebox is
+  // added by hand because only the standalone install below gets it from the peer declaration.
   run(
     "npm",
     [
@@ -59,6 +68,7 @@ try {
       "--no-audit",
       "--no-fund",
       "--legacy-peer-deps",
+      "typebox",
       ...files.map((f) => join(tarballs, f)),
     ],
     install,
@@ -105,6 +115,48 @@ try {
   expect(
     probed.agents.endsWith(join("pelegate", "dist", "definitions", "agents")),
     "the bundled definitions ship next to the code",
+  );
+
+  // `typebox` is supplied by pi, so pelegate declares it as a peer, never a dependency: a physical copy
+  // next to pelegate bypasses pi's module mapping and creates a second instance (design.md, 2.1.1).
+  const peers = manifest as {
+    peerDependencies?: Record<string, string>;
+    dependencies?: Record<string, string>;
+  };
+  expect(
+    peers.peerDependencies?.typebox === "*" && peers.dependencies?.typebox === undefined,
+    "typebox is a peer dependency of pelegate, not a dependency",
+  );
+  // Standalone, npm installs the peer by itself (npm 7+), so `npm install -g pelegate` still works.
+  const alone = join(work, "alone");
+  mkdirSync(alone);
+  writeFileSync(join(alone, "package.json"), '{ "name": "alone", "private": true }\n');
+  run(
+    "npm",
+    [
+      "install",
+      "--no-audit",
+      "--no-fund",
+      join(
+        tarballs,
+        files.find((f) => f.startsWith("pelegate-"))!,
+      ),
+    ],
+    alone,
+  );
+  expect(
+    existsSync(join(alone, "node_modules", "typebox")),
+    "a standalone install of pelegate also installs the typebox peer",
+  );
+  expect(
+    run(join(alone, "node_modules", ".bin", "pelegate"), ["--version"], alone).trim() ===
+      `pelegate ${version}`,
+    "the standalone install runs",
+  );
+  run(
+    process.execPath,
+    ["--input-type=module", "-e", 'await import("pelegate/tools/registry")'],
+    alone,
   );
 
   // The installed pi-pelegate depends on pelegate and resolves it, exactly as pi's loader would.
