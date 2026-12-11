@@ -51,6 +51,7 @@ import { COMMON_TOOLS } from "../tools/common-registry.ts";
 import { TOOLS } from "../tools/registry.ts";
 import { createOwnerStatusWidget, type StatusWidgetController } from "../ui/index.ts";
 import { registerAll as registerCommands } from "../adapters/pi-commands.ts";
+import { createProcessSignaler } from "../adapters/process-signal.ts";
 import { createPiDefinitionSource } from "../adapters/pi-definition-source.ts";
 import { PiNotifier } from "../adapters/pi-notifier.ts";
 import { loadPiSettings } from "../adapters/pi-settings.ts";
@@ -558,6 +559,7 @@ export function installOwnerRoot(pi: PiRootHost, deps: RootDeps): void {
         notifier: base.notifier,
         catalog,
         deps,
+        signalProcess: createProcessSignaler(),
         ownerModel: () => modelToken(latestCtx ?? ctx),
         retention: true,
         peers: { sessionName: () => ctx.sessionManager.getSessionName() },

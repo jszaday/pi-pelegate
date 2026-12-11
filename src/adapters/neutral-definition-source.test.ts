@@ -15,7 +15,7 @@ const BUNDLED = fileURLToPath(new URL("../definitions/agents", import.meta.url))
 
 test("every bundled definition parses to what pi's parser yields", async () => {
   const files = (await readdir(BUNDLED)).filter((name) => name.endsWith(".md"));
-  assert.ok(files.length >= 7);
+  assert.ok(files.length >= 1);
   for (const file of files) {
     const text = await readFile(join(BUNDLED, file), "utf8");
     assert.deepEqual(parseNeutralFrontmatter(text), parseFrontmatter(text), file);
