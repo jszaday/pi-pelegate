@@ -1,0 +1,95 @@
+// Lockstep versions for the workspace packages.
+//   node scripts/version-sync.ts <version>   set the version of the root and every package, and the
+//                                            exact `pelegate` pin in pi-pelegate, together
+//   node scripts/version-sync.ts             print the current versions
+// `checkWorkspace` (run by `npm run check`) fails when they disagree, or when a package's LICENSE or
+// NOTICE differs from the root copy that GitHub and npm readers see.
+import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { type Finding } from "./check-util.ts";
+
+const PINNED = { pkg: "pi-pelegate", dependency: "pelegate" };
+const COPIED_FILES = ["LICENSE", "NOTICE"];
+const SEMVER = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
+
+interface Manifest {
+  name: string;
+  version: string;
+  dependencies?: Record<string, string>;
+  [key: string]: unknown;
+}
+
+const read = (path: string): Manifest => JSON.parse(readFileSync(path, "utf8")) as Manifest;
+const write = (path: string, manifest: Manifest) =>
+  writeFileSync(path, `${JSON.stringify(manifest, null, 2)}\n`);
+
+function packageDirs(root: string): string[] {
+  return readdirSync(join(root, "packages"), { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort();
+}
+
+/** Findings for disagreeing versions, a loose `pelegate` pin, or license files that drifted from the root. */
+export function checkWorkspace(root: string): Finding[] {
+  const findings: Finding[] = [];
+  const at = (file: string, message: string) => findings.push({ file, line: 1, col: 1, message });
+  const rootFile = join(root, "package.json");
+  const version = read(rootFile).version;
+  for (const dir of packageDirs(root)) {
+    const file = join(root, "packages", dir, "package.json");
+    const manifest = read(file);
+    if (manifest.version !== version)
+      at(
+        file,
+        `version ${manifest.version} differs from the root's ${version}; run \`npm run version:sync -- ${version}\` (or the intended version)`,
+      );
+    if (dir === PINNED.pkg && manifest.dependencies?.[PINNED.dependency] !== version)
+      at(
+        file,
+        `dependency ${PINNED.dependency} is ${manifest.dependencies?.[PINNED.dependency]}, not exactly ${version}; run \`npm run version:sync -- ${version}\``,
+      );
+    for (const name of COPIED_FILES) {
+      const copy = join(root, "packages", dir, name);
+      let same = false;
+      try {
+        same = readFileSync(copy, "utf8") === readFileSync(join(root, name), "utf8");
+      } catch {
+        // missing: reported below
+      }
+      if (!same)
+        at(copy, `${name} is missing or differs from the root's; copy the root ${name} here`);
+    }
+  }
+  return findings;
+}
+
+function sync(root: string, version: string): void {
+  if (!SEMVER.test(version))
+    throw new Error(`"${version}" is not a semver version. Action: pass e.g. 0.2.0.`);
+  const rootFile = join(root, "package.json");
+  write(rootFile, { ...read(rootFile), version });
+  for (const dir of packageDirs(root)) {
+    const file = join(root, "packages", dir, "package.json");
+    const manifest = { ...read(file), version };
+    if (dir === PINNED.pkg)
+      manifest.dependencies = { ...manifest.dependencies, [PINNED.dependency]: version };
+    write(file, manifest);
+  }
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const [version] = process.argv.slice(2);
+  if (version === undefined) {
+    console.log(`root ${read(join(root, "package.json")).version}`);
+    for (const dir of packageDirs(root))
+      console.log(`${dir} ${read(join(root, "packages", dir, "package.json")).version}`);
+  } else {
+    sync(root, version);
+    console.log(
+      `versions set to ${version}. Action: run \`npm install\` so package-lock.json follows, then \`npm run check\`.`,
+    );
+  }
+}

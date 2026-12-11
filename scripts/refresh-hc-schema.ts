@@ -13,7 +13,7 @@ import { join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const FIXTURE_PATH = fileURLToPath(
-  new URL("../test/fixtures/hc.openrpc.json", import.meta.url),
+  new URL("../packages/pelegate/test/fixtures/hc.openrpc.json", import.meta.url),
 );
 
 const SOCKET_VARS = ["HC_SOCKET", "HC_TERMINAL_SOCKET", "HC_TERMINAL_ID", "HC_SCOPE"];

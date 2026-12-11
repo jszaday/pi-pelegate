@@ -11,12 +11,13 @@ import { formatFinding } from "../scripts/check-util.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fixtures = join(here, "fixtures", "checks");
-const repoSrc = join(here, "..", "src");
+const packages = ["pelegate", "pi-pelegate"];
+const packageSrc = (pkg: string) => join(here, "..", "packages", pkg, "src");
 
 const messages = (fs: { message: string }[]) => fs.map((f) => f.message).join("\n");
 
-test("literals: real src/ is clean", () => {
-  assert.deepEqual(checkLiterals(repoSrc), []);
+test("literals: the real packages are clean", () => {
+  for (const pkg of packages) assert.deepEqual(checkLiterals(packageSrc(pkg)), [], pkg);
 });
 
 test("literals: bad fixture is flagged with file:line:col and a fix hint", () => {
@@ -61,14 +62,44 @@ test("literals: *.test.ts files are exempt", () => {
   }
 });
 
-const layerFixture = (name: string) => checkLayers(join(fixtures, "layers", name, "src"));
+const layerFixture = (name: string, pkg = "pelegate") =>
+  checkLayers(join(fixtures, "layers", name, "src"), undefined, { pkg });
 
-test("layers: real src/ is clean", () => {
-  assert.deepEqual(checkLayers(repoSrc), []);
+test("layers: the real packages are clean", () => {
+  for (const pkg of packages)
+    assert.deepEqual(checkLayers(packageSrc(pkg), undefined, { pkg }), [], pkg);
 });
 
-test("layers: every legal edge passes (tools type-only pi, ports type-only, adapters env, roots anything, tests exempt)", () => {
+test("layers: every legal edge passes (ports type-only, adapters env, tests exempt)", () => {
   assert.deepEqual(layerFixture("ok"), []);
+});
+
+test("layers: pi-pelegate may use pi, env and pelegate's exported subpaths, statically and dynamically", () => {
+  assert.deepEqual(layerFixture("ok-pi", "pi-pelegate"), []);
+});
+
+test("layers: pelegate importing pi-pelegate fails the package boundary", () => {
+  const f = layerFixture("pelegate-imports-pi");
+  assert.equal(f.length, 1, JSON.stringify(f));
+  assert.match(f[0]!.message, /package boundary: pelegate may not import "@jszaday\/pi-pelegate/);
+});
+
+test("layers: a pelegate layer file importing pi fails, even as a type", () => {
+  const f = layerFixture("settings-pi");
+  assert.equal(f.length, 1);
+  assert.match(f[0]!.message, /pi package/);
+});
+
+test("layers: pi-pelegate importing a subpath pelegate does not export fails", () => {
+  const f = layerFixture("pi-undeclared-subpath", "pi-pelegate");
+  assert.equal(f.length, 1, JSON.stringify(f));
+  assert.match(f[0]!.message, /"pelegate\/nope\/secret" is not in the exports of pelegate/);
+});
+
+test("layers: the layer edges hold across the package boundary (commands -> store fails)", () => {
+  const f = layerFixture("pi-commands-store", "pi-pelegate");
+  assert.equal(f.length, 1, JSON.stringify(f));
+  assert.match(f[0]!.message, /layer "commands" -> "store"/);
 });
 
 test("layers: core -> backend fails", () => {
@@ -146,16 +177,10 @@ for (const form of ["destructure", "computed", "globalthis", "require", "import-
   });
 }
 
-test("layers: value import of pi from tools fails", () => {
+test("layers: tools may not import pi at all", () => {
   const f = layerFixture("pi-value");
   assert.equal(f.length, 1);
-  assert.match(f[0]!.message, /use `import type`/);
-});
-
-test("layers: settings may not import pi even as a type", () => {
-  const f = layerFixture("settings-pi");
-  assert.equal(f.length, 1);
-  assert.match(f[0]!.message, /pi package/);
+  assert.match(f[0]!.message, /import of pi package "@earendil-works\/pi-ai" in layer "tools"/);
 });
 
 test("layers: non-literal dynamic import is reported", () => {
@@ -188,7 +213,7 @@ test("todos: the real repository has only issue-numbered tags and no ledger file
 
 test("todos: issue-numbered tags pass", (t) => {
   const root = todoRepo(t, {
-    "src/a.ts": `// ${MARK}(#12) P3: fine\n`,
+    "packages/p/src/a.ts": `// ${MARK}(#12) P3: fine\n`,
     "scripts/b.mjs": `// ${MARK}(#7)\n`,
     "test/c.test.ts": `test.todo("${MARK}(#345)");\n`,
   });
@@ -197,7 +222,7 @@ test("todos: issue-numbered tags pass", (t) => {
 
 test("todos: word tags, empty and non-numeric references are flagged", (t) => {
   const root = todoRepo(t, {
-    "src/a.ts": `// ${MARK}(#12) fine\n// ${MARK}(some-tag) P3: word tag\n`,
+    "packages/p/src/a.ts": `// ${MARK}(#12) fine\n// ${MARK}(some-tag) P3: word tag\n`,
     "scripts/b.mjs": `// ${MARK}() empty\n// ${MARK}(#abc) not a number\n// ${MARK}(#12x) trailing text\n`,
     "test/c.test.ts": `test.todo("${MARK}(12)");\n`,
   });
@@ -205,13 +230,13 @@ test("todos: word tags, empty and non-numeric references are flagged", (t) => {
   const text = messages(findings);
   assert.equal(findings.length, 5, text);
   assert.match(text, /\(some-tag\) is not a tracked tag: file a GitHub issue/);
-  assert.match(formatFinding(findings[0]!, root), /^src\/a\.ts:2:\d+: /);
+  assert.match(formatFinding(findings[0]!, root), /^packages\/p\/src\/a\.ts:2:\d+: /);
 });
 
 test("todos: a leftover ledger file is flagged", (t) => {
   const root = todoRepo(t, {
     [`${MARK}.md`]: "# ledger\n",
-    "src/a.ts": "export {};\n",
+    "packages/p/src/a.ts": "export {};\n",
   });
   const findings = checkTodos(root);
   assert.equal(findings.length, 1, messages(findings));
