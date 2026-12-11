@@ -37,6 +37,7 @@ function input(
     cwd: "/work/project",
     contract,
     agentDir: "/agent",
+    dataRoot: "/agent/pelegate",
     ownerEnv: {},
     outliveParent: true,
     ...patch,
@@ -139,8 +140,11 @@ test("env carries the contract, the pi variables and the allowlisted owner varia
   assert.equal(env.PI_CODING_AGENT_DIR, "/agent");
   assert.equal(env.PI_PROGRAM_STATUS, "1");
   assert.equal(env.PI_SUBAGENT_CHILD, "1");
+  assert.equal(env.PELEGATE_DATA_DIR, "/agent/pelegate");
   assert.deepEqual(
-    Object.fromEntries(Object.entries(env).filter(([k]) => k.startsWith("PELEGATE_"))),
+    Object.fromEntries(
+      Object.entries(env).filter(([k]) => k.startsWith("PELEGATE_") && k !== "PELEGATE_DATA_DIR"),
+    ),
     contractEnv(contract),
   );
   assert.equal(env.PELEGATE_CHILD, "1");
@@ -280,6 +284,7 @@ test("hostile values reach the child byte-exact, with no extra variable or argum
     "HC_TERMINAL_SOCKET",
     "TERM",
     ...Object.keys(contractEnv(contract)),
+    "PELEGATE_DATA_DIR",
     "PI_CODING_AGENT_DIR",
     "PI_PROGRAM_STATUS",
     "PI_SUBAGENT_CHILD",
@@ -402,11 +407,14 @@ test("a claude launch keeps PATH, HOME and Anthropic credentials but not the pi 
   assert.equal(claude.PI_SUBAGENT_CHILD, undefined);
   assert.equal(claude.PI_CODING_AGENT_DIR, undefined);
   assert.equal(claude.PELEGATE_CHILD, "1");
+  // Both harnesses learn the state root, so owner and child agree on it.
+  assert.equal(claude.PELEGATE_DATA_DIR, "/agent/pelegate");
   // Negative control: a pi child with the same narrow allowlist does not get them.
   const pi = childEnv(input({ ownerEnv }, narrow)).env;
   assert.equal(pi.HOME, undefined);
   assert.equal(pi.ANTHROPIC_AUTH_TOKEN, undefined);
   assert.equal(pi.PI_SUBAGENT_CHILD, "1");
+  assert.equal(pi.PELEGATE_DATA_DIR, "/agent/pelegate");
 });
 
 test("a claude launch is wrapped in the same env -S clean-env wrapper", () => {

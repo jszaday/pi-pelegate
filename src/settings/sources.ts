@@ -8,7 +8,7 @@ export const SETTINGS_KEY = "pelegate";
 /**
  * Where raw values come from. pi's `getSettings()` returns global and project scopes already merged,
  * so provenance and projectOverridable would be unenforceable; each scope is read from its own file
- * (`fileReaders`). The adapter in src/adapters supplies agentDir (pi's `getAgentDir()`) and
+ * (`fileReaders`). The host supplies the two paths (pi's: `piSettingsPaths` over `getAgentDir()`) and
  * `ctx.isProjectTrusted`. Each reader returns the value of the `pelegate` key, or undefined if absent.
  */
 export interface SettingsReaders {
@@ -49,14 +49,25 @@ function pelegateKey(path: string): unknown {
   return (parsed as Record<string, unknown>)[SETTINGS_KEY];
 }
 
-/** Readers over pi's own files: `<agentDir>/settings.json` and `<cwd>/.pi/settings.json`. */
-export function fileReaders(opts: {
-  agentDir: string;
-  projectDir: string;
-  isProjectTrusted: () => boolean;
-}): SettingsReaders {
-  const globalPath = join(opts.agentDir, "settings.json");
-  const projectPath = join(opts.projectDir, ".pi", "settings.json");
+/** Where the two settings files live; the caller decides, `piSettingsPaths` is the pi layout. */
+export interface SettingsPaths {
+  globalPath: string;
+  projectPath: string;
+}
+
+/** pi's layout, the default: `<agentDir>/settings.json` and `<projectDir>/.pi/settings.json`. */
+export function piSettingsPaths(agentDir: string, projectDir: string): SettingsPaths {
+  return {
+    globalPath: join(agentDir, "settings.json"),
+    projectPath: join(projectDir, ".pi", "settings.json"),
+  };
+}
+
+/** Readers over the two settings files named by `paths`. */
+export function fileReaders(
+  opts: SettingsPaths & { isProjectTrusted: () => boolean },
+): SettingsReaders {
+  const { globalPath, projectPath } = opts;
   return {
     readGlobal: () => pelegateKey(globalPath),
     readProject: () => pelegateKey(projectPath),

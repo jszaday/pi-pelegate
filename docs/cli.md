@@ -22,7 +22,7 @@ Exit codes: 0 success, 2 service failure, 3 `watch` timed out, 64 usage or confi
 
 - Session id (the peer id others address): `PELEGATE_CLI_SESSION_ID`, else `CLAUDE_CODE_SESSION_ID`, else an error. There is deliberately no process-id fallback: it would give each run a new id and leave an inbox behind.
 - Name: `PELEGATE_CLI_NAME`, else `claude-<terminalId>` when the id came from `CLAUDE_CODE_SESSION_ID`, else `cli-<terminalId>` (`-nohc` outside `hc`).
-- Data root: `<agent dir>/pelegate/`, where the agent dir is `PI_CODING_AGENT_DIR`, else `~/.pi/agent`, the same place pi sessions use, so the two see each other. A host-neutral root is deferred (#61).
+- Data root (mailboxes, peer inboxes, evidence, locks): `PELEGATE_DATA_DIR` when set (a leading `~` expands, a relative path resolves against the working directory), else `<agent dir>/pelegate/`, where the agent dir is `PI_CODING_AGENT_DIR`, else `~/.pi/agent`, the same place pi sessions use, so the two see each other. Every process of one agent tree must use the same root: the owner forwards its resolved root to children as `PELEGATE_DATA_DIR`. A host-neutral default is deferred (#61). Settings and definitions are configuration, not state, and do not move with it.
 - Settings: the `pelegate` key of `<agent dir>/settings.json`, as for the extension. A project `.pi/settings.json` is not applied. `peers.enabled` must be true.
 - `PELEGATE_CLI_DEBUG=1` prints the runtime's debug and info logs to stderr.
 
