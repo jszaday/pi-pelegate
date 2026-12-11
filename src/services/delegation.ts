@@ -66,6 +66,7 @@ import type {
   SessionReader,
 } from "../ports/store.ts";
 import { serializeSettings } from "../settings/resolve.ts";
+// TODO(#82): P3. Imports Claude Code launch code into the neutral services (see services/launch.ts).
 import { looksLikeClaudeTrustPrompt, type ClaudeRuntimePaths } from "../core/claude-launch.ts";
 import { buildLaunch, type LaunchHost } from "./launch.ts";
 import { isAbortError } from "./shared/abort.ts";
