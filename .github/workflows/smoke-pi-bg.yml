@@ -2,7 +2,7 @@ name: Smoke (pi-bg)
 
 # Cross-repo smoke: real pi, pelegate and pi-bg on a private herdr-core, with a scripted faux model
 # (no API key). Not a required check: it clones pi-bg, so a pi-bg change can fail it. See
-# scripts/smoke/bg-scenario.ts.
+# packages/pi-pelegate/scripts/smoke/bg-scenario.ts.
 on:
   workflow_dispatch:
   schedule:
