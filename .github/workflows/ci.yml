@@ -68,8 +68,10 @@ jobs:
           mkdir "$RUNNER_TEMP/install"
           cd "$RUNNER_TEMP/install"
           npm init -y > /dev/null
-          # The pi packages are peer dependencies the host supplies; they are not needed to run the CLI.
-          npm install --no-audit --no-fund --legacy-peer-deps "$RUNNER_TEMP"/tarballs/*.tgz
+          # The pi packages and typebox are peer dependencies the host supplies. Skip the pi packages
+          # (not needed to run the CLI) and add typebox by hand; `npm run pack:smoke` covers a
+          # standalone install of pelegate alone, where npm installs the peer itself.
+          npm install --no-audit --no-fund --legacy-peer-deps typebox "$RUNNER_TEMP"/tarballs/*.tgz
       - name: pelegate --help and --version run from the installed copy
         run: |
           cd "$RUNNER_TEMP/install"
