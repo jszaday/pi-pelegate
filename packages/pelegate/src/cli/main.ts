@@ -57,6 +57,7 @@ const STDIN_CAP_MS = 2000; // pelegate-protocol: a hook's stdin is written at on
  * it (a workspace checkout, or a sibling install); a pi child of a Claude owner is launched with
  * `--extension` pointing at it. Absent otherwise: the child then relies on pi's own configuration.
  */
+// TODO(#83): P3. Without a sibling install the flag is omitted and pi must load the extension itself.
 function piExtensionPath(): string | undefined {
   try {
     return createRequire(import.meta.url).resolve("@jszaday/pi-pelegate/src/index.ts");
