@@ -8,7 +8,7 @@
 // - `hook rewake` prints the queued requests, steers and replies and exits 2;
 // - `hook stop` records the finished turn for the runtime.
 // A child at any depth gets the child tools and `whoami` only: no owner tools, so it cannot delegate
-// onward (TODO(claude-child-delegate-onward)).
+// onward (TODO(#76)).
 
 import { existsSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
@@ -44,7 +44,7 @@ const MAX_FINAL_TEXT_BYTES = 2 * 1024 * 1024; // pelegate-protocol: bounded so t
 /** The longest `hook rewake` holds the first wake for the tool list; then it wakes regardless. */
 const TOOLS_WAIT_MS = 20_000; // pelegate-protocol: bound on a client that never lists tools
 /** Extra hold once the tools are listed, for Claude Code to register them before its next request. */
-// TODO(claude-child-tools-settle): P3. Kept at 500 ms: one live first-turn run at 0 worked (n=1), too few to drop it.
+// TODO(#73): P3. Kept at 500 ms: one live first-turn run at 0 worked (n=1), too few to drop it.
 const TOOLS_SETTLE_MS = 500; // pelegate-protocol: client registration delay, only one sample at 0
 
 export interface ChildContext {

@@ -114,7 +114,7 @@ async function run(argv: string[]): Promise<number> {
   const projectTrusted = ownerMcp && env.PELEGATE_CLI_PROJECT_TRUSTED === "1";
   // Outside a delegated child there is nothing to record when a turn ends.
   if (command.name === "hook" && command.action === "stop" && !childMode) return 0;
-  // TODO(hook-clear-inbox): `/clear` gives the session a new id; a rewake armed under it leaves
+  // TODO(#65): `/clear` gives the session a new id; a rewake armed under it leaves
   // messages addressed to the old id in the old inbox. Current behavior: left until collection.
   const hookInput = command.name === "hook" ? parseHookInput(await readHookStdin()) : {};
   const session = resolveHookSession(env, hookInput.sessionId);
@@ -209,7 +209,7 @@ async function run(argv: string[]): Promise<number> {
   // The wake queue is shared by every session in this terminal (/clear changes the session id only).
   const wakeKey = ownerWakeKey({ ...identity, hcEndpoint: endpoint.socketPath });
   const claimWakeGuard = () => claimRewakeGuard(`wake:${wakeKey}`);
-  // TODO(cli-peer-service-pi-wording): the peer service's error actions are written for pi users
+  // TODO(#62): the peer service's error actions are written for pi users
   // ("run /reload", "start pi inside an hc terminal"); the CLI prints them unchanged.
   const peers = new PeerServiceImpl({
     clock,

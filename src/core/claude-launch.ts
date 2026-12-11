@@ -17,7 +17,7 @@ export function shellQuote(word: string): string {
   return `'${word.replaceAll("'", `'\\''`)}'`;
 }
 
-// TODO(claude-settings-single-source): src/cli/hook.ts `hookSettings` builds the rewake entry
+// TODO(#66): src/cli/hook.ts `hookSettings` builds the rewake entry
 // too (layer rules forbid importing src/cli here); keep the two copies in step.
 /** The `--settings` JSON: SessionStart arms `hook rewake`; Stop runs `hook stop`, then `hook rewake`. */
 export function claudeSettings(paths: ClaudeRuntimePaths): object {
@@ -114,7 +114,7 @@ export const CLAUDE_ENV_CREDENTIALS = [
   "CLAUDE_CONFIG_DIR",
 ];
 
-// TODO(claude-trust-prompt): no flag or setting pre-trusts a folder; the owner detects the dialog by these phrases.
+// TODO(#70): no flag or setting pre-trusts a folder; the owner detects the dialog by these phrases.
 /**
  * Phrases of Claude Code's folder-trust dialog. Confirmed live against Claude Code 2.1.340: a Claude child
  * launched in an untrusted directory stopped at the dialog and pelegate failed the launch as `launch_failed`

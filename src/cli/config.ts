@@ -11,7 +11,7 @@ export type Resolved<T> = { ok: true; value: T } | { ok: false; message: string 
  * Mirrors pi's `getAgentDir()` so the CLI shares the extension's data root without importing pi;
  * a test compares the two.
  */
-// TODO(cli-data-root): the data root is `<pi agent dir>/pelegate`, so the CLI is coupled to pi's
+// TODO(#61): the data root is `<pi agent dir>/pelegate`, so the CLI is coupled to pi's
 // directory layout. Current behavior: share pi's root so CLI and pi sessions see each other's
 // inboxes. A host-neutral root is an open question for the runtime split.
 export function resolveAgentDir(env: Env, home: string): string {

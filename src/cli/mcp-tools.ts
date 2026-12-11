@@ -24,7 +24,7 @@ import { messagePeer } from "../tools/message-peer.ts";
 import { whoami } from "../tools/whoami.ts";
 import type { McpTool } from "./mcp.ts";
 
-// TODO(mcp-tool-wording): the reused descriptions say "pi session" and "messages from peers arrive
+// TODO(#64): the reused descriptions say "pi session" and "messages from peers arrive
 // automatically"; neither is true for a Claude Code caller until inbound delivery exists.
 /** The tools the CLI serves: the peer surface only. */
 export const MCP_TOOL_DEFS: readonly ToolDef[] = [whoami, listPeers, messagePeer];
