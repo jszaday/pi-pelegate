@@ -7,9 +7,19 @@ import { checkLayers } from "./check-layers.ts";
 import { checkLiterals } from "./check-literals.ts";
 import { checkTodos } from "./check-todos.ts";
 import { formatFinding } from "./check-util.ts";
+import { pendingBackups, restoreHint } from "./pack-rewrite.ts";
 import { checkWorkspace } from "./version-sync.ts";
 
-const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+// `node scripts/check.mjs [root]`: the repository root defaults to this script's parent (tests pass a temp tree).
+const root = process.argv[2] ?? join(dirname(fileURLToPath(import.meta.url)), "..");
+// An interrupted `npm pack` leaves a rewritten package.json (exports point at dist/), which would make
+// every other check report misleading findings. Say what to do and stop.
+const pending = pendingBackups(root);
+if (pending.length > 0) {
+  for (const dir of pending) console.error(`[pack] ${restoreHint(dir)}`);
+  console.error("check failed: an interrupted pack left a backup; no other check was run");
+  process.exit(1);
+}
 const packages = readdirSync(join(root, "packages"), { withFileTypes: true })
   .filter((entry) => entry.isDirectory())
   .map((entry) => entry.name)
