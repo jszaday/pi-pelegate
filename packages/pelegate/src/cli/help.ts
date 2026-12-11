@@ -212,7 +212,7 @@ function markdownCommand(spec: CommandSpec): string[] {
 export function renderMarkdown(): string {
   const out: string[] = [
     MD_BEGIN,
-    "<!-- Generated from src/cli/commands.ts by `npm run docs:cli`; do not edit by hand. -->",
+    "<!-- Generated from packages/pelegate/src/cli/commands.ts by `npm run docs:cli`; do not edit by hand. -->",
     "",
     "Options valid for every command: `-h` or `--help` shows help (also after any command), `-V` or `--version` prints the version, and `--text` selects human-readable output where the command has it. Unknown options exit 64.",
     "",
