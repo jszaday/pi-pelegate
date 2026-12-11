@@ -12,6 +12,12 @@ test("test-env sends HC_SOCKET to a nonexistent path under os.tmpdir()", () => {
   assert.equal(existsSync(socket), false);
 });
 
+test("test-env drops PELEGATE_DATA_DIR and points the pi agent dir at a temp dir", () => {
+  assert.equal(process.env.PELEGATE_DATA_DIR, undefined);
+  const agentDir = process.env.PI_CODING_AGENT_DIR;
+  assert.ok(agentDir && agentDir.startsWith(tmpdir()), `PI_CODING_AGENT_DIR=${agentDir}`);
+});
+
 test("test-env sends XDG_RUNTIME_DIR to a temp dir and marks PELEGATE_TEST", () => {
   const dir = process.env.XDG_RUNTIME_DIR;
   assert.ok(dir && dir.startsWith(tmpdir()) && existsSync(dir), `XDG_RUNTIME_DIR=${dir}`);

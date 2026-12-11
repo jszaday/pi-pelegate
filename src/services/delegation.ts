@@ -1100,6 +1100,7 @@ export class Delegation implements DelegationService {
           allowedDefinitions: target.definition.frontmatter.agents ?? [],
         },
         agentDir: identity.agentDir,
+        dataRoot: identity.dataRoot,
         ownerEnv,
         ...(identity.terminalId === undefined ? {} : { parentTerminalId: identity.terminalId }),
         outliveParent: settings.delegation.childrenOutliveOwner,

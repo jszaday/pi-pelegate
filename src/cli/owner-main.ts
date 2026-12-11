@@ -78,6 +78,7 @@ export interface OwnerMcp {
 export function openOwnerMcp(deps: OwnerMcpDeps): OwnerMcp {
   const { logger, settings, identity } = deps;
   const stores = buildStores({
+    dataRoot: identity.dataRoot,
     agentDir: deps.agentDir,
     scopeId: identity.scopeId,
     settings: () => settings,

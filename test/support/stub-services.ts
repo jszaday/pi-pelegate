@@ -274,6 +274,7 @@ export const identity = (patch: Partial<SelfIdentity> = {}): SelfIdentity => ({
   sessionId: "sess-owner",
   cwd: "/work/project",
   agentDir: "/home/test/.pi/agent",
+  dataRoot: "/home/test/.pi/agent/pelegate",
   scopeId: "sess-owner",
   depth: 0,
   terminalId: "t-owner",

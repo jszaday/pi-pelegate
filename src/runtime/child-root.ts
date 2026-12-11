@@ -231,6 +231,7 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
         ...(sessionFile !== undefined ? { sessionFile } : {}),
         cwd: ctx.cwd,
         agentDir: base.agentDir,
+        dataRoot: base.dataRoot,
         ...(base.link.endpoint?.callerTerminalId !== undefined
           ? { terminalId: base.link.endpoint.callerTerminalId }
           : {}),
@@ -247,6 +248,7 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
       const local = base.resolved.settings;
       const effective = (): Settings => runtime?.effectiveSettings() ?? local;
       const stores = buildStores({
+        dataRoot: base.dataRoot,
         agentDir: base.agentDir,
         scopeId: identity.scopeId,
         settings: effective,

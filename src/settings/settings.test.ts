@@ -8,7 +8,7 @@ import { renderSettingsDoc } from "./doc.ts";
 import { formatSettings } from "./format.ts";
 import { resolveSettings, serializeSettings, settingsFromSnapshot } from "./resolve.ts";
 import { CONSTRAINTS, DEFAULTS, FIELDS, FIELD_BY_KEY, SettingsSchema } from "./schema.ts";
-import { fileReaders, loadSettings } from "./sources.ts";
+import { fileReaders, loadSettings, piSettingsPaths } from "./sources.ts";
 
 const asRaw = (key: string, value: unknown) => {
   const [section, name] = key.split(".") as [string, string];
@@ -258,7 +258,10 @@ test("fileReaders: reads only the pelegate key of each scope; project only when 
       JSON.stringify({ pelegate: { peers: { enabled: false } } }),
     );
     let trusted = false;
-    const readers = fileReaders({ agentDir, projectDir: project, isProjectTrusted: () => trusted });
+    const readers = fileReaders({
+      ...piSettingsPaths(agentDir, project),
+      isProjectTrusted: () => trusted,
+    });
     let r = loadSettings(readers);
     assert.equal(r.settings.hc.callTimeoutMs, 2000);
     assert.equal(r.settings.peers.enabled, true);
@@ -272,6 +275,25 @@ test("fileReaders: reads only the pelegate key of each scope; project only when 
   }
 });
 
+test("fileReaders: reads the injected paths, wherever they are", () => {
+  const { root } = tmpAgent();
+  try {
+    const globalPath = join(root, "elsewhere", "global.json");
+    const projectPath = join(root, "elsewhere", "project.json");
+    mkdirSync(join(root, "elsewhere"), { recursive: true });
+    writeFileSync(globalPath, JSON.stringify({ pelegate: { hc: { callTimeoutMs: 2500 } } }));
+    writeFileSync(projectPath, JSON.stringify({ pelegate: { peers: { enabled: false } } }));
+    const readers = fileReaders({ globalPath, projectPath, isProjectTrusted: () => true });
+    const r = loadSettings(readers);
+    assert.equal(r.settings.hc.callTimeoutMs, 2500);
+    assert.equal(r.settings.peers.enabled, false);
+    assert.equal(readers.globalLabel, globalPath);
+    assert.equal(readers.projectLabel, projectPath);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("loadSettings: an untrusted project's pelegate key is reported, not applied or silently dropped", () => {
   const { root, agentDir, project } = tmpAgent();
   try {
@@ -279,7 +301,10 @@ test("loadSettings: an untrusted project's pelegate key is reported, not applied
       join(project, ".pi", "settings.json"),
       JSON.stringify({ pelegate: { peers: { enabled: false } } }),
     );
-    const readers = fileReaders({ agentDir, projectDir: project, isProjectTrusted: () => false });
+    const readers = fileReaders({
+      ...piSettingsPaths(agentDir, project),
+      isProjectTrusted: () => false,
+    });
     const r = loadSettings(readers);
     assert.equal(r.settings.peers.enabled, true);
     assert.equal(r.sources.get("peers.enabled"), "default");
@@ -332,7 +357,10 @@ test("a violated pair falls back per layer: a valid global value survives a bad 
 test("fileReaders: missing files are defaults; broken JSON becomes an issue naming the file", () => {
   const { root, agentDir, project } = tmpAgent();
   try {
-    const readers = fileReaders({ agentDir, projectDir: project, isProjectTrusted: () => true });
+    const readers = fileReaders({
+      ...piSettingsPaths(agentDir, project),
+      isProjectTrusted: () => true,
+    });
     assert.deepEqual(loadSettings(readers).settings, DEFAULTS);
     writeFileSync(join(agentDir, "settings.json"), "{nope");
     const r = loadSettings(readers);
