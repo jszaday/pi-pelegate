@@ -2,8 +2,7 @@
 // The CLI composition root: the one file that reads `process.env`, builds the concrete runtime
 // (hc client, file mailbox store, peer service) and hands it to `runCommand`. It never imports pi;
 // the runtime it wires is the same one the extension uses, with a stdout Notifier in place of pi's.
-//   node src/cli/main.ts whoami | peers | message <peer> <text...> | watch [--timeout-ms N] | mcp
-//   | hook rewake [--timeout-ms N] | hook stop | hook settings | hook mcp-config
+//   node src/cli/main.ts --help lists the commands; they are defined in commands.ts.
 // With the PELEGATE_* child contract in the environment (a delegated Claude Code child), `mcp`,
 // `hook rewake` and `hook stop` run the child half in child-main.ts instead; without it, `mcp` runs
 // the Claude Code owner (owner-main.ts) and `hook rewake` also waits on the owner wake queue; see
@@ -82,7 +81,7 @@ async function main(): Promise<number> {
 }
 
 async function run(argv: string[]): Promise<number> {
-  const parsed = parseArgs(argv);
+  const parsed = parseArgs(argv, packageVersion());
   if (!parsed.ok) {
     (parsed.help ? console.log : console.error)(parsed.message);
     return parsed.help ? 0 : EXIT_USAGE;
