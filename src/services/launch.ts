@@ -83,8 +83,10 @@ export interface LaunchInput {
   /** The child's working directory; always passed (design 4.3). */
   cwd: string;
   contract: LaunchContract;
-  /** pi's agent directory, forwarded as PI_CODING_AGENT_DIR (amendment S2). */
+  /** pi's agent directory, forwarded as PI_CODING_AGENT_DIR to pi children only (amendment S2). */
   agentDir: string;
+  /** Root of pelegate's state, forwarded to every child as PELEGATE_DATA_DIR so both sides agree. */
+  dataRoot: string;
   /** The owner's environment, filtered by `launch.envPassthrough`. */
   ownerEnv: Env;
   /** The owner's own terminal (HC_TERMINAL_ID), when it runs inside hc. */
@@ -166,6 +168,7 @@ export function childEnv(input: LaunchInput): { env: Record<string, string>; war
     }
     env[name] = value;
   }
+  env.PELEGATE_DATA_DIR = input.dataRoot;
   if (!claude) {
     env.PI_CODING_AGENT_DIR = input.agentDir;
     env.PI_PROGRAM_STATUS = "1";

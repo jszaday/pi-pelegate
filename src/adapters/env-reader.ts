@@ -11,6 +11,7 @@
 // - The depth parsed here is only what the process was *told*. The child runtime refuses to start
 //   when it differs from the owner's bootstrap record (amendment R19).
 
+import { join, resolve } from "node:path";
 import { LABEL_PATTERN, UUID_PATTERN } from "../kinds/common.ts";
 import type { ChildContract, Env, PelegateEnvName, SelfIdentity } from "../ports/runtime.ts";
 
@@ -44,6 +45,26 @@ export function hasChildContract(env: Env): boolean {
   return CHILD_ENV_NAMES.some((name) => env[name] !== undefined);
 }
 
+/** The override for the root of pelegate's state (mailboxes, peers, evidence, locks). */
+export const DATA_DIR_ENV = "PELEGATE_DATA_DIR";
+
+/**
+ * Root of pelegate's shared state: `PELEGATE_DATA_DIR` when set (a leading `~` expands to `home`; a
+ * relative path resolves against `cwd`), else `<agentDir>/pelegate`, where every existing mailbox
+ * lives. Definitions and settings are configuration and stay where their sources put them.
+ */
+export function resolveDataRoot(
+  env: Env,
+  agentDir: string,
+  base: { home: string; cwd: string },
+): string {
+  const dir = env[DATA_DIR_ENV];
+  if (dir === undefined || dir === "") return join(agentDir, "pelegate");
+  if (dir === "~") return base.home;
+  if (dir.startsWith("~/")) return join(base.home, dir.slice("~/".length));
+  return resolve(base.cwd, dir);
+}
+
 /** What the root knows about this pi process and passes in; none of it comes from `PELEGATE_*`. */
 export interface ChildIdentityInput {
   sessionId: string;
@@ -51,6 +72,8 @@ export interface ChildIdentityInput {
   cwd: string;
   /** pi's agent directory. */
   agentDir: string;
+  /** Root of pelegate's state (`resolveDataRoot`). */
+  dataRoot: string;
   /** The endpoint resolver's trusted `HC_TERMINAL_ID`; absent when it was not trusted. */
   terminalId?: string;
 }
@@ -131,6 +154,7 @@ export function parseChildIdentity(env: Env, input: ChildIdentityInput): ChildId
       ...(input.sessionFile !== undefined ? { sessionFile: input.sessionFile } : {}),
       cwd: input.cwd,
       agentDir: input.agentDir,
+      dataRoot: input.dataRoot,
       scopeId,
       depth,
       ...(input.terminalId !== undefined ? { terminalId: input.terminalId } : {}),

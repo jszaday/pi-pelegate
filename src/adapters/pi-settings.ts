@@ -3,7 +3,12 @@
 // agent directory and whether the project is trusted (`ctx.isProjectTrusted`, read on every load).
 
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { fileReaders, loadSettings, type SettingsReaders } from "../settings/sources.ts";
+import {
+  fileReaders,
+  loadSettings,
+  piSettingsPaths,
+  type SettingsReaders,
+} from "../settings/sources.ts";
 import type { Resolved } from "../settings/resolve.ts";
 
 /** pi's agent directory (PI_CODING_AGENT_DIR, else pi's default). */
@@ -22,8 +27,7 @@ export interface PiSettingsInput {
 /** Readers over `<agentDir>/settings.json` and `<cwd>/.pi/settings.json`. */
 export function piSettingsReaders(input: PiSettingsInput): SettingsReaders {
   return fileReaders({
-    agentDir: input.agentDir,
-    projectDir: input.cwd,
+    ...piSettingsPaths(input.agentDir, input.cwd),
     isProjectTrusted: () => input.isProjectTrusted(),
   });
 }

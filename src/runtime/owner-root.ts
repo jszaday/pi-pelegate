@@ -24,6 +24,7 @@
 //   since the notifier logs when it has no context). TODO(#49): P3. No persistent log;
 //   warnings are not visible anywhere. Current behavior: only errors reach the user.
 
+import { homedir } from "node:os";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resolveHcEndpoint, type HcEndpointFs } from "../backend/hc-endpoint.ts";
 import { hcError } from "../backend/hc-rpc.ts";
@@ -50,6 +51,7 @@ import type { CommonDeps } from "../services/shared/deps.ts";
 import { COMMON_TOOLS } from "../tools/common-registry.ts";
 import { TOOLS } from "../tools/registry.ts";
 import { createOwnerStatusWidget, type StatusWidgetController } from "../ui/index.ts";
+import { resolveDataRoot } from "../adapters/env-reader.ts";
 import { registerAll as registerCommands } from "../adapters/pi-commands.ts";
 import { createProcessSignaler } from "../adapters/process-signal.ts";
 import { createPiDefinitionSource } from "../adapters/pi-definition-source.ts";
@@ -270,6 +272,8 @@ export function defaultCatalog(deps: RootDeps, input: CatalogInput): DefinitionC
 export interface SessionBase {
   key: object;
   agentDir: string;
+  /** Root of pelegate's state: `PELEGATE_DATA_DIR`, else `<agentDir>/pelegate`. */
+  dataRoot: string;
   resolved: Resolved;
   logger: Logger;
   trace: TraceSink;
@@ -334,6 +338,7 @@ export function openSession(
   key: object,
 ): SessionBase {
   const agentDir = deps.agentDir();
+  const dataRoot = resolveDataRoot(deps.env, agentDir, { home: homedir(), cwd: ctx.cwd });
   const resolved = loadPiSettings({
     agentDir,
     cwd: ctx.cwd,
@@ -354,6 +359,7 @@ export function openSession(
     return {
       key,
       agentDir,
+      dataRoot,
       resolved,
       logger,
       trace: deps.trace ?? NO_TRACE,
@@ -521,6 +527,7 @@ export function installOwnerRoot(pi: PiRootHost, deps: RootDeps): void {
         ...(sessionFile !== undefined ? { sessionFile } : {}),
         cwd: ctx.cwd,
         agentDir: base.agentDir,
+        dataRoot: base.dataRoot,
         scopeId: sessionId,
         depth: 0,
         ...(base.link.endpoint?.callerTerminalId !== undefined
@@ -537,6 +544,7 @@ export function installOwnerRoot(pi: PiRootHost, deps: RootDeps): void {
         pelegateVersion: deps.pelegateVersion,
       };
       const stores = buildStores({
+        dataRoot: base.dataRoot,
         agentDir: base.agentDir,
         scopeId: identity.scopeId,
         settings: () => settings,

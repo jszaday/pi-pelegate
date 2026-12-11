@@ -56,8 +56,11 @@ export interface Stores {
   sessions: FileSessionReader;
 }
 
-/** `<agentDir>/pelegate/{mailboxes,peers,evidence,locks}`; result refs resolve in `scopeId`. */
+/** `<dataRoot>/{mailboxes,peers,evidence,locks}`; result refs resolve in `scopeId`. */
 export function buildStores(input: {
+  /** Root of pelegate's state (`resolveDataRoot`). */
+  dataRoot: string;
+  /** pi's agent directory, where pi's session files live. */
   agentDir: string;
   scopeId: string;
   settings: () => Settings;
@@ -65,7 +68,7 @@ export function buildStores(input: {
   ids: IdGen;
   logger: Logger;
 }): Stores {
-  const dataRoot = join(input.agentDir, "pelegate");
+  const { dataRoot } = input;
   const store = new FileMailboxStore({
     mailboxRoot: join(dataRoot, "mailboxes"),
     peersRoot: join(dataRoot, "peers"),

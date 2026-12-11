@@ -18,13 +18,13 @@ import { join } from "node:path";
 import { createHcClient } from "../backend/hc-client.ts";
 import { claudeMcpConfig } from "../core/claude-launch.ts";
 import { resolveHcEndpoint } from "../backend/hc-endpoint.ts";
-import { hasChildContract, readProcessEnv } from "../adapters/env-reader.ts";
+import { hasChildContract, readProcessEnv, resolveDataRoot } from "../adapters/env-reader.ts";
 import { openOwnerWakeQueue, ownerWakeKey } from "../adapters/claude-owner-notifier.ts";
 import { createNodeLaunchHost, nodeEndpointFs, nodeIds } from "../adapters/host.ts";
 import { createNodeClock } from "../adapters/node-clock.ts";
 import { KINDS } from "../kinds/registry.ts";
 import type { LogFields, Logger } from "../ports/runtime.ts";
-import { fileReaders, loadSettings } from "../settings/sources.ts";
+import { fileReaders, loadSettings, piSettingsPaths } from "../settings/sources.ts";
 import { PeerServiceImpl } from "../services/peers.ts";
 import { claimProcessLock, ProcessLockOccupiedError } from "../store/lock.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
@@ -125,6 +125,7 @@ async function run(argv: string[]): Promise<number> {
   const clock = createNodeClock();
   const cwd = process.cwd();
   const agentDir = resolveAgentDir(env, homedir());
+  const dataRoot = resolveDataRoot(env, agentDir, { home: homedir(), cwd });
   const debug = env.PELEGATE_CLI_DEBUG !== undefined && env.PELEGATE_CLI_DEBUG !== "";
   const line = (level: string, message: string, fields?: LogFields) =>
     console.error(`${level}: ${message}${fields ? ` ${JSON.stringify(fields)}` : ""}`);
@@ -140,7 +141,7 @@ async function run(argv: string[]): Promise<number> {
   // Settings come from pi's files so the CLI honours the same `pelegate` keys; the project layer
   // is applied only for a Claude owner with PELEGATE_CLI_PROJECT_TRUSTED=1.
   const { settings, issues } = loadSettings(
-    fileReaders({ agentDir, projectDir: cwd, isProjectTrusted: () => projectTrusted }),
+    fileReaders({ ...piSettingsPaths(agentDir, cwd), isProjectTrusted: () => projectTrusted }),
   );
   for (const issue of issues)
     if (issue.layer !== "project" || projectTrusted)
@@ -153,7 +154,6 @@ async function run(argv: string[]): Promise<number> {
   const hc = createHcClient({ endpoint, env, clock, settings: settings.hc, logger });
   const name = resolveName(env, session.value.host, endpoint.callerTerminalId);
   const { sessionId } = session.value;
-  const dataRoot = join(agentDir, "pelegate");
   const claimRewakeGuard = (key: string = sessionId): (() => void) | undefined => {
     const path = join(dataRoot, "locks", `hook-${createHash("sha256").update(key).digest("hex")}`);
     try {
@@ -169,6 +169,7 @@ async function run(argv: string[]): Promise<number> {
         ctx: {
           env,
           agentDir,
+          dataRoot,
           cwd,
           clock,
           sessionId: command.name === "mcp" ? (env.CLAUDE_CODE_SESSION_ID ?? sessionId) : sessionId,
@@ -202,6 +203,7 @@ async function run(argv: string[]): Promise<number> {
     sessionId,
     cwd,
     agentDir,
+    dataRoot,
     scopeId: sessionId,
     depth: 0,
     ...(endpoint.callerTerminalId !== undefined ? { terminalId: endpoint.callerTerminalId } : {}),

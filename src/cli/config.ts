@@ -11,9 +11,10 @@ export type Resolved<T> = { ok: true; value: T } | { ok: false; message: string 
  * Mirrors pi's `getAgentDir()` so the CLI shares the extension's data root without importing pi;
  * a test compares the two.
  */
-// TODO(#61): the data root is `<pi agent dir>/pelegate`, so the CLI is coupled to pi's
-// directory layout. Current behavior: share pi's root so CLI and pi sessions see each other's
-// inboxes. A host-neutral root is an open question for the runtime split.
+// TODO(#61): the default data root is `<pi agent dir>/pelegate` (`resolveDataRoot` in
+// adapters/env-reader.ts), so the CLI's default is coupled to pi's directory layout. Current
+// behavior: share pi's root so CLI and pi sessions see each other's inboxes; `PELEGATE_DATA_DIR`
+// overrides it. A host-neutral default (XDG) is deferred.
 export function resolveAgentDir(env: Env, home: string): string {
   const dir = env.PI_CODING_AGENT_DIR;
   if (dir) {

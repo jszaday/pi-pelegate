@@ -307,6 +307,7 @@ export class LifecycleWorld {
       sessionFile: info.path,
       cwd: params.cwd,
       agentDir: params.env.PI_CODING_AGENT_DIR!,
+      dataRoot: params.env.PELEGATE_DATA_DIR!,
       terminalId: terminal.address,
     });
     if (!parsed.ok) throw new Error(`lifecycle world: ${parsed.error.message}`);

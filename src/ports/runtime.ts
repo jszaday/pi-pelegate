@@ -117,8 +117,13 @@ export interface SelfIdentity {
   /** This process's persisted pi session file, when pi has one. */
   sessionFile?: string;
   cwd: string;
-  /** pi's agent directory (PI_CODING_AGENT_DIR or its default). */
+  /** pi's agent directory (PI_CODING_AGENT_DIR or its default): pi sessions and `PI_CODING_AGENT_DIR` for pi children. */
   agentDir: string;
+  /**
+   * Root of pelegate's shared state: `mailboxes`, `peers`, `evidence` and `locks`. Resolved by the
+   * composition root (`resolveDataRoot`): `PELEGATE_DATA_DIR`, else `<agentDir>/pelegate`.
+   */
+  dataRoot: string;
   /**
    * Root owner's pi session id. Equals `sessionId` for a top-level owner; children inherit it
    * through PELEGATE_SCOPE.

@@ -5,6 +5,7 @@ import {
   hasChildContract,
   parseChildIdentity,
   readProcessEnv,
+  resolveDataRoot,
 } from "./env-reader.ts";
 
 const RUN = "11111111-1111-4111-8111-111111111111";
@@ -22,7 +23,7 @@ const contract = (patch: Record<string, string | undefined> = {}) => ({
   ...patch,
 });
 
-const input = { sessionId: "s", cwd: "/work", agentDir: "/agent" };
+const input = { sessionId: "s", cwd: "/work", agentDir: "/agent", dataRoot: "/agent/pelegate" };
 
 test("env: a full contract parses into a child identity with the depth it was told", () => {
   const r = parseChildIdentity(contract(), { ...input, terminalId: "t1" });
@@ -93,4 +94,22 @@ test("env: readProcessEnv returns a frozen copy", () => {
   assert.throws(() => {
     (env as Record<string, string>).A = "3";
   }, TypeError);
+});
+
+const base = { home: "/home/u", cwd: "/work" };
+
+test("data root: defaults to <agentDir>/pelegate so existing mailboxes do not move", () => {
+  assert.equal(resolveDataRoot({}, "/home/u/.pi/agent", base), "/home/u/.pi/agent/pelegate");
+  assert.equal(
+    resolveDataRoot({ PELEGATE_DATA_DIR: "" }, "/home/u/.pi/agent", base),
+    "/home/u/.pi/agent/pelegate",
+  );
+});
+
+test("data root: PELEGATE_DATA_DIR overrides it; ~ expands and a relative path resolves against cwd", () => {
+  const at = (dir: string) => resolveDataRoot({ PELEGATE_DATA_DIR: dir }, "/agent", base);
+  assert.equal(at("/srv/pelegate"), "/srv/pelegate");
+  assert.equal(at("~/state/pelegate"), "/home/u/state/pelegate");
+  assert.equal(at("~"), "/home/u");
+  assert.equal(at("state"), "/work/state");
 });

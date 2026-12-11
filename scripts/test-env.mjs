@@ -3,13 +3,15 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-// Isolate tests from the user's real herdr-core session and pi config.
+// Isolate tests from the user's real herdr-core session, pi config and pelegate state root.
 for (const name of [
   "HC_SOCKET",
   "HC_TERMINAL_SOCKET",
   "HC_TERMINAL_ID",
   "HC_SCOPE",
   "HC_SESSION",
+  // The state-root override: tests derive the root from the temp agent dir below.
+  "PELEGATE_DATA_DIR",
 ]) {
   delete process.env[name];
 }

@@ -120,6 +120,7 @@ async function fixture(t: TestContext, options: { request?: boolean } = {}) {
   const ctx: ChildContext = {
     env,
     agentDir,
+    dataRoot: join(agentDir, "pelegate"),
     cwd: "/work",
     clock: w.clock,
     sessionId: SESSION,

@@ -50,6 +50,8 @@ const TOOLS_SETTLE_MS = 500; // pelegate-protocol: client registration delay, on
 export interface ChildContext {
   env: Env;
   agentDir: string;
+  /** Root of pelegate's state (`resolveDataRoot`). */
+  dataRoot: string;
   cwd: string;
   clock: Clock;
   /** The session id of the process: the hook payload's, else CLAUDE_CODE_SESSION_ID. */
@@ -57,8 +59,6 @@ export interface ChildContext {
   /** hc's trusted `HC_TERMINAL_ID`; absent when the endpoint resolver did not trust it. */
   terminalId?: string;
 }
-
-const dataRootOf = (agentDir: string) => join(agentDir, "pelegate");
 
 /** The child's identity from the contract in the environment; throws one error naming every problem. */
 export function childIdentityOf(
@@ -68,6 +68,7 @@ export function childIdentityOf(
     sessionId: ctx.sessionId,
     cwd: ctx.cwd,
     agentDir: ctx.agentDir,
+    dataRoot: ctx.dataRoot,
     ...(ctx.terminalId !== undefined ? { terminalId: ctx.terminalId } : {}),
   });
   if (!parsed.ok) throw new Error(`${parsed.error.message} ${parsed.error.action}`);
@@ -79,11 +80,7 @@ const toolsListedMarker = (mailbox: string) => join(mailbox, "claude-tools-liste
 
 function queuesOf(ctx: ChildContext, warn?: (m: string) => void): ClaudeQueues {
   const identity = childIdentityOf(ctx);
-  return openClaudeQueues(
-    join(dataRootOf(ctx.agentDir), "mailboxes"),
-    identity.child.mailbox,
-    warn,
-  );
+  return openClaudeQueues(join(ctx.dataRoot, "mailboxes"), identity.child.mailbox, warn);
 }
 
 export interface ChildRewake {
@@ -252,7 +249,7 @@ export interface ChildMcp {
 export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
   const { ctx, logger } = deps;
   const identity = childIdentityOf(ctx);
-  const dataRoot = dataRootOf(ctx.agentDir);
+  const { dataRoot } = ctx;
   let runtime: ChildRuntime | undefined;
   const effective = (): Settings => runtime?.effectiveSettings() ?? deps.settings;
   const store = new FileMailboxStore({
