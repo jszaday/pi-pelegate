@@ -1,0 +1,85 @@
+import assert from "node:assert/strict";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { checkWorkspace } from "../scripts/version-sync.ts";
+
+const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
+
+/** A copy of the manifests and license files the check reads, to break on purpose. */
+function copyOfWorkspace(t: { after(fn: () => void): void }): string {
+  const root = mkdtempSync(join(tmpdir(), "pelegate-workspace-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const file of ["package.json", "LICENSE", "NOTICE"])
+    cpSync(join(repo, file), join(root, file));
+  for (const pkg of ["pelegate", "pi-pelegate"]) {
+    mkdirSync(join(root, "packages", pkg), { recursive: true });
+    for (const file of ["package.json", "LICENSE", "NOTICE"])
+      cpSync(join(repo, "packages", pkg, file), join(root, "packages", pkg, file));
+  }
+  return root;
+}
+
+const edit = (path: string, change: (manifest: Record<string, any>) => void) => {
+  const manifest = JSON.parse(readFileSync(path, "utf8")) as Record<string, any>;
+  change(manifest);
+  writeFileSync(path, JSON.stringify(manifest, null, 2));
+};
+
+test("workspace: the real repository has lockstep versions, an exact pin and matching license files", () => {
+  assert.deepEqual(checkWorkspace(repo), []);
+});
+
+test("workspace: a package version that differs from the root is flagged with the fix", (t) => {
+  const root = copyOfWorkspace(t);
+  edit(join(root, "packages", "pelegate", "package.json"), (m) => (m.version = "9.9.9"));
+  const findings = checkWorkspace(root);
+  assert.equal(findings.length, 1, JSON.stringify(findings));
+  assert.match(findings[0]!.message, /version 9\.9\.9 differs from the root's .*version:sync/);
+});
+
+test("workspace: a loose or stale pelegate pin in pi-pelegate is flagged", (t) => {
+  const root = copyOfWorkspace(t);
+  edit(
+    join(root, "packages", "pi-pelegate", "package.json"),
+    (m) => (m.dependencies.pelegate = "^0.1.0"),
+  );
+  const findings = checkWorkspace(root);
+  assert.equal(findings.length, 1, JSON.stringify(findings));
+  assert.match(findings[0]!.message, /dependency pelegate is \^0\.1\.0, not exactly/);
+});
+
+test("workspace: a license file that drifted from the root copy is flagged", (t) => {
+  const root = copyOfWorkspace(t);
+  writeFileSync(join(root, "packages", "pelegate", "NOTICE"), "changed\n");
+  const findings = checkWorkspace(root);
+  assert.equal(findings.length, 1, JSON.stringify(findings));
+  assert.match(findings[0]!.message, /NOTICE is missing or differs from the root's/);
+});
+
+test("the root pi manifest points into pi-pelegate and every path exists (a root without it installs and loads nothing)", () => {
+  const root = JSON.parse(readFileSync(join(repo, "package.json"), "utf8")) as {
+    pi?: { extensions?: string[]; skills?: string[] };
+  };
+  const own = JSON.parse(
+    readFileSync(join(repo, "packages", "pi-pelegate", "package.json"), "utf8"),
+  ) as {
+    pi?: { extensions?: string[]; skills?: string[] };
+  };
+  const prefixed = (paths: string[] = []) =>
+    paths.map((p) => `./packages/pi-pelegate/${p.slice(2)}`);
+  assert.deepEqual(root.pi?.extensions, prefixed(own.pi?.extensions));
+  assert.deepEqual(root.pi?.skills, prefixed(own.pi?.skills));
+  for (const path of [...(root.pi?.extensions ?? []), ...(root.pi?.skills ?? [])])
+    assert.ok(existsSync(join(repo, path)), path);
+});
