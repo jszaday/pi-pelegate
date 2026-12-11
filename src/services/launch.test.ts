@@ -406,6 +406,11 @@ test("a claude launch keeps PATH, HOME and Anthropic credentials but not the pi 
   assert.equal(claude.OTHER, undefined);
   assert.equal(claude.PI_SUBAGENT_CHILD, undefined);
   assert.equal(claude.PI_CODING_AGENT_DIR, undefined);
+  assert.deepEqual(
+    Object.keys(claude).filter((name) => name.startsWith("PI_")),
+    [],
+    "launch sets no PI_* variable for a Claude child",
+  );
   assert.equal(claude.PELEGATE_CHILD, "1");
   // Both harnesses learn the state root, so owner and child agree on it.
   assert.equal(claude.PELEGATE_DATA_DIR, "/agent/pelegate");
@@ -414,6 +419,8 @@ test("a claude launch keeps PATH, HOME and Anthropic credentials but not the pi 
   assert.equal(pi.HOME, undefined);
   assert.equal(pi.ANTHROPIC_AUTH_TOKEN, undefined);
   assert.equal(pi.PI_SUBAGENT_CHILD, "1");
+  assert.equal(pi.PI_PROGRAM_STATUS, "1");
+  assert.equal(pi.PI_CODING_AGENT_DIR, "/agent");
   assert.equal(pi.PELEGATE_DATA_DIR, "/agent/pelegate");
 });
 
