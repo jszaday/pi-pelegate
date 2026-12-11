@@ -40,6 +40,7 @@
     "format": "oxfmt",
     "format:check": "oxfmt --check",
     "docs:settings": "node scripts/gen-settings-doc.ts",
+    "docs:cli": "node scripts/gen-cli-doc.ts",
     "hc:schema": "node scripts/refresh-hc-schema.ts",
     "check": "node scripts/check.mjs",
     "smoke": "node scripts/smoke.ts",

@@ -67,7 +67,7 @@ test("watch rejects a missing, zero, negative, fractional or non-numeric timeout
     const argv = raw === undefined ? ["watch", "--timeout-ms"] : ["watch", "--timeout-ms", raw];
     assert.match(bad(argv).message, /positive whole number/, String(raw));
   }
-  assert.match(bad(["watch", "--nope"]).message, /Unknown `watch` argument/);
+  assert.match(bad(["watch", "--nope"]).message, /Unknown option "--nope" for `watch`/);
 });
 
 test("no command, an unknown command and --help", () => {
@@ -110,10 +110,13 @@ test("hook rewake defaults the timeout below the hook timeout and parses --timeo
 test("hook rewake rejects --text, a bad timeout and extra arguments", () => {
   assert.match(
     bad(["hook", "rewake", "--text"]).message,
-    /Unknown `hook rewake` argument "--text"/,
+    /Unknown option "--text" for `hook rewake`\. `hook rewake` has no --text mode/,
   );
   assert.match(bad(["hook", "rewake", "--timeout-ms", "0"]).message, /positive whole number/);
-  assert.match(bad(["hook", "rewake", "now"]).message, /Unknown `hook rewake` argument "now"/);
+  assert.match(
+    bad(["hook", "rewake", "now"]).message,
+    /`hook rewake` takes no arguments, got "now"/,
+  );
 });
 
 test("hook settings parses bare and rejects options; hook needs a known action", () => {
@@ -154,4 +157,69 @@ test("hook stop parses bare and rejects options", () => {
     ["hook", "stop", "x"],
   ])
     assert.match(bad(argv).message, /`hook stop` takes no arguments or options/);
+});
+
+test("-h and --help after a command show that command's page, wherever they sit before --", () => {
+  for (const argv of [
+    ["watch", "--help"],
+    ["--help", "watch"],
+    ["watch", "--timeout-ms", "5", "-h"],
+  ]) {
+    const r = parseArgs(argv);
+    assert.ok(!r.ok && r.help, JSON.stringify(argv));
+    assert.match(r.message, /^pelegate watch \[--timeout-ms N\]/);
+  }
+  // `message` text never starts help once `--` precedes it, so a literal -h can still be sent.
+  assert.deepEqual(ok(["message", "--", "bob", "-h"]).command, {
+    name: "message",
+    peer: "bob",
+    text: "-h",
+  });
+  const asked = parseArgs(["message", "--help", "bob", "hi"]);
+  assert.ok(!asked.ok && asked.help);
+  assert.match(asked.message, /^pelegate message /);
+});
+
+test("help <command> and <command> --help print the same page; hook alone lists its actions", () => {
+  for (const words of [["whoami"], ["hook", "rewake"], ["hook"]]) {
+    const viaHelp = parseArgs(["help", ...words]);
+    const viaFlag = parseArgs([...words, "--help"]);
+    assert.ok(!viaHelp.ok && viaHelp.help && !viaFlag.ok && viaFlag.help);
+    assert.equal(viaHelp.message, viaFlag.message, words.join(" "));
+  }
+  const group = parseArgs(["hook", "--help"]);
+  assert.ok(!group.ok);
+  assert.match(group.message, /ACTIONS[\s\S]*rewake[\s\S]*stop/);
+  assert.match(bad(["help", "nope"]).message, /Unknown command "nope"/);
+});
+
+test("--version, -V and the version command print the version; later positions do not", () => {
+  for (const argv of [["--version"], ["-V"], ["version"]]) {
+    const r = parseArgs(argv, "1.2.3");
+    assert.ok(!r.ok && r.help, JSON.stringify(argv));
+    assert.equal(r.message, "pelegate 1.2.3");
+  }
+  assert.match(bad(["watch", "-V"]).message, /Unknown option "-V" for `watch`/);
+});
+
+test("an unknown option names the command, suggests a close flag and points at the help", () => {
+  const r = bad(["watch", "--tex"]);
+  assert.match(r.message, /Unknown option "--tex" for `watch`\. Did you mean `--text`\?/);
+  assert.match(r.message, /Action: run `pelegate watch --help`/);
+  assert.doesNotMatch(bad(["watch", "--zzzzzz"]).message, /Did you mean/);
+  assert.match(bad(["message", "--tex", "bob", "hi"]).message, /Did you mean `--text`/);
+  assert.match(bad(["whoam"]).message, /Unknown command "whoam"\. Did you mean `whoami`\?/);
+});
+
+test("--text is accepted before the command and before the message peer, not after the peer", () => {
+  assert.equal(ok(["--text", "message", "bob", "hi"]).output, "text");
+  assert.equal(ok(["message", "--text", "bob", "hi"]).output, "text");
+  assert.equal(ok(["message", "bob", "hi", "--text"]).output, "json");
+  assert.equal(ok(["watch", "--text", "--timeout-ms", "7"]).output, "text");
+});
+
+test("no command prints the problem and the way to the list, not the whole usage", () => {
+  const r = bad([]);
+  assert.match(r.message, /No command given\. Action: run `pelegate --help`/);
+  assert.ok(r.message.split("\n").length === 1);
 });

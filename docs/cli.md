@@ -6,17 +6,199 @@ Run it as `node src/cli/main.ts <command>` from a checkout, or `npm link` the pa
 
 ## Commands
 
-- `whoami`: this session's peer id, name, terminal, working directory, agent directory and `hc` socket. Needs no `hc` connection.
-- `peers`: the other live peer sessions.
-- `message <peer> <text...>`: send a message to a peer, given by session id or unique name. The words after the peer are joined with single spaces.
-- `watch [--timeout-ms N]`: label this terminal as a peer, print the first message delivered to it in its sender envelope, remove the label and exit. The default timeout is 30 minutes. Any further message stays in the inbox for the next `watch`.
+Run `pelegate --help` for the list and `pelegate help <command>` (or `pelegate <command> --help`) for a command's page. The reference below is generated from the command table in `src/cli/commands.ts`, which also drives the parser and the help text; run `npm run docs:cli` after changing the table.
 
-- `hook rewake [--timeout-ms N]`, `hook stop`, `hook settings` and `hook mcp-config`: the Claude Code hooks and the matching MCP config (see below).
-- `mcp`: serve pelegate's tools as an MCP server on stdio: outside a delegated child, the owner tools plus `whoami`, `list_peers` and `message_peer` (see "Claude Code as an owner"); inside one, the child tools (see below).
+Output is JSON by default (the service outcome, `{ "ok": true, "value": ... }` or `{ "ok": false, "error": ... }`, on stdout). `--text` selects human text: results on stdout, errors on stderr as cause, `Action:` line and code; it is accepted anywhere before a bare `--`, except that after `message <peer>` every word is text. Usage errors are always plain text on stderr with exit code 64. For `watch`, JSON mode prints `{ kind, from, content, details }` and text mode prints the envelope text alone. Status lines (`watching as ...`) go to stderr.
 
-Output is JSON by default (the service outcome, `{ "ok": true, "value": ... }` or `{ "ok": false, "error": ... }`, on stdout). `--text` selects human text: results on stdout, errors on stderr as cause, `Action:` line and code. Put `--text` first, or right after `message`. For `watch`, JSON mode prints `{ kind, from, content, details }` and text mode prints the envelope text alone. Status lines (`watching as ...`) go to stderr.
+`-h` or `--help` anywhere before a bare `--` shows the help of the command resolved so far, so `pelegate message --help x y` shows help instead of messaging "x y"; to send the text `-h`, pass `--` before the peer. The hooks keep their contract when run by Claude Code: `hook rewake` and `hook stop` never exit nonzero except `hook rewake`'s 2 for a delivery, even on a bad option, and `hook rewake --help` run by hand prints help and exits 0.
 
-Exit codes: 0 success, 2 service failure, 3 `watch` timed out, 64 usage or configuration error.
+<!-- generated:commands -->
+<!-- Generated from src/cli/commands.ts by `npm run docs:cli`; do not edit by hand. -->
+
+Options valid for every command: `-h` or `--help` shows help (also after any command), `-V` or `--version` prints the version, and `--text` selects human-readable output where the command has it. Unknown options exit 64.
+
+Exit codes: 0 success; 2 service failure; 3 watch timed out; 64 usage or configuration error.
+
+### Environment
+
+- `PELEGATE_CLI_SESSION_ID`: Session id, which is the peer id others address. Else CLAUDE_CODE_SESSION_ID.
+- `CLAUDE_CODE_SESSION_ID`: Session id Claude Code sets; used when PELEGATE_CLI_SESSION_ID is unset.
+- `PELEGATE_CLI_NAME`: Display name (default: \<host>-\<terminal id>).
+- `PELEGATE_DATA_DIR`: Root of mailboxes, peer inboxes, evidence and locks (default: \<agent dir>/pelegate).
+- `PI_CODING_AGENT_DIR`: Agent directory that holds settings.json and the default data root (default: ~/.pi/agent).
+- `PELEGATE_CLI_DEBUG`: Set to 1 to print debug logs to stderr.
+- `PELEGATE_CLI_PROJECT_TRUSTED`: Set to 1 to load project settings and definitions.
+- `HC_TERMINAL_ID`: Set by hc: the terminal this process runs in.
+- `HC_TERMINAL_SOCKET`: Set by hc: the socket of the core this terminal belongs to.
+
+### Peer commands
+
+#### `pelegate whoami [--text]`
+
+Show this session's peer id, name, terminal, working directory, agent directory and hc socket. Needs no hc connection.
+
+Options:
+
+- `--text`: Human-readable output instead of JSON.
+
+```sh
+pelegate --text whoami
+```
+
+Exit codes: 0 printed; 64 no session id (set PELEGATE_CLI_SESSION_ID).
+
+Environment: `PELEGATE_CLI_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, `PELEGATE_CLI_NAME`, `PELEGATE_DATA_DIR`, `PI_CODING_AGENT_DIR`, `PELEGATE_CLI_DEBUG`, `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET`.
+
+#### `pelegate peers [--text]`
+
+List the other live peer sessions in this hc core: id, name, terminal and cwd.
+
+Options:
+
+- `--text`: Human-readable output instead of JSON.
+
+```sh
+pelegate peers --text
+```
+
+Exit codes: 0 listed; 2 service failure, for example peers_unavailable outside an hc terminal; 64 usage or configuration error.
+
+Environment: `PELEGATE_CLI_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, `PELEGATE_CLI_NAME`, `PELEGATE_DATA_DIR`, `PI_CODING_AGENT_DIR`, `PELEGATE_CLI_DEBUG`, `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET`.
+
+#### `pelegate message [--text] [--] <peer> <text...>`
+
+Send \<text> to \<peer>, given by session id or unique name. The words after the peer are joined with single spaces and are never read as options; use `--` before the peer to pass a peer or text that starts with a dash. Delivery is to the peer's inbox: the peer sees it when it next checks or wakes.
+
+Options:
+
+- `--text`: Human-readable output instead of JSON.
+
+```sh
+pelegate message reviewer "tests pass, please look at the diff"
+```
+
+Exit codes: 0 delivered to the peer's inbox; 2 refused: unknown or ambiguous peer, peers disabled, or a service failure; 64 missing peer or text.
+
+Environment: `PELEGATE_CLI_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, `PELEGATE_CLI_NAME`, `PELEGATE_DATA_DIR`, `PI_CODING_AGENT_DIR`, `PELEGATE_CLI_DEBUG`, `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET`.
+
+#### `pelegate watch [--timeout-ms N] [--text]`
+
+Label this terminal as a peer, print the first message delivered to it, remove the label and exit. Further messages stay in the inbox for the next watch. Status lines go to stderr. JSON mode prints {kind, from, content, details}; --text prints the envelope text alone.
+
+Options:
+
+- `--timeout-ms N`: Wait at most N milliseconds (default 1800000, 30 minutes).
+- `--text`: Human-readable output instead of JSON.
+
+```sh
+pelegate watch --timeout-ms 60000
+```
+
+Exit codes: 0 a message was printed; 2 service failure; 3 timed out; 64 usage or configuration error.
+
+Environment: `PELEGATE_CLI_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, `PELEGATE_CLI_NAME`, `PELEGATE_DATA_DIR`, `PI_CODING_AGENT_DIR`, `PELEGATE_CLI_DEBUG`, `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET`.
+
+### Claude Code integration (experimental)
+
+#### `pelegate mcp` (experimental)
+
+Serve pelegate's tools as an MCP server (newline-delimited JSON-RPC on stdio) for Claude Code. Outside a delegated child it serves the owner tools (delegate_agent and the rest) plus whoami, list_peers and message_peer; inside one (PELEGATE_CHILD set) it serves the child tools. Takes no options.
+
+There is no `--text` mode: stdout is the protocol channel.
+
+```sh
+claude mcp add pelegate -- pelegate mcp
+```
+
+Exit codes: 0 stdin closed, or SIGTERM or SIGINT; 64 bad configuration.
+
+Environment: `PELEGATE_CLI_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, `PELEGATE_CLI_NAME`, `PELEGATE_DATA_DIR`, `PI_CODING_AGENT_DIR`, `PELEGATE_CLI_DEBUG`, `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET`, `PELEGATE_CLI_PROJECT_TRUSTED`.
+
+#### `pelegate hook settings` (experimental)
+
+Print the Claude Code settings JSON that registers the hooks, with absolute node and script paths.
+
+There is no `--text` mode: the output is a settings file.
+
+```sh
+pelegate hook settings > /tmp/hook.json && claude --settings /tmp/hook.json
+```
+
+Exit codes: 0 printed.
+
+#### `pelegate hook mcp-config` (experimental)
+
+Print the mcpServers object for `claude --mcp-config` or a project .mcp.json.
+
+There is no `--text` mode: the output is a config file.
+
+```sh
+pelegate hook mcp-config
+```
+
+Exit codes: 0 printed.
+
+### Other commands
+
+#### `pelegate version`
+
+Print `pelegate <version>` to stdout.
+
+There is no `--text` mode: it prints one line.
+
+```sh
+pelegate --version
+```
+
+Exit codes: 0 printed.
+
+#### `pelegate help [<command>...]`
+
+Show the help for a command: `pelegate help hook rewake` is `pelegate hook rewake --help`. Without a command, show the overview.
+
+There is no `--text` mode: it prints help.
+
+```sh
+pelegate help message
+```
+
+Exit codes: 0 printed; 64 unknown command.
+
+### Hook internals (run by Claude Code)
+
+#### `pelegate hook rewake [--timeout-ms N]` (experimental)
+
+Run by Claude Code's asyncRewake hook, not by hand: wait for a peer message or an owner notice, then exit 2 with it on stderr so Claude Code wakes. A failure never exits nonzero except 2, because a hook failure must not disturb the session: it exits 0 with at most one stderr line.
+
+Options:
+
+- `--timeout-ms N`: Wait at most N milliseconds (default 3300000, 55 minutes).
+
+There is no `--text` mode: stderr carries the envelope for Claude Code.
+
+```sh
+pelegate hook rewake --timeout-ms 60000
+```
+
+Exit codes: 0 timed out, or a failure reported on one stderr line; 2 delivered: the message is on stderr and wakes Claude Code.
+
+Environment: `PELEGATE_CLI_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, `PELEGATE_CLI_NAME`, `PELEGATE_DATA_DIR`, `PI_CODING_AGENT_DIR`, `PELEGATE_CLI_DEBUG`, `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET`.
+
+#### `pelegate hook stop` (experimental)
+
+Run by Claude Code's Stop hook, not by hand: in a delegated child, record the finished turn for the owner; otherwise do nothing. Always exits 0, with at most one stderr line on failure.
+
+There is no `--text` mode: it prints no result.
+
+```sh
+pelegate hook stop
+```
+
+Exit codes: 0 always.
+
+Environment: `PELEGATE_CLI_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, `PELEGATE_CLI_NAME`, `PELEGATE_DATA_DIR`, `PI_CODING_AGENT_DIR`, `PELEGATE_CLI_DEBUG`, `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET`.
+
+<!-- /generated:commands -->
 
 ## Identity and data
 
@@ -152,4 +334,4 @@ What the MCP adapter (`src/cli/mcp-tools.ts`) could not take from the extension 
 
 ## Layout
 
-`src/cli/main.ts` is the composition root and the only file that reads `process.env` or constructs concrete classes (layer `cli-root`); `PELEGATE_CLI_PROJECT_TRUSTED` is read only there. `args.ts` (parsing), `config.ts` (agent dir, session id, name), `hook.ts` (hook stdin payload, settings JSON and the exit-code guards), `child-hook.ts` (the delegated child's two hooks over injected queues), `format.ts` (output), `notifier.ts` (the one-message notifier, which prints the message before it counts as delivered), `run.ts` (command orchestration over the `PeerService` port) and `mcp.ts` (the protocol server, generic over the tools it is given) are pure modules in layer `cli`, which may import only `ports/` and `settings/`; `mcp-tools.ts` is its own layer (`cli-mcp-tools`) that may also import `tools/`, `child-tools/` and `presentation/` and typebox; `child-main.ts` is the delegated child's composition (`cli-child-root`: it builds the runtime from injected dependencies and never reads `process.env`), `owner-main.ts` is the Claude owner's (`cli-owner-root`, same rule; it builds `OwnerSide` from `runtime/owner-side.ts`), and `src/adapters/claude-queue.ts`, `claude-child-session.ts` and `claude-owner-notifier.ts` form the `claude-adapters` layer (no pi, store helpers allowed); the rules are in `scripts/layers.config.ts`.
+`src/cli/main.ts` is the composition root and the only file that reads `process.env` or constructs concrete classes (layer `cli-root`); `PELEGATE_CLI_PROJECT_TRUSTED` is read only there. `commands.ts` (the command table: the single source for parsing, help and the generated reference above), `args.ts` (parsing against it), `help.ts` (help text and the generated reference), `config.ts` (agent dir, session id, name), `hook.ts` (hook stdin payload, settings JSON and the exit-code guards), `child-hook.ts` (the delegated child's two hooks over injected queues), `format.ts` (output), `notifier.ts` (the one-message notifier, which prints the message before it counts as delivered), `run.ts` (command orchestration over the `PeerService` port) and `mcp.ts` (the protocol server, generic over the tools it is given) are pure modules in layer `cli`, which may import only `ports/` and `settings/`; `mcp-tools.ts` is its own layer (`cli-mcp-tools`) that may also import `tools/`, `child-tools/` and `presentation/` and typebox; `child-main.ts` is the delegated child's composition (`cli-child-root`: it builds the runtime from injected dependencies and never reads `process.env`), `owner-main.ts` is the Claude owner's (`cli-owner-root`, same rule; it builds `OwnerSide` from `runtime/owner-side.ts`), and `src/adapters/claude-queue.ts`, `claude-child-session.ts` and `claude-owner-notifier.ts` form the `claude-adapters` layer (no pi, store helpers allowed); the rules are in `scripts/layers.config.ts`.

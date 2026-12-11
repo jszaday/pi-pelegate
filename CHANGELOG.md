@@ -6,6 +6,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Added
 
+- CLI help from one command table (`src/cli/commands.ts`): `pelegate --help`, `pelegate help <command>`, `-h`/`--help` after any command, `-V`/`--version`, and an unknown option exits 64 with a "did you mean" hint. The command reference in `docs/cli.md` is generated from the table (`npm run docs:cli`) and checked by a test. The Claude Code commands are labelled experimental.
 - `PELEGATE_DATA_DIR` overrides the root of pelegate's state (mailboxes, peer inboxes, evidence, locks). Unset, the root stays `<agentDir>/pelegate`, so no existing mailbox moves. The owner forwards its resolved root to every child so both sides agree. Settings and definitions are not moved by it.
 - A parent now sees the pi-bg background tasks a child is running (count and first ids) in the status widget and `list_agents`.
 - `delegation.stopTasksGraceMs`: stopping or closing a live agent first sends its process SIGTERM, after confirming the pid is that agent's pi, and waits for it to exit, so pi-bg stops its tasks with their TERM grace instead of the terminal kill ending them after about a second. `stop_agent` reports each agent that had background tasks and how it ended.
@@ -15,6 +16,7 @@ All notable changes to this project are documented in this file. The format foll
 
 - Docs: the mailbox is the only transport between agents; the last hop into a host session may use that host's own input API (never a terminal), under stated conditions (#97). The contract test now also scans the source for `hc` terminal send and keys calls.
 - Stopping a live agent no longer always waits the full `delegation.stopGraceMs` after the interrupt: the wait ends as soon as hc reports the terminal finished or reports idle, polled at `launch.statusPollMs`. A harness that reports no status keeps the full wait, and `stopGraceMs` stays the maximum (#100).
+- **Breaking (CLI):** `-h`/`--help` anywhere before a bare `--` now shows help, so `pelegate message bob -h` no longer sends the text "-h" (use `message -- bob -h`). A bad option now reports `Unknown option ... for <command>` instead of `Unknown <command> argument`, and an unknown command no longer prints the whole usage.
 - The settings readers take the two settings file paths from the host instead of deriving them from pi's agent directory; the paths are unchanged.
 - Deferred work is tracked as labelled GitHub issues instead of `TODO.md`, which is removed. Code sites are tagged `TODO(#<issue>)`, and `npm run check` rejects any other `TODO(...)` form and a leftover `TODO.md`.
 - **Breaking:** the bundled agent definitions are reduced to a single neutral `generalist`, a placeholder to disable or replace. It no longer sets `noExtensions`, tools or a prompt with workflow rules, so a child started from it keeps the user's extensions, skills and context files.
