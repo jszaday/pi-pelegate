@@ -11,7 +11,15 @@
 // is still there: prepack then refuses to run, so the rewritten manifest can never be mistaken for
 // the source one or backed up over the original.
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -64,7 +72,16 @@ export function packedManifest(source: Manifest): Manifest {
   return packed;
 }
 
-function restoreHint(dir: string): string {
+/** Package directories under `root` with a backup left by an interrupted pack. */
+export function pendingBackups(root: string): string[] {
+  const packages = join(root, "packages");
+  if (!existsSync(packages)) return [];
+  return readdirSync(packages, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && existsSync(join(packages, entry.name, BACKUP)))
+    .map((entry) => join(packages, entry.name));
+}
+
+export function restoreHint(dir: string): string {
   return `Action: the previous pack left ${join(dir, BACKUP)} behind, so ${join(dir, "package.json")} may be the rewritten copy. Run \`git diff ${join(dir, "package.json")}\`; then \`mv ${BACKUP} package.json\` in ${dir} to restore the source manifest, delete ${DIST}/, and pack again.`;
 }
 
