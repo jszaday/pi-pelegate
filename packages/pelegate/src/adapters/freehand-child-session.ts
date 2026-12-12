@@ -52,10 +52,10 @@ export const FREEHAND_CHILD_PREAMBLE = [
 /** The owner-tool commands, told to the model when the driver serves them (`cli` is the shell prefix to run). */
 export function freehandCallsPreamble(cli: string): string {
   return [
-    "To reach your owner, run these with your shell:",
+    "You can reach your owner only with these shell commands (echo and read do not reach it):",
     `\`${cli} notify "<message>"\` sends a progress note and you keep working;`,
-    `\`${cli} ask "<question>"\` asks your owner a question: when it succeeds, make no further tool call and end your turn with a one-line reply such as "Waiting for the owner's answer."; the owner's answer arrives as your next message and you then continue;`,
-    `\`${cli} attach result:<label>#<n>\` selects a result for your final handoff.`,
+    `\`${cli} ask "<question>"\` asks your owner a question. Once it prints that the question was sent, you must stop: reply with plain text only and call no tool. The owner's answer arrives as your next message and you then continue;`,
+    `\`${cli} attach <ref>\` selects a result ref (result:<label>#<n>) that your owner gave you for your final handoff.`,
   ].join(" "); // pelegate-protocol: wording given to every FreeHand child with owner tools; tested in freehand-child-session.test.ts
 }
 

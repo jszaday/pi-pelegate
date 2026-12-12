@@ -231,9 +231,9 @@ test("with a call command the first prompt teaches notify, ask (end the turn) an
   assert.match(prompt, /node main\.ts child notify "<message>"/);
   assert.match(
     prompt,
-    /node main\.ts child ask "<question>".*make no further tool call and end your turn/,
+    /node main\.ts child ask "<question>".*you must stop: reply with plain text only and call no tool/,
   );
-  assert.match(prompt, /node main\.ts child attach result:<label>#<n>/);
+  assert.match(prompt, /node main\.ts child attach <ref>/);
   const without = make();
   without.session.sendUserMessage("do it", "prompt");
   assert.doesNotMatch(without.launches[0]!.spawn.stdin, /child ask/);
