@@ -15,6 +15,13 @@ export const launchSection = section({
     description:
       "Executable used to run FreeHand turns for children (definitions with `harness: freehand`). Never project-overridable.",
   }),
+  freehandGuardGraceMs: ms({
+    default: 2000,
+    minimum: 100,
+    maximum: 60000,
+    description:
+      "When a FreeHand driver is killed, how long its guard gives the orphaned FreeHand run to end after each signal (interrupt, then terminate, then kill) before the harder one. Never project-overridable.",
+  }),
   extraArgs: strList({
     default: [],
     description: "Extra pi CLI flags appended to every child launch. Never project-overridable.",

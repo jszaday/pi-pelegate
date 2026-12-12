@@ -160,6 +160,7 @@ async function fixture(t: TestContext) {
         mainPath: string;
         tmpdirs: readonly string[];
       };
+      startGuard?: Parameters<typeof openFreehandChild>[0]["startGuard"];
     } = {},
   ) => {
     const child = openFreehandChild({
@@ -185,6 +186,7 @@ async function fixture(t: TestContext) {
       writeStatus: (s) => status.push(s),
       realCwd: () => "/work",
       cliCommand: "'/usr/bin/node' '/opt/main.ts' child",
+      ...(options.startGuard !== undefined ? { startGuard: options.startGuard } : {}),
     });
     t.after(() => child.close());
     return child;
@@ -294,6 +296,30 @@ test("a request reaches FreeHand and its reply returns as a completed result", a
     programStatusSequence("idle"),
   ]);
   assert.equal(programStatusSequence("working"), "\u001b]7501;state=working:app=freehand\u001b\\");
+});
+
+test("the guard is started in the mailbox and told each run's pid, with a token in FreeHand's environment (#92)", async (t) => {
+  const f = await fixture(t);
+  const calls: string[] = [];
+  let logPath = "";
+  const child = f.open({
+    startGuard: (path) => {
+      logPath = path;
+      return {
+        track: (pid, token) => calls.push(`track ${pid} ${token}`),
+        untrack: (pid) => calls.push(`untrack ${pid}`),
+      };
+    },
+  });
+  await child.started;
+  assert.equal(logPath, join(f.mailbox, "freehand-guard.log"));
+  const run = f.launches[0]!;
+  const token = run.spawn.env.PELEGATE_FREEHAND_RUN;
+  assert.ok(token !== undefined && token !== "");
+  assert.deepEqual(calls, [`track 1234 ${token}`]);
+  await run.finish({ result: done("pong") }, [done("pong")]);
+  await f.w.clock.advanceAsync(300);
+  assert.deepEqual(calls, [`track 1234 ${token}`, "untrack 1234"]);
 });
 
 test("a failed FreeHand run becomes a failed result carrying the cause", async (t) => {

@@ -18,6 +18,7 @@ import {
 } from "../adapters/freehand-calls.ts";
 import { FreehandChildSession, type FreehandActivity } from "../adapters/freehand-child-session.ts";
 import { FREEHAND_HOME_DIR, freehandEnv, prepareFreehandHome } from "../adapters/freehand-home.ts";
+import { guardedLauncher, type FreehandGuard } from "../adapters/freehand-guard-client.ts";
 import {
   createRefusalReader,
   DEFAULT_POLICY,
@@ -139,6 +140,11 @@ export interface FreehandChildDeps {
   };
   /** Replaces the process spawner (tests); the real one otherwise. */
   launcher: FreehandLauncher;
+  /**
+   * Starts the guard that ends a running FreeHand when this driver is killed (adapters/freehand-guard.ts),
+   * logging to the given file in the child's mailbox; undefined (or absent, in tests) runs unguarded.
+   */
+  startGuard?(logPath: string): FreehandGuard | undefined;
   /** Writes the program-status report to the terminal (stdout when it is one); absent in tests that do not care. */
   writeStatus?(text: string): void;
   /** The canonical real path of the working directory, echoed to the owner. */
@@ -228,9 +234,10 @@ export function openFreehandChild(deps: FreehandChildDeps): FreehandChild {
   const calls = prepareFreehandCalls(identity.child.mailbox, (m) => logger.warn(m));
   const report = (activity: FreehandActivity) =>
     deps.writeStatus?.(programStatusSequence(activity));
+  const guard = deps.startGuard?.(join(identity.child.mailbox, "freehand-guard.log"));
   const session = new FreehandChildSession({
     sessionId: deps.args.sessionId,
-    launcher: deps.launcher,
+    launcher: guard ? guardedLauncher(deps.launcher, guard) : deps.launcher,
     command: deps.args.freehand,
     cwd: deps.cwd,
     env: freehandEnv(deps.env, home.dir, { dir: calls.dir, runId: identity.child.runId }),

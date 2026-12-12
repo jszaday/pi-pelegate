@@ -17,6 +17,8 @@ import { fileURLToPath } from "node:url";
 import { join, resolve as resolvePath } from "node:path";
 import { createHcClient } from "../backend/hc-client.ts";
 import { claudeMcpConfig } from "../core/claude-launch.ts";
+import { GUARD_POLL_MS, nodeGuardHost, runGuard } from "../adapters/freehand-guard.ts";
+import { startFreehandGuard } from "../adapters/freehand-guard-client.ts";
 import { spawnFreehand } from "../adapters/freehand-process.ts";
 import {
   CALLS_DIR_ENV,
@@ -118,6 +120,7 @@ async function main(): Promise<number> {
   if (argv[0] === CHILD_CALL_COMMAND) return runFreehandCall(argv.slice(1));
   // FreeHand's `pre_bash` hook for the command policy (docs/cli.md); also internal.
   if (argv[0] === FREEHAND_POLICY_COMMAND) return runFreehandPolicy(argv.slice(1));
+  if (argv[0] === "freehand-guard") return runFreehandGuard(argv.slice(1));
   return run(argv);
 }
 
@@ -487,6 +490,25 @@ async function runFreehandChild(argv: string[]): Promise<number> {
           ...new Set([tmpdir(), realpathOrSelf(tmpdir()), ...(env.TMPDIR ? [env.TMPDIR] : [])]),
         ],
       },
+      startGuard: (logPath) => {
+        try {
+          return startFreehandGuard({
+            nodePath: process.execPath,
+            mainPath: fileURLToPath(import.meta.url),
+            graceMs: settings.launch.freehandGuardGraceMs,
+            logPath,
+            onLost: (reason) =>
+              logger.warn(
+                `freehand-child: the process guard stopped (${reason}). Action: if this driver is killed now, a running FreeHand is not ended for it; stop this agent and start it again.`,
+              ),
+          });
+        } catch (error) {
+          logger.warn(
+            `freehand-child: the process guard could not be started (${error instanceof Error ? error.message : String(error)}). Action: a FreeHand run is not ended if this driver is killed with SIGKILL; end it by hand in that case.`,
+          );
+          return undefined;
+        }
+      },
       // hc reads the status report from the terminal's output; a pipe has no use for it.
       ...(process.stdout.isTTY
         ? { writeStatus: (text: string) => void process.stdout.write(text) }
@@ -522,6 +544,25 @@ async function runFreehandChild(argv: string[]): Promise<number> {
   console.error(`pelegate: FreeHand child ready (${args.value.freehand}); waiting for requests.`);
   setInterval(() => {}, KEEPALIVE_MS);
   return new Promise<number>(() => {}); // ends through watchFreehandSignals
+}
+
+/**
+ * The guard of a FreeHand driver (internal, docs/cli.md): reads the driver's run reports from stdin
+ * and, when the driver is gone, ends the FreeHand group it left. Its lines go to stderr, a file the
+ * driver chose.
+ */
+async function runFreehandGuard(argv: string[]): Promise<number> {
+  const graceMs = Number(argv[0] === "--grace-ms" ? argv[1] : Number.NaN);
+  if (!Number.isInteger(graceMs) || graceMs <= 0) {
+    console.error(
+      "pelegate freehand-guard: --grace-ms <milliseconds> is required. Action: this internal command is started by a FreeHand driver; do not run it by hand.",
+    );
+    return EXIT_USAGE;
+  }
+  const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  const host = nodeGuardHost((text) => console.error(`${new Date().toISOString()} ${text}`));
+  await runGuard(lines, host, { graceMs, pollMs: GUARD_POLL_MS });
+  return 0;
 }
 
 /** The delegated-child commands (the PELEGATE_* contract is in the environment). */

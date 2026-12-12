@@ -25,6 +25,8 @@ All notable changes to this project are documented in this file. The format foll
 - `npm run smoke:pi-bg` (opt-in) and a non-required `Smoke (pi-bg)` workflow: a cross-repo smoke test of pelegate with pi-bg on a private herdr-core and a scripted model. Development tooling only.
 - Stopping a FreeHand child skips `terminal.interrupt` and the `delegation.stopGraceMs` wait, which could never work for it: a busy child stops in about the driver's shutdown time instead of about 15 s. The launch records `harness` in the agent state for this (#91).
 
+- Experimental FreeHand: a driver killed with SIGKILL (or crashing) no longer leaves its FreeHand run and that run's command alive. A guard process started by the driver ends the recorded process group (SIGINT, SIGTERM, SIGKILL, each after `launch.freehandGuardGraceMs`) after proving the group is the run's, and records what it did in `freehand-guard.log` in the child's mailbox (#92).
+
 ### Changed
 
 - **Breaking (tool result):** `list_agents`'s structured result (`details.definitions`) now lists each definition as `{ name, harness }` instead of a bare name. The harness default (`pi`) is now resolved once, where the catalog lists definitions. (#87)
