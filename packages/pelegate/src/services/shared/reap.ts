@@ -20,6 +20,7 @@
 // Descendants are found by the ownerSessionId chain of mailbox states and by pelegate.owner
 // labels, never by `parent`: outlive_parent children keep a stale pointer (design 4.6).
 
+import { interruptsThroughMailbox } from "../../core/harness-facts.ts";
 import type { HcBackend, HcTerminal, TerminalId } from "../../ports/hc.ts";
 import type { AgentState } from "../../ports/records.ts";
 import type { Clock, Logger } from "../../ports/runtime.ts";
@@ -293,7 +294,7 @@ async function reapLevels(
             terminal: target.terminal.address,
             runId: target.runId,
             ...(target.state?.coreId === undefined ? {} : { expectedCoreId: target.state.coreId }),
-            interrupt: true,
+            interrupt: !interruptsThroughMailbox(target.state?.harness),
             ...(drainMs > 0 ? { drainMs } : {}),
             signal,
           },

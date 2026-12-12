@@ -10,7 +10,7 @@ Owner tools are available to a top-level session and to any child whose depth is
 
 ### `delegate_agent`
 
-Purpose: start one fresh, bounded assignment in its own `hc` terminal, running a new session from an agent definition. A definition runs on the harness its frontmatter names: pi by default, or Claude Code with `harness: claude`; `list_agents` shows it. The agent runs asynchronously; its result and any questions arrive as messages, so the caller must not poll.
+Purpose: start one fresh, bounded assignment in its own `hc` terminal, running a new session from an agent definition. A definition runs on the harness its frontmatter names: pi by default, Claude Code with `harness: claude`, or FreeHand (experimental) with `harness: freehand`; `list_agents` shows it. The agent runs asynchronously; its result and any questions arrive as messages, so the caller must not poll.
 
 Parameters:
 
@@ -143,7 +143,7 @@ Parameters:
 
 - `include_finished` (boolean, optional): also list finished agents.
 
-Result: one line per agent (with its usage, and its usage with descendants when that differs, when published) and per definition (name, origin, enabled or disabled, harness `pi` or `claude`, model when set; the structured result lists each definition as `{ name, harness }`), a line such as `3 finished hidden; call list_agents with include_finished: true to see them` when some are hidden, the permitted models when applicable, and warnings such as unreadable mailboxes or definition files that were skipped.
+Result: one line per agent (with its usage, and its usage with descendants when that differs, when published) and per definition (name, origin, enabled or disabled, harness `pi`, `claude` or `freehand (experimental)`, model when set; the structured result lists each definition as `{ name, harness }`), a line such as `3 finished hidden; call list_agents with include_finished: true to see them` when some are hidden, the permitted models when applicable, and warnings such as unreadable mailboxes or definition files that were skipped.
 
 Failure cases: `hc` or the store unreadable (`hc_unavailable`, `io`); the listing still names what could be read where it can.
 

@@ -478,3 +478,42 @@ test("stop: agents at one level drain in parallel, so a level costs one drain, n
   );
   assert.equal(killCalls(world), 0);
 });
+
+// -- harnesses that interrupt through the mailbox (issue #91) ---------------------------------------
+
+const slowGrace = () =>
+  settingsWith({
+    delegation: { stopGraceMs: 5000, stopVerifyTimeoutMs: 1000, stopTasksGraceMs: 2000 },
+  });
+
+/** Stops a seeded agent whose program ends 50 ms after SIGTERM; returns the elapsed fake time. */
+async function stopTimed(t: Parameters<typeof newWorld>[0], harness: string | undefined) {
+  const world = await newWorld(t, { settings: slowGrace() });
+  const a = await world.seed({ label: "worker", ...(harness !== undefined ? { harness } : {}) });
+  world.w.hc.setProgram(a.terminal!.address, "stuck");
+  const sent = signaller(world, 50, [a.terminal!]);
+  const started = world.w.clock.now();
+  const out = expectOk(await drive(world, world.svc.stop("worker")));
+  return { world, a, sent, out, elapsed: world.w.clock.now() - started };
+}
+
+test("stop: a mailbox-interrupt harness gets no terminal.interrupt and no grace wait, only SIGTERM", async (t) => {
+  const { world, a, sent, out, elapsed } = await stopTimed(t, "freehand");
+  assert.deepEqual(out.stopped, ["worker"]);
+  assert.deepEqual(sent, [{ pid: a.terminal!.pid, runId: a.runId }]);
+  assert.equal(world.w.hc.callsTo("terminal.interrupt").length, 0);
+  assert.equal(killCalls(world), 0);
+  assert.ok(elapsed < 1000, `stop took ${elapsed} ms; it must not wait stopGraceMs`);
+});
+
+test("stop: negative control, a pi child still gets terminal.interrupt and the grace wait", async (t) => {
+  const { world, elapsed } = await stopTimed(t, undefined);
+  assert.equal(world.w.hc.callsTo("terminal.interrupt").length, 1);
+  assert.ok(elapsed >= 5000, `stop took ${elapsed} ms; pi keeps the grace wait`);
+});
+
+test("stop: an unknown harness name falls back to interrupt and grace", async (t) => {
+  const { world, elapsed } = await stopTimed(t, "some-future-harness");
+  assert.equal(world.w.hc.callsTo("terminal.interrupt").length, 1);
+  assert.ok(elapsed >= 5000);
+});

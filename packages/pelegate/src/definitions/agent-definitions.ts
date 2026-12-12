@@ -19,7 +19,7 @@ export const VALID_THINKING_LEVELS = [
 export type ThinkingLevel = (typeof VALID_THINKING_LEVELS)[number];
 const THINKING_LEVELS = new Set<string>(VALID_THINKING_LEVELS);
 const SYSTEM_PROMPT_MODES = new Set(["append", "replace"]);
-export const VALID_HARNESSES = ["pi", "claude"] as const;
+export const VALID_HARNESSES = ["pi", "claude", "freehand"] as const;
 export type BodyMode = "replace" | "append";
 const BODY_MODES = new Set<string>(["append", "replace"]);
 const BOOLEAN_FIELDS = [
@@ -39,6 +39,7 @@ const KNOWN_FIELDS = new Set<string>([
   "description",
   "model",
   "harness",
+  "freehandPolicy",
   "thinking",
   "systemPromptMode",
   "bodyMode",
@@ -53,6 +54,17 @@ export const DELEGATION_TOOL = "delegate_agent";
 /** Frontmatter keys no pelegate version reads; they are kept but reported once per file. */
 export function unknownFrontmatterFields(frontmatter: DefinitionFrontmatter): string[] {
   return Object.keys(frontmatter).filter((field) => !KNOWN_FIELDS.has(field));
+}
+
+const FREEHAND_POLICY_FORM = "must be default, off, or a list of allow-network and allow-writes";
+const FREEHAND_POLICY_SWITCHES = ["allow-network", "allow-writes"];
+
+function validateFreehandPolicy(value: unknown, invalid: Invalid): void {
+  if (value === "default" || value === "off") return;
+  if (!Array.isArray(value)) return invalid("freehandPolicy", FREEHAND_POLICY_FORM);
+  for (const entry of value)
+    if (!FREEHAND_POLICY_SWITCHES.includes(entry as string))
+      invalid("freehandPolicy", `unknown entry ${JSON.stringify(entry)}; ${FREEHAND_POLICY_FORM}`);
 }
 
 function isPlainObject(value: unknown): value is { [key: string]: unknown } {
@@ -141,6 +153,8 @@ export function validateFrontmatter(
     !(VALID_HARNESSES as readonly unknown[]).includes(frontmatter.harness)
   )
     invalid("harness", `must be one of ${VALID_HARNESSES.join(", ")}`);
+  if (frontmatter.freehandPolicy !== undefined)
+    validateFreehandPolicy(frontmatter.freehandPolicy, invalid);
   if (frontmatter.description !== undefined && typeof frontmatter.description !== "string")
     invalid("description", "must be a string");
   if (

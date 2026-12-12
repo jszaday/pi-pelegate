@@ -36,6 +36,33 @@ export function definitionLaunchArgs(
   const args: string[] = [];
   const model = input.model ?? configuredModel(frontmatter);
   if (model !== undefined) args.push("--model", model);
+  if (frontmatter.harness === "freehand") {
+    // FreeHand has one bash tool and a fixed system prompt: the model goes to every run as `--model`,
+    // and the body reaches the driver as `--append-system-prompt`, which prepends it to the first
+    // prompt. Tool policy, context inheritance, thinking, skills and extensions are pi concepts.
+    for (const field of ["skills", "extensions"] as const)
+      if ((frontmatter[field]?.length ?? 0) > 0)
+        throw new Error(
+          `agent ${definition.name} field ${field}: not supported with harness freehand. Remove ${field} from the definition or set harness: pi.`,
+        );
+    if (input.bodyPrompt) args.push("--append-system-prompt", input.bodyPrompt);
+    // The command policy is on unless the definition opts out; the driver installs it as FreeHand's
+    // `pre_bash` hook. Both switches are always passed, so the argv states what applies.
+    const policy = frontmatter.freehandPolicy;
+    const off = policy === "off";
+    const lifted = Array.isArray(policy) ? policy : [];
+    args.push(
+      "--policy-network",
+      off || lifted.includes("allow-network") ? "allow" : "deny",
+      "--policy-writes",
+      off || lifted.includes("allow-writes") ? "allow" : "confine",
+    );
+    return args;
+  }
+  if (frontmatter.freehandPolicy !== undefined)
+    throw new Error(
+      `agent ${definition.name} field freehandPolicy: only applies to harness freehand. Remove freehandPolicy from the definition or set harness: freehand.`,
+    );
   if (frontmatter.harness === "claude") {
     // Claude Code gets the model and the body (appended to its system prompt, whatever
     // systemPromptMode says: replacing it would drop Claude Code's own tool instructions).

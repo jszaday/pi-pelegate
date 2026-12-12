@@ -41,6 +41,7 @@ export const AgentStateSchema = Type.Object(
     piSessionId: NonEmpty(),
     piSessionFile: Type.Optional(NonEmpty()),
     definition: NonEmpty(),
+    harness: Type.Optional(NonEmpty()),
     cwd: NonEmpty(),
     depth: Type.Integer({ minimum: 0 }),
     lifecycle: Lifecycle,

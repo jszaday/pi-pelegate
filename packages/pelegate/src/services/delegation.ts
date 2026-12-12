@@ -695,31 +695,39 @@ export class Delegation implements DelegationService {
 
   async #launch(target: LaunchTarget, signal: AbortSignal): Promise<Outcome<DelegateResult>> {
     const { host, catalog, settings } = this.#d;
-    const claude = target.definition.frontmatter.harness === "claude";
-    if (claude && target.mode === "resume")
+    const harness = target.definition.frontmatter.harness ?? "pi";
+    const harnessName = harness === "claude" ? "Claude Code" : "FreeHand";
+    if (harness !== "pi" && target.mode === "resume")
       return fail(
         "launch_failed",
-        `Agent ${target.definition.name} runs on Claude Code, and resuming a Claude Code child is not supported yet.`,
+        `Agent ${target.definition.name} runs on ${harnessName}, and resuming a ${harnessName} child is not supported yet.`,
         "Start a fresh agent and attach the earlier work as files.",
         { definition: target.definition.name },
       ); // TODO(#67)
-    if (claude && !this.#d.claudeRuntime)
+    if (harness !== "pi" && !this.#d.claudeRuntime)
       return fail(
         "launch_failed",
-        `Agent ${target.definition.name} runs on Claude Code, but this runtime has no path to pelegate's CLI.`,
+        `Agent ${target.definition.name} runs on ${harnessName}, but this runtime has no path to pelegate's CLI.`,
         "Report this as a bug: the owner root must supply claudeRuntime.",
         { definition: target.definition.name },
       );
-    const command = claude ? settings.launch.claudeCommand : settings.launch.piCommand;
+    const command =
+      harness === "claude"
+        ? settings.launch.claudeCommand
+        : harness === "freehand"
+          ? settings.launch.freehandCommand
+          : settings.launch.piCommand;
     const piPath = await host.resolveCommand(command, signal);
     signal.throwIfAborted();
     if (!piPath)
       return fail(
         "launch_failed",
-        `The ${claude ? "claude" : "pi"} executable ${JSON.stringify(command)} was not found or is not executable.`,
-        claude
+        `The ${harness} executable ${JSON.stringify(command)} was not found or is not executable.`,
+        harness === "claude"
           ? "Install Claude Code, or set launch.claudeCommand in your global pelegate settings to its absolute path."
-          : "Install pi, or set launch.piCommand in your global pelegate settings to its absolute path.",
+          : harness === "freehand"
+            ? "Install FreeHand, or set launch.freehandCommand in your global pelegate settings to its absolute path."
+            : "Install pi, or set launch.piCommand in your global pelegate settings to its absolute path.",
         { command },
       );
     let plan: LaunchPlan;
@@ -948,6 +956,11 @@ export class Delegation implements DelegationService {
         piSessionId: sessionId,
         ...(target.mode === "resume" ? { piSessionFile: target.session!.path } : {}),
         definition: definition.name,
+        // Only a non-default harness: the real catalog resolves an absent harness to "pi", and a
+        // pi child's state must stay readable by a build that does not know the field.
+        ...(definition.frontmatter.harness !== undefined && definition.frontmatter.harness !== "pi"
+          ? { harness: definition.frontmatter.harness }
+          : {}),
         cwd: target.cwd,
         depth: target.depth,
         lifecycle: "starting",
@@ -1079,8 +1092,12 @@ export class Delegation implements DelegationService {
       const built = buildLaunch({
         settings,
         piPath,
-        ...(target.definition.frontmatter.harness === "claude"
-          ? { harness: "claude" as const, claudeRuntime: this.#d.claudeRuntime! }
+        ...(target.definition.frontmatter.harness === "claude" ||
+        target.definition.frontmatter.harness === "freehand"
+          ? {
+              harness: target.definition.frontmatter.harness,
+              claudeRuntime: this.#d.claudeRuntime!,
+            }
           : {}),
         ...(extensionPath === undefined ? {} : { extensionPath }),
         session:

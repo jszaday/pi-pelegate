@@ -7,8 +7,14 @@ export interface DefinitionFrontmatter {
   description?: string;
   enabled?: boolean;
   model?: string;
-  /** Which program runs the child: pi (default) or Claude Code. */
-  harness?: "pi" | "claude";
+  /** Which program runs the child: pi (default), Claude Code or FreeHand. */
+  harness?: "pi" | "claude" | "freehand";
+  /**
+   * Harness freehand: the command policy of the child's `pre_bash` hook. `off` allows everything;
+   * the default refuses writes outside the working directory and network tools; a list of
+   * `allow-network` and `allow-writes` lifts each rule on its own.
+   */
+  freehandPolicy?: "default" | "off" | ("allow-network" | "allow-writes")[];
   thinking?: string | false;
   tools?: string[];
   excludeTools?: string[];
@@ -43,7 +49,7 @@ export interface DefinitionSummary {
   origin: DefinitionOrigin;
   enabled: boolean;
   /** The program that runs the child; pi when the definition does not say. */
-  harness: "pi" | "claude";
+  harness: "pi" | "claude" | "freehand";
   model?: string;
 }
 

@@ -60,11 +60,35 @@ export const LAYER_PATHS: Record<string, string[]> = {
     "pelegate/adapters/claude-owner-notifier.ts",
     "pelegate/adapters/claude-owner-notifier.test.ts",
   ],
+  // The FreeHand child's process runner and ChildSession (experimental); before `adapters` for the same reason.
+  "freehand-adapters": [
+    "pelegate/adapters/freehand-calls.ts",
+    "pelegate/adapters/freehand-calls.test.ts",
+    "pelegate/adapters/freehand-child-session.ts",
+    "pelegate/adapters/freehand-child-session.test.ts",
+    "pelegate/adapters/freehand-events.ts",
+    "pelegate/adapters/freehand-events.test.ts",
+    "pelegate/adapters/freehand-guard.ts",
+    "pelegate/adapters/freehand-guard.test.ts",
+    "pelegate/adapters/freehand-guard-client.ts",
+    "pelegate/adapters/freehand-guard-client.test.ts",
+    "pelegate/adapters/freehand-home.ts",
+    "pelegate/adapters/freehand-home.test.ts",
+    "pelegate/adapters/freehand-policy.ts",
+    "pelegate/adapters/freehand-policy.test.ts",
+    "pelegate/adapters/freehand-policy-hook.ts",
+    "pelegate/adapters/freehand-policy-hook.test.ts",
+    "pelegate/adapters/freehand-process.ts",
+    "pelegate/adapters/freehand-process.test.ts",
+    "pelegate/adapters/freehand-status.ts",
+  ],
   adapters: ["pelegate/adapters/"],
   // The CLI's composition root; listed before `cli` because the first match wins.
   "cli-root": ["pelegate/cli/main.ts"],
   // The delegated-child half of the CLI's composition, with fake-able dependencies (no process.env).
   "cli-child-root": ["pelegate/cli/child-main.ts", "pelegate/cli/child-main.test.ts"],
+  // The FreeHand child driver's composition, with fake-able dependencies (no process.env).
+  "cli-freehand-root": ["pelegate/cli/freehand-main.ts", "pelegate/cli/freehand-main.test.ts"],
   // The Claude Code owner's composition, with fake-able dependencies (no process.env).
   "cli-owner-root": ["pelegate/cli/owner-main.ts", "pelegate/cli/owner-main.test.ts"],
   // The MCP adapter over the tool definitions; listed before `cli` for the same reason.
@@ -221,6 +245,15 @@ export const LAYER_RULES: Record<string, LayerRule> = {
     env: false,
     otherPackages: false,
   },
+  // The FreeHand driver runs processes, reports status and serves the shell's call queue (a FileQueue from the Claude adapters). Node, no pi, no env.
+  "freehand-adapters": {
+    imports: ["ports", "settings", "kinds", "claude-adapters"],
+    node: true,
+    pi: "none",
+    typebox: "none",
+    env: false,
+    otherPackages: false,
+  },
   // The CLI composition root: wires the same concrete runtime as the owner root, minus pi.
   "cli-root": {
     imports: [
@@ -237,7 +270,9 @@ export const LAYER_RULES: Record<string, LayerRule> = {
       "cli-mcp-tools",
       "cli-child-root",
       "cli-owner-root",
+      "cli-freehand-root",
       "claude-adapters",
+      "freehand-adapters",
     ],
     node: true,
     pi: "none",
@@ -256,6 +291,26 @@ export const LAYER_RULES: Record<string, LayerRule> = {
       "claude-adapters",
       "adapters",
       "cli",
+      "cli-mcp-tools",
+    ],
+    node: true,
+    pi: "none",
+    typebox: "none",
+    env: false,
+    otherPackages: false,
+  },
+  // The FreeHand driver: the same concrete child runtime as the pi child root, over FreeHand runs.
+  "cli-freehand-root": {
+    imports: [
+      "settings",
+      "ports",
+      "kinds",
+      "store",
+      "services",
+      "freehand-adapters",
+      "adapters",
+      "cli",
+      "cli-child-root",
       "cli-mcp-tools",
     ],
     node: true,
@@ -315,7 +370,7 @@ export const LAYER_RULES: Record<string, LayerRule> = {
   },
   // The experimental Claude Code surface: a barrel over the Claude adapters and launch code.
   experimental: {
-    imports: ["claude-adapters", "core"],
+    imports: ["claude-adapters", "freehand-adapters", "core"],
     node: false,
     pi: "none",
     typebox: "none",

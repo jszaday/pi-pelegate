@@ -962,6 +962,56 @@ test("harness claude: a trust prompt on screen fails fast with the action to acc
   await world.assertClean("trust");
 });
 
+const FREEHAND_PATH = "/opt/fh/bin/freehand";
+async function freehandWorld(t: Parameters<typeof newWorld>[0]) {
+  const world = await newWorld(t);
+  world.catalog.defs.set("fh", definition("fh", { harness: "freehand" }));
+  world.commands.set("freehand", FREEHAND_PATH);
+  world.svc = new Delegation({
+    ...world.deps,
+    claudeRuntime: { nodePath: "/opt/node", mainPath: "/opt/pelegate/src/cli/main.ts" },
+  });
+  return world;
+}
+
+test("harness freehand launches the pelegate driver under node, not pi flags", async (t) => {
+  const world = await freehandWorld(t);
+  world.child = "ready";
+  expectOk(await delegate(world, { definition: "fh", label: "fh1" }));
+  const argv = world.runs[0]!.argv;
+  assert.equal(argv[3], "/opt/node");
+  assert.deepEqual(argv.slice(4, 8), [
+    "/opt/pelegate/src/cli/main.ts",
+    "freehand-child",
+    "--freehand",
+    FREEHAND_PATH,
+  ]);
+  assert.ok(!argv.includes("--extension") && !argv.includes("--approve"));
+  expectOk(await delegate(world, { label: "pi" }));
+  assert.equal(
+    world.runs[1]!.argv[3],
+    PI_PATH,
+    "a pi definition in the same world still launches pi",
+  );
+});
+
+test("harness freehand: the state records the harness; a pi child records none", async (t) => {
+  const world = await freehandWorld(t);
+  world.child = "ready";
+  expectOk(await delegate(world, { definition: "fh", label: "fh1" }));
+  expectOk(await delegate(world, { label: "pi" }));
+  const stateOf = (label: string) => world.w.store.readState(world.w.store.locate(SCOPE_ID, label));
+  assert.equal(stateOf("fh1")?.harness, "freehand");
+  assert.equal(stateOf("pi")?.harness, undefined);
+});
+
+test("harness freehand: a missing executable names launch.freehandCommand", async (t) => {
+  const world = await freehandWorld(t);
+  world.commands.delete("freehand");
+  const err = expectFailure(await delegate(world, { definition: "fh" }), "launch_failed");
+  assert.match(err.action, /launch\.freehandCommand/);
+});
+
 test("a pi child whose screen shows that phrase is not treated as a trust failure", async (t) => {
   const world = await newWorld(t);
   world.child = "silent";

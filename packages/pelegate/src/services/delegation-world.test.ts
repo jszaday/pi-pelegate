@@ -68,7 +68,14 @@ export class FakeCatalog implements DefinitionCatalog {
   }
   async get(name: string): Promise<AgentDefinition | undefined> {
     const found = this.defs.get(name);
-    return found && found.frontmatter.enabled !== false ? found : undefined;
+    // Like the real catalog (`withDefaults`, not importable from services), `get` resolves the harness default,
+    // so a definition that names none reads as pi; a state written from it must still record none.
+    return found && found.frontmatter.enabled !== false
+      ? {
+          ...found,
+          frontmatter: { ...found.frontmatter, harness: found.frontmatter.harness ?? "pi" },
+        }
+      : undefined;
   }
   async plan(def: AgentDefinition, options: LaunchPlanOptions): Promise<LaunchPlan> {
     if (this.planError) throw this.planError;
@@ -132,6 +139,8 @@ export interface SeedOptions {
   /** `live` (default), `finished`, or `none` (no terminal in hc). */
   terminal?: "live" | "finished" | "none";
   definition?: string;
+  /** Recorded in the state like a launch of a non-default harness does. */
+  harness?: string;
   sessionId?: string;
   sessionFile?: string;
   depth?: number;
@@ -312,6 +321,7 @@ export class DelegationWorld {
       piSessionId: opts.sessionId ?? `session-${opts.label}`,
       ...(opts.sessionFile ? { piSessionFile: opts.sessionFile } : {}),
       definition: opts.definition ?? "scout",
+      ...(opts.harness !== undefined ? { harness: opts.harness } : {}),
       cwd: opts.cwd ?? WORK_DIR,
       depth: opts.depth ?? 1,
       lifecycle: opts.lifecycle ?? "running",

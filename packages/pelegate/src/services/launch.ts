@@ -27,6 +27,7 @@ import {
   claudeArgs,
   type ClaudeRuntimePaths,
 } from "../core/claude-launch.ts";
+import { FREEHAND_ENV_ALWAYS, freehandArgs } from "../core/freehand-launch.ts";
 import { agentLabels, type AgentLabelValues } from "./shared/hc-labels.ts";
 
 /** The `env` executable that wraps a clean-environment launch. */
@@ -70,11 +71,11 @@ export interface LaunchContract {
 
 export interface LaunchInput {
   settings: LaunchSettings;
-  /** Absolute path of the executable of the child's harness (resolved by the caller): pi or claude. */
+  /** Absolute path of the executable of the child's harness (resolved by the caller): pi, claude or freehand. */
   piPath: string;
   /** Which program `piPath` is; absent means pi. */
-  harness?: "pi" | "claude";
-  /** Claude harness only: the node and `main.ts` paths its hooks and MCP server run. */
+  harness?: "pi" | "claude" | "freehand";
+  /** Claude and FreeHand harnesses: the node and `main.ts` paths its hooks, MCP server or driver run. */
   claudeRuntime?: ClaudeRuntimePaths;
   /**
    * Absolute path of the pi extension entry, passed to a pi child as `--extension`. Absent: the
@@ -159,9 +160,12 @@ export function childEnv(input: LaunchInput): { env: Record<string, string>; war
   // A Claude child always keeps PATH and HOME (credentials, helpers) and its own credential names,
   // even when launch.envPassthrough was narrowed; the pi variables are meaningless to it.
   const claude = input.harness === "claude";
+  const freehand = input.harness === "freehand";
   const passthrough = claude
     ? [...launch.envPassthrough, ...CLAUDE_ENV_ALWAYS, ...CLAUDE_ENV_CREDENTIALS]
-    : launch.envPassthrough;
+    : freehand
+      ? [...launch.envPassthrough, ...FREEHAND_ENV_ALWAYS]
+      : launch.envPassthrough;
   for (const [name, value] of Object.entries(input.ownerEnv)) {
     if (value === undefined) continue;
     if (!passthrough.some((pattern) => matchesEnvPattern(pattern, name))) continue;
@@ -175,7 +179,7 @@ export function childEnv(input: LaunchInput): { env: Record<string, string>; war
     env[name] = value;
   }
   env.PELEGATE_DATA_DIR = input.dataRoot;
-  if (!claude) {
+  if (!claude && !freehand) {
     env.PI_CODING_AGENT_DIR = input.agentDir;
     env.PI_PROGRAM_STATUS = "1";
     env.PI_SUBAGENT_CHILD = "1";
@@ -189,7 +193,21 @@ export function buildLaunch(input: LaunchInput): LaunchBuild {
   const { env, warnings } = childEnv(input);
   const modelFromPlan = input.definitionArgs.includes("--model");
   let piArgs: string[];
-  if (input.harness === "claude") {
+  // The executable hc starts: the harness itself, except FreeHand, whose driver is pelegate's CLI.
+  let program = input.piPath;
+  if (input.harness === "freehand") {
+    if (input.session.mode !== "fresh" || !input.claudeRuntime)
+      throw new Error(
+        "A FreeHand child launches fresh with the node and main.ts paths; resume is not supported. This is an internal error: report it.",
+      );
+    program = input.claudeRuntime.nodePath;
+    piArgs = freehandArgs({
+      freehandPath: input.piPath,
+      sessionId: input.session.sessionId,
+      paths: input.claudeRuntime,
+      definitionArgs: input.definitionArgs,
+    });
+  } else if (input.harness === "claude") {
     if (input.session.mode !== "fresh" || !input.claudeRuntime)
       throw new Error(
         "A Claude child launches fresh with the node and main.ts paths; resume of Claude children is not supported (TODO(#67)). This is an internal error: report it.",
@@ -223,9 +241,9 @@ export function buildLaunch(input: LaunchInput): LaunchBuild {
     const names = [...kept, ...Object.keys(env)];
     // `${NAME}` is expanded by env(1) from its own starting environment (values stay out of argv).
     const assignments = names.map((name) => `${name}=\${${name}}`).join(" ");
-    argv = [ENV_PROGRAM, "-S", `-i ${assignments}`, input.piPath, ...piArgs];
+    argv = [ENV_PROGRAM, "-S", `-i ${assignments}`, program, ...piArgs];
   } else {
-    argv = [input.piPath, ...piArgs];
+    argv = [program, ...piArgs];
   }
   return {
     params: {

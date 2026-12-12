@@ -331,3 +331,36 @@ test("harness accepts pi and claude and is a known field", () => {
   validateFrontmatter({ name: "x" }, "/x.md");
   assert.deepEqual(unknownFrontmatterFields({ name: "x", harness: "claude" }), []);
 });
+
+test("freehandPolicy accepts default, off and a list of the two switches, and names the field when wrong", () => {
+  for (const freehandPolicy of [
+    "default",
+    "off",
+    [],
+    ["allow-network"],
+    ["allow-writes", "allow-network"],
+  ])
+    validateFrontmatter(
+      { name: "x", harness: "freehand", freehandPolicy } as DefinitionFrontmatter,
+      "/x.md",
+    );
+  assert.deepEqual(unknownFrontmatterFields({ name: "x", freehandPolicy: "off" }), []);
+  for (const [value, message] of [
+    [
+      "on",
+      /field freehandPolicy: must be default, off, or a list of allow-network and allow-writes/,
+    ],
+    [true, /field freehandPolicy: must be default, off, or a list/],
+    [{ network: "allow" }, /field freehandPolicy: must be default, off, or a list/],
+    [["off"], /field freehandPolicy: unknown entry "off"/],
+    [["allow-shell"], /field freehandPolicy: unknown entry "allow-shell"/],
+  ] as const)
+    assert.throws(
+      () =>
+        validateFrontmatter(
+          { name: "x", freehandPolicy: value } as unknown as DefinitionFrontmatter,
+          "/x.md",
+        ),
+      message,
+    );
+});

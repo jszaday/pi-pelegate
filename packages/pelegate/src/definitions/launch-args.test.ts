@@ -269,3 +269,65 @@ test("harness claude passes the body inline as --append-system-prompt, even in r
     false,
   );
 });
+
+test("harness freehand contributes the model and the inline body; skills and extensions are rejected", () => {
+  const freehand = (frontmatter: Record<string, unknown>) =>
+    ({
+      name: "f",
+      path: "/f.md",
+      origin: "global",
+      frontmatter: { harness: "freehand", ...frontmatter },
+      body: "",
+    }) as AgentDefinition;
+  assert.deepEqual(
+    definitionLaunchArgs(freehand({ model: "qwen3-8b", thinking: "high", noTools: true }), {
+      bodyPrompt: "Be brief.",
+      bodyPromptPath: "/ignored",
+    }),
+    [
+      "--model",
+      "qwen3-8b",
+      "--append-system-prompt",
+      "Be brief.",
+      "--policy-network",
+      "deny",
+      "--policy-writes",
+      "confine",
+    ],
+  );
+  assert.throws(
+    () => definitionLaunchArgs(freehand({ skills: ["x"] }), {}),
+    /field skills: not supported with harness freehand/,
+  );
+  assert.throws(
+    () => definitionLaunchArgs(freehand({ extensions: ["x"] }), {}),
+    /field extensions: not supported with harness freehand/,
+  );
+});
+
+test("freehandPolicy reaches the argv: default is on, off and each switch opt out, other harnesses reject it", () => {
+  const def = (harness: string, freehandPolicy?: unknown) =>
+    ({
+      name: "f",
+      path: "/f.md",
+      origin: "global",
+      frontmatter: { harness, ...(freehandPolicy !== undefined ? { freehandPolicy } : {}) },
+      body: "",
+    }) as AgentDefinition;
+  const policy = (value?: unknown) => definitionLaunchArgs(def("freehand", value), {}).join(" ");
+  assert.equal(policy(), "--policy-network deny --policy-writes confine");
+  assert.equal(policy([]), "--policy-network deny --policy-writes confine");
+  assert.equal(policy("default"), "--policy-network deny --policy-writes confine");
+  assert.equal(policy("off"), "--policy-network allow --policy-writes allow");
+  assert.equal(policy(["allow-network"]), "--policy-network allow --policy-writes confine");
+  assert.equal(policy(["allow-writes"]), "--policy-network deny --policy-writes allow");
+  assert.equal(
+    policy(["allow-network", "allow-writes"]),
+    "--policy-network allow --policy-writes allow",
+  );
+  for (const harness of ["pi", "claude"])
+    assert.throws(
+      () => definitionLaunchArgs(def(harness, "off"), {}),
+      /field freehandPolicy: only applies to harness freehand\. Remove freehandPolicy/,
+    );
+});

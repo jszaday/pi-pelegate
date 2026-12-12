@@ -87,6 +87,12 @@ async function markdownFiles(root: string): Promise<string[]> {
 const skipped = (path: string, cause: string) =>
   `${cause}. ${path} was skipped; fix the file or remove it to silence this warning.`;
 
+/** A non-pi harness takes the definition body inline (no body file) and has no pi skills. */
+function inlineBody(definition: AgentDefinition): boolean {
+  const harness = definition.frontmatter.harness;
+  return harness === "claude" || harness === "freehand";
+}
+
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -270,8 +276,7 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
       throw new Error(
         `Thinking level ${JSON.stringify(request.thinking)} is not valid. Use one of off, minimal, low, medium, high, xhigh, max.`,
       );
-    const skillNames =
-      definition.frontmatter.harness === "claude" ? [] : (definition.frontmatter.skills ?? []);
+    const skillNames = inlineBody(definition) ? [] : (definition.frontmatter.skills ?? []);
     const skillRefs = skillNames.length ? await source.resolveSkills(skillNames, request.cwd) : [];
     const resolved = new Set(skillRefs.map((skill) => skill.name));
     const missingSkills = skillNames.filter((name) => !resolved.has(name));
@@ -287,7 +292,7 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
     const contextFiles =
       partial && options.loadContextFiles ? await options.loadContextFiles(request.cwd) : undefined;
 
-    const claude = definition.frontmatter.harness === "claude";
+    const claude = inlineBody(definition);
     let dir: string | undefined;
     const dispose = async () => {
       const target = dir;
