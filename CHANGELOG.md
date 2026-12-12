@@ -6,6 +6,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Added
 
+- `delegation.closeOnResultHoldMs` (default 5 minutes): close on result holds the terminal of a child that handed back with pi-bg tasks still running, until they end or the hold expires, instead of stopping the tasks it left running on purpose. Without pi-bg nothing is held. The "not final" warning says so (#59).
 - A parent now sees the pi-bg background tasks a child is running (count and first ids) in the status widget and `list_agents`.
 - `delegation.stopTasksGraceMs`: stopping or closing a live agent first sends its process SIGTERM, after confirming the pid is that agent's pi, and waits for it to exit, so pi-bg stops its tasks with their TERM grace instead of the terminal kill ending them after about a second. `stop_agent` reports each agent that had background tasks and how it ended.
 - `npm run smoke:pi-bg` (opt-in) and a non-required `Smoke (pi-bg)` workflow: a cross-repo smoke test of pelegate with pi-bg on a private herdr-core and a scripted model. Development tooling only.

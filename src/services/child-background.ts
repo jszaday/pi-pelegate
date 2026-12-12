@@ -74,7 +74,7 @@ export function runningTasksNotice(
   const total = notes.length + (record.runningTasksOmitted ?? 0);
   const header = `Warning: this result is not final. ${total} background task(s) were still running in the agent's process when it handed back (it was asked once to wait for or stop them):`;
   const footer =
-    "They may change the outcome. Check with inspect_agent or resume_agent (using the result ref) before relying on this result.";
+    "They may change the outcome. With close on result, the agent's terminal is held open until they end or delegation.closeOnResultHoldMs expires, then closed (closing stops the tasks; a turn the agent takes after handing back is still dropped, #55). Check with inspect_agent or resume_agent (using the result ref) before relying on this result.";
   let used = encoder.encode(`${header}\n${footer}`).length;
   const moreBytes = encoder.encode(`\n- ... and ${total} more`).length;
   const shown: RunningTaskNote[] = [];

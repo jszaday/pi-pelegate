@@ -109,6 +109,13 @@ export const delegationSection = section({
     description:
       "Time a settled child's terminal stays open after the owner consumed its result. A resume_agent call within it closes the terminal at once and continues the session in a fresh one (a settled agent refuses steer and reply). 0 closes at once.",
   }),
+  closeOnResultHoldMs: ms({
+    default: 300000,
+    minimum: 0,
+    maximum: 3600000,
+    description:
+      "Longest a finished child's terminal is held open when it handed back with pi-bg background tasks still running (the tasks would be stopped with the terminal). The close happens once the tasks end or this time has passed, whichever is first, then as closeOnResultDelayMs says. 0 closes without holding. Without pi-bg nothing is held.",
+  }),
   orphanTtlMs: ms({
     default: 86400000,
     minimum: 0,
