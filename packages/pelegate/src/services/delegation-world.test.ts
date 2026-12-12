@@ -68,7 +68,14 @@ export class FakeCatalog implements DefinitionCatalog {
   }
   async get(name: string): Promise<AgentDefinition | undefined> {
     const found = this.defs.get(name);
-    return found && found.frontmatter.enabled !== false ? found : undefined;
+    // Like the real catalog (`withDefaults`, not importable from services), `get` resolves the harness default,
+    // so a definition that names none reads as pi; a state written from it must still record none.
+    return found && found.frontmatter.enabled !== false
+      ? {
+          ...found,
+          frontmatter: { ...found.frontmatter, harness: found.frontmatter.harness ?? "pi" },
+        }
+      : undefined;
   }
   async plan(def: AgentDefinition, options: LaunchPlanOptions): Promise<LaunchPlan> {
     if (this.planError) throw this.planError;

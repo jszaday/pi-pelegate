@@ -956,7 +956,9 @@ export class Delegation implements DelegationService {
         piSessionId: sessionId,
         ...(target.mode === "resume" ? { piSessionFile: target.session!.path } : {}),
         definition: definition.name,
-        ...(definition.frontmatter.harness !== undefined
+        // Only a non-default harness: the real catalog resolves an absent harness to "pi", and a
+        // pi child's state must stay readable by a build that does not know the field.
+        ...(definition.frontmatter.harness !== undefined && definition.frontmatter.harness !== "pi"
           ? { harness: definition.frontmatter.harness }
           : {}),
         cwd: target.cwd,
