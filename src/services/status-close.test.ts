@@ -37,16 +37,7 @@ function closer(w: ServiceWorld): Closer {
         await w.hc.kill(term.address);
         await w.hc.rm(term.address);
       }
-      return {
-        ok: true,
-        value: {
-          label,
-          stopped: [label],
-          removed: [],
-          tasks: [],
-          warnings: [],
-        },
-      };
+      return { ok: true, value: { label, stopped: [label], removed: [], tasks: [], warnings: [] } };
     },
   };
 }
@@ -83,11 +74,7 @@ async function started(tracker: StatusTrackerService): Promise<void> {
 /** A child that settled with `outcome` and whose result the owner has consumed (or not). */
 async function finished(
   w: ServiceWorld,
-  options: {
-    label?: string;
-    outcome?: ResultRecord["outcome"];
-    consumed?: boolean;
-  } = {},
+  options: { label?: string; outcome?: ResultRecord["outcome"]; consumed?: boolean } = {},
 ) {
   const label = options.label ?? "worker";
   const a = await launchAgent(w, { label, lifecycle: "settled" });
@@ -108,11 +95,7 @@ async function finished(
     completedAt: w.clock.now(),
   });
   const state = w.store.readState(a.mailbox)!;
-  const next = {
-    ...state,
-    completedRequestId: a.requestId!,
-    updatedAt: w.clock.now(),
-  };
+  const next = { ...state, completedRequestId: a.requestId!, updatedAt: w.clock.now() };
   delete next.activeRequestId;
   w.store.writeState(a.mailbox, next);
   if (options.consumed !== false) w.store.markProcessed(a.mailbox, "owner", id);
@@ -175,9 +158,7 @@ test("close on result: every outcome closes once the owner consumed the result",
 
 // A resume inside the delay goes through Delegation.resume: delegation-resume.test.ts.
 test("close on result waits closeOnResultDelayMs, then closes", async (t) => {
-  const { w, tracker, close } = setup(t, {
-    delegation: { closeOnResultDelayMs: 5000 },
-  });
+  const { w, tracker, close } = setup(t, { delegation: { closeOnResultDelayMs: 5000 } });
   await finished(w);
   await started(tracker);
   await w.clock.advanceAsync(4000);
@@ -202,9 +183,7 @@ test("close on result: an unsettled child, a pending ask or a running one is nev
 });
 
 test("close on result: closeOnResult false keeps the terminal", async (t) => {
-  const { w, tracker, close } = setup(t, {
-    delegation: { closeOnResult: false },
-  });
+  const { w, tracker, close } = setup(t, { delegation: { closeOnResult: false } });
   const a = await finished(w);
   await started(tracker);
   await w.clock.advanceAsync(60000);
@@ -214,9 +193,7 @@ test("close on result: closeOnResult false keeps the terminal", async (t) => {
 });
 
 test("close on result: after an owner restart a finished child still live is closed", async (t) => {
-  const { w, tracker, close, make } = setup(t, {
-    delegation: { closeOnResultDelayMs: 5000 },
-  });
+  const { w, tracker, close, make } = setup(t, { delegation: { closeOnResultDelayMs: 5000 } });
   await finished(w);
   await started(tracker);
   await tracker.stop(); // the owner goes away inside the delay
@@ -242,11 +219,7 @@ test("negative control: with its child settled the same idle parent is unknown",
   const { w, tracker } = setup(t);
   const a = await launchAgent(w, { label: "relay" });
   w.hc.setStatus(a.term!.address, { state: "idle" });
-  await launchAgent(w, {
-    label: "poet",
-    ownerSessionId: "child-relay",
-    lifecycle: "settled",
-  });
+  await launchAgent(w, { label: "poet", ownerSessionId: "child-relay", lifecycle: "settled" });
   await started(tracker);
   assert.equal(tracker.snapshot().agents.find((r) => r.label === "relay")?.state, "unknown");
 });
@@ -273,23 +246,12 @@ test("a fenced agent's tracker holds its notices and delivers them once the fenc
   // This process is itself a child whose owner is stopping it.
   const self = w.store.locate(w.identity.scopeId, "self");
   const selfRun = w.ids.uuid();
-  const own = await launchAgent(w, {
-    label: "self",
-    ownerSessionId: "grand-owner",
-  });
-  const fenced = {
-    ...w.store.readState(self)!,
-    runId: selfRun,
-    stoppingAt: w.clock.now(),
-  };
+  const own = await launchAgent(w, { label: "self", ownerSessionId: "grand-owner" });
+  const fenced = { ...w.store.readState(self)!, runId: selfRun, stoppingAt: w.clock.now() };
   w.store.writeState(self, fenced);
   w.hc.exit(own.term!.address);
   w.identity = childIdentity(
-    {
-      sessionId: w.identity.sessionId,
-      scopeId: w.identity.scopeId,
-      agentDir: w.identity.agentDir,
-    },
+    { sessionId: w.identity.sessionId, scopeId: w.identity.scopeId, agentDir: w.identity.agentDir },
     { mailbox: self, runId: selfRun, label: "self" },
   );
   w.deps.identity = w.identity;
@@ -361,10 +323,7 @@ function stubBg(reply: unknown): PiEventEmitter {
   };
 }
 
-const RUNNING = {
-  v: 1,
-  running: [{ id: "bg1", command: "sleep 25", state: "background" }],
-};
+const RUNNING = { v: 1, running: [{ id: "bg1", command: "sleep 25", state: "background" }] };
 
 /** What the child's pulse writes: the summary pi-bg's answer yields, or none. */
 function publish(
@@ -381,9 +340,7 @@ function publish(
 }
 
 test("close on result is held while the child's pi-bg task runs, then happens after it ends", async (t) => {
-  const { w, tracker, close } = setup(t, {
-    delegation: { closeOnResultHoldMs: 60000 },
-  });
+  const { w, tracker, close } = setup(t, { delegation: { closeOnResultHoldMs: 60000 } });
   const a = await finished(w);
   publish(w, a.mailbox, RUNNING);
   await started(tracker);
@@ -398,9 +355,7 @@ test("close on result is held while the child's pi-bg task runs, then happens af
 });
 
 test("close on result: the hold expires and the terminal closes", async (t) => {
-  const { w, tracker, close } = setup(t, {
-    delegation: { closeOnResultHoldMs: 60000 },
-  });
+  const { w, tracker, close } = setup(t, { delegation: { closeOnResultHoldMs: 60000 } });
   const a = await finished(w);
   publish(w, a.mailbox, RUNNING);
   await started(tracker);
@@ -411,10 +366,37 @@ test("close on result: the hold expires and the terminal closes", async (t) => {
   assert.equal(close.calls.length, 1, "closed at expiry with the task still running");
 });
 
-test("close on result: no pi-bg reply or an unknown contract version closes at once", async (t) => {
-  const { w, tracker, close } = setup(t, {
-    delegation: { closeOnResultHoldMs: 60000 },
+test("close on result: summary changes mid-hold do not restart the hold", async (t) => {
+  const { w, tracker, close } = setup(t, { delegation: { closeOnResultHoldMs: 60000 } });
+  const a = await finished(w);
+  publish(w, a.mailbox, RUNNING);
+  await started(tracker);
+  await w.clock.advanceAsync(40000);
+  // Another task starts: the summary (and the state's updatedAt) changes.
+  publish(w, a.mailbox, {
+    v: 1,
+    running: [...RUNNING.running, { id: "bg2", command: "sleep 99", state: "background" }],
   });
+  await tracker.refresh();
+  assert.deepEqual(close.calls, [], "still held at 40 s");
+  await w.clock.advanceAsync(20000);
+  await settle();
+  assert.equal(close.calls.length, 1, "closed at the original 60 s deadline");
+});
+
+test("close on result: a dead terminal is not held", async (t) => {
+  const { w, tracker, close } = setup(t, { delegation: { closeOnResultHoldMs: 60000 } });
+  const a = await finished(w);
+  publish(w, a.mailbox, RUNNING);
+  w.hc.exit(a.term!.address);
+  await started(tracker);
+  await w.clock.advanceAsync(0);
+  await settle();
+  assert.equal(close.calls.length, 1, "closed at once although the summary lists a task");
+});
+
+test("close on result: no pi-bg reply or an unknown contract version closes at once", async (t) => {
+  const { w, tracker, close } = setup(t, { delegation: { closeOnResultHoldMs: 60000 } });
   const none = await finished(w, { label: "nobg" });
   const unknown = await finished(w, { label: "v2" });
   publish(w, none.mailbox, undefined);
@@ -426,9 +408,7 @@ test("close on result: no pi-bg reply or an unknown contract version closes at o
 });
 
 test("close on result: closeOnResultHoldMs 0 does not hold", async (t) => {
-  const { w, tracker, close } = setup(t, {
-    delegation: { closeOnResultHoldMs: 0 },
-  });
+  const { w, tracker, close } = setup(t, { delegation: { closeOnResultHoldMs: 0 } });
   const a = await finished(w);
   publish(w, a.mailbox, RUNNING);
   await started(tracker);

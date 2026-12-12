@@ -167,7 +167,7 @@ export class StatusTrackerService implements StatusTracker {
   /** Close on result: pending timers by run id, and the finished states already tried. */
   readonly #closeTimers = new Map<string, { cancel(): void }>();
   readonly #closeTried = new Set<string>();
-  /** When a finished state (`runId:finishedAt`) was first seen holding tasks: the hold's start. */
+  /** When a finished run was first seen holding tasks (by run id, so a summary change keeps it). */
   readonly #holdSince = new Map<string, number>();
   readonly #heldRuns = new Set<string>();
   readonly #holdTimers = new Map<string, { cancel(): void }>();
@@ -433,31 +433,20 @@ export class StatusTrackerService implements StatusTracker {
     const relevant = this.#descRuns.has(term.labels[LABEL_RUN] ?? "");
     switch (event.type) {
       case "status":
-        this.#scopeTerms.set(term.address, {
-          ...term,
-          status: event.data.status,
-          status_ms: now,
-        });
+        this.#scopeTerms.set(term.address, { ...term, status: event.data.status, status_ms: now });
         break;
       case "turn":
         this.#scopeTerms.set(term.address, { ...term, turn: event.data.turn });
         break;
       case "finished":
-        this.#scopeTerms.set(term.address, {
-          ...term,
-          state: "finished",
-          finished_ms: now,
-        });
+        this.#scopeTerms.set(term.address, { ...term, state: "finished", finished_ms: now });
         break;
       case "removed":
         this.#scopeTerms.delete(term.address);
         break;
       case "labels":
         if (event.data.labels !== undefined)
-          this.#scopeTerms.set(term.address, {
-            ...term,
-            labels: event.data.labels,
-          });
+          this.#scopeTerms.set(term.address, { ...term, labels: event.data.labels });
         break;
       default:
         if (relevant) void this.#guarded(() => this.#fetch(event.terminal));
@@ -899,14 +888,18 @@ export class StatusTrackerService implements StatusTracker {
     const wanted = new Map<string, AgentStatus>();
     const heldRuns = this.#heldRuns;
     heldRuns.clear();
+    const finishedRuns = new Set<string>();
     if (settings.delegation.closeOnResult) {
       for (const { status } of this.#agents.values()) {
         if (!closableOnSettle(status)) continue;
+        finishedRuns.add(status.runId);
         if (this.#closeTried.has(`${status.runId}:${status.finishedAt}`)) continue;
         if (this.#holdsForTasks(status, guard)) continue;
         wanted.set(status.runId, status);
       }
     }
+    for (const run of this.#holdSince.keys())
+      if (!finishedRuns.has(run)) this.#holdSince.delete(run);
     for (const [run, timer] of this.#holdTimers) {
       if (heldRuns.has(run)) continue;
       timer.cancel();
@@ -930,18 +923,19 @@ export class StatusTrackerService implements StatusTracker {
   }
 
   /**
-   * The child handed back with pi-bg tasks still running (its last state summary says so): the
-   * terminal stays open until they end or `closeOnResultHoldMs` has passed since this was first
-   * seen, so tasks it left running on purpose are not stopped with it. No summary (pi-bg absent,
-   * no reply, unknown contract version) or a hold of 0 never holds. Expiry re-runs the scheduler.
+   * The child handed back with pi-bg tasks still running (its last state summary says so) and its
+   * terminal is live: the terminal stays open until they end or `closeOnResultHoldMs` has passed
+   * since this was first seen (per run, so summary changes do not restart it). No summary (pi-bg
+   * absent, no reply, unknown contract version), a dead terminal or a hold of 0 never holds.
+   * Expiry re-runs the scheduler.
    */
   #holdsForTasks(status: AgentStatus, guard: LifecycleGuard): boolean {
     const holdMs = this.#d.settings.delegation.closeOnResultHoldMs;
-    if (holdMs <= 0 || (status.backgroundTasks?.count ?? 0) === 0) return false;
-    const key = `${status.runId}:${status.finishedAt}`;
+    if (holdMs <= 0 || status.liveness !== "live" || (status.backgroundTasks?.count ?? 0) === 0)
+      return false;
     const now = this.#d.clock.now();
-    const since = this.#holdSince.get(key) ?? now;
-    this.#holdSince.set(key, since);
+    const since = this.#holdSince.get(status.runId) ?? now;
+    this.#holdSince.set(status.runId, since);
     const remaining = since + holdMs - now;
     if (remaining <= 0) return false;
     this.#heldRuns.add(status.runId);
@@ -1025,9 +1019,7 @@ export class StatusTrackerService implements StatusTracker {
         "error",
       );
     } catch (error) {
-      this.#d.logger.warn("alert about a core change failed", {
-        error: describe(error),
-      });
+      this.#d.logger.warn("alert about a core change failed", { error: describe(error) });
     }
   }
 
@@ -1037,9 +1029,7 @@ export class StatusTrackerService implements StatusTracker {
       try {
         listener();
       } catch (error) {
-        this.#d.logger.warn("a status listener threw", {
-          error: describe(error),
-        });
+        this.#d.logger.warn("a status listener threw", { error: describe(error) });
       }
     }
   }
@@ -1342,11 +1332,7 @@ export class StatusTrackerService implements StatusTracker {
     const turns = (term?.turn ?? 0) - (this.#turnBaseline.get(requestId) ?? term?.turn ?? 0);
     const wallClock = view.requestCreatedAt === undefined ? 0 : now - view.requestCreatedAt;
     const checks = [
-      {
-        ceiling: "turns" as const,
-        actual: turns,
-        limit: delegation.maxTurnsPerAssignment,
-      },
+      { ceiling: "turns" as const, actual: turns, limit: delegation.maxTurnsPerAssignment },
       {
         ceiling: "wallClock" as const,
         actual: wallClock,
