@@ -7,8 +7,8 @@ export interface DefinitionFrontmatter {
   description?: string;
   enabled?: boolean;
   model?: string;
-  /** Which program runs the child: pi (default) or Claude Code. */
-  harness?: "pi" | "claude";
+  /** Which program runs the child: pi (default), Claude Code or FreeHand. */
+  harness?: "pi" | "claude" | "freehand";
   thinking?: string | false;
   tools?: string[];
   excludeTools?: string[];

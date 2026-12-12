@@ -1,0 +1,344 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import {
+  OWNER_SESSION_ID,
+  SCOPE_ID,
+  TEST_VERSION,
+  serviceWorld,
+} from "../../test/support/service-harness.ts";
+import type { FreehandEvent, FreehandRunOutcome } from "../adapters/freehand-events.ts";
+import type { FreehandLauncher, FreehandSpawn } from "../adapters/freehand-process.ts";
+import { programStatusSequence } from "../adapters/freehand-status.ts";
+import { KINDS } from "../kinds/registry.ts";
+import type { Env } from "../ports/runtime.ts";
+import { serializeSettings } from "../settings/resolve.ts";
+import { agentLabels } from "../services/shared/hc-labels.ts";
+import { FileMailboxStore } from "../store/mailbox.ts";
+import {
+  openFreehandChild,
+  parseFreehandChildArgs,
+  watchFreehandSignals,
+} from "./freehand-main.ts";
+
+const RUN = "11111111-1111-4111-8111-111111111111";
+const LABEL = "worker";
+const SESSION = "22222222-2222-4222-8222-222222222222";
+
+async function fixture(t: TestContext) {
+  const w = serviceWorld();
+  const agentDir = mkdtempSync(join(tmpdir(), "pelegate-fh-child-"));
+  const template = mkdtempSync(join(tmpdir(), "pelegate-fh-template-"));
+  writeFileSync(join(template, "config.json"), '{"provider":"openai-chat"}');
+  t.after(() => {
+    w.cleanup();
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(template, { recursive: true, force: true });
+  });
+  const store = new FileMailboxStore({
+    mailboxRoot: join(agentDir, "pelegate", "mailboxes"),
+    peersRoot: join(agentDir, "pelegate", "peers"),
+    locksDir: join(agentDir, "pelegate", "locks"),
+    kinds: KINDS,
+    settings: () => w.settings,
+    clock: w.clock,
+  });
+  const mailbox = store.locate(SCOPE_ID, LABEL);
+  const term = await w.hc.run({
+    argv: ["pelegate", "freehand-child"],
+    cwd: "/work",
+    env: {},
+    labels: agentLabels({
+      runId: RUN,
+      ownerSessionId: OWNER_SESSION_ID,
+      scopeId: SCOPE_ID,
+      label: LABEL,
+    }),
+    outlive_parent: true,
+    no_notify: true,
+  });
+  const release = store.claim(mailbox);
+  store.writeBootstrap(mailbox, {
+    version: 1,
+    pelegateVersion: TEST_VERSION,
+    runId: RUN,
+    ownerSessionId: OWNER_SESSION_ID,
+    scopeId: SCOPE_ID,
+    label: LABEL,
+    depth: 1,
+    definition: "scout",
+    allowedDefinitions: ["scout"],
+    childSessionId: SESSION,
+    settings: serializeSettings(w.settings),
+  });
+  store.writeState(mailbox, {
+    version: 1,
+    runId: RUN,
+    ownerSessionId: OWNER_SESSION_ID,
+    scopeId: SCOPE_ID,
+    label: LABEL,
+    coreId: "core-1",
+    piSessionId: SESSION,
+    definition: "scout",
+    cwd: "/work",
+    depth: 1,
+    lifecycle: "starting",
+    updatedAt: w.clock.now(),
+  });
+  release();
+  let n = 0;
+  const base = () => ({
+    version: 1 as const,
+    id: w.ids.uuid(),
+    runId: RUN,
+    ownerSessionId: OWNER_SESSION_ID,
+    scopeId: SCOPE_ID,
+    label: LABEL,
+    createdAt: w.clock.now() + n++,
+  });
+  const request = { ...base(), kind: "request" as const, text: "run echo pong" };
+  store.append(mailbox, "request", request);
+  const env: Env = {
+    PELEGATE_CHILD: "1",
+    PELEGATE_MAILBOX: mailbox,
+    PELEGATE_RUN_ID: RUN,
+    PELEGATE_OWNER_SESSION_ID: OWNER_SESSION_ID,
+    PELEGATE_SCOPE: SCOPE_ID,
+    PELEGATE_LABEL: LABEL,
+    PELEGATE_DEPTH: "1",
+    PELEGATE_DEFINITION: "scout",
+    PELEGATE_ALLOWED_DEFINITIONS: "scout",
+    HC_TERMINAL_ID: term.address,
+    PATH: "/usr/bin",
+    FREEHAND_HOME: template,
+  };
+  // A scripted FreeHand: each launch waits for the test to finish it.
+  const launches: {
+    spawn: FreehandSpawn;
+    interrupts: number;
+    finish(outcome: Partial<FreehandRunOutcome>, events?: FreehandEvent[]): Promise<void>;
+  }[] = [];
+  const launcher: FreehandLauncher = (spawn) => {
+    let resolve!: (o: FreehandRunOutcome) => void;
+    const done = new Promise<FreehandRunOutcome>((r) => (resolve = r));
+    const entry = {
+      spawn,
+      interrupts: 0,
+      async finish(outcome: Partial<FreehandRunOutcome>, events: FreehandEvent[] = []) {
+        for (const e of events) spawn.onEvent(e);
+        resolve({
+          code: 0,
+          signal: null,
+          stderrTail: "",
+          malformedLines: 0,
+          toolStarts: 0,
+          ...outcome,
+        });
+        await new Promise((r) => setImmediate(r));
+      },
+    };
+    launches.push(entry);
+    return {
+      pid: 1234,
+      interrupt() {
+        entry.interrupts++;
+        return true;
+      },
+      done,
+    };
+  };
+  const status: string[] = [];
+  const open = () => {
+    const child = openFreehandChild({
+      env,
+      agentDir,
+      dataRoot: join(agentDir, "pelegate"),
+      cwd: "/work",
+      clock: w.clock,
+      ids: w.ids,
+      logger: w.logger,
+      pelegateVersion: TEST_VERSION,
+      settings: w.settings,
+      hc: w.hc,
+      args: { freehand: "/opt/freehand", sessionId: SESSION, extraArgs: ["--model", "qwen3-8b"] },
+      terminalId: term.address,
+      launcher,
+      writeStatus: (s) => status.push(s),
+      realCwd: () => "/work",
+    });
+    t.after(() => child.close());
+    return child;
+  };
+  return { w, store, mailbox, request, base, open, launches, status, agentDir };
+}
+
+const done = (summary: string): Extract<FreehandEvent, { type: "result" }> => ({
+  type: "result",
+  status: "done",
+  summary,
+  model: "qwen3-8b",
+});
+
+test("parseFreehandChildArgs accepts the launch's argv and names every problem otherwise", () => {
+  const ok = parseFreehandChildArgs([
+    "--freehand",
+    "/opt/freehand",
+    "--session-id",
+    "s",
+    "--model",
+    "qwen3-8b",
+    "--append-system-prompt",
+    "Be brief.",
+  ]);
+  assert.deepEqual(ok, {
+    ok: true,
+    value: {
+      freehand: "/opt/freehand",
+      sessionId: "s",
+      extraArgs: ["--model", "qwen3-8b"],
+      instructions: "Be brief.",
+    },
+  });
+  const bad = parseFreehandChildArgs(["--freehand", "freehand", "--bogus"]);
+  assert.equal(bad.ok, false);
+  if (!bad.ok) {
+    assert.match(bad.message, /absolute path/);
+    assert.match(bad.message, /--session-id is missing/);
+    assert.match(bad.message, /unknown argument "--bogus"/);
+  }
+});
+
+test("a request reaches FreeHand and its reply returns as a completed result", async (t) => {
+  const f = await fixture(t);
+  const child = f.open();
+  assert.equal((await child.started)?.status, "ready");
+  assert.equal(f.launches.length, 1, "the request started a FreeHand run");
+  const run = f.launches[0]!;
+  assert.match(run.spawn.stdin, /run echo pong/);
+  assert.match(run.spawn.stdin, /delegated agent/, "the first prompt carries the preamble");
+  assert.equal(run.spawn.command, "/opt/freehand");
+  assert.deepEqual(run.spawn.args, ["--model", "qwen3-8b", "-p", "-", "--json"]);
+  // FreeHand's environment: isolated home in the mailbox, config copied, no pelegate or hc variables.
+  const home = run.spawn.env.FREEHAND_HOME!;
+  assert.equal(home, join(f.mailbox, "freehand-home"));
+  assert.equal(readFileSync(join(home, "config.json"), "utf8"), '{"provider":"openai-chat"}');
+  assert.ok(!Object.keys(run.spawn.env).some((k) => /^(PELEGATE_|HC_)/.test(k)));
+  assert.equal(run.spawn.env.PATH, "/usr/bin");
+  await run.finish({ result: done("pong") }, [
+    { type: "session", id: "fh-1", schema: 1 },
+    done("pong"),
+  ]);
+  await f.w.clock.advanceAsync(300);
+  await child.runtime.whenIdle();
+  const result = f.store.list(f.mailbox, ["result"])[0]!.record;
+  assert.equal(result.kind === "result" && result.outcome, "completed");
+  assert.equal(result.kind === "result" && result.text, "pong");
+  assert.equal(f.store.readState(f.mailbox)!.lifecycle, "settled");
+  assert.equal(f.store.readState(f.mailbox)!.model, "qwen3-8b");
+  // the second `working` is the post-start refresh while the first request runs
+  assert.deepEqual(f.status, [
+    programStatusSequence("working"),
+    programStatusSequence("working"),
+    programStatusSequence("idle"),
+  ]);
+  assert.equal(programStatusSequence("working"), "\u001b]7501;state=working:app=freehand\u001b\\");
+});
+
+test("a failed FreeHand run becomes a failed result carrying the cause", async (t) => {
+  const f = await fixture(t);
+  const child = f.open();
+  await child.started;
+  await f.launches[0]!.finish({ code: 2, stderrTail: "no credentials" });
+  await f.w.clock.advanceAsync(300);
+  await child.runtime.whenIdle();
+  const result = f.store.list(f.mailbox, ["result"])[0]!.record;
+  assert.equal(result.kind === "result" && result.outcome, "failed");
+  assert.match(result.kind === "result" ? (result.error?.message ?? "") : "", /no credentials/);
+});
+
+test("an interrupt record aborts the run with one SIGINT, then its text continues the assignment", async (t) => {
+  const f = await fixture(t);
+  const child = f.open();
+  await child.started;
+  f.store.append(f.mailbox, "interrupt", {
+    ...f.base(),
+    kind: "interrupt",
+    requestId: f.request.id,
+    text: "do this instead",
+  });
+  child.runtime.poll();
+  assert.equal(f.launches[0]!.interrupts, 1);
+  await f.launches[0]!.finish({ code: 130 }, [{ type: "session", id: "fh-1", schema: 1 }]);
+  await f.w.clock.advanceAsync(300);
+  await child.runtime.whenIdle();
+  assert.equal(f.launches.length, 2, "the continuation is a new run");
+  assert.deepEqual(f.launches[1]!.spawn.args.slice(0, 2), ["--resume", "fh-1"]);
+  assert.match(f.launches[1]!.spawn.stdin, /do this instead/);
+  assert.equal(f.store.list(f.mailbox, ["result"]).length, 0, "not over yet");
+  await f.launches[1]!.finish({ result: done("redirected") }, [done("redirected")]);
+  await f.w.clock.advanceAsync(300);
+  await child.runtime.whenIdle();
+  const result = f.store.list(f.mailbox, ["result"])[0]!.record;
+  assert.equal(result.kind === "result" && result.text, "redirected");
+});
+
+test("a steer mid-run is delivered on the next run and the result comes after it", async (t) => {
+  const f = await fixture(t);
+  const child = f.open();
+  await child.started;
+  f.store.append(f.mailbox, "steer", {
+    ...f.base(),
+    kind: "steer",
+    requestId: f.request.id,
+    text: "also print the date",
+  });
+  child.runtime.poll();
+  assert.equal(f.launches.length, 1, "not injected into the running turn");
+  await f.launches[0]!.finish({ result: done("first") }, [
+    { type: "session", id: "fh-1", schema: 1 },
+    done("first"),
+  ]);
+  assert.equal(f.launches.length, 2);
+  assert.match(f.launches[1]!.spawn.stdin, /also print the date/);
+  assert.equal(f.store.list(f.mailbox, ["result"]).length, 0);
+  await f.launches[1]!.finish({ result: done("second") }, [done("second")]);
+  await f.w.clock.advanceAsync(300);
+  await child.runtime.whenIdle();
+  const result = f.store.list(f.mailbox, ["result"])[0]!.record;
+  assert.equal(result.kind === "result" && result.text, "second");
+});
+
+test("closing the driver interrupts the running turn once and removes nothing it did not make", async (t) => {
+  const f = await fixture(t);
+  const child = f.open();
+  await child.started;
+  await child.close();
+  assert.equal(f.launches[0]!.interrupts, 1);
+  assert.ok(existsSync(f.mailbox));
+});
+
+test("SIGINT interrupts the turn without ending the driver; SIGTERM and SIGHUP close it once", async () => {
+  const handlers = new Map<string, () => void>();
+  const log: string[] = [];
+  let interrupts = 0;
+  let closes = 0;
+  let exits: number[] = [];
+  watchFreehandSignals({
+    signals: { on: (event, listener) => void handlers.set(event, listener) },
+    interrupt: () => void interrupts++,
+    close: async () => void closes++,
+    log: (text) => log.push(text),
+    exit: (code) => void exits.push(code),
+  });
+  handlers.get("SIGINT")!();
+  handlers.get("SIGINT")!();
+  assert.equal(interrupts, 2);
+  assert.equal(closes, 0);
+  handlers.get("SIGHUP")!();
+  handlers.get("SIGTERM")!();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(closes, 1);
+  assert.deepEqual(exits, [0]);
+});

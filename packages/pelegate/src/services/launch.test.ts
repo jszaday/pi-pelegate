@@ -436,3 +436,70 @@ test("a harness-less input is the pi launch (explicit pi equals absent)", () => 
   const explicit = buildLaunch(input({ harness: "pi" }, { cleanEnv: false })).params.argv;
   assert.deepEqual(explicit, absent);
 });
+
+// ---- the FreeHand variant (experimental driver launch) -----------------------------------------
+
+const freehandInput = (patch: Partial<LaunchInput> = {}, launch: Record<string, unknown> = {}) =>
+  input(
+    {
+      piPath: "/opt/fh/bin/freehand",
+      harness: "freehand",
+      claudeRuntime: claudePaths,
+      ...patch,
+    },
+    launch,
+  );
+
+test("a freehand launch runs the driver under node, with freehand's path as an argument", () => {
+  const { params } = buildLaunch(
+    freehandInput(
+      {
+        definitionArgs: ["--model", "qwen3-8b", "--append-system-prompt", "Be brief."],
+        ownerModel: "ignored/model",
+      },
+      { cleanEnv: false, extraArgs: ["--verbose"] },
+    ),
+  );
+  assert.deepEqual(params.argv, [
+    claudePaths.nodePath,
+    claudePaths.mainPath,
+    "freehand-child",
+    "--freehand",
+    "/opt/fh/bin/freehand",
+    "--session-id",
+    "child-session",
+    "--model",
+    "qwen3-8b",
+    "--append-system-prompt",
+    "Be brief.",
+  ]);
+  assert.ok(!params.argv.includes("--verbose"), "pi's extraArgs are not forwarded");
+  assert.ok(!params.argv.includes("ignored/model"), "the owner's pi model id means nothing here");
+});
+
+test("a freehand launch is wrapped in the env -S wrapper around node, and keeps FREEHAND_* names", () => {
+  const { params } = buildLaunch(
+    freehandInput(
+      { ownerEnv: { PATH: "/usr/bin", FREEHAND_HOME: "/fh", OTHER: "x" } },
+      { envPassthrough: ["LANG"] },
+    ),
+  );
+  assert.equal(params.argv[0], ENV_PROGRAM);
+  assert.equal(params.argv[3], claudePaths.nodePath);
+  assert.equal(params.env.FREEHAND_HOME, "/fh");
+  assert.equal(params.env.PATH, "/usr/bin");
+  assert.equal(params.env.OTHER, undefined);
+  assert.equal(params.env.PI_SUBAGENT_CHILD, undefined);
+  assert.equal(params.env.PELEGATE_CHILD, "1");
+});
+
+test("a freehand launch refuses resume and a missing runtime, naming the cause", () => {
+  assert.throws(
+    () => buildLaunch(freehandInput({ session: { mode: "resume", file: "/s.jsonl" } })),
+    /launches fresh/,
+  );
+  assert.throws(
+    () => buildLaunch(freehandInput({ claudeRuntime: undefined as never })),
+    /launches fresh/,
+  );
+});

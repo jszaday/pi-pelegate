@@ -10,6 +10,11 @@ export const launchSection = section({
     description:
       "Executable used to start child Claude Code sessions (definitions with `harness: claude`). Never project-overridable.",
   }),
+  freehandCommand: str({
+    default: "freehand",
+    description:
+      "Executable used to run FreeHand turns for children (definitions with `harness: freehand`). Never project-overridable.",
+  }),
   extraArgs: strList({
     default: [],
     description: "Extra pi CLI flags appended to every child launch. Never project-overridable.",

@@ -269,3 +269,29 @@ test("harness claude passes the body inline as --append-system-prompt, even in r
     false,
   );
 });
+
+test("harness freehand contributes the model and the inline body; skills and extensions are rejected", () => {
+  const freehand = (frontmatter: Record<string, unknown>) =>
+    ({
+      name: "f",
+      path: "/f.md",
+      origin: "global",
+      frontmatter: { harness: "freehand", ...frontmatter },
+      body: "",
+    }) as AgentDefinition;
+  assert.deepEqual(
+    definitionLaunchArgs(freehand({ model: "qwen3-8b", thinking: "high", noTools: true }), {
+      bodyPrompt: "Be brief.",
+      bodyPromptPath: "/ignored",
+    }),
+    ["--model", "qwen3-8b", "--append-system-prompt", "Be brief."],
+  );
+  assert.throws(
+    () => definitionLaunchArgs(freehand({ skills: ["x"] }), {}),
+    /field skills: not supported with harness freehand/,
+  );
+  assert.throws(
+    () => definitionLaunchArgs(freehand({ extensions: ["x"] }), {}),
+    /field extensions: not supported with harness freehand/,
+  );
+});

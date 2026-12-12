@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { createHcClient } from "../backend/hc-client.ts";
 import { claudeMcpConfig } from "../core/claude-launch.ts";
+import { spawnFreehand } from "../adapters/freehand-process.ts";
 import { resolveHcEndpoint } from "../backend/hc-endpoint.ts";
 import { hasChildContract, readProcessEnv, resolveDataRoot } from "../adapters/env-reader.ts";
 import { openOwnerWakeQueue, ownerWakeKey } from "../adapters/claude-owner-notifier.ts";
@@ -32,6 +33,11 @@ import { FileMailboxStore } from "../store/mailbox.ts";
 import { FilePeerInboxCollector } from "../store/peer-gc.ts";
 import { parseArgs, type Command } from "./args.ts";
 import { childRewake, childStop, openChildMcp, watchChildShutdown } from "./child-main.ts";
+import {
+  openFreehandChild,
+  parseFreehandChildArgs,
+  watchFreehandSignals,
+} from "./freehand-main.ts";
 import { resolveAgentDir, resolveHookSession, resolveName } from "./config.ts";
 import {
   collectText,
@@ -50,6 +56,7 @@ import { FirstNoticeNotifier, withoutRefusalAlerts, withoutRefusalLogs } from ".
 import { EXIT_USAGE, runCommand } from "./run.ts";
 
 const SETTINGS_INDENT = "  ";
+const KEEPALIVE_MS = 3_600_000; // pelegate-protocol: a held timer keeps the FreeHand driver alive between turns
 const STDIN_CAP_MS = 2000; // pelegate-protocol: a hook's stdin is written at once; a silent one is ignored
 
 /**
@@ -93,6 +100,8 @@ async function main(): Promise<number> {
       () => run(argv),
       (t) => console.error(t),
     );
+  // The internal FreeHand driver (docs/cli.md); not a user command, so it is not in commands.ts.
+  if (argv[0] === "freehand-child") return runFreehandChild(argv.slice(1));
   return run(argv);
 }
 
@@ -340,6 +349,92 @@ async function run(
   } finally {
     await hc.close();
   }
+}
+
+/**
+ * The driver of a delegated FreeHand child: runs in the child's hc terminal, hosts the child runtime
+ * and starts `freehand -p --json` per turn. Returns only when its runtime failed to start; a normal
+ * end is a signal (hc closing the terminal) handled by `watchFreehandSignals`.
+ */
+async function runFreehandChild(argv: string[]): Promise<number> {
+  const args = parseFreehandChildArgs(argv);
+  if (!args.ok) {
+    console.error(args.message);
+    return EXIT_USAGE;
+  }
+  const env = readProcessEnv();
+  const clock = createNodeClock();
+  const cwd = process.cwd();
+  const agentDir = resolveAgentDir(env, homedir());
+  const dataRoot = resolveDataRoot(env, agentDir, { home: homedir(), cwd });
+  const debug = env.PELEGATE_CLI_DEBUG !== undefined && env.PELEGATE_CLI_DEBUG !== "";
+  const line = (level: string, message: string, fields?: LogFields) =>
+    console.error(`${level}: ${message}${fields ? ` ${JSON.stringify(fields)}` : ""}`);
+  const logger: Logger = {
+    debug: (m, f) => debug && line("debug", m, f),
+    info: (m, f) => debug && line("info", m, f),
+    warn: (m, f) => line("warn", m, f),
+    error: (m, f) => line("error", m, f),
+  };
+  const { settings, issues } = loadSettings(
+    fileReaders({ ...piSettingsPaths(agentDir, cwd), isProjectTrusted: () => false }),
+  );
+  for (const issue of issues)
+    if (issue.layer !== "project")
+      logger.warn(`settings ${issue.key} (${issue.layer}): ${issue.message}`);
+  const endpoint = resolveHcEndpoint(
+    { env, socketPathSetting: settings.hc.socketPath, uid: process.getuid?.() ?? 0 },
+    nodeEndpointFs,
+  );
+  const hc = createHcClient({ endpoint, env, clock, settings: settings.hc, logger });
+  let child: ReturnType<typeof openFreehandChild>;
+  try {
+    child = openFreehandChild({
+      env,
+      agentDir,
+      dataRoot,
+      cwd,
+      clock,
+      ids: nodeIds,
+      logger,
+      pelegateVersion: packageVersion(),
+      settings,
+      hc,
+      args: args.value,
+      ...(endpoint.callerTerminalId !== undefined ? { terminalId: endpoint.callerTerminalId } : {}),
+      launcher: spawnFreehand,
+      // hc reads the status report from the terminal's output; a pipe has no use for it.
+      ...(process.stdout.isTTY
+        ? { writeStatus: (text: string) => void process.stdout.write(text) }
+        : {}),
+      realCwd: () => nodeEndpointFs.realpath(cwd),
+    });
+  } catch (error) {
+    console.error(
+      `pelegate freehand-child: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    await hc.close();
+    return EXIT_USAGE;
+  }
+  watchFreehandSignals({
+    signals: process,
+    interrupt: () => child.interrupt(),
+    close: async () => {
+      await child.close();
+      await hc.close();
+    },
+    log: (text) => console.error(text),
+    exit: (code) => process.exit(code),
+  });
+  const startup = await child.started;
+  if (startup === undefined || startup.status === "failed") {
+    await child.close();
+    await hc.close();
+    return 1;
+  }
+  console.error(`pelegate: FreeHand child ready (${args.value.freehand}); waiting for requests.`);
+  setInterval(() => {}, KEEPALIVE_MS);
+  return new Promise<number>(() => {}); // ends through watchFreehandSignals
 }
 
 /** The delegated-child commands (the PELEGATE_* contract is in the environment). */
