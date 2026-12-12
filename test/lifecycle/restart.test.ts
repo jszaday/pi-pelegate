@@ -8,14 +8,18 @@ import { expectOk, lifecycleWorld } from "../support/lifecycle-world.ts";
 test("owner restart: recovery reattaches, every record is delivered exactly once", async (t) => {
   const world = lifecycleWorld(t);
   await world.startOwner();
-  expectOk(
+  const long = expectOk(
     await world.drive(world.owner.delegation.delegate({ definition: "scout", task: "long job" })),
   );
-  expectOk(
+  const second = expectOk(
     await world.drive(
       world.owner.delegation.delegate({ definition: "scout", task: "other job", label: "other" }),
     ),
   );
+  // Close on result stops a settled child; a child that never reports idle keeps its terminal for
+  // the whole grace, so it is still live when the new owner recovers.
+  world.w.hc.setProgram(long.terminalId, "stuck");
+  world.w.hc.setProgram(second.terminalId, "stuck");
   const child = world.child("scout");
   const other = world.child("other");
   await child.startup;

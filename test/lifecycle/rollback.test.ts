@@ -49,7 +49,7 @@ test("a resume that times out restores the previous state and adds no result", a
   await child.startup;
   await child.finish("first answer");
   await world.flush();
-  world.w.hc.exit(first.terminalId);
+  if (world.w.hc.peek(first.terminalId)) world.w.hc.exit(first.terminalId);
   await world.flush(6);
   assert.equal(world.seen().length, 1);
   const mailbox = child.mailbox;

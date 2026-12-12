@@ -25,7 +25,8 @@ async function finishedAgent(world: LifecycleWorld) {
   await child.startup;
   await child.finish("first answer");
   await world.flush();
-  world.w.hc.exit(first.terminalId);
+  // Close on result may already have removed the terminal now that the stop grace ends early.
+  if (world.w.hc.peek(first.terminalId)) world.w.hc.exit(first.terminalId);
   await world.flush(6);
   assert.equal(world.seenOf("result").length, 1, "the first answer was delivered");
   // The old owner process is the one that dies; the doomed delegation below stands in for it.

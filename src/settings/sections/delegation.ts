@@ -72,7 +72,8 @@ export const delegationSection = section({
     default: 5000,
     minimum: 0,
     maximum: 120000,
-    description: "Time between interrupt and kill when stopping an agent.",
+    description:
+      "Longest time between interrupt and kill when stopping an agent; it ends early once hc reports the terminal finished or idle after the interrupt.",
   }),
   stopTasksGraceMs: ms({
     default: 10000,

@@ -165,6 +165,80 @@ test("terminate: an aborted signal stops the sequence with status aborted", asyn
   void makeHcError;
 });
 
+// -- early exit of the grace period -------------------------------------------------------------
+
+const kills = (w: ServiceWorld) => w.hc.callsTo("terminal.kill").length;
+
+/** Starts a stop of a `stuck` terminal and lets it reach the grace wait. */
+async function startGrace(w: ServiceWorld, status: Parameters<ServiceWorld["hc"]["setStatus"]>[1]) {
+  const term = await launch(w, "stuck");
+  w.hc.setStatus(term.address, status);
+  const p = terminate(depsOf(w), { terminal: term.address, runId: RUN });
+  await w.clock.advanceAsync(0);
+  return { term, p };
+}
+
+test("terminate: a busy child that goes idle ends the grace early", async (t) => {
+  const w = serviceWorld();
+  t.after(w.cleanup);
+  const poll = w.settings.launch.statusPollMs;
+  const { term, p } = await startGrace(w, { state: "working" });
+  await w.clock.advanceAsync(poll);
+  assert.equal(kills(w), 0);
+  w.hc.setStatus(term.address, { state: "idle" });
+  await w.clock.advanceAsync(poll);
+  assert.equal(kills(w), 1);
+  assert.ok(poll * 3 < w.settings.delegation.stopGraceMs);
+  await w.clock.advanceAsync(w.settings.delegation.stopGraceMs);
+  assert.equal((await p).status, "removed");
+});
+
+test("terminate: no status keeps the full grace", async (t) => {
+  const w = serviceWorld();
+  t.after(w.cleanup);
+  const { p } = await startGrace(w, null);
+  await w.clock.advanceAsync(w.settings.delegation.stopGraceMs - 1);
+  assert.equal(kills(w), 0);
+  await w.clock.advanceAsync(w.settings.delegation.stopGraceMs);
+  assert.equal(kills(w), 1);
+  await p;
+});
+
+test("terminate: an idle status older than the interrupt does not end the grace", async (t) => {
+  const w = serviceWorld();
+  t.after(w.cleanup);
+  const { p } = await startGrace(w, { state: "idle" });
+  await w.clock.advanceAsync(w.settings.delegation.stopGraceMs - 1);
+  assert.equal(kills(w), 0);
+  await w.clock.advanceAsync(w.settings.delegation.stopGraceMs);
+  assert.equal(kills(w), 1);
+  await p;
+});
+
+test("terminate: a fresh idle report after an idle one ends the grace early", async (t) => {
+  const w = serviceWorld();
+  t.after(w.cleanup);
+  const poll = w.settings.launch.statusPollMs;
+  const { term, p } = await startGrace(w, { state: "idle" });
+  await w.clock.advanceAsync(poll);
+  w.hc.setStatus(term.address, { state: "idle" });
+  await w.clock.advanceAsync(poll);
+  assert.equal(kills(w), 1);
+  await w.clock.advanceAsync(w.settings.delegation.stopGraceMs);
+  await p;
+});
+
+test("terminate: a terminal that finishes during the grace ends it early", async (t) => {
+  const w = serviceWorld();
+  t.after(w.cleanup);
+  const poll = w.settings.launch.statusPollMs;
+  const { term, p } = await startGrace(w, { state: "working" });
+  w.hc.exit(term.address);
+  await w.clock.advanceAsync(poll);
+  assert.equal(w.hc.callsTo("terminal.rm").length, 1);
+  assert.equal((await p).killed, false);
+});
+
 // -- draining: SIGTERM to the program, wait for it to exit, then (only if needed) kill ----------
 
 /** A signalProcess fake that records calls and, on SIGTERM, ends the terminal `afterMs` later. */

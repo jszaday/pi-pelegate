@@ -263,6 +263,8 @@ test("abort during stop returns aborted and does not mark exited", async (t) => 
     settings: settingsWith({ delegation: { stopGraceMs: 5000 } }),
   });
   const a = await world.seed({ label: "worker" });
+  // A child that never reports idle keeps the whole grace wait in progress.
+  world.w.hc.setProgram(a.terminal!.address, "stuck");
   const controller = new AbortController();
   const pending = world.svc.stop("worker", controller.signal);
   await world.w.clock.advanceAsync(100);
@@ -278,6 +280,8 @@ test("an aborted stop lifts the fence from the agents it did not reap (review P1
   });
   const a = await world.seed({ label: "worker", sessionId: "s-worker" });
   const kid = await world.seed({ label: "kid", owner: "s-worker", sessionId: "s-kid", depth: 2 });
+  world.w.hc.setProgram(a.terminal!.address, "stuck");
+  world.w.hc.setProgram(kid.terminal!.address, "stuck");
   const controller = new AbortController();
   const pending = world.svc.stop("worker", controller.signal);
   await world.w.clock.advanceAsync(100);
