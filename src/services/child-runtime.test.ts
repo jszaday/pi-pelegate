@@ -1105,6 +1105,20 @@ test("settle #33: when every state write fails after the result append, the resu
   );
 });
 
+test("settle #33: a resultError from an earlier failed append is cleared once the result landed", async (t) => {
+  const fx = await fixture(t, {
+    settings: settingsWith({ mailbox: { resultWriteMaxAttempts: 5 } }),
+  });
+  ready(fx.startup);
+  fx.faults.appendResult = 1;
+  await fx.settle();
+  assert.equal(fx.state().resultError?.attempts, 1);
+  fx.faults.writeState = 1; // the state write after the successful append fails once
+  fx.w.clock.advance(fx.rt.effectiveSettings().mailbox.childRetryMs);
+  assert.equal(fx.results().length, 1);
+  assert.equal(fx.state().resultError, undefined, "state must not say the result was lost");
+});
+
 test("settle #33 negative control: healthy writes append one result and no notice", async (t) => {
   const fx = await fixture(t);
   ready(fx.startup);

@@ -1292,6 +1292,18 @@ export class ChildRuntime implements ChildRuntimeService {
     }
   }
 
+  /** An earlier attempt may have recorded resultError; the delivered result must not contradict it. */
+  #clearResultError(): void {
+    try {
+      if (this.#readState()?.resultError !== undefined)
+        this.#mutate((s) => without(s, "resultError"));
+    } catch (error) {
+      this.#deps.logger.warn("child-runtime: a stale resultError could not be cleared", {
+        error: errorText(error),
+      });
+    }
+  }
+
   /**
    * The result record landed but the state never recorded it, so the state still shows the request
    * as active. The state cannot carry the report, so tell the owner through an ownerMessage record.
@@ -1372,6 +1384,7 @@ export class ChildRuntime implements ChildRuntimeService {
       if (pending.appended) {
         // The owner already has the result. Recording resultError would claim it was lost, and a
         // retried append would duplicate it, so only the state write is retried.
+        this.#clearResultError();
         if (exhausted) this.#reportStateLost(pending, error);
       } else {
         this.#recordResultError(pending, error, exhausted);
