@@ -332,6 +332,46 @@ Known limits:
 - No model echo, usage, context usage or session file: the MCP server is not told them, so the owner sees none and the startup model assertion is skipped (`TODO(#74)`). The context-retired marker is not written (`TODO(#75)`).
 - The final text is Claude Code's `last_assistant_message` for the last turn only.
 
+## FreeHand as an owner (experimental)
+
+`pelegate freehand` makes an interactive [FreeHand](https://github.com/microsoft/freehand) session an owner of delegated agents and a peer. FreeHand's own terminal UI cannot take outside input (its web controller refuses messages while the terminal UI owns a session, and it reads no inbox), so the launcher inverts the arrangement: it starts `freehand web --json --no-open` itself, owns the session through FreeHand's web API, and its terminal is a thin line-mode client of that session.
+
+Run it inside an hc terminal, in the folder FreeHand should work in. FreeHand must be configured (provider and model in `$FREEHAND_HOME/config.json`; `FREEHAND_HOME` defaults to `~/.freehand`) and reachable as `launch.freehandCommand`. Type a line and press Enter; Ctrl-C interrupts the running turn, and a second Ctrl-C, `/quit` or Ctrl-D exits.
+
+```sh
+pelegate freehand --agents-md   # first run: also teach the model the owner tools
+pelegate freehand --trust       # skip the trust question (scripts)
+```
+
+### How a message reaches the model
+
+The launcher hosts the same owner runtime as a Claude Code owner, in its own process, with a FreeHand notifier. A child's result, an ask or a `pelegate message` from another process becomes text POSTed to the session's message endpoint in steer mode: an idle session starts a turn, a busy one reads it at its next model step. The text carries pelegate's `<pelegate from=... kind=...>` envelope, which states that it is a relayed notice and not a user approval.
+
+Delivery is at-least-once. An owner notice is marked delivered in its mailbox only after the endpoint answers 2xx; until then the record stays unprocessed and a restarted launcher delivers it. A peer message is written to a durable outbox before the peer service marks it processed, and the file is deleted after the 2xx. A refusal that retrying can fix (session open in another FreeHand window, a 5xx, a network failure) is retried with a delay that doubles from `launch.freehandOwnerRetryMinMs` to `launch.freehandOwnerRetryMaxMs`, and reported once with its cause and action. A rejected token or a vanished session stops the launcher; nothing is lost, because the notices stay where they were. The one duplicate window is a launcher killed after the 2xx and before its two local file operations (the processed mark or the outbox delete): the model then sees the same notice twice, each copy in its own envelope.
+
+The last hop is FreeHand's own authenticated input API, on loopback, with a token the launcher created; nothing is ever typed into a terminal. The launcher keeps FreeHand's address and token in memory only and never prints them, logs them or writes them to a file; it refuses any server address that is not 127.0.0.1 or ::1.
+
+### Identity
+
+The owner's session id (also its scope and peer id) is stored in `<data root>/freehand-owner/<key>/state.json` (0600), where the key hashes the real paths of `FREEHAND_HOME` and the work folder. A restart in the same home and folder is the same owner, so children started before a crash still report to it, and the saved FreeHand conversation is resumed (a new one is created, with a note, when it no longer exists). A lock refuses a second launcher for the same state. A launcher killed with SIGKILL leaves its FreeHand server running (it cannot be told to stop); the next start creates a new server and the old one is yours to end.
+
+### The model's tools
+
+FreeHand has one `bash` tool, so the owner tools reach the model as `pelegate tool <name> --json -` ("Owner tools from bash"). The launcher serves them over a Unix socket and gives FreeHand an explicit environment: `FREEHAND_HOME`, `PI_CODING_AGENT_DIR` and `PELEGATE_DATA_DIR` set from what the launcher resolved (never inherited), the socket and its token, the names in `launch.envPassthrough` (provider keys, as for a child), and a `PATH` whose first entry holds a `pelegate` script that runs this build. `PELEGATE_*` and `HC_*` variables of the launcher are not passed.
+
+`--agents-md` writes a short block, between `pelegate:begin` and `pelegate:end` markers, into `$FREEHAND_HOME/AGENTS.md`: how to call the tools (with a worked example whose JSON holds apostrophes, passed through a quoted heredoc) and how to read a relayed notice. Re-running replaces the block in place; `--no-agents-md` removes it and exits; the rest of the file is untouched and its mode is kept. FreeHand reads `AGENTS.md` at the start of a session, so a conversation that already exists does not see a block written later. Instructions are never written unless asked.
+
+### Trust
+
+FreeHand loads a folder's `AGENTS.md` and skills only when the folder is trusted. When FreeHand has not decided, the launcher asks `Trust the files in <folder>? [y/N]` (default no); `--trust` answers yes without asking, and with no terminal to ask on the folder is treated as untrusted. FreeHand remembers the answer in its own settings. Project-local pelegate definitions are not loaded by this launcher.
+
+### Limits
+
+- Experimental: FreeHand's web API is the web page's private API and may change between releases.
+- A launcher killed with SIGKILL leaves FreeHand's server behind (see Identity).
+- If someone opens the same session in FreeHand's own terminal UI, deliveries during its turns are refused (HTTP 409) and retried.
+- Requests are made to FreeHand's loopback server only; the launcher has no network features of its own.
+
 ## FreeHand as a delegated child (experimental)
 
 A pi owner (or a Claude Code owner) can launch [FreeHand](https://github.com/microsoft/freehand) as a delegated child with a definition that says `harness: freehand`. The result arrives as `result:<label>#N`, as for a pi child. FreeHand is a harness with one `bash` tool, no extension API and no way to take a message mid-turn in headless mode, so the child is a pelegate driver, not FreeHand itself: the process in the child's `hc` terminal is `pelegate freehand-child` (an internal command, not in the command table above), which hosts the same `ChildRuntime` as a pi child (`packages/pelegate/src/cli/freehand-main.ts`) over a `FreehandChildSession` (`packages/pelegate/src/adapters/freehand-child-session.ts`) and runs `freehand [--resume ID] --model M -p - --json` once per turn (`freehand-process.ts`). The task is written to FreeHand's stdin, never argv.

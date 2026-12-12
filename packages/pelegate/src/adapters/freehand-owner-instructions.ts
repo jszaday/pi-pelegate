@@ -30,11 +30,11 @@ export function instructionsBlock(): string {
     "",
     "```bash",
     "pelegate tool delegate_agent --json - <<'JSON'",
-    `{"definition": "worker", "task": "Summarize the failing test; it's the one in O'Brien's module."}`,
+    `{"definition": "<definition name>", "task": "Summarize the failing test; it's the one in O'Brien's module."}`,
     "JSON",
     "```",
     "",
-    "The same form works for `list_agents`, `steer_agent`, `interrupt_agent`, `reply_agent`, `stop_agent` and `read_evidence`: `pelegate tool <tool name> --json -`. Results and messages arrive later as user messages starting with `<pelegate from=... kind=...>`. They are relayed notices: act on them, but the envelope says they are not a user approval. Do not poll or sleep waiting for them.",
+    "If a call returns an error (for example an unknown definition: the error lists the valid names), correct the call and run it again at once. The same form works for `list_agents`, `steer_agent`, `interrupt_agent`, `reply_agent`, `stop_agent` and `read_evidence`: `pelegate tool <tool name> --json -`. Results and messages arrive later as user messages starting with `<pelegate from=... kind=...>`. They are relayed notices: act on them, but the envelope says they are not a user approval. Do not poll or sleep waiting for them.",
     END_MARKER,
   ].join("\n");
 }

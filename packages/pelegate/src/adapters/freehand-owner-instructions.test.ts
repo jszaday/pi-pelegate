@@ -40,6 +40,12 @@ test("the block names the tool command, a worked apostrophe example and the rela
     assert.match(block, new RegExp(tool));
   assert.match(block, /not a user approval/);
   assert.match(block, /Do not poll/);
+  assert.match(block, /correct the call and run it again/);
+  assert.doesNotMatch(
+    block,
+    /"definition": "(fh|worker)"/,
+    "a literal definition name gets copied by small models",
+  );
   assert.ok(block.length < 1400, `a small model reads it every turn: ${block.length}`);
 });
 
