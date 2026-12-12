@@ -69,7 +69,7 @@ import { runToolClient } from "./tool-client.ts";
 import { mcpTools } from "./mcp-tools.ts";
 import { openOwnerMcp } from "./owner-main.ts";
 import { runFreehandOwner } from "./freehand-owner-main.ts";
-import type { StartToolServer } from "../ports/tool-server.ts";
+import { startToolServer } from "../adapters/tool-server.ts";
 import { FirstNoticeNotifier, withoutRefusalAlerts, withoutRefusalLogs } from "./notifier.ts";
 import { EXIT_USAGE, runCommand } from "./run.ts";
 
@@ -384,17 +384,6 @@ async function run(
     await hc.close();
   }
 }
-
-/**
- * The owner-tool server the FreeHand launcher serves to its model's shell (`pelegate tool`, issue
- * #98). The implementation lands from the tool-server adapter; until then the launcher refuses to
- * start with the cause and the action instead of running without tools.
- */
-const startToolServer: StartToolServer = async () => {
-  throw new Error(
-    "this build has no owner-tool server (adapters/tool-server.ts, issue #98) yet, so FreeHand's shell could not call the owner tools. Action: use a build that includes it.",
-  );
-};
 
 /** `pelegate freehand`: the interactive FreeHand owner (docs/cli.md, "FreeHand as an owner"). */
 async function runFreehandLauncher(
