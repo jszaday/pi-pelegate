@@ -1,0 +1,392 @@
+// Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: pure frontmatter validation, overlay composition, tool policy and context rules; coordinator categories, private-repository layer and file editing removed.
+
+import type {
+  AgentDefinition,
+  DefinitionFrontmatter,
+  DefinitionSummary,
+  ResolvedDefinition,
+} from "../ports/definitions.ts";
+
+export const VALID_THINKING_LEVELS = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+] as const;
+export type ThinkingLevel = (typeof VALID_THINKING_LEVELS)[number];
+const THINKING_LEVELS = new Set<string>(VALID_THINKING_LEVELS);
+const SYSTEM_PROMPT_MODES = new Set(["append", "replace"]);
+export const VALID_HARNESSES = ["pi", "claude"] as const;
+export type BodyMode = "replace" | "append";
+const BODY_MODES = new Set<string>(["append", "replace"]);
+const BOOLEAN_FIELDS = [
+  "enabled",
+  "noTools",
+  "noBuiltinTools",
+  "noSkills",
+  "noExtensions",
+  "inheritGlobalContext",
+  "inheritAncestorContext",
+  "inheritProjectContext",
+  "inheritSkills",
+] as const;
+const ARRAY_FIELDS = ["tools", "excludeTools", "skills", "extensions", "agents"] as const;
+const KNOWN_FIELDS = new Set<string>([
+  "name",
+  "description",
+  "model",
+  "harness",
+  "thinking",
+  "systemPromptMode",
+  "bodyMode",
+  "permission",
+  ...BOOLEAN_FIELDS,
+  ...ARRAY_FIELDS,
+]);
+
+/** The delegation tool a definition needs in its tool policy to delegate onward. */
+export const DELEGATION_TOOL = "delegate_agent";
+
+/** Frontmatter keys no pelegate version reads; they are kept but reported once per file. */
+export function unknownFrontmatterFields(frontmatter: DefinitionFrontmatter): string[] {
+  return Object.keys(frontmatter).filter((field) => !KNOWN_FIELDS.has(field));
+}
+
+function isPlainObject(value: unknown): value is { [key: string]: unknown } {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export const isArrayModifier = (entry: string): boolean =>
+  entry.startsWith("+") || entry.startsWith("-");
+
+export function normalizedToolNames(tools: readonly string[] | undefined): string[] {
+  return (tools ?? [])
+    .flatMap((tool) => tool.split(","))
+    .map((tool) => tool.trim())
+    .filter(Boolean);
+}
+
+export function matchesToolPattern(pattern: string, name: string): boolean {
+  if (!pattern.includes("*")) return pattern === name;
+  const source = pattern
+    .split("*")
+    .map((part) => part.replace(/[.+?^${}()|[\]\\]/gu, "\\$&"))
+    .join(".*");
+  return new RegExp(`^${source}$`, "u").test(name);
+}
+
+type Invalid = (field: string, reason: string) => never;
+
+function validateArrayFields(frontmatter: DefinitionFrontmatter, invalid: Invalid): void {
+  for (const field of ARRAY_FIELDS) {
+    const value = frontmatter[field];
+    if (value === undefined) continue;
+    const explicit = Array.isArray(value)
+      ? (value as unknown[]).filter((entry) => typeof entry !== "string" || !isArrayModifier(entry))
+      : [];
+    if (
+      !Array.isArray(value) ||
+      value.some((entry) => typeof entry !== "string" || entry.trim().length === 0) ||
+      (field === "agents" && new Set(explicit).size !== explicit.length)
+    )
+      invalid(
+        field,
+        field === "agents"
+          ? "must be an array with unique explicit names and non-empty modifiers"
+          : "must be an array of non-empty strings",
+      );
+    const entries = field === "tools" ? normalizedToolNames(value) : value;
+    for (const entry of entries)
+      if (
+        isArrayModifier(entry) &&
+        (!entry.slice(1).trim() || (field === "tools" && entry.slice(1).trim().includes("*")))
+      )
+        invalid(
+          field,
+          field === "tools"
+            ? "modifiers require exact tool names without wildcards"
+            : "modifiers require a non-empty name",
+        );
+  }
+}
+
+/** Throws a cause-stating error when `frontmatter` breaks the definition format. */
+export function validateFrontmatter(
+  frontmatter: DefinitionFrontmatter,
+  source: string,
+  options: { allowBodyMode?: boolean } = {},
+): void {
+  const name = typeof frontmatter.name === "string" ? frontmatter.name : "";
+  const invalid: Invalid = (field, reason) => {
+    throw new Error(`${source}${name ? ` agent ${name}` : ""} field ${field}: ${reason}`);
+  };
+  if (frontmatter.permission !== undefined && !isPlainObject(frontmatter.permission))
+    invalid("permission", "must be a mapping");
+  if (typeof frontmatter.name !== "string" || !frontmatter.name)
+    invalid("name", "must be a non-empty string");
+  for (const field of BOOLEAN_FIELDS)
+    if (frontmatter[field] !== undefined && typeof frontmatter[field] !== "boolean")
+      invalid(field, "must be a boolean");
+  validateArrayFields(frontmatter, invalid);
+  if (
+    frontmatter.model !== undefined &&
+    (typeof frontmatter.model !== "string" || !frontmatter.model)
+  )
+    invalid("model", "must be a non-empty string");
+  if (
+    frontmatter.harness !== undefined &&
+    !(VALID_HARNESSES as readonly unknown[]).includes(frontmatter.harness)
+  )
+    invalid("harness", `must be one of ${VALID_HARNESSES.join(", ")}`);
+  if (frontmatter.description !== undefined && typeof frontmatter.description !== "string")
+    invalid("description", "must be a string");
+  if (
+    frontmatter.thinking !== undefined &&
+    frontmatter.thinking !== false &&
+    (typeof frontmatter.thinking !== "string" || !THINKING_LEVELS.has(frontmatter.thinking))
+  )
+    invalid("thinking", "must be one of off, minimal, low, medium, high, xhigh, max, or false");
+  const mode = frontmatter.systemPromptMode;
+  if (mode !== undefined && (typeof mode !== "string" || !SYSTEM_PROMPT_MODES.has(mode)))
+    invalid("systemPromptMode", "must be append or replace");
+  const bodyMode = frontmatter.bodyMode;
+  if (bodyMode !== undefined && (typeof bodyMode !== "string" || !BODY_MODES.has(bodyMode)))
+    invalid("bodyMode", "must be append or replace");
+  if (bodyMode !== undefined && !options.allowBodyMode)
+    invalid("bodyMode", "only valid when overlaying an existing agent");
+}
+
+function applyArrayModifiers(base: readonly string[], entries: readonly string[]): string[] {
+  const plain = entries.filter((entry) => !isArrayModifier(entry));
+  const result = plain.length > 0 || entries.length === 0 ? [...new Set(plain)] : [...base];
+  for (const entry of entries) {
+    if (!isArrayModifier(entry)) continue;
+    const value = entry.slice(1);
+    const index = result.indexOf(value);
+    if (entry[0] === "+" && index < 0) result.push(value);
+    if (entry[0] === "-" && index >= 0) result.splice(index, 1);
+  }
+  return result;
+}
+
+/** Overlay `override` on `base`: plain fields replace, list fields may use +name / -name edits. */
+export function composeFrontmatter(
+  base: DefinitionFrontmatter | undefined,
+  override: DefinitionFrontmatter,
+  definitionName: string,
+): DefinitionFrontmatter {
+  validateArrayFields(override, (field, reason) => {
+    throw new Error(`agent ${definitionName} field ${field}: ${reason}`);
+  });
+  const effective: DefinitionFrontmatter = { ...base, ...override };
+  for (const field of ARRAY_FIELDS) {
+    const rawEntries = override[field];
+    if (!Array.isArray(rawEntries)) continue;
+    const entries = field === "tools" ? normalizedToolNames(rawEntries) : rawEntries;
+    const baseEntries = base?.[field];
+    if (!entries.some(isArrayModifier)) continue;
+    if (field === "tools") {
+      if (baseEntries === undefined) {
+        effective.tools = entries.every(isArrayModifier)
+          ? entries
+          : applyArrayModifiers([], entries);
+        continue;
+      }
+      const inheritedTools = normalizedToolNames(baseEntries);
+      const inheritedRelative = inheritedTools.length > 0 && inheritedTools.every(isArrayModifier);
+      if (inheritedRelative && entries.every(isArrayModifier)) {
+        effective.tools = [...inheritedTools, ...entries];
+        continue;
+      }
+    }
+    const inherited = field === "tools" ? normalizedToolNames(baseEntries) : (baseEntries ?? []);
+    effective[field] = applyArrayModifiers(inherited, entries);
+  }
+  return effective;
+}
+
+export function bodyModeOf(frontmatter: DefinitionFrontmatter): BodyMode {
+  return frontmatter.bodyMode === "append" ? "append" : "replace";
+}
+
+export function mergeBody(base: string, override: string, mode: BodyMode): string {
+  if (!override) return base;
+  if (mode === "append" && base) return `${base}\n\n${override}`;
+  return override;
+}
+
+/** Fills the defaults every reader of a listed definition relies on: enabled, and the pi harness. */
+export function withDefaults(definition: AgentDefinition): ResolvedDefinition {
+  return {
+    ...definition,
+    frontmatter: {
+      ...definition.frontmatter,
+      enabled: definition.frontmatter.enabled ?? true,
+      harness: definition.frontmatter.harness ?? "pi",
+    },
+  };
+}
+
+export const definitionEnabled = (definition: AgentDefinition): boolean =>
+  definition.frontmatter.enabled !== false;
+
+export function summarize(definition: ResolvedDefinition): DefinitionSummary {
+  const { description, model, harness } = definition.frontmatter;
+  return {
+    name: definition.name,
+    ...(typeof description === "string" ? { description } : {}),
+    origin: definition.origin,
+    enabled: definitionEnabled(definition),
+    harness,
+    ...(typeof model === "string" && model.trim() ? { model } : {}),
+  };
+}
+
+/** Names in `agents` that no definition in `all` provides. Disabled ones are reported separately. */
+export function checkAgentReferences(
+  definition: AgentDefinition,
+  all: readonly AgentDefinition[],
+): { missing: string[]; disabled: string[] } {
+  const byName = new Map(all.map((candidate) => [candidate.name, candidate]));
+  const missing: string[] = [];
+  const disabled: string[] = [];
+  for (const reference of definition.frontmatter.agents ?? []) {
+    const target = byName.get(reference);
+    if (!target) missing.push(reference);
+    else if (!definitionEnabled(target)) disabled.push(reference);
+  }
+  return { missing, disabled };
+}
+
+export function configuredModel(frontmatter: DefinitionFrontmatter): string | undefined {
+  return typeof frontmatter.model === "string" && frontmatter.model.trim()
+    ? frontmatter.model
+    : undefined;
+}
+
+export function configuredThinking(definition: AgentDefinition): ThinkingLevel | undefined {
+  const configured = definition.frontmatter.thinking;
+  if (configured === false) return "off";
+  if (typeof configured !== "string") return undefined;
+  const level = VALID_THINKING_LEVELS.find((candidate) => candidate === configured);
+  if (!level)
+    throw new Error(
+      `agent ${definition.name} has invalid thinking level ${JSON.stringify(configured)}. Use one of ${VALID_THINKING_LEVELS.join(", ")}.`,
+    );
+  return level;
+}
+
+export function isThinkingLevel(value: string): value is ThinkingLevel {
+  return THINKING_LEVELS.has(value);
+}
+
+// ---- tool policy -------------------------------------------------------------------------------
+
+export interface ConfiguredToolPolicy {
+  mode: "inherit" | "relative" | "explicit";
+  explicit: boolean;
+  tools: string[];
+  excluded: string[];
+}
+
+export function configuredToolPolicy(
+  definition: AgentDefinition,
+  requiredTools: readonly string[],
+): ConfiguredToolPolicy {
+  const configured = normalizedToolNames(definition.frontmatter.tools);
+  const relative =
+    definition.frontmatter.tools !== undefined &&
+    configured.length > 0 &&
+    configured.every(isArrayModifier);
+  const mode: ConfiguredToolPolicy["mode"] =
+    definition.frontmatter.tools === undefined ? "inherit" : relative ? "relative" : "explicit";
+  const required = new Set(requiredTools);
+  const terminal = new Map<string, boolean>();
+  if (relative)
+    for (const operation of configured) terminal.set(operation.slice(1), operation[0] === "-");
+  const removed = [...terminal].filter(([, isRemoved]) => isRemoved).map(([name]) => name);
+  const forbiddenRequired = removed.find((name) => required.has(name));
+  if (forbiddenRequired)
+    throw new Error(
+      `agent ${definition.name} tools modifier cannot remove required tool ${JSON.stringify(forbiddenRequired)}. Delete that "-" entry from the definition's tools.`,
+    );
+  const excluded = [...normalizedToolNames(definition.frontmatter.excludeTools), ...removed]
+    .filter((pattern) => !required.has(pattern))
+    .filter((pattern, index, all) => all.indexOf(pattern) === index);
+  for (const pattern of excluded) {
+    if (!pattern.includes("*")) continue;
+    const matched = requiredTools.find((tool) => matchesToolPattern(pattern, tool));
+    if (matched)
+      throw new Error(
+        `agent ${definition.name} excludeTools pattern ${JSON.stringify(pattern)} matches required tool ${JSON.stringify(matched)}; required tools cannot be excluded by patterns. Narrow the pattern in excludeTools.`,
+      );
+  }
+  return {
+    mode,
+    explicit: mode === "explicit",
+    tools: configured.filter((tool) => !isArrayModifier(tool) && !required.has(tool)),
+    excluded,
+  };
+}
+
+export function toolPolicyAllowsName(
+  policy: ConfiguredToolPolicy,
+  requiredTools: ReadonlySet<string>,
+  name: string,
+): boolean {
+  if (requiredTools.has(name)) return true;
+  if (policy.excluded.some((pattern) => matchesToolPattern(pattern, name))) return false;
+  return (
+    policy.mode !== "explicit" || policy.tools.some((pattern) => matchesToolPattern(pattern, name))
+  );
+}
+
+/** Whether the definition may delegate onward: it lists agents and its tool policy keeps delegate_agent. */
+export function definitionDelegationEnabled(definition: AgentDefinition): boolean {
+  const { agents, tools: configured, excludeTools, noTools } = definition.frontmatter;
+  if ((agents?.length ?? 0) === 0) return false;
+  const tools = normalizedToolNames(configured);
+  if (normalizedToolNames(excludeTools).includes(DELEGATION_TOOL)) return false;
+  if (
+    noTools === true &&
+    !tools.includes(`+${DELEGATION_TOOL}`) &&
+    !tools.includes(DELEGATION_TOOL)
+  )
+    return false;
+  if (configured === undefined) return true;
+  const policy = configuredToolPolicy(definition, []);
+  if (policy.mode === "relative") return toolPolicyAllowsName(policy, new Set(), DELEGATION_TOOL);
+  return tools.length > 0;
+}
+
+/** A definition at the depth limit: no agents list and no delegation tool, so it cannot delegate. */
+export function asLeaf(definition: AgentDefinition): AgentDefinition {
+  const { agents: _agents, ...frontmatter } = definition.frontmatter;
+  if (frontmatter.tools !== undefined)
+    frontmatter.tools = normalizedToolNames(frontmatter.tools).filter(
+      (tool) => tool !== DELEGATION_TOOL && tool.replace(/^\+\s*/u, "") !== DELEGATION_TOOL,
+    );
+  return { ...definition, frontmatter };
+}
+
+// ---- context inheritance -----------------------------------------------------------------------
+
+export interface ContextInheritance {
+  global: boolean;
+  ancestor: boolean;
+  project: boolean;
+}
+
+/** Project context implies global and ancestor context unless a flag says otherwise. */
+export function contextInheritance(definition: AgentDefinition): ContextInheritance {
+  const f = definition.frontmatter;
+  const project = f.inheritProjectContext === true;
+  const global =
+    f.inheritGlobalContext === true || (f.inheritGlobalContext === undefined && project);
+  const ancestor =
+    f.inheritAncestorContext === true || (f.inheritAncestorContext === undefined && project);
+  return { global, ancestor, project };
+}

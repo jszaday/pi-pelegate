@@ -1,0 +1,472 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { parseNeutralFrontmatter as parseFrontmatter } from "../adapters/neutral-frontmatter.ts";
+import { fileURLToPath } from "node:url";
+import type { DefinitionSource, SkillRef } from "../ports/definitions.ts";
+import { DEFAULTS, type Settings } from "../settings/schema.ts";
+import { createDefinitionCatalog, type DefinitionCatalogOptions } from "./catalog.ts";
+
+const BUNDLED = fileURLToPath(new URL("./agents", import.meta.url));
+
+interface Fixture {
+  dir: string;
+  bundled: string;
+  global: string;
+  project: string;
+  legacy: string;
+  delegation: Settings["delegation"];
+  skills: Map<string, string>;
+  trusted: boolean;
+  catalog: ReturnType<typeof createDefinitionCatalog>;
+}
+
+async function fixture(
+  t: TestContext,
+  extra: Partial<DefinitionCatalogOptions> = {},
+  delegation: Partial<Settings["delegation"]> = {},
+): Promise<Fixture> {
+  const dir = await mkdtemp(join(tmpdir(), "pelegate-def-test-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const fx = {
+    dir,
+    bundled: join(dir, "bundled"),
+    global: join(dir, "global"),
+    project: join(dir, "project"),
+    legacy: join(dir, "legacy"),
+    delegation: { ...DEFAULTS.delegation, ...delegation },
+    skills: new Map<string, string>(),
+    trusted: true,
+  } as Fixture;
+  const source: DefinitionSource = {
+    roots: () => ({
+      builtin: fx.bundled,
+      global: fx.global,
+      ...(fx.trusted ? { project: fx.project } : {}),
+    }),
+    resolveSkills: async (names): Promise<SkillRef[]> =>
+      names.flatMap((name) => (fx.skills.has(name) ? [{ name, path: fx.skills.get(name)! }] : [])),
+  };
+  fx.catalog = createDefinitionCatalog({
+    source,
+    parseFrontmatter,
+    getSettings: () => ({ delegation: fx.delegation }),
+    tempRoot: join(dir, "tmp"),
+    ...extra,
+  });
+  return fx;
+}
+
+async function put(root: string, file: string, text: string): Promise<string> {
+  const path = join(root, file);
+  await mkdir(join(path, ".."), { recursive: true });
+  await writeFile(path, text);
+  return path;
+}
+
+const md = (frontmatter: string, body = "") => `---\n${frontmatter}\n---\n${body}`;
+
+test("the bundled catalog is exactly one neutral generalist that inherits pi's defaults", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pelegate-def-test-"));
+  const catalog = createDefinitionCatalog({
+    source: {
+      roots: () => ({ builtin: BUNDLED, global: join(dir, "g") }),
+      resolveSkills: async () => [],
+    },
+    parseFrontmatter,
+    getSettings: () => ({ delegation: DEFAULTS.delegation }),
+    tempRoot: dir,
+  });
+  try {
+    const { definitions, warnings } = await catalog.list(dir);
+    assert.deepEqual(warnings, []);
+    assert.deepEqual(
+      definitions.map((d) => d.name),
+      ["generalist"],
+    );
+    const [generalist] = definitions;
+    assert.equal(generalist!.origin, "builtin");
+    assert.equal(generalist!.frontmatter.enabled, true);
+    assert.match(generalist!.frontmatter.description ?? "", /placeholder/i);
+    assert.doesNotMatch(JSON.stringify(generalist), /herdsman|supervisor|coordinator|codemode/i);
+    const plan = await catalog.plan(generalist!, { cwd: dir });
+    // Negative control: the former generalist emitted all of these.
+    for (const flag of [
+      "--no-extensions",
+      "--no-skills",
+      "--tools",
+      "--exclude-tools",
+      "--no-tools",
+      "--no-context-files",
+    ])
+      assert.ok(!plan.args.includes(flag), flag);
+    await plan.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("layers apply bundled, then global, then project, and the last definer owns the path", async (t) => {
+  const fx = await fixture(t);
+  await put(
+    fx.bundled,
+    "a.md",
+    md("name: a\ndescription: base\ntools: [read, bash]\nagents: [b]", "base body"),
+  );
+  await put(fx.bundled, "b.md", md("name: b"));
+  const globalPath = await put(
+    fx.global,
+    "a.md",
+    md("name: a\ndescription: global\ntools: ['+write', '-bash']\nbodyMode: append", "global body"),
+  );
+  const projectPath = await put(fx.project, "a.md", md("name: a\nmodel: p/m"));
+  const { definitions, warnings } = await fx.catalog.list(fx.dir);
+  assert.deepEqual(warnings, []);
+  const a = definitions.find((d) => d.name === "a")!;
+  assert.equal(a.frontmatter.description, "global");
+  assert.deepEqual(a.frontmatter.tools, ["read", "write"]);
+  assert.equal(a.frontmatter.model, "p/m");
+  assert.equal(a.body, "base body\n\nglobal body");
+  assert.equal(a.origin, "project");
+  assert.equal(a.path, projectPath);
+  assert.equal(definitions.find((d) => d.name === "b")!.origin, "builtin");
+  // Without the project layer the global overlay is the last definer.
+  fx.trusted = false;
+  const untrusted = (await fx.catalog.list(fx.dir)).definitions.find((d) => d.name === "a")!;
+  assert.equal(untrusted.path, globalPath);
+  assert.equal(untrusted.frontmatter.model, undefined);
+});
+
+test("an untrusted project contributes no definitions, even new ones", async (t) => {
+  const fx = await fixture(t);
+  await put(fx.project, "only-project.md", md("name: only-project"));
+  assert.ok((await fx.catalog.get("only-project", fx.dir)) !== undefined);
+  fx.trusted = false;
+  assert.equal(await fx.catalog.get("only-project", fx.dir), undefined);
+});
+
+test("extra global roots rank above bundled and below the primary global root", async (t) => {
+  const fx = await fixture(t, {});
+  const withLegacy = createDefinitionCatalog({
+    source: {
+      roots: () => ({ builtin: fx.bundled, global: fx.global }),
+      resolveSkills: async () => [],
+    },
+    parseFrontmatter,
+    getSettings: () => ({ delegation: fx.delegation }),
+    extraGlobalRoots: () => [fx.legacy],
+  });
+  await put(fx.bundled, "a.md", md("name: a\ndescription: bundled"));
+  await put(fx.legacy, "a.md", md("name: a\ndescription: legacy\nmodel: legacy/m"));
+  await put(fx.legacy, "old.md", md("name: old"));
+  await put(fx.global, "a.md", md("name: a\ndescription: global"));
+  const a = (await withLegacy.get("a", fx.dir))!;
+  assert.equal(a.frontmatter.description, "global");
+  assert.equal(a.frontmatter.model, "legacy/m");
+  assert.equal((await withLegacy.get("old", fx.dir))!.origin, "global");
+  // Negative control: the catalog without the extra root does not see the legacy-only agent.
+  assert.equal(await fx.catalog.get("old", fx.dir), undefined);
+});
+
+test("an invalid file is skipped with its path, cause and action; valid files still load", async (t) => {
+  const fx = await fixture(t);
+  const bad = await put(fx.global, "bad.md", md("name: bad\nthinking: extreme"));
+  await put(fx.global, "good.md", md("name: good"));
+  await put(fx.global, "broken-yaml.md", md("name: [oops"));
+  await put(fx.global, "no-name.md", md("description: nameless"));
+  await put(fx.global, "list-root.md", "---\n- a\n- b\n---\n");
+  const { definitions, warnings } = await fx.catalog.list(fx.dir);
+  assert.deepEqual(
+    definitions.map((d) => d.name),
+    ["good"],
+  );
+  assert.equal(warnings.length, 4);
+  assert.ok(
+    warnings.some((w) => w.includes("list-root.md") && /top-level `key: value` line/.test(w)),
+  );
+  const badWarning = warnings.find((w) => w.includes(bad))!;
+  assert.match(badWarning, /field thinking: must be one of/);
+  assert.match(badWarning, /was skipped; fix the file or remove it/);
+  assert.ok(warnings.some((w) => w.includes("broken-yaml.md") && /was skipped/.test(w)));
+  assert.ok(warnings.some((w) => /field name: must be a non-empty string/.test(w)));
+});
+
+test("a bad overlay is skipped and the base stays in effect", async (t) => {
+  const fx = await fixture(t);
+  await put(fx.bundled, "a.md", md("name: a\ndescription: base"));
+  const overlay = await put(fx.project, "a.md", md("name: a\nskills: ['-']"));
+  const { definitions, warnings } = await fx.catalog.list(fx.dir);
+  assert.equal(definitions[0]!.frontmatter.description, "base");
+  assert.equal(definitions[0]!.origin, "builtin");
+  assert.ok(
+    warnings.some((w) => w.includes(overlay) && /modifiers require a non-empty name/.test(w)),
+  );
+});
+
+test("a standalone definition may not use bodyMode", async (t) => {
+  const fx = await fixture(t);
+  await put(fx.global, "solo.md", md("name: solo\nbodyMode: append"));
+  const { definitions, warnings } = await fx.catalog.list(fx.dir);
+  assert.deepEqual(definitions, []);
+  assert.match(warnings[0]!, /bodyMode: only valid when overlaying an existing agent/);
+});
+
+test("duplicate names in one directory keep the first path and warn", async (t) => {
+  const fx = await fixture(t);
+  const first = await put(fx.global, "a/one.md", md("name: dup\ndescription: first"));
+  const second = await put(fx.global, "b/two.md", md("name: dup\ndescription: second"));
+  const { definitions, warnings } = await fx.catalog.list(fx.dir);
+  assert.equal(definitions[0]!.frontmatter.description, "first");
+  assert.equal(definitions[0]!.path, first);
+  assert.match(warnings[0]!, new RegExp(`already defined by ${first}.*${second} was skipped`));
+});
+
+test("unknown frontmatter keys load with a one-line warning", async (t) => {
+  const fx = await fixture(t);
+  await put(fx.global, "a.md", md("name: a\ntool: [read]"));
+  const { definitions, warnings } = await fx.catalog.list(fx.dir);
+  assert.equal(definitions.length, 1);
+  assert.equal(definitions[0]!.frontmatter.tool !== undefined, true);
+  assert.match(warnings[0]!, /unknown frontmatter field\(s\) tool .*Check the spelling/);
+});
+
+test("a missing root is silent, a file in its place warns, example files and symlinks behave", async (t) => {
+  const fx = await fixture(t);
+  assert.deepEqual((await fx.catalog.list(fx.dir)).warnings, []);
+  await writeFile(fx.project, "not a directory");
+  assert.match((await fx.catalog.list(fx.dir)).warnings[0]!, /is not a directory\. Remove it/);
+  await rm(fx.project);
+  await put(fx.global, "skip.example.md", md("name: example"));
+  const target = await put(fx.dir, "elsewhere/real.md", md("name: linked"));
+  await mkdir(fx.global, { recursive: true });
+  await symlink(target, join(fx.global, "linked.md"));
+  const { definitions } = await fx.catalog.list(fx.dir);
+  assert.deepEqual(
+    definitions.map((d) => d.name),
+    ["linked"],
+  );
+});
+
+test("oversized definition files are skipped under delegation.definitionFileMaxBytes", async (t) => {
+  const fx = await fixture(t, {}, { definitionFileMaxBytes: 1024 });
+  await put(fx.global, "big.md", md("name: big", "x".repeat(2000)));
+  await put(fx.global, "small.md", md("name: small"));
+  const { definitions, warnings } = await fx.catalog.list(fx.dir);
+  assert.deepEqual(
+    definitions.map((d) => d.name),
+    ["small"],
+  );
+  assert.match(warnings[0]!, /over delegation\.definitionFileMaxBytes \(1024\)/);
+});
+
+test("disabled definitions are listed but not returned by get", async (t) => {
+  const fx = await fixture(t);
+  await put(fx.global, "off.md", md("name: off\nenabled: false"));
+  await put(fx.global, "on.md", md("name: on"));
+  const { definitions } = await fx.catalog.list(fx.dir);
+  assert.deepEqual(
+    definitions.map((d) => [d.name, d.frontmatter.enabled]),
+    [
+      ["off", false],
+      ["on", true],
+    ],
+  );
+  assert.equal(await fx.catalog.get("off", fx.dir), undefined);
+  assert.equal((await fx.catalog.get("on", fx.dir))!.name, "on");
+  assert.equal(await fx.catalog.get("missing", fx.dir), undefined);
+});
+
+test("a missing agents reference warns without hiding the definition", async (t) => {
+  const fx = await fixture(t);
+  await put(fx.global, "a.md", md("name: a\nagents: [ghost]"));
+  const { definitions, warnings } = await fx.catalog.list(fx.dir);
+  assert.equal(definitions.length, 1);
+  assert.match(warnings[0]!, /"ghost".*delegating to it will fail\. Add that definition/);
+});
+
+test("a cancelled signal stops discovery", async (t) => {
+  const fx = await fixture(t);
+  await put(fx.global, "a.md", md("name: a"));
+  const controller = new AbortController();
+  controller.abort(new Error("stop"));
+  await assert.rejects(fx.catalog.list(fx.dir, controller.signal), /stop/);
+});
+
+test("plan writes the body to a private file and dispose removes it", async (t) => {
+  const fx = await fixture(t);
+  await put(
+    fx.global,
+    "a.md",
+    md("name: a\ninheritProjectContext: true\nsystemPromptMode: replace", "Be brief.\n\nSecond."),
+  );
+  const definition = (await fx.catalog.get("a", fx.dir))!;
+  const plan = await fx.catalog.plan(definition, { cwd: fx.dir });
+  const flag = plan.args.indexOf("--system-prompt");
+  assert.ok(flag >= 0);
+  const promptPath = plan.args[flag + 1]!;
+  assert.equal(await readFile(promptPath, "utf8"), "Be brief.\n\nSecond.");
+  assert.equal((await stat(promptPath)).mode & 0o777, 0o600);
+  assert.equal((await stat(join(promptPath, ".."))).mode & 0o777, 0o700);
+  await plan.dispose();
+  await assert.rejects(stat(promptPath), /ENOENT/);
+  await plan.dispose();
+  assert.deepEqual(await readdir(join(fx.dir, "tmp")), []);
+});
+
+test("a claude definition's body goes inline as --append-system-prompt and writes no file", async (t) => {
+  const fx = await fixture(t);
+  await put(fx.global, "c.md", md("name: c\nharness: claude\nmodel: opus", "Be brief.\n\nSecond."));
+  const plan = await fx.catalog.plan((await fx.catalog.get("c", fx.dir))!, { cwd: fx.dir });
+  assert.deepEqual(plan.args, [
+    "--model",
+    "opus",
+    "--append-system-prompt",
+    "Be brief.\n\nSecond.",
+  ]);
+  await assert.rejects(readdir(join(fx.dir, "tmp")), /ENOENT/);
+  await plan.dispose();
+});
+
+test("a body-less definition creates no files", async (t) => {
+  const fx = await fixture(t);
+  await put(fx.global, "a.md", md("name: a"));
+  const plan = await fx.catalog.plan((await fx.catalog.get("a", fx.dir))!, { cwd: fx.dir });
+  assert.equal(plan.args.includes("--append-system-prompt"), false);
+  await assert.rejects(readdir(join(fx.dir, "tmp")), /ENOENT/);
+  await plan.dispose();
+});
+
+test("a launch failure after the prompt file exists leaves no temp files behind", async (t) => {
+  const fx = await fixture(t, { requiredTools: () => ["child_tool"] });
+  await put(fx.global, "a.md", md("name: a\ntools: ['-child_tool']", "body"));
+  await assert.rejects(
+    fx.catalog.plan((await fx.catalog.get("a", fx.dir))!, { cwd: fx.dir }),
+    /cannot remove required tool/,
+  );
+  assert.deepEqual(await readdir(join(fx.dir, "tmp")), []);
+});
+
+test("body @file lines resolve against the definition and expand into the prompt", async (t) => {
+  const fx = await fixture(t);
+  await put(fx.global, "notes/rules.txt", "RULES\nline two");
+  await put(fx.global, "a.md", md("name: a", "Intro\n@./notes/rules.txt\nOutro @./not-a-line"));
+  const definition = (await fx.catalog.get("a", fx.dir))!;
+  assert.match(definition.body, new RegExp(`^Intro\\n@${fx.global}/notes/rules\\.txt\\n`));
+  const plan = await fx.catalog.plan(definition, { cwd: fx.dir });
+  const promptPath = plan.args[plan.args.indexOf("--append-system-prompt") + 1]!;
+  assert.equal(await readFile(promptPath, "utf8"), "Intro\nRULES\nline two\nOutro @./not-a-line");
+  await plan.dispose();
+});
+
+test("a missing, binary or oversized @file fails the plan with the file and an action", async (t) => {
+  const fx = await fixture(t, {}, { definitionBodyFileMaxBytes: 1024 });
+  await put(fx.global, "a.md", md("name: a", "@./gone.txt"));
+  await put(fx.global, "b.md", md("name: b", "@./bin.dat"));
+  await writeFile(join(fx.global, "bin.dat"), Buffer.from([1, 0, 2]));
+  await put(fx.global, "c.md", md("name: c", "@./huge.txt"));
+  await writeFile(join(fx.global, "huge.txt"), "x".repeat(2000));
+  const plan = async (name: string) =>
+    fx.catalog.plan((await fx.catalog.get(name, fx.dir))!, { cwd: fx.dir });
+  await assert.rejects(plan("a"), /Cannot include .*gone\.txt.*ENOENT.*create the file/s);
+  await assert.rejects(plan("b"), /binary content/);
+  await assert.rejects(plan("c"), /over delegation\.definitionBodyFileMaxBytes \(1024\)/);
+  assert.equal((await readdir(join(fx.dir, "tmp")).catch(() => [])).length, 0);
+});
+
+test("skills resolve to pi paths; unknown skills fail the plan with an action", async (t) => {
+  const fx = await fixture(t);
+  fx.skills.set("review", "/skills/review/SKILL.md");
+  await put(fx.global, "ok.md", md("name: ok\nnoSkills: true\nskills: [review]"));
+  await put(fx.global, "bad.md", md("name: bad\nskills: [review, nope]"));
+  const ok = await fx.catalog.plan((await fx.catalog.get("ok", fx.dir))!, { cwd: fx.dir });
+  assert.deepEqual(ok.args.slice(ok.args.indexOf("--no-skills")), [
+    "--no-skills",
+    "--skill",
+    "/skills/review/SKILL.md",
+  ]);
+  await assert.rejects(
+    fx.catalog.plan((await fx.catalog.get("bad", fx.dir))!, { cwd: fx.dir }),
+    /skills pi cannot find: nope\. Install them/,
+  );
+});
+
+test("assignment models honor delegation.allowAgentModelOverrides and allowedAgentModels", async (t) => {
+  const definitionText = md("name: a\nmodel: def/model\nthinking: low");
+  const off = await fixture(t);
+  await put(off.global, "a.md", definitionText);
+  const definition = (await off.catalog.get("a", off.dir))!;
+  await assert.rejects(
+    off.catalog.plan(definition, { cwd: off.dir, model: "x/y" }),
+    /allowAgentModelOverrides is false/,
+  );
+  const unchanged = await off.catalog.plan(definition, { cwd: off.dir });
+  assert.deepEqual(unchanged.args.slice(0, 4), ["--model", "def/model", "--thinking", "low"]);
+
+  const on = await fixture(t, {}, { allowAgentModelOverrides: true, allowedAgentModels: ["x/y"] });
+  await put(on.global, "a.md", definitionText);
+  const onDefinition = (await on.catalog.get("a", on.dir))!;
+  await assert.rejects(
+    on.catalog.plan(onDefinition, { cwd: on.dir, model: "x/other" }),
+    /not in delegation\.allowedAgentModels/,
+  );
+  const picked = await on.catalog.plan(onDefinition, { cwd: on.dir, model: "x/y" });
+  assert.deepEqual(picked.args.slice(0, 2), ["--model", "x/y"]);
+  assert.equal(picked.args.includes("--thinking"), false);
+  const withThinking = await on.catalog.plan(onDefinition, {
+    cwd: on.dir,
+    model: "x/y",
+    thinking: "high",
+  });
+  assert.deepEqual(withThinking.args.slice(0, 4), ["--model", "x/y", "--thinking", "high"]);
+});
+
+test("an invalid assignment thinking level is refused with the valid levels", async (t) => {
+  const fx = await fixture(t);
+  await put(fx.global, "a.md", md("name: a"));
+  await assert.rejects(
+    fx.catalog.plan((await fx.catalog.get("a", fx.dir))!, { cwd: fx.dir, thinking: "turbo" }),
+    /"turbo" is not valid\. Use one of off, minimal/,
+  );
+});
+
+test("partial context inheritance asks the loader for the child's cwd and appends only selected files", async (t) => {
+  const seen: string[] = [];
+  const fx = await fixture(t, {
+    loadContextFiles: async (cwd) => {
+      seen.push(cwd);
+      return [
+        { path: "/g/AGENTS.md", kind: "global" },
+        { path: "/p/AGENTS.md", kind: "project" },
+      ];
+    },
+  });
+  await put(
+    fx.global,
+    "a.md",
+    md(
+      "name: a\ninheritProjectContext: true\ninheritGlobalContext: false\ninheritAncestorContext: false",
+    ),
+  );
+  await put(fx.global, "all.md", md("name: all\ninheritProjectContext: true"));
+  const plan = await fx.catalog.plan((await fx.catalog.get("a", fx.dir))!, { cwd: "/work" });
+  assert.deepEqual(plan.args.slice(0, 3), [
+    "--no-context-files",
+    "--append-system-prompt",
+    "/p/AGENTS.md",
+  ]);
+  assert.deepEqual(seen, ["/work"]);
+  const all = await fx.catalog.plan((await fx.catalog.get("all", fx.dir))!, { cwd: "/work" });
+  assert.equal(all.args.includes("--no-context-files"), false);
+  assert.deepEqual(seen, ["/work"]);
+});
+
+test("list resolves the harness once: absent means pi, a named harness is kept", async (t) => {
+  const fx = await fixture(t);
+  await put(fx.global, "plain.md", md("name: plain"));
+  await put(fx.global, "cc.md", md("name: cc\nharness: claude"));
+  const { definitions } = await fx.catalog.list(fx.dir);
+  assert.equal(definitions.find((d) => d.name === "plain")!.frontmatter.harness, "pi");
+  assert.equal(definitions.find((d) => d.name === "cc")!.frontmatter.harness, "claude");
+});

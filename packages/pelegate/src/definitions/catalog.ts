@@ -1,0 +1,328 @@
+// Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: async discovery over injected search roots (bundled < global < project), skipped-file warnings instead of throws, launch plans with disposable prompt files.
+
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import type {
+  AgentDefinition,
+  ContextFileRef,
+  DefinitionCatalog,
+  DefinitionFrontmatter,
+  DefinitionListing,
+  DefinitionOrigin,
+  DefinitionSource,
+  LaunchPlan,
+  LaunchPlanOptions,
+} from "../ports/definitions.ts";
+import type { Settings } from "../settings/schema.ts";
+import {
+  bodyModeOf,
+  composeFrontmatter,
+  contextInheritance,
+  definitionEnabled,
+  isThinkingLevel,
+  mergeBody,
+  unknownFrontmatterFields,
+  validateFrontmatter,
+  withDefaults,
+} from "./agent-definitions.ts";
+import { definitionLaunchArgs } from "./launch-args.ts";
+import { assertModelOverrideAllowed } from "./model-overrides.ts";
+
+const BODY_FILE_REFERENCE =
+  sep === "\\"
+    ? /^[ \t]*@((?:[\\/]|~[\\/]|\.{1,2}[\\/]|[A-Za-z]:[\\/]|\\\\).+?)[ \t]*$/gmu
+    : /^[ \t]*@((?:\/|~\/|\.\.?\/).+?)[ \t]*$/gmu;
+const PRIVATE_DIR_MODE = 0o700; // pelegate-protocol: prompt files must be readable by the owner only
+const PRIVATE_FILE_MODE = 0o600; // pelegate-protocol: prompt files must be readable by the owner only
+const HOME_PREFIX = /^~[\\/]/u;
+
+/** Splits a definition file into YAML frontmatter and body; throws on malformed YAML. */
+export type FrontmatterParser = (content: string) => {
+  frontmatter: Record<string, unknown>;
+  body: string;
+};
+
+export interface DefinitionCatalogOptions {
+  source: DefinitionSource;
+  /** pi's own parser, passed in by the root (definitions/ may not import pi). */
+  parseFrontmatter: FrontmatterParser;
+  getSettings(): Pick<Settings, "delegation">;
+  /** Extra user-global roots below `source.roots().global` in precedence (e.g. herdsman's old location). */
+  extraGlobalRoots?(cwd: string): readonly string[];
+  /** Context files visible from a cwd; used when a definition inherits only part of them. */
+  loadContextFiles?(cwd: string): Promise<readonly ContextFileRef[]>;
+  /** Tools the policy of `definition` may never remove (the child's own pelegate tools). */
+  requiredTools?(definition: AgentDefinition): readonly string[];
+  /** Where private prompt files are created. Defaults to the OS temp directory. */
+  tempRoot?: string;
+}
+
+interface Layer {
+  origin: DefinitionOrigin;
+  root: string;
+}
+
+function resolveBodyFileReferences(body: string, definitionPath: string): string {
+  return body.replace(BODY_FILE_REFERENCE, (_match, input: string) => {
+    const expanded = HOME_PREFIX.test(input)
+      ? resolve(homedir(), input.replace(HOME_PREFIX, ""))
+      : input;
+    return `@${isAbsolute(expanded) ? expanded : resolve(dirname(definitionPath), expanded)}`;
+  });
+}
+
+async function markdownFiles(root: string): Promise<string[]> {
+  const out: string[] = [];
+  for (const entry of await readdir(root, { withFileTypes: true })) {
+    const path = join(root, entry.name);
+    if (entry.isDirectory()) out.push(...(await markdownFiles(path)));
+    // Dotfile managers deploy definitions as symlinks; reading follows them.
+    else if ((entry.isFile() || entry.isSymbolicLink()) && entry.name.endsWith(".md"))
+      out.push(path);
+  }
+  return out;
+}
+
+const skipped = (path: string, cause: string) =>
+  `${cause}. ${path} was skipped; fix the file or remove it to silence this warning.`;
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export function createDefinitionCatalog(options: DefinitionCatalogOptions): DefinitionCatalog {
+  const { source } = options;
+
+  async function readLayer(
+    layer: Layer,
+    maxFileBytes: number,
+    warnings: string[],
+    signal?: AbortSignal,
+  ): Promise<AgentDefinition[]> {
+    let info;
+    try {
+      info = await stat(layer.root);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      warnings.push(
+        `Cannot read definition directory ${layer.root}: ${errorText(error)}. Check its permissions.`,
+      );
+      return [];
+    }
+    if (!info.isDirectory()) {
+      warnings.push(
+        `Definition path ${layer.root} is not a directory. Remove it or replace it with a directory of .md files.`,
+      );
+      return [];
+    }
+    const found = new Map<string, AgentDefinition>();
+    for (const path of (await markdownFiles(layer.root)).sort()) {
+      signal?.throwIfAborted();
+      if (path.endsWith(".example.md")) continue;
+      try {
+        const fileInfo = await stat(path);
+        if (fileInfo.size > maxFileBytes)
+          throw new Error(
+            `definition file is ${fileInfo.size} bytes, over delegation.definitionFileMaxBytes (${maxFileBytes})`,
+          );
+        const parsed = options.parseFrontmatter(await readFile(path, "utf8"));
+        const frontmatter = parsed.frontmatter as DefinitionFrontmatter;
+        if (frontmatter === null || typeof frontmatter !== "object" || Array.isArray(frontmatter))
+          throw new Error(
+            "frontmatter must be a YAML mapping. Write `key: value` lines between the --- fences",
+          );
+        validateFrontmatter(frontmatter, path, { allowBodyMode: true });
+        const name = frontmatter.name as string;
+        const earlier = found.get(name);
+        if (earlier) {
+          warnings.push(
+            skipped(
+              path,
+              `Definition ${JSON.stringify(name)} is already defined by ${earlier.path} in the same directory`,
+            ),
+          );
+          continue;
+        }
+        const unknown = unknownFrontmatterFields(frontmatter);
+        if (unknown.length)
+          warnings.push(
+            `${path}: unknown frontmatter field(s) ${unknown.join(", ")} are kept but have no effect. Check the spelling or remove them.`,
+          );
+        found.set(name, {
+          name,
+          path,
+          origin: layer.origin,
+          frontmatter,
+          body: resolveBodyFileReferences(parsed.body, path),
+        });
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        warnings.push(skipped(path, errorText(error)));
+      }
+    }
+    return [...found.values()];
+  }
+
+  function overlay(
+    definitions: Map<string, AgentDefinition>,
+    layer: readonly AgentDefinition[],
+    warnings: string[],
+  ): void {
+    for (const definition of layer) {
+      try {
+        const base = definitions.get(definition.name);
+        const { bodyMode: _bodyMode, ...overrideFrontmatter } = definition.frontmatter;
+        const effective: AgentDefinition = {
+          name: definition.name,
+          path: definition.path,
+          origin: definition.origin,
+          frontmatter: composeFrontmatter(
+            base?.frontmatter,
+            base ? overrideFrontmatter : definition.frontmatter,
+            definition.name,
+          ),
+          body: base
+            ? mergeBody(base.body, definition.body, bodyModeOf(definition.frontmatter))
+            : definition.body,
+        };
+        validateFrontmatter(effective.frontmatter, definition.path);
+        definitions.set(effective.name, effective);
+      } catch (error) {
+        warnings.push(skipped(definition.path, errorText(error)));
+      }
+    }
+  }
+
+  async function list(cwd: string, signal?: AbortSignal): Promise<DefinitionListing> {
+    const maxFile = options.getSettings().delegation.definitionFileMaxBytes;
+    const roots = source.roots(cwd);
+    const layers: Layer[] = [
+      { origin: "builtin", root: roots.builtin },
+      ...(options.extraGlobalRoots?.(cwd) ?? []).map((root) => ({
+        origin: "global" as const,
+        root,
+      })),
+      { origin: "global", root: roots.global },
+      ...(roots.project ? [{ origin: "project" as const, root: roots.project }] : []),
+    ];
+    const warnings: string[] = [];
+    const definitions = new Map<string, AgentDefinition>();
+    for (const layer of layers)
+      overlay(definitions, await readLayer(layer, maxFile, warnings, signal), warnings);
+    const effective = [...definitions.values()]
+      .map(withDefaults)
+      .sort((left, right) => left.name.localeCompare(right.name));
+    const names = new Set(effective.map((definition) => definition.name));
+    for (const definition of effective)
+      for (const reference of definition.frontmatter.agents ?? [])
+        if (!names.has(reference))
+          warnings.push(
+            `Agent ${definition.name} (${definition.path}) lists agents entry ${JSON.stringify(reference)}, which no definition provides; delegating to it will fail. Add that definition or remove the entry.`,
+          );
+    return { definitions: effective, warnings };
+  }
+
+  async function get(name: string, cwd: string, signal?: AbortSignal) {
+    const { definitions } = await list(cwd, signal);
+    return definitions.find(
+      (definition) => definition.name === name && definitionEnabled(definition),
+    );
+  }
+
+  async function expandBodyFiles(body: string, maxBytes: number): Promise<string> {
+    const matches = [...body.matchAll(BODY_FILE_REFERENCE)];
+    if (!matches.length) return body;
+    let out = "";
+    let cursor = 0;
+    for (const match of matches) {
+      const path = match[1]!;
+      let text: string;
+      try {
+        const info = await stat(path);
+        if (!info.isFile()) throw new Error("not a regular file");
+        if (info.size > maxBytes)
+          throw new Error(
+            `file is ${info.size} bytes, over delegation.definitionBodyFileMaxBytes (${maxBytes})`,
+          );
+        const buffer = await readFile(path);
+        if (buffer.includes(0)) throw new Error("binary content");
+        text = new TextDecoder("utf-8", { fatal: true }).decode(buffer);
+      } catch (error) {
+        throw new Error(
+          `Cannot include ${path} referenced by the definition body: ${errorText(error)}. Fix the @path line in the definition or create the file.`,
+          { cause: error },
+        );
+      }
+      out += body.slice(cursor, match.index) + text;
+      cursor = match.index + match[0].length;
+    }
+    return out + body.slice(cursor);
+  }
+
+  async function plan(
+    definition: AgentDefinition,
+    request: LaunchPlanOptions,
+  ): Promise<LaunchPlan> {
+    const { delegation } = options.getSettings();
+    if (request.model !== undefined) assertModelOverrideAllowed(request.model, delegation);
+    if (request.thinking !== undefined && !isThinkingLevel(request.thinking))
+      throw new Error(
+        `Thinking level ${JSON.stringify(request.thinking)} is not valid. Use one of off, minimal, low, medium, high, xhigh, max.`,
+      );
+    const skillNames =
+      definition.frontmatter.harness === "claude" ? [] : (definition.frontmatter.skills ?? []);
+    const skillRefs = skillNames.length ? await source.resolveSkills(skillNames, request.cwd) : [];
+    const resolved = new Set(skillRefs.map((skill) => skill.name));
+    const missingSkills = skillNames.filter((name) => !resolved.has(name));
+    if (missingSkills.length)
+      throw new Error(
+        `Agent ${definition.name} lists skills pi cannot find: ${missingSkills.join(", ")}. Install them or remove them from the definition's skills.`,
+      );
+    const body = definition.body
+      ? await expandBodyFiles(definition.body, delegation.definitionBodyFileMaxBytes)
+      : "";
+    const inheritance = contextInheritance(definition);
+    const partial = !(inheritance.global && inheritance.ancestor && inheritance.project);
+    const contextFiles =
+      partial && options.loadContextFiles ? await options.loadContextFiles(request.cwd) : undefined;
+
+    const claude = definition.frontmatter.harness === "claude";
+    let dir: string | undefined;
+    const dispose = async () => {
+      const target = dir;
+      dir = undefined;
+      if (target) await rm(target, { recursive: true, force: true });
+    };
+    try {
+      let bodyPromptPath: string | undefined;
+      if (body && !claude) {
+        const root = options.tempRoot ?? tmpdir();
+        await mkdir(root, { recursive: true });
+        dir = await mkdtemp(join(root, "pelegate-def-"));
+        await chmod(dir, PRIVATE_DIR_MODE);
+        bodyPromptPath = join(dir, "body.md");
+        await writeFile(bodyPromptPath, body, {
+          encoding: "utf8",
+          mode: PRIVATE_FILE_MODE,
+          flag: "wx",
+        });
+      }
+      const args = definitionLaunchArgs(definition, {
+        ...(request.model === undefined ? {} : { model: request.model }),
+        ...(request.thinking === undefined ? {} : { thinking: request.thinking }),
+        ...(bodyPromptPath === undefined ? {} : { bodyPromptPath }),
+        ...(claude && body ? { bodyPrompt: body } : {}),
+        ...(contextFiles === undefined ? {} : { contextFiles }),
+        skillPaths: skillRefs.map((skill) => skill.path),
+        requiredTools: options.requiredTools?.(definition) ?? [],
+      });
+      return { args, dispose };
+    } catch (error) {
+      await dispose();
+      throw error;
+    }
+  }
+
+  return { list, get, plan };
+}

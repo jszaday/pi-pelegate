@@ -6,11 +6,11 @@ Each entry gives the purpose, the parameters (from the tool's schema), the resul
 
 ## Owner tools
 
-Owner tools are available to a top-level session and to any child whose depth is below `delegation.maxAgentDepth`.
+Owner tools are available to a top-level session and to any child whose depth is below `delegation.maxAgentDepth`. A top-level Claude Code session gets the same tools, with the same gates, from `pelegate mcp` (named `mcp__pelegate__<tool>`; see "Claude Code as an owner" in `docs/cli.md`); results and asks reach it as wake-ups through `hook rewake`, not as automatic messages.
 
 ### `delegate_agent`
 
-Purpose: start one fresh, bounded assignment in its own `hc` terminal, running a new pi session from an agent definition. The agent runs asynchronously; its result and any questions arrive as messages, so the caller must not poll.
+Purpose: start one fresh, bounded assignment in its own `hc` terminal, running a new session from an agent definition. A definition runs on the harness its frontmatter names: pi by default, or Claude Code with `harness: claude`; `list_agents` shows it. The agent runs asynchronously; its result and any questions arrive as messages, so the caller must not poll.
 
 Parameters:
 
@@ -143,7 +143,7 @@ Parameters:
 
 - `include_finished` (boolean, optional): also list finished agents.
 
-Result: one line per agent (with its usage, and its usage with descendants when that differs, when published) and per definition (name, origin, enabled or disabled, model when set), a line such as `3 finished hidden; call list_agents with include_finished: true to see them` when some are hidden, the permitted models when applicable, and warnings such as unreadable mailboxes or definition files that were skipped.
+Result: one line per agent (with its usage, and its usage with descendants when that differs, when published) and per definition (name, origin, enabled or disabled, harness `pi` or `claude`, model when set; the structured result lists each definition as `{ name, harness }`), a line such as `3 finished hidden; call list_agents with include_finished: true to see them` when some are hidden, the permitted models when applicable, and warnings such as unreadable mailboxes or definition files that were skipped.
 
 Failure cases: `hc` or the store unreadable (`hc_unavailable`, `io`); the listing still names what could be read where it can.
 
@@ -172,7 +172,7 @@ Failure cases: an empty `peer` or `message`, this session's own id, or a name sh
 
 ## Child tools
 
-Child tools are registered only inside a child session (one launched by `delegate_agent` or `resume_agent`). They talk to the child's owner through the mailbox.
+Child tools are registered only inside a child session (one launched by `delegate_agent` or `resume_agent`). They talk to the child's owner through the mailbox. A child that runs as Claude Code gets the same three child tools, plus `whoami`, from `pelegate mcp` (named `mcp__pelegate__<tool>` there); it gets no owner tools and no peer tools (see "Claude Code as a delegated child" in `docs/cli.md`).
 
 ### `await_owner`
 

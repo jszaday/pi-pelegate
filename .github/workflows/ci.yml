@@ -32,7 +32,70 @@ jobs:
           cache: npm
       - run: npm ci
         timeout-minutes: 5
-      # Format check, typecheck, lint (warnings denied), architecture/literal/TODO checks, unit tests.
-      # The opt-in smoke test (PELEGATE_SMOKE=1, needs the `pi` and `hc` binaries) is deliberately not run here.
+      # Format check, typecheck, lint (warnings denied), architecture/literal/TODO/workspace checks and
+      # unit tests, over both packages. The opt-in smoke test (PELEGATE_SMOKE=1, needs the `pi` and `hc`
+      # binaries) is deliberately not run here.
       - run: npm run validate
         timeout-minutes: 10
+
+  # What a user installs: pack both workspace packages, install the tarballs into an empty directory
+  # and run the CLI from the installed copy. The packed `pelegate` points at compiled `dist/`.
+  pack-install:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [22.19.0, 24]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+      - run: npm ci
+        timeout-minutes: 5
+      - name: Pack both packages
+        run: |
+          mkdir "$RUNNER_TEMP/tarballs"
+          npm pack -w pelegate -w @jszaday/pi-pelegate --pack-destination "$RUNNER_TEMP/tarballs"
+      - name: package.json is unchanged by packing
+        run: git diff --exit-code -- packages/pelegate/package.json packages/pi-pelegate/package.json
+      - name: Install the tarballs into an empty directory
+        run: |
+          mkdir "$RUNNER_TEMP/install"
+          cd "$RUNNER_TEMP/install"
+          npm init -y > /dev/null
+          # The pi packages and typebox are peer dependencies the host supplies. Skip the pi packages
+          # (not needed to run the CLI) and add typebox by hand; `npm run pack:smoke` covers a
+          # standalone install of pelegate alone, where npm installs the peer itself.
+          npm install --no-audit --no-fund --legacy-peer-deps typebox "$RUNNER_TEMP"/tarballs/*.tgz
+      - name: pelegate --help and --version run from the installed copy
+        run: |
+          cd "$RUNNER_TEMP/install"
+          ./node_modules/.bin/pelegate --help
+          ./node_modules/.bin/pelegate --version
+
+  # The deeper packaging checks (dist exports, the experimental subpath, hidden test helpers, and the
+  # installed pi-pelegate resolving the installed pelegate) in one script, also runnable locally.
+  pack-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [22.19.0, 24]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+      - run: npm ci
+        timeout-minutes: 5
+      - run: npm run pack:smoke
+        timeout-minutes: 5

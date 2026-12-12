@@ -1,0 +1,64 @@
+{
+  "name": "pelegate",
+  "version": "0.1.0",
+  "description": "Host-neutral runtime and CLI for delegated agents and peer messaging on herdr-core. Includes an experimental Claude Code integration.",
+  "keywords": [
+    "claude-code",
+    "delegation",
+    "herdr-core",
+    "mcp",
+    "subagents"
+  ],
+  "homepage": "https://github.com/jszaday/pi-pelegate#readme",
+  "bugs": {
+    "url": "https://github.com/jszaday/pi-pelegate/issues"
+  },
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jszaday/pi-pelegate.git",
+    "directory": "packages/pelegate"
+  },
+  "bin": {
+    "pelegate": "./src/cli/main.ts"
+  },
+  "files": [
+    "src",
+    "!src/**/*.test.ts",
+    "claude-plugin",
+    "NOTICE"
+  ],
+  "type": "module",
+  "exports": {
+    "./ports/*": "./src/ports/*.ts",
+    "./settings/*": "./src/settings/*.ts",
+    "./kinds/*": "./src/kinds/*.ts",
+    "./backend/*": "./src/backend/*.ts",
+    "./store/*": "./src/store/*.ts",
+    "./core/*": "./src/core/*.ts",
+    "./services/*": "./src/services/*.ts",
+    "./definitions/*": "./src/definitions/*.ts",
+    "./tools/*": "./src/tools/*.ts",
+    "./child-tools/*": "./src/child-tools/*.ts",
+    "./presentation/*": "./src/presentation/*.ts",
+    "./cli/*": "./src/cli/*.ts",
+    "./adapters/*": "./src/adapters/*.ts",
+    "./runtime/*": "./src/runtime/*.ts",
+    "./experimental/claude": "./src/experimental/claude.ts",
+    "./testing/*": "./test/support/*.ts",
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "prepack": "node ../../scripts/pack-rewrite.ts prepack",
+    "postpack": "node ../../scripts/pack-rewrite.ts postpack"
+  },
+  "peerDependencies": {
+    "typebox": "*"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  }
+}

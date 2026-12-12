@@ -1,0 +1,57 @@
+{
+  "name": "@jszaday/pi-pelegate",
+  "version": "0.1.0",
+  "description": "Pi extension for agent messaging and delegation on herdr-core.",
+  "keywords": [
+    "delegation",
+    "herdr-core",
+    "pi",
+    "pi-extension",
+    "pi-package",
+    "subagents"
+  ],
+  "homepage": "https://github.com/jszaday/pi-pelegate#readme",
+  "bugs": {
+    "url": "https://github.com/jszaday/pi-pelegate/issues"
+  },
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jszaday/pi-pelegate.git",
+    "directory": "packages/pi-pelegate"
+  },
+  "files": [
+    "src",
+    "!src/**/*.test.ts",
+    "skills",
+    "NOTICE"
+  ],
+  "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "smoke": "node scripts/smoke.ts",
+    "smoke:pi-bg": "node scripts/smoke-pi-bg.ts"
+  },
+  "dependencies": {
+    "pelegate": "0.1.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ],
+    "skills": [
+      "./skills"
+    ]
+  }
+}

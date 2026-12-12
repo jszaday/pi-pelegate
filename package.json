@@ -1,15 +1,8 @@
 {
-  "name": "@jszaday/pi-pelegate",
+  "name": "pi-pelegate-workspace",
   "version": "0.1.0",
-  "description": "Pi extension for agent messaging and delegation on herdr-core.",
-  "keywords": [
-    "delegation",
-    "herdr-core",
-    "pi",
-    "pi-extension",
-    "pi-package",
-    "subagents"
-  ],
+  "private": true,
+  "description": "Workspace root of pelegate (host-neutral runtime and CLI) and pi-pelegate (the pi extension). Not published.",
   "homepage": "https://github.com/jszaday/pi-pelegate#readme",
   "bugs": {
     "url": "https://github.com/jszaday/pi-pelegate/issues"
@@ -19,27 +12,24 @@
     "type": "git",
     "url": "git+https://github.com/jszaday/pi-pelegate.git"
   },
-  "files": [
-    "src",
-    "!src/**/*.test.ts",
-    "skills",
-    "NOTICE"
+  "workspaces": [
+    "packages/*"
   ],
   "type": "module",
-  "publishConfig": {
-    "access": "public"
-  },
   "scripts": {
-    "test": "node --experimental-test-module-mocks --import=./scripts/test-env.mjs --test --test-timeout=10000",
+    "test": "node --experimental-test-module-mocks --import=./scripts/test-env.mjs --test --test-timeout=10000 \"packages/*/src/**/*.test.ts\" \"packages/*/test/**/*.test.ts\" \"test/*.test.ts\"",
     "typecheck": "tsc --noEmit",
     "lint": "oxlint",
     "format": "oxfmt",
     "format:check": "oxfmt --check",
     "docs:settings": "node scripts/gen-settings-doc.ts",
+    "docs:cli": "node scripts/gen-cli-doc.ts",
     "hc:schema": "node scripts/refresh-hc-schema.ts",
+    "pack:smoke": "node scripts/pack-smoke.ts",
     "check": "node scripts/check.mjs",
-    "smoke": "node scripts/smoke.ts",
-    "smoke:pi-bg": "node scripts/smoke-pi-bg.ts",
+    "smoke": "npm run smoke -w @jszaday/pi-pelegate",
+    "smoke:pi-bg": "npm run smoke:pi-bg -w @jszaday/pi-pelegate",
+    "version:sync": "node scripts/version-sync.ts",
     "validate": "npm run format:check && npm run typecheck && npm run lint -- --deny-warnings && npm run check && npm run test"
   },
   "devDependencies": {
@@ -54,21 +44,15 @@
     "typebox": "^1.3.7",
     "typescript": "7.0.2"
   },
-  "peerDependencies": {
-    "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*",
-    "typebox": "*"
-  },
   "engines": {
     "node": ">=22.19.0"
   },
   "pi": {
     "extensions": [
-      "./src/index.ts"
+      "./packages/pi-pelegate/src/index.ts"
     ],
     "skills": [
-      "./skills"
+      "./packages/pi-pelegate/skills"
     ]
   }
 }

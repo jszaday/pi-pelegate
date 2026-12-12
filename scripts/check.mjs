@@ -1,22 +1,43 @@
-// Runs the architecture checks against src/ and the deferred-work tag check (issue-numbered tags, no TODO.md) against the repository;
-// exits 1 on any finding.
+// Runs the architecture checks against every package's src/, the deferred-work tag check (issue-numbered tags, no TODO.md) and the
+// workspace consistency check (lockstep versions, license files) against the repository; exits 1 on any finding.
+import { readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkLayers } from "./check-layers.ts";
 import { checkLiterals } from "./check-literals.ts";
 import { checkTodos } from "./check-todos.ts";
 import { formatFinding } from "./check-util.ts";
+import { pendingBackups, restoreHint } from "./pack-rewrite.ts";
+import { checkWorkspace } from "./version-sync.ts";
 
-const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const src = join(root, "src");
+// `node scripts/check.mjs [root]`: the repository root defaults to this script's parent (tests pass a temp tree).
+const root = process.argv[2] ?? join(dirname(fileURLToPath(import.meta.url)), "..");
+// An interrupted `npm pack` leaves a rewritten package.json (exports point at dist/), which would make
+// every other check report misleading findings. Say what to do and stop.
+const pending = pendingBackups(root);
+if (pending.length > 0) {
+  for (const dir of pending) console.error(`[pack] ${restoreHint(dir)}`);
+  console.error("check failed: an interrupted pack left a backup; no other check was run");
+  process.exit(1);
+}
+const packages = readdirSync(join(root, "packages"), { withFileTypes: true })
+  .filter((entry) => entry.isDirectory())
+  .map((entry) => entry.name)
+  .sort();
 const findings = [
-  ...checkLiterals(src).map((f) => ({ check: "literals", f })),
-  ...checkLayers(src).map((f) => ({ check: "layers", f })),
+  ...packages.flatMap((pkg) => {
+    const src = join(root, "packages", pkg, "src");
+    return [
+      ...checkLiterals(src).map((f) => ({ check: "literals", f })),
+      ...checkLayers(src, undefined, { pkg }).map((f) => ({ check: "layers", f })),
+    ];
+  }),
   ...checkTodos(root).map((f) => ({ check: "todos", f })),
+  ...checkWorkspace(root).map((f) => ({ check: "workspace", f })),
 ];
 for (const { check, f } of findings) console.error(`[${check}] ${formatFinding(f, root)}`);
 if (findings.length > 0) {
   console.error(`check failed: ${findings.length} finding(s)`);
   process.exit(1);
 }
-console.log("check ok: literals, layers and TODO tags clean");
+console.log("check ok: literals, layers, TODO tags and workspace consistency clean");
