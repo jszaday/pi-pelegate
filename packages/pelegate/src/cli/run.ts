@@ -18,6 +18,7 @@ import type { FirstNoticeNotifier } from "./notifier.ts";
 import type { OwnerWakeRecord } from "../adapters/claude-owner-notifier.ts";
 
 export const EXIT_OK = 0;
+export const EXIT_TOOL_ERROR = 1; // pelegate-protocol: documented CLI exit code (`tool`: the tool reported an error)
 export const EXIT_SERVICE = 2; // pelegate-protocol: documented CLI exit code
 export const EXIT_TIMEOUT = 3; // pelegate-protocol: documented CLI exit code
 /** `hook rewake` exit 2 means "a message was delivered, wake Claude" (Claude Code's asyncRewake contract). */
@@ -90,6 +91,9 @@ export async function runCommand(
     case "mcp":
       await deps.serveMcp();
       return EXIT_OK;
+    case "tool":
+      // Needs no session, hc or peers, so the composition root runs it before building any of them.
+      throw new Error("pelegate tool is dispatched by the composition root (cli/main.ts)");
     case "watch":
       return watch(command.timeoutMs, mode, deps);
     case "hook":

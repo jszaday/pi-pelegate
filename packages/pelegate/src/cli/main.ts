@@ -20,6 +20,7 @@ import { claudeMcpConfig } from "../core/claude-launch.ts";
 import { GUARD_POLL_MS, nodeGuardHost, runGuard } from "../adapters/freehand-guard.ts";
 import { startFreehandGuard } from "../adapters/freehand-guard-client.ts";
 import { spawnFreehand } from "../adapters/freehand-process.ts";
+import { callToolSocket } from "../adapters/tool-transport.ts";
 import {
   CALLS_DIR_ENV,
   CALLS_RUN_ENV,
@@ -64,6 +65,7 @@ import {
   stopExit,
 } from "./hook.ts";
 import { createMcpServer, serveLines } from "./mcp.ts";
+import { runToolClient } from "./tool-client.ts";
 import { mcpTools } from "./mcp-tools.ts";
 import { openOwnerMcp } from "./owner-main.ts";
 import { FirstNoticeNotifier, withoutRefusalAlerts, withoutRefusalLogs } from "./notifier.ts";
@@ -154,6 +156,15 @@ async function run(
     );
     return 0;
   }
+  // `tool` talks to the owner's socket only: no session, hc or peer service is built for it.
+  if (command.name === "tool")
+    return runToolClient(command, {
+      env: readProcessEnv(),
+      readStdin: () => collectText(process.stdin),
+      call: callToolSocket,
+      out: (text) => console.log(text),
+      err,
+    });
   const env = readProcessEnv();
   const childMode = hasChildContract(env);
   const ownerMcp = command.name === "mcp" && !childMode;

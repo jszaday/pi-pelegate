@@ -4,7 +4,7 @@
 // otherwise, and commands.test.ts checks that every entry is complete. Pure: no I/O.
 
 import type { Command } from "./args.ts";
-import { EXIT_OK, EXIT_SERVICE, EXIT_TIMEOUT, EXIT_USAGE } from "./run.ts";
+import { EXIT_OK, EXIT_SERVICE, EXIT_TIMEOUT, EXIT_TOOL_ERROR, EXIT_USAGE } from "./run.ts";
 
 const MS_PER_MINUTE = 60_000; // pelegate-protocol: unit conversion
 
@@ -20,6 +20,7 @@ export type CommandKey =
   | "message"
   | "watch"
   | "mcp"
+  | "tool"
   | "hook settings"
   | "hook mcp-config"
   | "hook rewake"
@@ -35,6 +36,7 @@ export function keyOf(command: Command): CommandKey {
     case "message":
     case "watch":
     case "mcp":
+    case "tool":
       return command.name;
     case "hook":
       return `hook ${command.action}`;
@@ -57,6 +59,10 @@ export const ENV_VARS = {
     "Agent directory that holds settings.json and the default data root (default: ~/.pi/agent).",
   PELEGATE_CLI_DEBUG: "Set to 1 to print debug logs to stderr.",
   PELEGATE_CLI_PROJECT_TRUSTED: "Set to 1 to load project settings and definitions.",
+  PELEGATE_TOOL_SOCKET:
+    "Set by an owner's launcher in its shell: the Unix socket `tool` talks to (the owner runtime serves its tools there).",
+  PELEGATE_TOOL_TOKEN:
+    "Set by an owner's launcher in its shell: the per-start token `tool` presents to the owner. Never print it.",
   HC_TERMINAL_ID: "Set by hc: the terminal this process runs in.",
   HC_TERMINAL_SOCKET: "Set by hc: the socket of the core this terminal belongs to.",
 } as const;
@@ -65,6 +71,7 @@ export type EnvName = keyof typeof ENV_VARS;
 /** The exit codes, described once; entries list the subset each can return. */
 export const EXIT_MEANINGS = {
   [EXIT_OK]: "success",
+  [EXIT_TOOL_ERROR]: "a tool reported an error (`tool`)",
   [EXIT_SERVICE]: "service failure",
   [EXIT_TIMEOUT]: "watch timed out",
   [EXIT_USAGE]: "usage or configuration error",
@@ -73,8 +80,10 @@ export const EXIT_MEANINGS = {
 /** One `--name [VALUE]` option of a command. */
 export interface FlagSpec {
   long: string;
-  /** Placeholder for the value, e.g. `N`; the value must be a positive whole number. */
+  /** Placeholder for the value, e.g. `N`; the value must be a positive whole number unless `anyValue`. */
   value?: string;
+  /** The value is taken as given (the command validates it), not as a whole number. */
+  anyValue?: true;
   summary: string;
 }
 
@@ -245,6 +254,65 @@ const SPECS = {
     env: [...PEER_ENV, "PELEGATE_CLI_PROJECT_TRUSTED"],
     build: () => ({ command: { name: "mcp" } }),
   },
+  tool: {
+    key: "tool",
+    path: ["tool"],
+    args: "[<name>]",
+    summary: "Call an owner tool from a shell, arguments as JSON on stdin (experimental)",
+    description:
+      "Call one of the owner tools (delegate_agent, list_agents, steer_agent and the rest) from a shell, for a host that has bash but no MCP. The tool's arguments are one JSON object on stdin, which `--json -` names; empty stdin means {}. The call goes over a Unix socket (mode 0600, under the data root) to the long-lived owner runtime that serves it, found through PELEGATE_TOOL_SOCKET and authenticated with PELEGATE_TOOL_TOKEN, both of which the owner's launcher puts in its shell. The tool's text result is printed on stdout; a tool error is printed on stderr and exits 1. With no name, print the names of the served tools. A call is never retried: it may have taken effect. Experimental: only owner launchers for hosts without MCP serve a socket.",
+    group: "other",
+    flags: [
+      {
+        long: "--json",
+        value: "-",
+        anyValue: true,
+        summary: "Read the tool's arguments as one JSON object from stdin (the only source; `-`).",
+      },
+    ],
+    text: false,
+    noTextReason: "stdout is the tool's own text",
+    examples: [
+      "pelegate tool",
+      "pelegate tool list_agents --json - </dev/null",
+      `echo '{"agent":"reviewer"}' | pelegate tool stop_agent --json -`,
+    ],
+    exitCodes: {
+      [EXIT_OK]: "the tool ran; its text is on stdout",
+      [EXIT_TOOL_ERROR]: "the tool reported an error; its text is on stderr",
+      [EXIT_SERVICE]: "the owner could not be reached, or refused this caller",
+      [EXIT_USAGE]: "unknown tool, or bad input on stdin",
+    },
+    env: ["PELEGATE_TOOL_SOCKET", "PELEGATE_TOOL_TOKEN"],
+    build: ({ flags, positionals }) => {
+      if (positionals.length > 1)
+        return {
+          error: `\`tool\` takes one tool name, got ${JSON.stringify(positionals.join(" "))}. Action: pass the arguments as JSON on stdin with \`--json -\`.`,
+        };
+      const [tool] = positionals;
+      const json = flags.get("--json");
+      if (json !== undefined && json !== "-")
+        return {
+          error: `\`--json\` reads stdin only, so its value must be \`-\`, got ${JSON.stringify(json)}. Action: pipe the JSON in and pass \`--json -\`.`,
+        };
+      if (tool === undefined && json !== undefined)
+        return {
+          error:
+            "`--json -` needs a tool name. Action: run `pelegate tool <name> --json -`; run plain `pelegate tool` to list the names.",
+        };
+      if (tool !== undefined && json === undefined)
+        return {
+          error: `\`tool ${tool}\` needs its arguments as JSON on stdin. Action: run \`echo '{}' | pelegate tool ${tool} --json -\` (use \`{}\` when the tool takes none).`,
+        };
+      return {
+        command: {
+          name: "tool",
+          ...(tool === undefined ? {} : { tool }),
+          json: json !== undefined,
+        },
+      };
+    },
+  },
   "hook settings": {
     key: "hook settings",
     path: ["hook", "settings"],
@@ -361,6 +429,7 @@ const ORDER: readonly CommandKey[] = [
   "message",
   "watch",
   "mcp",
+  "tool",
   "hook settings",
   "hook mcp-config",
   "hook rewake",

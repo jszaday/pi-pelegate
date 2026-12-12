@@ -21,6 +21,7 @@ export type Command =
   | { name: "message"; peer: string; text: string }
   | { name: "watch"; timeoutMs: number }
   | { name: "mcp" }
+  | { name: "tool"; tool?: string; json: boolean }
   | { name: "hook"; action: "settings" }
   | { name: "hook"; action: "mcp-config" }
   | { name: "hook"; action: "stop" }
@@ -198,6 +199,14 @@ function parseCommand(spec: CommandSpec, rest: readonly string[]): ParseResult {
       );
     }
     const raw = rest[++i];
+    if (flag.anyValue === true) {
+      if (raw === undefined)
+        return usage(
+          `\`${flag.long}\` needs a value. Action: pass e.g. \`${flag.long} ${flag.value}\`.`,
+        );
+      flags.set(flag.long, raw);
+      continue;
+    }
     if (raw === undefined || !/^[1-9][0-9]*$/.test(raw))
       return usage(
         `\`${flag.long}\` needs a positive whole number of milliseconds, got ${raw === undefined ? "nothing" : JSON.stringify(raw)}. Action: pass e.g. \`${flag.long} 60000\`.`,

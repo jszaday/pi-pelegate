@@ -17,7 +17,7 @@ Output is JSON by default (the service outcome, `{ "ok": true, "value": ... }` o
 
 Options valid for every command: `-h` or `--help` shows help (also after any command), `-V` or `--version` prints the version, and `--text` selects human-readable output where the command has it. Unknown options exit 64.
 
-Exit codes: 0 success; 2 service failure; 3 watch timed out; 64 usage or configuration error.
+Exit codes: 0 success; 1 a tool reported an error (`tool`); 2 service failure; 3 watch timed out; 64 usage or configuration error.
 
 ### Environment
 
@@ -28,6 +28,8 @@ Exit codes: 0 success; 2 service failure; 3 watch timed out; 64 usage or configu
 - `PI_CODING_AGENT_DIR`: Agent directory that holds settings.json and the default data root (default: ~/.pi/agent).
 - `PELEGATE_CLI_DEBUG`: Set to 1 to print debug logs to stderr.
 - `PELEGATE_CLI_PROJECT_TRUSTED`: Set to 1 to load project settings and definitions.
+- `PELEGATE_TOOL_SOCKET`: Set by an owner's launcher in its shell: the Unix socket `tool` talks to (the owner runtime serves its tools there).
+- `PELEGATE_TOOL_TOKEN`: Set by an owner's launcher in its shell: the per-start token `tool` presents to the owner. Never print it.
 - `HC_TERMINAL_ID`: Set by hc: the terminal this process runs in.
 - `HC_TERMINAL_SOCKET`: Set by hc: the socket of the core this terminal belongs to.
 
@@ -140,6 +142,26 @@ Exit codes: 0 printed.
 
 ### Other commands
 
+#### `pelegate tool [--json -] [<name>]`
+
+Call one of the owner tools (delegate_agent, list_agents, steer_agent and the rest) from a shell, for a host that has bash but no MCP. The tool's arguments are one JSON object on stdin, which `--json -` names; empty stdin means {}. The call goes over a Unix socket (mode 0600, under the data root) to the long-lived owner runtime that serves it, found through PELEGATE_TOOL_SOCKET and authenticated with PELEGATE_TOOL_TOKEN, both of which the owner's launcher puts in its shell. The tool's text result is printed on stdout; a tool error is printed on stderr and exits 1. With no name, print the names of the served tools. A call is never retried: it may have taken effect. Experimental: only owner launchers for hosts without MCP serve a socket.
+
+Options:
+
+- `--json -`: Read the tool's arguments as one JSON object from stdin (the only source; `-`).
+
+There is no `--text` mode: stdout is the tool's own text.
+
+```sh
+pelegate tool
+pelegate tool list_agents --json - </dev/null
+echo '{"agent":"reviewer"}' | pelegate tool stop_agent --json -
+```
+
+Exit codes: 0 the tool ran; its text is on stdout; 1 the tool reported an error; its text is on stderr; 2 the owner could not be reached, or refused this caller; 64 unknown tool, or bad input on stdin.
+
+Environment: `PELEGATE_TOOL_SOCKET`, `PELEGATE_TOOL_TOKEN`.
+
 #### `pelegate version`
 
 Print `pelegate <version>` to stdout.
@@ -235,6 +257,29 @@ or in a project `.mcp.json`:
 ```
 
 Run Claude Code inside an `hc` terminal, or every peer tool fails with `peers_unavailable`.
+
+## Owner tools from bash (`pelegate tool`)
+
+Experimental. A host that has a shell but no MCP (FreeHand is the first) reaches the owner tools (`delegate_agent`, `list_agents`, `steer_agent` and the rest) with `pelegate tool <name> --json -`. The arguments are one JSON object on stdin, so quotes, apostrophes and `$HOME` in a task need no shell quoting: use a quoted heredoc.
+
+```sh
+pelegate tool delegate_agent --json - <<'EOF'
+{"definition": "worker", "label": "w1", "task": "Run `echo it's pong` and report the output."}
+EOF
+pelegate tool list_agents --json - </dev/null
+pelegate tool            # no name: print the served tool names
+```
+
+The result text goes to stdout. Exit codes: 0 the tool ran, 1 the tool reported an error (its text is on stderr), 2 the owner could not be reached or refused the caller, 64 an unknown tool or bad input. Failures name the cause and the action. A call is never retried, because it may have taken effect; when the owner closes the connection mid-call, check the effect (for example with `list_agents`) before repeating it.
+
+The server side is the owner's launcher, which starts the long-lived owner runtime, serves its tools over a Unix socket (`adapters/tool-server.ts`, contract in `ports/tool-server.ts`) and puts `PELEGATE_TOOL_SOCKET` and `PELEGATE_TOOL_TOKEN` in the environment of its shell, and only there. Unlike a persistent MCP proxy it has no idle timeout.
+
+How the caller is checked. Node cannot read the peer's credentials (`SO_PEERCRED`), so the server does not learn the caller's uid or process. It relies on two things instead:
+
+- The kernel's mode check: the socket is `<data root>/tools/<hash of the session id>.sock`, mode 0600, in a 0700 directory that must be a real directory owned by the user (no link, no group or other access, data root resolved with `realpath`), so only the same user can open it.
+- A random 256-bit token generated at each start, held in memory and in the host's shell environment, compared in constant time, never logged and never printed by the client. It binds the caller to this one server, which serves one session's tools and no other's; a restarted owner has a new token, so a shell from before the restart is refused with an instruction to open a fresh one. The token proves that the caller was handed the owner's shell environment; it is not a defence against another process of the same user that can read that environment.
+
+Other behavior: a socket file with no listener is replaced at start; a live server for the same session makes start refuse; a path that is not a socket is never deleted. A Unix socket path holds about 107 bytes, so the file name is a 16-hex-character hash of the session id and a data root that makes the path too long fails with the length and a suggestion to set a shorter `PELEGATE_DATA_DIR`. A request is one newline-ended JSON object of at most 1 MiB and a result at most 16 MiB; the server drops a caller that sends no complete line within 10 s.
 
 ## Claude Code as a delegated child
 

@@ -82,6 +82,17 @@ export const LAYER_PATHS: Record<string, string[]> = {
     "pelegate/adapters/freehand-process.test.ts",
     "pelegate/adapters/freehand-status.ts",
   ],
+  // The owner-tool socket (issue #98): the wire protocol is pure and shared with the `tool` client;
+  // the server and the socket transport are node adapters. Before `adapters` (first match wins).
+  "tool-protocol": [
+    "pelegate/adapters/tool-protocol.ts",
+    "pelegate/adapters/tool-protocol.test.ts",
+  ],
+  "tool-adapters": [
+    "pelegate/adapters/tool-server.ts",
+    "pelegate/adapters/tool-server.test.ts",
+    "pelegate/adapters/tool-transport.ts",
+  ],
   adapters: ["pelegate/adapters/"],
   // The CLI's composition root; listed before `cli` because the first match wins.
   "cli-root": ["pelegate/cli/main.ts"],
@@ -91,6 +102,8 @@ export const LAYER_PATHS: Record<string, string[]> = {
   "cli-freehand-root": ["pelegate/cli/freehand-main.ts", "pelegate/cli/freehand-main.test.ts"],
   // The Claude Code owner's composition, with fake-able dependencies (no process.env).
   "cli-owner-root": ["pelegate/cli/owner-main.ts", "pelegate/cli/owner-main.test.ts"],
+  // The `tool` client over a real socket: the one test that joins the client and the server.
+  "cli-tool-root": ["pelegate/cli/tool-main.test.ts"],
   // The MCP adapter over the tool definitions; listed before `cli` for the same reason.
   "cli-mcp-tools": ["pelegate/cli/mcp-tools.ts"],
   cli: ["pelegate/cli/"],
@@ -216,7 +229,7 @@ export const LAYER_RULES: Record<string, LayerRule> = {
   // CLI modules besides the root: pure parsing, formatting and orchestration over ports. They take
   // the service interfaces and the Env record by injection and never touch pi.
   cli: {
-    imports: ["ports", "settings"],
+    imports: ["ports", "settings", "tool-protocol"],
     typeImports: ["claude-adapters"],
     node: true,
     pi: "none",
@@ -245,6 +258,33 @@ export const LAYER_RULES: Record<string, LayerRule> = {
     env: false,
     otherPackages: false,
   },
+  // The owner-tool wire protocol: constants, shapes and codecs; no I/O.
+  "tool-protocol": {
+    imports: [],
+    node: false,
+    pi: "none",
+    typebox: "none",
+    env: false,
+    otherPackages: false,
+  },
+  // The owner-tool socket server and transport: node sockets, no `process.env`.
+  "tool-adapters": {
+    imports: ["ports", "tool-protocol"],
+    node: true,
+    pi: "none",
+    typebox: "none",
+    env: false,
+    otherPackages: false,
+  },
+  // The `tool` client over a real socket (a test): joins the client and the server.
+  "cli-tool-root": {
+    imports: ["ports", "tool-protocol", "tool-adapters", "cli"],
+    node: true,
+    pi: "none",
+    typebox: "none",
+    env: false,
+    otherPackages: false,
+  },
   // The FreeHand driver runs processes, reports status and serves the shell's call queue (a FileQueue from the Claude adapters). Node, no pi, no env.
   "freehand-adapters": {
     imports: ["ports", "settings", "kinds", "claude-adapters"],
@@ -266,6 +306,7 @@ export const LAYER_RULES: Record<string, LayerRule> = {
       "core",
       "services",
       "adapters",
+      "tool-adapters",
       "cli",
       "cli-mcp-tools",
       "cli-child-root",
