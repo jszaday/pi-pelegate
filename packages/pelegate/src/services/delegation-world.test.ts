@@ -132,6 +132,8 @@ export interface SeedOptions {
   /** `live` (default), `finished`, or `none` (no terminal in hc). */
   terminal?: "live" | "finished" | "none";
   definition?: string;
+  /** Recorded in the state like a launch of a non-default harness does. */
+  harness?: string;
   sessionId?: string;
   sessionFile?: string;
   depth?: number;
@@ -312,6 +314,7 @@ export class DelegationWorld {
       piSessionId: opts.sessionId ?? `session-${opts.label}`,
       ...(opts.sessionFile ? { piSessionFile: opts.sessionFile } : {}),
       definition: opts.definition ?? "scout",
+      ...(opts.harness !== undefined ? { harness: opts.harness } : {}),
       cwd: opts.cwd ?? WORK_DIR,
       depth: opts.depth ?? 1,
       lifecycle: opts.lifecycle ?? "running",

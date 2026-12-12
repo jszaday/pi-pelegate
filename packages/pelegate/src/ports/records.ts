@@ -230,6 +230,8 @@ export interface AgentState {
   piSessionId: string;
   piSessionFile?: string;
   definition: string;
+  /** The harness the child runs on, set at launch for a non-default one; absent means pi. */
+  harness?: string;
   cwd: string;
   depth: number;
   lifecycle: AgentLifecycle;

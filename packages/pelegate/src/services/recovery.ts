@@ -30,6 +30,7 @@
 //   service was built count: a newer one belongs to a stop or close this process is running now,
 //   and reaping it twice would race that stop.
 
+import { interruptsThroughMailbox } from "../core/harness-facts.ts";
 import { KINDS } from "../kinds/registry.ts";
 import type { HcBackend, HcTerminal } from "../ports/hc.ts";
 import type { AgentState } from "../ports/records.ts";
@@ -493,7 +494,7 @@ export class RecoveryService implements Recovery {
             terminal: term.address,
             runId: state.runId,
             ...(state.coreId !== undefined ? { expectedCoreId: state.coreId } : {}),
-            interrupt: true,
+            interrupt: !interruptsThroughMailbox(state.harness),
             drainMs: settings.delegation.stopTasksGraceMs,
             ...(signal !== undefined ? { signal } : {}),
           },

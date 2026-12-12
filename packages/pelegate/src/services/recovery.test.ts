@@ -475,6 +475,18 @@ test("gc (A9): an orphan silent past orphanTtlMs is stopped through the shared t
   assert.equal(w.store.readState(mine.mailbox)?.lifecycle, "running");
 });
 
+test("gc (#91): an orphaned mailbox-interrupt harness is stopped without terminal.interrupt; a pi orphan still gets it", async (t) => {
+  const { w, recovery } = setup(t);
+  const fh = await orphan(w, { label: "fh-orphan" });
+  const pi = await orphan(w, { label: "pi-orphan" });
+  w.store.writeState(fh.mailbox, { ...w.store.readState(fh.mailbox)!, harness: "freehand" });
+  w.clock.advance(w.settings.delegation.orphanTtlMs + 1);
+  const report = await drive(w, () => recovery.collectGarbage());
+  assert.deepEqual([...report.reclaimedOrphans].sort(), ["fh-orphan", "pi-orphan"]);
+  const interrupted = w.hc.callsTo("terminal.interrupt").map((c) => c.params.terminal);
+  assert.deepEqual(interrupted, [pi.term!.address]);
+});
+
 test("gc (A9 negative control): an orphan inside its TTL, or with the TTL disabled, is left running", async (t) => {
   const { w, recovery } = setup(t);
   const o = await orphan(w);

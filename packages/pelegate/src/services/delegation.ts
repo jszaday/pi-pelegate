@@ -956,6 +956,9 @@ export class Delegation implements DelegationService {
         piSessionId: sessionId,
         ...(target.mode === "resume" ? { piSessionFile: target.session!.path } : {}),
         definition: definition.name,
+        ...(definition.frontmatter.harness !== undefined
+          ? { harness: definition.frontmatter.harness }
+          : {}),
         cwd: target.cwd,
         depth: target.depth,
         lifecycle: "starting",

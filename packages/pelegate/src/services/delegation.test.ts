@@ -995,6 +995,16 @@ test("harness freehand launches the pelegate driver under node, not pi flags", a
   );
 });
 
+test("harness freehand: the state records the harness; a pi child records none", async (t) => {
+  const world = await freehandWorld(t);
+  world.child = "ready";
+  expectOk(await delegate(world, { definition: "fh", label: "fh1" }));
+  expectOk(await delegate(world, { label: "pi" }));
+  const stateOf = (label: string) => world.w.store.readState(world.w.store.locate(SCOPE_ID, label));
+  assert.equal(stateOf("fh1")?.harness, "freehand");
+  assert.equal(stateOf("pi")?.harness, undefined);
+});
+
 test("harness freehand: a missing executable names launch.freehandCommand", async (t) => {
   const world = await freehandWorld(t);
   world.commands.delete("freehand");
