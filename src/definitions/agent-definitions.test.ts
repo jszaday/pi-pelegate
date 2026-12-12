@@ -141,6 +141,8 @@ test("malformed fields are rejected with the field name and rule", () => {
     ["systemPromptMode", false, /systemPromptMode.*must be append or replace/],
     ["bodyMode", "merge", /bodyMode.*must be append or replace/],
     ["description", 3, /description.*must be a string/],
+    ["harness", "codex", /field harness: must be one of pi, claude/],
+    ["harness", true, /field harness: must be one of pi, claude/],
   ];
   for (const [field, value, message] of bad)
     assert.throws(
@@ -317,4 +319,11 @@ test("agent references report missing and disabled targets", () => {
     disabled: ["off"],
   });
   assert.deepEqual(checkAgentReferences(def({}), all), { missing: [], disabled: [] });
+});
+
+test("harness accepts pi and claude and is a known field", () => {
+  for (const harness of ["pi", "claude"] as const)
+    validateFrontmatter({ name: "x", harness }, "/x.md");
+  validateFrontmatter({ name: "x" }, "/x.md");
+  assert.deepEqual(unknownFrontmatterFields({ name: "x", harness: "claude" }), []);
 });

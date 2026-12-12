@@ -37,9 +37,18 @@ export const LAYER_PATHS: Record<string, string[]> = {
   "child-tools": ["child-tools/"],
   commands: ["commands/"],
   ui: ["ui/"],
+  // The Claude Code child's file queues and ChildSession; listed before `adapters` (first match wins).
+  "claude-adapters": [
+    "adapters/claude-queue.ts",
+    "adapters/claude-queue.test.ts",
+    "adapters/claude-child-session.ts",
+    "adapters/claude-child-session.test.ts",
+  ],
   adapters: ["adapters/"],
   // The CLI's composition root; listed before `cli` because the first match wins.
   "cli-root": ["cli/main.ts"],
+  // The delegated-child half of the CLI's composition, with fake-able dependencies (no process.env).
+  "cli-child-root": ["cli/child-main.ts", "cli/child-main.test.ts"],
   // The MCP adapter over the tool definitions; listed before `cli` for the same reason.
   "cli-mcp-tools": ["cli/mcp-tools.ts"],
   cli: ["cli/"],
@@ -147,6 +156,7 @@ export const LAYER_RULES: Record<string, LayerRule> = {
   // the service interfaces and the Env record by injection and never touch pi.
   cli: {
     imports: ["ports", "settings"],
+    typeImports: ["claude-adapters"],
     node: true,
     pi: "none",
     typebox: "none",
@@ -156,11 +166,21 @@ export const LAYER_RULES: Record<string, LayerRule> = {
   // Adapts the extension's ToolDefs to MCP. Reuses tools/ (pi-free) and validates arguments with
   // typebox as pi does for the extension; still no pi and no `process.env`.
   "cli-mcp-tools": {
-    imports: ["ports", "settings", "presentation", "tools"],
+    imports: ["ports", "settings", "presentation", "tools", "child-tools"],
     typeImports: ["cli"],
     node: false,
     pi: "none",
     typebox: "any",
+    env: false,
+    otherPackages: false,
+  },
+  // Reads and writes the child's mailbox directory through the store's atomic file helpers; no pi,
+  // no `process.env`. The hook modules in `cli` see only its types.
+  "claude-adapters": {
+    imports: ["ports", "settings", "kinds", "store"],
+    node: true,
+    pi: "none",
+    typebox: "none",
     env: false,
     otherPackages: false,
   },
@@ -177,11 +197,31 @@ export const LAYER_RULES: Record<string, LayerRule> = {
       "adapters",
       "cli",
       "cli-mcp-tools",
+      "cli-child-root",
     ],
     node: true,
     pi: "none",
     typebox: "none",
     env: true,
+    otherPackages: false,
+  },
+  // The delegated-child composition: the same concrete runtime as the pi child root, minus pi.
+  "cli-child-root": {
+    imports: [
+      "settings",
+      "ports",
+      "kinds",
+      "store",
+      "services",
+      "claude-adapters",
+      "adapters",
+      "cli",
+      "cli-mcp-tools",
+    ],
+    node: true,
+    pi: "none",
+    typebox: "none",
+    env: false,
     otherPackages: false,
   },
   roots: {

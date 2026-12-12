@@ -18,6 +18,7 @@ export const VALID_THINKING_LEVELS = [
 export type ThinkingLevel = (typeof VALID_THINKING_LEVELS)[number];
 const THINKING_LEVELS = new Set<string>(VALID_THINKING_LEVELS);
 const SYSTEM_PROMPT_MODES = new Set(["append", "replace"]);
+export const VALID_HARNESSES = ["pi", "claude"] as const;
 export type BodyMode = "replace" | "append";
 const BODY_MODES = new Set<string>(["append", "replace"]);
 const BOOLEAN_FIELDS = [
@@ -36,6 +37,7 @@ const KNOWN_FIELDS = new Set<string>([
   "name",
   "description",
   "model",
+  "harness",
   "thinking",
   "systemPromptMode",
   "bodyMode",
@@ -133,6 +135,11 @@ export function validateFrontmatter(
     (typeof frontmatter.model !== "string" || !frontmatter.model)
   )
     invalid("model", "must be a non-empty string");
+  if (
+    frontmatter.harness !== undefined &&
+    !(VALID_HARNESSES as readonly unknown[]).includes(frontmatter.harness)
+  )
+    invalid("harness", `must be one of ${VALID_HARNESSES.join(", ")}`);
   if (frontmatter.description !== undefined && typeof frontmatter.description !== "string")
     invalid("description", "must be a string");
   if (

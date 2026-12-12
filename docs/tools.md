@@ -172,7 +172,7 @@ Failure cases: an empty `peer` or `message`, this session's own id, or a name sh
 
 ## Child tools
 
-Child tools are registered only inside a child session (one launched by `delegate_agent` or `resume_agent`). They talk to the child's owner through the mailbox.
+Child tools are registered only inside a child session (one launched by `delegate_agent` or `resume_agent`). They talk to the child's owner through the mailbox. A child that runs as Claude Code gets the same three child tools, plus `whoami`, from `pelegate mcp` (named `mcp__pelegate__<tool>` there); it gets no owner tools and no peer tools (see "Claude Code as a delegated child" in `docs/cli.md`).
 
 ### `await_owner`
 

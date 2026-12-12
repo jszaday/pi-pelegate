@@ -130,3 +130,16 @@ test("hook settings parses bare and rejects options; hook needs a known action",
   assert.match(bad(["hook"]).message, /`hook` needs an action, got nothing\. Action:/);
   assert.match(bad(["hook", "nope"]).message, /needs an action, got "nope"/);
 });
+
+test("hook stop parses bare and rejects options", () => {
+  assert.deepEqual(ok(["hook", "stop"]), {
+    command: { name: "hook", action: "stop" },
+    output: "json",
+  });
+  for (const argv of [
+    ["hook", "stop", "--text"],
+    ["--text", "hook", "stop"],
+    ["hook", "stop", "x"],
+  ])
+    assert.match(bad(argv).message, /`hook stop` takes no arguments or options/);
+});

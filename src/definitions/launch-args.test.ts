@@ -218,3 +218,54 @@ test("an invalid thinking level in the definition fails with the allowed levels"
     /Use one of off, minimal/,
   );
 });
+
+test("harness claude contributes only the model without a body; skills and extensions are rejected", () => {
+  const claude = (frontmatter: Record<string, unknown>) =>
+    ({
+      name: "c",
+      path: "/c.md",
+      origin: "global",
+      frontmatter: { harness: "claude", ...frontmatter },
+      body: "",
+    }) as AgentDefinition;
+  assert.deepEqual(
+    definitionLaunchArgs(claude({ model: "opus", thinking: "high", noTools: true }), {}),
+    ["--model", "opus"],
+  );
+  assert.throws(
+    () => definitionLaunchArgs(claude({ skills: ["x"] }), {}),
+    /field skills: not supported with harness claude/,
+  );
+  assert.throws(
+    () => definitionLaunchArgs(claude({ extensions: ["x"] }), {}),
+    /field extensions: not supported with harness claude/,
+  );
+});
+
+test("harness claude passes the body inline as --append-system-prompt, even in replace mode", () => {
+  const claude = (frontmatter: Record<string, unknown>) =>
+    ({
+      name: "c",
+      path: "/c.md",
+      origin: "global",
+      frontmatter: { harness: "claude", model: "opus", ...frontmatter },
+      body: "",
+    }) as AgentDefinition;
+  const expected = ["--model", "opus", "--append-system-prompt", "Be brief."];
+  assert.deepEqual(definitionLaunchArgs(claude({}), { bodyPrompt: "Be brief." }), expected);
+  assert.deepEqual(
+    definitionLaunchArgs(claude({ systemPromptMode: "replace" }), {
+      bodyPrompt: "Be brief.",
+    }),
+    expected,
+  );
+  // Negative controls: no body adds nothing; pi ignores bodyPrompt and keeps its file flag.
+  assert.deepEqual(definitionLaunchArgs(claude({}), { bodyPrompt: "" }), ["--model", "opus"]);
+  assert.equal(
+    definitionLaunchArgs(
+      { ...claude({}), frontmatter: { name: "p" } },
+      { bodyPrompt: "x" },
+    ).includes("x"),
+    false,
+  );
+});

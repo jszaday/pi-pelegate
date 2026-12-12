@@ -69,8 +69,9 @@ export async function runCommand(
     case "watch":
       return watch(command.timeoutMs, mode, deps);
     case "hook":
-      // `hook settings` prints a static file and is handled by the composition root.
-      if (command.action === "settings") return EXIT_OK;
+      // `hook settings` prints a static file and `hook stop` only acts in a delegated child; the
+      // composition root handles both.
+      if (command.action !== "rewake") return EXIT_OK;
       return rewake(command.timeoutMs, deps);
   }
 }

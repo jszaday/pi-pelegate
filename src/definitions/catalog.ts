@@ -270,7 +270,8 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
       throw new Error(
         `Thinking level ${JSON.stringify(request.thinking)} is not valid. Use one of off, minimal, low, medium, high, xhigh, max.`,
       );
-    const skillNames = definition.frontmatter.skills ?? [];
+    const skillNames =
+      definition.frontmatter.harness === "claude" ? [] : (definition.frontmatter.skills ?? []);
     const skillRefs = skillNames.length ? await source.resolveSkills(skillNames, request.cwd) : [];
     const resolved = new Set(skillRefs.map((skill) => skill.name));
     const missingSkills = skillNames.filter((name) => !resolved.has(name));
@@ -286,6 +287,7 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
     const contextFiles =
       partial && options.loadContextFiles ? await options.loadContextFiles(request.cwd) : undefined;
 
+    const claude = definition.frontmatter.harness === "claude";
     let dir: string | undefined;
     const dispose = async () => {
       const target = dir;
@@ -294,7 +296,7 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
     };
     try {
       let bodyPromptPath: string | undefined;
-      if (body) {
+      if (body && !claude) {
         const root = options.tempRoot ?? tmpdir();
         await mkdir(root, { recursive: true });
         dir = await mkdtemp(join(root, "pelegate-def-"));
@@ -310,6 +312,7 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
         ...(request.model === undefined ? {} : { model: request.model }),
         ...(request.thinking === undefined ? {} : { thinking: request.thinking }),
         ...(bodyPromptPath === undefined ? {} : { bodyPromptPath }),
+        ...(claude && body ? { bodyPrompt: body } : {}),
         ...(contextFiles === undefined ? {} : { contextFiles }),
         skillPaths: skillRefs.map((skill) => skill.path),
         requiredTools: options.requiredTools?.(definition) ?? [],

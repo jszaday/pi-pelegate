@@ -286,3 +286,135 @@ test("hostile values reach the child byte-exact, with no extra variable or argum
   assert.deepEqual([...seen.keys()].sort(), [...expected].sort());
   assert.equal(seen.get("HC_SESSION"), undefined);
 });
+
+// ---- the Claude Code variant (design section 4.3) ----------------------------------------------
+
+const claudePaths = {
+  nodePath: "/opt/node/bin/node",
+  mainPath: "/opt/pelegate/src/cli/main.ts",
+};
+const claudeInput = (patch: Partial<LaunchInput> = {}, launch: Record<string, unknown> = {}) =>
+  input(
+    {
+      piPath: "/opt/claude/bin/claude",
+      harness: "claude",
+      claudeRuntime: claudePaths,
+      ...patch,
+    },
+    launch,
+  );
+
+test("a claude launch builds the frozen argv, with inline JSON that parses back to the contract", () => {
+  const { params } = buildLaunch(
+    claudeInput(
+      { definitionArgs: ["--model", "opus"], ownerModel: "ignored/model" },
+      { cleanEnv: false, extraArgs: ["--verbose"] },
+    ),
+  );
+  const a = params.argv;
+  assert.equal(a[0], "/opt/claude/bin/claude");
+  assert.deepEqual(a.slice(1, 3), ["--session-id", "child-session"]);
+  assert.equal(a[3], "--settings");
+  const node = `'${claudePaths.nodePath}'`;
+  const main = `'${claudePaths.mainPath}'`;
+  const rewake = {
+    type: "command",
+    command: `${node} ${main} hook rewake`,
+    asyncRewake: true,
+    timeout: 3600,
+  };
+  assert.deepEqual(JSON.parse(a[4]!), {
+    hooks: {
+      SessionStart: [{ hooks: [rewake] }],
+      Stop: [
+        {
+          hooks: [
+            {
+              type: "command",
+              command: `${node} ${main} hook stop`,
+              timeout: 30,
+            },
+            rewake,
+          ],
+        },
+      ],
+    },
+  });
+  assert.equal(a[5], "--mcp-config");
+  assert.deepEqual(JSON.parse(a[6]!), {
+    mcpServers: {
+      pelegate: {
+        command: claudePaths.nodePath,
+        args: [claudePaths.mainPath, "mcp"],
+      },
+    },
+  });
+  assert.deepEqual(a.slice(7), [
+    "--strict-mcp-config",
+    "--allowedTools",
+    "mcp__pelegate__*",
+    "--model",
+    "opus",
+    "--verbose",
+  ]);
+  for (const pi of ["--extension", "--approve", "--thinking", "--skill"])
+    assert.ok(!a.includes(pi));
+});
+
+test("a claude launch adds the owner model when the plan chose none, and quotes paths for sh", () => {
+  const { params } = buildLaunch(
+    claudeInput(
+      {
+        ownerModel: "anthropic/opus",
+        claudeRuntime: { nodePath: "/o'dd dir/node", mainPath: "/a b/main.ts" },
+      },
+      { cleanEnv: false },
+    ),
+  );
+  assert.equal(params.argv[params.argv.indexOf("--model") + 1], "anthropic/opus");
+  const settings = JSON.parse(params.argv[4]!) as {
+    hooks: { SessionStart: { hooks: { command: string }[] }[] };
+  };
+  assert.equal(
+    settings.hooks.SessionStart[0]!.hooks[0]!.command,
+    `'/o'\\''dd dir/node' '/a b/main.ts' hook rewake`,
+  );
+});
+
+test("a claude launch keeps PATH, HOME and Anthropic credentials but not the pi variables", () => {
+  const ownerEnv = {
+    PATH: "/usr/bin",
+    HOME: "/home/u",
+    ANTHROPIC_AUTH_TOKEN: "t",
+    CLAUDE_CODE_OAUTH_TOKEN: "o",
+    OTHER: "x",
+  };
+  const narrow = { envPassthrough: ["LANG"] };
+  const claude = childEnv(claudeInput({ ownerEnv }, narrow)).env;
+  assert.equal(claude.PATH, "/usr/bin");
+  assert.equal(claude.HOME, "/home/u");
+  assert.equal(claude.ANTHROPIC_AUTH_TOKEN, "t");
+  assert.equal(claude.CLAUDE_CODE_OAUTH_TOKEN, "o");
+  assert.equal(claude.OTHER, undefined);
+  assert.equal(claude.PI_SUBAGENT_CHILD, undefined);
+  assert.equal(claude.PI_CODING_AGENT_DIR, undefined);
+  assert.equal(claude.PELEGATE_CHILD, "1");
+  // Negative control: a pi child with the same narrow allowlist does not get them.
+  const pi = childEnv(input({ ownerEnv }, narrow)).env;
+  assert.equal(pi.HOME, undefined);
+  assert.equal(pi.ANTHROPIC_AUTH_TOKEN, undefined);
+  assert.equal(pi.PI_SUBAGENT_CHILD, "1");
+});
+
+test("a claude launch is wrapped in the same env -S clean-env wrapper", () => {
+  const { params } = buildLaunch(claudeInput({ ownerEnv: { PATH: "/usr/bin" } }));
+  assert.equal(params.argv[0], ENV_PROGRAM);
+  assert.equal(params.argv[3], "/opt/claude/bin/claude");
+  assert.match(params.argv[2]!, /PELEGATE_CHILD=\$\{PELEGATE_CHILD\}/);
+});
+
+test("a harness-less input is the pi launch (explicit pi equals absent)", () => {
+  const absent = buildLaunch(input({}, { cleanEnv: false })).params.argv;
+  const explicit = buildLaunch(input({ harness: "pi" }, { cleanEnv: false })).params.argv;
+  assert.deepEqual(explicit, absent);
+});

@@ -11,9 +11,15 @@ export interface HookInput {
   sessionId?: string;
   /** SessionStart's `source`: startup, resume, clear or compact. Absent for Stop. */
   source?: string;
+  /** Stop's `last_assistant_message`: the final text of the turn that just ended. */
+  lastAssistantMessage?: string;
+  /** Stop's `transcript_path`. */
+  transcriptPath?: string;
+  /** Stop's `stop_hook_active`: true when Claude is already continuing because a Stop hook asked it to. */
+  stopHookActive?: boolean;
 }
 
-/** Reads `session_id` and `source` from the JSON Claude Code writes to a hook's stdin; anything else is ignored. */
+/** Reads the fields of `HookInput` from the JSON Claude Code writes to a hook's stdin; anything else is ignored. */
 export function parseHookInput(raw: string): HookInput {
   let value: unknown;
   try {
@@ -22,10 +28,18 @@ export function parseHookInput(raw: string): HookInput {
     return {};
   }
   if (typeof value !== "object" || value === null) return {};
-  const { session_id: id, source } = value as Record<string, unknown>;
+  const fields = value as Record<string, unknown>;
+  const { session_id: id, source } = fields;
+  const message = fields.last_assistant_message;
+  const transcript = fields.transcript_path;
   return {
     ...(typeof id === "string" && id !== "" ? { sessionId: id } : {}),
     ...(typeof source === "string" ? { source } : {}),
+    ...(typeof message === "string" ? { lastAssistantMessage: message } : {}),
+    ...(typeof transcript === "string" && transcript !== "" ? { transcriptPath: transcript } : {}),
+    ...(typeof fields.stop_hook_active === "boolean"
+      ? { stopHookActive: fields.stop_hook_active }
+      : {}),
   };
 }
 
@@ -101,6 +115,31 @@ export async function rewakeExit(
     );
     return EXIT_OK;
   }
+}
+
+/** True for `hook stop` argv (after node and the script). */
+export function isStopInvocation(argv: readonly string[]): boolean {
+  return argv[0] === "hook" && argv[1] === "stop";
+}
+
+/**
+ * Runs `hook stop` so that it always exits 0: Claude Code treats any other nonzero code as a hook
+ * failure, and this hook never blocks the stop. A thrown error becomes one stderr line with cause
+ * and action.
+ */
+export async function stopExit(
+  run: () => Promise<number>,
+  err: (text: string) => void,
+): Promise<number> {
+  try {
+    await run();
+  } catch (error) {
+    const cause = (error instanceof Error ? error.message : String(error)).replaceAll("\n", " ");
+    err(
+      `pelegate hook stop: ${cause}${cause.includes("Action:") ? "" : " Action: the owner did not see this turn finish; check that the agent's mailbox directory exists and is writable, then ask the owner to steer or re-ask."}`,
+    );
+  }
+  return EXIT_OK;
 }
 
 /** Collects a byte stream as UTF-8 text; a multibyte character split across chunks stays whole. */

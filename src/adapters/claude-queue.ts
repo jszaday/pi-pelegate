@@ -1,0 +1,247 @@
+// The two file queues that carry a delegated Claude Code child across its process boundaries
+// (docs/cli.md, "Claude Code as a delegated child"). Claude Code runs the pelegate MCP server and
+// each hook as separate processes, so what the child runtime hands to the session and what the
+// session reports back travel as files under the child's own mailbox directory:
+//
+// - `claude-injections/`: written by the MCP server (the ChildSession adapter) when the runtime
+//   injects a request, steer or reply; read and removed by `pelegate hook rewake`.
+// - `claude-settled/`: written by `pelegate hook stop` when a turn ends; read and removed by the
+//   adapter, which reports it to the runtime as a settle.
+//
+// Decisions:
+// - Files are `<seq>-<uuid>.json`, written with the store's atomic write (temp file, fsync, rename,
+//   directory fsync) at mode 0600 in 0700 directories. The sequence is one past the highest name in
+//   the directory (and past this writer's last), so a consumer reads in write order; the uuid keeps
+//   two concurrent writers (two Stop hooks) from overwriting each other.
+// - The queues live inside the mailbox, so `stop_agent` removing the mailbox removes them. The
+//   mailbox path comes from the environment, so it is checked before use: a direct child of the
+//   mailbox root by real path, an existing directory, and not a symlink.
+// - A file that cannot be read or does not parse is renamed `<name>.rejected` and reported, never
+//   retried forever and never silently dropped.
+
+import { randomUUID } from "node:crypto";
+import { lstatSync, readdirSync, renameSync, unlinkSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import type { InjectMode } from "../ports/runtime.ts";
+import {
+  makeDirectoryDurable,
+  readBoundedRegularFile,
+  realpathAllowingMissing,
+  writeFileAtomically,
+} from "../store/fs-atomic.ts";
+
+/** A request, steer or reply the runtime injected, waiting for `hook rewake` to print it. */
+export interface InjectionRecord {
+  text: string;
+  mode: InjectMode;
+  /** `Clock.now()` when it was queued. */
+  at: number;
+}
+
+/** A turn that ended, recorded by `hook stop` from Claude Code's Stop payload. */
+export interface SettledEvent {
+  /** `last_assistant_message`; absent when the payload had none. */
+  finalText?: string;
+  /** The `session_id` of the Stop payload (it changes on `/clear`; the child's own id does not). */
+  sessionId: string;
+  transcriptPath?: string;
+  /** `stop_hook_active`: Claude was already continuing because a Stop hook asked it to. */
+  stopHookActive: boolean;
+  /** `Clock.now()` when the hook ran. */
+  at: number;
+}
+
+/** The largest file a queue reads or writes; a settled event with a longer text is cut by the hook. */
+export const QUEUE_MAX_BYTES = 16 * 1024 * 1024; // pelegate-protocol: queue file cap, above any inline result text
+/** Digits of the sequence prefix, so names sort in write order. */
+const SEQUENCE_DIGITS = 10; // pelegate-protocol: queue file name format
+
+const NAME = new RegExp(`^[0-9]{${SEQUENCE_DIGITS}}-[0-9a-f-]{36}\\.json$`);
+const REJECTED = ".rejected";
+
+const isObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+export function parseInjection(raw: unknown): InjectionRecord | undefined {
+  if (!isObject(raw)) return undefined;
+  const { text, mode, at } = raw;
+  if (typeof text !== "string" || (mode !== "prompt" && mode !== "steer")) return undefined;
+  if (typeof at !== "number") return undefined;
+  return { text, mode, at };
+}
+
+export function parseSettled(raw: unknown): SettledEvent | undefined {
+  if (!isObject(raw)) return undefined;
+  const { finalText, sessionId, transcriptPath, stopHookActive, at } = raw;
+  if (typeof sessionId !== "string" || typeof stopHookActive !== "boolean") return undefined;
+  if (typeof at !== "number") return undefined;
+  if (finalText !== undefined && typeof finalText !== "string") return undefined;
+  if (transcriptPath !== undefined && typeof transcriptPath !== "string") return undefined;
+  return {
+    sessionId,
+    stopHookActive,
+    at,
+    ...(finalText !== undefined ? { finalText } : {}),
+    ...(transcriptPath !== undefined ? { transcriptPath } : {}),
+  };
+}
+
+export interface QueueEntry<T> {
+  name: string;
+  value: T;
+}
+
+export interface FileQueueOptions<T> {
+  directory: string;
+  /** Returns the value for a parsed JSON document, or undefined when it has the wrong shape. */
+  parse(raw: unknown): T | undefined;
+  /** Reports an entry that was set aside (cause and action included). */
+  warn?(message: string): void;
+  /** The anchor `makeDirectoryDurable` syncs up to: the mailbox directory. */
+  anchor: string;
+}
+
+export class FileQueue<T> {
+  readonly #o: FileQueueOptions<T>;
+  #last = 0;
+
+  constructor(options: FileQueueOptions<T>) {
+    this.#o = options;
+  }
+
+  get directory(): string {
+    return this.#o.directory;
+  }
+
+  /** Writes `value` durably and returns its file name. Throws, with cause and action, on failure. */
+  append(value: T): string {
+    const content = JSON.stringify(value);
+    if (Buffer.byteLength(content, "utf8") > QUEUE_MAX_BYTES)
+      throw new Error(
+        `A record for ${this.#o.directory} is larger than ${QUEUE_MAX_BYTES} bytes and cannot be queued. Action: send a shorter text, or attach the material as a file.`,
+      );
+    makeDirectoryDurable(this.#o.directory, this.#o.anchor);
+    const sequence = Math.max(this.#last, this.#highest()) + 1;
+    this.#last = sequence;
+    const name = `${String(sequence).padStart(SEQUENCE_DIGITS, "0")}-${randomUUID()}.json`;
+    writeFileAtomically(join(this.#o.directory, name), content);
+    return name;
+  }
+
+  /** The queued entries in write order; a missing directory is an empty queue. */
+  list(): QueueEntry<T>[] {
+    const entries: QueueEntry<T>[] = [];
+    for (const name of this.#names()) {
+      const path = join(this.#o.directory, name);
+      let value: T | undefined;
+      let cause = "it does not have the expected fields";
+      try {
+        value = this.#o.parse(
+          JSON.parse(readBoundedRegularFile(path, QUEUE_MAX_BYTES).bytes.toString("utf8")),
+        );
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; // consumed meanwhile
+        cause = error instanceof Error ? error.message : String(error);
+      }
+      if (value === undefined) {
+        this.#reject(name, path, cause);
+        continue;
+      }
+      entries.push({ name, value });
+    }
+    return entries;
+  }
+
+  /** Removes one entry; an entry that is already gone is not an error. */
+  remove(name: string): void {
+    if (!NAME.test(name)) throw new Error(`"${name}" is not a queue entry name of this build.`);
+    try {
+      unlinkSync(join(this.#o.directory, name));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+
+  /** Removes every entry; used when a new runtime takes the queue over. */
+  clear(): void {
+    for (const name of this.#names()) this.remove(name);
+  }
+
+  #names(): string[] {
+    let names: string[];
+    try {
+      names = readdirSync(this.#o.directory);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    }
+    return names.filter((name) => NAME.test(name)).sort();
+  }
+
+  #highest(): number {
+    const last = this.#names().at(-1);
+    return last === undefined ? 0 : Number(last.slice(0, SEQUENCE_DIGITS));
+  }
+
+  #reject(name: string, path: string, cause: string): void {
+    this.#o.warn?.(
+      `pelegate: the queue entry ${path} was set aside as ${name}${REJECTED}: ${cause}. Action: none needed unless a message or a finished turn went missing; then ask the owner to steer or re-ask.`,
+    );
+    try {
+      renameSync(path, `${path}${REJECTED}`);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+        this.#o.warn?.(
+          `pelegate: could not set aside ${path}: ${error instanceof Error ? error.message : String(error)}. Action: delete that file by hand; until then it is skipped on every read.`,
+        );
+    }
+  }
+}
+
+export interface ClaudeQueues {
+  injections: FileQueue<InjectionRecord>;
+  settled: FileQueue<SettledEvent>;
+}
+
+/**
+ * Opens the queues of the mailbox in `mailbox` (PELEGATE_MAILBOX), after checking that it is a real
+ * directory directly under `mailboxRoot`. The queue directories are created on first write.
+ */
+export function openClaudeQueues(
+  mailboxRoot: string,
+  mailbox: string,
+  warn?: (message: string) => void,
+): ClaudeQueues {
+  const path = resolve(mailbox);
+  const root = realpathAllowingMissing(mailboxRoot);
+  if (realpathAllowingMissing(dirname(path)) !== root)
+    throw new Error(
+      `The mailbox ${path} is not a directory directly under ${root}, so the delegated child's queues are not opened there. Action: do not run pelegate children by hand or with an edited PELEGATE_MAILBOX; start them with delegate_agent or resume_agent.`,
+    );
+  let isDirectory = false;
+  try {
+    const info = lstatSync(path);
+    isDirectory = info.isDirectory() && !info.isSymbolicLink();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  if (!isDirectory)
+    throw new Error(
+      `The mailbox ${path} does not exist or is not a plain directory; the owner may have stopped this agent. Action: ask the owner to start the agent again with delegate_agent or resume_agent.`,
+    );
+  const real = join(realpathAllowingMissing(dirname(path)), basename(path));
+  return {
+    injections: new FileQueue({
+      directory: join(real, "claude-injections"),
+      parse: parseInjection,
+      anchor: real,
+      ...(warn ? { warn } : {}),
+    }),
+    settled: new FileQueue({
+      directory: join(real, "claude-settled"),
+      parse: parseSettled,
+      anchor: real,
+      ...(warn ? { warn } : {}),
+    }),
+  };
+}

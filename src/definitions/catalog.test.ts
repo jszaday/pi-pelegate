@@ -313,6 +313,20 @@ test("plan writes the body to a private file and dispose removes it", async (t) 
   assert.deepEqual(await readdir(join(fx.dir, "tmp")), []);
 });
 
+test("a claude definition's body goes inline as --append-system-prompt and writes no file", async (t) => {
+  const fx = await fixture(t);
+  await put(fx.global, "c.md", md("name: c\nharness: claude\nmodel: opus", "Be brief.\n\nSecond."));
+  const plan = await fx.catalog.plan((await fx.catalog.get("c", fx.dir))!, { cwd: fx.dir });
+  assert.deepEqual(plan.args, [
+    "--model",
+    "opus",
+    "--append-system-prompt",
+    "Be brief.\n\nSecond.",
+  ]);
+  await assert.rejects(readdir(join(fx.dir, "tmp")), /ENOENT/);
+  await plan.dispose();
+});
+
 test("a body-less definition creates no files", async (t) => {
   const fx = await fixture(t);
   await put(fx.global, "a.md", md("name: a"));
