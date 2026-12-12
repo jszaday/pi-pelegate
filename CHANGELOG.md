@@ -15,6 +15,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Added
 
+- `list_agents` shows each definition's harness (`harness pi` or `harness claude`), and the `delegate_agent` description says definitions run on pi by default or on Claude Code with `harness: claude`, so a definition that uses a Claude model through pi is no longer mistaken for a Claude Code one (#87).
 - CLI help from one command table (`src/cli/commands.ts`): `pelegate --help`, `pelegate help <command>`, `-h`/`--help` after any command, `-V`/`--version`, and an unknown option exits 64 with a "did you mean" hint. The command reference in `docs/cli.md` is generated from the table (`npm run docs:cli`) and checked by a test. The Claude Code commands are labelled experimental.
 - `PELEGATE_DATA_DIR` overrides the root of pelegate's state (mailboxes, peer inboxes, evidence, locks). Unset, the root stays `<agentDir>/pelegate`, so no existing mailbox moves. The owner forwards its resolved root to every child so both sides agree. Settings and definitions are not moved by it.
 - A parent now sees the pi-bg background tasks a child is running (count and first ids) in the status widget and `list_agents`.
