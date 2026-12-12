@@ -91,11 +91,24 @@ const DAMAGES: { name: string; damage: (whole: string) => string }[] = [
   { name: "zero-length file", damage: () => "" },
   { name: "record cut mid-JSON", damage: (whole) => whole.slice(0, Math.floor(whole.length / 2)) },
   { name: "wrong field type", damage: (whole) => whole.replace(/"text":"m2"/, '"text":42') },
-  {
-    name: "unknown extra field",
-    damage: (whole) => whole.replace(/}$/, ',"approved":true}'),
-  },
 ];
+
+test("peer record with an unknown extra field is not damage: delivered in order, no alert", async (t) => {
+  // Source: #101 (tolerant reads); this was a damage case before, the old strict contract.
+  const p = peerWorld(t);
+  const alice = await p.session(ALICE, "alice");
+  const bob = await p.session(BOB, "bob");
+  const ids = await queue(p, alice, bob, 3);
+  const file = recordFile(p, ids[1]!);
+  const whole = readFileSync(file, "utf8");
+  const extended = whole.replace(/}$/, ',"approved":true}');
+  assert.notEqual(extended, whole, "the extra field was added");
+  writeFileSync(file, extended);
+  await bob.svc.start();
+  p.poll();
+  assert.deepEqual(texts(bob), ["m1", "m2", "m3"]);
+  assert.equal(bob.notifier.alerts.length, 0);
+});
 
 for (const { name, damage } of DAMAGES) {
   test(`damaged peer record (${name}): holds the batch back, alerts once naming the file, delivers each message once after repair`, async (t) => {

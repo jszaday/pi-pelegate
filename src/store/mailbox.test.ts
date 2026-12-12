@@ -155,6 +155,78 @@ test("a corrupt state.json fails the read naming the file and the action", () =>
   assertMailboxError(() => ws.store.readState(box()), "FILE_CORRUPT", /state\.json/, /stop_agent/);
 });
 
+// -- tolerant reads (#101) ------------------------------------------------------------------
+
+test("a state.json with an unknown extra field reads cleanly through readState and scan", () => {
+  ws.store.writeState(box(), agentState());
+  const file = join(box(), "state.json");
+  const onDisk = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+  writeFileSync(file, JSON.stringify({ ...onDisk, harness: "freehand" }));
+  assert.equal(ws.store.readState(box())?.label, "worker");
+  const scanned = ws.store.scan();
+  assert.deepEqual(scanned.issues, []);
+  assert.equal(scanned.entries.length, 1);
+});
+
+test("an unknown field nested in a known object is ignored too", () => {
+  const usage = { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 0.1, reasoning: 9 };
+  ws.store.writeState(box(), agentState());
+  const file = join(box(), "state.json");
+  const onDisk = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+  writeFileSync(file, JSON.stringify({ ...onDisk, usage }));
+  assert.equal(ws.store.readState(box())?.usage?.input, 1);
+});
+
+test("a wrong-typed or missing known field is still corrupt despite tolerance (negative control)", () => {
+  ws.store.writeState(box(), agentState());
+  const file = join(box(), "state.json");
+  const onDisk = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+  writeFileSync(file, JSON.stringify({ ...onDisk, harness: "freehand", depth: "one" }));
+  assertMailboxError(() => ws.store.readState(box()), "FILE_CORRUPT", /depth/);
+  const { runId: _runId, ...withoutRunId } = onDisk;
+  writeFileSync(file, JSON.stringify({ ...withoutRunId, harness: "freehand" }));
+  assertMailboxError(() => ws.store.readState(box()), "FILE_CORRUPT", /runId/);
+  assert.equal(ws.store.scan().issues.length, 1);
+});
+
+test("a record with an unknown extra field is read by list and not quarantined", () => {
+  ws.store.append(box(), "request", request(1));
+  const file = toChild(1);
+  const onDisk = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+  writeFileSync(file, JSON.stringify({ ...onDisk, priority: "high" }));
+  const rejected: RejectedRecord[] = [];
+  const out = ws.store.list(box(), ["request"], { onInvalid: (r) => rejected.push(r) });
+  assert.equal(out.length, 1);
+  assert.deepEqual(rejected, []);
+});
+
+test("a record with a wrong-typed known field is still quarantined (negative control)", () => {
+  ws.store.append(box(), "request", request(1));
+  const file = toChild(1);
+  const onDisk = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+  writeFileSync(file, JSON.stringify({ ...onDisk, priority: "high", runId: 5 }));
+  const rejected: RejectedRecord[] = [];
+  assert.equal(ws.store.list(box(), ["request"], { onInvalid: (r) => rejected.push(r) }).length, 0);
+  assert.equal(rejected.length, 1);
+});
+
+test("writeState carries a newer build's unknown fields over; writers stay strict", () => {
+  ws.store.writeState(box(), agentState());
+  const file = join(box(), "state.json");
+  const onDisk = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+  writeFileSync(file, JSON.stringify({ ...onDisk, harness: "freehand" }));
+  const state = ws.store.readState(box())!;
+  ws.store.writeState(box(), { ...state, lifecycle: "settled" });
+  const after = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+  assert.equal(after.harness, "freehand");
+  assert.equal(after.lifecycle, "settled");
+  // This build still refuses to emit an unknown field itself.
+  assertMailboxError(
+    () => ws.store.writeState(box(), { ...state, other: 1 } as never),
+    "RECORD_INVALID",
+  );
+});
+
 test("state over mailbox.stateLimitBytes is refused on write and on read", () => {
   const small = storeWorkspace(settingsWith({ mailbox: { stateLimitBytes: 4096 } }));
   try {
