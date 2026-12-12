@@ -40,7 +40,7 @@ test("the block names the tool command, a worked apostrophe example and the rela
     assert.match(block, new RegExp(tool));
   assert.match(block, /not a user approval/);
   assert.match(block, /Do not poll/);
-  assert.ok(block.length < 1200, `a small model reads it every turn: ${block.length}`);
+  assert.ok(block.length < 1400, `a small model reads it every turn: ${block.length}`);
 });
 
 test("write appends after the user's text, re-running replaces in place (idempotent), remove restores the file", () => {

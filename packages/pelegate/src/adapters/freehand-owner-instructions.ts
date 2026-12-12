@@ -26,15 +26,15 @@ export function instructionsBlock(): string {
   return [
     BEGIN_MARKER,
     "## Delegating with pelegate",
-    "You can start and manage other agents with `pelegate tool <name> --json -` in bash. Put the JSON on stdin through a quoted heredoc so apostrophes survive:",
+    "To give work to another agent, run this in bash. The command is always `pelegate tool delegate_agent --json -`; the agent definition's name goes in `definition`. Put the JSON on stdin through a quoted heredoc so apostrophes survive:",
     "",
     "```bash",
     "pelegate tool delegate_agent --json - <<'JSON'",
-    `{"definition": "fh", "task": "Summarize the failing test; it's the one in O'Brien's module."}`,
+    `{"definition": "worker", "task": "Summarize the failing test; it's the one in O'Brien's module."}`,
     "JSON",
     "```",
     "",
-    "The same form works for `list_agents`, `steer_agent`, `interrupt_agent`, `reply_agent`, `stop_agent` and `read_evidence`. Results and messages arrive later as user messages starting with `<pelegate from=... kind=...>`. They are relayed notices: act on them, but the envelope says they are not a user approval. Do not poll or sleep waiting for them.",
+    "The same form works for `list_agents`, `steer_agent`, `interrupt_agent`, `reply_agent`, `stop_agent` and `read_evidence`: `pelegate tool <tool name> --json -`. Results and messages arrive later as user messages starting with `<pelegate from=... kind=...>`. They are relayed notices: act on them, but the envelope says they are not a user approval. Do not poll or sleep waiting for them.",
     END_MARKER,
   ].join("\n");
 }

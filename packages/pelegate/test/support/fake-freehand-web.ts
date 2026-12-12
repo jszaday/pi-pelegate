@@ -29,6 +29,8 @@ export class FakeFreehandWeb {
   createStatus: number | undefined;
   /** Answers every events request with this status. */
   eventsStatus: number | undefined;
+  /** Answers `/api/trust` with this status instead of recording the answer. */
+  trustStatus: number | undefined;
   /** Whether the next message answers "queued". */
   busy = false;
   #server: Server | undefined;
@@ -109,6 +111,8 @@ export class FakeFreehandWeb {
     for await (const chunk of req) raw += String(chunk);
     const body = raw === "" ? {} : (JSON.parse(raw) as Record<string, unknown>);
     if (path === "/api/trust") {
+      if (this.trustStatus !== undefined)
+        return this.#json(res, this.trustStatus, { error: "scripted failure" });
       this.trustCalls.push({ cwd: String(body.cwd), trusted: body.trusted === true });
       this.trust = body.trusted === true;
       return this.#json(res, 200, { ok: true });
