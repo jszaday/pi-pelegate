@@ -57,6 +57,8 @@ interface Faults {
   /** Fail the next N `writeState` calls. */
   writeState: number;
   putText: number;
+  /** Count of `append("result", ...)` calls, failed or not. */
+  resultAppends: number;
   /** Fail the next N `writeStartup` calls. */
   writeStartup: number;
 }
@@ -128,13 +130,20 @@ async function fixture(t: TestContext, options: Options = {}) {
   });
   release();
 
-  const faults: Faults = { appendResult: 0, writeState: 0, putText: 0, writeStartup: 0 };
+  const faults: Faults = {
+    appendResult: 0,
+    writeState: 0,
+    putText: 0,
+    resultAppends: 0,
+    writeStartup: 0,
+  };
   const store = new Proxy(w.store, {
     get(target, prop) {
       const value = Reflect.get(target, prop, target) as unknown;
       if (typeof value !== "function") return value;
       if (prop === "append")
         return (mb: string, kind: string, record: unknown) => {
+          if (kind === "result") faults.resultAppends += 1;
           if (kind === "result" && faults.appendResult > 0) {
             faults.appendResult -= 1;
             throw faults.appendError ?? new Error("disk full");
@@ -1083,6 +1092,7 @@ test("settle #33: when every state write fails after the result append, the resu
   await fx.settle();
   fx.w.clock.advance(fx.rt.effectiveSettings().mailbox.childRetryMs * 5);
   await fx.rt.whenIdle();
+  assert.equal(fx.faults.resultAppends, 1, "the retries do not repeat the result append");
   assert.equal(fx.results().length, 1, "exactly one result record");
   const notices = fx.owner();
   assert.equal(notices.length, 1);
