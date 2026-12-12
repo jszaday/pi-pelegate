@@ -1,0 +1,38 @@
+#!/bin/sh
+# Launcher for the pelegate Claude Code plugin: finds node and pelegate's main.ts, then runs
+# `node main.ts "$@"`. Claude Code's hook and MCP environments do not always have node on PATH
+# (version managers set it in interactive shells only), so this looks in the usual places.
+# It also prepends node's directory to PATH, because delegated pi children start through `env node`.
+# Overrides: PELEGATE_NODE (node binary), PELEGATE_MAIN (path to src/cli/main.ts).
+# A failure prints the cause and the action on stderr and exits 0 for hooks (a hook must never
+# wedge a session) or 1 for the MCP server.
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+fail() {
+  printf '%s\n' "pelegate plugin: $1" >&2
+  exit "$2"
+}
+rc=1
+if [ "${1:-}" = hook ]; then rc=0; fi
+
+main=${PELEGATE_MAIN:-}
+[ -n "$main" ] || { [ -f "$here/../../src/cli/main.ts" ] && main="$here/../../src/cli/main.ts"; }
+if [ -z "$main" ]; then
+  p=$(command -v pelegate 2>/dev/null) && main=$(readlink -f -- "$p")
+fi
+[ -f "$main" ] || fail "cannot find pelegate's src/cli/main.ts. Set PELEGATE_MAIN to its path, or run the plugin from a pi-pelegate checkout or npm install (claude --plugin-dir <package>/claude-plugin)." "$rc"
+
+node=${PELEGATE_NODE:-}
+[ -n "$node" ] || node=$(command -v node 2>/dev/null) || node=
+if [ -z "$node" ]; then
+  for c in "$HOME"/.local/share/mise/installs/node/*/bin/node "$HOME"/.nvm/versions/node/*/bin/node \
+    "$HOME"/.local/share/fnm/node-versions/*/installation/bin/node "$HOME/.volta/bin/node" \
+    /opt/homebrew/bin/node /usr/local/bin/node /usr/bin/node; do
+    [ -x "$c" ] && node=$c
+  done
+fi
+[ -x "$node" ] || fail "cannot find node (22.19 or newer). Set PELEGATE_NODE to the node binary's path." "$rc"
+
+# Children (pi's `#!/usr/bin/env node` shebang, `claude`) inherit this PATH, so put node on it.
+PATH="$(dirname -- "$node"):$PATH"
+export PATH
+exec "$node" "$main" "$@"
