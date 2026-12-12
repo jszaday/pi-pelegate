@@ -365,7 +365,16 @@ export class FileMailboxStore implements MailboxStore {
     const path = this.#assertManaged(mailbox);
     const file = join(path, name);
     assertValid(schema, value, file);
-    const text = JSON.stringify({ ...carried, ...(value as object) });
+    let text = JSON.stringify(value);
+    if (Object.keys(carried).length > 0 && byteLength(text) <= limit) {
+      const merged = JSON.stringify({ ...carried, ...(value as object) });
+      if (byteLength(merged) <= limit) text = merged;
+      else
+        this.#o.logger?.warn(
+          `${file}: unknown fields from a newer pelegate build were dropped to stay within the ${limitKey} limit of ${limit}`,
+          { file, dropped: Object.keys(carried) },
+        );
+    }
     if (byteLength(text) > limit)
       throw new MailboxError(
         "RECORD_TOO_LARGE",

@@ -200,6 +200,29 @@ test("a record with an unknown extra field is read by list and not quarantined",
   assert.deepEqual(rejected, []);
 });
 
+test("a carried extra that would exceed stateLimitBytes is dropped with a warning, not a failed write", () => {
+  const logger = new CapturingLogger();
+  const store = new FileMailboxStore({
+    mailboxRoot: ws.mailboxRoot,
+    peersRoot: ws.peersRoot,
+    locksDir: ws.locksDir,
+    kinds: KINDS,
+    settings: () => ws.settings,
+    clock: ws.clock,
+    logger,
+  });
+  const limit = ws.settings.mailbox.stateLimitBytes;
+  store.writeState(box(), agentState());
+  const file = join(box(), "state.json");
+  const onDisk = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+  writeFileSync(file, JSON.stringify({ ...onDisk, big: "x".repeat(limit) }));
+  store.writeState(box(), agentState({ lifecycle: "settled" }));
+  const after = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+  assert.equal(after.lifecycle, "settled");
+  assert.equal("big" in after, false);
+  assert.equal(logger.at("warn").filter((l) => /newer pelegate build/.test(l.message)).length, 1);
+});
+
 test("a listed record carries no unknown field", () => {
   ws.store.append(box(), "request", request(1));
   const file = toChild(1);
