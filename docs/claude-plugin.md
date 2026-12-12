@@ -16,7 +16,7 @@ The plugin is also in the `pelegate` npm package (`claude-plugin/`), so `--plugi
 
 Plugin hooks and MCP servers refer to their own files through `${CLAUDE_PLUGIN_ROOT}`, which Claude Code substitutes in hook `command` and `args` and in MCP `command`, `args` and `env` (plugins reference, "Environment variables"). Both the hooks and the MCP server therefore run `${CLAUDE_PLUGIN_ROOT}/scripts/pelegate-run` with `args` (exec form: no shell, so no quoting). That script (`claude-plugin/scripts/pelegate-run`, POSIX sh) is the one place that finds the two things the plugin cannot name:
 
-- pelegate's CLI entry: `$PELEGATE_MAIN`, else `../src/cli/main.ts` relative to the plugin (a checkout), else `../dist/cli/main.js` (an npm install of `pelegate`, where the plugin sits in the package), else the `pelegate` binary on `PATH` (resolved with `readlink -f`).
+- pelegate's CLI entry: `$PELEGATE_MAIN`, else `../src/cli/main.ts` relative to the plugin (a checkout), else `../dist/cli/main.js` (an npm install of `pelegate`, where the plugin sits in the package), else the `pelegate` binary on `PATH` (its symlinks followed one by one with plain `readlink`, which also exists on macOS).
 - `node`: `$PELEGATE_NODE`, else `node` on `PATH`, else the newest match under mise, nvm, fnm and volta, `/opt/homebrew`, `/usr/local` and `/usr`. Hook and MCP processes do not reliably have a version-managed `node` on `PATH`.
 
 It then puts node's directory first on `PATH` and runs `node main.ts "$@"`. The `PATH` step matters beyond the launcher: the server's children inherit it, and a pi child starts through `#!/usr/bin/env node`. In the first live run, without it, `delegate_agent` failed with `env: 'node': No such file or directory (exit 127)`.

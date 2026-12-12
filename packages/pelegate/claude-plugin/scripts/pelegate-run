@@ -18,7 +18,12 @@ main=${PELEGATE_MAIN:-}
 [ -n "$main" ] || { [ -f "$here/../../src/cli/main.ts" ] && main="$here/../../src/cli/main.ts"; }
 [ -n "$main" ] || { [ -f "$here/../../dist/cli/main.js" ] && main="$here/../../dist/cli/main.js"; }
 if [ -z "$main" ]; then
-  p=$(command -v pelegate 2>/dev/null) && main=$(readlink -f -- "$p")
+  # Follow the symlink chain by hand: `readlink -f` does not exist on macOS/BSD.
+  p=$(command -v pelegate 2>/dev/null) && main=$p
+  while [ -n "$main" ] && [ -L "$main" ]; do
+    l=$(readlink -- "$main")
+    case $l in /*) main=$l ;; *) main="$(dirname -- "$main")/$l" ;; esac
+  done
 fi
 [ -f "$main" ] || fail "cannot find pelegate's CLI entry. Set PELEGATE_MAIN to its path, or run the plugin from a pelegate checkout or npm install (claude --plugin-dir <package>/claude-plugin)." "$rc"
 
