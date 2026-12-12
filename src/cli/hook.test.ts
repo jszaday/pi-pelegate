@@ -1,0 +1,178 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  collectText,
+  hookSettings,
+  isRewakeInvocation,
+  keepPeerLabels,
+  parseHookInput,
+  rewakeExit,
+  shellQuote,
+  type PeerHc,
+} from "./hook.ts";
+
+test("parseHookInput reads session_id and source and ignores everything else", () => {
+  assert.deepEqual(
+    parseHookInput(
+      '{"session_id":"abc","source":"clear","cwd":"/x","hook_event_name":"SessionStart"}',
+    ),
+    { sessionId: "abc", source: "clear" },
+  );
+  assert.deepEqual(parseHookInput('{"session_id":"abc","hook_event_name":"Stop"}'), {
+    sessionId: "abc",
+  });
+});
+
+test("parseHookInput returns nothing for empty, malformed or mistyped input", () => {
+  for (const raw of ["", "not json", "null", "[]", '"s"', '{"session_id":7}', '{"session_id":""}'])
+    assert.deepEqual(parseHookInput(raw), {}, JSON.stringify(raw));
+});
+
+test("shellQuote survives a shell round trip, including spaces and single quotes", () => {
+  for (const word of ["/a b/c", "it's", '$HOME `x` "y"', "plain"]) {
+    const run = spawnSync("sh", ["-c", `printf %s ${shellQuote(word)}`], { encoding: "utf8" });
+    assert.equal(run.stdout, word);
+  }
+});
+
+test("hookSettings arms rewake on SessionStart and Stop with absolute, quoted paths", () => {
+  const settings = hookSettings({
+    nodePath: "/opt/my node/bin/node",
+    mainPath: "/w/src/cli/main.ts",
+  }) as {
+    hooks: Record<string, { hooks: Record<string, unknown>[] }[]>;
+  };
+  assert.deepEqual(Object.keys(settings.hooks).sort(), ["SessionStart", "Stop"]);
+  for (const event of ["SessionStart", "Stop"]) {
+    assert.deepEqual(settings.hooks[event], [
+      {
+        hooks: [
+          {
+            type: "command",
+            command: "'/opt/my node/bin/node' '/w/src/cli/main.ts' hook rewake",
+            asyncRewake: true,
+            timeout: 3600,
+          },
+        ],
+      },
+    ]);
+  }
+});
+
+test("`hook settings` prints settings whose command runs this checkout's main.ts", () => {
+  const main = fileURLToPath(new URL("./main.ts", import.meta.url));
+  const run = spawnSync(process.execPath, [main, "hook", "settings"], {
+    encoding: "utf8",
+    env: {},
+  });
+  assert.equal(run.status, 0, run.stderr);
+  const command = JSON.parse(run.stdout).hooks.SessionStart[0].hooks[0].command as string;
+  assert.equal(command, `${shellQuote(process.execPath)} ${shellQuote(main)} hook rewake`);
+});
+
+test("keepPeerLabels drops label removals but forwards real label sets and reads", async () => {
+  const calls: string[] = [];
+  const terminal = { address: "t1" };
+  const hc = {
+    get: async () => (calls.push("get"), terminal),
+    list: async () => (calls.push("list"), { terminals: [] }),
+    label: async (_t: string, labels: Record<string, string>) => (
+      calls.push(`label ${JSON.stringify(labels)}`),
+      terminal
+    ),
+  } as unknown as PeerHc;
+  const kept = keepPeerLabels(hc);
+  await kept.label("t1", { "pelegate.peer": "", "pelegate.peer.name": "" });
+  assert.deepEqual(calls, ["get"], "a removal never reaches hc.label");
+  await kept.label("t1", { "pelegate.peer": "abc" });
+  assert.equal(calls.at(-1), 'label {"pelegate.peer":"abc"}');
+  await kept.list({} as never);
+  assert.equal(calls.at(-1), "list");
+});
+
+test("isRewakeInvocation matches `hook rewake` even with bad flags, and nothing else", () => {
+  assert.equal(isRewakeInvocation(["hook", "rewake"]), true);
+  assert.equal(isRewakeInvocation(["hook", "rewake", "--timeout-ms", "x"]), true);
+  assert.equal(isRewakeInvocation(["hook", "settings"]), false);
+  assert.equal(isRewakeInvocation(["watch"]), false);
+  assert.equal(isRewakeInvocation([]), false);
+});
+
+test("rewakeExit passes exit 2 (a delivery) and 0 through", async () => {
+  assert.equal(
+    await rewakeExit(
+      async () => 2,
+      () => assert.fail("no output"),
+    ),
+    2,
+  );
+  assert.equal(
+    await rewakeExit(
+      async () => 0,
+      () => assert.fail("no output"),
+    ),
+    0,
+  );
+});
+
+test("rewakeExit maps usage (64), service (2 is reserved) and other codes to 0", async () => {
+  for (const code of [64, 1, 3])
+    assert.equal(
+      await rewakeExit(
+        async () => code,
+        () => {},
+      ),
+      0,
+    );
+});
+
+test("rewakeExit turns a thrown error into one line with cause and action and exit 0", async () => {
+  const lines: string[] = [];
+  const code = await rewakeExit(
+    async () => {
+      throw new Error("lock owner cannot be verified.\nremove it");
+    },
+    (t) => lines.push(t),
+  );
+  assert.equal(code, 0);
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0]!.includes("\n"), false);
+  assert.match(lines[0]!, /^pelegate hook: lock owner cannot be verified\. remove it Action: /);
+});
+
+test("rewakeExit keeps an error's own action and handles a non-Error throw", async () => {
+  const lines: string[] = [];
+  await rewakeExit(
+    async () => Promise.reject(new Error("bad. Action: do x")),
+    (t) => lines.push(t),
+  );
+  await rewakeExit(
+    async () => Promise.reject("plain"),
+    (t) => lines.push(t),
+  );
+  assert.equal(lines[0], "pelegate hook: bad. Action: do x");
+  assert.match(lines[1]!, /^pelegate hook: plain Action: /);
+});
+
+test("collectText keeps a multibyte character split across chunks whole", async () => {
+  const bytes = Buffer.from("a\u20acb\u{1F600}", "utf8");
+  async function* split() {
+    for (let i = 0; i < bytes.length; i++) yield bytes.subarray(i, i + 1);
+  }
+  assert.equal(await collectText(split()), "a\u20acb\u{1F600}");
+  // Negative control: the old per-chunk String(chunk) corrupts the same input.
+  const naive = Array.from({ length: bytes.length }, (_, i) =>
+    String(bytes.subarray(i, i + 1)),
+  ).join("");
+  assert.notEqual(naive, "a\u20acb\u{1F600}");
+});
+
+test("collectText accepts string chunks", async () => {
+  async function* strings() {
+    yield "ab";
+    yield "cd";
+  }
+  assert.equal(await collectText(strings()), "abcd");
+});

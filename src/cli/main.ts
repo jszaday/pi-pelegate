@@ -1,0 +1,223 @@
+#!/usr/bin/env node
+// The CLI composition root: the one file that reads `process.env`, builds the concrete runtime
+// (hc client, file mailbox store, peer service) and hands it to `runCommand`. It never imports pi;
+// the runtime it wires is the same one the extension uses, with a stdout Notifier in place of pi's.
+//   node src/cli/main.ts whoami | peers | message <peer> <text...> | watch [--timeout-ms N] | mcp
+//   | hook rewake [--timeout-ms N] | hook settings
+
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+import { homedir } from "node:os";
+import { fileURLToPath } from "node:url";
+import { join } from "node:path";
+import { createHcClient } from "../backend/hc-client.ts";
+import { resolveHcEndpoint } from "../backend/hc-endpoint.ts";
+import { readProcessEnv } from "../adapters/env-reader.ts";
+import { nodeEndpointFs, nodeIds } from "../adapters/host.ts";
+import { createNodeClock } from "../adapters/node-clock.ts";
+import { KINDS } from "../kinds/registry.ts";
+import type { LogFields, Logger } from "../ports/runtime.ts";
+import { fileReaders, loadSettings } from "../settings/sources.ts";
+import { PeerServiceImpl } from "../services/peers.ts";
+import { claimProcessLock, ProcessLockOccupiedError } from "../store/lock.ts";
+import { FileMailboxStore } from "../store/mailbox.ts";
+import { FilePeerInboxCollector } from "../store/peer-gc.ts";
+import { parseArgs } from "./args.ts";
+import { resolveAgentDir, resolveHookSession, resolveName } from "./config.ts";
+import {
+  collectText,
+  hookSettings,
+  isRewakeInvocation,
+  keepPeerLabels,
+  parseHookInput,
+  rewakeExit,
+} from "./hook.ts";
+import { createMcpServer, serveLines } from "./mcp.ts";
+import { mcpTools } from "./mcp-tools.ts";
+import { FirstNoticeNotifier, withoutRefusalAlerts, withoutRefusalLogs } from "./notifier.ts";
+import { EXIT_USAGE, runCommand } from "./run.ts";
+
+const SETTINGS_INDENT = "  ";
+const STDIN_CAP_MS = 2000; // pelegate-protocol: a hook's stdin is written at once; a silent one is ignored
+
+function packageVersion(): string {
+  const raw = readFileSync(new URL("../../package.json", import.meta.url), "utf8");
+  return (JSON.parse(raw) as { version: string }).version;
+}
+
+/** The hook's stdin payload, or "" when stdin is a terminal or stays silent past the cap. */
+async function readHookStdin(): Promise<string> {
+  if (process.stdin.isTTY) return "";
+  const read = collectText(process.stdin);
+  const cap = new Promise<string>((resolve) => setTimeout(() => resolve(""), STDIN_CAP_MS).unref());
+  return Promise.race([read, cap]);
+}
+
+async function main(): Promise<number> {
+  const argv = process.argv.slice(2); // pelegate-protocol: node, script
+  // `hook rewake` exits 2 only on a delivery; any failure, even a parse error, exits 0 with a line.
+  if (isRewakeInvocation(argv))
+    return rewakeExit(
+      () => run(argv),
+      (t) => console.error(t),
+    );
+  return run(argv);
+}
+
+async function run(argv: string[]): Promise<number> {
+  const parsed = parseArgs(argv);
+  if (!parsed.ok) {
+    (parsed.help ? console.log : console.error)(parsed.message);
+    return parsed.help ? 0 : EXIT_USAGE;
+  }
+  const command = parsed.args.command;
+  if (command.name === "hook" && command.action === "settings") {
+    const mainPath = fileURLToPath(import.meta.url);
+    console.log(
+      JSON.stringify(hookSettings({ nodePath: process.execPath, mainPath }), null, SETTINGS_INDENT),
+    );
+    return 0;
+  }
+  const env = readProcessEnv();
+  // TODO(#65): `/clear` gives the session a new id; a rewake armed under it leaves
+  // messages addressed to the old id in the old inbox. Current behavior: left until collection.
+  const hookInput = command.name === "hook" ? parseHookInput(await readHookStdin()) : {};
+  const session = resolveHookSession(env, hookInput.sessionId);
+  if (!session.ok) {
+    console.error(session.message);
+    return EXIT_USAGE;
+  }
+  const clock = createNodeClock();
+  const cwd = process.cwd();
+  const agentDir = resolveAgentDir(env, homedir());
+  const debug = env.PELEGATE_CLI_DEBUG !== undefined && env.PELEGATE_CLI_DEBUG !== "";
+  const line = (level: string, message: string, fields?: LogFields) =>
+    console.error(`${level}: ${message}${fields ? ` ${JSON.stringify(fields)}` : ""}`);
+  const hook = command.name === "hook";
+  const baseLogger: Logger = {
+    debug: (m, f) => debug && line("debug", m, f),
+    info: (m, f) => debug && line("info", m, f),
+    warn: (m, f) => line("warn", m, f),
+    error: (m, f) => line("error", m, f),
+  };
+  // In hook mode stderr is the wake text, so the second-message refusal must not reach it.
+  const logger = hook ? withoutRefusalLogs(baseLogger) : baseLogger;
+  // Settings come from pi's files so the CLI honours the same `pelegate` keys; the project layer
+  // is never applied (the CLI has no trust prompt).
+  const { settings, issues } = loadSettings(
+    fileReaders({ agentDir, projectDir: cwd, isProjectTrusted: () => false }),
+  );
+  for (const issue of issues)
+    if (issue.layer !== "project")
+      logger.warn(`settings ${issue.key} (${issue.layer}): ${issue.message}`);
+
+  const endpoint = resolveHcEndpoint(
+    { env, socketPathSetting: settings.hc.socketPath, uid: process.getuid?.() ?? 0 },
+    nodeEndpointFs,
+  );
+  const hc = createHcClient({ endpoint, env, clock, settings: settings.hc, logger });
+  const name = resolveName(env, session.value.host, endpoint.callerTerminalId);
+  const { sessionId } = session.value;
+  const dataRoot = join(agentDir, "pelegate");
+  const store = new FileMailboxStore({
+    mailboxRoot: join(dataRoot, "mailboxes"),
+    peersRoot: join(dataRoot, "peers"),
+    locksDir: join(dataRoot, "locks"),
+    kinds: KINDS,
+    settings: () => settings,
+    clock,
+    logger,
+  });
+  const printAlert = (text: string, level: string) => console.error(`[${level}] ${text}`);
+  const notifier = new FirstNoticeNotifier(hook ? withoutRefusalAlerts(printAlert) : printAlert);
+  const identity = {
+    role: "owner" as const,
+    sessionId,
+    cwd,
+    agentDir,
+    scopeId: sessionId,
+    depth: 0,
+    ...(endpoint.callerTerminalId !== undefined ? { terminalId: endpoint.callerTerminalId } : {}),
+  };
+  // TODO(#62): the peer service's error actions are written for pi users
+  // ("run /reload", "start pi inside an hc terminal"); the CLI prints them unchanged.
+  const peers = new PeerServiceImpl({
+    clock,
+    ids: nodeIds,
+    logger,
+    trace: { emit() {} },
+    settings,
+    identity,
+    pelegateVersion: packageVersion(),
+    hc: hook ? keepPeerLabels(hc) : hc,
+    store,
+    notifier,
+    collector: new FilePeerInboxCollector({
+      peersRoot: join(dataRoot, "peers"),
+      dataRoot,
+      store,
+      settings: () => settings,
+    }),
+    sessionName: () => name,
+  });
+  try {
+    return await runCommand(parsed.args.command, parsed.args.output, {
+      peers,
+      notifier,
+      clock,
+      who: {
+        peerId: sessionId,
+        name,
+        ...(endpoint.callerTerminalId !== undefined
+          ? { terminalId: endpoint.callerTerminalId }
+          : {}),
+        cwd,
+        agentDir,
+        socketPath: endpoint.socketPath,
+      },
+      out: (text) => console.log(text),
+      err: (text) => console.error(text),
+      claimRewakeGuard: () => {
+        const path = join(
+          dataRoot,
+          "locks",
+          `hook-${createHash("sha256").update(sessionId).digest("hex")}`,
+        );
+        try {
+          return claimProcessLock(path, { name: "rewake watch" });
+        } catch (error) {
+          if (error instanceof ProcessLockOccupiedError) return undefined;
+          throw error;
+        }
+      },
+      serveMcp: async () => {
+        const server = createMcpServer({
+          tools: mcpTools({
+            settings,
+            identity,
+            peers,
+            clock,
+            insideHc: endpoint.callerTerminalId !== undefined,
+            log: (m) => logger.warn(m),
+          }),
+          info: { name: "pelegate", version: packageVersion() },
+          log: (m) => logger.warn(m),
+        });
+        const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+        await serveLines(
+          server,
+          input,
+          (frame) => process.stdout.write(`${frame}\n`),
+          (m) => logger.warn(m),
+        );
+      },
+    });
+  } finally {
+    await hc.close();
+  }
+}
+
+process.exitCode = await main();
+// A pending hc socket or timer must not keep the process alive after the command is done.
+process.exit();

@@ -1,0 +1,95 @@
+# pelegate CLI
+
+`pelegate` is a command-line client for the peer messaging runtime: it finds the other live pi sessions in the same herdr-core (`hc`), messages them, and waits for a reply. It builds the same `PeerServiceImpl`, `FileMailboxStore` and `hc` client the extension uses, with a stdout notifier in place of pi's, and never imports pi. Run it from a terminal inside `hc`; outside `hc` every peer command fails with `peers_unavailable`.
+
+Run it as `node src/cli/main.ts <command>` from a checkout, or `npm link` the package and run `pelegate <command>`. It is TypeScript run directly by node (22.19 or later), with no build step. Node does not strip types under `node_modules`, so it works from a checkout or a link, not from a copy installed into `node_modules`.
+
+## Commands
+
+- `whoami`: this session's peer id, name, terminal, working directory, agent directory and `hc` socket. Needs no `hc` connection.
+- `peers`: the other live peer sessions.
+- `message <peer> <text...>`: send a message to a peer, given by session id or unique name. The words after the peer are joined with single spaces.
+- `watch [--timeout-ms N]`: label this terminal as a peer, print the first message delivered to it in its sender envelope, remove the label and exit. The default timeout is 30 minutes. Any further message stays in the inbox for the next `watch`.
+
+- `hook rewake [--timeout-ms N]` and `hook settings`: the Claude Code wake-up hook (see below).
+- `mcp`: serve `whoami`, `list_peers` and `message_peer` as an MCP server on stdio (see below).
+
+Output is JSON by default (the service outcome, `{ "ok": true, "value": ... }` or `{ "ok": false, "error": ... }`, on stdout). `--text` selects human text: results on stdout, errors on stderr as cause, `Action:` line and code. Put `--text` first, or right after `message`. For `watch`, JSON mode prints `{ kind, from, content, details }` and text mode prints the envelope text alone. Status lines (`watching as ...`) go to stderr.
+
+Exit codes: 0 success, 2 service failure, 3 `watch` timed out, 64 usage or configuration error.
+
+## Identity and data
+
+- Session id (the peer id others address): `PELEGATE_CLI_SESSION_ID`, else `CLAUDE_CODE_SESSION_ID`, else an error. There is deliberately no process-id fallback: it would give each run a new id and leave an inbox behind.
+- Name: `PELEGATE_CLI_NAME`, else `claude-<terminalId>` when the id came from `CLAUDE_CODE_SESSION_ID`, else `cli-<terminalId>` (`-nohc` outside `hc`).
+- Data root: `<agent dir>/pelegate/`, where the agent dir is `PI_CODING_AGENT_DIR`, else `~/.pi/agent`, the same place pi sessions use, so the two see each other. A host-neutral root is deferred (#61).
+- Settings: the `pelegate` key of `<agent dir>/settings.json`, as for the extension. A project `.pi/settings.json` is not applied. `peers.enabled` must be true.
+- `PELEGATE_CLI_DEBUG=1` prints the runtime's debug and info logs to stderr.
+
+## MCP server
+
+`pelegate mcp` lets Claude Code call the peer tools natively. It speaks newline-delimited JSON-RPC 2.0 on stdio (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`), hand-rolled with no SDK. It negotiates the handshake revisions 2024-11-05 through 2025-11-25; the stateless 2026-07-28 revision is deferred (`TODO(#63)`). stdout carries only protocol frames and logs go to stderr. Identity, data root and settings follow the same rules as the other commands, so Claude Code must supply a session id (`CLAUDE_CODE_SESSION_ID` is set in its environment; otherwise set `PELEGATE_CLI_SESSION_ID`).
+
+The tools are pelegate's own `ToolDef`s (`src/tools/`), with their names, descriptions and parameter schemas unchanged. A tool failure is a result with `isError: true` carrying cause, `Action:` and code; JSON-RPC errors are only for protocol faults (-32700 bad JSON, -32600 not a request, -32601 unknown method, -32602 unknown tool or bad params). The peer tools are hidden when `peers.enabled` is false. This is the outbound and inspection surface only: a peer's reply is not delivered into the Claude session (separate workstream).
+
+Register it with Claude Code, from a checkout:
+
+```sh
+claude mcp add pelegate -- node /path/to/pi-pelegate/src/cli/main.ts mcp
+```
+
+or in a project `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "pelegate": {
+      "command": "node",
+      "args": ["/path/to/pi-pelegate/src/cli/main.ts", "mcp"],
+      "env": { "PELEGATE_CLI_NAME": "claude-main" }
+    }
+  }
+}
+```
+
+Run Claude Code inside an `hc` terminal, or every peer tool fails with `peers_unavailable`.
+
+## Claude Code integration
+
+Two pieces make a Claude Code session a full peer: the MCP server above (outbound and inspection) and the `asyncRewake` hook below (inbound). Run Claude Code inside an `hc` terminal.
+
+`pelegate hook settings` prints a settings JSON that registers `pelegate hook rewake` on `SessionStart` and `Stop`, with `asyncRewake: true` and a 3600 s timeout. Its command uses the absolute path of the node that ran it and of `main.ts`, because the hook's `PATH` has no `node`. Use it per launch:
+
+```sh
+node /path/to/pi-pelegate/src/cli/main.ts hook settings > /tmp/pelegate-hook.json
+claude --settings /tmp/pelegate-hook.json
+```
+
+or merge its `hooks` into `~/.claude/settings.json` (or a project's `.claude/settings.json`) to arm every session. Hooks are fixed when a session launches: an already running session needs a restart to get them. Add the MCP server with `claude mcp add pelegate -- node /path/to/pi-pelegate/src/cli/main.ts mcp` so the session can also reply.
+
+How it works. `hook rewake` reads the hook's stdin JSON for the session id (falling back to `PELEGATE_CLI_SESSION_ID`, then `CLAUDE_CODE_SESSION_ID`, in the same order as every other command: an explicit override wins), labels the terminal as that peer and waits for one message, like `watch`. On a delivery it prints the envelope on stderr and exits 2, which wakes an idle session or interrupts a busy one between tool calls. The envelope is written to stderr before the message is marked processed, so a failed write or a killed hook leaves it in the inbox for the next arm (at-least-once). Every other outcome exits 0: timeout (default 55 minutes, under the hook's 3600 s) and another watch already armed are silent; peers unavailable, a missing or malformed session id, a bad argument, a lock that cannot be verified and any other failure print one line with cause and action on stderr, which Claude Code shows only in debug logs. It never exits 2 without a message, and never exits 64 or 1. A second queued message is refused without any stderr output and waits for the next arm. `Stop` re-arms after each wake, since a watch ends after one message.
+
+A single-instance guard per session id (a process lock under `<data root>/locks/`, reusing `src/store/lock.ts`) keeps at most one watch per session: `SessionStart` and `Stop` can fire close together, and a second watch would race the first for the label. The lock names its owner's pid, so a killed watch (hook timeout, session exit) is reclaimed by the next arm.
+
+Known limits:
+
+- One message per wake. A second message stays in the inbox and is delivered on the next arm (at-least-once), which `Stop` provides after the first wake's turn ends.
+- Between a watch ending and the next arm (about a second) no watch is running, but `hook rewake` leaves the terminal's `pelegate.peer*` labels in place, so a sender still resolves the session and the message waits in the inbox for the next arm. The labels are removed only by a plain `watch`; a label on a finished terminal is ignored by `peers`, and a session that ends while its terminal stays live leaves a stale label until that terminal finishes.
+- After 55 idle minutes the watch times out and nothing re-arms until the next `Stop`, so a session idle longer than that stops waking until it is prompted once.
+- `/clear` starts a new session id (`SessionStart` with source `clear`), so messages sent to the old id stay in its inbox; the old session's watch lingers until it times out. See `TODO(#65)`.
+- Hooks are fixed at launch (above), and `hook rewake` needs `hc` and `peers.enabled` like every peer command.
+
+### Reuse blockers
+
+What the MCP adapter (`src/cli/mcp-tools.ts`) could not take from the extension as is, recorded as evidence for a runtime split:
+
+- Argument validation is done by pi before `execute`; `ToolDef.execute` trusts its params. The adapter re-validates with typebox `Value.Check`, so its layer is the only CLI layer allowed to import typebox.
+- `ToolContext` demands all four owner services; the CLI builds only the peer service, so the adapter passes throwing placeholders for the rest.
+- `ToolContext` and `SelfIdentity` are pi-session-shaped: `identity.sessionId` is called the "pi session id" in `whoami` output, and `scope`, `scopeId` and `depth` are filled with owner defaults.
+- Descriptions and guidance (`PEER_GUIDANCE`) say "pi sessions" and promise automatic delivery (`TODO(#64)`); `promptSnippet` and `promptGuidelines` have no MCP counterpart and are not sent.
+- Service errors carry pi actions (`TODO(#62)`).
+- The `enabled` gates and a parameters function need a `GateInput` the adapter builds from settings and a fixed owner scope.
+
+## Layout
+
+`src/cli/main.ts` is the composition root and the only file that reads `process.env` or constructs concrete classes (layer `cli-root`). `args.ts` (parsing), `config.ts` (agent dir, session id, name), `hook.ts` (hook stdin payload, settings JSON and the exit-code guard), `format.ts` (output), `notifier.ts` (the one-message notifier, which prints the message before it counts as delivered), `run.ts` (command orchestration over the `PeerService` port) and `mcp.ts` (the protocol server, generic over the tools it is given) are pure modules in layer `cli`, which may import only `ports/` and `settings/`; `mcp-tools.ts` is its own layer (`cli-mcp-tools`) that may also import `tools/` and `presentation/` and typebox; the rules are in `scripts/layers.config.ts`.
