@@ -29,14 +29,7 @@ function deliverQueued(
   format: (text: string) => string = (t) => t,
 ): boolean {
   const taken: { claim: ClaimedEntry; text: string }[] = [];
-  for (const { name, value } of entries) {
-    const claim = source.claim(name);
-    if (claim !== undefined) taken.push({ claim, text: value.text });
-  }
-  if (taken.length === 0) return false;
-  try {
-    print(format(taken.map((e) => e.text).join("\n\n")));
-  } catch (error) {
+  const restoreTaken = () => {
     for (const { claim } of taken) {
       try {
         source.release(claim, "restore");
@@ -46,6 +39,22 @@ function deliverQueued(
         );
       }
     }
+  };
+  try {
+    for (const { name, value } of entries) {
+      const claim = source.claim(name);
+      if (claim !== undefined) taken.push({ claim, text: value.text });
+    }
+  } catch (error) {
+    // A claim that fails midway must not strand the entries already taken in `.claimed-*` files.
+    restoreTaken();
+    throw error;
+  }
+  if (taken.length === 0) return false;
+  try {
+    print(format(taken.map((e) => e.text).join("\n\n")));
+  } catch (error) {
+    restoreTaken();
     throw error;
   }
   for (const { claim } of taken) {

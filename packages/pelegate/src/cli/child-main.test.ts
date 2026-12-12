@@ -706,3 +706,32 @@ test("hook rewake in child mode reports a failed removal through the warning sin
   assert.equal(warned.length, 1);
   assert.match(warned[0]!, /could not remove the delivered message .*disk full/);
 });
+
+test("hook rewake puts back the entries it already claimed when a later claim fails", async (t) => {
+  const f = await fixture(t, { request: false });
+  const source = f.queues.injections;
+  source.append({ text: "first", mode: "steer", at: 1 });
+  source.append({ text: "second", mode: "steer", at: 2 });
+  let calls = 0;
+  const failing = {
+    list: () => source.list(),
+    claim: (name: string) => {
+      if (++calls === 2) throw new Error("EIO");
+      return source.claim(name);
+    },
+    release: (entry: Parameters<typeof source.release>[0], outcome: "delivered" | "restore") =>
+      source.release(entry, outcome),
+  };
+  await assert.rejects(
+    waitForInjection({
+      source: failing,
+      clock: f.w.clock,
+      timeoutMs: 1000,
+      pollMs: 10,
+      print: () => assert.fail("nothing may be printed after a failed claim"),
+      err: () => {},
+    }),
+    /EIO/,
+  );
+  assert.equal(source.list().length, 2, "the first entry is back in the queue, not stranded");
+});
