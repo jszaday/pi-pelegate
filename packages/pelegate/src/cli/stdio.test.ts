@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import test from "node:test";
 
 const STDIO = new URL("./stdio.ts", import.meta.url).href;
@@ -27,4 +29,31 @@ test("flushStreams lets a large write to a pipe finish before process.exit", asy
 
 test("negative control: without the flush the same exit truncates the output", async () => {
   assert.ok((await outputLength(false)) < BYTES, "the harness must be able to see truncation");
+});
+
+test("a reader that closes early (EPIPE) ends the flush quietly, with exit code 0 and no stack trace", (t) => {
+  const errFile = `${tmpdir()}/pelegate-epipe-${process.pid}.err`;
+  t.after(() => rmSync(errFile, { force: true }));
+  const script = `
+    import { flushStreams } from ${JSON.stringify(STDIO)};
+    process.stdout.write("x".repeat(${BYTES}));
+    await flushStreams([process.stdout, process.stderr]);
+    process.exit();`;
+  const r = spawnSync(
+    "/bin/bash",
+    [
+      "-c",
+      `"$NODE" --input-type=module -e "$SCRIPT" 2>"$ERR" | head -c10 >/dev/null; echo "rc=\${PIPESTATUS[0]}"; cat "$ERR"`,
+    ],
+    {
+      encoding: "utf8",
+      env: {
+        PATH: process.env.PATH,
+        NODE: process.execPath,
+        SCRIPT: script,
+        ERR: errFile,
+      },
+    },
+  );
+  assert.match(r.stdout, /^rc=0\n$/, r.stdout);
 });
