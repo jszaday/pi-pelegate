@@ -22,6 +22,12 @@ export type Command =
   | { name: "watch"; timeoutMs: number }
   | { name: "mcp" }
   | { name: "tool"; tool?: string; json: boolean }
+  | {
+      name: "freehand";
+      trust: boolean;
+      writeInstructions: boolean;
+      removeInstructions: boolean;
+    }
   | { name: "hook"; action: "settings" }
   | { name: "hook"; action: "mcp-config" }
   | { name: "hook"; action: "stop" }
@@ -197,6 +203,10 @@ function parseCommand(spec: CommandSpec, rest: readonly string[]): ParseResult {
       return usage(
         `Unknown option ${JSON.stringify(token)} for \`${name}\`.${why} Action: run \`pelegate ${name} --help\` to see the options.`,
       );
+    }
+    if (flag.switch) {
+      flags.set(flag.long, "1");
+      continue;
     }
     const raw = rest[++i];
     if (flag.anyValue === true) {

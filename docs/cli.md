@@ -30,6 +30,7 @@ Exit codes: 0 success; 1 a tool reported an error (`tool`); 2 service failure; 3
 - `PELEGATE_CLI_PROJECT_TRUSTED`: Set to 1 to load project settings and definitions.
 - `PELEGATE_TOOL_SOCKET`: Set by an owner's launcher in its shell: the Unix socket `tool` talks to (the owner runtime serves its tools there).
 - `PELEGATE_TOOL_TOKEN`: Set by an owner's launcher in its shell: the per-start token `tool` presents to the owner. Never print it.
+- `FREEHAND_HOME`: FreeHand's home (default ~/.freehand): its config, sessions and AGENTS.md.
 - `HC_TERMINAL_ID`: Set by hc: the terminal this process runs in.
 - `HC_TERMINAL_SOCKET`: Set by hc: the socket of the core this terminal belongs to.
 
@@ -139,6 +140,29 @@ pelegate hook mcp-config
 ```
 
 Exit codes: 0 printed.
+
+### FreeHand integration (experimental)
+
+#### `pelegate freehand [--trust] [--agents-md] [--no-agents-md]` (experimental)
+
+Start FreeHand's web server, create a session in this folder and use it from this terminal as a line-mode client, as an owner: agents delegated from it report back into the conversation, and `pelegate message <name> <text>` from another process reaches it. The launcher keeps FreeHand's address and token in memory and never prints them. It asks before trusting the folder (default no); --trust answers yes for scripts. The FreeHand it runs is launch.freehandCommand; its home is FREEHAND_HOME (default ~/.freehand). Run it inside an hc terminal. Type a message and press Enter; Ctrl-C interrupts the running turn, a second Ctrl-C or /quit exits.
+
+Options:
+
+- `--trust`: Trust this folder in FreeHand without asking (FreeHand then loads its AGENTS.md and skills).
+- `--agents-md`: First write a short pelegate block into $FREEHAND_HOME/AGENTS.md that teaches the model the owner tools; re-running replaces it in place.
+- `--no-agents-md`: Remove that block from $FREEHAND_HOME/AGENTS.md and exit; the rest of the file stays.
+
+There is no `--text` mode: it is an interactive session.
+
+```sh
+pelegate freehand --agents-md
+pelegate freehand --trust
+```
+
+Exit codes: 0 quit by the user, or the instructions block was removed; 2 FreeHand's server ended or became unreachable; 64 could not start (FreeHand, data root, hc or tool server problem).
+
+Environment: `PELEGATE_CLI_NAME`, `PELEGATE_DATA_DIR`, `PI_CODING_AGENT_DIR`, `PELEGATE_CLI_DEBUG`, `FREEHAND_HOME`, `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET`.
 
 ### Other commands
 

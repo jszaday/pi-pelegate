@@ -24,7 +24,7 @@ import { createProcessSignaler } from "../adapters/process-signal.ts";
 import { createNeutralDefinitionSource } from "../adapters/neutral-definition-source.ts";
 import { createDefinitionCatalog } from "../definitions/catalog.ts";
 import type { HcBackend } from "../ports/hc.ts";
-import type { Clock, IdGen, Logger, SelfIdentity } from "../ports/runtime.ts";
+import type { Clock, IdGen, Logger, Notifier, SelfIdentity } from "../ports/runtime.ts";
 import type { PeerService } from "../ports/services.ts";
 import type { Settings } from "../settings/schema.ts";
 import {
@@ -35,6 +35,7 @@ import {
   requiredToolsFor,
   runSteps,
   type OwnerSideDeps,
+  type Stores,
 } from "../runtime/owner-side.ts";
 import type { McpTool } from "./mcp.ts";
 import { mcpTools } from "./mcp-tools.ts";
@@ -75,33 +76,44 @@ export interface OwnerMcp {
   close(): Promise<void>;
 }
 
-export function openOwnerMcp(deps: OwnerMcpDeps): OwnerMcp {
+/** What `hostOwnerSide` needs: the Claude owner's deps minus what the caller supplies itself. */
+export interface OwnerHostDeps extends OwnerSideDeps {
+  agentDir: string;
+  cwd: string;
+  clock: Clock;
+  ids: IdGen;
+  logger: Logger;
+  pelegateVersion: string;
+  settings: Settings;
+  identity: SelfIdentity;
+  hc: HcBackend;
+  bundledAgentsDir: string;
+  projectTrusted: boolean;
+  alert(text: string, level: "info" | "warning" | "error"): void;
+  stores: Stores;
+  /** Where owner notices go (the Claude wake queue, or a FreeHand session). */
+  notifier: Notifier;
+  /** The peer service the owner tools list and message through; its start and stop run with the services. */
+  peerService: PeerService;
+  /** What to do when the background start fails, appended to the alert (the host's restart step). */
+  startFailedAction: string;
+}
+
+export interface OwnerHost {
+  tools: McpTool[];
+  side: OwnerSide;
+  /** Starts the background services once; later calls return the same promise. A failure is alerted, never thrown. */
+  start(): Promise<void>;
+  /** Stops the services in owner-root's order. Idempotent. The caller closes hc afterwards. */
+  close(): Promise<void>;
+}
+
+/**
+ * The owner services and tools over the given stores, notifier and peer service, shared by the
+ * Claude owner (`openOwnerMcp`) and the FreeHand launcher. Nothing runs until `start`.
+ */
+export function hostOwnerSide(deps: OwnerHostDeps): OwnerHost {
   const { logger, settings, identity } = deps;
-  const stores = buildStores({
-    dataRoot: identity.dataRoot,
-    agentDir: deps.agentDir,
-    scopeId: identity.scopeId,
-    settings: () => settings,
-    clock: deps.clock,
-    ids: deps.ids,
-    logger,
-  });
-  // This server keeps the session id it was spawned with while `hook rewake` gets a new one after
-  // /clear, so the queue is keyed by the hc terminal both share (ownerWakeKey); outside hc it falls
-  // back to the session id and a /clear strands notices (docs/cli.md).
-  const wake = openOwnerWakeQueue(
-    stores.dataRoot,
-    ownerWakeKey({
-      ...identity,
-      ...(deps.hcEndpoint !== undefined ? { hcEndpoint: deps.hcEndpoint } : {}),
-    }),
-    (m) => logger.warn(m),
-  );
-  const notifier = new ClaudeOwnerNotifier({
-    queue: wake,
-    now: () => deps.clock.now(),
-    alert: deps.alert,
-  });
   const source = createNeutralDefinitionSource({
     bundledRoot: deps.bundledAgentsDir,
     agentDir: deps.agentDir,
@@ -131,8 +143,8 @@ export function openOwnerMcp(deps: OwnerMcpDeps): OwnerMcp {
       pelegateVersion: deps.pelegateVersion,
     },
     hc: deps.hc,
-    stores,
-    notifier,
+    stores: deps.stores,
+    notifier: deps.notifier,
     catalog,
     deps,
     signalProcess: createProcessSignaler(),
@@ -141,12 +153,7 @@ export function openOwnerMcp(deps: OwnerMcpDeps): OwnerMcp {
     // Code. Current behavior: agent status is read with list_agents and inspect_agent only.
     ownerModel: () => undefined,
     retention: true,
-    peerService: {
-      start: async () => undefined,
-      stop: async () => undefined,
-      list: (signal) => deps.peers.list(signal),
-      message: (input, signal) => deps.peers.message(input, signal),
-    },
+    peerService: deps.peerService,
   });
   const tools = mcpTools({
     settings,
@@ -157,26 +164,27 @@ export function openOwnerMcp(deps: OwnerMcpDeps): OwnerMcp {
     owner: side.services,
   });
   const abort = new AbortController();
-  const started = side.start(abort.signal).catch((error: unknown) => {
-    if (!abort.signal.aborted)
-      deps.alert(
-        `pelegate could not start its background services: ${errorText(error)}. Check that herdr-core is running (\`hc server status\`), then restart the pelegate MCP server (/mcp in Claude Code).`,
-        "error",
-      );
-  });
+  let started: Promise<void> | undefined;
+  const start = (): Promise<void> =>
+    (started ??= side.start(abort.signal).catch((error: unknown) => {
+      if (!abort.signal.aborted)
+        deps.alert(
+          `pelegate could not start its background services: ${errorText(error)}. ${deps.startFailedAction}`,
+          "error",
+        );
+    }));
   let closing: Promise<void> | undefined;
   return {
     tools,
     side,
-    wake,
-    started,
+    start,
     close() {
       closing ??= (async () => {
         await runSteps(logger, [
           ["abort the background start", () => abort.abort()],
           [
             "wait for the background start",
-            () => boundedWait(started, deps.clock, settings, logger),
+            () => (started ? boundedWait(started, deps.clock, settings, logger) : undefined),
           ],
           ["stop the services", () => side.stopServices()],
           ["stop the notice coalescer", () => side.coalescer.stop()],
@@ -184,5 +192,56 @@ export function openOwnerMcp(deps: OwnerMcpDeps): OwnerMcp {
       })();
       return closing;
     },
+  };
+}
+
+export function openOwnerMcp(deps: OwnerMcpDeps): OwnerMcp {
+  const { logger, settings, identity } = deps;
+  const stores = buildStores({
+    dataRoot: identity.dataRoot,
+    agentDir: deps.agentDir,
+    scopeId: identity.scopeId,
+    settings: () => settings,
+    clock: deps.clock,
+    ids: deps.ids,
+    logger,
+  });
+  // This server keeps the session id it was spawned with while `hook rewake` gets a new one after
+  // /clear, so the queue is keyed by the hc terminal both share (ownerWakeKey); outside hc it falls
+  // back to the session id and a /clear strands notices (docs/cli.md).
+  const wake = openOwnerWakeQueue(
+    stores.dataRoot,
+    ownerWakeKey({
+      ...identity,
+      ...(deps.hcEndpoint !== undefined ? { hcEndpoint: deps.hcEndpoint } : {}),
+    }),
+    (m) => logger.warn(m),
+  );
+  const notifier = new ClaudeOwnerNotifier({
+    queue: wake,
+    now: () => deps.clock.now(),
+    alert: deps.alert,
+  });
+  const host = hostOwnerSide({
+    ...deps,
+    stores,
+    notifier,
+    startFailedAction:
+      "Check that herdr-core is running (`hc server status`), then restart the pelegate MCP server (/mcp in Claude Code).",
+    // The peer inbox is watched by `hook rewake`, not here, so the peer service's start and stop
+    // are no-ops in this process (list_peers and message_peer still work).
+    peerService: {
+      start: async () => undefined,
+      stop: async () => undefined,
+      list: (signal) => deps.peers.list(signal),
+      message: (input, signal) => deps.peers.message(input, signal),
+    },
+  });
+  return {
+    tools: host.tools,
+    side: host.side,
+    wake,
+    started: host.start(),
+    close: () => host.close(),
   };
 }

@@ -22,6 +22,34 @@ export const launchSection = section({
     description:
       "When a FreeHand driver is killed, how long its guard gives the orphaned FreeHand run to end after each signal (interrupt, then terminate, then kill) before the harder one. Never project-overridable.",
   }),
+  freehandOwnerStartTimeoutMs: ms({
+    default: 30000,
+    minimum: 1000,
+    maximum: 600000,
+    description:
+      "How long `pelegate freehand` waits for the FreeHand web server it started to print its address. Never project-overridable.",
+  }),
+  freehandOwnerRequestTimeoutMs: ms({
+    default: 30000,
+    minimum: 500,
+    maximum: 600000,
+    description:
+      "How long one request from `pelegate freehand` to its FreeHand server may take before it counts as failed (and a message is retried). Never project-overridable.",
+  }),
+  freehandOwnerRetryMinMs: ms({
+    default: 1000,
+    minimum: 50,
+    maximum: 60000,
+    description:
+      "First delay before `pelegate freehand` retries a message the FreeHand session refused or could not be reached for; it doubles up to freehandOwnerRetryMaxMs. The same delays pace the event stream's reconnects. Never project-overridable.",
+  }),
+  freehandOwnerRetryMaxMs: ms({
+    default: 30000,
+    minimum: 100,
+    maximum: 600000,
+    description:
+      "Longest delay between retries of a message or of the event stream in `pelegate freehand`. Never project-overridable.",
+  }),
   extraArgs: strList({
     default: [],
     description: "Extra pi CLI flags appended to every child launch. Never project-overridable.",

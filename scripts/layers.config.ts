@@ -93,6 +93,23 @@ export const LAYER_PATHS: Record<string, string[]> = {
     "pelegate/adapters/tool-server.test.ts",
     "pelegate/adapters/tool-transport.ts",
   ],
+  // The FreeHand owner launcher's adapters (`pelegate freehand`); before `adapters` for the same reason.
+  "freehand-owner-adapters": [
+    "pelegate/adapters/freehand-owner-instructions.ts",
+    "pelegate/adapters/freehand-owner-instructions.test.ts",
+    "pelegate/adapters/freehand-owner-notifier.ts",
+    "pelegate/adapters/freehand-owner-notifier.test.ts",
+    "pelegate/adapters/freehand-owner-server.ts",
+    "pelegate/adapters/freehand-owner-server.test.ts",
+    "pelegate/adapters/freehand-owner-shim.ts",
+    "pelegate/adapters/freehand-owner-shim.test.ts",
+    "pelegate/adapters/freehand-owner-state.ts",
+    "pelegate/adapters/freehand-owner-state.test.ts",
+    "pelegate/adapters/freehand-owner-view.ts",
+    "pelegate/adapters/freehand-owner-view.test.ts",
+    "pelegate/adapters/freehand-web-client.ts",
+    "pelegate/adapters/freehand-web-client.test.ts",
+  ],
   adapters: ["pelegate/adapters/"],
   // The CLI's composition root; listed before `cli` because the first match wins.
   "cli-root": ["pelegate/cli/main.ts"],
@@ -100,6 +117,11 @@ export const LAYER_PATHS: Record<string, string[]> = {
   "cli-child-root": ["pelegate/cli/child-main.ts", "pelegate/cli/child-main.test.ts"],
   // The FreeHand child driver's composition, with fake-able dependencies (no process.env).
   "cli-freehand-root": ["pelegate/cli/freehand-main.ts", "pelegate/cli/freehand-main.test.ts"],
+  // The FreeHand owner launcher's composition, with fake-able dependencies (no process.env).
+  "cli-freehand-owner-root": [
+    "pelegate/cli/freehand-owner-main.ts",
+    "pelegate/cli/freehand-owner-main.test.ts",
+  ],
   // The Claude Code owner's composition, with fake-able dependencies (no process.env).
   "cli-owner-root": ["pelegate/cli/owner-main.ts", "pelegate/cli/owner-main.test.ts"],
   // The `tool` client over a real socket: the one test that joins the client and the server.
@@ -294,6 +316,16 @@ export const LAYER_RULES: Record<string, LayerRule> = {
     env: false,
     otherPackages: false,
   },
+  // The FreeHand owner launcher's adapters: a web client, a notifier over the store's file queue, the
+  // server process, state and the instructions file. Node, no pi, no env.
+  "freehand-owner-adapters": {
+    imports: ["ports", "settings", "kinds", "store", "claude-adapters"],
+    node: true,
+    pi: "none",
+    typebox: "none",
+    env: false,
+    otherPackages: false,
+  },
   // The CLI composition root: wires the same concrete runtime as the owner root, minus pi.
   "cli-root": {
     imports: [
@@ -312,8 +344,10 @@ export const LAYER_RULES: Record<string, LayerRule> = {
       "cli-child-root",
       "cli-owner-root",
       "cli-freehand-root",
+      "cli-freehand-owner-root",
       "claude-adapters",
       "freehand-adapters",
+      "freehand-owner-adapters",
     ],
     node: true,
     pi: "none",
@@ -353,6 +387,27 @@ export const LAYER_RULES: Record<string, LayerRule> = {
       "cli",
       "cli-child-root",
       "cli-mcp-tools",
+    ],
+    node: true,
+    pi: "none",
+    typebox: "none",
+    env: false,
+    otherPackages: false,
+  },
+  // The FreeHand owner launcher: the Claude owner's host (`hostOwnerSide`) over a FreeHand notifier,
+  // the peer service, the owner state and the web client.
+  "cli-freehand-owner-root": {
+    imports: [
+      "settings",
+      "ports",
+      "kinds",
+      "store",
+      "services",
+      "owner-side",
+      "freehand-owner-adapters",
+      "claude-adapters",
+      "cli",
+      "cli-owner-root",
     ],
     node: true,
     pi: "none",

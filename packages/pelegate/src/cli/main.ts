@@ -14,7 +14,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { homedir, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { join, resolve as resolvePath } from "node:path";
+import { isAbsolute, join, resolve as resolvePath } from "node:path";
 import { createHcClient } from "../backend/hc-client.ts";
 import { claudeMcpConfig } from "../core/claude-launch.ts";
 import { GUARD_POLL_MS, nodeGuardHost, runGuard } from "../adapters/freehand-guard.ts";
@@ -68,6 +68,8 @@ import { createMcpServer, serveLines } from "./mcp.ts";
 import { runToolClient } from "./tool-client.ts";
 import { mcpTools } from "./mcp-tools.ts";
 import { openOwnerMcp } from "./owner-main.ts";
+import { runFreehandOwner } from "./freehand-owner-main.ts";
+import type { StartToolServer } from "../ports/tool-server.ts";
 import { FirstNoticeNotifier, withoutRefusalAlerts, withoutRefusalLogs } from "./notifier.ts";
 import { EXIT_USAGE, runCommand } from "./run.ts";
 
@@ -165,6 +167,8 @@ async function run(
       out: (text) => console.log(text),
       err,
     });
+  // `pelegate freehand` has its own identity (a stable owner id), so it needs no session id in the env.
+  if (command.name === "freehand") return runFreehandLauncher(command, err);
   const env = readProcessEnv();
   const childMode = hasChildContract(env);
   const ownerMcp = command.name === "mcp" && !childMode;
@@ -377,6 +381,105 @@ async function run(
       },
     });
   } finally {
+    await hc.close();
+  }
+}
+
+/**
+ * The owner-tool server the FreeHand launcher serves to its model's shell (`pelegate tool`, issue
+ * #98). The implementation lands from the tool-server adapter; until then the launcher refuses to
+ * start with the cause and the action instead of running without tools.
+ */
+const startToolServer: StartToolServer = async () => {
+  throw new Error(
+    "this build has no owner-tool server (adapters/tool-server.ts, issue #98) yet, so FreeHand's shell could not call the owner tools. Action: use a build that includes it.",
+  );
+};
+
+/** `pelegate freehand`: the interactive FreeHand owner (docs/cli.md, "FreeHand as an owner"). */
+async function runFreehandLauncher(
+  command: Extract<Command, { name: "freehand" }>,
+  err: (text: string) => void,
+): Promise<number> {
+  const env = readProcessEnv();
+  const clock = createNodeClock();
+  const cwd = process.cwd();
+  const agentDir = resolveAgentDir(env, homedir());
+  const dataRoot = resolveDataRoot(env, agentDir, { home: homedir(), cwd });
+  const debug = env.PELEGATE_CLI_DEBUG !== undefined && env.PELEGATE_CLI_DEBUG !== "";
+  const line = (level: string, message: string, fields?: LogFields) =>
+    err(`${level}: ${message}${fields ? ` ${JSON.stringify(fields)}` : ""}`);
+  const logger: Logger = {
+    debug: (m, f) => debug && line("debug", m, f),
+    info: (m, f) => debug && line("info", m, f),
+    warn: (m, f) => line("warn", m, f),
+    error: (m, f) => line("error", m, f),
+  };
+  // Project settings are never applied here: the launcher has no project trust of its own.
+  const { settings, issues } = loadSettings(
+    fileReaders({ ...piSettingsPaths(agentDir, cwd), isProjectTrusted: () => false }),
+  );
+  for (const issue of issues)
+    if (issue.layer !== "project")
+      logger.warn(`settings ${issue.key} (${issue.layer}): ${issue.message}`);
+  const endpoint = resolveHcEndpoint(
+    { env, socketPathSetting: settings.hc.socketPath, uid: process.getuid?.() ?? 0 },
+    nodeEndpointFs,
+  );
+  const hc = createHcClient({ endpoint, env, clock, settings: settings.hc, logger });
+  const rawHome = env.FREEHAND_HOME;
+  const freehandHome =
+    rawHome === undefined || rawHome === ""
+      ? join(homedir(), ".freehand")
+      : rawHome === "~"
+        ? homedir()
+        : rawHome.startsWith("~/")
+          ? join(homedir(), rawHome.slice("~/".length))
+          : isAbsolute(rawHome)
+            ? rawHome
+            : resolvePath(cwd, rawHome);
+  const input = createInterface({ input: process.stdin, output: process.stderr, terminal: false });
+  const closed = new Promise<undefined>((resolve) => input.once("close", () => resolve(undefined)));
+  const piExtension = piExtensionPath();
+  try {
+    return await runFreehandOwner({
+      args: command,
+      env,
+      freehandHome,
+      cwd,
+      agentDir,
+      dataRoot,
+      clock,
+      ids: nodeIds,
+      logger,
+      settings,
+      hc,
+      ...(endpoint.callerTerminalId !== undefined ? { terminalId: endpoint.callerTerminalId } : {}),
+      peerName: resolveName(env, "cli", endpoint.callerTerminalId).replace(/^cli-/, "freehand-"),
+      pelegateVersion: packageVersion(),
+      bundledAgentsDir: BUNDLED_AGENTS_DIR,
+      nodePath: process.execPath,
+      nodeArgs: [...process.execArgv, "--no-warnings"],
+      mainPath: fileURLToPath(import.meta.url),
+      startToolServer,
+      ...(piExtension === undefined ? {} : { extensionPath: piExtension }),
+      claudeMainPath: fileURLToPath(import.meta.url),
+      host: createNodeLaunchHost(env),
+      io: {
+        out: (text) => void process.stdout.write(text),
+        err: (text) => err(text),
+        ask: (question) =>
+          Promise.race([
+            new Promise<string>((resolve) => input.question(question, resolve)),
+            closed,
+          ]),
+        lines: () => input[Symbol.asyncIterator](),
+        interactive: process.stdin.isTTY === true,
+      },
+      signals: process,
+    });
+  } finally {
+    input.close();
     await hc.close();
   }
 }

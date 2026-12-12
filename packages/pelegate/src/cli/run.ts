@@ -94,6 +94,10 @@ export async function runCommand(
     case "tool":
       // Needs no session, hc or peers, so the composition root runs it before building any of them.
       throw new Error("pelegate tool is dispatched by the composition root (cli/main.ts)");
+    case "freehand":
+      // The launcher runs from main.ts before any peer service exists; this is not reachable there.
+      deps.err("freehand: internal error: the launcher is started by the composition root.");
+      return EXIT_USAGE;
     case "watch":
       return watch(command.timeoutMs, mode, deps);
     case "hook":

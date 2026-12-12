@@ -21,6 +21,7 @@ export type CommandKey =
   | "watch"
   | "mcp"
   | "tool"
+  | "freehand"
   | "hook settings"
   | "hook mcp-config"
   | "hook rewake"
@@ -37,6 +38,7 @@ export function keyOf(command: Command): CommandKey {
     case "watch":
     case "mcp":
     case "tool":
+    case "freehand":
       return command.name;
     case "hook":
       return `hook ${command.action}`;
@@ -44,7 +46,7 @@ export function keyOf(command: Command): CommandKey {
 }
 
 /** Where a command is listed in `pelegate --help`. */
-export type Group = "peer" | "claude" | "other";
+export type Group = "peer" | "claude" | "freehand" | "other";
 
 /** An environment variable the CLI reads, described once and referenced by name from the entries. */
 export const ENV_VARS = {
@@ -63,6 +65,7 @@ export const ENV_VARS = {
     "Set by an owner's launcher in its shell: the Unix socket `tool` talks to (the owner runtime serves its tools there).",
   PELEGATE_TOOL_TOKEN:
     "Set by an owner's launcher in its shell: the per-start token `tool` presents to the owner. Never print it.",
+  FREEHAND_HOME: "FreeHand's home (default ~/.freehand): its config, sessions and AGENTS.md.",
   HC_TERMINAL_ID: "Set by hc: the terminal this process runs in.",
   HC_TERMINAL_SOCKET: "Set by hc: the socket of the core this terminal belongs to.",
 } as const;
@@ -84,6 +87,8 @@ export interface FlagSpec {
   value?: string;
   /** The value is taken as given (the command validates it), not as a whole number. */
   anyValue?: true;
+  /** A switch takes no value; the parser records it as "1" when present. */
+  switch?: true;
   summary: string;
 }
 
@@ -313,6 +318,69 @@ const SPECS = {
       };
     },
   },
+  freehand: {
+    key: "freehand",
+    path: ["freehand"],
+    args: "",
+    summary: "Run FreeHand as an owner of delegated agents (interactive)",
+    description:
+      "Start FreeHand's web server, create a session in this folder and use it from this terminal as a line-mode client, as an owner: agents delegated from it report back into the conversation, and `pelegate message <name> <text>` from another process reaches it. The launcher keeps FreeHand's address and token in memory and never prints them. It asks before trusting the folder (default no); --trust answers yes for scripts. The FreeHand it runs is launch.freehandCommand; its home is FREEHAND_HOME (default ~/.freehand). Run it inside an hc terminal. Type a message and press Enter; Ctrl-C interrupts the running turn, a second Ctrl-C or /quit exits.",
+    group: "freehand",
+    experimental: true,
+    flags: [
+      {
+        long: "--trust",
+        switch: true,
+        summary:
+          "Trust this folder in FreeHand without asking (FreeHand then loads its AGENTS.md and skills).",
+      },
+      {
+        long: "--agents-md",
+        switch: true,
+        summary:
+          "First write a short pelegate block into $FREEHAND_HOME/AGENTS.md that teaches the model the owner tools; re-running replaces it in place.",
+      },
+      {
+        long: "--no-agents-md",
+        switch: true,
+        summary:
+          "Remove that block from $FREEHAND_HOME/AGENTS.md and exit; the rest of the file stays.",
+      },
+    ],
+    text: false,
+    noTextReason: "it is an interactive session",
+    examples: ["pelegate freehand --agents-md", "pelegate freehand --trust"],
+    exitCodes: {
+      [EXIT_OK]: "quit by the user, or the instructions block was removed",
+      [EXIT_SERVICE]: "FreeHand's server ended or became unreachable",
+      [EXIT_USAGE]: "could not start (FreeHand, data root, hc or tool server problem)",
+    },
+    env: [
+      "PELEGATE_CLI_NAME",
+      "PELEGATE_DATA_DIR",
+      "PI_CODING_AGENT_DIR",
+      "PELEGATE_CLI_DEBUG",
+      "FREEHAND_HOME",
+      "HC_TERMINAL_ID",
+      "HC_TERMINAL_SOCKET",
+    ],
+    build: (input) => {
+      const writeInstructions = input.flags.has("--agents-md");
+      const removeInstructions = input.flags.has("--no-agents-md");
+      if (writeInstructions && removeInstructions)
+        return {
+          error: "`--agents-md` and `--no-agents-md` contradict each other. Action: pass only one.",
+        };
+      return {
+        command: {
+          name: "freehand",
+          trust: input.flags.has("--trust"),
+          writeInstructions,
+          removeInstructions,
+        },
+      };
+    },
+  },
   "hook settings": {
     key: "hook settings",
     path: ["hook", "settings"],
@@ -430,6 +498,7 @@ const ORDER: readonly CommandKey[] = [
   "watch",
   "mcp",
   "tool",
+  "freehand",
   "hook settings",
   "hook mcp-config",
   "hook rewake",
