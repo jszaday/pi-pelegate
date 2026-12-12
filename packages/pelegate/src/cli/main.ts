@@ -84,7 +84,7 @@ async function main(): Promise<number> {
   // `hook rewake` exits 2 only on a delivery; any failure, even a parse error, exits 0 with a line.
   if (isRewakeInvocation(argv))
     return rewakeExit(
-      () => run(argv),
+      (err) => run(argv, err),
       (t) => console.error(t),
     );
   // `hook stop` always exits 0 (it blocks a stop only to deliver queued injections); a failure says so on one stderr line.
@@ -96,7 +96,11 @@ async function main(): Promise<number> {
   return run(argv);
 }
 
-async function run(argv: string[]): Promise<number> {
+/** `err` is where stderr text goes; `hook rewake` passes `rewakeExit`'s, which leads a delivery with the notice. */
+async function run(
+  argv: string[],
+  err: (text: string) => void = (text) => console.error(text),
+): Promise<number> {
   const parsed = parseArgs(argv, packageVersion());
   if (!parsed.ok) {
     (parsed.help ? console.log : console.error)(parsed.message);
@@ -143,7 +147,7 @@ async function run(argv: string[]): Promise<number> {
   const dataRoot = resolveDataRoot(env, agentDir, { home: homedir(), cwd });
   const debug = env.PELEGATE_CLI_DEBUG !== undefined && env.PELEGATE_CLI_DEBUG !== "";
   const line = (level: string, message: string, fields?: LogFields) =>
-    console.error(`${level}: ${message}${fields ? ` ${JSON.stringify(fields)}` : ""}`);
+    err(`${level}: ${message}${fields ? ` ${JSON.stringify(fields)}` : ""}`);
   const hook = command.name === "hook";
   const baseLogger: Logger = {
     debug: (m, f) => debug && line("debug", m, f),
@@ -197,6 +201,7 @@ async function run(argv: string[]): Promise<number> {
         settings,
         hookInput,
         claimRewakeGuard,
+        err,
       });
     } finally {
       await hc.close();
@@ -211,7 +216,7 @@ async function run(argv: string[]): Promise<number> {
     clock,
     logger,
   });
-  const printAlert = (text: string, level: string) => console.error(`[${level}] ${text}`);
+  const printAlert = (text: string, level: string) => err(`[${level}] ${text}`);
   const notifier = new FirstNoticeNotifier(hook ? withoutRefusalAlerts(printAlert) : printAlert);
   const identity = {
     role: "owner" as const,
@@ -263,7 +268,7 @@ async function run(argv: string[]): Promise<number> {
         socketPath: endpoint.socketPath,
       },
       out: (text) => console.log(text),
-      err: (text) => console.error(text),
+      err,
       claimRewakeGuard,
       claimWakeGuard,
       // Only a non-child `hook rewake` reads the owner wake queue; a failure to open it (a link
@@ -344,6 +349,7 @@ async function runChild(
     settings: Parameters<typeof openChildMcp>[0]["settings"];
     hookInput: ReturnType<typeof parseHookInput>;
     claimRewakeGuard: (key?: string) => (() => void) | undefined;
+    err: (text: string) => void;
   },
 ): Promise<number> {
   const { ctx, logger } = deps;
@@ -352,7 +358,7 @@ async function runChild(
       ctx,
       timeoutMs: command.timeoutMs,
       claimGuard: deps.claimRewakeGuard,
-      err: (text) => console.error(text),
+      err: deps.err,
     });
   if (command.name === "hook") {
     childStop({ ctx, input: deps.hookInput, err: (text) => console.error(text) });

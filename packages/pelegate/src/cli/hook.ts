@@ -97,18 +97,35 @@ export function isRewakeInvocation(argv: readonly string[]): boolean {
 }
 
 /**
+ * The first line of every delivered wake. Claude Code renders an asyncRewake hook's exit 2 as a
+ * "Stop hook blocking error" and offers no neutral channel for waking an idle session (only exit 2
+ * is documented to wake it), so this line tells the reader the text below is a message, not a failure.
+ */
+export const WAKE_NOTICE = "pelegate: this is a delivered message, not an error; no hook failed.";
+
+/**
  * Runs `hook rewake` so that it exits 2 only on a delivery and 0 for everything else: Claude Code
  * treats any other nonzero code as a hook failure. A thrown error (a lock that cannot be verified,
  * an unreadable inbox, a bad session id) becomes one stderr line with cause and action; usage and
- * configuration codes from `run` map to 0 because their message is already printed.
+ * configuration codes from `run` map to 0 because their message is already printed. `run` prints
+ * through the `err` it is given, which holds the lines back until the exit code is known: a
+ * delivery (2) is led by `WAKE_NOTICE` and the lines follow unchanged; any other outcome prints its
+ * lines as they are.
  */
 export async function rewakeExit(
-  run: () => Promise<number>,
+  run: (err: (text: string) => void) => Promise<number>,
   err: (text: string) => void,
 ): Promise<number> {
+  const held: string[] = [];
+  const flush = (code: number): number => {
+    if (code === EXIT_REWAKE && held.length > 0) err(WAKE_NOTICE);
+    for (const text of held.splice(0)) err(text);
+    return code;
+  };
   try {
-    return (await run()) === EXIT_REWAKE ? EXIT_REWAKE : EXIT_OK;
+    return flush((await run((text) => held.push(text))) === EXIT_REWAKE ? EXIT_REWAKE : EXIT_OK);
   } catch (error) {
+    flush(EXIT_OK);
     const cause = (error instanceof Error ? error.message : String(error)).replaceAll("\n", " ");
     err(
       `pelegate hook: ${cause}${cause.includes("Action:") ? "" : " Action: fix the cause above; the hook re-arms on the next Stop or SessionStart."}`,

@@ -42,6 +42,7 @@ All notable changes to this project are documented in this file. The format foll
 
 - A turn a child takes after its result was handed back (for example when pi-bg wakes it because a task it left running ended) is no longer dropped: its outcome reaches the owner as a message on the closed request. (#55)
 - When a child's result append lands but its state writes keep failing, retries no longer repeat the result append (it was idempotent but pointless), and an exhausted write budget now reaches the owner as a message naming the cause and the action, not only the log. (#33)
+- `pelegate hook rewake` now starts a delivered wake with a line saying it is a delivered pelegate message, not an error, because Claude Code shows every asyncRewake exit 2 as a "Stop hook blocking error". The sender envelope follows unchanged. (#86)
 - An agent missing from a partial hc snapshot now shows as unknown, not removed, until the authoritative relist lands. (#42)
 - A mailbox that stays unreadable now logs one warning per cause until it reads fine again, instead of one per store change. (#46)
 - A mailbox append no longer fails with "Unable to verify mailbox sequence lock" when the lock holder releases while another sender is contending; this is now treated as contention and retried.

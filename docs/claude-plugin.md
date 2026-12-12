@@ -1,6 +1,6 @@
 # Claude Code plugin
 
-`claude-plugin/` (in the `pelegate` package; experimental) is a Claude Code plugin that sets up pelegate in one step: it bundles the MCP server (`pelegate mcp`) and the `asyncRewake` hooks (`pelegate hook rewake` on `SessionStart` and `Stop`, timeout 3600 s, the same block `pelegate hook settings` prints). Loading it replaces the hand-written `claude mcp add`, `--settings` and `--mcp-config` steps in `docs/cli.md`. The behaviour of the tools, the wake queue and the hooks is documented there; this page covers only the packaging, the Agent-tool question and the live check.
+`claude-plugin/` (in the `pelegate` package; experimental) is a Claude Code plugin that sets up pelegate in one step: it bundles the MCP server (`pelegate mcp`) and the `asyncRewake` hooks (`pelegate hook rewake` on `SessionStart` and `Stop`, timeout 3600 s, the same block `pelegate hook settings` prints). Loading it replaces the hand-written `claude mcp add`, `--settings` and `--mcp-config` steps in `docs/cli.md`. A wake is shown by Claude Code as a "Stop hook blocking error" (it labels every asyncRewake exit 2 that way); the first line of the text is a pelegate notice saying it is a delivered message, not an error. The behaviour of the tools, the wake queue and the hooks is documented there; this page covers only the packaging, the Agent-tool question and the live check.
 
 ## Use it
 
