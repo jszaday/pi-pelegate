@@ -31,6 +31,17 @@ const NON_STRING_PLAIN = /^(?:~|null|true|false|-?(?:\d+\.?\d*|\.\d+)|0x[0-9a-f]
 /** The text before an unquoted ` #` comment, for a plain scalar. */
 const stripPlainComment = (text: string): string => text.replace(/(?:^|\s)#.*$/u, "");
 
+const HEX_RADIX = 16; // pelegate-protocol: base of YAML \x \u \U escapes
+const HEX_ESCAPE: Record<string, number> = { x: 2, u: 4, U: 8 }; // pelegate-protocol: YAML escape digit counts
+const SIMPLE_ESCAPE: Record<string, string> = {
+  n: "\n",
+  t: "\t",
+  r: "\r",
+  b: "\b",
+  f: "\f",
+  0: "\0",
+}; // pelegate-protocol: YAML 1.2 double-quoted escapes
+
 function unquote(text: string): string {
   const quote = text[0]!;
   let out = "";
@@ -38,7 +49,11 @@ function unquote(text: string): string {
     const ch = text[i]!;
     if (quote === '"' && ch === "\\" && i + 1 < text.length) {
       const next = text[++i]!;
-      out += next === "n" ? "\n" : next === "t" ? "\t" : next;
+      const hex = HEX_ESCAPE[next];
+      if (hex && /^[0-9a-f]+$/iu.test(text.slice(i + 1, i + 1 + hex))) {
+        out += String.fromCodePoint(Number.parseInt(text.slice(i + 1, i + 1 + hex), HEX_RADIX));
+        i += hex;
+      } else out += SIMPLE_ESCAPE[next] ?? next;
     } else if (quote === "'" && ch === "'" && text[i + 1] === "'") {
       out += "'";
       i++;

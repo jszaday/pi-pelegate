@@ -118,8 +118,8 @@ function splitFlow(inner: string, line: number, field: string): string[] {
   return trimmed;
 }
 
-/** Whether a flow list opened in `text` is still open (outside quotes). */
-function flowOpen(text: string): boolean {
+/** The open-bracket depth of a flow list in `text` (outside quotes); negative once a `]` has no `[`. */
+function flowDepth(text: string): number {
   let quote = "";
   let depth = 0;
   for (let i = 0; i < text.length; i++) {
@@ -131,8 +131,9 @@ function flowOpen(text: string): boolean {
     } else if (ch === '"' || ch === "'") quote = ch;
     else if (ch === "[") depth++;
     else if (ch === "]") depth--;
+    if (depth < 0) return -1;
   }
-  return depth > 0;
+  return depth;
 }
 
 function parseYaml(yaml: string): Record<string, unknown> {
@@ -171,9 +172,12 @@ function parseYaml(yaml: string): Record<string, unknown> {
       const first = at(start);
       let text = value;
       let last = start;
-      while (flowOpen(text) && last + 1 < lines.length)
+      while (flowDepth(text) > 0 && last + 1 < lines.length)
         text += ` ${stripComment(lines[++last]!).trim()}`;
-      if (flowOpen(text) || !/\]\s*$/u.test(text))
+      const depth = flowDepth(text);
+      if (depth < 0)
+        fail(first, field, "the list has an extra ]", "Remove the unmatched closing bracket");
+      if (depth > 0 || !/\]\s*$/u.test(text))
         fail(first, field, "the [ list is not closed with ]", "Add the closing bracket");
       const inner = text.trim().slice(1, -1);
       out[field] = inner.trim()

@@ -8,6 +8,7 @@ import { CONFIG_DIR_NAME, parseFrontmatter } from "@earendil-works/pi-coding-age
 import { createDefinitionCatalog } from "pelegate/definitions/catalog";
 import { DEFAULTS } from "pelegate/settings/schema";
 import { createNeutralDefinitionSource } from "pelegate/adapters/neutral-definition-source";
+import { readSkillField } from "pelegate/adapters/neutral-skills";
 import { parseNeutralFrontmatter } from "pelegate/adapters/neutral-frontmatter";
 import { createPiDefinitionSource } from "../../src/adapters/pi-definition-source.ts";
 
@@ -37,6 +38,14 @@ test("files without frontmatter and unclosed fences behave like pi", () => {
     assert.deepEqual(parseNeutralFrontmatter(text), parseFrontmatter(text));
 });
 
+test("double-quoted skill fields decode YAML escapes like pi's parser", () => {
+  for (const value of ["foo\\u002dbar", 'a\\tb\\rc\\\\d\\"e\\x41\\bf\\fg']) {
+    const text = `---\nname: "${value}"\n---\nbody`;
+    assert.equal(readSkillField(text, "name"), parseFrontmatter(text).frontmatter.name, value);
+  }
+  assert.equal(readSkillField('---\nname: "foo\\u002dbar"\n---\n', "name"), "foo-bar");
+});
+
 test("malformed frontmatter fails with the line, field and an action", () => {
   const cases: [string, RegExp][] = [
     ["name: a\nname: b", /line 3 field name: the field appears twice. Delete/],
@@ -50,6 +59,7 @@ test("malformed frontmatter fails with the line, field and an action", () => {
     ["  name: a", /line 2 field \(none\): cannot read "name: a"/],
     ["name: a\ntools: [a, , b]", /line 3 field tools: the list has an empty item/],
     ["name: a\ntools: [[a]]", /line 3 field tools: nested lists/],
+    ["name: a\ntools: [read]]", /line 3 field tools: the list has an extra \]/],
     [
       "name: a\ndescription: >\n  folded",
       /line 3 field description: the value ">" is not supported/,
