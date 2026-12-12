@@ -204,27 +204,27 @@ test("terminate: no status keeps the full grace", async (t) => {
   await p;
 });
 
-test("terminate: an idle status older than the interrupt does not end the grace", async (t) => {
+test("terminate: an already idle child (an Esc changes nothing) ends the grace at the first poll", async (t) => {
   const w = serviceWorld();
   t.after(w.cleanup);
+  const poll = w.settings.launch.statusPollMs;
   const { p } = await startGrace(w, { state: "idle" });
-  await w.clock.advanceAsync(w.settings.delegation.stopGraceMs - 1);
-  assert.equal(kills(w), 0);
-  await w.clock.advanceAsync(w.settings.delegation.stopGraceMs);
+  await w.clock.advanceAsync(poll);
   assert.equal(kills(w), 1);
+  await w.clock.advanceAsync(w.settings.delegation.stopGraceMs);
   await p;
 });
 
-test("terminate: a fresh idle report after an idle one ends the grace early", async (t) => {
+test("terminate: a turn that starts during the grace keeps the wait running", async (t) => {
   const w = serviceWorld();
   t.after(w.cleanup);
   const poll = w.settings.launch.statusPollMs;
   const { term, p } = await startGrace(w, { state: "idle" });
-  await w.clock.advanceAsync(poll);
-  w.hc.setStatus(term.address, { state: "idle" });
-  await w.clock.advanceAsync(poll);
-  assert.equal(kills(w), 1);
+  w.hc.setStatus(term.address, { state: "working" });
+  await w.clock.advanceAsync(poll * 3);
+  assert.equal(kills(w), 0);
   await w.clock.advanceAsync(w.settings.delegation.stopGraceMs);
+  assert.equal(kills(w), 1);
   await p;
 });
 

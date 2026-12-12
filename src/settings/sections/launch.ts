@@ -57,7 +57,8 @@ export const launchSection = section({
     default: 75,
     minimum: 25,
     maximum: 5000,
-    description: "Polling interval for terminal status while the event connection is down.",
+    description:
+      "Polling interval for terminal status while the event connection is down, and for the wait between interrupt and kill when stopping an agent (delegation.stopGraceMs).",
   }),
   sessionRetryMs: ms({
     default: 250,

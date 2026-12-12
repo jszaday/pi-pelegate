@@ -163,11 +163,15 @@ export class FakeHc implements HcBackend {
     return slot && this.#snapshotOf(slot);
   }
 
-  /** The program reports a status (OSC 7501). Bumps `status_ms`; emits a `status` event. */
+  /**
+   * The program reports a status (OSC 7501); emits a `status` event. Like real hc (measured: an
+   * Esc to an idle pi changes nothing), `status_ms` moves only when the state word changes.
+   */
   setStatus(id: TerminalId, status: HcStatus | null): void {
     const slot = this.#require(id);
+    if (slot.term.status?.state !== status?.state || slot.term.status_ms == null)
+      slot.term.status_ms = this.#now();
     slot.term.status = status;
-    slot.term.status_ms = this.#now();
     slot.term.reported = status !== null || slot.term.reported === true;
     this.#publish(id, { type: "status", terminal: id, seq: 0, data: { status } });
   }

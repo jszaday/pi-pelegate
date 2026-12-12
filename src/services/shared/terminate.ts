@@ -112,27 +112,23 @@ export async function terminate(
 
   /**
    * Waits up to `stopGraceMs` after the interrupt, polling hc every `launch.statusPollMs`, and
-   * returns early on a positive signal: the terminal finished, or its status is idle (or done)
-   * and changed since `before` (a newer `status_ms` or `turn`, or it was not idle then), so the
-   * interrupt demonstrably ended the turn. No status, or a stale idle one, keeps the full wait.
-   * Identity is re-proved on every poll.
+   * returns early on a positive signal: the terminal finished, or hc reports its status idle (or
+   * done). Measured against hc: an Esc to a working pi moves it to idle and bumps `status_ms` and
+   * `turn`; an Esc to an idle pi changes nothing, so idle at a poll is the signal, not a newer
+   * timestamp. The window it leaves is a turn starting and not yet reported working within one
+   * poll; the stop fences the agent first, so nothing the owner writes can start one. No status
+   * (a harness that does not report) keeps the full wait. Identity is re-proved on every poll.
    */
-  const grace = async (before: HcTerminal): Promise<HcTerminal> => {
+  const grace = async (): Promise<HcTerminal> => {
     const maxMs = settings.delegation.stopGraceMs;
     const startedAt = clock.now();
-    const idleOf = (t: HcTerminal) => t.status?.state === "idle" || t.status?.state === "done";
     for (;;) {
       const left = Math.max(0, maxMs - (clock.now() - startedAt));
       await clock.sleep(Math.min(left, settings.launch.statusPollMs), signal);
       const polled = await verify();
       if (polled.state === "finished") return polled;
-      if (
-        idleOf(polled) &&
-        (!idleOf(before) ||
-          (polled.status_ms ?? 0) > (before.status_ms ?? 0) ||
-          (polled.turn ?? 0) > (before.turn ?? 0))
-      )
-        return polled;
+      const word = polled.status?.state;
+      if (word === "idle" || word === "done") return polled;
       if (clock.now() - startedAt >= maxMs) return polled;
     }
   };
@@ -161,7 +157,7 @@ export async function terminate(
             );
           }
         }
-        current = await grace(current);
+        current = await grace();
       }
     }
     // No signaller (a build or test world without one): no draining and nothing to warn about.
