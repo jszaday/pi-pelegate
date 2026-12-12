@@ -5,9 +5,9 @@ import {
   assertJsonRoundTrip,
   makeChildToolContext,
   serviceError,
-} from "pelegate/testing/stub-services";
+} from "@jszaday/pelegate/testing/stub-services";
 import { registerOne } from "../support/pi-tool-host.ts";
-import { notifyOwner } from "pelegate/child-tools/notify-owner";
+import { notifyOwner } from "@jszaday/pelegate/child-tools/notify-owner";
 
 test("notify_owner: schema has message and files and survives a JSON round trip", () => {
   const t = registerOne(notifyOwner, { ctx: makeChildToolContext().ctx });

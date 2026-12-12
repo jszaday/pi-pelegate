@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ownerToolsAllowed } from "../src/runtime/child-root.ts";
-import { DEFAULTS } from "pelegate/settings/schema";
+import { DEFAULTS } from "@jszaday/pelegate/settings/schema";
 
 test("owner tools follow the owner's bootstrap depth, never a fallback (R19)", () => {
   const max = DEFAULTS.delegation.maxAgentDepth;

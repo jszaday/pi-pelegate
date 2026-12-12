@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Component } from "@earendil-works/pi-tui";
-import { FakeClock } from "pelegate/testing/fake-clock";
-import type { AgentView, AgentViewSnapshot, LocalActivity } from "pelegate/ports/services";
-import { DEFAULTS } from "pelegate/settings/schema";
+import { FakeClock } from "@jszaday/pelegate/testing/fake-clock";
+import type { AgentView, AgentViewSnapshot, LocalActivity } from "@jszaday/pelegate/ports/services";
+import { DEFAULTS } from "@jszaday/pelegate/settings/schema";
 import type { UiTheme } from "./herdsman-presentation.ts";
 import {
   createChildStatusWidget,

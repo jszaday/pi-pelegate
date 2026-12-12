@@ -7,10 +7,10 @@ import type {
   InterruptRecovery,
   LocalActivity,
   PresentationState,
-} from "pelegate/ports/services";
-import type { BackgroundTaskSummary } from "pelegate/ports/records";
-import { formatUsage } from "pelegate/presentation/usage";
-import { UI_LAYOUT, type UsageDisplay } from "pelegate/settings/sections/ui";
+} from "@jszaday/pelegate/ports/services";
+import type { BackgroundTaskSummary } from "@jszaday/pelegate/ports/records";
+import { formatUsage } from "@jszaday/pelegate/presentation/usage";
+import { UI_LAYOUT, type UsageDisplay } from "@jszaday/pelegate/settings/sections/ui";
 import { truncateToWidth, visibleWidth } from "./text-width.ts";
 
 /** The theme calls the widgets use; pi's `Theme` satisfies it. */

@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { assertJsonRoundTrip, makeToolContext, serviceError } from "pelegate/testing/stub-services";
+import {
+  assertJsonRoundTrip,
+  makeToolContext,
+  serviceError,
+} from "@jszaday/pelegate/testing/stub-services";
 import { registerOne } from "../support/pi-tool-host.ts";
-import { FILE_HANDOFF_GUIDANCE } from "pelegate/presentation/format";
-import { steerAgent } from "pelegate/tools/steer-agent";
+import { FILE_HANDOFF_GUIDANCE } from "@jszaday/pelegate/presentation/format";
+import { steerAgent } from "@jszaday/pelegate/tools/steer-agent";
 
 test("steer_agent: schema has agent, message and files, and round-trips", () => {
   const t = registerOne(steerAgent);

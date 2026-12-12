@@ -26,35 +26,35 @@
 // TODO(#50): P3 (see owner-root.ts NotifierSlot). The ChildSession adapter
 // rebuilt for a restart on the same runtime also lacks pi's context until the next pi event.
 
-import { CHILD_TOOLS } from "pelegate/child-tools/registry";
-import { launchModel } from "pelegate/core/launch-args";
+import { CHILD_TOOLS } from "@jszaday/pelegate/child-tools/registry";
+import { launchModel } from "@jszaday/pelegate/core/launch-args";
 import type {
   BackgroundTasks,
   ChildSession,
   Clock,
   Logger,
   SelfIdentity,
-} from "pelegate/ports/runtime";
-import type { AgentView } from "pelegate/ports/services";
+} from "@jszaday/pelegate/ports/runtime";
+import type { AgentView } from "@jszaday/pelegate/ports/services";
 import type {
   ChildToolContext,
   GateInput,
   OwnerServices,
   ToolDef,
   ToolScope,
-} from "pelegate/ports/tool";
-import type { Settings } from "pelegate/settings/schema";
-import { ChildRuntime, type RetirementHost } from "pelegate/services/child-runtime";
-import type { CommonDeps } from "pelegate/services/shared/deps";
-import { fail } from "pelegate/services/shared/outcome";
-import { listOwnedAgents } from "pelegate/services/shared/owned-agents";
-import { COMMON_TOOLS } from "pelegate/tools/common-registry";
-import { TOOLS } from "pelegate/tools/registry";
+} from "@jszaday/pelegate/ports/tool";
+import type { Settings } from "@jszaday/pelegate/settings/schema";
+import { ChildRuntime, type RetirementHost } from "@jszaday/pelegate/services/child-runtime";
+import type { CommonDeps } from "@jszaday/pelegate/services/shared/deps";
+import { fail } from "@jszaday/pelegate/services/shared/outcome";
+import { listOwnedAgents } from "@jszaday/pelegate/services/shared/owned-agents";
+import { COMMON_TOOLS } from "@jszaday/pelegate/tools/common-registry";
+import { TOOLS } from "@jszaday/pelegate/tools/registry";
 import { createChildStatusWidget, type StatusWidgetController } from "../ui/index.ts";
-import { parseChildIdentity } from "pelegate/adapters/env-reader";
+import { parseChildIdentity } from "@jszaday/pelegate/adapters/env-reader";
 import { PiBgTasks } from "../adapters/pi-bg-tasks.ts";
 import { PiChildSession } from "../adapters/pi-child-session.ts";
-import { createProcessSignaler } from "pelegate/adapters/process-signal";
+import { createProcessSignaler } from "@jszaday/pelegate/adapters/process-signal";
 import type { ToolRegistration } from "../adapters/pi-tools.ts";
 import type { TSchema } from "typebox";
 import {

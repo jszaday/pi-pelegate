@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Type } from "typebox";
-import { VALID_THINKING_LEVELS } from "pelegate/definitions/agent-definitions";
+import { VALID_THINKING_LEVELS } from "@jszaday/pelegate/definitions/agent-definitions";
 import {
   assertJsonRoundTrip,
   delegateResult,
@@ -10,9 +10,9 @@ import {
   ownerScope,
   serviceError,
   settingsWith,
-} from "pelegate/testing/stub-services";
+} from "@jszaday/pelegate/testing/stub-services";
 import { registerOne } from "../support/pi-tool-host.ts";
-import { delegateAgent, THINKING_LEVELS } from "pelegate/tools/delegate-agent";
+import { delegateAgent, THINKING_LEVELS } from "@jszaday/pelegate/tools/delegate-agent";
 
 const BASE = ["definition", "task", "label", "files"];
 

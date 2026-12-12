@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Type } from "typebox";
-import type { ToolDef } from "pelegate/ports/tool";
+import type { ToolDef } from "@jszaday/pelegate/ports/tool";
 import { registerOne } from "./pi-tool-host.ts";
 
 test("registerOne runs a def through the real adapter", async () => {

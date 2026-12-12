@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { homedir } from "node:os";
 import test from "node:test";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { resolveAgentDir } from "pelegate/cli/config";
+import { resolveAgentDir } from "@jszaday/pelegate/cli/config";
 
 test("agent dir matches pi's getAgentDir() so the CLI and the extension share a data root", (t) => {
   const saved = process.env.PI_CODING_AGENT_DIR;

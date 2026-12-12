@@ -1,18 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Type } from "typebox";
-import { DEFAULTS } from "pelegate/settings/schema";
-import type { EvidencePage } from "pelegate/ports/store";
-import { NOT_USER_APPROVAL_NOTICE } from "pelegate/presentation/format";
+import { DEFAULTS } from "@jszaday/pelegate/settings/schema";
+import type { EvidencePage } from "@jszaday/pelegate/ports/store";
+import { NOT_USER_APPROVAL_NOTICE } from "@jszaday/pelegate/presentation/format";
 import {
   assertJsonRoundTrip,
   gateInput,
   makeToolContext,
   serviceError,
   settingsWith,
-} from "pelegate/testing/stub-services";
+} from "@jszaday/pelegate/testing/stub-services";
 import { registerOne } from "../support/pi-tool-host.ts";
-import { readEvidence } from "pelegate/tools/read-evidence";
+import { readEvidence } from "@jszaday/pelegate/tools/read-evidence";
 
 const page = (patch: Partial<EvidencePage> = {}): EvidencePage => ({
   item: {

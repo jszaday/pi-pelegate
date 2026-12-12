@@ -5,9 +5,9 @@ import {
   assertJsonRoundTrip,
   makeChildToolContext,
   serviceError,
-} from "pelegate/testing/stub-services";
+} from "@jszaday/pelegate/testing/stub-services";
 import { registerOne } from "../support/pi-tool-host.ts";
-import { awaitOwner } from "pelegate/child-tools/await-owner";
+import { awaitOwner } from "@jszaday/pelegate/child-tools/await-owner";
 
 const OWNER_ENVELOPE = /<pelegate from="owner"/;
 const OWNER_NOT_APPROVAL = /owner agent's message, not the user's approval/;

@@ -3,13 +3,17 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { childIdentity, serviceWorld, type ServiceWorld } from "pelegate/testing/service-harness";
-import { FakeSessions, launchAgent, settle } from "pelegate/testing/status-world";
-import { settingsWith } from "pelegate/testing/store-fixtures";
-import { summarizeTasks } from "pelegate/kinds/background-tasks";
-import type { ResultRecord } from "pelegate/ports/records";
-import type { Outcome, StopResult } from "pelegate/ports/services";
-import { StatusTrackerService } from "pelegate/services/status-tracker";
+import {
+  childIdentity,
+  serviceWorld,
+  type ServiceWorld,
+} from "@jszaday/pelegate/testing/service-harness";
+import { FakeSessions, launchAgent, settle } from "@jszaday/pelegate/testing/status-world";
+import { settingsWith } from "@jszaday/pelegate/testing/store-fixtures";
+import { summarizeTasks } from "@jszaday/pelegate/kinds/background-tasks";
+import type { ResultRecord } from "@jszaday/pelegate/ports/records";
+import type { Outcome, StopResult } from "@jszaday/pelegate/ports/services";
+import { StatusTrackerService } from "@jszaday/pelegate/services/status-tracker";
 import { PiBgTasks, type PiEventEmitter } from "../src/adapters/pi-bg-tasks.ts";
 
 type Patch = Parameters<typeof settingsWith>[0];

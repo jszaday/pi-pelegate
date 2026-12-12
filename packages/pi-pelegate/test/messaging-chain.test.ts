@@ -6,10 +6,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { PiNotifier, type PiNotifierHost } from "../src/adapters/pi-notifier.ts";
-import { CoalescingNotifier } from "pelegate/services/owner-notices";
-import { OwnerWatcher } from "pelegate/services/owner-watcher";
-import { addAgent, writeOwnerMessage, writeResult } from "pelegate/testing/messaging-world";
-import { serviceWorld } from "pelegate/testing/service-harness";
+import { CoalescingNotifier } from "@jszaday/pelegate/services/owner-notices";
+import { OwnerWatcher } from "@jszaday/pelegate/services/owner-watcher";
+import {
+  addAgent,
+  writeOwnerMessage,
+  writeResult,
+} from "@jszaday/pelegate/testing/messaging-world";
+import { serviceWorld } from "@jszaday/pelegate/testing/service-harness";
 
 function chain(t: { after(fn: () => unknown): void }) {
   const w = serviceWorld();

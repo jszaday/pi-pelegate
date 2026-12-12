@@ -57,11 +57,11 @@ test("workspace: a loose or stale pelegate pin in pi-pelegate is flagged", (t) =
   const root = copyOfWorkspace(t);
   edit(
     join(root, "packages", "pi-pelegate", "package.json"),
-    (m) => (m.dependencies.pelegate = "^0.1.0"),
+    (m) => (m.dependencies["@jszaday/pelegate"] = "^0.1.0"),
   );
   const findings = checkWorkspace(root);
   assert.equal(findings.length, 1, JSON.stringify(findings));
-  assert.match(findings[0]!.message, /dependency pelegate is \^0\.1\.0, not exactly/);
+  assert.match(findings[0]!.message, /dependency @jszaday\/pelegate is \^0\.1\.0, not exactly/);
 });
 
 test("workspace: a Claude Code plugin manifest at another version is flagged", (t) => {

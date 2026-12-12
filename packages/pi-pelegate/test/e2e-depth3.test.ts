@@ -6,9 +6,9 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import test from "node:test";
-import { KINDS } from "pelegate/kinds/registry";
-import { DEFAULTS } from "pelegate/settings/schema";
-import { FileMailboxStore } from "pelegate/store/mailbox";
+import { KINDS } from "@jszaday/pelegate/kinds/registry";
+import { DEFAULTS } from "@jszaday/pelegate/settings/schema";
+import { FileMailboxStore } from "@jszaday/pelegate/store/mailbox";
 import { rootWorld, type RootProcess, type RootWorld } from "./support/root-world.ts";
 
 const HAIKU = "Old pond, still water / a frog leaps into the deep / the sound of the splash";

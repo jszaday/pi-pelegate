@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import type { Skill } from "@earendil-works/pi-coding-agent";
-import { createDefinitionCatalog } from "pelegate/definitions/catalog";
-import { DEFAULTS } from "pelegate/settings/schema";
+import { createDefinitionCatalog } from "@jszaday/pelegate/definitions/catalog";
+import { DEFAULTS } from "@jszaday/pelegate/settings/schema";
 import {
   createPiDefinitionSource,
   type PiDefinitionSourceOptions,

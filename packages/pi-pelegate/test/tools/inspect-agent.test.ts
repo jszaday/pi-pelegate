@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Type } from "typebox";
-import type { InspectResult } from "pelegate/ports/services";
-import { NOT_USER_APPROVAL_NOTICE } from "pelegate/presentation/format";
+import type { InspectResult } from "@jszaday/pelegate/ports/services";
+import { NOT_USER_APPROVAL_NOTICE } from "@jszaday/pelegate/presentation/format";
 import {
   assertJsonRoundTrip,
   makeToolContext,
   serviceError,
   settingsWith,
-} from "pelegate/testing/stub-services";
+} from "@jszaday/pelegate/testing/stub-services";
 import { registerOne } from "../support/pi-tool-host.ts";
-import { inspectAgent } from "pelegate/tools/inspect-agent";
+import { inspectAgent } from "@jszaday/pelegate/tools/inspect-agent";
 
 const inspectResult = (patch: Partial<InspectResult> = {}): InspectResult => ({
   label: "reviewer",

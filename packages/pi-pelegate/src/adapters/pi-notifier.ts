@@ -34,8 +34,8 @@ import type {
   OwnerNotice,
   TimerHandle,
   Unsubscribe,
-} from "pelegate/ports/runtime";
-import type { Settings } from "pelegate/settings/schema";
+} from "@jszaday/pelegate/ports/runtime";
+import type { Settings } from "@jszaday/pelegate/settings/schema";
 import { wakePiBg } from "./pi-bg-wake.ts";
 import type { PiEventEmitter } from "./pi-bg-tasks.ts";
 

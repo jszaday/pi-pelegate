@@ -60,7 +60,7 @@ jobs:
       - name: Pack both packages
         run: |
           mkdir "$RUNNER_TEMP/tarballs"
-          npm pack -w pelegate -w @jszaday/pi-pelegate --pack-destination "$RUNNER_TEMP/tarballs"
+          npm pack -w @jszaday/pelegate -w @jszaday/pi-pelegate --pack-destination "$RUNNER_TEMP/tarballs"
       - name: package.json is unchanged by packing
         run: git diff --exit-code -- packages/pelegate/package.json packages/pi-pelegate/package.json
       - name: Install the tarballs into an empty directory

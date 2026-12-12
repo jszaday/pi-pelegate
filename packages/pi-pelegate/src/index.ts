@@ -6,11 +6,11 @@
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { createHcClient } from "pelegate/backend/hc-client";
-import { BUNDLED_AGENTS_DIR } from "pelegate/definitions/bundled";
-import { hasChildContract, readProcessEnv } from "pelegate/adapters/env-reader";
-import { createNodeLaunchHost, nodeEndpointFs, nodeIds } from "pelegate/adapters/host";
-import { createNodeClock } from "pelegate/adapters/node-clock";
+import { createHcClient } from "@jszaday/pelegate/backend/hc-client";
+import { BUNDLED_AGENTS_DIR } from "@jszaday/pelegate/definitions/bundled";
+import { hasChildContract, readProcessEnv } from "@jszaday/pelegate/adapters/env-reader";
+import { createNodeLaunchHost, nodeEndpointFs, nodeIds } from "@jszaday/pelegate/adapters/host";
+import { createNodeClock } from "@jszaday/pelegate/adapters/node-clock";
 import { piAgentDir } from "./adapters/pi-settings.ts";
 import { installChildRoot } from "./runtime/child-root.ts";
 import { installOwnerRoot, type PiRootHost, type RootDeps } from "./runtime/owner-root.ts";
@@ -19,7 +19,7 @@ const require = createRequire(import.meta.url);
 
 /** The protocol version peers compare is pelegate's own; the packages ship in lockstep. */
 function pelegateVersion(): string {
-  return (require("pelegate/package.json") as { version: string }).version;
+  return (require("@jszaday/pelegate/package.json") as { version: string }).version;
 }
 
 /** Production dependencies for both roots. */
@@ -32,7 +32,7 @@ export function productionDeps(): RootDeps {
     ids: nodeIds,
     pelegateVersion: pelegateVersion(),
     extensionPath: fileURLToPath(new URL("./index.ts", import.meta.url)),
-    claudeMainPath: require.resolve("pelegate/cli/main"),
+    claudeMainPath: require.resolve("@jszaday/pelegate/cli/main"),
     bundledAgentsDir: BUNDLED_AGENTS_DIR,
     uid: process.getuid?.() ?? 0,
     agentDir: piAgentDir,

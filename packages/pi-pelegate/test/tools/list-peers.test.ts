@@ -8,9 +8,9 @@ import {
   ownerScope,
   serviceError,
   settingsWith,
-} from "pelegate/testing/stub-services";
+} from "@jszaday/pelegate/testing/stub-services";
 import { registerOne } from "../support/pi-tool-host.ts";
-import { listPeers, PEER_GUIDANCE } from "pelegate/tools/list-peers";
+import { listPeers, PEER_GUIDANCE } from "@jszaday/pelegate/tools/list-peers";
 
 test("list_peers: empty schema that round-trips; guidance ported without herdsman roles", () => {
   const t = registerOne(listPeers);

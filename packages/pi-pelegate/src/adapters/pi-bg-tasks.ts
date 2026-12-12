@@ -11,7 +11,7 @@
 //   stale terminal state in it is filtered here too.
 // - Never throws: a bus or pi-bg fault is read as nothing running.
 
-import type { BackgroundTask, BackgroundTasks } from "pelegate/ports/runtime";
+import type { BackgroundTask, BackgroundTasks } from "@jszaday/pelegate/ports/runtime";
 
 /** The part of pi's event bus this adapter uses. */
 export interface PiEventEmitter {

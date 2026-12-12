@@ -93,7 +93,10 @@ test("layers: a pelegate layer file importing pi fails, even as a type", () => {
 test("layers: pi-pelegate importing a subpath pelegate does not export fails", () => {
   const f = layerFixture("pi-undeclared-subpath", "pi-pelegate");
   assert.equal(f.length, 1, JSON.stringify(f));
-  assert.match(f[0]!.message, /"pelegate\/nope\/secret" is not in the exports of pelegate/);
+  assert.match(
+    f[0]!.message,
+    /"@jszaday\/pelegate\/nope\/secret" is not in the exports of pelegate/,
+  );
 });
 
 test("layers: the layer edges hold across the package boundary (commands -> store fails)", () => {

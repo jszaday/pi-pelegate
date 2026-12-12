@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { ChildContract } from "pelegate/ports/runtime";
+import type { ChildContract } from "@jszaday/pelegate/ports/runtime";
 import {
   assertJsonRoundTrip,
   identity,
   makeToolContext,
   settingsWith,
-} from "pelegate/testing/stub-services";
+} from "@jszaday/pelegate/testing/stub-services";
 import { registerOne } from "../support/pi-tool-host.ts";
-import { whoami } from "pelegate/tools/whoami";
+import { whoami } from "@jszaday/pelegate/tools/whoami";
 
 const contract = (patch: Partial<ChildContract> = {}): ChildContract => ({
   mailbox: "/data/mailboxes/abc",

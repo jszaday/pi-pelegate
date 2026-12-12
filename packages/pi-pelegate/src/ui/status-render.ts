@@ -1,7 +1,7 @@
 // Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: a tree usage total in the header (dropped before the run time), the render path of herdsman's StatusWidget as a pure function of snapshot, settings, time and width, without focus, git, execution and mouse-hit handling.
 
-import type { AgentViewSnapshot, LocalActivity } from "pelegate/ports/services";
-import type { Settings } from "pelegate/settings/schema";
+import type { AgentViewSnapshot, LocalActivity } from "@jszaday/pelegate/ports/services";
+import type { Settings } from "@jszaday/pelegate/settings/schema";
 import {
   boundedWidgetRows,
   formatAmbientStatusCounts,
@@ -13,7 +13,7 @@ import {
   sanitizeSnapshot,
   type UiTheme,
 } from "./herdsman-presentation.ts";
-import { formatUsage } from "pelegate/presentation/usage";
+import { formatUsage } from "@jszaday/pelegate/presentation/usage";
 import { truncateToWidth, visibleWidth } from "./text-width.ts";
 
 export interface StatusRenderInput {

@@ -26,12 +26,12 @@
 
 import { homedir } from "node:os";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { resolveHcEndpoint, type HcEndpointFs } from "pelegate/backend/hc-endpoint";
-import { hcError } from "pelegate/backend/hc-rpc";
+import { resolveHcEndpoint, type HcEndpointFs } from "@jszaday/pelegate/backend/hc-endpoint";
+import { hcError } from "@jszaday/pelegate/backend/hc-rpc";
 import { COMMANDS } from "../commands/registry.ts";
-import { createDefinitionCatalog } from "pelegate/definitions/catalog";
-import type { AgentDefinition, DefinitionCatalog } from "pelegate/ports/definitions";
-import type { HcBackend, HcEndpoint, HcError } from "pelegate/ports/hc";
+import { createDefinitionCatalog } from "@jszaday/pelegate/definitions/catalog";
+import type { AgentDefinition, DefinitionCatalog } from "@jszaday/pelegate/ports/definitions";
+import type { HcBackend, HcEndpoint, HcError } from "@jszaday/pelegate/ports/hc";
 import type {
   Clock,
   Env,
@@ -41,25 +41,25 @@ import type {
   Notifier,
   SelfIdentity,
   TraceSink,
-} from "pelegate/ports/runtime";
-import type { AgentView } from "pelegate/ports/services";
+} from "@jszaday/pelegate/ports/runtime";
+import type { AgentView } from "@jszaday/pelegate/ports/services";
 import type {
   CommandContext,
   GateInput,
   ToolContext,
   ToolDef,
   ToolScope,
-} from "pelegate/ports/tool";
-import type { Resolved } from "pelegate/settings/resolve";
-import { DEFAULTS, type Settings } from "pelegate/settings/schema";
-import type { LaunchHost } from "pelegate/services/launch";
-import type { CommonDeps } from "pelegate/services/shared/deps";
-import { COMMON_TOOLS } from "pelegate/tools/common-registry";
-import { TOOLS } from "pelegate/tools/registry";
+} from "@jszaday/pelegate/ports/tool";
+import type { Resolved } from "@jszaday/pelegate/settings/resolve";
+import { DEFAULTS, type Settings } from "@jszaday/pelegate/settings/schema";
+import type { LaunchHost } from "@jszaday/pelegate/services/launch";
+import type { CommonDeps } from "@jszaday/pelegate/services/shared/deps";
+import { COMMON_TOOLS } from "@jszaday/pelegate/tools/common-registry";
+import { TOOLS } from "@jszaday/pelegate/tools/registry";
 import { createOwnerStatusWidget, type StatusWidgetController } from "../ui/index.ts";
-import { resolveDataRoot } from "pelegate/adapters/env-reader";
+import { resolveDataRoot } from "@jszaday/pelegate/adapters/env-reader";
 import { registerAll as registerCommands } from "../adapters/pi-commands.ts";
-import { createProcessSignaler } from "pelegate/adapters/process-signal";
+import { createProcessSignaler } from "@jszaday/pelegate/adapters/process-signal";
 import { createPiDefinitionSource } from "../adapters/pi-definition-source.ts";
 import { PiNotifier } from "../adapters/pi-notifier.ts";
 import { loadPiSettings } from "../adapters/pi-settings.ts";
@@ -76,7 +76,7 @@ import {
   errorText,
   requiredToolsFor,
   runSteps,
-} from "pelegate/runtime/owner-side";
+} from "@jszaday/pelegate/runtime/owner-side";
 
 // The pi-free owner side lives in owner-side.ts; the names below stay importable from here.
 export {
@@ -92,7 +92,7 @@ export {
   runSteps,
   type OwnerSideInput,
   type Stores,
-} from "pelegate/runtime/owner-side";
+} from "@jszaday/pelegate/runtime/owner-side";
 
 // ---------------------------------------------------------------------------------------------
 // What a root needs from pi and from the host
@@ -128,7 +128,7 @@ export interface RootDeps {
   pelegateVersion: string;
   /** Absolute path of this extension's `src/index.ts`, passed to children as `--extension`. */
   extensionPath: string;
-  /** Absolute path of pelegate's CLI entry (`pelegate/cli/main`), which a Claude child runs. */
+  /** Absolute path of pelegate's CLI entry (`@jszaday/pelegate/cli/main`), which a Claude child runs. */
   claudeMainPath: string;
   /** Directory of the bundled agent definitions (`src/definitions/agents`). */
   bundledAgentsDir: string;

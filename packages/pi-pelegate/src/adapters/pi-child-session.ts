@@ -32,14 +32,14 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { wakePiBg } from "./pi-bg-wake.ts";
 import type { PiEventEmitter } from "./pi-bg-tasks.ts";
-import type { UsageTotals } from "pelegate/ports/records";
+import type { UsageTotals } from "@jszaday/pelegate/ports/records";
 import type {
   ChildSession,
   ContextUsage,
   InjectMode,
   SettledInfo,
   Unsubscribe,
-} from "pelegate/ports/runtime";
+} from "@jszaday/pelegate/ports/runtime";
 
 /** The part of pi's ExtensionAPI this adapter uses. */
 export type PiChildHost = Pick<

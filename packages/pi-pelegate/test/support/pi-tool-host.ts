@@ -1,12 +1,16 @@
 // The pi side of the tool tests: `registerOne(def)` registers a def through the real
 // adapters/pi-tools.ts `registerAll` and returns a handle whose `run(params)` calls the registered
-// pi tool's execute. The stubs it builds on are pelegate's (`pelegate/testing/stub-services`).
+// pi tool's execute. The stubs it builds on are pelegate's (`@jszaday/pelegate/testing/stub-services`).
 
 import assert from "node:assert/strict";
 import type { ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { TSchema } from "typebox";
-import type { ToolContext, ToolDef, GateInput } from "pelegate/ports/tool";
-import { gateInput, makeToolContext, type StubServices } from "pelegate/testing/stub-services";
+import type { ToolContext, ToolDef, GateInput } from "@jszaday/pelegate/ports/tool";
+import {
+  gateInput,
+  makeToolContext,
+  type StubServices,
+} from "@jszaday/pelegate/testing/stub-services";
 import {
   registerAll,
   type PiToolHost,

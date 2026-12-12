@@ -1,7 +1,7 @@
 // Registers CommandDefs with pi as slash commands and shows each result to the user.
 
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import type { CommandContext, CommandDef } from "pelegate/ports/tool";
+import type { CommandContext, CommandDef } from "@jszaday/pelegate/ports/tool";
 
 /** The part of pi's ExtensionAPI this adapter uses. */
 export type PiCommandHost = Pick<ExtensionAPI, "registerCommand">;

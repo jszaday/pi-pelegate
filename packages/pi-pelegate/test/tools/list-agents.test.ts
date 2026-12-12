@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Type } from "typebox";
-import type { AgentListing, AgentStatus } from "pelegate/ports/services";
-import { assertJsonRoundTrip, makeToolContext, serviceError } from "pelegate/testing/stub-services";
+import type { AgentListing, AgentStatus } from "@jszaday/pelegate/ports/services";
+import {
+  assertJsonRoundTrip,
+  makeToolContext,
+  serviceError,
+} from "@jszaday/pelegate/testing/stub-services";
 import { registerOne } from "../support/pi-tool-host.ts";
-import { listAgents } from "pelegate/tools/list-agents";
+import { listAgents } from "@jszaday/pelegate/tools/list-agents";
 
 const status = (patch: Partial<AgentStatus> = {}): AgentStatus => ({
   label: "reviewer",

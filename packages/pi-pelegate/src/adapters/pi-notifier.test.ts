@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { FakeClock } from "pelegate/testing/fake-clock";
-import { CapturingLogger } from "pelegate/testing/service-harness";
-import { settingsWith } from "pelegate/testing/store-fixtures";
-import type { OwnerNotice } from "pelegate/ports/runtime";
+import { FakeClock } from "@jszaday/pelegate/testing/fake-clock";
+import { CapturingLogger } from "@jszaday/pelegate/testing/service-harness";
+import { settingsWith } from "@jszaday/pelegate/testing/store-fixtures";
+import type { OwnerNotice } from "@jszaday/pelegate/ports/runtime";
 import { PiNotifier, type PiNotifierHost } from "./pi-notifier.ts";
 
 type Handler = (event: unknown, ctx: ExtensionContext) => void;
@@ -223,7 +223,7 @@ test("a held notice that pi rejects on release is alerted, and the rest still go
 
 test("pi's session_shutdown does not dispose the notifier: coalescer stop, then dispose, delivers buffered notices", async (t) => {
   const { pi, notifier, ctx, clock, logger, settings } = build(t);
-  const { CoalescingNotifier } = await import("pelegate/services/owner-notices");
+  const { CoalescingNotifier } = await import("@jszaday/pelegate/services/owner-notices");
   const coalescer = new CoalescingNotifier({
     inner: notifier,
     clock,

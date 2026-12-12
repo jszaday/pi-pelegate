@@ -1,4 +1,4 @@
-# pelegate
+# @jszaday/pelegate
 
 The host-neutral runtime and command-line client of pelegate. pelegate lets one coding-agent session (the owner) delegate bounded work to other sessions (children), each running in its own [herdr-core](https://github.com/herdrdev/herdr-core) (`hc`) terminal, and lets sessions message each other, all through a file mailbox. This package has no dependency on pi. It is derived from pi-herdsman (Copyright 2026 Jeffrey Boadi, Apache-2.0) and does not use the "Herdsman" name for this project.
 
@@ -12,7 +12,7 @@ The host-neutral runtime and command-line client of pelegate. pelegate lets one 
 ## The `pelegate` command
 
 ```sh
-npm install --global pelegate
+npm install --global @jszaday/pelegate
 pelegate --help
 ```
 
@@ -30,18 +30,18 @@ Output is JSON; `--text` prints it for people. `pelegate help <command>` documen
 `pelegate mcp` serves pelegate's tools to Claude Code over MCP, and `pelegate hook ...` registers the wake hooks that deliver messages to a running session. With them a Claude Code session can own delegated pi or Claude Code children, or run as one. A Claude child is a definition with `harness: claude`; `launch.claudeCommand` names the `claude` binary. The package also ships a Claude Code plugin that sets the MCP server and hooks up in one step:
 
 ```sh
-claude --plugin-dir "$(npm root -g)/pelegate/claude-plugin"
+claude --plugin-dir "$(npm root -g)/@jszaday/pelegate/claude-plugin"
 ```
 
 Everything in this group is labelled experimental in `pelegate --help`. See [`docs/claude-plugin.md`](https://github.com/jszaday/pi-pelegate/blob/main/docs/claude-plugin.md) and [`docs/cli.md`](https://github.com/jszaday/pi-pelegate/blob/main/docs/cli.md) for what works and what is deferred.
 
 ## Runtime API (unstable)
 
-The package's `exports` publish the runtime's layers as subpaths (`pelegate/services/launch`, `pelegate/store/mailbox`, `pelegate/adapters/host`, ...), because `@jszaday/pi-pelegate` composes its extension from them. Only `@jszaday/pi-pelegate` is a supported consumer: every subpath, including the `adapters`, `cli`, `runtime` and `tools` ones, may change in any release before 1.0 without a deprecation. The architecture and the layer rules are in [`docs/design.md`](https://github.com/jszaday/pi-pelegate/blob/main/docs/design.md).
+The package's `exports` publish the runtime's layers as subpaths (`@jszaday/pelegate/services/launch`, `@jszaday/pelegate/store/mailbox`, `@jszaday/pelegate/adapters/host`, ...), because `@jszaday/pi-pelegate` composes its extension from them. Only `@jszaday/pi-pelegate` is a supported consumer: every subpath, including the `adapters`, `cli`, `runtime` and `tools` ones, may change in any release before 1.0 without a deprecation. The architecture and the layer rules are in [`docs/design.md`](https://github.com/jszaday/pi-pelegate/blob/main/docs/design.md).
 
 ## Changes
 
-See [`CHANGELOG.md`](CHANGELOG.md) in this package or in the [repository](https://github.com/jszaday/pi-pelegate/blob/main/CHANGELOG.md). Releases of `pelegate` and `@jszaday/pi-pelegate` share one version.
+See [`CHANGELOG.md`](CHANGELOG.md) in this package or in the [repository](https://github.com/jszaday/pi-pelegate/blob/main/CHANGELOG.md). Releases of `@jszaday/pelegate` and `@jszaday/pi-pelegate` share one version.
 
 ## License
 

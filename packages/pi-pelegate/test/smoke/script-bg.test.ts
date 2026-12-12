@@ -14,7 +14,7 @@ import {
   taskCommand,
   WORKER_DONE,
 } from "../../scripts/smoke/script-bg.ts";
-import { runningTasksNotice } from "pelegate/services/child-background";
+import { runningTasksNotice } from "@jszaday/pelegate/services/child-background";
 
 const LOG = "/tmp/x/bg.log";
 const user = (text: string): ScriptMessage => ({ role: "user", content: [{ type: "text", text }] });

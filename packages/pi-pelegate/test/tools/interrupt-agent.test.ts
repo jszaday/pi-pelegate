@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { assertJsonRoundTrip, makeToolContext, serviceError } from "pelegate/testing/stub-services";
+import {
+  assertJsonRoundTrip,
+  makeToolContext,
+  serviceError,
+} from "@jszaday/pelegate/testing/stub-services";
 import { registerOne } from "../support/pi-tool-host.ts";
-import { FILE_HANDOFF_GUIDANCE } from "pelegate/presentation/format";
-import { interruptAgent } from "pelegate/tools/interrupt-agent";
+import { FILE_HANDOFF_GUIDANCE } from "@jszaday/pelegate/presentation/format";
+import { interruptAgent } from "@jszaday/pelegate/tools/interrupt-agent";
 
 const receipt = {
   label: "reviewer",

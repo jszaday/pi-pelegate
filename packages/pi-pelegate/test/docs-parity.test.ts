@@ -6,10 +6,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { CHILD_TOOLS } from "pelegate/child-tools/registry";
+import { CHILD_TOOLS } from "@jszaday/pelegate/child-tools/registry";
 import { COMMANDS } from "../src/commands/registry.ts";
-import { COMMON_TOOLS } from "pelegate/tools/common-registry";
-import { TOOLS } from "pelegate/tools/registry";
+import { COMMON_TOOLS } from "@jszaday/pelegate/tools/common-registry";
+import { TOOLS } from "@jszaday/pelegate/tools/registry";
 
 const read = (relative: string): string =>
   readFileSync(fileURLToPath(new URL(`../${relative}`, import.meta.url)), "utf8");

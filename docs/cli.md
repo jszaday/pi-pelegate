@@ -2,7 +2,7 @@
 
 `pelegate` is a command-line client for the peer messaging runtime: it finds the other live pi sessions in the same herdr-core (`hc`), messages them, and waits for a reply. It builds the same `PeerServiceImpl`, `FileMailboxStore` and `hc` client the extension uses, with a stdout notifier in place of pi's, and never imports pi. Run it from a terminal inside `hc`; outside `hc` every peer command fails with `peers_unavailable`.
 
-Install it with `npm install --global pelegate` and run `pelegate <command>`. The published package ships compiled JavaScript (`dist/`), so it runs from an installed copy. From a checkout (`npm ci` first) it runs the TypeScript directly with node 22.19 or later: `node packages/pelegate/src/cli/main.ts <command>`; Node does not strip types under `node_modules`, which is why only the packed tarball is built (`docs/design.md`, section 2.1.1). The CLI and the Claude Code commands in it are new and the Claude Code integration is experimental.
+Install it with `npm install --global @jszaday/pelegate` and run `pelegate <command>`. The published package ships compiled JavaScript (`dist/`), so it runs from an installed copy. From a checkout (`npm ci` first) it runs the TypeScript directly with node 22.19 or later: `node packages/pelegate/src/cli/main.ts <command>`; Node does not strip types under `node_modules`, which is why only the packed tarball is built (`docs/design.md`, section 2.1.1). The CLI and the Claude Code commands in it are new and the Claude Code integration is experimental.
 
 ## Commands
 

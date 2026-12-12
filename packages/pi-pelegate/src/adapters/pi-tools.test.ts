@@ -6,8 +6,8 @@ import type {
   ToolDefinition,
   ToolInfo,
 } from "@earendil-works/pi-coding-agent";
-import { DEFAULTS, type Settings } from "pelegate/settings/schema";
-import type { GateInput, ToolContext, ToolDef } from "pelegate/ports/tool";
+import { DEFAULTS, type Settings } from "@jszaday/pelegate/settings/schema";
+import type { GateInput, ToolContext, ToolDef } from "@jszaday/pelegate/ports/tool";
 import { registerAll, type PiToolHost } from "./pi-tools.ts";
 
 /** Mirrors pi: registering a direct tool (re)activates it; setActiveTools replaces the set. */

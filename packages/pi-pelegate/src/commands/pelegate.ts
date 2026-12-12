@@ -1,6 +1,6 @@
 // /pelegate: overview of this session's agents, with attach hints.
 
-import type { CommandDef } from "pelegate/ports/tool";
+import type { CommandDef } from "@jszaday/pelegate/ports/tool";
 
 /** One line, whitespace collapsed. */
 const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();

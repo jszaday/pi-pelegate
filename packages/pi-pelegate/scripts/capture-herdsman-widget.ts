@@ -13,7 +13,11 @@ import { registerHooks } from "node:module";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import type { AgentViewRow, AgentViewSnapshot, LocalActivity } from "pelegate/ports/services";
+import type {
+  AgentViewRow,
+  AgentViewSnapshot,
+  LocalActivity,
+} from "@jszaday/pelegate/ports/services";
 
 export const NOW = 1_800_000_000_000;
 const SECOND = 1000;

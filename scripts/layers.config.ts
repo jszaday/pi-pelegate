@@ -24,7 +24,7 @@ export interface LayerRule {
  * listed for it (`PACKAGE_DEPS`), and only through their `exports` map.
  */
 export const PACKAGES: Record<string, { npmName: string }> = {
-  pelegate: { npmName: "pelegate" },
+  pelegate: { npmName: "@jszaday/pelegate" },
   "pi-pelegate": { npmName: "@jszaday/pi-pelegate" },
 };
 

@@ -6,10 +6,10 @@ import {
   makeToolContext,
   serviceError,
   settingsWith,
-} from "pelegate/testing/stub-services";
+} from "@jszaday/pelegate/testing/stub-services";
 import { registerOne } from "../support/pi-tool-host.ts";
-import { PEER_GUIDANCE } from "pelegate/tools/list-peers";
-import { messagePeer } from "pelegate/tools/message-peer";
+import { PEER_GUIDANCE } from "@jszaday/pelegate/tools/list-peers";
+import { messagePeer } from "@jszaday/pelegate/tools/message-peer";
 
 test("message_peer: schema has peer and message, and round-trips", () => {
   const t = registerOne(messagePeer);

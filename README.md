@@ -10,10 +10,10 @@ This repository is an npm workspace that releases two packages in lockstep at on
 
 | Package                                         | What it is                                                                                                                                  | Use it to                                                                                                             |
 | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `pelegate` (`packages/pelegate`)                | The host-neutral runtime (mailbox, `hc` client, delegation and messaging services, tool definitions) and the `pelegate` command-line client | message peer sessions from a shell; build another host on the runtime; run the Claude Code integration (experimental) |
-| `@jszaday/pi-pelegate` (`packages/pi-pelegate`) | The [pi](https://github.com/earendil-works/pi) extension, the skill and the pi composition roots, built on `pelegate`                       | delegate and message from inside pi                                                                                   |
+| `@jszaday/pelegate` (`packages/pelegate`)       | The host-neutral runtime (mailbox, `hc` client, delegation and messaging services, tool definitions) and the `pelegate` command-line client | message peer sessions from a shell; build another host on the runtime; run the Claude Code integration (experimental) |
+| `@jszaday/pi-pelegate` (`packages/pi-pelegate`) | The [pi](https://github.com/earendil-works/pi) extension, the skill and the pi composition roots, built on `@jszaday/pelegate`              | delegate and message from inside pi                                                                                   |
 
-`@jszaday/pi-pelegate` depends on `pelegate` at the exact same version and imports it only through `pelegate`'s published subpaths (`pelegate/services/launch`, ...). The pi extension is the supported way to use pelegate; the CLI and the Claude Code integration are newer.
+`@jszaday/pi-pelegate` depends on `@jszaday/pelegate` at the exact same version and imports it only through `@jszaday/pelegate`'s published subpaths (`@jszaday/pelegate/services/launch`, ...). The pi extension is the supported way to use pelegate; the CLI and the Claude Code integration are newer.
 
 ## Requirements
 
@@ -34,7 +34,7 @@ Alternatives: `pi install git:github.com/jszaday/pi-pelegate` (the repository ro
 The command-line client, for messaging peer sessions from a shell:
 
 ```sh
-npm install --global pelegate
+npm install --global @jszaday/pelegate
 pelegate --help
 ```
 
@@ -42,7 +42,7 @@ The package ships compiled JavaScript, so it runs from an installed copy; from a
 
 ### Claude Code (experimental)
 
-pelegate also ships an experimental Claude Code integration: an MCP server and wake hooks (`pelegate mcp`, `pelegate hook ...`, the group labelled experimental in `pelegate --help`) and a Claude Code plugin that sets them up (`claude-plugin/` inside the `pelegate` package, for example `claude --plugin-dir "$(npm root -g)/pelegate/claude-plugin"`). It lets a Claude Code session own pi or Claude children and be messaged by peers, and a pi owner can launch Claude Code children. Names and behavior may change in any release; the library surface is `pelegate/experimental/claude`. See `docs/claude-plugin.md` and `docs/cli.md`.
+pelegate also ships an experimental Claude Code integration: an MCP server and wake hooks (`pelegate mcp`, `pelegate hook ...`, the group labelled experimental in `pelegate --help`) and a Claude Code plugin that sets them up (`claude-plugin/` inside the `@jszaday/pelegate` package, for example `claude --plugin-dir "$(npm root -g)/@jszaday/pelegate/claude-plugin"`). It lets a Claude Code session own pi or Claude children and be messaged by peers, and a pi owner can launch Claude Code children. Names and behavior may change in any release; the library surface is `@jszaday/pelegate/experimental/claude`. See `docs/claude-plugin.md` and `docs/cli.md`.
 
 ## Use
 
@@ -55,7 +55,7 @@ npm ci
 npm run validate
 ```
 
-`npm ci` links the workspace packages into `node_modules`, so `pi-pelegate` imports `pelegate` from the checkout. `npm run validate` runs the format check, typecheck, lint, the architecture checks (`npm run check`: numeric literals, the layer table and package boundary, deferred-work tags, and lockstep versions and license files) and the tests of both packages, in an environment isolated from any real `hc` core. After changing the settings schema run `npm run docs:settings`; after changing the CLI command table run `npm run docs:cli`. Set every package's version together with `npm run version:sync -- <version>` (it also rewrites the exact `pelegate` pin in `pi-pelegate`); `npm run check` fails when they disagree. `@jszaday/pi-pelegate@0.1.0` is the older single-package layout and 0.3.0 is the first release of the two-package layout; after `version:sync` run `npm install` so the lockfile follows. Publish `pelegate` before `@jszaday/pi-pelegate` (#84). `npm run pack:smoke` packs both packages, installs the tarballs into an empty directory and runs the installed CLI. CI runs `npm run validate` on Node 22.19.0 and 24, plus the pack checks, for every pull request and push to `main`.
+`npm ci` links the workspace packages into `node_modules`, so `pi-pelegate` imports `@jszaday/pelegate` from the checkout. `npm run validate` runs the format check, typecheck, lint, the architecture checks (`npm run check`: numeric literals, the layer table and package boundary, deferred-work tags, and lockstep versions and license files) and the tests of both packages, in an environment isolated from any real `hc` core. After changing the settings schema run `npm run docs:settings`; after changing the CLI command table run `npm run docs:cli`. Set every package's version together with `npm run version:sync -- <version>` (it also rewrites the exact `@jszaday/pelegate` pin in `pi-pelegate`); `npm run check` fails when they disagree. `@jszaday/pi-pelegate@0.1.0` is the older single-package layout and 0.3.0 is the first release of the two-package layout; after `version:sync` run `npm install` so the lockfile follows. Publish `@jszaday/pelegate` before `@jszaday/pi-pelegate` (#84). `npm run pack:smoke` packs both packages, installs the tarballs into an empty directory and runs the installed CLI. CI runs `npm run validate` on Node 22.19.0 and 24, plus the pack checks, for every pull request and push to `main`.
 
 ## License
 

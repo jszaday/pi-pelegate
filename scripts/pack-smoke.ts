@@ -46,7 +46,15 @@ try {
   const before = readFileSync(join(root, "packages", "pelegate", "package.json"), "utf8");
   run(
     "npm",
-    ["pack", "-w", "pelegate", "-w", "@jszaday/pi-pelegate", "--pack-destination", tarballs],
+    [
+      "pack",
+      "-w",
+      "@jszaday/pelegate",
+      "-w",
+      "@jszaday/pi-pelegate",
+      "--pack-destination",
+      tarballs,
+    ],
     root,
   );
   expect(
@@ -74,7 +82,7 @@ try {
     install,
   );
 
-  for (const pkg of ["pelegate", join("@jszaday", "pi-pelegate")])
+  for (const pkg of [join("@jszaday", "pelegate"), join("@jszaday", "pi-pelegate")])
     for (const file of ["README.md", "CHANGELOG.md", "LICENSE", "NOTICE"])
       expect(
         existsSync(join(install, "node_modules", pkg, file)),
@@ -83,7 +91,9 @@ try {
 
   const bin = join(install, "node_modules", ".bin", "pelegate");
   const version = (
-    JSON.parse(readFileSync(join(install, "node_modules", "pelegate", "package.json"), "utf8")) as {
+    JSON.parse(
+      readFileSync(join(install, "node_modules", "@jszaday", "pelegate", "package.json"), "utf8"),
+    ) as {
       version: string;
     }
   ).version;
@@ -97,7 +107,7 @@ try {
   );
 
   const manifest = JSON.parse(
-    readFileSync(join(install, "node_modules", "pelegate", "package.json"), "utf8"),
+    readFileSync(join(install, "node_modules", "@jszaday", "pelegate", "package.json"), "utf8"),
   ) as { bin: Record<string, string>; exports: Record<string, unknown> };
   expect(manifest.bin.pelegate === "./dist/cli/main.js", "the installed bin points at dist");
   expect(
@@ -107,10 +117,10 @@ try {
 
   const probe = `
     const mods = await Promise.all([
-      import("pelegate/ports/hc"), import("pelegate/kinds/registry"), import("pelegate/services/launch"),
-      import("pelegate/tools/registry"), import("pelegate/definitions/bundled"), import("pelegate/experimental/claude"),
+      import("@jszaday/pelegate/ports/hc"), import("@jszaday/pelegate/kinds/registry"), import("@jszaday/pelegate/services/launch"),
+      import("@jszaday/pelegate/tools/registry"), import("@jszaday/pelegate/definitions/bundled"), import("@jszaday/pelegate/experimental/claude"),
     ]);
-    const hidden = await import("pelegate/testing/fake-hc").then(() => "exported", (e) => e.code);
+    const hidden = await import("@jszaday/pelegate/testing/fake-hc").then(() => "exported", (e) => e.code);
     console.log(JSON.stringify({ n: mods.length, hidden, agents: mods[4].BUNDLED_AGENTS_DIR }));`;
   const probed = JSON.parse(
     run(process.execPath, ["--input-type=module", "-e", probe], install),
@@ -134,7 +144,7 @@ try {
     peers.peerDependencies?.typebox === "*" && peers.dependencies?.typebox === undefined,
     "typebox is a peer dependency of pelegate, not a dependency",
   );
-  // Standalone, npm installs the peer by itself (npm 7+), so `npm install -g pelegate` still works.
+  // Standalone, npm installs the peer by itself (npm 7+), so `npm install -g @jszaday/pelegate` still works.
   const alone = join(work, "alone");
   mkdirSync(alone);
   writeFileSync(join(alone, "package.json"), '{ "name": "alone", "private": true }\n');
@@ -146,7 +156,7 @@ try {
       "--no-fund",
       join(
         tarballs,
-        files.find((f) => f.startsWith("pelegate-"))!,
+        files.find((f) => f.startsWith("jszaday-pelegate-"))!,
       ),
     ],
     alone,
@@ -162,20 +172,20 @@ try {
   );
   run(
     process.execPath,
-    ["--input-type=module", "-e", 'await import("pelegate/tools/registry")'],
+    ["--input-type=module", "-e", 'await import("@jszaday/pelegate/tools/registry")'],
     alone,
   );
 
   // The installed pi-pelegate depends on pelegate and resolves it, exactly as pi's loader would.
   const piDir = join(install, "node_modules", "@jszaday", "pi-pelegate");
   const fromPi = createRequire(join(piDir, "package.json"));
-  const resolved = fromPi.resolve("pelegate/cli/main");
+  const resolved = fromPi.resolve("@jszaday/pelegate/cli/main");
   expect(
-    resolved === join(install, "node_modules", "pelegate", "dist", "cli", "main.js"),
-    "pi-pelegate resolves pelegate/cli/main to the installed pelegate",
+    resolved === join(install, "node_modules", "@jszaday", "pelegate", "dist", "cli", "main.js"),
+    "pi-pelegate resolves @jszaday/pelegate/cli/main to the installed pelegate",
   );
   expect(
-    readFileSync(join(piDir, "src", "index.ts"), "utf8").includes('from "pelegate/'),
+    readFileSync(join(piDir, "src", "index.ts"), "utf8").includes('from "@jszaday/pelegate/'),
     "pi-pelegate ships its TypeScript entry and imports pelegate by name",
   );
   console.log("pack smoke passed");

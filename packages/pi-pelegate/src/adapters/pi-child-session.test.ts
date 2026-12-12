@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { SettledInfo } from "pelegate/ports/runtime";
+import type { SettledInfo } from "@jszaday/pelegate/ports/runtime";
 import { PiChildSession, type PiChildHost, sessionUsageTotals } from "./pi-child-session.ts";
 
 type Handler = (event: unknown, ctx: ExtensionContext) => void;

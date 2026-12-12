@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { ExtensionCommandContext, RegisteredCommand } from "@earendil-works/pi-coding-agent";
 import { registerAll, type PiCommandHost } from "../adapters/pi-commands.ts";
-import type { CommandContext } from "pelegate/ports/tool";
-import { resolveSettings, type Resolved } from "pelegate/settings/resolve";
+import type { CommandContext } from "@jszaday/pelegate/ports/tool";
+import { resolveSettings, type Resolved } from "@jszaday/pelegate/settings/resolve";
 import { pelegateSettingsCommand } from "./pelegate-settings.ts";
 
 type Options = Omit<RegisteredCommand, "name" | "sourceInfo">;

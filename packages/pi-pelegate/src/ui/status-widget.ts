@@ -1,9 +1,9 @@
 // Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: widget lifecycle rebuilt around the AgentView port, a Clock, coalesced redraws and a spinner tick separate from data refreshes; supervisor, focus, git and polling code removed; a delegating child's widget also shows its own subtree.
 
 import type { Component } from "@earendil-works/pi-tui";
-import type { Clock, TimerHandle } from "pelegate/ports/runtime";
-import type { AgentView, AgentViewSnapshot } from "pelegate/ports/services";
-import type { Settings } from "pelegate/settings/schema";
+import type { Clock, TimerHandle } from "@jszaday/pelegate/ports/runtime";
+import type { AgentView, AgentViewSnapshot } from "@jszaday/pelegate/ports/services";
+import type { Settings } from "@jszaday/pelegate/settings/schema";
 import { animates, type UiTheme } from "./herdsman-presentation.ts";
 import { renderStatusWidget } from "./status-render.ts";
 

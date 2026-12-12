@@ -20,7 +20,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { DEFAULTS } from "pelegate/settings/schema";
+import { DEFAULTS } from "@jszaday/pelegate/settings/schema";
 import { SMOKE, SMOKE_BG } from "./config.ts";
 import { runBgScenario } from "./bg-scenario.ts";
 import { isolatedEnv, type IsolatedEnv } from "./env.ts";

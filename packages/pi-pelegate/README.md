@@ -6,7 +6,7 @@ The [pi](https://github.com/earendil-works/pi) extension for pelegate. It lets o
 
 **Works well with** [pi-bg](https://pi.dev/packages/@jszaday/pi-bg), which runs background shell tasks. When pi-bg is present, pelegate uses its `pi-bg:task`, `pi-bg:query` and `pi-bg:wake` contract: a parent sees the background tasks a child is running, and a close on result holds a child that handed back with tasks still running. Without pi-bg nothing changes.
 
-This package depends on the [`pelegate`](https://www.npmjs.com/package/pelegate) runtime at the same version; npm installs both. `pelegate` also provides the command-line client and an experimental Claude Code integration, and does not need pi.
+This package depends on the [`@jszaday/pelegate`](https://www.npmjs.com/package/@jszaday/pelegate) runtime at the same version; npm installs both. `@jszaday/pelegate` also provides the command-line client and an experimental Claude Code integration, and does not need pi.
 
 ## Requirements
 
@@ -29,7 +29,7 @@ Once loaded, the model gets the delegation tools (it starts with `list_agents`, 
 - `/pelegate` lists the agents this session delegated to, with the `hc attach <terminal>` command to watch one. A finished agent's terminal closes once its result has been delivered, and it drops off the list; `ui.showFinishedAgents` keeps finished agents listed.
 - `/pelegate-settings [prefix]` shows every effective setting and where it came from.
 
-The tools and commands are documented in [`docs/tools.md`](https://github.com/jszaday/pi-pelegate/blob/main/docs/tools.md) and the architecture in [`docs/design.md`](https://github.com/jszaday/pi-pelegate/blob/main/docs/design.md). [`docs/cli.md`](https://github.com/jszaday/pi-pelegate/blob/main/docs/cli.md) documents the `pelegate` command-line client for peer messaging. [`docs/prior-art.md`](https://github.com/jszaday/pi-pelegate/blob/main/docs/prior-art.md) surveys other agent harnesses and the failure modes (`FM-nn`) pelegate mitigates. [`docs/claude-plugin.md`](https://github.com/jszaday/pi-pelegate/blob/main/docs/claude-plugin.md) describes the Claude Code plugin (`claude-plugin/` in the `pelegate` package) that sets up the MCP server and wake hooks in one step. `skills/pelegate-guide/SKILL.md` in this package is a skill that teaches a pi agent to use the tools well.
+The tools and commands are documented in [`docs/tools.md`](https://github.com/jszaday/pi-pelegate/blob/main/docs/tools.md) and the architecture in [`docs/design.md`](https://github.com/jszaday/pi-pelegate/blob/main/docs/design.md). [`docs/cli.md`](https://github.com/jszaday/pi-pelegate/blob/main/docs/cli.md) documents the `pelegate` command-line client for peer messaging. [`docs/prior-art.md`](https://github.com/jszaday/pi-pelegate/blob/main/docs/prior-art.md) surveys other agent harnesses and the failure modes (`FM-nn`) pelegate mitigates. [`docs/claude-plugin.md`](https://github.com/jszaday/pi-pelegate/blob/main/docs/claude-plugin.md) describes the Claude Code plugin (`claude-plugin/` in the `@jszaday/pelegate` package) that sets up the MCP server and wake hooks in one step. `skills/pelegate-guide/SKILL.md` in this package is a skill that teaches a pi agent to use the tools well.
 
 ## Settings
 
@@ -78,7 +78,7 @@ pelegate keeps herdsman's delegation and messaging model but not its supervision
 
 ## Changes
 
-See [`CHANGELOG.md`](CHANGELOG.md) in this package or in the [repository](https://github.com/jszaday/pi-pelegate/blob/main/CHANGELOG.md). Releases of `pelegate` and `@jszaday/pi-pelegate` share one version.
+See [`CHANGELOG.md`](CHANGELOG.md) in this package or in the [repository](https://github.com/jszaday/pi-pelegate/blob/main/CHANGELOG.md). Releases of `@jszaday/pelegate` and `@jszaday/pi-pelegate` share one version.
 
 ## License
 

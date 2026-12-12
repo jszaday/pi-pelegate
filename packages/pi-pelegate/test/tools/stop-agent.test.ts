@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { assertJsonRoundTrip, makeToolContext, serviceError } from "pelegate/testing/stub-services";
+import {
+  assertJsonRoundTrip,
+  makeToolContext,
+  serviceError,
+} from "@jszaday/pelegate/testing/stub-services";
 import { registerOne } from "../support/pi-tool-host.ts";
-import { stopAgent } from "pelegate/tools/stop-agent";
+import { stopAgent } from "@jszaday/pelegate/tools/stop-agent";
 
 const stopped = {
   label: "reviewer",

@@ -10,12 +10,12 @@
 import assert from "node:assert/strict";
 import { readdirSync } from "node:fs";
 import test from "node:test";
-import { CHILD_TOOLS } from "pelegate/child-tools/registry";
+import { CHILD_TOOLS } from "@jszaday/pelegate/child-tools/registry";
 import { COMMANDS } from "../src/commands/registry.ts";
-import { KINDS } from "pelegate/kinds/registry";
-import type { KindName } from "pelegate/ports/records";
-import { COMMON_TOOLS } from "pelegate/tools/common-registry";
-import { TOOLS } from "pelegate/tools/registry";
+import { KINDS } from "@jszaday/pelegate/kinds/registry";
+import type { KindName } from "@jszaday/pelegate/ports/records";
+import { COMMON_TOOLS } from "@jszaday/pelegate/tools/common-registry";
+import { TOOLS } from "@jszaday/pelegate/tools/registry";
 import { rootWorld } from "./support/root-world.ts";
 
 /** Peers are top-level only: a child root never registers these. */

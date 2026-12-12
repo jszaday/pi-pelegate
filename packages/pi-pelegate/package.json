@@ -36,7 +36,7 @@
     "smoke:pi-bg": "node scripts/smoke-pi-bg.ts"
   },
   "dependencies": {
-    "pelegate": "0.3.0"
+    "@jszaday/pelegate": "0.3.0"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",

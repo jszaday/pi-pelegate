@@ -6,14 +6,14 @@
 #
 #   scripts/probe-pi-typebox.sh <install-dir>
 #
-# <install-dir> is either a directory holding `node_modules/pelegate` and
+# <install-dir> is either a directory holding `node_modules/@jszaday/pelegate` and
 # `node_modules/@jszaday/pi-pelegate` (an npm install of the tarballs), or a checkout / git clone
-# with workspaces linked (`node_modules/pelegate` -> packages/pelegate). The probe adds a throwaway
+# with workspaces linked (`node_modules/@jszaday/pelegate` -> packages/pelegate). The probe adds a throwaway
 # module to pelegate and a throwaway pi package inside the tree, loads it with a temp
 # PI_CODING_AGENT_DIR, and removes both afterwards.
 set -euo pipefail
 tree=$(cd "${1:?usage: probe-pi-typebox.sh <install-dir>}" && pwd -P)
-pel=$(cd "$tree/node_modules/pelegate" && pwd -P)
+pel=$(cd "$tree/node_modules/@jszaday/pelegate" && pwd -P)
 agent=$(mktemp -d)
 probe="$tree/.pelegate-typebox-probe"
 if [ -d "$pel/dist" ]; then module="$pel/dist/definitions/__probe.js"; else module="$pel/src/definitions/__probe.ts"; fi
@@ -26,7 +26,7 @@ cat > "$probe/index.ts" <<TS
 import * as extension from "typebox";
 import { writeFileSync } from "node:fs";
 export default async function () {
-  const seen: any = await import("pelegate/definitions/__probe");
+  const seen: any = await import("@jszaday/pelegate/definitions/__probe");
   // The namespace objects differ by loader interop; \`Type\` is the instance's own object.
   writeFileSync("$agent/result.json", JSON.stringify({ sameInstance: extension.Type === seen.tb.Type }));
 }

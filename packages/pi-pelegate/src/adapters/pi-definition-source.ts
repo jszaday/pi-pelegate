@@ -10,8 +10,12 @@ import {
   loadSkills as piLoadSkills,
   parseFrontmatter as piParseFrontmatter,
 } from "@earendil-works/pi-coding-agent";
-import type { ContextFileRef, DefinitionSource, SkillRef } from "pelegate/ports/definitions";
-import type { Settings } from "pelegate/settings/schema";
+import type {
+  ContextFileRef,
+  DefinitionSource,
+  SkillRef,
+} from "@jszaday/pelegate/ports/definitions";
+import type { Settings } from "@jszaday/pelegate/settings/schema";
 
 export interface PiDefinitionSourceOptions {
   /** Directory holding the bundled definitions (`src/definitions/agents`). */

@@ -1,9 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { assertJsonRoundTrip, makeToolContext, serviceError } from "pelegate/testing/stub-services";
+import {
+  assertJsonRoundTrip,
+  makeToolContext,
+  serviceError,
+} from "@jszaday/pelegate/testing/stub-services";
 import { registerOne } from "../support/pi-tool-host.ts";
-import { FILE_HANDOFF_GUIDANCE, NOT_USER_APPROVAL_NOTICE } from "pelegate/presentation/format";
-import { replyAgent } from "pelegate/tools/reply-agent";
+import {
+  FILE_HANDOFF_GUIDANCE,
+  NOT_USER_APPROVAL_NOTICE,
+} from "@jszaday/pelegate/presentation/format";
+import { replyAgent } from "@jszaday/pelegate/tools/reply-agent";
 
 // Phrases that present an agent's question or the owner's reply as the user's approval (FM-04).
 const APPROVAL_CLAIM =

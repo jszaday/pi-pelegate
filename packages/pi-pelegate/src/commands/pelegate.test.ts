@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { ExtensionCommandContext, RegisteredCommand } from "@earendil-works/pi-coding-agent";
 import { registerAll, type PiCommandHost } from "../adapters/pi-commands.ts";
-import type { HcEndpoint } from "pelegate/ports/hc";
-import type { AgentView, AgentViewRow, AgentViewSnapshot } from "pelegate/ports/services";
-import type { CommandContext } from "pelegate/ports/tool";
-import { resolveSettings } from "pelegate/settings/resolve";
+import type { HcEndpoint } from "@jszaday/pelegate/ports/hc";
+import type { AgentView, AgentViewRow, AgentViewSnapshot } from "@jszaday/pelegate/ports/services";
+import type { CommandContext } from "@jszaday/pelegate/ports/tool";
+import { resolveSettings } from "@jszaday/pelegate/settings/resolve";
 import { pelegateCommand } from "./pelegate.ts";
 
 type Options = Omit<RegisteredCommand, "name" | "sourceInfo">;

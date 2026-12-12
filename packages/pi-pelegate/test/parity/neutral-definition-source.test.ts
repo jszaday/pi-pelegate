@@ -3,13 +3,13 @@ import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { BUNDLED_AGENTS_DIR } from "pelegate/definitions/bundled";
+import { BUNDLED_AGENTS_DIR } from "@jszaday/pelegate/definitions/bundled";
 import { CONFIG_DIR_NAME, parseFrontmatter } from "@earendil-works/pi-coding-agent";
-import { createDefinitionCatalog } from "pelegate/definitions/catalog";
-import { DEFAULTS } from "pelegate/settings/schema";
-import { createNeutralDefinitionSource } from "pelegate/adapters/neutral-definition-source";
-import { readSkillField } from "pelegate/adapters/neutral-skills";
-import { parseNeutralFrontmatter } from "pelegate/adapters/neutral-frontmatter";
+import { createDefinitionCatalog } from "@jszaday/pelegate/definitions/catalog";
+import { DEFAULTS } from "@jszaday/pelegate/settings/schema";
+import { createNeutralDefinitionSource } from "@jszaday/pelegate/adapters/neutral-definition-source";
+import { readSkillField } from "@jszaday/pelegate/adapters/neutral-skills";
+import { parseNeutralFrontmatter } from "@jszaday/pelegate/adapters/neutral-frontmatter";
 import { createPiDefinitionSource } from "../../src/adapters/pi-definition-source.ts";
 
 const BUNDLED = BUNDLED_AGENTS_DIR;

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ExtensionCommandContext, RegisteredCommand } from "@earendil-works/pi-coding-agent";
-import type { CommandContext, CommandDef } from "pelegate/ports/tool";
+import type { CommandContext, CommandDef } from "@jszaday/pelegate/ports/tool";
 import { registerAll, type PiCommandHost } from "./pi-commands.ts";
 
 type Options = Omit<RegisteredCommand, "name" | "sourceInfo">;

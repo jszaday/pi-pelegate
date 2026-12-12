@@ -8,8 +8,8 @@ import {
   loadSettings,
   piSettingsPaths,
   type SettingsReaders,
-} from "pelegate/settings/sources";
-import type { Resolved } from "pelegate/settings/resolve";
+} from "@jszaday/pelegate/settings/sources";
+import type { Resolved } from "@jszaday/pelegate/settings/resolve";
 
 /** pi's agent directory (PI_CODING_AGENT_DIR, else pi's default). */
 export function piAgentDir(): string {

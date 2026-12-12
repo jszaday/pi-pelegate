@@ -11,7 +11,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type Finding } from "./check-util.ts";
 
-const PINNED = { pkg: "pi-pelegate", dependency: "pelegate" };
+const PINNED = { pkg: "pi-pelegate", dependency: "@jszaday/pelegate" };
 const COPIED_FILES = ["LICENSE", "NOTICE", "CHANGELOG.md"];
 /** Files a package must have of its own, because npm shows its README on the package page. */
 const OWN_FILES = ["README.md"];

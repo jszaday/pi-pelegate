@@ -5,9 +5,9 @@ import {
   delegateResult,
   makeToolContext,
   serviceError,
-} from "pelegate/testing/stub-services";
+} from "@jszaday/pelegate/testing/stub-services";
 import { registerOne } from "../support/pi-tool-host.ts";
-import { resumeAgent } from "pelegate/tools/resume-agent";
+import { resumeAgent } from "@jszaday/pelegate/tools/resume-agent";
 
 test("resume_agent: schema has session, task and files, and round-trips as JSON", () => {
   const t = registerOne(resumeAgent);

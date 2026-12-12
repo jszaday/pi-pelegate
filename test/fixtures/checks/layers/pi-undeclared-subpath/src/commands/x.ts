@@ -1,2 +1,2 @@
-import { secret } from "pelegate/nope/secret";
+import { secret } from "@jszaday/pelegate/nope/secret";
 export const x = secret;

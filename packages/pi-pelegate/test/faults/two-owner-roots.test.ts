@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import test from "node:test";
 import { deliveryLockPath } from "../../src/runtime/owner-root.ts";
-import { claimProcessLock } from "pelegate/store/lock";
+import { claimProcessLock } from "@jszaday/pelegate/store/lock";
 import { rootWorld, type RootProcess } from "../support/root-world.ts";
 
 const ANSWER = "the single answer";

@@ -2,10 +2,10 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { UsageTotals } from "pelegate/ports/records";
-import type { AgentViewRow, AgentViewSnapshot } from "pelegate/ports/services";
-import { DEFAULTS } from "pelegate/settings/schema";
-import type { UsageDisplay } from "pelegate/settings/sections/ui";
+import type { UsageTotals } from "@jszaday/pelegate/ports/records";
+import type { AgentViewRow, AgentViewSnapshot } from "@jszaday/pelegate/ports/services";
+import { DEFAULTS } from "@jszaday/pelegate/settings/schema";
+import type { UsageDisplay } from "@jszaday/pelegate/settings/sections/ui";
 import { boundedWidgetRows } from "./herdsman-presentation.ts";
 import { renderStatusWidget } from "./status-render.ts";
 

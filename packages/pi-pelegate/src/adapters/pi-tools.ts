@@ -9,7 +9,7 @@
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { TSchema } from "typebox";
-import type { GateInput, ToolContext, ToolDef } from "pelegate/ports/tool";
+import type { GateInput, ToolContext, ToolDef } from "@jszaday/pelegate/ports/tool";
 
 /**
  * The part of pi's ExtensionAPI this adapter uses; narrow so tests can fake it. `getAllTools` is

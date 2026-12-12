@@ -5,13 +5,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Component } from "@earendil-works/pi-tui";
-import { agentLabels } from "pelegate/services/shared/hc-labels";
-import { StatusTrackerService } from "pelegate/services/status-tracker";
+import { agentLabels } from "@jszaday/pelegate/services/shared/hc-labels";
+import { StatusTrackerService } from "@jszaday/pelegate/services/status-tracker";
 import type { UiTheme } from "../src/ui/herdsman-presentation.ts";
 import { createOwnerStatusWidget, type WidgetHost } from "../src/ui/status-widget.ts";
-import { serviceWorld, type ServiceWorld } from "pelegate/testing/service-harness";
-import { FakeSessions, launchAgent, type Launched, settle } from "pelegate/testing/status-world";
-import { settingsWith } from "pelegate/testing/store-fixtures";
+import { serviceWorld, type ServiceWorld } from "@jszaday/pelegate/testing/service-harness";
+import {
+  FakeSessions,
+  launchAgent,
+  type Launched,
+  settle,
+} from "@jszaday/pelegate/testing/status-world";
+import { settingsWith } from "@jszaday/pelegate/testing/store-fixtures";
 
 const plainTheme: UiTheme = { fg: (_color, text) => text, bold: (text) => text };
 type Factory = (tui: { requestRender(): void }, theme: UiTheme) => Component;

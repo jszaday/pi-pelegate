@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import test from "node:test";
 import { FakePiHost } from "../test/support/fake-pi.ts";
 import { rootWorld } from "../test/support/root-world.ts";
-import { CapturingLogger } from "pelegate/testing/service-harness";
+import { CapturingLogger } from "@jszaday/pelegate/testing/service-harness";
 import { install, productionDeps } from "./index.ts";
 
 test("test-env removes herdr-core variables", () => {

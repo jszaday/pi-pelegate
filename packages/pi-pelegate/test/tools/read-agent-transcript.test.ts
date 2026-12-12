@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Type } from "typebox";
-import type { TranscriptResult } from "pelegate/ports/services";
-import { NOT_USER_APPROVAL_NOTICE } from "pelegate/presentation/format";
+import type { TranscriptResult } from "@jszaday/pelegate/ports/services";
+import { NOT_USER_APPROVAL_NOTICE } from "@jszaday/pelegate/presentation/format";
 import {
   assertJsonRoundTrip,
   makeToolContext,
   serviceError,
   settingsWith,
-} from "pelegate/testing/stub-services";
+} from "@jszaday/pelegate/testing/stub-services";
 import { registerOne } from "../support/pi-tool-host.ts";
-import { readAgentTranscript } from "pelegate/tools/read-agent-transcript";
+import { readAgentTranscript } from "@jszaday/pelegate/tools/read-agent-transcript";
 
 const transcriptResult = (patch: Partial<TranscriptResult> = {}): TranscriptResult => ({
   label: "reviewer",

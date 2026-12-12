@@ -7,14 +7,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { DOUBLE_LOAD_MESSAGE, NotifierSlot, openSession } from "../src/runtime/owner-root.ts";
-import { Delegation } from "pelegate/services/delegation";
-import { MessagingServiceImpl } from "pelegate/services/messaging";
-import { PeerServiceImpl } from "pelegate/services/peers";
-import { RetentionLifecycle } from "pelegate/services/retention";
-import { StatusTrackerService } from "pelegate/services/status-tracker";
+import { Delegation } from "@jszaday/pelegate/services/delegation";
+import { MessagingServiceImpl } from "@jszaday/pelegate/services/messaging";
+import { PeerServiceImpl } from "@jszaday/pelegate/services/peers";
+import { RetentionLifecycle } from "@jszaday/pelegate/services/retention";
+import { StatusTrackerService } from "@jszaday/pelegate/services/status-tracker";
 import { install } from "../src/index.ts";
 import { FakePiHost } from "./support/fake-pi.ts";
-import { CapturingLogger } from "pelegate/testing/service-harness";
+import { CapturingLogger } from "@jszaday/pelegate/testing/service-harness";
 import { HcView, rootWorld, type RootProcess, type RootWorld } from "./support/root-world.ts";
 
 /**

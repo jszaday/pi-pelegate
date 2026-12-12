@@ -1,9 +1,9 @@
 // /pelegate-settings: every effective setting with its value and where it came from.
 
-import type { CommandCompletion, CommandDef } from "pelegate/ports/tool";
-import { FIELDS } from "pelegate/settings/schema";
-import { formatSettings } from "pelegate/settings/format";
-import type { Issue } from "pelegate/settings/resolve";
+import type { CommandCompletion, CommandDef } from "@jszaday/pelegate/ports/tool";
+import { FIELDS } from "@jszaday/pelegate/settings/schema";
+import { formatSettings } from "@jszaday/pelegate/settings/format";
+import type { Issue } from "@jszaday/pelegate/settings/resolve";
 
 const SOURCE_LABEL = {
   default: "default",

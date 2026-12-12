@@ -12,10 +12,10 @@
 //   await world.until(() => owner.pi.messageTexts().some((m) => m.includes("echo")));
 
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { BUNDLED_AGENTS_DIR } from "pelegate/definitions/bundled";
+import { BUNDLED_AGENTS_DIR } from "@jszaday/pelegate/definitions/bundled";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { nodeEndpointFs } from "pelegate/adapters/host";
+import { nodeEndpointFs } from "@jszaday/pelegate/adapters/host";
 import { install } from "../../src/index.ts";
 import type {
   HcBackend,
@@ -29,14 +29,14 @@ import type {
   HcSubscription,
   HcTerminal,
   TerminalId,
-} from "pelegate/ports/hc";
-import type { Env } from "pelegate/ports/runtime";
+} from "@jszaday/pelegate/ports/hc";
+import type { Env } from "@jszaday/pelegate/ports/runtime";
 import type { ChildRootDeps, ChildSessionHandle } from "../../src/runtime/child-root.ts";
-import { FakeClock } from "pelegate/testing/fake-clock";
-import { FakeHc } from "pelegate/testing/fake-hc";
+import { FakeClock } from "@jszaday/pelegate/testing/fake-clock";
+import { FakeHc } from "@jszaday/pelegate/testing/fake-hc";
 import { FakePiHost } from "./fake-pi.ts";
-import { LifecycleChildSession } from "pelegate/testing/lifecycle-world";
-import { CapturingLogger } from "pelegate/testing/service-harness";
+import { LifecycleChildSession } from "@jszaday/pelegate/testing/lifecycle-world";
+import { CapturingLogger } from "@jszaday/pelegate/testing/service-harness";
 
 export const PI_PATH = "/opt/pi/bin/pi";
 export const VERSION = "0.0.0-root-test";

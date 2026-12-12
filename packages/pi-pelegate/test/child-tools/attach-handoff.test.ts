@@ -5,9 +5,9 @@ import {
   assertJsonRoundTrip,
   makeChildToolContext,
   serviceError,
-} from "pelegate/testing/stub-services";
+} from "@jszaday/pelegate/testing/stub-services";
 import { registerOne } from "../support/pi-tool-host.ts";
-import { attachHandoff } from "pelegate/child-tools/attach-handoff";
+import { attachHandoff } from "@jszaday/pelegate/child-tools/attach-handoff";
 
 const INVALID_REFS = [
   "result:Scout#1",
