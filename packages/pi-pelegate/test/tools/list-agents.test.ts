@@ -253,3 +253,23 @@ test("list_agents: an agent's running background tasks show count and ids; none,
   assert.deepEqual(details.agents[0]!.backgroundTasks, { count: 12, ids: ["bg1", "bg2", "bg3"] });
   assert.equal(details.agents[2]!.backgroundTasks, undefined);
 });
+
+test("list_agents: details.definitions carry each definition's harness, not only the text rows", async () => {
+  const h = makeToolContext();
+  h.stubs.inspection.setResult("listAgents", {
+    ok: true,
+    value: listing({
+      definitions: [
+        { name: "scout", origin: "builtin", enabled: true, harness: "pi" },
+        { name: "cc", origin: "global", enabled: true, harness: "claude" },
+      ],
+    }),
+  });
+  const run = await registerOne(listAgents, { ctx: h.ctx }).run({});
+  assert.deepEqual((run.details as { definitions: unknown }).definitions, [
+    { name: "scout", harness: "pi" },
+    { name: "cc", harness: "claude" },
+  ]);
+  // The text rows agree with the structured result.
+  assert.match(run.text, /- cc \(global, enabled, harness claude\)/);
+});

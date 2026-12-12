@@ -40,6 +40,8 @@ export interface RunDeps {
   who: WhoamiInfo;
   out(text: string): void;
   err(text: string): void;
+  /** Where `hook rewake` writes the delivered text; `err` when absent. */
+  deliver?(text: string): void;
   /** Serves the MCP protocol on stdio until stdin ends; the composition root owns the streams. */
   serveMcp(): Promise<void>;
   /**
@@ -121,7 +123,7 @@ async function printWakeQueue(
     if (signal.aborted || peerPrinted()) return false;
     const entries = source.list();
     if (entries.some((entry) => entry.value.wake)) {
-      deps.err(entries.map((entry) => entry.value.text).join("\n\n"));
+      (deps.deliver ?? deps.err)(entries.map((entry) => entry.value.text).join("\n\n"));
       for (const { name } of entries) {
         try {
           source.remove(name);
@@ -236,7 +238,7 @@ async function rewake(timeoutMs: number, deps: RunDeps): Promise<number> {
       timeoutMs,
       deps,
       false,
-      (notice) => deps.err(notice.content),
+      (notice) => (deps.deliver ?? deps.err)(notice.content),
       wake.source,
     );
     switch (waited.kind) {

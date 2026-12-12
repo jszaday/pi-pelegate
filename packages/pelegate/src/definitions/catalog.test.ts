@@ -461,3 +461,12 @@ test("partial context inheritance asks the loader for the child's cwd and append
   assert.equal(all.args.includes("--no-context-files"), false);
   assert.deepEqual(seen, ["/work"]);
 });
+
+test("list resolves the harness once: absent means pi, a named harness is kept", async (t) => {
+  const fx = await fixture(t);
+  await put(fx.global, "plain.md", md("name: plain"));
+  await put(fx.global, "cc.md", md("name: cc\nharness: claude"));
+  const { definitions } = await fx.catalog.list(fx.dir);
+  assert.equal(definitions.find((d) => d.name === "plain")!.frontmatter.harness, "pi");
+  assert.equal(definitions.find((d) => d.name === "cc")!.frontmatter.harness, "claude");
+});

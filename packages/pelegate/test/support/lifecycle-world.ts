@@ -70,7 +70,11 @@ export function definition(
 class Catalog implements DefinitionCatalog {
   readonly defs = new Map<string, AgentDefinition>();
   async list(): Promise<DefinitionListing> {
-    return { definitions: [...this.defs.values()], warnings: [] };
+    const definitions = [...this.defs.values()].map((d) => ({
+      ...d,
+      frontmatter: { enabled: true, harness: "pi" as const, ...d.frontmatter },
+    }));
+    return { definitions, warnings: [] };
   }
   async get(name: string): Promise<AgentDefinition | undefined> {
     return this.defs.get(name);

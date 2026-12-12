@@ -284,7 +284,7 @@ const SPECS = {
     args: "",
     summary: "Wait for a message or notice and wake Claude Code (run by the hook)",
     description:
-      "Run by Claude Code's asyncRewake hook, not by hand: wait for a peer message or an owner notice, then exit 2 with it on stderr so Claude Code wakes. A delivery's first stderr line is a fixed notice that it is a delivered message, not an error (Claude Code labels every asyncRewake exit 2 a \"Stop hook blocking error\"); the envelope follows unchanged. A failure never exits nonzero except 2, because a hook failure must not disturb the session: it exits 0 with at most one stderr line.",
+      'Run by Claude Code\'s asyncRewake hook, not by hand: wait for a peer message or an owner notice, then exit 2 with it on stderr so Claude Code wakes. A delivery is led by a fixed notice, immediately before the delivered text, that a delivered message follows and is not an error (Claude Code labels every asyncRewake exit 2 a "Stop hook blocking error"); the envelope follows unchanged. Warnings, log lines and alerts reach stderr as they happen, ahead of the notice; only the delivered text waits for the exit code. A failure never exits nonzero except 2, because a hook failure must not disturb the session: it exits 0 with at most one stderr line.',
     group: "claude",
     experimental: true,
     hidden: true,

@@ -24,7 +24,7 @@ import {
   mergeBody,
   unknownFrontmatterFields,
   validateFrontmatter,
-  withDefaultEnabled,
+  withDefaults,
 } from "./agent-definitions.ts";
 import { definitionLaunchArgs } from "./launch-args.ts";
 import { assertModelOverrideAllowed } from "./model-overrides.ts";
@@ -211,7 +211,7 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
     for (const layer of layers)
       overlay(definitions, await readLayer(layer, maxFile, warnings, signal), warnings);
     const effective = [...definitions.values()]
-      .map(withDefaultEnabled)
+      .map(withDefaults)
       .sort((left, right) => left.name.localeCompare(right.name));
     const names = new Set(effective.map((definition) => definition.name));
     for (const definition of effective)

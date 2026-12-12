@@ -97,23 +97,31 @@ export function isRewakeInvocation(argv: readonly string[]): boolean {
 }
 
 /**
- * The first line of every delivered wake. Claude Code renders an asyncRewake hook's exit 2 as a
- * "Stop hook blocking error" and offers no neutral channel for waking an idle session (only exit 2
- * is documented to wake it), so this line tells the reader the text below is a message, not a failure.
+ * The first line of every delivered wake, for an owner and for a child alike (a child's first
+ * assignment arrives the same way). Claude Code renders an asyncRewake hook's exit 2 as a "Stop
+ * hook blocking error" and offers no neutral channel for waking an idle session (only exit 2 is
+ * documented to wake it), so this line tells the reader the text below is a message, not a failure.
  */
-export const WAKE_NOTICE = "pelegate: this is a delivered message, not an error; no hook failed.";
+export const WAKE_NOTICE = "pelegate: delivered message follows; this is not an error.";
+
+/** The two stderr sinks `hook rewake` writes to, for an owner and a child alike: `err` for everything but the delivered text, `deliver` for that text. */
+export interface RewakeIo {
+  err(text: string): void;
+  deliver(text: string): void;
+}
 
 /**
  * Runs `hook rewake` so that it exits 2 only on a delivery and 0 for everything else: Claude Code
  * treats any other nonzero code as a hook failure. A thrown error (a lock that cannot be verified,
  * an unreadable inbox, a bad session id) becomes one stderr line with cause and action; usage and
- * configuration codes from `run` map to 0 because their message is already printed. `run` prints
- * through the `err` it is given, which holds the lines back until the exit code is known: a
- * delivery (2) is led by `WAKE_NOTICE` and the lines follow unchanged; any other outcome prints its
- * lines as they are.
+ * configuration codes from `run` map to 0 because their message is already printed. `run` writes
+ * warnings, log lines and alerts through `err`, which passes them on as they happen (a hook killed
+ * during its wait still shows them), and the delivered text through `deliver`, which holds it back
+ * until the exit code is known: a delivery (2) is led by `WAKE_NOTICE` and the text follows
+ * unchanged; any other outcome prints it as it is.
  */
 export async function rewakeExit(
-  run: (err: (text: string) => void) => Promise<number>,
+  run: (io: RewakeIo) => Promise<number>,
   err: (text: string) => void,
 ): Promise<number> {
   const held: string[] = [];
@@ -123,7 +131,11 @@ export async function rewakeExit(
     return code;
   };
   try {
-    return flush((await run((text) => held.push(text))) === EXIT_REWAKE ? EXIT_REWAKE : EXIT_OK);
+    return flush(
+      (await run({ err, deliver: (text) => held.push(text) })) === EXIT_REWAKE
+        ? EXIT_REWAKE
+        : EXIT_OK,
+    );
   } catch (error) {
     flush(EXIT_OK);
     const cause = (error instanceof Error ? error.message : String(error)).replaceAll("\n", " ");

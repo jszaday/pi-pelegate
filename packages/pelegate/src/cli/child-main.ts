@@ -92,8 +92,10 @@ export interface ChildRewake {
    * another holds it.
    */
   claimGuard(key: string): (() => void) | undefined;
-  /** stderr: the wake text, and the one-line failures. */
+  /** stderr: warnings and one-line failures, which pass through as they happen. */
   err(text: string): void;
+  /** Where the wake text goes (`hook rewake` holds it to lead it with the notice); `err` when absent. */
+  deliver?(text: string): void;
   /** Overrides how long the first wake waits for the tool list (tests); the defaults above otherwise. */
   toolsWait?: { maxMs: number; settleMs: number };
 }
@@ -118,7 +120,8 @@ export async function childRewake(o: ChildRewake): Promise<number> {
       clock: o.ctx.clock,
       timeoutMs: Math.max(0, o.timeoutMs - (o.ctx.clock.now() - started)),
       pollMs: REWAKE_POLL_MS,
-      print: o.err,
+      print: o.deliver ?? o.err,
+      err: o.err,
     });
     return outcome === "delivered" ? EXIT_REWAKE : EXIT_OK;
   } finally {
