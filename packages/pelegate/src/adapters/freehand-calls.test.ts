@@ -124,7 +124,7 @@ test("a handler's own error text is relayed unchanged", async (t) => {
 test("with no driver the CLI times out naming cause and action, and withdraws its request", async (t) => {
   const w = world(t);
   const out = await w.call();
-  assert.match(out.error?.message ?? "", /driver did not answer notify_owner.*Action:/s);
+  assert.match(out.error?.message ?? "", /did not answer notify_owner.*nothing was sent.*Action:/s);
   assert.equal(w.queues.requests.list().length, 0, "the late request cannot run afterwards");
   assert.deepEqual(w.seen, []);
 });
@@ -185,5 +185,72 @@ test("openFreehandCalls refuses a missing, shared or linked queue directory with
   assert.throws(
     () => openFreehandCalls(w.queues.dir, (process.getuid?.() ?? 0) + 1),
     /not private to this user/,
+  );
+});
+
+test("when the driver had already taken the request, the CLI says the outcome is unknown, never 'nothing was sent'", async (t) => {
+  const w = world(t);
+  // A driver that takes the request and then hangs in the handler: the request is gone, no answer comes.
+  w.server([{ name: "notify_owner", call: () => new Promise(() => {}) }]);
+  const out = await w.call();
+  const message = out.error?.message ?? "";
+  assert.match(message, /whether it ran is unknown.*Action: do not repeat the call/s);
+  assert.doesNotMatch(message, /nothing was sent/);
+});
+
+test("an answer that lands as the CLI gives up is returned, not lost", async (t) => {
+  const w = world(t);
+  const cli = openFreehandCalls(w.queues.dir, undefined);
+  const origRemove = cli.requests.remove.bind(cli.requests);
+  cli.requests.remove = (name) => {
+    origRemove(name);
+    // the driver answers between the CLI's last look and its withdrawal
+    cli.answers.append({ id: "late-answer", text: "queued late", isError: false });
+  };
+  const out = await w.call({ queues: cli, newId: () => "late-answer" });
+  assert.equal(out.answer?.text, "queued late");
+  assert.equal(w.queues.answers.list().length, 0);
+});
+
+test("a new server empties answers an earlier driver left behind", async (t) => {
+  const w = world(t);
+  w.queues.answers.append({ id: "orphan", text: "nobody reads this", isError: false });
+  w.server();
+  await w.clock.advanceAsync(300);
+  assert.equal(w.queues.answers.list().length, 0);
+});
+
+test("a call that finishes after its caller gave up leaves no answer behind and says the call took effect", async (t) => {
+  const w = world(t);
+  let release!: () => void;
+  const slow: CallHandler = {
+    name: "notify_owner",
+    call: () =>
+      new Promise((resolve) => {
+        release = () => resolve({ text: "queued", isError: false });
+      }),
+  };
+  w.queues.requests.append({
+    id: "slow",
+    runId: RUN,
+    tool: "notify_owner",
+    args: { message: "hi" },
+    expiresAt: w.clock.now() + 500,
+  });
+  const s = new CallServer({
+    queues: w.queues,
+    runId: RUN,
+    handlers: [slow],
+    clock: w.clock,
+    logger: { debug() {}, info() {}, warn: (m) => void w.lines.push(m), error() {} },
+  });
+  const polling = s.poll();
+  await w.clock.advanceAsync(600); // the caller's wait is over while the handler is still running
+  release();
+  await polling;
+  assert.equal(w.queues.answers.list().length, 0);
+  assert.match(
+    w.lines.join("\n"),
+    /finished after its caller stopped waiting.*Action:.*took effect/s,
   );
 });

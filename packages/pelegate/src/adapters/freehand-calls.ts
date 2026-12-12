@@ -181,9 +181,20 @@ export async function callDriver(o: CallDriverOptions): Promise<CallAnswer> {
     if (o.clock.now() - started >= wait) break;
     await o.clock.sleep(POLL_MS);
   }
+  // Withdraw the request, and learn whether the driver had already taken it: a request still in the
+  // queue never ran; one that is gone may be running or have run, so the outcome is unknown.
+  const stillQueued = o.queues.requests.list().some((e) => e.name === name);
   o.queues.requests.remove(name);
+  const late = o.queues.answers.list().find((e) => e.value.id === id);
+  if (late) {
+    o.queues.answers.remove(late.name);
+    return late.value;
+  }
+  const seconds = Math.max(1, Math.round(wait / MS_PER_SECOND));
   throw new Error(
-    `The agent's driver did not answer ${o.tool} within ${Math.max(1, Math.round(wait / MS_PER_SECOND))} s, so the call was withdrawn and nothing was sent to the owner. Action: the driver may be shutting down or stuck; end your turn with a short final answer saying the call failed, and the owner will see it.`,
+    stillQueued
+      ? `The agent's driver did not answer ${o.tool} within ${seconds} s, so the call was withdrawn before it ran and nothing was sent to the owner. Action: the driver may be shutting down or stuck; end your turn with a short final answer saying the call failed, and the owner will see it.`
+      : `The agent's driver took ${o.tool} but did not answer within ${seconds} s, so whether it ran is unknown: a notice or question may or may not have reached the owner. Action: do not repeat the call; end your turn with a short final answer saying the outcome of ${o.tool} is unknown, and the owner will see it.`,
   );
 }
 
@@ -214,10 +225,11 @@ export class CallServer {
     this.#o = options;
   }
 
-  /** Empties stale requests of an earlier driver and starts reading. Idempotent. */
+  /** Empties stale requests and answers of an earlier driver and starts reading. Idempotent. */
   open(): void {
     if (this.#timer) return;
     this.#o.queues.requests.clear();
+    this.#o.queues.answers.clear(); // answers to callers that are gone would never be read
     this.#timer = this.#o.clock.setInterval(() => void this.poll(), POLL_MS);
   }
 
@@ -274,6 +286,13 @@ export class CallServer {
           `${request.tool} failed unexpectedly: ${error instanceof Error ? error.message : String(error)}. Action: retry once; if it fails again, end your turn and say so in your final answer.`,
         );
       }
+    }
+    if (clock.now() >= request.expiresAt) {
+      // The call ran, but its caller gave up while it did; nobody would remove this answer.
+      logger.warn(
+        `freehand-calls: ${request.tool} ${request.id} finished after its caller stopped waiting, so its answer was dropped. Action: none; the call took effect and the caller was told its outcome is unknown.`,
+      );
+      return;
     }
     queues.answers.append(answer);
   }
