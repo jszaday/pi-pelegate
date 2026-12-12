@@ -100,7 +100,7 @@ function formatListing(r: AgentListing): ToolResult {
     lines.push(`Agent definitions (${r.definitions.length}):`);
     for (const d of r.definitions)
       lines.push(
-        `- ${d.name} (${d.origin}, ${d.enabled ? "enabled" : "disabled"}${d.model !== undefined ? `, model ${d.model}` : ""})`,
+        `- ${d.name} (${d.origin}, ${d.enabled ? "enabled" : "disabled"}, harness ${d.harness}${d.model !== undefined ? `, model ${d.model}` : ""})`,
       );
   }
   if (r.models !== undefined)

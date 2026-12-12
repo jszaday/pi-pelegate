@@ -55,6 +55,13 @@ test("delegate_agent: metadata ports the guidance and asks for purpose and outpu
   );
 });
 
+test("delegate_agent: the description names the harnesses and where to see them", () => {
+  const d = registerOne(delegateAgent).tool.description;
+  assert.match(d, /harness: claude/);
+  assert.match(d, /pi by default/);
+  assert.match(d, /list_agents/);
+});
+
 test("delegate_agent: success passes the request to the service and reports the agent", async () => {
   const h = makeToolContext();
   h.stubs.delegation.setResult("delegate", {

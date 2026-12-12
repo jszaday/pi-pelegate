@@ -110,6 +110,7 @@ export class AgentInspectionService implements InspectionService {
             : {}),
           origin: d.origin,
           enabled: true,
+          harness: d.frontmatter.harness ?? "pi",
           ...(d.frontmatter.model !== undefined ? { model: d.frontmatter.model } : {}),
         }));
     } catch (error) {

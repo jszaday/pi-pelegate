@@ -228,12 +228,13 @@ export const definitionEnabled = (definition: AgentDefinition): boolean =>
   definition.frontmatter.enabled !== false;
 
 export function summarize(definition: AgentDefinition): DefinitionSummary {
-  const { description, model } = definition.frontmatter;
+  const { description, model, harness } = definition.frontmatter;
   return {
     name: definition.name,
     ...(typeof description === "string" ? { description } : {}),
     origin: definition.origin,
     enabled: definitionEnabled(definition),
+    harness: harness ?? "pi",
     ...(typeof model === "string" && model.trim() ? { model } : {}),
   };
 }

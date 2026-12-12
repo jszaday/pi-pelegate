@@ -131,6 +131,7 @@ test("listAgents: merged statuses, enabled definitions, no models unless overrid
     definitions: [
       definition("scout", { description: "finds things", model: "m-1" }),
       definition("off", { enabled: false }),
+      definition("cc", { harness: "claude" }),
     ],
   });
   await launchAgent(w);
@@ -142,7 +143,15 @@ test("listAgents: merged statuses, enabled definitions, no models unless overrid
     [["worker", "live"]],
   );
   assert.deepEqual(out.value.definitions, [
-    { name: "scout", description: "finds things", origin: "global", enabled: true, model: "m-1" },
+    {
+      name: "scout",
+      description: "finds things",
+      origin: "global",
+      enabled: true,
+      harness: "pi",
+      model: "m-1",
+    },
+    { name: "cc", origin: "global", enabled: true, harness: "claude" },
   ]);
   assert.equal("models" in out.value, false);
   assert.deepEqual(out.value.warnings, []);

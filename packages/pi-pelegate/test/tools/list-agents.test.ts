@@ -20,7 +20,7 @@ const status = (patch: Partial<AgentStatus> = {}): AgentStatus => ({
 
 const listing = (patch: Partial<AgentListing> = {}): AgentListing => ({
   agents: [status()],
-  definitions: [{ name: "reviewer", origin: "builtin", enabled: true }],
+  definitions: [{ name: "reviewer", origin: "builtin", enabled: true, harness: "pi" }],
   warnings: [],
   ...patch,
 });
@@ -152,16 +152,16 @@ test("list_agents: definitions show origin and enabled state; models and warning
     ok: true,
     value: listing({
       definitions: [
-        { name: "reviewer", origin: "builtin", enabled: true },
-        { name: "ship", origin: "project", enabled: false, model: "p/m" },
+        { name: "reviewer", origin: "builtin", enabled: true, harness: "pi" },
+        { name: "ship", origin: "project", enabled: false, harness: "claude", model: "p/m" },
       ],
       models: ["p/m", "q/n"],
       warnings: ["skipped broken.md: frontmatter is not valid YAML; fix the file and run /reload."],
     }),
   });
   const run = await registerOne(listAgents, { ctx: h.ctx }).run({});
-  assert.match(run.text, /^- reviewer \(builtin, enabled\)$/m);
-  assert.match(run.text, /^- ship \(project, disabled, model p\/m\)$/m);
+  assert.match(run.text, /^- reviewer \(builtin, enabled, harness pi\)$/m);
+  assert.match(run.text, /^- ship \(project, disabled, harness claude, model p\/m\)$/m);
   assert.match(run.text, /Models you may pass as `model`: p\/m, q\/n\./);
   assert.match(run.text, /^Warning: skipped broken\.md/m);
 });
