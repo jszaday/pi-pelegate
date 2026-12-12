@@ -6,13 +6,15 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { checkWorkspace } from "../scripts/version-sync.ts";
+import { SEMVER, checkWorkspace } from "../scripts/version-sync.ts";
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -27,6 +29,9 @@ function copyOfWorkspace(t: { after(fn: () => void): void }): string {
     for (const file of ["package.json", "LICENSE", "NOTICE", "CHANGELOG.md", "README.md"])
       cpSync(join(repo, "packages", pkg, file), join(root, "packages", pkg, file));
   }
+  const plugin = join("packages", "pelegate", "claude-plugin", ".claude-plugin");
+  mkdirSync(join(root, plugin), { recursive: true });
+  cpSync(join(repo, plugin, "plugin.json"), join(root, plugin, "plugin.json"));
   return root;
 }
 
@@ -57,6 +62,24 @@ test("workspace: a loose or stale pelegate pin in pi-pelegate is flagged", (t) =
   const findings = checkWorkspace(root);
   assert.equal(findings.length, 1, JSON.stringify(findings));
   assert.match(findings[0]!.message, /dependency pelegate is \^0\.1\.0, not exactly/);
+});
+
+test("workspace: a Claude Code plugin manifest at another version is flagged", (t) => {
+  const root = copyOfWorkspace(t);
+  edit(
+    join(root, "packages", "pelegate", "claude-plugin", ".claude-plugin", "plugin.json"),
+    (m) => (m.version = "0.1.0"),
+  );
+  const findings = checkWorkspace(root);
+  assert.equal(findings.length, 1, JSON.stringify(findings));
+  assert.match(findings[0]!.message, /version 0\.1\.0 differs from the root's .*version:sync/);
+});
+
+test("workspace: version:sync accepts releases, prereleases and build metadata, and rejects the rest", () => {
+  for (const ok of ["1.2.3", "1.2.3-rc.1", "1.2.3+ci.123", "1.2.3-rc.1+build.5"])
+    assert.match(ok, SEMVER, ok);
+  for (const bad of ["1.2", "v1.2.3", "1.2.3+", "1.2.3-", "1.2.3 "])
+    assert.doesNotMatch(bad, SEMVER, bad);
 });
 
 test("workspace: a license file that drifted from the root copy is flagged", (t) => {
@@ -98,4 +121,25 @@ test("the root pi manifest points into pi-pelegate and every path exists (a root
   assert.deepEqual(root.pi?.skills, prefixed(own.pi?.skills));
   for (const path of [...(root.pi?.extensions ?? []), ...(root.pi?.skills ?? [])])
     assert.ok(existsSync(join(repo, path)), path);
+});
+
+test("check.mjs given a root validates package imports against that root's manifests, not the checkout's", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "pelegate-check-root-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  cpSync(join(repo, "package.json"), join(root, "package.json"));
+  for (const pkg of ["pelegate", "pi-pelegate"]) {
+    mkdirSync(join(root, "packages", pkg), { recursive: true });
+    symlinkSync(join(repo, "packages", pkg, "src"), join(root, "packages", pkg, "src"));
+    cpSync(
+      join(repo, "packages", pkg, "package.json"),
+      join(root, "packages", pkg, "package.json"),
+    );
+  }
+  // The temporary tree publishes nothing from pelegate, so every pi-pelegate import of it is out of bounds.
+  edit(join(root, "packages", "pelegate", "package.json"), (m) => (m.exports = {}));
+  const run = spawnSync(process.execPath, [join(repo, "scripts", "check.mjs"), root], {
+    encoding: "utf8",
+  });
+  assert.equal(run.status, 1, run.stdout);
+  assert.match(run.stderr, /\[layers\] .* is not in the exports of pelegate/);
 });

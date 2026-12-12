@@ -1,6 +1,7 @@
 // Lockstep versions for the workspace packages.
 //   node scripts/version-sync.ts <version>   set the version of the root and every package, and the
-//                                            exact `pelegate` pin in pi-pelegate, together
+//                                            exact `pelegate` pin in pi-pelegate and the Claude
+//                                            Code plugin manifest, together
 //   node scripts/version-sync.ts             print the current versions
 // `checkWorkspace` (run by `npm run check`) fails when they disagree, when a package's LICENSE,
 // NOTICE or CHANGELOG.md differs from the root copy that GitHub and npm readers see, or when it has
@@ -14,7 +15,16 @@ const PINNED = { pkg: "pi-pelegate", dependency: "pelegate" };
 const COPIED_FILES = ["LICENSE", "NOTICE", "CHANGELOG.md"];
 /** Files a package must have of its own, because npm shows its README on the package page. */
 const OWN_FILES = ["README.md"];
-const SEMVER = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
+/** Semantic Versioning 2.0.0: a release, optional prerelease and optional build metadata. */
+export const SEMVER = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/;
+/** The Claude Code plugin ships inside `pelegate`, and its manifest advertises the release too. */
+const PLUGIN_MANIFEST = join(
+  "packages",
+  "pelegate",
+  "claude-plugin",
+  ".claude-plugin",
+  "plugin.json",
+);
 
 interface Manifest {
   name: string;
@@ -53,6 +63,20 @@ export function checkWorkspace(root: string): Finding[] {
         file,
         `dependency ${PINNED.dependency} is ${manifest.dependencies?.[PINNED.dependency]}, not exactly ${version}; run \`npm run version:sync -- ${version}\``,
       );
+    if (dir === "pelegate") {
+      const pluginFile = join(root, PLUGIN_MANIFEST);
+      let pluginVersion: string | undefined;
+      try {
+        pluginVersion = read(pluginFile).version;
+      } catch {
+        // missing or unreadable: reported as a version mismatch below
+      }
+      if (pluginVersion !== version)
+        at(
+          pluginFile,
+          `version ${pluginVersion} differs from the root's ${version}; run \`npm run version:sync -- ${version}\``,
+        );
+    }
     for (const name of COPIED_FILES) {
       const copy = join(root, "packages", dir, name);
       let same = false;
@@ -83,6 +107,8 @@ function sync(root: string, version: string): void {
       manifest.dependencies = { ...manifest.dependencies, [PINNED.dependency]: version };
     write(file, manifest);
   }
+  const pluginFile = join(root, PLUGIN_MANIFEST);
+  write(pluginFile, { ...read(pluginFile), version });
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

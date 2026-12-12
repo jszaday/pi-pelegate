@@ -29,7 +29,7 @@ const findings = [
     const src = join(root, "packages", pkg, "src");
     return [
       ...checkLiterals(src).map((f) => ({ check: "literals", f })),
-      ...checkLayers(src, undefined, { pkg }).map((f) => ({ check: "layers", f })),
+      ...checkLayers(src, undefined, { pkg, repoRoot: root }).map((f) => ({ check: "layers", f })),
     ];
   }),
   ...checkTodos(root).map((f) => ({ check: "todos", f })),

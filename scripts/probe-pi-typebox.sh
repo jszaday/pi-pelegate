@@ -32,7 +32,8 @@ export default async function () {
 }
 TS
 # Never inherit a delegated child's contract or a real hc endpoint.
-unset_args=$(compgen -e | grep -E '^(PELEGATE_|HC_)' | sed 's/^/-u /' | tr '\n' ' ')
+# grep exits 1 when nothing matches (a clean shell), which pipefail would turn into a failed assignment.
+unset_args=$( (compgen -e | grep -E '^(PELEGATE_|HC_)' || true) | sed 's/^/-u /' | tr '\n' ' ')
 # shellcheck disable=SC2086
 env $unset_args PI_CODING_AGENT_DIR="$agent" pi install "$probe" > /dev/null
 # shellcheck disable=SC2086
