@@ -19,7 +19,7 @@ This repository is an npm workspace that releases two packages in lockstep at on
 
 - Node.js 22.19 or newer.
 - herdr-core `hc` 0.1.23, with its server running (`hc server start`). pelegate does not start the core; when the socket is missing it reports the command to run.
-- For the pi extension, pi 1.8.0 or newer.
+- For the pi extension, pi. The tests and smoke runs use pi 1.10.0; versions before it are no longer tested.
 
 ## Install
 

@@ -33,9 +33,9 @@
     "validate": "npm run format:check && npm run typecheck && npm run lint -- --deny-warnings && npm run check && npm run test"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "1.8.0",
-    "@earendil-works/pi-coding-agent": "1.8.0",
-    "@earendil-works/pi-tui": "1.8.0",
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-tui": "1.10.0",
     "@types/node": "22.20.7",
     "ajv": "8.20.0",
     "oxc-parser": "0.161.0",

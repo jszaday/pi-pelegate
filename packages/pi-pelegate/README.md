@@ -12,7 +12,7 @@ This package depends on the [`pelegate`](https://www.npmjs.com/package/pelegate)
 
 - Node.js 22.19 or newer.
 - herdr-core `hc` 0.1.23, with its server running (`hc server start`). pelegate does not start the core; when the socket is missing it reports the command to run.
-- pi 1.8.0 or newer.
+- pi. The tests and smoke runs use pi 1.10.0; versions before it are no longer tested.
 
 ## Install
 

@@ -42,7 +42,7 @@ jobs:
       - run: npm ci
         timeout-minutes: 5
       # Pinned to the pi version in devDependencies.
-      - run: npm i -g @earendil-works/pi-coding-agent@1.8.0
+      - run: npm i -g @earendil-works/pi-coding-agent@1.10.0
         timeout-minutes: 5
       - name: Install herdr-core (checksum pinned in this file)
         timeout-minutes: 3
