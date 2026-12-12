@@ -284,7 +284,16 @@ test("harness freehand contributes the model and the inline body; skills and ext
       bodyPrompt: "Be brief.",
       bodyPromptPath: "/ignored",
     }),
-    ["--model", "qwen3-8b", "--append-system-prompt", "Be brief."],
+    [
+      "--model",
+      "qwen3-8b",
+      "--append-system-prompt",
+      "Be brief.",
+      "--policy-network",
+      "deny",
+      "--policy-writes",
+      "confine",
+    ],
   );
   assert.throws(
     () => definitionLaunchArgs(freehand({ skills: ["x"] }), {}),
@@ -294,4 +303,30 @@ test("harness freehand contributes the model and the inline body; skills and ext
     () => definitionLaunchArgs(freehand({ extensions: ["x"] }), {}),
     /field extensions: not supported with harness freehand/,
   );
+});
+
+test("freehandPolicy reaches the argv: default is on, off and each switch opt out, other harnesses reject it", () => {
+  const def = (harness: string, freehandPolicy?: unknown) =>
+    ({
+      name: "f",
+      path: "/f.md",
+      origin: "global",
+      frontmatter: { harness, ...(freehandPolicy !== undefined ? { freehandPolicy } : {}) },
+      body: "",
+    }) as AgentDefinition;
+  const policy = (value?: unknown) => definitionLaunchArgs(def("freehand", value), {}).join(" ");
+  assert.equal(policy(), "--policy-network deny --policy-writes confine");
+  assert.equal(policy("default"), "--policy-network deny --policy-writes confine");
+  assert.equal(policy("off"), "--policy-network allow --policy-writes allow");
+  assert.equal(policy({ network: "allow" }), "--policy-network allow --policy-writes confine");
+  assert.equal(policy({ writes: "allow" }), "--policy-network deny --policy-writes allow");
+  assert.equal(
+    policy({ network: "allow", writes: "allow" }),
+    "--policy-network allow --policy-writes allow",
+  );
+  for (const harness of ["pi", "claude"])
+    assert.throws(
+      () => definitionLaunchArgs(def(harness, "off"), {}),
+      /field freehandPolicy: only applies to harness freehand\. Remove freehandPolicy/,
+    );
 });

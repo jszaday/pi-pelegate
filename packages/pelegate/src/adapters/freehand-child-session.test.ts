@@ -51,7 +51,13 @@ function fake() {
   return { launches, launcher };
 }
 
-function make(options: { instructions?: string; cliCommand?: string } = {}) {
+function make(
+  options: {
+    instructions?: string;
+    cliCommand?: string;
+    policyNote?: () => string | undefined;
+  } = {},
+) {
   const f = fake();
   const logger = new CapturingLogger();
   const activity: string[] = [];
@@ -67,6 +73,7 @@ function make(options: { instructions?: string; cliCommand?: string } = {}) {
     clock: new FakeClock(0),
     logger,
     onActivity: (a) => activity.push(a),
+    ...(options.policyNote !== undefined ? { policyNote: options.policyNote } : {}),
   });
   const settled: SettledInfo[] = [];
   session.onSettled((info) => settled.push(info));
@@ -237,4 +244,36 @@ test("with a call command the first prompt teaches notify, ask (end the turn) an
   const without = make();
   without.session.sendUserMessage("do it", "prompt");
   assert.doesNotMatch(without.launches[0]!.spawn.stdin, /child ask/);
+});
+
+test("policy refusals are added to the result text once, at the settle, not between steered runs", async () => {
+  const notes = ["[note]", undefined];
+  let reads = 0;
+  const m = make({ policyNote: () => (reads++, notes.shift()) });
+  m.session.sendUserMessage("work", "steer");
+  m.session.sendUserMessage("more", "steer"); // queued while the first run is active
+  await m.launches[0]!.finish({ result: resultEvent("one") }, [resultEvent("one")]);
+  assert.equal(m.settled.length, 0, "a steered assignment runs on before it settles");
+  assert.equal(reads, 0, "the note is not consumed between runs");
+  await m.launches[1]!.finish({ result: resultEvent("two") }, [resultEvent("two")]);
+  assert.equal(m.settled[0]!.finalText, "two\n\n[note]");
+  m.session.sendUserMessage("again", "steer");
+  await m.launches[2]!.finish({ result: resultEvent("three") }, [resultEvent("three")]);
+  assert.equal(m.settled[1]!.finalText, "three", "nothing new was refused");
+});
+
+test("a failed run keeps its error and gains the note; an unreadable log is warned about, not fatal", async () => {
+  const failing = make({ policyNote: () => "[note]" });
+  failing.session.sendUserMessage("work", "steer");
+  await failing.launches[0]!.finish({ code: 1, stderrTail: "boom" });
+  assert.match(failing.settled[0]!.error ?? "", /\[note\]$/);
+  const broken = make({
+    policyNote: () => {
+      throw new Error("EACCES");
+    },
+  });
+  broken.session.sendUserMessage("work", "steer");
+  await broken.launches[0]!.finish({ result: resultEvent("ok") }, [resultEvent("ok")]);
+  assert.equal(broken.settled[0]!.finalText, "ok");
+  assert.ok(broken.logger.at("warn").some((e) => /policy refusal log/.test(e.message)));
 });

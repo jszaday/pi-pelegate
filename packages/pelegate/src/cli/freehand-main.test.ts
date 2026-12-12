@@ -151,7 +151,17 @@ async function fixture(t: TestContext) {
     };
   };
   const status: string[] = [];
-  const open = () => {
+  const open = (
+    options: {
+      policy?: { network: "deny" | "allow"; writes: "confine" | "allow" };
+      policyHook?: {
+        nodePath: string;
+        nodeArgs: readonly string[];
+        mainPath: string;
+        tmpdirs: readonly string[];
+      };
+    } = {},
+  ) => {
     const child = openFreehandChild({
       env,
       agentDir,
@@ -163,7 +173,13 @@ async function fixture(t: TestContext) {
       pelegateVersion: TEST_VERSION,
       settings: w.settings,
       hc: w.hc,
-      args: { freehand: "/opt/freehand", sessionId: SESSION, extraArgs: ["--model", "qwen3-8b"] },
+      args: {
+        freehand: "/opt/freehand",
+        sessionId: SESSION,
+        extraArgs: ["--model", "qwen3-8b"],
+        policy: options.policy ?? { network: "allow", writes: "allow" },
+      },
+      ...(options.policyHook !== undefined ? { policyHook: options.policyHook } : {}),
       terminalId: term.address,
       launcher,
       writeStatus: (s) => status.push(s),
@@ -173,7 +189,7 @@ async function fixture(t: TestContext) {
     t.after(() => child.close());
     return child;
   };
-  return { w, store, mailbox, request, base, open, launches, status, agentDir };
+  return { w, store, mailbox, request, base, open, launches, status, agentDir, template };
 }
 
 const done = (summary: string): Extract<FreehandEvent, { type: "result" }> => ({
@@ -201,8 +217,31 @@ test("parseFreehandChildArgs accepts the launch's argv and names every problem o
       sessionId: "s",
       extraArgs: ["--model", "qwen3-8b"],
       instructions: "Be brief.",
+      policy: { network: "deny", writes: "confine" },
     },
   });
+  const opted = parseFreehandChildArgs([
+    "--freehand",
+    "/opt/freehand",
+    "--session-id",
+    "s",
+    "--policy-network",
+    "allow",
+    "--policy-writes",
+    "allow",
+  ]);
+  assert.deepEqual(opted.ok && opted.value.policy, { network: "allow", writes: "allow" });
+  const wrong = parseFreehandChildArgs([
+    "--freehand",
+    "/f",
+    "--session-id",
+    "s",
+    "--policy-writes",
+    "maybe",
+  ]);
+  assert.equal(wrong.ok, false);
+  if (!wrong.ok)
+    assert.match(wrong.message, /--policy-writes must be confine or allow, got "maybe"/);
   const bad = parseFreehandChildArgs(["--freehand", "freehand", "--bogus"]);
   assert.equal(bad.ok, false);
   if (!bad.ok) {
@@ -502,4 +541,90 @@ test("a call with the driver closed times out naming the cause and the action", 
     /driver did not answer notify_owner.*Action:/s,
   );
   assert.equal(f.store.list(f.mailbox, ["ownerMessage"]).length, 0);
+});
+
+const HOOK = {
+  nodePath: "/usr/bin/node",
+  nodeArgs: ["--no-warnings"],
+  mainPath: "/pelegate/main.ts",
+  tmpdirs: ["/tmp"],
+};
+
+test("with the policy on, FreeHand's config gets the hook and the owner's own hooks stay", async (t) => {
+  const f = await fixture(t);
+  writeFileSync(
+    join(f.template, "config.json"),
+    '{"provider":"openai-chat","hooks":{"pre_bash":"/owner/check.sh","post_turn":["/owner/n.sh"]}}',
+  );
+  const child = f.open({ policy: { network: "deny", writes: "confine" }, policyHook: HOOK });
+  assert.equal((await child.started)?.status, "ready");
+  const home = f.launches[0]!.spawn.env.FREEHAND_HOME!;
+  const config = JSON.parse(readFileSync(join(home, "config.json"), "utf8"));
+  assert.equal(config.provider, "openai-chat");
+  assert.deepEqual(config.hooks.post_turn, ["/owner/n.sh"]);
+  assert.equal(config.hooks.pre_bash.length, 2);
+  assert.equal(config.hooks.pre_bash[1], "/owner/check.sh");
+  const ours: string = config.hooks.pre_bash[0].command;
+  assert.match(
+    ours,
+    /^'\/usr\/bin\/node' '--no-warnings' '\/pelegate\/main\.ts' 'freehand-policy' '--cwd' '\/work'/,
+  );
+  assert.match(ours, /'--allow' '\/tmp'/);
+  assert.match(ours, /'--network' 'deny' '--writes' 'confine'/);
+  assert.ok(ours.includes(join(home, "policy-refusals.jsonl")));
+});
+
+test("with the policy off no hook is installed and the config is copied as it is", async (t) => {
+  const f = await fixture(t);
+  const child = f.open();
+  await child.started;
+  const home = f.launches[0]!.spawn.env.FREEHAND_HOME!;
+  assert.equal(readFileSync(join(home, "config.json"), "utf8"), '{"provider":"openai-chat"}');
+});
+
+test("the owner's result carries a note about the commands the policy refused", async (t) => {
+  const f = await fixture(t);
+  const child = f.open({ policy: { network: "deny", writes: "confine" }, policyHook: HOOK });
+  await child.started;
+  const home = f.launches[0]!.spawn.env.FREEHAND_HOME!;
+  // what the hook process writes while FreeHand runs
+  writeFileSync(
+    join(home, "policy-refusals.jsonl"),
+    `${JSON.stringify({ at: "t", rule: "writes", reason: "r", command: "echo x > /etc/pelegate-test" })}\n`,
+  );
+  await f.launches[0]!.finish({ result: done("could not write") }, [done("could not write")]);
+  await f.w.clock.advanceAsync(300);
+  await child.runtime.whenIdle();
+  const result = f.store.list(f.mailbox, ["result"])[0]!.record;
+  const text = result.kind === "result" ? (result.text ?? "") : "";
+  assert.match(text, /^could not write\n\n\[pelegate policy: 1 command was refused/);
+  assert.match(text, /\[writes\] echo x > \/etc\/pelegate-test/);
+});
+
+test("a run without refusals leaves the result text alone", async (t) => {
+  const f = await fixture(t);
+  const child = f.open({ policy: { network: "deny", writes: "confine" }, policyHook: HOOK });
+  await child.started;
+  await f.launches[0]!.finish({ result: done("pong") }, [done("pong")]);
+  await f.w.clock.advanceAsync(300);
+  await child.runtime.whenIdle();
+  const result = f.store.list(f.mailbox, ["result"])[0]!.record;
+  assert.equal(result.kind === "result" && result.text, "pong");
+});
+
+test("a policy that is on but has no hook program refuses to start, naming the action", async (t) => {
+  const f = await fixture(t);
+  assert.throws(
+    () => f.open({ policy: { network: "deny", writes: "confine" } }),
+    /command policy is on.*Action:.*freehandPolicy: off/s,
+  );
+});
+
+test("a template config that is not JSON cannot take the hook and says what to do", async (t) => {
+  const f = await fixture(t);
+  writeFileSync(join(f.template, "config.json"), "{ not json");
+  assert.throws(
+    () => f.open({ policy: { network: "deny", writes: "confine" }, policyHook: HOOK }),
+    /cannot be read as JSON.*Action: fix the file/s,
+  );
 });

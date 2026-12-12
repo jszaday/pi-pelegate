@@ -17,7 +17,15 @@ import {
   type CallHandler,
 } from "../adapters/freehand-calls.ts";
 import { FreehandChildSession, type FreehandActivity } from "../adapters/freehand-child-session.ts";
-import { freehandEnv, prepareFreehandHome } from "../adapters/freehand-home.ts";
+import { FREEHAND_HOME_DIR, freehandEnv, prepareFreehandHome } from "../adapters/freehand-home.ts";
+import {
+  createRefusalReader,
+  DEFAULT_POLICY,
+  policyHookCommand,
+  policyIsOff,
+  POLICY_LOG_FILE,
+  type FreehandPolicySwitches,
+} from "../adapters/freehand-policy-hook.ts";
 import type { FreehandLauncher } from "../adapters/freehand-process.ts";
 import { programStatusSequence } from "../adapters/freehand-status.ts";
 import { KINDS } from "../kinds/registry.ts";
@@ -41,6 +49,8 @@ export interface FreehandChildArgs {
   extraArgs: string[];
   /** The definition's body. */
   instructions?: string;
+  /** The command policy the definition asks for (the default when the argv says nothing). */
+  policy: FreehandPolicySwitches;
 }
 
 export type FreehandArgsResult =
@@ -53,6 +63,7 @@ export function parseFreehandChildArgs(argv: readonly string[]): FreehandArgsRes
   let sessionId: string | undefined;
   let model: string | undefined;
   let instructions: string | undefined;
+  const policy: FreehandPolicySwitches = { ...DEFAULT_POLICY };
   const problems: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i]!;
@@ -61,7 +72,9 @@ export function parseFreehandChildArgs(argv: readonly string[]): FreehandArgsRes
       flag === "--freehand" ||
       flag === "--session-id" ||
       flag === "--model" ||
-      flag === "--append-system-prompt"
+      flag === "--append-system-prompt" ||
+      flag === "--policy-network" ||
+      flag === "--policy-writes"
     ) {
       if (value === undefined) {
         problems.push(`${flag} needs a value`);
@@ -71,7 +84,14 @@ export function parseFreehandChildArgs(argv: readonly string[]): FreehandArgsRes
       if (flag === "--freehand") freehand = value;
       else if (flag === "--session-id") sessionId = value;
       else if (flag === "--model") model = value;
-      else instructions = value;
+      else if (flag === "--policy-network") {
+        if (value === "deny" || value === "allow") policy.network = value;
+        else problems.push(`--policy-network must be deny or allow, got ${JSON.stringify(value)}`);
+      } else if (flag === "--policy-writes") {
+        if (value === "confine" || value === "allow") policy.writes = value;
+        else
+          problems.push(`--policy-writes must be confine or allow, got ${JSON.stringify(value)}`);
+      } else instructions = value;
     } else problems.push(`unknown argument ${JSON.stringify(flag)}`);
   }
   if (freehand === undefined || !freehand.startsWith("/"))
@@ -88,6 +108,7 @@ export function parseFreehandChildArgs(argv: readonly string[]): FreehandArgsRes
       freehand: freehand!,
       sessionId: sessionId!,
       extraArgs: model === undefined ? [] : ["--model", model],
+      policy,
       ...(instructions !== undefined ? { instructions } : {}),
     },
   };
@@ -106,6 +127,16 @@ export interface FreehandChildDeps {
   hc: Pick<HcBackend, "get">;
   args: FreehandChildArgs;
   terminalId?: string;
+  /**
+   * How FreeHand starts the `pre_bash` policy hook (this program's own CLI) and the temp dirs it may
+   * write to. Required unless the definition turned the policy off.
+   */
+  policyHook?: {
+    nodePath: string;
+    nodeArgs: readonly string[];
+    mainPath: string;
+    tmpdirs: readonly string[];
+  };
   /** Replaces the process spawner (tests); the real one otherwise. */
   launcher: FreehandLauncher;
   /** Writes the program-status report to the terminal (stdout when it is one); absent in tests that do not care. */
@@ -169,7 +200,27 @@ export function openFreehandChild(deps: FreehandChildDeps): FreehandChild {
     },
   });
   // The owner's FreeHand home, when it passed one through, supplies config.json (provider, model).
-  const home = prepareFreehandHome(identity.child.mailbox, deps.env.FREEHAND_HOME);
+  let hookCommand: string | undefined;
+  const policyLog = join(identity.child.mailbox, FREEHAND_HOME_DIR, POLICY_LOG_FILE);
+  if (!policyIsOff(deps.args.policy)) {
+    const hook = deps.policyHook;
+    if (hook === undefined)
+      throw new Error(
+        "the command policy is on for this FreeHand child but the driver was not given the hook's program path. Action: report this as a pelegate bug; as a workaround set freehandPolicy: off in the agent definition.",
+      );
+    const real = deps.realCwd();
+    hookCommand = policyHookCommand({
+      nodePath: hook.nodePath,
+      nodeArgs: hook.nodeArgs,
+      mainPath: hook.mainPath,
+      cwd: deps.cwd,
+      allow: [deps.cwd, ...(real !== undefined ? [real] : []), ...hook.tmpdirs],
+      ...(deps.env.HOME !== undefined ? { home: deps.env.HOME } : {}),
+      log: policyLog,
+      policy: deps.args.policy,
+    });
+  }
+  const home = prepareFreehandHome(identity.child.mailbox, deps.env.FREEHAND_HOME, hookCommand);
   if (!home.configCopied)
     logger.warn(
       "freehand-child: no config.json was found in the owner's FREEHAND_HOME, so FreeHand starts with its defaults (a hosted provider that needs credentials). Action: set FREEHAND_HOME in the owner's environment to a directory holding config.json and make sure launch.envPassthrough lets it through, or configure the default provider.",
@@ -189,6 +240,7 @@ export function openFreehandChild(deps: FreehandChildDeps): FreehandChild {
     logger,
     onActivity: report,
     ...(deps.cliCommand !== undefined ? { cliCommand: deps.cliCommand } : {}),
+    ...(hookCommand !== undefined ? { policyNote: createRefusalReader(policyLog) } : {}),
   });
   const rt = new ChildRuntime({
     clock,

@@ -39,6 +39,7 @@ const KNOWN_FIELDS = new Set<string>([
   "description",
   "model",
   "harness",
+  "freehandPolicy",
   "thinking",
   "systemPromptMode",
   "bodyMode",
@@ -53,6 +54,25 @@ export const DELEGATION_TOOL = "delegate_agent";
 /** Frontmatter keys no pelegate version reads; they are kept but reported once per file. */
 export function unknownFrontmatterFields(frontmatter: DefinitionFrontmatter): string[] {
   return Object.keys(frontmatter).filter((field) => !KNOWN_FIELDS.has(field));
+}
+
+const FREEHAND_POLICY_FORM =
+  "must be default, off, or a mapping with network: deny|allow and writes: confine|allow";
+
+function validateFreehandPolicy(value: unknown, invalid: Invalid): void {
+  if (typeof value === "string") {
+    if (value !== "default" && value !== "off") invalid("freehandPolicy", FREEHAND_POLICY_FORM);
+    return;
+  }
+  if (!isPlainObject(value)) return invalid("freehandPolicy", FREEHAND_POLICY_FORM);
+  for (const [key, setting] of Object.entries(value)) {
+    const allowed =
+      key === "network" ? ["deny", "allow"] : key === "writes" ? ["confine", "allow"] : undefined;
+    if (allowed === undefined)
+      invalid("freehandPolicy", `unknown key ${JSON.stringify(key)}; ${FREEHAND_POLICY_FORM}`);
+    else if (!allowed.includes(setting as string))
+      invalid("freehandPolicy", `${key} must be one of ${allowed.join(", ")}`);
+  }
 }
 
 function isPlainObject(value: unknown): value is { [key: string]: unknown } {
@@ -141,6 +161,8 @@ export function validateFrontmatter(
     !(VALID_HARNESSES as readonly unknown[]).includes(frontmatter.harness)
   )
     invalid("harness", `must be one of ${VALID_HARNESSES.join(", ")}`);
+  if (frontmatter.freehandPolicy !== undefined)
+    validateFreehandPolicy(frontmatter.freehandPolicy, invalid);
   if (frontmatter.description !== undefined && typeof frontmatter.description !== "string")
     invalid("description", "must be a string");
   if (

@@ -10,9 +10,9 @@
 
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { createInterface } from "node:readline";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join, resolve as resolvePath } from "node:path";
 import { createHcClient } from "../backend/hc-client.ts";
@@ -24,6 +24,11 @@ import {
   callDriver,
   openFreehandCalls,
 } from "../adapters/freehand-calls.ts";
+import {
+  appendRefusalLine,
+  FREEHAND_POLICY_COMMAND,
+  runPolicyHook,
+} from "../adapters/freehand-policy-hook.ts";
 import { resolveHcEndpoint } from "../backend/hc-endpoint.ts";
 import { hasChildContract, readProcessEnv, resolveDataRoot } from "../adapters/env-reader.ts";
 import { openOwnerWakeQueue, ownerWakeKey } from "../adapters/claude-owner-notifier.ts";
@@ -111,6 +116,8 @@ async function main(): Promise<number> {
   if (argv[0] === "freehand-child") return runFreehandChild(argv.slice(1));
   // `child notify|ask|attach`: the owner tools from a FreeHand child's shell (docs/cli.md); internal too.
   if (argv[0] === CHILD_CALL_COMMAND) return runFreehandCall(argv.slice(1));
+  // FreeHand's `pre_bash` hook for the command policy (docs/cli.md); also internal.
+  if (argv[0] === FREEHAND_POLICY_COMMAND) return runFreehandPolicy(argv.slice(1));
   return run(argv);
 }
 
@@ -386,6 +393,40 @@ async function runFreehandCall(argv: string[]): Promise<number> {
   });
 }
 
+const realpathOrSelf = (path: string): string => {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+};
+
+/**
+ * FreeHand's `pre_bash` hook: reads FreeHand's JSON event on stdin and exits non-zero, with the
+ * reason on stderr, to refuse the command. Anything unexpected refuses; see adapters/freehand-policy-hook.ts.
+ */
+async function runFreehandPolicy(argv: string[]): Promise<number> {
+  let stdin = "";
+  try {
+    stdin = readFileSync(0, "utf8");
+  } catch {
+    // an unreadable stdin reaches the hook as an empty event, which it refuses
+  }
+  const env = readProcessEnv();
+  const result = runPolicyHook({
+    stdin,
+    argv,
+    env,
+    tmpdirs: [
+      ...new Set([tmpdir(), realpathOrSelf(tmpdir()), ...(env.TMPDIR ? [env.TMPDIR] : [])]),
+    ],
+    now: () => new Date().toISOString(),
+    appendLog: appendRefusalLine,
+  });
+  if (result.stderr !== "") console.error(result.stderr);
+  return result.code;
+}
+
 /**
  * The driver of a delegated FreeHand child: runs in the child's hc terminal, hosts the child runtime
  * and starts `freehand -p --json` per turn. Returns only when its runtime failed to start; a normal
@@ -438,6 +479,14 @@ async function runFreehandChild(argv: string[]): Promise<number> {
       args: args.value,
       ...(endpoint.callerTerminalId !== undefined ? { terminalId: endpoint.callerTerminalId } : {}),
       launcher: spawnFreehand,
+      policyHook: {
+        nodePath: process.execPath,
+        nodeArgs: [...process.execArgv, "--no-warnings"], // a warning on stderr would be returned to the model as the refusal
+        mainPath: fileURLToPath(import.meta.url),
+        tmpdirs: [
+          ...new Set([tmpdir(), realpathOrSelf(tmpdir()), ...(env.TMPDIR ? [env.TMPDIR] : [])]),
+        ],
+      },
       // hc reads the status report from the terminal's output; a pipe has no use for it.
       ...(process.stdout.isTTY
         ? { writeStatus: (text: string) => void process.stdout.write(text) }

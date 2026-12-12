@@ -80,6 +80,8 @@ export interface FreehandChildSessionOptions {
   logger: Logger;
   /** Called on every transition between a run starting and the session going idle. */
   onActivity?(activity: FreehandActivity): void;
+  /** A note on policy refusals since the last settle, added to the owner's result; undefined when there are none. */
+  policyNote?(): string | undefined;
 }
 
 interface Queued {
@@ -214,6 +216,23 @@ export class FreehandChildSession implements ChildSession {
     void run.done.then((outcome) => this.#onExit(active, outcome));
   }
 
+  /** The owner's only view of what the command policy refused is the result, so the note goes there. */
+  #withPolicyNote(info: SettledInfo): SettledInfo {
+    if (info.aborted) return info; // the notes wait for the run that settles the assignment
+    let note: string | undefined;
+    try {
+      note = this.#o.policyNote?.();
+    } catch (error) {
+      this.#o.logger.warn("freehand-child-session: could not read the policy refusal log", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    if (note === undefined) return info;
+    if (info.finalText !== undefined) return { ...info, finalText: `${info.finalText}\n\n${note}` };
+    if (info.error !== undefined) return { ...info, error: `${info.error} ${note}` };
+    return { ...info, finalText: note };
+  }
+
   #onEvent(event: FreehandEvent): void {
     if (event.type === "session") {
       this.#freehandSession = event.id;
@@ -238,7 +257,7 @@ export class FreehandChildSession implements ChildSession {
     if (this.#active !== active) return;
     this.#active = undefined;
     if (this.#disposed) return;
-    const info = settledFromOutcome(outcome);
+    const outcomeInfo = settledFromOutcome(outcome);
     this.#o.logger.info("freehand-child-session: run ended", {
       code: outcome.code,
       signal: outcome.signal,
@@ -249,7 +268,11 @@ export class FreehandChildSession implements ChildSession {
       this.#o.logger.warn("freehand-child-session: stdout lines were not JSON events", {
         lines: outcome.malformedLines,
       });
-    if (info.aborted === false && info.error === undefined && this.#queue.length > 0) {
+    if (
+      outcomeInfo.aborted === false &&
+      outcomeInfo.error === undefined &&
+      this.#queue.length > 0
+    ) {
       // A steer or reply arrived mid-run: it is part of the same assignment, so run it now and
       // settle after it, never between.
       try {
@@ -261,6 +284,7 @@ export class FreehandChildSession implements ChildSession {
         });
       }
     }
+    const info = this.#withPolicyNote(outcomeInfo);
     this.#o.onActivity?.("idle");
     for (const listener of this.#listeners) {
       try {

@@ -9,6 +9,12 @@ export interface DefinitionFrontmatter {
   model?: string;
   /** Which program runs the child: pi (default), Claude Code or FreeHand. */
   harness?: "pi" | "claude" | "freehand";
+  /**
+   * Harness freehand: the command policy of the child's `pre_bash` hook. `off` allows everything;
+   * the default refuses writes outside the working directory and network tools; a mapping switches
+   * each rule (`network: allow`, `writes: allow`).
+   */
+  freehandPolicy?: "default" | "off" | { network?: "deny" | "allow"; writes?: "confine" | "allow" };
   thinking?: string | false;
   tools?: string[];
   excludeTools?: string[];

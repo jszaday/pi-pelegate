@@ -4,7 +4,14 @@
 // copied from the owner's FreeHand home (the provider, model and hooks the owner set up); sessions and
 // credentials files are not.
 
-import { chmodSync, copyFileSync, existsSync, mkdirSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import type { Env } from "../ports/runtime.ts";
 import { CALLS_DIR_ENV, CALLS_RUN_ENV } from "./freehand-calls.ts";
@@ -21,10 +28,38 @@ export interface FreehandHome {
   configCopied: boolean;
 }
 
-/** Creates `<mailbox>/freehand-home` (0700) and copies `<templateHome>/config.json` into it when present. */
+const POLICY_HOOK_TIMEOUT_S = 10; // pelegate-protocol: FreeHand's pre_bash hook timeout (default 15, at most 120); the policy hook is a node start
+
+/**
+ * Adds `command` to the `hooks.pre_bash` list of a FreeHand config, keeping the owner's own entries
+ * (a string, an object or a list, as FreeHand reads them) and every other key. Ours runs first, so a
+ * refused command never reaches the owner's hooks.
+ */
+export function withPreBashHook(
+  config: Record<string, unknown>,
+  command: string,
+): Record<string, unknown> {
+  const hooks =
+    config.hooks !== null && typeof config.hooks === "object" && !Array.isArray(config.hooks)
+      ? (config.hooks as Record<string, unknown>)
+      : {};
+  const existing = hooks.pre_bash;
+  const list = Array.isArray(existing) ? existing : existing === undefined ? [] : [existing];
+  return {
+    ...config,
+    hooks: { ...hooks, pre_bash: [{ command, timeout_s: POLICY_HOOK_TIMEOUT_S }, ...list] },
+  };
+}
+
+/**
+ * Creates `<mailbox>/freehand-home` (0700) and copies `<templateHome>/config.json` into it when present.
+ * With `preBashHook` the config is rewritten to include that hook (created when there is no template);
+ * a template that is not a JSON object then throws, because the policy could not be installed.
+ */
 export function prepareFreehandHome(
   mailbox: string,
   templateHome: string | undefined,
+  preBashHook?: string,
 ): FreehandHome {
   const dir = join(mailbox, FREEHAND_HOME_DIR);
   mkdirSync(dir, { recursive: true, mode: PRIVATE_DIR_MODE });
@@ -32,12 +67,42 @@ export function prepareFreehandHome(
   if (templateHome !== undefined && templateHome !== "") {
     const source = join(templateHome, "config.json");
     if (existsSync(source)) {
-      copyFileSync(source, join(dir, "config.json"));
+      if (preBashHook === undefined) copyFileSync(source, join(dir, "config.json"));
+      else
+        writeConfig(join(dir, "config.json"), withPreBashHook(readTemplate(source), preBashHook));
       chmodSync(join(dir, "config.json"), PRIVATE_FILE_MODE);
       configCopied = true;
     }
   }
+  if (!configCopied && preBashHook !== undefined) {
+    writeConfig(join(dir, "config.json"), withPreBashHook({}, preBashHook));
+    chmodSync(join(dir, "config.json"), PRIVATE_FILE_MODE);
+  }
   return { dir, configCopied };
+}
+
+const JSON_INDENT = 2; // pelegate-protocol: indentation of the config.json the driver writes
+
+function writeConfig(path: string, config: Record<string, unknown>): void {
+  writeFileSync(path, `${JSON.stringify(config, null, JSON_INDENT)}\n`, {
+    mode: PRIVATE_FILE_MODE,
+  });
+}
+
+function readTemplate(source: string): Record<string, unknown> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(source, "utf8"));
+  } catch (error) {
+    throw new Error(
+      `the FreeHand config ${source} cannot be read as JSON (${error instanceof Error ? error.message : String(error)}), so the command policy hook cannot be added to it. Action: fix the file, or set freehandPolicy: off in the agent definition to run without the policy.`,
+    );
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed))
+    throw new Error(
+      `the FreeHand config ${source} is not a JSON object, so the command policy hook cannot be added to it. Action: make it an object, or set freehandPolicy: off in the agent definition to run without the policy.`,
+    );
+  return parsed as Record<string, unknown>;
 }
 
 /** Variables that tie a process to pelegate or to the hc terminal; FreeHand's shell commands do not get them. */
