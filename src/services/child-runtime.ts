@@ -70,6 +70,7 @@ import {
   boundText,
   CONTEXT_RETIREMENT_INSTRUCTION,
   CONTEXT_RETIREMENT_REMINDER,
+  cutToBytes,
   displayIdentity,
   injectedText,
   type OwnerToChildRecord,
@@ -1195,6 +1196,13 @@ export class ChildRuntime implements ChildRuntimeService {
     const requestId = state.completedRequestId;
     if (!requestId || state.pendingAskId || info.aborted) return;
     try {
+      // The prefix is added after the cut, so reserve it: the record must fit the payload limit and
+      // the owner's injection cap, as a result's text does.
+      const maxBytes =
+        Math.min(
+          this.#settings.mailbox.resultInjectMaxBytes,
+          this.#settings.mailbox.payloadLimitBytes,
+        ) - new TextEncoder().encode(LATE_TURN_PREFIX).length;
       const draft = await buildResult({
         info,
         label: state.label,
@@ -1203,21 +1211,18 @@ export class ChildRuntime implements ChildRuntimeService {
         logger: this.#deps.logger,
         settings: this.#settings,
         handoff: [],
-        // The prefix is added after the cut, so reserve it: the record must fit the payload limit and
-        // the owner's injection cap, as a result's text does.
-        maxBytes:
-          Math.min(
-            this.#settings.mailbox.resultInjectMaxBytes,
-            this.#settings.mailbox.payloadLimitBytes,
-          ) - new TextEncoder().encode(LATE_TURN_PREFIX).length,
+        maxBytes,
       });
-      const body =
+      const full =
         draft.outcome === "completed"
           ? draft.text
           : draft.error?.code === "execution_error"
             ? draft.error.message
             : undefined;
-      if (!body) return;
+      if (!full) return;
+      // The completed text is already cut (with its evidence notice); an error is only bounded by
+      // mailbox.errorTextMaxBytes, so one final cut covers both.
+      const body = cutToBytes(full, maxBytes).text;
       const record: OwnerMessageRecord = {
         ...this.#envelope(this.#deps.ids.uuid()),
         kind: "ownerMessage",

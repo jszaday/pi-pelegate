@@ -2201,3 +2201,22 @@ test("settle: a late turn fits the payload limit when it equals the inline cap",
   await fx.settle({ aborted: false, finalText: "y".repeat(1024) });
   assert.equal(fx.owner().length, 1, "written, not refused as too large");
 });
+
+test("settle: a late turn's error is cut to the same cap as its text", async (t) => {
+  const fx = await fixture(t, {
+    settings: settingsWith({
+      mailbox: {
+        errorTextMaxBytes: 8192,
+        resultInjectMaxBytes: 1024,
+        resultInlineMaxBytes: 1024,
+        payloadLimitBytes: 1024,
+      },
+    }),
+  });
+  ready(fx.startup);
+  await fx.settle({ aborted: false, finalText: "first" });
+  await fx.settle({ aborted: false, error: "e".repeat(6000) });
+  const [late] = fx.owner();
+  assert.ok(late, "the late error is reported");
+  assert.ok(new TextEncoder().encode(late.text).length <= 1024);
+});
