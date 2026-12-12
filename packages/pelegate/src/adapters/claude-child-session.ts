@@ -159,6 +159,7 @@ export class ClaudeChildSession implements ChildSession {
    * terminal is not allowed (FM-10), so the owner's continuation text is not delivered.
    */
   abort(): void {
+    if (this.#idle) return; // the port contract: a no-op when idle, which also dedupes a repeat
     this.#idle = true;
     this.#interrupted = true;
     const info: SettledInfo = { aborted: true };

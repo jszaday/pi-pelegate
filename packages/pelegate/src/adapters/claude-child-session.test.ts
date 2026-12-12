@@ -140,6 +140,18 @@ test("abort reports one aborted settle and idles the session", (t) => {
   assert.equal(session.isIdle(), true);
 });
 
+test("abort on an idle session is a no-op, and a repeated abort settles once", (t) => {
+  const { session } = make(t);
+  const seen: SettledInfo[] = [];
+  session.onSettled((info) => seen.push(info));
+  session.abort();
+  assert.deepEqual(seen, []);
+  session.sendUserMessage("work", "prompt");
+  session.abort();
+  session.abort();
+  assert.deepEqual(seen, [{ aborted: true }]);
+});
+
 test("abort survives a throwing listener and still reaches the others", (t) => {
   const { session, logger } = make(t);
   const seen: SettledInfo[] = [];
@@ -147,6 +159,7 @@ test("abort survives a throwing listener and still reaches the others", (t) => {
     throw new Error("boom");
   });
   session.onSettled((info) => seen.push(info));
+  session.sendUserMessage("work", "prompt");
   session.abort();
   assert.deepEqual(seen, [{ aborted: true }]);
   assert.equal(logger.at("error").length, 1);
@@ -154,14 +167,15 @@ test("abort survives a throwing listener and still reaches the others", (t) => {
 
 test("after abort a prompt cannot be delivered, with cause and action; a steer still queues", (t) => {
   const { session, queues } = make(t);
+  session.sendUserMessage("work", "prompt");
   session.abort();
   assert.throws(
     () => session.sendUserMessage("continue", "prompt"),
     /nothing can wake it.*Action:/,
   );
-  assert.equal(queues.injections.list().length, 0);
-  session.sendUserMessage("steer", "steer");
   assert.equal(queues.injections.list().length, 1);
+  session.sendUserMessage("steer", "steer");
+  assert.equal(queues.injections.list().length, 2);
 });
 
 test("a real settle after abort lets prompts queue again", (t) => {
