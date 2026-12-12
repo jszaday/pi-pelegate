@@ -4,7 +4,11 @@ import { FakeClock } from "../../test/support/fake-clock.ts";
 import { CapturingLogger } from "../../test/support/service-harness.ts";
 import type { SettledInfo } from "../ports/runtime.ts";
 import type { FreehandEvent, FreehandRunOutcome } from "./freehand-events.ts";
-import { FREEHAND_CHILD_PREAMBLE, FreehandChildSession } from "./freehand-child-session.ts";
+import {
+  FREEHAND_CHILD_PREAMBLE,
+  FreehandChildSession,
+  freehandCallsPreamble,
+} from "./freehand-child-session.ts";
 import type { FreehandLauncher, FreehandRun, FreehandSpawn } from "./freehand-process.ts";
 
 /** A scripted FreeHand: each launch is recorded and finishes when the test says so. */
@@ -47,7 +51,7 @@ function fake() {
   return { launches, launcher };
 }
 
-function make(options: { instructions?: string } = {}) {
+function make(options: { instructions?: string; cliCommand?: string } = {}) {
   const f = fake();
   const logger = new CapturingLogger();
   const activity: string[] = [];
@@ -59,6 +63,7 @@ function make(options: { instructions?: string } = {}) {
     env: { FREEHAND_HOME: "/h" },
     extraArgs: ["--model", "qwen3-8b"],
     ...(options.instructions !== undefined ? { instructions: options.instructions } : {}),
+    ...(options.cliCommand !== undefined ? { cliCommand: options.cliCommand } : {}),
     clock: new FakeClock(0),
     logger,
     onActivity: (a) => activity.push(a),
@@ -213,4 +218,23 @@ test("dispose interrupts a running turn and stops reporting settles", async () =
   await m.launches[0]!.finish({ code: 130 });
   assert.deepEqual(m.settled, []);
   assert.throws(() => m.session.sendUserMessage("y", "prompt"), /shutting down/);
+});
+
+test("with a call command the first prompt teaches notify, ask (end the turn) and attach; without one it does not", () => {
+  const withCli = make({ cliCommand: "node main.ts child" });
+  withCli.session.sendUserMessage("do it", "prompt");
+  const prompt = withCli.launches[0]!.spawn.stdin;
+  assert.equal(
+    prompt,
+    `${FREEHAND_CHILD_PREAMBLE}\n\n${freehandCallsPreamble("node main.ts child")}\n\ndo it`,
+  );
+  assert.match(prompt, /node main\.ts child notify "<message>"/);
+  assert.match(
+    prompt,
+    /node main\.ts child ask "<question>".*make no further tool call and end your turn/,
+  );
+  assert.match(prompt, /node main\.ts child attach result:<label>#<n>/);
+  const without = make();
+  without.session.sendUserMessage("do it", "prompt");
+  assert.doesNotMatch(without.launches[0]!.spawn.stdin, /child ask/);
 });

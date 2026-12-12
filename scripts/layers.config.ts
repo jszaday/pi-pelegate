@@ -62,6 +62,8 @@ export const LAYER_PATHS: Record<string, string[]> = {
   ],
   // The FreeHand child's process runner and ChildSession (experimental); before `adapters` for the same reason.
   "freehand-adapters": [
+    "pelegate/adapters/freehand-calls.ts",
+    "pelegate/adapters/freehand-calls.test.ts",
     "pelegate/adapters/freehand-child-session.ts",
     "pelegate/adapters/freehand-child-session.test.ts",
     "pelegate/adapters/freehand-events.ts",
@@ -235,9 +237,9 @@ export const LAYER_RULES: Record<string, LayerRule> = {
     env: false,
     otherPackages: false,
   },
-  // The FreeHand driver's file queues are none: it runs processes and reports status. Node, no pi, no env.
+  // The FreeHand driver runs processes, reports status and serves the shell's call queue (a FileQueue from the Claude adapters). Node, no pi, no env.
   "freehand-adapters": {
-    imports: ["ports", "settings", "kinds"],
+    imports: ["ports", "settings", "kinds", "claude-adapters"],
     node: true,
     pi: "none",
     typebox: "none",
@@ -301,6 +303,7 @@ export const LAYER_RULES: Record<string, LayerRule> = {
       "adapters",
       "cli",
       "cli-child-root",
+      "cli-mcp-tools",
     ],
     node: true,
     pi: "none",

@@ -3,11 +3,19 @@
 // child's terminal is this driver: it hosts the same `ChildRuntime` as a pi child, over a
 // `FreehandChildSession` that runs `freehand -p --json` once per turn. main.ts, the only file that
 // reads `process.env`, builds the real dependencies and calls in here for the internal
-// `freehand-child` command. It takes no tools: FreeHand has one `bash` tool and no way to add native
-// ones, so a FreeHand child cannot call notify_owner or await_owner (see docs/cli.md).
+// `freehand-child` command. FreeHand has one `bash` tool and no way to add native ones, so the child
+// tools (notify_owner, await_owner, attach_handoff) reach the model through `pelegate child ...` in its
+// shell: this driver serves those calls from a file queue and runs the real tools in-process
+// (freehand-calls.ts, docs/cli.md).
 
 import { join } from "node:path";
 import { parseChildIdentity } from "../adapters/env-reader.ts";
+import {
+  CALL_TOOLS,
+  CallServer,
+  prepareFreehandCalls,
+  type CallHandler,
+} from "../adapters/freehand-calls.ts";
 import { FreehandChildSession, type FreehandActivity } from "../adapters/freehand-child-session.ts";
 import { freehandEnv, prepareFreehandHome } from "../adapters/freehand-home.ts";
 import type { FreehandLauncher } from "../adapters/freehand-process.ts";
@@ -22,6 +30,7 @@ import { FileEvidenceStore } from "../store/evidence.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
 import { resolveResultRef } from "../store/result-refs.ts";
 import type { Emitter } from "./child-main.ts";
+import { mcpTools } from "./mcp-tools.ts";
 
 export interface FreehandChildArgs {
   /** Absolute path of the `freehand` executable, resolved by the owner. */
@@ -103,6 +112,8 @@ export interface FreehandChildDeps {
   writeStatus?(text: string): void;
   /** The canonical real path of the working directory, echoed to the owner. */
   realCwd(): string | undefined;
+  /** The shell command that runs `pelegate child ...`, quoted for a shell; named in the child's preamble. */
+  cliCommand?: string;
 }
 
 export interface FreehandChild {
@@ -163,6 +174,7 @@ export function openFreehandChild(deps: FreehandChildDeps): FreehandChild {
     logger.warn(
       "freehand-child: no config.json was found in the owner's FREEHAND_HOME, so FreeHand starts with its defaults (a hosted provider that needs credentials). Action: set FREEHAND_HOME in the owner's environment to a directory holding config.json and make sure launch.envPassthrough lets it through, or configure the default provider.",
     );
+  const calls = prepareFreehandCalls(identity.child.mailbox, (m) => logger.warn(m));
   const report = (activity: FreehandActivity) =>
     deps.writeStatus?.(programStatusSequence(activity));
   const session = new FreehandChildSession({
@@ -170,12 +182,13 @@ export function openFreehandChild(deps: FreehandChildDeps): FreehandChild {
     launcher: deps.launcher,
     command: deps.args.freehand,
     cwd: deps.cwd,
-    env: freehandEnv(deps.env, home.dir),
+    env: freehandEnv(deps.env, home.dir, { dir: calls.dir, runId: identity.child.runId }),
     extraArgs: deps.args.extraArgs,
     ...(deps.args.instructions !== undefined ? { instructions: deps.args.instructions } : {}),
     clock,
     logger,
     onActivity: report,
+    ...(deps.cliCommand !== undefined ? { cliCommand: deps.cliCommand } : {}),
   });
   const rt = new ChildRuntime({
     clock,
@@ -190,9 +203,29 @@ export function openFreehandChild(deps: FreehandChildDeps): FreehandChild {
     hc: deps.hc,
     session,
     realCwd: deps.realCwd,
-    ownTools: () => [],
+    ownTools: () => [...CALL_TOOLS],
   });
   runtime = rt;
+  // The same ToolDefs the Claude child's MCP server serves, executed here for the shell's calls.
+  const handlers: CallHandler[] = mcpTools({
+    settings: deps.settings,
+    currentSettings: effective,
+    identity,
+    clock,
+    insideHc: identity.terminalId !== undefined,
+    log: (m) => logger.warn(m),
+    child: rt,
+  })
+    .filter((tool) => (CALL_TOOLS as readonly string[]).includes(tool.name))
+    .map((tool) => ({ name: tool.name, call: (args) => tool.call(args) }));
+  const callServer = new CallServer({
+    queues: calls,
+    runId: identity.child.runId,
+    handlers,
+    clock,
+    logger,
+  });
+  callServer.open(); // before start(): the first request may run a command at once
   const abort = new AbortController();
   let closed: Promise<void> | undefined;
   const started = rt
@@ -218,6 +251,7 @@ export function openFreehandChild(deps: FreehandChildDeps): FreehandChild {
     close() {
       closed ??= (async () => {
         abort.abort();
+        callServer.close();
         await started;
         await rt.stop();
         session.dispose();

@@ -49,6 +49,16 @@ export const FREEHAND_CHILD_PREAMBLE = [
   "Do the work with your shell. When you are done, reply with your final answer and no tool call: that reply is delivered to your owner as your result.",
 ].join(" "); // pelegate-protocol: wording given to every FreeHand child; tested in freehand-child-session.test.ts
 
+/** The owner-tool commands, told to the model when the driver serves them (`cli` is the shell prefix to run). */
+export function freehandCallsPreamble(cli: string): string {
+  return [
+    "To reach your owner, run these with your shell:",
+    `\`${cli} notify "<message>"\` sends a progress note and you keep working;`,
+    `\`${cli} ask "<question>"\` asks your owner a question: when it succeeds, make no further tool call and end your turn with a one-line reply such as "Waiting for the owner's answer."; the owner's answer arrives as your next message and you then continue;`,
+    `\`${cli} attach result:<label>#<n>\` selects a result for your final handoff.`,
+  ].join(" "); // pelegate-protocol: wording given to every FreeHand child with owner tools; tested in freehand-child-session.test.ts
+}
+
 export type FreehandActivity = "working" | "idle";
 
 export interface FreehandChildSessionOptions {
@@ -64,6 +74,8 @@ export interface FreehandChildSessionOptions {
   extraArgs: readonly string[];
   /** The definition's body, prepended to the first run's prompt. */
   instructions?: string;
+  /** The shell prefix of the owner-tool commands (`<node> <main.ts> child`); absent: the preamble does not mention them. */
+  cliCommand?: string;
   clock: Clock;
   logger: Logger;
   /** Called on every transition between a run starting and the session going idle. */
@@ -155,7 +167,8 @@ export class FreehandChildSession implements ChildSession {
   #promptFor(batch: readonly Queued[]): string {
     const body = batch.map((q) => q.text).join("\n\n");
     if (this.#runs > 0) return body;
-    const head = [FREEHAND_CHILD_PREAMBLE, this.#o.instructions].filter(
+    const calls = this.#o.cliCommand !== undefined ? freehandCallsPreamble(this.#o.cliCommand) : "";
+    const head = [FREEHAND_CHILD_PREAMBLE, calls, this.#o.instructions].filter(
       (part): part is string => part !== undefined && part.trim() !== "",
     );
     return `${head.join("\n\n")}\n\n${body}`;

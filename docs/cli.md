@@ -273,8 +273,22 @@ Launch contract (written by the owner). `node main.ts freehand-child --freehand 
 - Steer and reply: queued while a turn runs and delivered as the next `--resume` run, which starts before the request settles.
 - Interrupt: `abort()` sends one SIGINT to the process the driver spawned (its own process group, so a terminal Ctrl-C reaches only the driver). FreeHand exits 130 and kills its running command; that settles as aborted, so `interrupt_agent`'s text continues the assignment, and a Ctrl-C at the terminal (no interrupt record) ends the request as `interrupted`. `hc`'s own interrupt key (Escape) does not reach FreeHand: it lands in the terminal's input and only the mailbox path interrupts.
 - Status: FreeHand prints no status report, so the driver prints `ESC ] 7501 ; state=working|idle : app=freehand ESC \` when stdout is a terminal. `hc` ingests it without a handshake (observed on hc 0.1.23); the mailbox lifecycle stays primary.
-- Not available: `notify_owner`, `await_owner` and `attach_handoff` (FreeHand cannot take native tools), onward delegation, `resume_agent`, `read_agent_transcript`, context usage. FreeHand has no sandbox or approval step; the child runs commands as the user.
+- Not available: native tools (owner tools reach the shell as commands, see "Owner tools from the shell" below), onward delegation, `resume_agent`, `read_agent_transcript`, context usage. FreeHand has no sandbox or approval step; the child runs commands as the user.
 - Known gap: a driver killed with SIGKILL leaves its FreeHand process running until the turn ends.
+
+### Owner tools from the shell
+
+FreeHand cannot take native tools, so `notify_owner`, `await_owner` and `attach_handoff` are commands the model runs with its `bash` tool. The first prompt names them, with the driver's own absolute `node` and `main.ts` as the prefix:
+
+- `child notify "<message>" [--file <path>]...` is `notify_owner`: a progress note, the child keeps working.
+- `child ask "<question>" [--file <path>]...` is `await_owner`. After it succeeds the model makes no further tool call and ends its turn with a one-line reply. The ask goes to the owner and the run's end does not finish the request (`awaiting-owner`); the owner's `reply_agent` text arrives as the next `--resume` run.
+- `child attach <result:label#n>...` is `attach_handoff`; no refs clears the selection.
+
+The command prints the tool's own text (exit 0), or its error text on stderr (exit 2: a tool error, no driver answer; exit 64: bad arguments). Like `freehand-child` it is internal and not in the command table.
+
+How it works. The shell process cannot host the runtime (one process claims one assignment) and the mailbox is the only transport, so it hands the call to the driver through two file queues in the child's own mailbox (`packages/pelegate/src/adapters/freehand-calls.ts`): the CLI writes `freehand-calls/requests/<seq>-<uuid>.json` and polls `freehand-calls/answers/`; the driver runs the real tool (the same definitions the Claude child's MCP server serves, through `mcpTools`, so the records, validation and errors are the same as for a pi child) and writes the answer. The driver is the only process that touches the assignment.
+
+Safety. FreeHand's environment keeps dropping `PELEGATE_*` and `HC_*`, with two exceptions: `PELEGATE_CALLS_DIR` (the queue directory) and `PELEGATE_CALLS_RUN` (the child's run id). The CLI refuses a queue that is not a real, user-owned, mode-0700 directory. The driver refuses a request with another run id or a tool other than the three, drops one whose caller already gave up (the request carries an expiry), removes a request before running it (at most once), and empties leftovers of an earlier driver at start. With no answer within the wait the CLI withdraws its request and says so with an action. Limits: any process of the same user can write to the queue, as it could already run commands in the child's shell.
 
 ## Claude Code as an owner
 

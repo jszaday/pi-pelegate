@@ -51,3 +51,14 @@ test("FreeHand's environment drops pelegate and hc variables and points at the i
   );
   assert.deepEqual(env, { PATH: "/usr/bin", FREEHAND_HOME: "/child/home" });
 });
+
+test("FreeHand's environment gets back only the call queue directory and the run id when given", () => {
+  const input = { PATH: "/usr/bin", PELEGATE_MAILBOX: "/m", PELEGATE_RUN_ID: "x", HC_SESSION: "s" };
+  assert.deepEqual(freehandEnv(input, "/h", { dir: "/m/freehand-calls", runId: "run-1" }), {
+    PATH: "/usr/bin",
+    FREEHAND_HOME: "/h",
+    PELEGATE_CALLS_DIR: "/m/freehand-calls",
+    PELEGATE_CALLS_RUN: "run-1",
+  });
+  assert.deepEqual(freehandEnv(input, "/h"), { PATH: "/usr/bin", FREEHAND_HOME: "/h" });
+});

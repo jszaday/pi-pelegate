@@ -11,6 +11,7 @@ import {
 } from "../../test/support/service-harness.ts";
 import type { FreehandEvent, FreehandRunOutcome } from "../adapters/freehand-events.ts";
 import type { FreehandLauncher, FreehandSpawn } from "../adapters/freehand-process.ts";
+import { callDriver, openFreehandCalls } from "../adapters/freehand-calls.ts";
 import { programStatusSequence } from "../adapters/freehand-status.ts";
 import { KINDS } from "../kinds/registry.ts";
 import type { Env } from "../ports/runtime.ts";
@@ -167,6 +168,7 @@ async function fixture(t: TestContext) {
       launcher,
       writeStatus: (s) => status.push(s),
       realCwd: () => "/work",
+      cliCommand: "'/usr/bin/node' '/opt/main.ts' child",
     });
     t.after(() => child.close());
     return child;
@@ -224,7 +226,16 @@ test("a request reaches FreeHand and its reply returns as a completed result", a
   const home = run.spawn.env.FREEHAND_HOME!;
   assert.equal(home, join(f.mailbox, "freehand-home"));
   assert.equal(readFileSync(join(home, "config.json"), "utf8"), '{"provider":"openai-chat"}');
-  assert.ok(!Object.keys(run.spawn.env).some((k) => /^(PELEGATE_|HC_)/.test(k)));
+  // ... except the two names that locate the shell's call queue and carry the run id (negative control: nothing else)
+  assert.deepEqual(
+    Object.keys(run.spawn.env)
+      .filter((k) => /^(PELEGATE_|HC_)/.test(k))
+      .sort(),
+    ["PELEGATE_CALLS_DIR", "PELEGATE_CALLS_RUN"],
+  );
+  assert.equal(run.spawn.env.PELEGATE_CALLS_DIR, join(f.mailbox, "freehand-calls"));
+  assert.equal(run.spawn.env.PELEGATE_CALLS_RUN, RUN);
+  assert.match(run.spawn.stdin, /'\/usr\/bin\/node' '\/opt\/main.ts' child ask/);
   assert.equal(run.spawn.env.PATH, "/usr/bin");
   await run.finish({ result: done("pong") }, [
     { type: "session", id: "fh-1", schema: 1 },
@@ -341,4 +352,154 @@ test("SIGINT interrupts the turn without ending the driver; SIGTERM and SIGHUP c
   await new Promise((r) => setImmediate(r));
   assert.equal(closes, 1);
   assert.deepEqual(exits, [0]);
+});
+
+// ---- owner tools from the shell (#93) -------------------------------------------------------------
+
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+
+/** What the CLI does, minus the process: queue one call as the child's shell would and wait for the answer. */
+async function shellCall(
+  f: Fixture,
+  tool: "notify_owner" | "await_owner" | "attach_handoff",
+  args: Record<string, unknown>,
+  runId = RUN,
+) {
+  let out: Awaited<ReturnType<typeof callDriver>> | undefined;
+  let failure: Error | undefined;
+  void callDriver({
+    queues: openFreehandCalls(join(f.mailbox, "freehand-calls"), undefined),
+    runId,
+    tool,
+    args,
+    clock: f.w.clock,
+    waitMs: 2000,
+  }).then(
+    (a) => (out = a),
+    (e: Error) => (failure = e),
+  );
+  for (let i = 0; i < 40 && out === undefined && failure === undefined; i++)
+    await f.w.clock.advanceAsync(100);
+  if (failure) throw failure;
+  assert.ok(out, "the driver answered");
+  return out;
+}
+
+test("notify from the shell writes the same ownerMessage a pi child's notify_owner writes", async (t) => {
+  const f = await fixture(t);
+  const child = f.open();
+  await child.started;
+  const answer = await shellCall(f, "notify_owner", { message: "halfway there" });
+  assert.equal(answer.isError, false, answer.text);
+  assert.match(answer.text, /Notification queued for your owner/);
+  const messages = f.store.list(f.mailbox, ["ownerMessage"]).map((s) => s.record);
+  assert.equal(messages.length, 1);
+  const message = messages[0]!;
+  assert.equal(message.kind === "ownerMessage" && message.text, "halfway there");
+  assert.equal(message.kind === "ownerMessage" && message.requestId, f.request.id);
+  assert.equal(f.store.list(f.mailbox, ["result"]).length, 0, "the assignment goes on");
+});
+
+test("a notify with bad input relays the tool's own error", async (t) => {
+  const f = await fixture(t);
+  const child = f.open();
+  await child.started;
+  const answer = await shellCall(f, "notify_owner", { message: "x", surprise: 1 });
+  assert.equal(answer.isError, true);
+  assert.match(answer.text, /invalid/i);
+  assert.equal(f.store.list(f.mailbox, ["ownerMessage"]).length, 0);
+});
+
+test("ask from the shell records the ask; the run ending does not finish the request; a reply starts the next run", async (t) => {
+  const f = await fixture(t);
+  const child = f.open();
+  await child.started;
+  const answer = await shellCall(f, "await_owner", { question: "which colour?" });
+  assert.equal(answer.isError, false, answer.text);
+  assert.match(answer.text, /Your turn ends here/);
+  const ask = f.store.list(f.mailbox, ["ask"])[0]!.record;
+  assert.equal(ask.kind === "ask" && ask.question, "which colour?");
+  assert.equal(f.store.readState(f.mailbox)!.pendingAskId, ask.id);
+  // A second question while one is open is the tool's error, relayed.
+  const again = await shellCall(f, "await_owner", { question: "and size?" });
+  assert.equal(again.isError, true);
+  assert.match(again.text, /already waiting/);
+  // The model ends its turn with a one-line reply: no result, the request stays open.
+  await f.launches[0]!.finish({ result: done("Waiting for the owner's answer.") }, [
+    { type: "session", id: "fh-1", schema: 1 },
+    done("Waiting for the owner's answer."),
+  ]);
+  await f.w.clock.advanceAsync(300);
+  await child.runtime.whenIdle();
+  assert.equal(f.store.list(f.mailbox, ["result"]).length, 0, "no result while the ask is open");
+  assert.equal(f.store.readState(f.mailbox)!.lifecycle, "awaiting-owner");
+  assert.equal(f.launches.length, 1);
+  // The owner's reply starts the next --resume run, and its result finishes the assignment.
+  f.store.append(f.mailbox, "reply", {
+    ...f.base(),
+    kind: "reply",
+    requestId: f.request.id,
+    askId: ask.id,
+    text: "blue",
+  });
+  child.runtime.poll();
+  assert.equal(f.launches.length, 2);
+  assert.deepEqual(f.launches[1]!.spawn.args.slice(0, 2), ["--resume", "fh-1"]);
+  assert.match(f.launches[1]!.spawn.stdin, /blue/);
+  await f.launches[1]!.finish({ result: done("blue it is") }, [done("blue it is")]);
+  await f.w.clock.advanceAsync(300);
+  await child.runtime.whenIdle();
+  const result = f.store.list(f.mailbox, ["result"])[0]!.record;
+  assert.equal(result.kind === "result" && result.text, "blue it is");
+});
+
+test("attach from the shell selects a result for the handoff; an unknown ref is the tool's error", async (t) => {
+  const f = await fixture(t);
+  const child = f.open();
+  await child.started;
+  const other = f.store.locate(SCOPE_ID, "scout");
+  f.store.claim(other)();
+  f.store.append(other, "result", {
+    ...f.base(),
+    label: "scout",
+    kind: "result",
+    requestId: "77777777-7777-4777-8777-777777777777",
+    piSessionId: "x",
+    outcome: "completed",
+    text: "findings",
+    completedAt: 1,
+  });
+  const bad = await shellCall(f, "attach_handoff", { refs: ["result:scout#9"] });
+  assert.equal(bad.isError, true);
+  assert.match(bad.text, /No stored result result:scout#9.*Action:|result:scout#9/s);
+  const picked = await shellCall(f, "attach_handoff", { refs: ["result:scout#1"] });
+  assert.equal(picked.isError, false, picked.text);
+  assert.match(picked.text, /Selected 1 result reference/);
+  await f.launches[0]!.finish({ result: done("ok") }, [done("ok")]);
+  await f.w.clock.advanceAsync(300);
+  await child.runtime.whenIdle();
+  const result = f.store.list(f.mailbox, ["result"])[0]!.record;
+  assert.equal(result.kind === "result" && result.attachments?.[0]?.type, "result");
+});
+
+test("a call carrying another run's id is refused and writes no record", async (t) => {
+  const f = await fixture(t);
+  const child = f.open();
+  await child.started;
+  const answer = await shellCall(f, "notify_owner", { message: "spoof" }, "other-run");
+  assert.equal(answer.isError, true);
+  assert.match(answer.text, /not this agent's.*Action:/s);
+  assert.equal(f.store.list(f.mailbox, ["ownerMessage"]).length, 0);
+});
+
+test("a call with the driver closed times out naming the cause and the action", async (t) => {
+  const f = await fixture(t);
+  const child = f.open();
+  await child.started;
+  await child.close();
+  await assert.rejects(
+    shellCall(f, "notify_owner", { message: "too late" }),
+    /driver did not answer notify_owner.*Action:/s,
+  );
+  assert.equal(f.store.list(f.mailbox, ["ownerMessage"]).length, 0);
 });

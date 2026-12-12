@@ -14,10 +14,16 @@ import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { join } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
 import { createHcClient } from "../backend/hc-client.ts";
 import { claudeMcpConfig } from "../core/claude-launch.ts";
 import { spawnFreehand } from "../adapters/freehand-process.ts";
+import {
+  CALLS_DIR_ENV,
+  CALLS_RUN_ENV,
+  callDriver,
+  openFreehandCalls,
+} from "../adapters/freehand-calls.ts";
 import { resolveHcEndpoint } from "../backend/hc-endpoint.ts";
 import { hasChildContract, readProcessEnv, resolveDataRoot } from "../adapters/env-reader.ts";
 import { openOwnerWakeQueue, ownerWakeKey } from "../adapters/claude-owner-notifier.ts";
@@ -38,6 +44,7 @@ import {
   parseFreehandChildArgs,
   watchFreehandSignals,
 } from "./freehand-main.ts";
+import { CHILD_CALL_COMMAND, runChildCall, shellQuote } from "./freehand-call.ts";
 import { resolveAgentDir, resolveHookSession, resolveName } from "./config.ts";
 import {
   collectText,
@@ -102,6 +109,8 @@ async function main(): Promise<number> {
     );
   // The internal FreeHand driver (docs/cli.md); not a user command, so it is not in commands.ts.
   if (argv[0] === "freehand-child") return runFreehandChild(argv.slice(1));
+  // `child notify|ask|attach`: the owner tools from a FreeHand child's shell (docs/cli.md); internal too.
+  if (argv[0] === CHILD_CALL_COMMAND) return runFreehandCall(argv.slice(1));
   return run(argv);
 }
 
@@ -351,6 +360,32 @@ async function run(
   }
 }
 
+/** `pelegate child notify|ask|attach`: hands one call to the driver through the call queue and prints its answer. */
+async function runFreehandCall(argv: string[]): Promise<number> {
+  const env = readProcessEnv();
+  const clock = createNodeClock();
+  return runChildCall(argv, {
+    absolute: (path) => resolvePath(process.cwd(), path),
+    out: (text) => console.log(text),
+    err: (text) => console.error(text),
+    async call(tool, args) {
+      const dir = env[CALLS_DIR_ENV];
+      const runId = env[CALLS_RUN_ENV];
+      if (dir === undefined || dir === "" || runId === undefined || runId === "")
+        throw new Error(
+          `${CALLS_DIR_ENV} and ${CALLS_RUN_ENV} are not set, so this shell is not a delegated FreeHand child's. Action: this command only works from the shell of a FreeHand agent started by delegate_agent; do not run it by hand.`,
+        );
+      return callDriver({
+        queues: openFreehandCalls(dir, process.getuid?.(), (m) => console.error(m)),
+        runId,
+        tool,
+        args,
+        clock,
+      });
+    },
+  });
+}
+
 /**
  * The driver of a delegated FreeHand child: runs in the child's hc terminal, hosts the child runtime
  * and starts `freehand -p --json` per turn. Returns only when its runtime failed to start; a normal
@@ -408,6 +443,9 @@ async function runFreehandChild(argv: string[]): Promise<number> {
         ? { writeStatus: (text: string) => void process.stdout.write(text) }
         : {}),
       realCwd: () => nodeEndpointFs.realpath(cwd),
+      cliCommand: [process.execPath, fileURLToPath(import.meta.url), CHILD_CALL_COMMAND]
+        .map(shellQuote)
+        .join(" "),
     });
   } catch (error) {
     console.error(

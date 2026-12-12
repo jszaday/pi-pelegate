@@ -7,6 +7,7 @@
 import { chmodSync, copyFileSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Env } from "../ports/runtime.ts";
+import { CALLS_DIR_ENV, CALLS_RUN_ENV } from "./freehand-calls.ts";
 
 const PRIVATE_FILE_MODE = 0o600; // pelegate-protocol: owner-only file mode
 const PRIVATE_DIR_MODE = 0o700; // pelegate-protocol: owner-only directory mode
@@ -45,14 +46,24 @@ const HIDDEN_FROM_FREEHAND = /^(PELEGATE_|HC_)/;
 /**
  * The environment of the `freehand` process: the driver's own, minus pelegate's contract and hc's
  * terminal variables (a command the model runs must not look like a pelegate child or reach the hc
- * core), with `FREEHAND_HOME` pointing at the child's isolated home.
+ * core), with `FREEHAND_HOME` pointing at the child's isolated home. `calls`, when given, adds back
+ * the only two pelegate names a command may use: the call queue directory and the run id the
+ * driver checks (see freehand-calls.ts); neither identifies the mailbox, the owner or the terminal.
  */
-export function freehandEnv(env: Env, home: string): Record<string, string> {
+export function freehandEnv(
+  env: Env,
+  home: string,
+  calls?: { dir: string; runId: string },
+): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [name, value] of Object.entries(env)) {
     if (value === undefined || HIDDEN_FROM_FREEHAND.test(name)) continue;
     out[name] = value;
   }
   out.FREEHAND_HOME = home;
+  if (calls) {
+    out[CALLS_DIR_ENV] = calls.dir;
+    out[CALLS_RUN_ENV] = calls.runId;
+  }
   return out;
 }
