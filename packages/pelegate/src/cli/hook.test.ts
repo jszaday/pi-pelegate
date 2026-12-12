@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { openClaudeQueues } from "../adapters/claude-queue.ts";
+import { openOwnerWakeQueue } from "../adapters/claude-owner-notifier.ts";
 import {
   collectText,
   hookSettings,
@@ -13,6 +15,7 @@ import {
   keepPeerLabels,
   parseHookInput,
   rewakeExit,
+  WAKE_NOTICE,
   shellQuote,
   stopExit,
   type PeerHc,
@@ -261,6 +264,104 @@ test("`hook stop` in a child with a broken contract exits 0 with one line naming
     assert.equal(run.status, 0, run.stderr);
     assert.match(run.stderr, /pelegate hook stop: .*PELEGATE_MAILBOX is not set.*Action:/);
     assert.equal(run.stderr.trim().split("\n").length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const ENVELOPE = '<pelegate from="child:x" kind="result">\ndone\n</pelegate>';
+
+test("rewakeExit leads a delivery with the notice and keeps the envelope after it unchanged", async () => {
+  const lines: string[] = [];
+  const code = await rewakeExit(
+    async (err) => {
+      err(ENVELOPE);
+      return 2;
+    },
+    (t) => lines.push(t),
+  );
+  assert.equal(code, 2);
+  assert.deepEqual(lines, [WAKE_NOTICE, ENVELOPE]);
+  assert.match(WAKE_NOTICE, /^pelegate: this is a delivered message, not an error/);
+});
+
+test("rewakeExit adds no notice when nothing was delivered", async () => {
+  const lines: string[] = [];
+  const code = await rewakeExit(
+    async (err) => {
+      err("pelegate hook: cannot read the wake queue. Action: check it.");
+      return 0;
+    },
+    (t) => lines.push(t),
+  );
+  assert.equal(code, 0);
+  assert.deepEqual(lines, ["pelegate hook: cannot read the wake queue. Action: check it."]);
+});
+
+test("`hook rewake` spawned in a child leads a delivery with WAKE_NOTICE, then the envelope", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pelegate-wake-"));
+  try {
+    const dataRoot = join(dir, "data");
+    const mailbox = join(dataRoot, "mailboxes", "child-1");
+    mkdirSync(mailbox, { recursive: true });
+    writeFileSync(join(mailbox, "claude-tools-listed"), ""); // releases the first-wake wait
+    const queues = openClaudeQueues(join(dataRoot, "mailboxes"), mailbox);
+    queues.injections.append({ text: ENVELOPE, mode: "prompt", at: 1 });
+    const main = fileURLToPath(new URL("./main.ts", import.meta.url));
+    const run = spawnSync(process.execPath, [main, "hook", "rewake", "--timeout-ms", "20000"], {
+      encoding: "utf8",
+      input: JSON.stringify({ session_id: "s1", hook_event_name: "Stop" }),
+      env: {
+        PATH: process.env.PATH ?? "",
+        HOME: dir,
+        PI_CODING_AGENT_DIR: join(dir, "agent"),
+        PELEGATE_DATA_DIR: dataRoot,
+        PELEGATE_CLI_SESSION_ID: "child-session-1",
+        PELEGATE_CHILD: "1",
+        PELEGATE_MAILBOX: mailbox,
+        PELEGATE_RUN_ID: "11111111-1111-4111-8111-111111111111",
+        PELEGATE_OWNER_SESSION_ID: "owner-1",
+        PELEGATE_SCOPE: "scope-1",
+        PELEGATE_LABEL: "x",
+        PELEGATE_DEPTH: "1",
+        PELEGATE_DEFINITION: "worker",
+        PELEGATE_ALLOWED_DEFINITIONS: "",
+      },
+    });
+    assert.equal(run.status, 2, run.stderr);
+    assert.equal(run.stderr.split("\n")[0], WAKE_NOTICE);
+    assert.ok(run.stderr.includes(ENVELOPE), run.stderr);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("`hook rewake` spawned as an owner leads a queued wake with WAKE_NOTICE, then the envelope", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pelegate-owner-wake-"));
+  try {
+    const dataRoot = join(dir, "data");
+    mkdirSync(dataRoot, { recursive: true });
+    openOwnerWakeQueue(dataRoot, "session:owner-s1").append({
+      text: ENVELOPE,
+      wake: true,
+      kind: "result",
+      at: 1,
+    });
+    const main = fileURLToPath(new URL("./main.ts", import.meta.url));
+    const run = spawnSync(process.execPath, [main, "hook", "rewake", "--timeout-ms", "20000"], {
+      encoding: "utf8",
+      input: JSON.stringify({ session_id: "owner-s1", hook_event_name: "Stop" }),
+      env: {
+        PATH: process.env.PATH ?? "",
+        HOME: dir,
+        PI_CODING_AGENT_DIR: join(dir, "agent"),
+        PELEGATE_DATA_DIR: dataRoot,
+        PELEGATE_CLI_SESSION_ID: "owner-s1",
+      },
+    });
+    assert.equal(run.status, 2, run.stderr);
+    assert.equal(run.stderr.split("\n")[0], WAKE_NOTICE);
+    assert.ok(run.stderr.includes(ENVELOPE), run.stderr);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
