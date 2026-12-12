@@ -1074,6 +1074,37 @@ test("settle: result writes retry within the budget, recording each failure in r
   assert.equal(fx.results().length, 1, "exactly one result record");
 });
 
+test("settle #33: when every state write fails after the result append, the result is appended once and the owner is told", async (t) => {
+  const fx = await fixture(t, {
+    settings: settingsWith({ mailbox: { resultWriteMaxAttempts: 3 } }),
+  });
+  ready(fx.startup);
+  fx.faults.writeState = 100;
+  await fx.settle();
+  fx.w.clock.advance(fx.rt.effectiveSettings().mailbox.childRetryMs * 5);
+  await fx.rt.whenIdle();
+  assert.equal(fx.results().length, 1, "exactly one result record");
+  const notices = fx.owner();
+  assert.equal(notices.length, 1);
+  assert.match(
+    (notices[0] as { text: string }).text,
+    /delivered, but the agent state could not be updated after 3 attempt\(s\): state\.json is read-only/,
+  );
+  assert.ok(
+    fx.w.logger.at("error").some((l) => /state write after the result append/.test(l.message)),
+  );
+});
+
+test("settle #33 negative control: healthy writes append one result and no notice", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  await fx.settle();
+  fx.w.clock.advance(fx.rt.effectiveSettings().mailbox.childRetryMs * 5);
+  assert.equal(fx.results().length, 1);
+  assert.equal(fx.state().lifecycle, "settled");
+  assert.equal(fx.owner().length, 0);
+});
+
 test("settle: exhausting the retry budget settles the agent with resultError and holds new requests", async (t) => {
   const fx = await fixture(t, {
     settings: settingsWith({ mailbox: { resultWriteMaxAttempts: 2 } }),

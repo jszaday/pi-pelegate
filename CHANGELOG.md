@@ -25,6 +25,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 
+- A child no longer re-appends its result record when the append lands but every state write then fails: it appends once and, when the write budget ends, sends the owner a message naming the cause and the action instead of only logging it. (#33)
 - An agent missing from a partial hc snapshot now shows as unknown, not removed, until the authoritative relist lands. (#42)
 - A mailbox that stays unreadable now logs one warning per cause until it reads fine again, instead of one per store change. (#46)
 - A mailbox append no longer fails with "Unable to verify mailbox sequence lock" when the lock holder releases while another sender is contending; this is now treated as contention and retried.

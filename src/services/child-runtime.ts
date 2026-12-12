@@ -201,6 +201,8 @@ interface PendingResult {
   draft: ResultDraft;
   record: ResultRecord;
   attempts: number;
+  /** The result append landed; a retry only repeats the state write, never the append. */
+  appended?: boolean;
 }
 
 interface LiveInterrupt {
@@ -1263,6 +1265,61 @@ export class ChildRuntime implements ChildRuntimeService {
     this.#flush();
   }
 
+  #recordResultError(pending: PendingResult, error: unknown, exhausted: boolean): void {
+    const message = boundText(
+      `Could not persist the agent result after ${pending.attempts} attempt(s): ${errorText(error)}`,
+      this.#settings.mailbox.errorTextMaxBytes,
+    );
+    const record = {
+      code: "write_failure" as const,
+      message,
+      requestId: pending.record.requestId,
+      attempts: pending.attempts,
+      failedAt: this.#deps.clock.now(),
+    };
+    try {
+      this.#mutate((s) => ({
+        ...(exhausted
+          ? without(s, "activeRequestId", "pendingInterrupt", "pendingAskId", "lastActivityAt")
+          : s),
+        ...(exhausted ? { lifecycle: "settled" as const } : {}),
+        resultError: record,
+      }));
+    } catch (stateError) {
+      this.#deps.logger.error("child-runtime: the result write failure could not be recorded", {
+        error: errorText(stateError),
+      });
+    }
+  }
+
+  /**
+   * The result record landed but the state never recorded it, so the state still shows the request
+   * as active. The state cannot carry the report, so tell the owner through an ownerMessage record.
+   */
+  #reportStateLost(pending: PendingResult, error: unknown): void {
+    const cause = errorText(error);
+    this.#deps.logger.error("child-runtime: the state write after the result append kept failing", {
+      requestId: pending.record.requestId,
+      attempts: pending.attempts,
+      error: cause,
+    });
+    const record: OwnerMessageRecord = {
+      ...this.#envelope(this.#deps.ids.uuid()),
+      kind: "ownerMessage",
+      requestId: pending.record.requestId,
+      piSessionId: this.#deps.session.sessionId(),
+      text: boundText(
+        `The result for request ${pending.record.requestId} was delivered, but the agent state could not be updated after ${pending.attempts} attempt(s): ${cause}. The agent may keep showing as working; stop it and restart if you need to send more work.`,
+        this.#settings.mailbox.errorTextMaxBytes,
+      ),
+    };
+    const written = this.#append("ownerMessage", record);
+    if (!written.ok)
+      this.#deps.logger.error("child-runtime: the state-loss notice could not be written", {
+        error: written.error.message,
+      });
+  }
+
   /** One attempt to persist the pending result; reschedules itself within the attempt budget. */
   #flush(): void {
     const pending = this.#pending;
@@ -1279,7 +1336,10 @@ export class ChildRuntime implements ChildRuntimeService {
       return;
     }
     try {
-      this.#deps.store.append(this.#mailbox, "result", pending.record);
+      if (!pending.appended) {
+        this.#deps.store.append(this.#mailbox, "result", pending.record);
+        pending.appended = true;
+      }
       stage = "state";
       this.#mutate((s) => ({
         ...without(
@@ -1308,33 +1368,13 @@ export class ChildRuntime implements ChildRuntimeService {
       }
       pending.attempts++;
       const max = this.#settings.mailbox.resultWriteMaxAttempts;
-      const message = boundText(
-        `Could not persist the agent result after ${pending.attempts} attempt(s): ${errorText(error)}`,
-        this.#settings.mailbox.errorTextMaxBytes,
-      );
-      const record = {
-        code: "write_failure" as const,
-        message,
-        requestId: pending.record.requestId,
-        attempts: pending.attempts,
-        failedAt: this.#deps.clock.now(),
-      };
       const exhausted = pending.attempts >= max;
-      try {
-        this.#mutate((s) => ({
-          ...(exhausted
-            ? without(s, "activeRequestId", "pendingInterrupt", "pendingAskId", "lastActivityAt")
-            : s),
-          ...(exhausted ? { lifecycle: "settled" as const } : {}),
-          resultError: record,
-        }));
-      } catch (stateError) {
-        // TODO(#33): when the result append lands but every state write then
-        // fails, the state keeps activeRequestId and each retry re-appends the same result record
-        // until the attempt budget ends. Current behavior: no repair, the failure is only logged.
-        this.#deps.logger.error("child-runtime: the result write failure could not be recorded", {
-          error: errorText(stateError),
-        });
+      if (pending.appended) {
+        // The owner already has the result. Recording resultError would claim it was lost, and a
+        // retried append would duplicate it, so only the state write is retried.
+        if (exhausted) this.#reportStateLost(pending, error);
+      } else {
+        this.#recordResultError(pending, error, exhausted);
       }
       this.#deps.logger.warn("child-runtime: result write failed", {
         attempts: pending.attempts,
