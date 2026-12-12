@@ -12,6 +12,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Changed
 
+- Docs: the mailbox is the only transport between agents; the last hop into a host session may use that host's own input API (never a terminal), under stated conditions (#97). The contract test now also scans the source for `hc` terminal send and keys calls.
 - Deferred work is tracked as labelled GitHub issues instead of `TODO.md`, which is removed. Code sites are tagged `TODO(#<issue>)`, and `npm run check` rejects any other `TODO(...)` form and a leftover `TODO.md`.
 - **Breaking:** the bundled agent definitions are reduced to a single neutral `generalist`, a placeholder to disable or replace. It no longer sets `noExtensions`, tools or a prompt with workflow rules, so a child started from it keeps the user's extensions, skills and context files.
 - A delegated child whose turn ends while pi-bg background tasks still run is nudged once to wait for, stop or knowingly leave them. If they still run at hand-back, the result is delivered with a warning that lists them instead of reading as final. Without pi-bg nothing changes.
