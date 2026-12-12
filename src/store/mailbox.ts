@@ -345,15 +345,12 @@ export class FileMailboxStore implements MailboxStore {
     );
   }
   readState(mailbox: MailboxId): AgentState | undefined {
-    const value = this.#readJson(
+    return this.#readJson(
       mailbox,
       STATE_FILE,
       AgentStateSchema,
       this.#o.settings().mailbox.stateLimitBytes,
-    );
-    // Hand back only the fields this build knows, so a caller that spreads the state into
-    // writeState passes strict validation; writeState re-attaches the top-level extras from disk.
-    return value === undefined ? undefined : (Value.Clean(AgentStateSchema, value) as AgentState);
+    ) as AgentState | undefined;
   }
 
   #writeJson(
@@ -385,7 +382,7 @@ export class FileMailboxStore implements MailboxStore {
       const disk = JSON.parse(text) as unknown;
       if (disk === null || typeof disk !== "object" || Array.isArray(disk)) return {};
       const known = AgentStateSchema.properties as Record<string, unknown>;
-      return Object.fromEntries(Object.entries(disk).filter(([key]) => !(key in known)));
+      return Object.fromEntries(Object.entries(disk).filter(([key]) => !Object.hasOwn(known, key)));
     } catch {
       return {};
     }
@@ -393,7 +390,11 @@ export class FileMailboxStore implements MailboxStore {
 
   #readJson(mailbox: MailboxId, name: string, schema: TSchema, limit: number): unknown | undefined {
     const file = join(this.#assertManaged(mailbox), name);
-    return readValidated(file, tolerant(schema), limit);
+    const value = readValidated(file, tolerant(schema), limit);
+    // Hand back only the fields this build knows, so a caller that passes the result back into a
+    // strict writer (state rewrite, resume's rollback of bootstrap and startup) is accepted;
+    // writeState re-attaches the top-level extras of state.json from disk.
+    return value === undefined ? undefined : Value.Clean(schema, structuredClone(value));
   }
 
   // -- records -------------------------------------------------------------------------------

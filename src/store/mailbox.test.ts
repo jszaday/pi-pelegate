@@ -210,6 +210,34 @@ test("a record with a wrong-typed known field is still quarantined (negative con
   assert.equal(rejected.length, 1);
 });
 
+test("bootstrap and startup with unknown fields read, then round-trip through the strict writers", () => {
+  ws.store.writeBootstrap(box(), bootstrap());
+  ws.store.writeStartup(box(), startupReady());
+  for (const [name, extra] of [
+    ["bootstrap.json", { harness: "freehand" }],
+    ["startup.json", { harness: "freehand" }],
+  ] as const) {
+    const file = join(box(), name);
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), ...extra }));
+  }
+  const b = ws.store.readBootstrap(box())!;
+  const o = ws.store.readStartup(box())!;
+  ws.store.writeBootstrap(box(), b);
+  ws.store.writeStartup(box(), o);
+  assert.deepEqual(ws.store.readBootstrap(box()), bootstrap());
+});
+
+test("unknown state fields named like Object.prototype members are carried over", () => {
+  ws.store.writeState(box(), agentState());
+  const file = join(box(), "state.json");
+  const raw = readFileSync(file, "utf8").replace(/}$/, ',"constructor":"x","toString":"y"}');
+  writeFileSync(file, raw);
+  ws.store.writeState(box(), ws.store.readState(box())!);
+  const after = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+  assert.equal(after.constructor, "x");
+  assert.equal(after.toString, "y");
+});
+
 test("writeState carries a newer build's unknown fields over; writers stay strict", () => {
   ws.store.writeState(box(), agentState());
   const file = join(box(), "state.json");
