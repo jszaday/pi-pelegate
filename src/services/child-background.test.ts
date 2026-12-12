@@ -45,3 +45,14 @@ test("runningTasksNotice: drops task lines to fit maxBytes, counts them, and sta
   assert.match(cut[0]!, /6 background task/);
   assert.match(cut.at(-1)!, /resume_agent/);
 });
+
+test("runningTasksNotice: the footer promises a hold only when one applies", () => {
+  const runningTasks = [{ id: "bg1", command: "sleep 25" }];
+  const held = runningTasksNotice({ runningTasks }, undefined, 300000).join("\n");
+  assert.match(held, /held open until they end or delegation.closeOnResultHoldMs expires/);
+  for (const holdMs of [undefined, 0]) {
+    const text = runningTasksNotice({ runningTasks }, undefined, holdMs).join("\n");
+    assert.doesNotMatch(text, /held open/);
+    assert.match(text, /Closing its terminal .* stops them/);
+  }
+});

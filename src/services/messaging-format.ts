@@ -28,6 +28,8 @@ export interface FormatContext {
   requestKnown: boolean;
   /** `delivery.wake` of the record's kind. */
   wake: boolean;
+  /** `delegation.closeOnResultHoldMs` when close on result is on, else 0 (absent: 0). */
+  closeHoldMs?: number;
 }
 
 const UTF8_CONTINUATION_MASK = 0xc0; // pelegate-protocol: the top two bits of a UTF-8 byte
@@ -73,7 +75,11 @@ function formatResult(stored: StoredRecord<"result">, ctx: FormatContext): Owner
   // cannot bury the result either (its task lines are dropped to fit; a record written outside the
   // store is not bounded at write time), and its bytes count against the budget.
   let remaining = ctx.resultMaxBytes;
-  const warning = runningTasksNotice(record, Math.floor(remaining / WARNING_SHARE_DIVISOR));
+  const warning = runningTasksNotice(
+    record,
+    Math.floor(remaining / WARNING_SHARE_DIVISOR),
+    ctx.closeHoldMs ?? 0,
+  );
   if (warning.length > 0) {
     const warningText = warning.join("\n");
     parts.push(warningText);

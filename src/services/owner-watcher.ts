@@ -333,6 +333,9 @@ export class OwnerWatcher implements Lifecycle {
         newBoundary: () => this.#deps.ids.uuid(),
         requestKnown: record.kind !== "result" || requestKnown(requests(), record.requestId),
         wake: def.delivery.wake,
+        closeHoldMs: settings.delegation.closeOnResult
+          ? settings.delegation.closeOnResultHoldMs
+          : 0,
       });
       if (!notice) {
         // A kind with owner/notify delivery but no formatter: say so, never drop it silently.

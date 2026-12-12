@@ -63,18 +63,23 @@ export function backgroundNudge(notes: readonly RunningTaskNote[], omitted?: num
 /**
  * The owner-facing lines for a result that handed back with tasks running; empty when none. With
  * `maxBytes` the task lines are dropped from the end (counted in the "and N more" line) until the
- * warning fits; the header and the closing advice always stay.
+ * warning fits; the header and the closing advice always stay. `holdMs` (0: none, or close on result
+ * off) is the close-on-result hold that applies to this child; the footer promises a hold only then.
  */
 export function runningTasksNotice(
   record: Pick<ResultRecord, "runningTasks" | "runningTasksOmitted">,
   maxBytes = Number.POSITIVE_INFINITY,
+  holdMs = 0,
 ): string[] {
   const notes = record.runningTasks;
   if (!notes || notes.length === 0) return [];
   const total = notes.length + (record.runningTasksOmitted ?? 0);
   const header = `Warning: this result is not final. ${total} background task(s) were still running in the agent's process when it handed back (it was asked once to wait for or stop them):`;
-  const footer =
-    "They may change the outcome. With close on result, the agent's terminal is held open until they end or delegation.closeOnResultHoldMs expires, then closed (closing stops the tasks; a turn the agent takes after handing back is still dropped, #55). Check with inspect_agent or resume_agent (using the result ref) before relying on this result.";
+  const hold =
+    holdMs > 0
+      ? `While its terminal is live, it is held open until they end or delegation.closeOnResultHoldMs expires, then closed; closing stops the tasks, and a turn the agent takes after handing back is still dropped (#55).`
+      : "Closing its terminal (stop_agent, or close on result when it is on) stops them, and a turn the agent takes after handing back is still dropped (#55).";
+  const footer = `They may change the outcome. ${hold} Check with inspect_agent or resume_agent (using the result ref) before relying on this result.`;
   let used = encoder.encode(`${header}\n${footer}`).length;
   const moreBytes = encoder.encode(`\n- ... and ${total} more`).length;
   const shown: RunningTaskNote[] = [];
