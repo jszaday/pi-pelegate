@@ -58,6 +58,7 @@ test("delegate_agent: metadata ports the guidance and asks for purpose and outpu
 test("delegate_agent: the description names the harnesses and where to see them", () => {
   const d = registerOne(delegateAgent).tool.description;
   assert.match(d, /harness: claude/);
+  assert.match(d, /FreeHand \(experimental\) when it says `harness: freehand`/);
   assert.match(d, /pi by default/);
   assert.match(d, /list_agents/);
 });

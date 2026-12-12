@@ -43,7 +43,7 @@ export interface DefinitionSummary {
   origin: DefinitionOrigin;
   enabled: boolean;
   /** The program that runs the child; pi when the definition does not say. */
-  harness: "pi" | "claude";
+  harness: "pi" | "claude" | "freehand";
   model?: string;
 }
 

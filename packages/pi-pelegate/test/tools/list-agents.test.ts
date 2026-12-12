@@ -154,6 +154,7 @@ test("list_agents: definitions show origin and enabled state; models and warning
       definitions: [
         { name: "reviewer", origin: "builtin", enabled: true, harness: "pi" },
         { name: "ship", origin: "project", enabled: false, harness: "claude", model: "p/m" },
+        { name: "fh", origin: "global", enabled: true, harness: "freehand" },
       ],
       models: ["p/m", "q/n"],
       warnings: ["skipped broken.md: frontmatter is not valid YAML; fix the file and run /reload."],
@@ -162,6 +163,7 @@ test("list_agents: definitions show origin and enabled state; models and warning
   const run = await registerOne(listAgents, { ctx: h.ctx }).run({});
   assert.match(run.text, /^- reviewer \(builtin, enabled, harness pi\)$/m);
   assert.match(run.text, /^- ship \(project, disabled, harness claude, model p\/m\)$/m);
+  assert.match(run.text, /^- fh \(global, enabled, harness freehand \(experimental\)\)$/m);
   assert.match(run.text, /Models you may pass as `model`: p\/m, q\/n\./);
   assert.match(run.text, /^Warning: skipped broken\.md/m);
 });
@@ -262,6 +264,7 @@ test("list_agents: details.definitions carry each definition's harness, not only
       definitions: [
         { name: "scout", origin: "builtin", enabled: true, harness: "pi" },
         { name: "cc", origin: "global", enabled: true, harness: "claude" },
+        { name: "fh", origin: "global", enabled: true, harness: "freehand" },
       ],
     }),
   });
@@ -269,6 +272,7 @@ test("list_agents: details.definitions carry each definition's harness, not only
   assert.deepEqual((run.details as { definitions: unknown }).definitions, [
     { name: "scout", harness: "pi" },
     { name: "cc", harness: "claude" },
+    { name: "fh", harness: "freehand" },
   ]);
   // The text rows agree with the structured result.
   assert.match(run.text, /- cc \(global, enabled, harness claude\)/);
