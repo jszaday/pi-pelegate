@@ -399,11 +399,10 @@ export class FileMailboxStore implements MailboxStore {
 
   #readJson(mailbox: MailboxId, name: string, schema: TSchema, limit: number): unknown | undefined {
     const file = join(this.#assertManaged(mailbox), name);
-    const value = readValidated(file, tolerant(schema), limit);
-    // Hand back only the fields this build knows, so a caller that passes the result back into a
+    // Hands back only the fields this build knows, so a caller that passes the result back into a
     // strict writer (state rewrite, resume's rollback of bootstrap and startup) is accepted;
     // writeState re-attaches the top-level extras of state.json from disk.
-    return value === undefined ? undefined : Value.Clean(schema, structuredClone(value));
+    return readValidated(file, schema, limit);
   }
 
   // -- records -------------------------------------------------------------------------------
@@ -560,10 +559,7 @@ export class FileMailboxStore implements MailboxStore {
 
   #readRecord(file: string, def: AnyKindDef): RecordKindMap[KindName] | undefined {
     const limit = numericSetting(this.#o.settings(), def.storage.sizeLimitKey);
-    const value = readValidated(file, tolerant(def.schema), limit);
-    return (value === undefined ? undefined : Value.Clean(def.schema, structuredClone(value))) as
-      | RecordKindMap[KindName]
-      | undefined;
+    return readValidated(file, def.schema, limit) as RecordKindMap[KindName] | undefined;
   }
 
   #def(kind: KindName): AnyKindDef {
@@ -645,11 +641,9 @@ export class FileMailboxStore implements MailboxStore {
   #readProcessed(mailbox: MailboxId, side: RecipientSide): string[] {
     const file = join(this.#assertManaged(mailbox), processedFile(side));
     const limit = this.#o.settings().mailbox.processedIdLimit;
-    const value = readValidated(
-      file,
-      tolerant(ProcessedSchema),
-      (limit + 1) * PROCESSED_ID_BYTES,
-    ) as { ids: string[] } | undefined;
+    const value = readValidated(file, ProcessedSchema, (limit + 1) * PROCESSED_ID_BYTES) as
+      | { ids: string[] }
+      | undefined;
     return value ? [...value.ids] : [];
   }
 
@@ -983,7 +977,11 @@ function assertValid(schema: TSchema, value: unknown, what: string): void {
   );
 }
 
-/** Reads and validates one JSON file; undefined when missing. Throws MailboxError when corrupt. */
+/**
+ * Reads and validates one JSON file; undefined when missing. Throws MailboxError when corrupt.
+ * Unknown extra fields (#101) are accepted and stripped. The strict check is the fast path: only a
+ * record that fails it pays for the tolerant check and the clean, which is far costlier per read.
+ */
 function readValidated(file: string, schema: TSchema, limit: number): unknown | undefined {
   let text: string;
   try {
@@ -1011,7 +1009,10 @@ function readValidated(file: string, schema: TSchema, limit: number): unknown | 
     );
   }
   try {
-    assertValid(schema, value, file);
+    if (!Value.Check(schema, value)) {
+      assertValid(tolerant(schema), value, file);
+      value = Value.Clean(schema, value);
+    }
   } catch (error) {
     throw unreadable(
       "FILE_CORRUPT",
