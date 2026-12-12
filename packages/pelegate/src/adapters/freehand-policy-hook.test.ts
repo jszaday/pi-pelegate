@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync, appendFileSync } from
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { parseNeutralFrontmatter } from "./neutral-frontmatter.ts";
 import {
   appendRefusalLine,
   createRefusalReader,
@@ -207,4 +208,15 @@ test("the refusal reader reports each refusal once, bounded, and nothing when th
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("the CLI's frontmatter parser reads every freehandPolicy form (a nested mapping would be skipped as a definition)", () => {
+  const read = (line: string) =>
+    parseNeutralFrontmatter(`---\nname: f\n${line}\n---\nbody`).frontmatter.freehandPolicy;
+  assert.equal(read("freehandPolicy: off"), "off");
+  assert.deepEqual(read("freehandPolicy: [allow-network, allow-writes]"), [
+    "allow-network",
+    "allow-writes",
+  ]);
+  assert.deepEqual(read("freehandPolicy:\n  - allow-network"), ["allow-network"]);
 });

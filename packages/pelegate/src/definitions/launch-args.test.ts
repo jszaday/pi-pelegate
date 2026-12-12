@@ -316,12 +316,13 @@ test("freehandPolicy reaches the argv: default is on, off and each switch opt ou
     }) as AgentDefinition;
   const policy = (value?: unknown) => definitionLaunchArgs(def("freehand", value), {}).join(" ");
   assert.equal(policy(), "--policy-network deny --policy-writes confine");
+  assert.equal(policy([]), "--policy-network deny --policy-writes confine");
   assert.equal(policy("default"), "--policy-network deny --policy-writes confine");
   assert.equal(policy("off"), "--policy-network allow --policy-writes allow");
-  assert.equal(policy({ network: "allow" }), "--policy-network allow --policy-writes confine");
-  assert.equal(policy({ writes: "allow" }), "--policy-network deny --policy-writes allow");
+  assert.equal(policy(["allow-network"]), "--policy-network allow --policy-writes confine");
+  assert.equal(policy(["allow-writes"]), "--policy-network deny --policy-writes allow");
   assert.equal(
-    policy({ network: "allow", writes: "allow" }),
+    policy(["allow-network", "allow-writes"]),
     "--policy-network allow --policy-writes allow",
   );
   for (const harness of ["pi", "claude"])

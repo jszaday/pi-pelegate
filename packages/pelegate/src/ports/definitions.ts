@@ -11,10 +11,10 @@ export interface DefinitionFrontmatter {
   harness?: "pi" | "claude" | "freehand";
   /**
    * Harness freehand: the command policy of the child's `pre_bash` hook. `off` allows everything;
-   * the default refuses writes outside the working directory and network tools; a mapping switches
-   * each rule (`network: allow`, `writes: allow`).
+   * the default refuses writes outside the working directory and network tools; a list of
+   * `allow-network` and `allow-writes` lifts each rule on its own.
    */
-  freehandPolicy?: "default" | "off" | { network?: "deny" | "allow"; writes?: "confine" | "allow" };
+  freehandPolicy?: "default" | "off" | ("allow-network" | "allow-writes")[];
   thinking?: string | false;
   tools?: string[];
   excludeTools?: string[];

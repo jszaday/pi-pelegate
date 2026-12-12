@@ -50,12 +50,12 @@ export function definitionLaunchArgs(
     // `pre_bash` hook. Both switches are always passed, so the argv states what applies.
     const policy = frontmatter.freehandPolicy;
     const off = policy === "off";
-    const mapping = typeof policy === "object" ? policy : {};
+    const lifted = Array.isArray(policy) ? policy : [];
     args.push(
       "--policy-network",
-      off || mapping.network === "allow" ? "allow" : "deny",
+      off || lifted.includes("allow-network") ? "allow" : "deny",
       "--policy-writes",
-      off || mapping.writes === "allow" ? "allow" : "confine",
+      off || lifted.includes("allow-writes") ? "allow" : "confine",
     );
     return args;
   }

@@ -56,23 +56,15 @@ export function unknownFrontmatterFields(frontmatter: DefinitionFrontmatter): st
   return Object.keys(frontmatter).filter((field) => !KNOWN_FIELDS.has(field));
 }
 
-const FREEHAND_POLICY_FORM =
-  "must be default, off, or a mapping with network: deny|allow and writes: confine|allow";
+const FREEHAND_POLICY_FORM = "must be default, off, or a list of allow-network and allow-writes";
+const FREEHAND_POLICY_SWITCHES = ["allow-network", "allow-writes"];
 
 function validateFreehandPolicy(value: unknown, invalid: Invalid): void {
-  if (typeof value === "string") {
-    if (value !== "default" && value !== "off") invalid("freehandPolicy", FREEHAND_POLICY_FORM);
-    return;
-  }
-  if (!isPlainObject(value)) return invalid("freehandPolicy", FREEHAND_POLICY_FORM);
-  for (const [key, setting] of Object.entries(value)) {
-    const allowed =
-      key === "network" ? ["deny", "allow"] : key === "writes" ? ["confine", "allow"] : undefined;
-    if (allowed === undefined)
-      invalid("freehandPolicy", `unknown key ${JSON.stringify(key)}; ${FREEHAND_POLICY_FORM}`);
-    else if (!allowed.includes(setting as string))
-      invalid("freehandPolicy", `${key} must be one of ${allowed.join(", ")}`);
-  }
+  if (value === "default" || value === "off") return;
+  if (!Array.isArray(value)) return invalid("freehandPolicy", FREEHAND_POLICY_FORM);
+  for (const entry of value)
+    if (!FREEHAND_POLICY_SWITCHES.includes(entry as string))
+      invalid("freehandPolicy", `unknown entry ${JSON.stringify(entry)}; ${FREEHAND_POLICY_FORM}`);
 }
 
 function isPlainObject(value: unknown): value is { [key: string]: unknown } {
