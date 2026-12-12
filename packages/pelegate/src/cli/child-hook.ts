@@ -73,20 +73,25 @@ export interface WaitForInjection {
   pollMs: number;
   /** Writes the wake text to stderr; must throw if it could not. */
   print(text: string): void;
+  /** Where a removal failure after a successful print is reported; `print` when absent. */
+  err?(text: string): void;
 }
 
 /**
  * Waits for queued injections and prints all that are queued at once, joined by a blank line, then
  * removes them. The text is printed before any entry is removed, so a failure in between repeats a
  * message (at-least-once) instead of losing one. A removal that fails after the print is reported
- * on the same stream (the wake text), since the delivery itself succeeded. Returns "delivered" (the
+ * through `err`, since the delivery itself succeeded. Returns "delivered" (the
  * caller exits 2) or "timeout" (exit 0).
  */
 export async function waitForInjection(o: WaitForInjection): Promise<"delivered" | "timeout"> {
   const deadline = o.clock.now() + o.timeoutMs;
   for (;;) {
     const entries = o.source.list();
-    if (entries.length > 0 && deliverQueued(o.source, o.print, o.print, entries, "hook rewake"))
+    if (
+      entries.length > 0 &&
+      deliverQueued(o.source, o.print, o.err ?? o.print, entries, "hook rewake")
+    )
       return "delivered";
     const left = deadline - o.clock.now();
     if (left <= 0) return "timeout";

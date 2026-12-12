@@ -122,7 +122,7 @@ function formatListing(r: AgentListing): ToolResult {
         ...(a.treeUsage !== undefined ? { treeUsage: a.treeUsage } : {}),
         ...(a.backgroundTasks !== undefined ? { backgroundTasks: a.backgroundTasks } : {}),
       })),
-      definitions: r.definitions.map((d) => d.name),
+      definitions: r.definitions.map((d) => ({ name: d.name, harness: d.harness })),
       hiddenFinished: hidden,
       warnings: r.warnings,
     },

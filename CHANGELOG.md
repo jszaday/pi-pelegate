@@ -24,6 +24,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Changed
 
+- **Breaking (tool result):** `list_agents`'s structured result (`details.definitions`) now lists each definition as `{ name, harness }` instead of a bare name. The harness default (`pi`) is now resolved once, where the catalog lists definitions. (#87)
 - **Breaking (CLI):** `-h`/`--help` anywhere before a bare `--` now shows help, so `pelegate message bob -h` no longer sends the text "-h" (use `message -- bob -h`). A bad option now reports `Unknown option ... for <command>` instead of `Unknown <command> argument`, and an unknown command no longer prints the whole usage.
 - The settings readers take the two settings file paths from the host instead of deriving them from pi's agent directory; the paths are unchanged.
 - Deferred work is tracked as labelled GitHub issues instead of `TODO.md`, which is removed. Code sites are tagged `TODO(#<issue>)`, and `npm run check` rejects any other `TODO(...)` form and a leftover `TODO.md`.
@@ -36,7 +37,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 
-- `pelegate hook rewake` now starts a delivered wake with a line saying it is a delivered pelegate message, not an error, because Claude Code shows every asyncRewake exit 2 as a "Stop hook blocking error". The sender envelope follows unchanged. (#86)
+- `pelegate hook rewake` now starts a delivered wake with a line saying a delivered pelegate message follows and is not an error, because Claude Code shows every asyncRewake exit 2 as a "Stop hook blocking error". The sender envelope follows unchanged. The line is worded to fit a child's injected assignment as well as an owner's notice, and `hook rewake` now writes warnings, log lines and alerts to stderr as they happen, for an owner and a child alike (only the delivered text waits for the exit code, so the notice sits immediately before it), so a hook killed during its wait still shows them. (#86)
 - An agent missing from a partial hc snapshot now shows as unknown, not removed, until the authoritative relist lands. (#42)
 - A mailbox that stays unreadable now logs one warning per cause until it reads fine again, instead of one per store change. (#46)
 - A mailbox append no longer fails with "Unable to verify mailbox sequence lock" when the lock holder releases while another sender is contending; this is now treated as contention and retried.

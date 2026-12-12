@@ -15,7 +15,7 @@ import {
   toolPolicyAllowsName,
   unknownFrontmatterFields,
   validateFrontmatter,
-  withDefaultEnabled,
+  withDefaults,
 } from "./agent-definitions.ts";
 
 const def = (frontmatter: DefinitionFrontmatter, name = "policy"): AgentDefinition => ({
@@ -299,7 +299,7 @@ test("context inheritance: project implies global and ancestor unless a flag opt
 });
 
 test("enabled defaults to true; summaries carry origin and model", () => {
-  const withDefault = withDefaultEnabled(def({ description: "d", model: "a/b" }));
+  const withDefault = withDefaults(def({ description: "d", model: "a/b" }));
   assert.equal(withDefault.frontmatter.enabled, true);
   assert.deepEqual(summarize(withDefault), {
     name: "policy",
@@ -309,9 +309,11 @@ test("enabled defaults to true; summaries carry origin and model", () => {
     harness: "pi",
     model: "a/b",
   });
-  assert.equal(summarize(def({ harness: "claude" })).harness, "claude");
-  assert.equal(summarize(def({ enabled: false })).enabled, false);
-  assert.equal("model" in summarize(def({ model: "  " })), false);
+  assert.equal(summarize(withDefaults(def({ harness: "claude" }))).harness, "claude");
+  assert.equal(summarize(withDefaults(def({ enabled: false }))).enabled, false);
+  assert.equal(withDefaults(def({})).frontmatter.harness, "pi");
+  assert.equal(withDefaults(def({ harness: "claude" })).frontmatter.harness, "claude");
+  assert.equal("model" in summarize(withDefaults(def({ model: "  " }))), false);
 });
 
 test("agent references report missing and disabled targets", () => {
