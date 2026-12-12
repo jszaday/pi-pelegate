@@ -77,8 +77,8 @@ export function runningTasksNotice(
   const header = `Warning: this result is not final. ${total} background task(s) were still running in the agent's process when it handed back (it was asked once to wait for or stop them):`;
   const hold =
     holdMs > 0
-      ? `While its terminal is live, it is held open until they end or delegation.closeOnResultHoldMs expires, then closed; closing stops the tasks, and a turn the agent takes after handing back is still dropped (#55).`
-      : "Closing its terminal (stop_agent, or close on result when it is on) stops them, and a turn the agent takes after handing back is still dropped (#55).";
+      ? `While its terminal is live, it is held open until they end or delegation.closeOnResultHoldMs expires, then closed; closing stops the tasks. A turn the agent takes meanwhile reaches you as a separate message.`
+      : "Closing its terminal (stop_agent, or close on result when it is on) stops them. A turn the agent takes meanwhile reaches you as a separate message.";
   const footer = `They may change the outcome. ${hold} Check with inspect_agent or resume_agent (using the result ref) before relying on this result.`;
   let used = encoder.encode(`${header}\n${footer}`).length;
   const moreBytes = encoder.encode(`\n- ... and ${total} more`).length;

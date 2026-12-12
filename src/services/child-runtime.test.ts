@@ -2128,9 +2128,7 @@ test("background: a long task list is bounded and the rest counted", async (t) =
   assert.ok(result!.runningTasks!.every((n) => !n.command.includes("\n")));
 });
 
-test("settle: a turn that settles after the result was written drops its text", async (t) => {
-  // TODO(#55): this pins the current behavior (issue #4, second bullet); when
-  // late turns are delivered, assert the second text reaches the owner instead.
+test("settle: a turn after the hand-back reaches the owner as a message on the closed request", async (t) => {
   const fx = await fixture(t);
   ready(fx.startup);
   await fx.settle({ aborted: false, finalText: "first" });
@@ -2138,5 +2136,36 @@ test("settle: a turn that settles after the result was written drops its text", 
   assert.deepEqual(
     fx.results().map((r) => r.text),
     ["first"],
+    "no second result record: the request is closed",
   );
+  const [late, ...rest] = fx.owner();
+  assert.equal(rest.length, 0);
+  assert.equal(late!.requestId, fx.firstRequest);
+  assert.match(late!.text, /after its result was handed back/);
+  assert.match(late!.text, /late outcome/);
+  assert.equal(fx.state().activeRequestId, undefined, "the assignment stays closed");
+});
+
+test("settle: a late turn with no text, or that was aborted, sends nothing", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  await fx.settle({ aborted: false, finalText: "first" });
+  await fx.settle({ aborted: false, finalText: "  " });
+  await fx.settle({ aborted: true });
+  assert.equal(fx.owner().length, 0);
+});
+
+test("settle: a late turn that failed tells the owner the cause", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  await fx.settle({ aborted: false, finalText: "first" });
+  await fx.settle({ aborted: false, error: "model exploded" });
+  const [late] = fx.owner();
+  assert.match(late!.text, /model exploded/);
+});
+
+test("settle: a settle before any request was assigned sends nothing", async (t) => {
+  const fx = await fixture(t);
+  await fx.settle({ aborted: false, finalText: "stray" });
+  assert.equal(fx.owner().length, 0);
 });

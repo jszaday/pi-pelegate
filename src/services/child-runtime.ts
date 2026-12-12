@@ -1146,9 +1146,10 @@ export class ChildRuntime implements ChildRuntimeService {
       this.#deps.logger.warn("child-runtime: metadata write failed", { error: errorText(error) });
     }
     if (!state.activeRequestId) {
-      // TODO(#55): P2. A turn that settles after the result was written (pi-bg
-      // waking the child when a task it left running ends) has no active request, so its final text
-      // is dropped and the owner never sees it. Current behavior: dropped, pinned by a test.
+      // A turn after the hand-back (pi-bg waking the child when a task it left running ends) has no
+      // request to answer; the closed request gets no second result, so its text goes to the owner
+      // as a message instead of being dropped (#55).
+      await this.#reportLateTurn(info, state);
       this.#tick();
       return;
     }
@@ -1181,6 +1182,52 @@ export class ChildRuntime implements ChildRuntimeService {
     if (this.#deps.shouldDeferSettle?.()) return;
     this.#interrupt = undefined;
     await this.#finish(info, state);
+  }
+
+  /** Tells the owner what a turn concluded after the result was already written; no new record kind. */
+  async #reportLateTurn(
+    info: Parameters<Parameters<ChildSession["onSettled"]>[0]>[0],
+    state: AgentState,
+  ): Promise<void> {
+    const requestId = state.completedRequestId;
+    if (!requestId || state.pendingAskId || info.aborted) return;
+    try {
+      const draft = await buildResult({
+        info,
+        label: state.label,
+        requestId,
+        evidence: this.#deps.evidence,
+        logger: this.#deps.logger,
+        settings: this.#settings,
+        handoff: [],
+      });
+      const body =
+        draft.outcome === "completed"
+          ? draft.text
+          : draft.error?.code === "execution_error"
+            ? draft.error.message
+            : undefined;
+      if (!body) return;
+      const record: OwnerMessageRecord = {
+        ...this.#envelope(this.#deps.ids.uuid()),
+        kind: "ownerMessage",
+        requestId,
+        piSessionId: this.#deps.session.sessionId(),
+        text: `The agent took another turn after its result was handed back (for example when a background task it left running ended). Its outcome:\n${body}`,
+        ...(draft.attachments.length > 0 ? { attachments: draft.attachments } : {}),
+      };
+      const written = this.#append("ownerMessage", record);
+      if (!written.ok)
+        this.#deps.logger.error("child-runtime: a turn after the hand-back could not be reported", {
+          requestId,
+          error: written.error.message,
+        });
+    } catch (error) {
+      this.#deps.logger.error("child-runtime: a turn after the hand-back could not be reported", {
+        requestId,
+        error: errorText(error),
+      });
+    }
   }
 
   /**

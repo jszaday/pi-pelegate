@@ -26,6 +26,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 
+- A turn a child takes after its result was handed back (for example when pi-bg wakes it because a task it left running ended) is no longer dropped: its outcome reaches the owner as a message on the closed request. (#55)
 - When a child's result append lands but its state writes keep failing, retries no longer repeat the result append (it was idempotent but pointless), and an exhausted write budget now reaches the owner as a message naming the cause and the action, not only the log. (#33)
 - An agent missing from a partial hc snapshot now shows as unknown, not removed, until the authoritative relist lands. (#42)
 - A mailbox that stays unreadable now logs one warning per cause until it reads fine again, instead of one per store change. (#46)
