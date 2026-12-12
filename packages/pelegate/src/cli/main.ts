@@ -28,10 +28,11 @@ import type { LogFields, Logger } from "../ports/runtime.ts";
 import { fileReaders, loadSettings, piSettingsPaths } from "../settings/sources.ts";
 import { PeerServiceImpl } from "../services/peers.ts";
 import { claimProcessLock, ProcessLockOccupiedError } from "../store/lock.ts";
-import { FileMailboxStore } from "../store/mailbox.ts";
+import { FileMailboxStore, isSessionId } from "../store/mailbox.ts";
 import { FilePeerInboxCollector } from "../store/peer-gc.ts";
 import { parseArgs, type Command } from "./args.ts";
 import { childRewake, childStop, openChildMcp, watchChildShutdown } from "./child-main.ts";
+import { flushStreams } from "./stdio.ts";
 import { resolveAgentDir, resolveHookSession, resolveName } from "./config.ts";
 import {
   collectText,
@@ -140,6 +141,12 @@ async function run(
   const session = resolveHookSession(env, hookInput.sessionId);
   if (!session.ok) {
     console.error(session.message);
+    return EXIT_USAGE;
+  }
+  if (!isSessionId(session.value.sessionId)) {
+    console.error(
+      `Session id ${JSON.stringify(session.value.sessionId)} cannot name an inbox: it must start with a letter or digit and contain only letters, digits, dots, underscores and dashes. Action: set PELEGATE_CLI_SESSION_ID to such an id (a UUID is fine) and run again.`,
+    );
     return EXIT_USAGE;
   }
   const clock = createNodeClock();
@@ -412,5 +419,7 @@ async function runChild(
 }
 
 process.exitCode = await main();
-// A pending hc socket or timer must not keep the process alive after the command is done.
+// A pending hc socket or timer must not keep the process alive after the command is done, but the
+// output written so far must reach a pipe first.
+await flushStreams([process.stdout, process.stderr]);
 process.exit();

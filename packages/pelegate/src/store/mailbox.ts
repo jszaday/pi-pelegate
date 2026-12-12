@@ -80,6 +80,9 @@ const SIDES: readonly RecipientSide[] = ["child", "owner", "peer"];
 /** A peer inbox is one directory named by session id; ids with separators are refused. */
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
+/** Whether `sessionId` can name a peer inbox (non-empty, no path characters). */
+export const isSessionId = (sessionId: string): boolean => SESSION_ID.test(sessionId);
+
 export type MailboxErrorCode =
   | "MAILBOX_CLAIM_OCCUPIED"
   | "UNKNOWN_KIND"
