@@ -200,6 +200,15 @@ test("a record with an unknown extra field is read by list and not quarantined",
   assert.deepEqual(rejected, []);
 });
 
+test("a listed record carries no unknown field", () => {
+  ws.store.append(box(), "request", request(1));
+  const file = toChild(1);
+  const onDisk = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+  writeFileSync(file, JSON.stringify({ ...onDisk, priority: "high" }));
+  const [record] = ws.store.list(box(), ["request"]);
+  assert.equal("priority" in record!.record, false);
+});
+
 test("a record with a wrong-typed known field is still quarantined (negative control)", () => {
   ws.store.append(box(), "request", request(1));
   const file = toChild(1);

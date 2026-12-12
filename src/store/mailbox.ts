@@ -551,7 +551,10 @@ export class FileMailboxStore implements MailboxStore {
 
   #readRecord(file: string, def: AnyKindDef): RecordKindMap[KindName] | undefined {
     const limit = numericSetting(this.#o.settings(), def.storage.sizeLimitKey);
-    return readValidated(file, tolerant(def.schema), limit) as RecordKindMap[KindName] | undefined;
+    const value = readValidated(file, tolerant(def.schema), limit);
+    return (value === undefined ? undefined : Value.Clean(def.schema, structuredClone(value))) as
+      | RecordKindMap[KindName]
+      | undefined;
   }
 
   #def(kind: KindName): AnyKindDef {
