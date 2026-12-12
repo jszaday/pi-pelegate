@@ -43,15 +43,21 @@ export const LAYER_PATHS: Record<string, string[]> = {
     "adapters/claude-queue.test.ts",
     "adapters/claude-child-session.ts",
     "adapters/claude-child-session.test.ts",
+    "adapters/claude-owner-notifier.ts",
+    "adapters/claude-owner-notifier.test.ts",
   ],
   adapters: ["adapters/"],
   // The CLI's composition root; listed before `cli` because the first match wins.
   "cli-root": ["cli/main.ts"],
   // The delegated-child half of the CLI's composition, with fake-able dependencies (no process.env).
   "cli-child-root": ["cli/child-main.ts", "cli/child-main.test.ts"],
+  // The Claude Code owner's composition, with fake-able dependencies (no process.env).
+  "cli-owner-root": ["cli/owner-main.ts", "cli/owner-main.test.ts"],
   // The MCP adapter over the tool definitions; listed before `cli` for the same reason.
   "cli-mcp-tools": ["cli/mcp-tools.ts"],
   cli: ["cli/"],
+  // The pi-free owner side (stores, OwnerSide) that the pi owner root and the CLI owner both build.
+  "owner-side": ["runtime/owner-side.ts"],
   roots: ["index.ts", "runtime/owner-root.ts", "runtime/child-root.ts"],
 };
 
@@ -198,6 +204,8 @@ export const LAYER_RULES: Record<string, LayerRule> = {
       "cli",
       "cli-mcp-tools",
       "cli-child-root",
+      "cli-owner-root",
+      "claude-adapters",
     ],
     node: true,
     pi: "none",
@@ -224,6 +232,46 @@ export const LAYER_RULES: Record<string, LayerRule> = {
     env: false,
     otherPackages: false,
   },
+  // The owner side is host-neutral: services over the stores and tool registries, no pi, no env.
+  "owner-side": {
+    imports: [
+      "settings",
+      "ports",
+      "kinds",
+      "store",
+      "definitions",
+      "core",
+      "services",
+      "tools",
+      "child-tools",
+    ],
+    node: true,
+    pi: "none",
+    typebox: "none",
+    env: false,
+    otherPackages: false,
+  },
+  // The Claude Code owner composition: the same OwnerSide as the pi owner root, minus pi.
+  "cli-owner-root": {
+    imports: [
+      "settings",
+      "ports",
+      "kinds",
+      "store",
+      "definitions",
+      "services",
+      "claude-adapters",
+      "adapters",
+      "cli",
+      "cli-mcp-tools",
+      "owner-side",
+    ],
+    node: true,
+    pi: "none",
+    typebox: "none",
+    env: false,
+    otherPackages: false,
+  },
   roots: {
     imports: [
       "settings",
@@ -240,6 +288,7 @@ export const LAYER_RULES: Record<string, LayerRule> = {
       "commands",
       "ui",
       "adapters",
+      "owner-side",
       "roots",
     ],
     node: true,

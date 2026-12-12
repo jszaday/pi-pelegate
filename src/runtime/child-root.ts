@@ -54,6 +54,7 @@ import { createChildStatusWidget, type StatusWidgetController } from "../ui/inde
 import { parseChildIdentity } from "../adapters/env-reader.ts";
 import { PiBgTasks } from "../adapters/pi-bg-tasks.ts";
 import { PiChildSession } from "../adapters/pi-child-session.ts";
+import { createProcessSignaler } from "../adapters/process-signal.ts";
 import type { ToolRegistration } from "../adapters/pi-tools.ts";
 import type { TSchema } from "typebox";
 import {
@@ -309,6 +310,7 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
             notifier: base.notifier,
             catalog: (deps.catalog ?? ((i) => defaultCatalog(deps, i)))(catalogInput),
             deps,
+            signalProcess: createProcessSignaler(),
             // ChildSession.model() is `provider/id`, as pi's --model spells it (pi-child-session.ts).
             ownerModel: () => session.model()?.id ?? modelToken(ctx),
             retention: false,

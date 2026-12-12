@@ -131,6 +131,18 @@ test("hook settings parses bare and rejects options; hook needs a known action",
   assert.match(bad(["hook", "nope"]).message, /needs an action, got "nope"/);
 });
 
+test("hook mcp-config parses bare and rejects options", () => {
+  assert.deepEqual(ok(["hook", "mcp-config"]), {
+    command: { name: "hook", action: "mcp-config" },
+    output: "json",
+  });
+  for (const argv of [
+    ["hook", "mcp-config", "--text"],
+    ["hook", "mcp-config", "x"],
+  ])
+    assert.match(bad(argv).message, /`hook mcp-config` takes no arguments or options/);
+});
+
 test("hook stop parses bare and rejects options", () => {
   assert.deepEqual(ok(["hook", "stop"]), {
     command: { name: "hook", action: "stop" },

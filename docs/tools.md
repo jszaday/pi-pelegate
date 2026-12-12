@@ -6,7 +6,7 @@ Each entry gives the purpose, the parameters (from the tool's schema), the resul
 
 ## Owner tools
 
-Owner tools are available to a top-level session and to any child whose depth is below `delegation.maxAgentDepth`.
+Owner tools are available to a top-level session and to any child whose depth is below `delegation.maxAgentDepth`. A top-level Claude Code session gets the same tools, with the same gates, from `pelegate mcp` (named `mcp__pelegate__<tool>`; see "Claude Code as an owner" in `docs/cli.md`); results and asks reach it as wake-ups through `hook rewake`, not as automatic messages.
 
 ### `delegate_agent`
 

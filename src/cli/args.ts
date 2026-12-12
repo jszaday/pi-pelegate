@@ -10,6 +10,7 @@ export type Command =
   | { name: "watch"; timeoutMs: number }
   | { name: "mcp" }
   | { name: "hook"; action: "settings" }
+  | { name: "hook"; action: "mcp-config" }
   | { name: "hook"; action: "stop" }
   | { name: "hook"; action: "rewake"; timeoutMs: number };
 
@@ -34,9 +35,10 @@ export const USAGE = [
   "  peers                        list the other live peer sessions",
   "  message <peer> <text...>     send a message to a peer (session id or unique name)",
   "  watch [--timeout-ms N]       label this terminal as a peer, print the first message, exit",
-  "  mcp                          serve whoami, list_peers and message_peer as an MCP server on stdio",
+  "  mcp                          serve pelegate's tools as an MCP server on stdio (owner tools too, outside a delegated child)",
   "  hook rewake [--timeout-ms N] run by a Claude Code asyncRewake hook: wait for a message, exit 2 with it on stderr",
   "  hook settings                print a Claude Code settings JSON that registers the rewake hook",
+  "  hook mcp-config              print the Claude Code MCP config (mcpServers) that serves pelegate's tools",
   "  hook stop                    run by a Claude Code Stop hook: in a delegated child, record the finished turn for the owner; else a no-op",
   "--text prints human-readable output instead of JSON. Put it first, or right after `message`.",
   "exit codes: 0 ok, 2 service failure, 3 watch timed out, 64 usage or configuration error",
@@ -99,7 +101,7 @@ export function parseArgs(argv: readonly string[]): ParseResult {
     }
     case "hook": {
       const [action, ...flags] = tail;
-      if (action === "settings" || action === "stop") {
+      if (action === "settings" || action === "stop" || action === "mcp-config") {
         // The output is a settings file (or nothing, for stop), so there is no output mode to select.
         if (output === "text" || flags.length > 0)
           return usage(
@@ -117,7 +119,7 @@ export function parseArgs(argv: readonly string[]): ParseResult {
         };
       }
       return usage(
-        `\`hook\` needs an action, got ${action === undefined ? "nothing" : JSON.stringify(action)}. Action: run \`pelegate hook rewake\`, \`pelegate hook stop\` or \`pelegate hook settings\`.`,
+        `\`hook\` needs an action, got ${action === undefined ? "nothing" : JSON.stringify(action)}. Action: run \`pelegate hook rewake\`, \`pelegate hook stop\`, \`pelegate hook settings\` or \`pelegate hook mcp-config\`.`,
       );
     }
     default:

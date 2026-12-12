@@ -62,8 +62,10 @@ export function createMcpServer(options: {
   tools: readonly McpTool[];
   info: McpServerInfo;
   log(message: string): void;
+  /** Called after each `tools/list` has been answered (the child hooks wait for the first). */
+  onToolsListed?(): void;
 }): McpServer {
-  const { tools, info, log } = options;
+  const { tools, info, log, onToolsListed } = options;
   const byName = new Map(tools.map((t) => [t.name, t]));
 
   async function dispatch(method: string, params: unknown): Promise<unknown> {
@@ -79,8 +81,8 @@ export function createMcpServer(options: {
       }
       case "ping":
         return {};
-      case "tools/list":
-        return {
+      case "tools/list": {
+        const listed = {
           tools: tools.map((t) => ({
             name: t.name,
             ...(t.title !== undefined ? { title: t.title } : {}),
@@ -88,6 +90,13 @@ export function createMcpServer(options: {
             inputSchema: t.inputSchema,
           })),
         };
+        try {
+          onToolsListed?.();
+        } catch (error) {
+          log(`could not record that tools were listed: ${String(error)}`);
+        }
+        return listed;
+      }
       case "tools/call": {
         if (!isObject(params) || typeof params.name !== "string")
           throw new RpcError(

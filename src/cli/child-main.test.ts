@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -15,8 +15,16 @@ import type { Env } from "../ports/runtime.ts";
 import { serializeSettings } from "../settings/resolve.ts";
 import { agentLabels } from "../services/shared/hc-labels.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
-import { childRewake, childStop, openChildMcp, type ChildContext } from "./child-main.ts";
+import { STOP_BLOCK_LIMIT } from "./child-hook.ts";
+import {
+  childRewake,
+  childStop,
+  openChildMcp,
+  watchChildShutdown,
+  type ChildContext,
+} from "./child-main.ts";
 import { parseHookInput } from "./hook.ts";
+import { createMcpServer, serveLines } from "./mcp.ts";
 
 const RUN = "11111111-1111-4111-8111-111111111111";
 const LABEL = "worker";
@@ -134,6 +142,9 @@ async function fixture(t: TestContext, options: { request?: boolean } = {}) {
   return { w, ctx, store, mailbox, queues, requestId, open, base, mailboxRoot };
 }
 
+/** For rewake tests that are not about the tool-list hold. */
+const NO_TOOLS_WAIT = { maxMs: 0, settleMs: 0 };
+
 const stopPayload = (extra: Record<string, unknown> = {}) =>
   parseHookInput(
     JSON.stringify({
@@ -170,18 +181,21 @@ test("hook rewake in child mode prints the queued text, then removes it, and exi
   const f = await fixture(t);
   const child = f.open();
   await child.started;
-  const seen: { text: string; queued: number }[] = [];
+  const dir = f.queues.injections.directory;
+  const seen: { text: string; held: number }[] = [];
   const code = await childRewake({
     ctx: f.ctx,
     timeoutMs: 5000,
     claimGuard: () => () => {},
-    err: (text) => seen.push({ text, queued: f.queues.injections.list().length }),
+    toolsWait: NO_TOOLS_WAIT,
+    err: (text) =>
+      seen.push({ text, held: readdirSync(dir).filter((n) => n.includes(".claimed-")).length }),
   });
   assert.equal(code, 2);
   assert.equal(seen.length, 1);
   assert.match(seen[0]!.text, /do the thing/);
-  assert.equal(seen[0]!.queued, 1, "the entry still exists at print time");
-  assert.equal(f.queues.injections.list().length, 0, "and is removed after the print");
+  assert.equal(seen[0]!.held, 1, "the entry is claimed, not yet deleted, at print time");
+  assert.equal(readdirSync(dir).length, 0, "and is deleted after the print");
 });
 
 test("hook rewake in child mode exits 0 on timeout and prints nothing", async (t) => {
@@ -191,6 +205,7 @@ test("hook rewake in child mode exits 0 on timeout and prints nothing", async (t
     ctx: f.ctx,
     timeoutMs: 1000,
     claimGuard: () => () => {},
+    toolsWait: NO_TOOLS_WAIT,
     err: (text) => out.push(text),
   });
   await f.w.clock.advanceAsync(1100);
@@ -214,6 +229,7 @@ test("hook rewake keeps the entry when printing fails", async (t) => {
       ctx: f.ctx,
       timeoutMs: 1000,
       claimGuard: () => () => {},
+      toolsWait: NO_TOOLS_WAIT,
       err: () => {
         throw new Error("stderr closed");
       },
@@ -227,6 +243,7 @@ test("hook stop writes a settled event and the runtime writes a completed result
   const f = await fixture(t);
   const child = f.open();
   await child.started;
+  f.queues.injections.clear(); // hook rewake delivered the first request
   childStop({ ctx: f.ctx, input: stopPayload(), err: () => {} });
   assert.equal(f.queues.settled.list().length, 1);
   await f.w.clock.advanceAsync(300);
@@ -241,10 +258,171 @@ test("hook stop writes a settled event and the runtime writes a completed result
   assert.equal(f.queues.settled.list().length, 0, "the event is consumed");
 });
 
+test("hook stop blocks the stop with queued injections and records no settle", async (t) => {
+  const f = await fixture(t, { request: false });
+  f.queues.injections.append({ text: "use tabs", mode: "steer", at: 1 });
+  f.queues.injections.append({ text: "and no semicolons", mode: "steer", at: 2 });
+  const out: string[] = [];
+  childStop({ ctx: f.ctx, input: stopPayload(), err: () => {}, out: (x) => out.push(x) });
+  assert.equal(out.length, 1);
+  assert.deepEqual(JSON.parse(out[0]!), {
+    decision: "block",
+    reason: "use tabs\n\nand no semicolons",
+  });
+  assert.equal(f.queues.injections.list().length, 0, "removed after the print");
+  assert.equal(f.queues.settled.list().length, 0, "the turn did not end, so nothing settles");
+});
+
+test("a steer arriving as the child stops continues the turn, and the next stop settles", async (t) => {
+  const f = await fixture(t);
+  const child = f.open();
+  await child.started;
+  f.queues.injections.clear(); // hook rewake delivered the first request
+  f.store.append(f.mailbox, "steer", {
+    ...f.base(),
+    kind: "steer",
+    requestId: f.requestId,
+    text: "also add a test",
+  });
+  child.runtime.poll(); // the steer is queued after the model finished but before Stop ran
+  const out: string[] = [];
+  childStop({ ctx: f.ctx, input: stopPayload(), err: () => {}, out: (x) => out.push(x) });
+  assert.match(JSON.parse(out[0]!).reason, /also add a test/);
+  await f.w.clock.advanceAsync(300);
+  await child.runtime.whenIdle();
+  assert.equal(
+    f.store.list(f.mailbox, ["result"]).length,
+    0,
+    "no result before the steer is acted on",
+  );
+  childStop({
+    ctx: f.ctx,
+    input: stopPayload({ last_assistant_message: "done with test", stop_hook_active: true }),
+    err: () => {},
+    out: (x) => out.push(x),
+  });
+  assert.equal(out.length, 1, "the second stop does not block");
+  await f.w.clock.advanceAsync(300);
+  await child.runtime.whenIdle();
+  const result = f.store.list(f.mailbox, ["result"])[0]!.record;
+  assert.equal(result.kind === "result" && result.text, "done with test");
+});
+
+test("an interrupted child finishes as interrupted and nothing is queued for its idle prompt", async (t) => {
+  const f = await fixture(t);
+  const child = f.open();
+  await child.started;
+  f.queues.injections.clear(); // hook rewake delivered the first request
+  f.store.append(f.mailbox, "interrupt", {
+    ...f.base(),
+    kind: "interrupt",
+    requestId: f.requestId,
+    text: "do this instead",
+  });
+  child.runtime.poll();
+  await f.w.clock.advanceAsync(10_000);
+  await child.runtime.whenIdle();
+  assert.equal(f.queues.injections.list().length, 0, "no hook can wake the idle prompt");
+  const result = f.store.list(f.mailbox, ["result"])[0]!.record;
+  assert.equal(result.kind === "result" && result.outcome, "interrupted", "the owner is told");
+});
+
+test("the stop and rewake hooks deliver a queued text once between them", async (t) => {
+  const f = await fixture(t, { request: false });
+  f.queues.injections.append({ text: "only once", mode: "steer", at: 1 });
+  const printed: string[] = [];
+  const stopOut: string[] = [];
+  childStop({ ctx: f.ctx, input: stopPayload(), err: () => {}, out: (x) => stopOut.push(x) });
+  assert.equal(stopOut.length, 1);
+  // The rewake hook finds the queue empty (a stale listing would lose its claim): no second print.
+  const done = childRewake({
+    ctx: f.ctx,
+    timeoutMs: 600,
+    claimGuard: () => () => {},
+    toolsWait: NO_TOOLS_WAIT,
+    err: (x) => printed.push(x),
+  });
+  await f.w.clock.advanceAsync(700);
+  assert.equal(await done, 0);
+  assert.deepEqual(printed, [], "no second delivery and no ENOENT report");
+});
+
+test("a claimed entry cannot be claimed again until it is restored", async (t) => {
+  const f = await fixture(t, { request: false });
+  f.queues.injections.append({ text: "x", mode: "steer", at: 1 });
+  const name = f.queues.injections.list()[0]!.name;
+  const first = f.queues.injections.claim(name);
+  assert.ok(first);
+  assert.equal(f.queues.injections.claim(name), undefined, "the second reader loses");
+  f.queues.injections.release(first, "restore");
+  assert.ok(f.queues.injections.claim(name), "a restored entry can be claimed again");
+});
+
+test("hook stop keeps the queue and blocks nothing when stdout is closed (EPIPE)", async (t) => {
+  const f = await fixture(t, { request: false });
+  f.queues.injections.append({ text: "keep", mode: "steer", at: 1 });
+  assert.throws(() =>
+    childStop({
+      ctx: f.ctx,
+      input: stopPayload(),
+      err: () => {},
+      out: () => {
+        throw Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+      },
+    }),
+  );
+  assert.equal(f.queues.injections.list().length, 1, "restored for the next reader");
+});
+
+test("after the Claude Code block cap hook stop settles and leaves the queue", async (t) => {
+  const f = await fixture(t, { request: false });
+  const out: string[] = [];
+  const stop = (extra: Record<string, unknown>) => {
+    f.queues.injections.append({ text: "more", mode: "steer", at: 1 });
+    childStop({ ctx: f.ctx, input: stopPayload(extra), err: () => {}, out: (x) => out.push(x) });
+  };
+  stop({}); // a fresh stop blocks once
+  for (let i = 1; i < STOP_BLOCK_LIMIT; i++) stop({ stop_hook_active: true });
+  assert.equal(out.length, STOP_BLOCK_LIMIT, "blocked up to the limit");
+  assert.equal(f.queues.settled.list().length, 0);
+  stop({ stop_hook_active: true }); // one more would be overridden by Claude Code
+  assert.equal(out.length, STOP_BLOCK_LIMIT, "no further block");
+  assert.equal(f.queues.settled.list().length, 1, "the turn is recorded as finished");
+  assert.equal(f.queues.injections.list().length, 1, "the text waits for the next wake");
+});
+
+test("hook stop prints nothing and settles when no injection is queued", async (t) => {
+  const f = await fixture(t, { request: false });
+  const out: string[] = [];
+  childStop({ ctx: f.ctx, input: stopPayload(), err: () => {}, out: (x) => out.push(x) });
+  assert.deepEqual(out, []);
+  assert.equal(f.queues.settled.list().length, 1);
+});
+
+test("hook stop keeps the injection and records no settle when the decision cannot be written", async (t) => {
+  const f = await fixture(t, { request: false });
+  f.queues.injections.append({ text: "keep me", mode: "steer", at: 1 });
+  assert.throws(
+    () =>
+      childStop({
+        ctx: f.ctx,
+        input: stopPayload(),
+        err: () => {},
+        out: () => {
+          throw new Error("stdout closed");
+        },
+      }),
+    /stdout closed/,
+  );
+  assert.equal(f.queues.injections.list().length, 1);
+  assert.equal(f.queues.settled.list().length, 0);
+});
+
 test("hook stop with an empty final text yields a failed empty_result", async (t) => {
   const f = await fixture(t);
   const child = f.open();
   await child.started;
+  f.queues.injections.clear(); // hook rewake delivered the first request
   childStop({ ctx: f.ctx, input: stopPayload({ last_assistant_message: "" }), err: () => {} });
   await f.w.clock.advanceAsync(300);
   await child.runtime.whenIdle();
@@ -266,6 +444,7 @@ test("stop_hook_active is recorded and the turn still settles", async (t) => {
   const f = await fixture(t);
   const child = f.open();
   await child.started;
+  f.queues.injections.clear(); // hook rewake delivered the first request
   childStop({ ctx: f.ctx, input: stopPayload({ stop_hook_active: true }), err: () => {} });
   assert.equal(f.queues.settled.list()[0]!.value.stopHookActive, true);
   await f.w.clock.advanceAsync(300);
@@ -299,6 +478,7 @@ test("a reply record reaches the queue as a prompt after await_owner", async (t)
   const asked = await awaitOwner.call({ question: "which db?" });
   assert.equal(asked.isError, false, asked.text);
   const ask = f.store.list(f.mailbox, ["ask"])[0]!.record;
+  f.queues.injections.clear(); // hook rewake delivered the first request
   childStop({ ctx: f.ctx, input: stopPayload({ last_assistant_message: "asked" }), err: () => {} });
   await f.w.clock.advanceAsync(300);
   await child.runtime.whenIdle();
@@ -377,4 +557,121 @@ test("a mailbox that is a symlink is refused", async (t) => {
     () => childStop({ ctx: bad, input: stopPayload(), err: () => {} }),
     /does not exist or is not a plain directory/,
   );
+});
+
+test("the real server loop lists the child tools before start() has finished", async (t) => {
+  const f = await fixture(t);
+  const child = f.open();
+  const server = createMcpServer({
+    tools: child.tools,
+    info: { name: "pelegate", version: TEST_VERSION },
+    log: () => {},
+    onToolsListed: () => child.markToolsListed(),
+  });
+  const frames = [
+    { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } },
+    { jsonrpc: "2.0", method: "notifications/initialized" },
+    { jsonrpc: "2.0", id: 2, method: "tools/list" },
+  ];
+  const out: unknown[] = [];
+  await serveLines(
+    server,
+    (async function* () {
+      for (const frame of frames) yield JSON.stringify(frame);
+    })(),
+    (frame) => out.push(JSON.parse(frame)),
+  );
+  const list = out.find((r) => (r as { id: number }).id === 2) as {
+    result: { tools: { name: string; inputSchema: { type: string } }[] };
+  };
+  assert.deepEqual(list.result.tools.map((x) => x.name).sort(), [
+    "attach_handoff",
+    "await_owner",
+    "notify_owner",
+    "whoami",
+  ]);
+  for (const tool of list.result.tools) assert.equal(tool.inputSchema.type, "object");
+  assert.ok(existsSync(join(f.mailbox, "claude-tools-listed")), "the listing is recorded");
+  await child.started;
+});
+
+const rewakeOf = (f: Awaited<ReturnType<typeof fixture>>, out: string[], timeoutMs = 60_000) =>
+  childRewake({
+    ctx: f.ctx,
+    timeoutMs,
+    claimGuard: () => () => {},
+    err: (text) => out.push(text),
+  });
+
+test("hook rewake holds the first wake until the tools are listed, then delivers it", async (t) => {
+  const f = await fixture(t);
+  const child = f.open();
+  await child.started;
+  const out: string[] = [];
+  const done = rewakeOf(f, out);
+  await f.w.clock.advanceAsync(2000);
+  assert.deepEqual(out, [], "nothing is printed before tools/list was answered");
+  child.markToolsListed();
+  await f.w.clock.advanceAsync(2000);
+  assert.equal(await done, 2);
+  assert.match(out[0]!, /do the thing/);
+});
+
+test("hook rewake wakes anyway when the tools are never listed, and a stale marker does not count", async (t) => {
+  const f = await fixture(t);
+  writeFileSync(join(f.mailbox, "claude-tools-listed"), "");
+  const child = f.open(); // a new process clears an earlier process's marker
+  await child.started;
+  assert.ok(!existsSync(join(f.mailbox, "claude-tools-listed")));
+  const out: string[] = [];
+  const done = rewakeOf(f, out);
+  await f.w.clock.advanceAsync(10_000);
+  assert.deepEqual(out, [], "still held at 10 s");
+  await f.w.clock.advanceAsync(12_000);
+  assert.equal(await done, 2);
+  assert.equal(out.length, 1);
+});
+
+test("SIGTERM and a stdout error close the child once and exit, with cause and action for the error", async () => {
+  const { EventEmitter } = await import("node:events");
+  const run = async (
+    trigger: (
+      signals: InstanceType<typeof EventEmitter>,
+      out: InstanceType<typeof EventEmitter>,
+    ) => void,
+  ) => {
+    const signals = new EventEmitter();
+    const stdout = new EventEmitter();
+    const log: string[] = [];
+    const exits: number[] = [];
+    let closes = 0;
+    watchChildShutdown({
+      signals,
+      stdout,
+      close: async () => void closes++,
+      log: (text) => log.push(text),
+      exit: (code) => exits.push(code),
+    });
+    trigger(signals, stdout);
+    trigger(signals, stdout);
+    await new Promise((resolve) => setImmediate(resolve));
+    return { log, exits, closes };
+  };
+  const term = await run((signals) => signals.emit("SIGTERM"));
+  assert.deepEqual([term.closes, term.exits, term.log], [1, [0], []]);
+  const epipe = await run((_, out) => out.emit("error", new Error("write EPIPE")));
+  assert.deepEqual([epipe.closes, epipe.exits], [1, [0]]);
+  assert.match(epipe.log[0]!, /write EPIPE.*Action:/);
+});
+
+test("the rewake guard is keyed on the mailbox, not the session id", async (t) => {
+  const f = await fixture(t, { request: false });
+  const keys: string[] = [];
+  await childRewake({
+    ctx: { ...f.ctx, sessionId: "33333333-3333-4333-8333-333333333333" },
+    timeoutMs: 1000,
+    claimGuard: (key) => (keys.push(key), undefined),
+    err: () => {},
+  });
+  assert.deepEqual(keys, [f.mailbox]);
 });

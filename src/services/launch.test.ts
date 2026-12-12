@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
+import { CLAUDE_CHILD_PREAMBLE } from "../core/claude-launch.ts";
 import {
   buildLaunch,
   childEnv,
@@ -355,6 +356,8 @@ test("a claude launch builds the frozen argv, with inline JSON that parses back 
     "mcp__pelegate__*",
     "--model",
     "opus",
+    "--append-system-prompt",
+    CLAUDE_CHILD_PREAMBLE,
     "--verbose",
   ]);
   for (const pi of ["--extension", "--approve", "--thinking", "--skill"])

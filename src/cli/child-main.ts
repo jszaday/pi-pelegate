@@ -10,6 +10,7 @@
 // A child at any depth gets the child tools and `whoami` only: no owner tools, so it cannot delegate
 // onward (TODO(#76)).
 
+import { existsSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { parseChildIdentity } from "../adapters/env-reader.ts";
 import { ClaudeChildSession } from "../adapters/claude-child-session.ts";
@@ -23,7 +24,13 @@ import { ChildRuntime } from "../services/child-runtime.ts";
 import { FileEvidenceStore } from "../store/evidence.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
 import { resolveResultRef } from "../store/result-refs.ts";
-import { waitForInjection, recordSettle } from "./child-hook.ts";
+import {
+  STOP_BLOCK_LIMIT,
+  blockStopOnInjections,
+  waitForInjection,
+  waitForTools,
+  recordSettle,
+} from "./child-hook.ts";
 import type { HookInput } from "./hook.ts";
 import type { McpTool } from "./mcp.ts";
 import { mcpTools } from "./mcp-tools.ts";
@@ -33,6 +40,12 @@ import { EXIT_OK, EXIT_REWAKE } from "./run.ts";
 const REWAKE_POLL_MS = 250; // pelegate-protocol: wake latency bound, not a setting
 /** The final text a Stop hook records; JSON escaping at worst sextuples it, which stays under the queue cap. */
 const MAX_FINAL_TEXT_BYTES = 2 * 1024 * 1024; // pelegate-protocol: bounded so the settled file fits QUEUE_MAX_BYTES
+
+/** The longest `hook rewake` holds the first wake for the tool list; then it wakes regardless. */
+const TOOLS_WAIT_MS = 20_000; // pelegate-protocol: bound on a client that never lists tools
+/** Extra hold once the tools are listed, for Claude Code to register them before its next request. */
+// TODO(#73): P3. Kept at 500 ms: one live first-turn run at 0 worked (n=1), too few to drop it.
+const TOOLS_SETTLE_MS = 500; // pelegate-protocol: client registration delay, only one sample at 0
 
 export interface ChildContext {
   env: Env;
@@ -61,6 +74,9 @@ export function childIdentityOf(
   return parsed.value;
 }
 
+/** The file the MCP server writes once it has answered `tools/list`; it lives in the mailbox. */
+const toolsListedMarker = (mailbox: string) => join(mailbox, "claude-tools-listed");
+
 function queuesOf(ctx: ChildContext, warn?: (m: string) => void): ClaudeQueues {
   const identity = childIdentityOf(ctx);
   return openClaudeQueues(
@@ -73,22 +89,37 @@ function queuesOf(ctx: ChildContext, warn?: (m: string) => void): ClaudeQueues {
 export interface ChildRewake {
   ctx: ChildContext;
   timeoutMs: number;
-  /** The single-instance guard of this session's rewake watch; undefined means another holds it. */
-  claimGuard(): (() => void) | undefined;
+  /**
+   * The single-instance guard of this child's rewake watch, keyed on its mailbox (not the session
+   * id, which changes after `/clear` and would let two watches read one queue); undefined means
+   * another holds it.
+   */
+  claimGuard(key: string): (() => void) | undefined;
   /** stderr: the wake text, and the one-line failures. */
   err(text: string): void;
+  /** Overrides how long the first wake waits for the tool list (tests); the defaults above otherwise. */
+  toolsWait?: { maxMs: number; settleMs: number };
 }
 
 /** `hook rewake` in a child: exit 2 with the queued text on stderr, else 0. */
 export async function childRewake(o: ChildRewake): Promise<number> {
-  const release = o.claimGuard();
-  if (release === undefined) return EXIT_OK; // another watch is armed for this session
+  const release = o.claimGuard(childIdentityOf(o.ctx).child.mailbox);
+  if (release === undefined) return EXIT_OK; // another watch is armed for this child
   try {
     const queues = queuesOf(o.ctx);
+    const marker = toolsListedMarker(childIdentityOf(o.ctx).child.mailbox);
+    const started = o.ctx.clock.now();
+    await waitForTools({
+      listed: () => existsSync(marker),
+      clock: o.ctx.clock,
+      maxMs: Math.min(o.toolsWait?.maxMs ?? TOOLS_WAIT_MS, o.timeoutMs),
+      pollMs: REWAKE_POLL_MS,
+      settleMs: o.toolsWait?.settleMs ?? TOOLS_SETTLE_MS,
+    });
     const outcome = await waitForInjection({
       source: queues.injections,
       clock: o.ctx.clock,
-      timeoutMs: o.timeoutMs,
+      timeoutMs: Math.max(0, o.timeoutMs - (o.ctx.clock.now() - started)),
       pollMs: REWAKE_POLL_MS,
       print: o.err,
     });
@@ -98,15 +129,92 @@ export async function childRewake(o: ChildRewake): Promise<number> {
   }
 }
 
+/** The slice of an event emitter the shutdown wiring needs (`process` and `process.stdout` fit). */
+export interface Emitter {
+  on(event: string, listener: (...args: any[]) => void): unknown; // eslint-disable-line @typescript-eslint/no-explicit-any
+}
+
+/**
+ * Shuts a child's MCP process down cleanly: SIGTERM and SIGINT, and an async error on stdout (EPIPE
+ * when Claude Code closed the pipe), run `close` (runtime stop, session dispose) once and then exit.
+ * A stdout error says its cause and action on stderr first.
+ */
+export function watchChildShutdown(o: {
+  signals: Emitter;
+  stdout: Emitter;
+  close(): Promise<void>;
+  log(text: string): void;
+  exit(code: number): void;
+}): void {
+  let closing = false;
+  const shutdown = (code: number) => {
+    if (closing) return;
+    closing = true;
+    void o
+      .close()
+      .catch((error: unknown) =>
+        o.log(
+          `pelegate mcp: shutdown failed: ${error instanceof Error ? error.message : String(error)}. Action: none needed unless the owner reports this agent stuck; then stop and restart it.`,
+        ),
+      )
+      .finally(() => o.exit(code));
+  };
+  for (const signal of ["SIGTERM", "SIGINT"]) o.signals.on(signal, () => shutdown(EXIT_OK));
+  o.stdout.on("error", (error: unknown) => {
+    o.log(
+      `pelegate mcp: cannot write to stdout (${error instanceof Error ? error.message : String(error)}). Action: Claude Code closed the connection; restart the MCP server from the client.`,
+    );
+    shutdown(EXIT_OK);
+  });
+}
+
 export interface ChildStop {
   ctx: ChildContext;
   input: HookInput;
   err(text: string): void;
+  /** stdout, where Claude Code reads the Stop decision; defaults to the process's. */
+  out?(text: string): void;
 }
 
-/** `hook stop` in a child: records the finished turn where the MCP server's runtime reads it. */
+/** The consecutive-block counter of `hook stop`; a file in the mailbox, since each hook is a process. */
+const stopBlocksFile = (mailbox: string) => join(mailbox, "claude-stop-blocks");
+
+function readStopBlocks(file: string): number {
+  try {
+    const n = Number(readFileSync(file, "utf8"));
+    return Number.isInteger(n) && n > 0 ? n : 0;
+  } catch {
+    return 0; // missing or unreadable: no earlier block is known
+  }
+}
+
+/**
+ * `hook stop` in a child. With injections queued (a steer or reply that arrived mid-turn) it blocks
+ * the stop with their text and records nothing; otherwise it records the finished turn where the
+ * MCP server's runtime reads it. After `STOP_BLOCK_LIMIT` blocks in a row (`stop_hook_active` says
+ * Claude is continuing because of a Stop hook) it records the settle instead and leaves the queue
+ * for the next `hook rewake`, because Claude Code would override a further block. The text goes to
+ * stdout with a synchronous write, so a closed pipe throws before any entry is deleted.
+ */
 export function childStop(o: ChildStop): void {
   const queues = queuesOf(o.ctx);
+  const counter = stopBlocksFile(childIdentityOf(o.ctx).child.mailbox);
+  const inARow = o.input.stopHookActive === true ? readStopBlocks(counter) : 0;
+  if (inARow >= STOP_BLOCK_LIMIT) {
+    o.err(
+      `pelegate hook stop: Claude Code allows ${STOP_BLOCK_LIMIT + 1} stop blocks in a row, so this turn is recorded as finished and the queued message waits for the next wake. Action: none needed; steer again if it is not acted on.`,
+    );
+  } else if (
+    blockStopOnInjections({
+      source: queues.injections,
+      out: o.out ?? ((text) => void writeSync(1, text)),
+      err: o.err,
+    })
+  ) {
+    writeFileSync(counter, String(inARow + 1), { mode: 0o600 }); // pelegate-protocol: owner-only file mode
+    return;
+  }
+  rmSync(counter, { force: true });
   recordSettle({
     input: o.input,
     fallbackSessionId: o.ctx.sessionId,
@@ -135,6 +243,8 @@ export interface ChildMcp {
   session: ClaudeChildSession;
   /** Resolves when startup has finished; a refusal is logged, never thrown. */
   started: Promise<ChildStartup | undefined>;
+  /** Records that `tools/list` was answered, which releases a waiting `hook rewake`. */
+  markToolsListed(): void;
   close(): Promise<void>;
 }
 
@@ -176,6 +286,8 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
     clock: ctx.clock,
     logger,
   });
+  const marker = toolsListedMarker(identity.child.mailbox);
+  rmSync(marker, { force: true }); // an earlier process's answer is not this one's
   session.open(); // before start(): it empties the queues the request is about to enter
   const rt = new ChildRuntime({
     clock: ctx.clock,
@@ -203,6 +315,7 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
     child: rt,
   });
   const abort = new AbortController();
+  let closed: Promise<void> | undefined;
   const started = rt
     .start(abort.signal)
     .then((startup) => {
@@ -222,11 +335,17 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
     runtime: rt,
     session,
     started,
-    async close() {
-      abort.abort();
-      await started;
-      await rt.stop();
-      session.dispose();
+    markToolsListed() {
+      writeFileSync(marker, "", { mode: 0o600 }); // pelegate-protocol: owner-only file mode
+    },
+    close() {
+      closed ??= (async () => {
+        abort.abort();
+        await started;
+        await rt.stop();
+        session.dispose();
+      })();
+      return closed; // once: a signal and the end of input can both ask
     },
   };
 }
