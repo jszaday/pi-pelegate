@@ -13,6 +13,9 @@ import { renderHelp } from "./help.ts";
 
 export { DEFAULT_REWAKE_TIMEOUT_MS, DEFAULT_WATCH_TIMEOUT_MS };
 
+/** The longest delay `setTimeout` honors; a larger one fires at once, so it is refused here. */
+export const MAX_TIMEOUT_MS = 2147483647; // pelegate-protocol: the 32-bit signed limit of Node timers
+
 export type OutputMode = "json" | "text";
 
 export type Command =
@@ -133,7 +136,10 @@ export function parseArgs(argv: readonly string[], version = "unknown"): ParseRe
     if (words.length > 0) return unknownCommand(words.join(" "));
     return shown(renderHelp([])!);
   }
-  if (words[0] === "version") return shown(`pelegate ${version}`);
+  if (words[0] === "version") {
+    const rest = argv.filter((_, i) => !wordIndexes.includes(i));
+    return rest.length > 0 ? noArguments("version", rest) : shown(`pelegate ${version}`);
+  }
   if (words.length === 0)
     return usage(
       "No command given. Action: run `pelegate --help` to list the commands, for example `pelegate peers`.",
@@ -158,6 +164,11 @@ export function parseArgs(argv: readonly string[], version = "unknown"): ParseRe
   return parseCommand(spec, rest);
 }
 
+const noArguments = (name: string, rest: readonly string[]) =>
+  usage(
+    `\`${name}\` takes no arguments or options, got ${JSON.stringify(rest.join(" "))}. Action: run plain \`pelegate ${name}\`.`,
+  );
+
 function parseCommand(spec: CommandSpec, rest: readonly string[]): ParseResult {
   const name = label(spec);
   const flags = new Map<string, string>();
@@ -165,10 +176,7 @@ function parseCommand(spec: CommandSpec, rest: readonly string[]): ParseResult {
   let text = false;
   const takesNothing = spec.flags.length === 0 && !spec.text;
   if (takesNothing) {
-    if (rest.length > 0)
-      return usage(
-        `\`${name}\` takes no arguments or options, got ${JSON.stringify(rest.join(" "))}. Action: run plain \`pelegate ${name}\`.`,
-      );
+    if (rest.length > 0) return noArguments(name, rest);
   }
   let optionsOpen = true;
   for (let i = 0; i < rest.length; i++) {
@@ -201,6 +209,10 @@ function parseCommand(spec: CommandSpec, rest: readonly string[]): ParseResult {
     if (raw === undefined || !/^[1-9][0-9]*$/.test(raw))
       return usage(
         `\`${flag.long}\` needs a positive whole number of milliseconds, got ${raw === undefined ? "nothing" : JSON.stringify(raw)}. Action: pass e.g. \`${flag.long} 60000\`.`,
+      );
+    if (Number(raw) > MAX_TIMEOUT_MS)
+      return usage(
+        `\`${flag.long}\` is at most ${MAX_TIMEOUT_MS} milliseconds (about 24 days), got ${JSON.stringify(raw)}. Action: pass a smaller value.`,
       );
     flags.set(flag.long, raw);
   }

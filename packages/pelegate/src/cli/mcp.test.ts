@@ -104,10 +104,28 @@ test("tools/call with a missing arguments field passes {}", async () => {
 
 test("tools/call with an unknown tool or bad params is -32602 with an action", async () => {
   const { rpc } = make();
-  for (const params of [{ name: "nope" }, {}, { name: "echo", arguments: [1] }]) {
+  for (const params of [
+    { name: "nope" },
+    {},
+    { name: "echo", arguments: [1] },
+    { name: "echo", arguments: null },
+  ]) {
     const r = await rpc({ jsonrpc: "2.0", id: 6, method: "tools/call", params });
     assert.equal(r.error.code, -32602);
     assert.match(r.error.message, /Action:/);
+  }
+});
+
+test("a frame without jsonrpc 2.0 is -32600, not served", async () => {
+  const { rpc } = make();
+  for (const frame of [
+    { jsonrpc: "1.0", id: 1, method: "ping" },
+    { id: 1, method: "ping" },
+    { jsonrpc: 2, id: 1, method: "ping" },
+  ]) {
+    const r = await rpc(frame);
+    assert.equal(r.error.code, -32600, JSON.stringify(frame));
+    assert.equal(r.id, null);
   }
 });
 

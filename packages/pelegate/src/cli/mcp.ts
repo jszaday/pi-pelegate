@@ -109,7 +109,7 @@ export function createMcpServer(options: {
             INVALID_PARAMS,
             `Unknown tool ${JSON.stringify(params.name)}. Action: call tools/list for the available tools.`,
           );
-        const args = params.arguments ?? {};
+        const args = params.arguments === undefined ? {} : params.arguments;
         if (!isObject(args))
           throw new RpcError(
             INVALID_PARAMS,
@@ -138,11 +138,11 @@ export function createMcpServer(options: {
           "Frame is not valid JSON. Action: send one JSON-RPC object per line.",
         );
       }
-      if (!isObject(message) || typeof message.method !== "string")
+      if (!isObject(message) || message.jsonrpc !== "2.0" || typeof message.method !== "string")
         return failure(
           null,
           INVALID_REQUEST,
-          "Frame is not a JSON-RPC request or notification (needs a string `method`; batches are not supported). Action: send one request object per line.",
+          'Frame is not a JSON-RPC 2.0 request or notification (needs `jsonrpc: "2.0"` and a string `method`; batches are not supported). Action: send one request object per line.',
         );
       const hasId = "id" in message;
       const id = message.id;

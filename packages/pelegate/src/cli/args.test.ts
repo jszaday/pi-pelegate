@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { HOOK_TIMEOUT_SECONDS } from "./hook.ts";
-import { DEFAULT_REWAKE_TIMEOUT_MS, DEFAULT_WATCH_TIMEOUT_MS, parseArgs } from "./args.ts";
+import {
+  DEFAULT_REWAKE_TIMEOUT_MS,
+  DEFAULT_WATCH_TIMEOUT_MS,
+  MAX_TIMEOUT_MS,
+  parseArgs,
+} from "./args.ts";
 
 function ok(argv: string[]) {
   const r = parseArgs(argv);
@@ -68,6 +73,25 @@ test("watch rejects a missing, zero, negative, fractional or non-numeric timeout
     assert.match(bad(argv).message, /positive whole number/, String(raw));
   }
   assert.match(bad(["watch", "--nope"]).message, /Unknown option "--nope" for `watch`/);
+});
+
+test("watch and hook rewake refuse a timeout the timer cannot honor", () => {
+  assert.equal(ok(["watch", "--timeout-ms", String(MAX_TIMEOUT_MS)]).command.name, "watch");
+  for (const argv of [["watch"], ["hook", "rewake"]])
+    for (const raw of [String(MAX_TIMEOUT_MS + 1), "999999999999999999999999"])
+      assert.match(bad([...argv, "--timeout-ms", raw]).message, /is at most 2147483647/, raw);
+});
+
+test("the version command takes no arguments or options", () => {
+  for (const argv of [
+    ["version", "unexpected"],
+    ["version", "--text"],
+    ["version", "--", "x"],
+  ]) {
+    const r = bad(argv);
+    assert.ok(!r.help, JSON.stringify(argv));
+    assert.match(r.message, /`version` takes no arguments or options/);
+  }
 });
 
 test("no command, an unknown command and --help", () => {
