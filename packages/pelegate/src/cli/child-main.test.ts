@@ -15,7 +15,7 @@ import type { Env } from "../ports/runtime.ts";
 import { serializeSettings } from "../settings/resolve.ts";
 import { agentLabels } from "../services/shared/hc-labels.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
-import { STOP_BLOCK_LIMIT } from "./child-hook.ts";
+import { STOP_BLOCK_LIMIT, waitForInjection } from "./child-hook.ts";
 import {
   childRewake,
   childStop,
@@ -675,4 +675,34 @@ test("the rewake guard is keyed on the mailbox, not the session id", async (t) =
     err: () => {},
   });
   assert.deepEqual(keys, [f.mailbox]);
+});
+
+test("hook rewake in child mode reports a failed removal through the warning sink, not the delivered text", async (t) => {
+  const f = await fixture(t);
+  const child = f.open();
+  await child.started;
+  const source = f.queues.injections;
+  const failing = {
+    list: () => source.list(),
+    claim: (name: string) => source.claim(name),
+    release: (entry: Parameters<typeof source.release>[0], outcome: "delivered" | "restore") => {
+      if (outcome === "delivered") throw new Error("disk full");
+      source.release(entry, outcome);
+    },
+  };
+  const delivered: string[] = [];
+  const warned: string[] = [];
+  const outcome = await waitForInjection({
+    source: failing,
+    clock: f.w.clock,
+    timeoutMs: 1000,
+    pollMs: 10,
+    print: (text) => delivered.push(text),
+    err: (text) => warned.push(text),
+  });
+  assert.equal(outcome, "delivered");
+  assert.equal(delivered.length, 1);
+  assert.match(delivered[0]!, /do the thing/);
+  assert.equal(warned.length, 1);
+  assert.match(warned[0]!, /could not remove the delivered message .*disk full/);
 });

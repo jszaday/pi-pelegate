@@ -4,6 +4,7 @@ import type {
   AgentDefinition,
   DefinitionFrontmatter,
   DefinitionSummary,
+  ResolvedDefinition,
 } from "../ports/definitions.ts";
 
 export const VALID_THINKING_LEVELS = [
@@ -217,24 +218,29 @@ export function mergeBody(base: string, override: string, mode: BodyMode): strin
   return override;
 }
 
-export function withDefaultEnabled(definition: AgentDefinition): AgentDefinition {
+/** Fills the defaults every reader of a listed definition relies on: enabled, and the pi harness. */
+export function withDefaults(definition: AgentDefinition): ResolvedDefinition {
   return {
     ...definition,
-    frontmatter: { ...definition.frontmatter, enabled: definition.frontmatter.enabled ?? true },
+    frontmatter: {
+      ...definition.frontmatter,
+      enabled: definition.frontmatter.enabled ?? true,
+      harness: definition.frontmatter.harness ?? "pi",
+    },
   };
 }
 
 export const definitionEnabled = (definition: AgentDefinition): boolean =>
   definition.frontmatter.enabled !== false;
 
-export function summarize(definition: AgentDefinition): DefinitionSummary {
+export function summarize(definition: ResolvedDefinition): DefinitionSummary {
   const { description, model, harness } = definition.frontmatter;
   return {
     name: definition.name,
     ...(typeof description === "string" ? { description } : {}),
     origin: definition.origin,
     enabled: definitionEnabled(definition),
-    harness: harness ?? "pi",
+    harness,
     ...(typeof model === "string" && model.trim() ? { model } : {}),
   };
 }

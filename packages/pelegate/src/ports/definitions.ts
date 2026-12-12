@@ -47,8 +47,13 @@ export interface DefinitionSummary {
   model?: string;
 }
 
+/** A definition as the catalog lists it: `enabled` and `harness` are resolved, so readers need no default of their own. */
+export type ResolvedDefinition = AgentDefinition & {
+  frontmatter: Required<Pick<DefinitionFrontmatter, "enabled" | "harness">>;
+};
+
 export interface DefinitionListing {
-  definitions: AgentDefinition[];
+  definitions: ResolvedDefinition[];
   /** Cause-and-action messages for files that were skipped. */
   warnings: string[];
 }

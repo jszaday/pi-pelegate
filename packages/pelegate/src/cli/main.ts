@@ -84,7 +84,7 @@ async function main(): Promise<number> {
   // `hook rewake` exits 2 only on a delivery; any failure, even a parse error, exits 0 with a line.
   if (isRewakeInvocation(argv))
     return rewakeExit(
-      (err) => run(argv, err),
+      (io) => run(argv, io.err, io.deliver),
       (t) => console.error(t),
     );
   // `hook stop` always exits 0 (it blocks a stop only to deliver queued injections); a failure says so on one stderr line.
@@ -96,10 +96,11 @@ async function main(): Promise<number> {
   return run(argv);
 }
 
-/** `err` is where stderr text goes; `hook rewake` passes `rewakeExit`'s, which leads a delivery with the notice. */
+/** `err` is where stderr text goes; `deliver` is where `hook rewake` writes the delivered text, which `rewakeExit` leads with the notice. */
 async function run(
   argv: string[],
   err: (text: string) => void = (text) => console.error(text),
+  deliver: (text: string) => void = err,
 ): Promise<number> {
   const parsed = parseArgs(argv, packageVersion());
   if (!parsed.ok) {
@@ -202,6 +203,7 @@ async function run(
         hookInput,
         claimRewakeGuard,
         err,
+        deliver,
       });
     } finally {
       await hc.close();
@@ -269,6 +271,7 @@ async function run(
       },
       out: (text) => console.log(text),
       err,
+      deliver,
       claimRewakeGuard,
       claimWakeGuard,
       // Only a non-child `hook rewake` reads the owner wake queue; a failure to open it (a link
@@ -350,6 +353,7 @@ async function runChild(
     hookInput: ReturnType<typeof parseHookInput>;
     claimRewakeGuard: (key?: string) => (() => void) | undefined;
     err: (text: string) => void;
+    deliver: (text: string) => void;
   },
 ): Promise<number> {
   const { ctx, logger } = deps;
@@ -359,6 +363,7 @@ async function runChild(
       timeoutMs: command.timeoutMs,
       claimGuard: deps.claimRewakeGuard,
       err: deps.err,
+      deliver: deps.deliver,
     });
   if (command.name === "hook") {
     childStop({ ctx, input: deps.hookInput, err: (text) => console.error(text) });

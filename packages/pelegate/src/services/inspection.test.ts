@@ -9,7 +9,11 @@ import {
 } from "../../test/support/service-harness.ts";
 import { FakeSessions, launchAgent, settle } from "../../test/support/status-world.ts";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
-import type { AgentDefinition, DefinitionCatalog } from "../ports/definitions.ts";
+import type {
+  AgentDefinition,
+  DefinitionCatalog,
+  ResolvedDefinition,
+} from "../ports/definitions.ts";
 import { FileEvidenceStore } from "../store/evidence.ts";
 import { resolveResultRef } from "../store/result-refs.ts";
 import { AgentInspectionService } from "./inspection.ts";
@@ -20,11 +24,11 @@ type Patch = Parameters<typeof settingsWith>[0];
 const definition = (
   name: string,
   frontmatter: AgentDefinition["frontmatter"] = {},
-): AgentDefinition => ({
+): ResolvedDefinition => ({
   name,
   path: `/defs/${name}.md`,
   origin: "global",
-  frontmatter,
+  frontmatter: { enabled: true, harness: "pi", ...frontmatter },
   body: "",
 });
 
@@ -32,7 +36,7 @@ function setup(
   t: test.TestContext,
   patch?: Patch,
   options: {
-    definitions?: AgentDefinition[];
+    definitions?: ResolvedDefinition[];
     warnings?: string[];
     identity?: ReturnType<typeof childIdentity>;
   } = {},

@@ -274,28 +274,75 @@ const ENVELOPE = '<pelegate from="child:x" kind="result">\ndone\n</pelegate>';
 test("rewakeExit leads a delivery with the notice and keeps the envelope after it unchanged", async () => {
   const lines: string[] = [];
   const code = await rewakeExit(
-    async (err) => {
-      err(ENVELOPE);
+    async (io) => {
+      io.deliver(ENVELOPE);
       return 2;
     },
     (t) => lines.push(t),
   );
   assert.equal(code, 2);
   assert.deepEqual(lines, [WAKE_NOTICE, ENVELOPE]);
-  assert.match(WAKE_NOTICE, /^pelegate: this is a delivered message, not an error/);
+  assert.match(WAKE_NOTICE, /^pelegate: delivered message follows; this is not an error\.$/);
+  // It leads child-side injections too, so it must not claim a hook failed.
+  assert.doesNotMatch(WAKE_NOTICE, /hook failed/);
+});
+
+test("rewakeExit passes warnings through as they happen and holds only the delivery", async () => {
+  const lines: string[] = [];
+  let seenBeforeExit: string[] = [];
+  const code = await rewakeExit(
+    async (io) => {
+      io.err("warn: settings x ignored");
+      io.deliver(ENVELOPE);
+      io.err("[alert] late");
+      seenBeforeExit = [...lines];
+      return 2;
+    },
+    (t) => lines.push(t),
+  );
+  assert.equal(code, 2);
+  assert.deepEqual(seenBeforeExit, ["warn: settings x ignored", "[alert] late"]);
+  // The notice still directly precedes the envelope.
+  assert.deepEqual(lines, ["warn: settings x ignored", "[alert] late", WAKE_NOTICE, ENVELOPE]);
+});
+
+test("rewakeExit: a run that never returns (killed) has already shown its warnings", async () => {
+  const lines: string[] = [];
+  void rewakeExit(
+    async (io) => {
+      io.err("warn: hc unreachable");
+      return new Promise<number>(() => undefined);
+    },
+    (t) => lines.push(t),
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(lines, ["warn: hc unreachable"]);
 });
 
 test("rewakeExit adds no notice when nothing was delivered", async () => {
   const lines: string[] = [];
   const code = await rewakeExit(
-    async (err) => {
-      err("pelegate hook: cannot read the wake queue. Action: check it.");
+    async (io) => {
+      io.err("pelegate hook: cannot read the wake queue. Action: check it.");
       return 0;
     },
     (t) => lines.push(t),
   );
   assert.equal(code, 0);
   assert.deepEqual(lines, ["pelegate hook: cannot read the wake queue. Action: check it."]);
+});
+
+test("rewakeExit prints held text as it is, without a notice, when the run did not deliver", async () => {
+  const lines: string[] = [];
+  const code = await rewakeExit(
+    async (io) => {
+      io.deliver(ENVELOPE);
+      return 0;
+    },
+    (t) => lines.push(t),
+  );
+  assert.equal(code, 0);
+  assert.deepEqual(lines, [ENVELOPE]);
 });
 
 test("`hook rewake` spawned in a child leads a delivery with WAKE_NOTICE, then the envelope", async () => {

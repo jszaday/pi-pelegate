@@ -60,7 +60,11 @@ export class FakeCatalog implements DefinitionCatalog {
   allowedModels?: string[];
 
   async list(): Promise<DefinitionListing> {
-    return { definitions: [...this.defs.values()], warnings: [] };
+    const definitions = [...this.defs.values()].map((d) => ({
+      ...d,
+      frontmatter: { enabled: true, harness: "pi" as const, ...d.frontmatter },
+    }));
+    return { definitions, warnings: [] };
   }
   async get(name: string): Promise<AgentDefinition | undefined> {
     const found = this.defs.get(name);

@@ -599,6 +599,21 @@ test("owner hook rewake delivers a queued notice: printed first, removed after, 
   assert.equal(x.out.length, 0);
 });
 
+test("owner hook rewake writes the delivered text to `deliver` when one is given, and nothing else there", async (t) => {
+  const x = await world(t);
+  const wake = ownerWake(x);
+  wake.queue.append(wakeRecord("agent kid finished: the answer"));
+  const delivered: string[] = [];
+  const code = await runCommand(rewakeCmd(), "json", {
+    ...x.deps,
+    ownerWake: wake.source,
+    deliver: (text) => delivered.push(text),
+  });
+  assert.equal(code, EXIT_REWAKE);
+  assert.deepEqual(delivered, ["agent kid finished: the answer"]);
+  assert.deepEqual(x.err, [], "the delivery does not go through the pass-through sink");
+});
+
 test("owner hook rewake wakes on a notice queued while it waits, and prints all queued text in order", async (t) => {
   const x = await world(t);
   const wake = ownerWake(x);
