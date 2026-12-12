@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+## [0.3.0] - YYYY-MM-DD
+
+0.3.0 is a compatibility flag day for the shared data root, and its version skips 0.2.0 to release in step with pi-bg 0.3.0. Builds before the tolerant-read change below (0.1.0 is the only released one) reject a mailbox file that carries a field they do not know, such as the optional `backgroundTasks` in a child's `state.json`, so a 0.1.0 session sharing a data root with 0.3.0 can see those records as corrupt. From 0.3.0 on, readers ignore unknown fields, so a field added by a later release no longer repeats this. Upgrade every pelegate and pi-pelegate on a machine together.
+
 ### Restructure (two packages)
 
 - **Breaking for anything importing from source:** the repository is now an npm workspace of two packages released in lockstep. `pelegate` is the host-neutral runtime, the `pelegate` CLI and the experimental Claude Code integration; it has no pi dependency. `@jszaday/pi-pelegate` is the pi extension and depends on `pelegate` at the exact same version. Import paths change: code under `src/` moved to `packages/pelegate/src` or `packages/pi-pelegate/src`, and `pi-pelegate` imports `pelegate` only through its `exports` map, for example `pelegate/services/launch` (decision and layout: #60, `docs/design.md` section 2.1). Installing `@jszaday/pi-pelegate` from npm or `git:github.com/jszaday/pi-pelegate` works as before (the private root `package.json` carries the `pi` field); a local `pi install <checkout>` needs `npm ci` first.

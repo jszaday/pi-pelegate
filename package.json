@@ -1,6 +1,6 @@
 {
   "name": "pi-pelegate-workspace",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Workspace root of pelegate (host-neutral runtime and CLI) and pi-pelegate (the pi extension). Not published.",
   "homepage": "https://github.com/jszaday/pi-pelegate#readme",

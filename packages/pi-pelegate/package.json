@@ -1,6 +1,6 @@
 {
   "name": "@jszaday/pi-pelegate",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "description": "Pi extension for agent messaging and delegation on herdr-core.",
   "keywords": [
     "delegation",
@@ -36,7 +36,7 @@
     "smoke:pi-bg": "node scripts/smoke-pi-bg.ts"
   },
   "dependencies": {
-    "pelegate": "0.1.0"
+    "pelegate": "0.3.0"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",

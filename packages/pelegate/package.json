@@ -1,6 +1,6 @@
 {
   "name": "pelegate",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "description": "Host-neutral runtime and CLI for delegated agents and peer messaging on herdr-core. Includes an experimental Claude Code integration.",
   "keywords": [
     "claude-code",
