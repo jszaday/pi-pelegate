@@ -16,7 +16,7 @@ pi installs the package and its `pelegate` dependency. This is the supported rou
 pi install git:github.com/jszaday/pi-pelegate
 ```
 
-This clones the repository and adds it to `packages` in pi's global `settings.json`, so every pi session loads it. Pin a tag or commit with `@<ref>` (`git:github.com/jszaday/pi-pelegate@v0.1.0`); a pinned ref is not moved by updates. Add `-l` to install for one project (`.pi/settings.json`, read only after the project is trusted). `pi update --extensions` refreshes an unpinned install; `pi remove git:github.com/jszaday/pi-pelegate` removes it.
+This clones the repository and adds it to `packages` in pi's global `settings.json`, so every pi session loads it. Pin a tag or commit with `@<ref>` (`git:github.com/jszaday/pi-pelegate@v0.3.0`); a pinned ref is not moved by updates. Pin 0.3.0 or later: `v0.1.0` is the older single-package layout. Add `-l` to install for one project (`.pi/settings.json`, read only after the project is trusted). `pi update --extensions` refreshes an unpinned install; `pi remove git:github.com/jszaday/pi-pelegate` removes it.
 
 ## Install from a local checkout (development)
 
@@ -42,7 +42,7 @@ For Claude Code, load the plugin from the installed package: `claude --plugin-di
 
 ## Switch off pi-herdsman
 
-pelegate replaces pi-herdsman, and both register delegation tools, so run only one. Remove herdsman (`pi remove npm:pi-herdsman`, or the source shown by `pi list`), or turn it off without removing it in `pi config` (Tab switches scope). Existing definitions in `<agentDir>/agents` keep working; see "Migrating from pi-herdsman" in the README for the other differences.
+pelegate replaces pi-herdsman, and both register delegation tools, so run only one. Remove herdsman (`pi remove npm:pi-herdsman`, or the source shown by `pi list`), or turn it off without removing it in `pi config` (Tab switches scope). Existing definitions in `<agentDir>/agents` keep working; see "Migrating from pi-herdsman" in `packages/pi-pelegate/README.md` for the other differences.
 
 ## What herdr-core needs
 
