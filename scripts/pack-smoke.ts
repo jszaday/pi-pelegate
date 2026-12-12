@@ -74,6 +74,13 @@ try {
     install,
   );
 
+  for (const pkg of ["pelegate", join("@jszaday", "pi-pelegate")])
+    for (const file of ["README.md", "CHANGELOG.md", "LICENSE", "NOTICE"])
+      expect(
+        existsSync(join(install, "node_modules", pkg, file)),
+        `${pkg} ships ${file} (the npm page and pi's changelog notice read them)`,
+      );
+
   const bin = join(install, "node_modules", ".bin", "pelegate");
   const version = (
     JSON.parse(readFileSync(join(install, "node_modules", "pelegate", "package.json"), "utf8")) as {

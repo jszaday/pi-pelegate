@@ -20,11 +20,11 @@ const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
 function copyOfWorkspace(t: { after(fn: () => void): void }): string {
   const root = mkdtempSync(join(tmpdir(), "pelegate-workspace-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  for (const file of ["package.json", "LICENSE", "NOTICE"])
+  for (const file of ["package.json", "LICENSE", "NOTICE", "CHANGELOG.md"])
     cpSync(join(repo, file), join(root, file));
   for (const pkg of ["pelegate", "pi-pelegate"]) {
     mkdirSync(join(root, "packages", pkg), { recursive: true });
-    for (const file of ["package.json", "LICENSE", "NOTICE"])
+    for (const file of ["package.json", "LICENSE", "NOTICE", "CHANGELOG.md", "README.md"])
       cpSync(join(repo, "packages", pkg, file), join(root, "packages", pkg, file));
   }
   return root;
@@ -65,6 +65,22 @@ test("workspace: a license file that drifted from the root copy is flagged", (t)
   const findings = checkWorkspace(root);
   assert.equal(findings.length, 1, JSON.stringify(findings));
   assert.match(findings[0]!.message, /NOTICE is missing or differs from the root's/);
+});
+
+test("workspace: a changelog copy that drifted from the root is flagged", (t) => {
+  const root = copyOfWorkspace(t);
+  writeFileSync(join(root, "packages", "pi-pelegate", "CHANGELOG.md"), "stale\n");
+  const findings = checkWorkspace(root);
+  assert.equal(findings.length, 1, JSON.stringify(findings));
+  assert.match(findings[0]!.message, /CHANGELOG\.md is missing or differs from the root's/);
+});
+
+test("workspace: a package without its own README is flagged", (t) => {
+  const root = copyOfWorkspace(t);
+  rmSync(join(root, "packages", "pelegate", "README.md"));
+  const findings = checkWorkspace(root);
+  assert.equal(findings.length, 1, JSON.stringify(findings));
+  assert.match(findings[0]!.message, /README\.md is missing; the npm package page shows it/);
 });
 
 test("the root pi manifest points into pi-pelegate and every path exists (a root without it installs and loads nothing)", () => {

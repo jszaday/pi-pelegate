@@ -2,15 +2,18 @@
 //   node scripts/version-sync.ts <version>   set the version of the root and every package, and the
 //                                            exact `pelegate` pin in pi-pelegate, together
 //   node scripts/version-sync.ts             print the current versions
-// `checkWorkspace` (run by `npm run check`) fails when they disagree, or when a package's LICENSE or
-// NOTICE differs from the root copy that GitHub and npm readers see.
-import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+// `checkWorkspace` (run by `npm run check`) fails when they disagree, when a package's LICENSE,
+// NOTICE or CHANGELOG.md differs from the root copy that GitHub and npm readers see, or when it has
+// no README.md of its own (npm shows it on the package page).
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type Finding } from "./check-util.ts";
 
 const PINNED = { pkg: "pi-pelegate", dependency: "pelegate" };
-const COPIED_FILES = ["LICENSE", "NOTICE"];
+const COPIED_FILES = ["LICENSE", "NOTICE", "CHANGELOG.md"];
+/** Files a package must have of its own, because npm shows its README on the package page. */
+const OWN_FILES = ["README.md"];
 const SEMVER = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
 
 interface Manifest {
@@ -61,6 +64,9 @@ export function checkWorkspace(root: string): Finding[] {
       if (!same)
         at(copy, `${name} is missing or differs from the root's; copy the root ${name} here`);
     }
+    for (const name of OWN_FILES)
+      if (!existsSync(join(root, "packages", dir, name)))
+        at(join(root, "packages", dir, name), `${name} is missing; the npm package page shows it`);
   }
   return findings;
 }

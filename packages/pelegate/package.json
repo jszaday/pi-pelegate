@@ -26,7 +26,8 @@
     "src",
     "!src/**/*.test.ts",
     "claude-plugin",
-    "NOTICE"
+    "NOTICE",
+    "CHANGELOG.md"
   ],
   "type": "module",
   "exports": {

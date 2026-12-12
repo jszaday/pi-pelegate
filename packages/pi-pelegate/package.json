@@ -24,7 +24,8 @@
     "src",
     "!src/**/*.test.ts",
     "skills",
-    "NOTICE"
+    "NOTICE",
+    "CHANGELOG.md"
   ],
   "type": "module",
   "publishConfig": {
