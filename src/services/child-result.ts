@@ -29,6 +29,8 @@ export interface BuildResultInput {
   logger: Logger;
   settings: Settings;
   handoff: readonly ResultBinding[];
+  /** A tighter cap than the settings' result caps, for text that is wrapped before it is sent. */
+  maxBytes?: number;
 }
 
 const errorMessage = (error: unknown): string =>
@@ -79,7 +81,11 @@ export async function buildResult(input: BuildResultInput): Promise<ResultDraft>
   const attachments: Attachment[] = [];
   if (base.outcome !== "completed" || base.text === undefined) return { ...base, attachments };
 
-  const cap = Math.min(settings.mailbox.resultInlineMaxBytes, settings.mailbox.payloadLimitBytes);
+  const cap = Math.min(
+    settings.mailbox.resultInlineMaxBytes,
+    settings.mailbox.payloadLimitBytes,
+    input.maxBytes ?? Number.POSITIVE_INFINITY,
+  );
   let text = base.text;
   if (cutToBytes(text, cap).truncated) {
     const full = text;

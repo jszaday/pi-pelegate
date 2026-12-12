@@ -2169,3 +2169,35 @@ test("settle: a settle before any request was assigned sends nothing", async (t)
   await fx.settle({ aborted: false, finalText: "stray" });
   assert.equal(fx.owner().length, 0);
 });
+
+test("settle: a late turn over the injection cap is cut and the evidence holds the rest", async (t) => {
+  const fx = await fixture(t, {
+    settings: settingsWith({ mailbox: { resultInjectMaxBytes: 1024 } }),
+  });
+  ready(fx.startup);
+  await fx.settle({ aborted: false, finalText: "first" });
+  const full = `${"x".repeat(5000)}END`;
+  await fx.settle({ aborted: false, finalText: full });
+  const [late] = fx.owner();
+  assert.ok(new TextEncoder().encode(late!.text).length <= 1024);
+  assert.ok(!late!.text.includes("END"));
+  const attachment = late!.attachments?.[0] as { evidenceId: string } | undefined;
+  const item = await fx.w.evidence.get(attachment!.evidenceId);
+  assert.equal(item?.bytes, 5003);
+});
+
+test("settle: a late turn fits the payload limit when it equals the inline cap", async (t) => {
+  const fx = await fixture(t, {
+    settings: settingsWith({
+      mailbox: {
+        payloadLimitBytes: 1024,
+        resultInlineMaxBytes: 1024,
+        resultInjectMaxBytes: 1048576,
+      },
+    }),
+  });
+  ready(fx.startup);
+  await fx.settle({ aborted: false, finalText: "first" });
+  await fx.settle({ aborted: false, finalText: "y".repeat(1024) });
+  assert.equal(fx.owner().length, 1, "written, not refused as too large");
+});

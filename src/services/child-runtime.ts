@@ -215,6 +215,9 @@ interface LiveInterrupt {
   clearAttempts: number;
 }
 
+const LATE_TURN_PREFIX =
+  "The agent took another turn after its result was handed back (for example when a background task it left running ended). Its outcome:\n";
+
 export class ChildRuntime implements ChildRuntimeService {
   readonly view: AgentView;
   readonly #deps: ChildRuntimeDeps;
@@ -1200,6 +1203,13 @@ export class ChildRuntime implements ChildRuntimeService {
         logger: this.#deps.logger,
         settings: this.#settings,
         handoff: [],
+        // The prefix is added after the cut, so reserve it: the record must fit the payload limit and
+        // the owner's injection cap, as a result's text does.
+        maxBytes:
+          Math.min(
+            this.#settings.mailbox.resultInjectMaxBytes,
+            this.#settings.mailbox.payloadLimitBytes,
+          ) - new TextEncoder().encode(LATE_TURN_PREFIX).length,
       });
       const body =
         draft.outcome === "completed"
@@ -1213,7 +1223,7 @@ export class ChildRuntime implements ChildRuntimeService {
         kind: "ownerMessage",
         requestId,
         piSessionId: this.#deps.session.sessionId(),
-        text: `The agent took another turn after its result was handed back (for example when a background task it left running ended). Its outcome:\n${body}`,
+        text: `${LATE_TURN_PREFIX}${body}`,
         ...(draft.attachments.length > 0 ? { attachments: draft.attachments } : {}),
       };
       const written = this.#append("ownerMessage", record);
