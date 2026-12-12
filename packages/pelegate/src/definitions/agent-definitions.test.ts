@@ -306,8 +306,10 @@ test("enabled defaults to true; summaries carry origin and model", () => {
     description: "d",
     origin: "global",
     enabled: true,
+    harness: "pi",
     model: "a/b",
   });
+  assert.equal(summarize(def({ harness: "claude" })).harness, "claude");
   assert.equal(summarize(def({ enabled: false })).enabled, false);
   assert.equal("model" in summarize(def({ model: "  " })), false);
 });

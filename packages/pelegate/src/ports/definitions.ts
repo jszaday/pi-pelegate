@@ -42,6 +42,8 @@ export interface DefinitionSummary {
   description?: string;
   origin: DefinitionOrigin;
   enabled: boolean;
+  /** The program that runs the child; pi when the definition does not say. */
+  harness: "pi" | "claude";
   model?: string;
 }
 
