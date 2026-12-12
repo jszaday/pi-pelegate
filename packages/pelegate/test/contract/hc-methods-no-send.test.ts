@@ -53,7 +53,9 @@ export function filesTypingIntoTerminals(...roots: string[]): string[] {
 
 test("no source or script names hc terminal.send/keys or runs `hc send`/`hc keys` (FM-10: never type into a terminal)", () => {
   const root = (rel: string) => fileURLToPath(new URL(rel, import.meta.url));
-  const offenders = filesTypingIntoTerminals(root("../../src"), root("../../scripts"));
+  const packages = root("../../../");
+  const sourceRoots = readdirSync(packages).map((name) => join(packages, name, "src"));
+  const offenders = filesTypingIntoTerminals(...sourceRoots, root("../../../../scripts"));
   assert.deepEqual(
     offenders,
     [],
