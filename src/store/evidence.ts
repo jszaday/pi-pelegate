@@ -5,6 +5,7 @@ import { lstatSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } 
 import { basename, dirname, join } from "node:path";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
+import { tolerant } from "./tolerant.ts";
 import { UUID_PATTERN } from "../kinds/common.ts";
 import { parseResultRef } from "../kinds/result-ref.ts";
 import type { Clock, IdGen, Logger } from "../ports/runtime.ts";
@@ -275,7 +276,7 @@ export class FileEvidenceStore implements EvidenceStore {
         { cause: error },
       );
     }
-    if (!Value.Check(MetaSchema, value) || value.id !== id)
+    if (!Value.Check(tolerant(MetaSchema), value) || (value as { id?: unknown }).id !== id)
       throw new Error(
         `Evidence metadata ${file} is malformed; remove the directory ${join(this.#root, id)} and attach the file again`,
       );

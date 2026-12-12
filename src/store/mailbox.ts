@@ -16,6 +16,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import type { TSchema } from "typebox";
+import { tolerant } from "./tolerant.ts";
 import { Value } from "typebox/value";
 import type { AnyKindDef } from "../kinds/contract.ts";
 import { parseRecordFileName, recordFileName } from "../kinds/naming.ts";
@@ -331,6 +332,8 @@ export class FileMailboxStore implements MailboxStore {
     ) as StartupOutcome | undefined;
   }
   writeState(mailbox: MailboxId, state: AgentState): void {
+    // Strict on what this build writes, but a newer build's fields already on disk are carried
+    // over, so an older build's read-modify-write does not silently drop them (#101).
     this.#writeJson(
       mailbox,
       STATE_FILE,
@@ -338,6 +341,7 @@ export class FileMailboxStore implements MailboxStore {
       state,
       this.#o.settings().mailbox.stateLimitBytes,
       "mailbox.stateLimitBytes",
+      this.#unknownStateFields(mailbox),
     );
   }
   readState(mailbox: MailboxId): AgentState | undefined {
@@ -356,11 +360,21 @@ export class FileMailboxStore implements MailboxStore {
     value: unknown,
     limit: number,
     limitKey: string,
+    carried: Record<string, unknown> = {},
   ): void {
     const path = this.#assertManaged(mailbox);
     const file = join(path, name);
     assertValid(schema, value, file);
-    const text = JSON.stringify(value);
+    let text = JSON.stringify(value);
+    if (Object.keys(carried).length > 0 && byteLength(text) <= limit) {
+      const merged = JSON.stringify({ ...carried, ...(value as object) });
+      if (byteLength(merged) <= limit) text = merged;
+      else
+        this.#o.logger?.warn(
+          `${file}: unknown fields from a newer pelegate build were dropped to stay within the ${limitKey} limit of ${limit}`,
+          { file, dropped: Object.keys(carried) },
+        );
+    }
     if (byteLength(text) > limit)
       throw new MailboxError(
         "RECORD_TOO_LARGE",
@@ -370,9 +384,26 @@ export class FileMailboxStore implements MailboxStore {
     writeFileAtomically(file, text);
   }
 
+  /** Top-level fields of the on-disk state.json this build does not know; {} if absent or unreadable. */
+  #unknownStateFields(mailbox: MailboxId): Record<string, unknown> {
+    try {
+      const text = readFileSync(join(this.#assertManaged(mailbox), STATE_FILE), "utf8");
+      const disk = JSON.parse(text) as unknown;
+      if (disk === null || typeof disk !== "object" || Array.isArray(disk)) return {};
+      const known = AgentStateSchema.properties as Record<string, unknown>;
+      return Object.fromEntries(Object.entries(disk).filter(([key]) => !Object.hasOwn(known, key)));
+    } catch {
+      return {};
+    }
+  }
+
   #readJson(mailbox: MailboxId, name: string, schema: TSchema, limit: number): unknown | undefined {
     const file = join(this.#assertManaged(mailbox), name);
-    return readValidated(file, schema, limit);
+    const value = readValidated(file, tolerant(schema), limit);
+    // Hand back only the fields this build knows, so a caller that passes the result back into a
+    // strict writer (state rewrite, resume's rollback of bootstrap and startup) is accepted;
+    // writeState re-attaches the top-level extras of state.json from disk.
+    return value === undefined ? undefined : Value.Clean(schema, structuredClone(value));
   }
 
   // -- records -------------------------------------------------------------------------------
@@ -529,7 +560,10 @@ export class FileMailboxStore implements MailboxStore {
 
   #readRecord(file: string, def: AnyKindDef): RecordKindMap[KindName] | undefined {
     const limit = numericSetting(this.#o.settings(), def.storage.sizeLimitKey);
-    return readValidated(file, def.schema, limit) as RecordKindMap[KindName] | undefined;
+    const value = readValidated(file, tolerant(def.schema), limit);
+    return (value === undefined ? undefined : Value.Clean(def.schema, structuredClone(value))) as
+      | RecordKindMap[KindName]
+      | undefined;
   }
 
   #def(kind: KindName): AnyKindDef {
@@ -611,9 +645,11 @@ export class FileMailboxStore implements MailboxStore {
   #readProcessed(mailbox: MailboxId, side: RecipientSide): string[] {
     const file = join(this.#assertManaged(mailbox), processedFile(side));
     const limit = this.#o.settings().mailbox.processedIdLimit;
-    const value = readValidated(file, ProcessedSchema, (limit + 1) * PROCESSED_ID_BYTES) as
-      | { ids: string[] }
-      | undefined;
+    const value = readValidated(
+      file,
+      tolerant(ProcessedSchema),
+      (limit + 1) * PROCESSED_ID_BYTES,
+    ) as { ids: string[] } | undefined;
     return value ? [...value.ids] : [];
   }
 
