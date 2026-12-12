@@ -18,7 +18,7 @@ async function* feed(messages: GuardMessage[], extra: string[] = []) {
 function fakeHost(
   over: {
     platform?: string;
-    environ?: string | Error;
+    environ?: string | Error | (() => string);
     survives?: string[];
     alive?: boolean;
   } = {},
@@ -31,6 +31,7 @@ function fakeHost(
     platform: over.platform ?? "linux",
     readEnviron: () => {
       if (over.environ instanceof Error) throw over.environ;
+      if (typeof over.environ === "function") return over.environ();
       return over.environ ?? `A=1\0${GUARD_ENV}=tok\0B=2`;
     },
     signalGroup: (_pgid, signal) => {
@@ -146,4 +147,55 @@ test("malformed lines are ignored and noted; messages parse and round-trip", asy
   assert.ok(signals.length > 0);
   assert.deepEqual(parseGuardMessage(encodeGuardMessage(RUN)), RUN);
   assert.equal(parseGuardMessage('{"op":"run","pid":5,"token":""}'), undefined);
+});
+
+test("the proof is taken again before each escalation: a pid that changes hands stops the signals", async () => {
+  let reads = 0;
+  const { host, signals, records } = fakeHost({
+    survives: ["SIGINT", "SIGTERM"],
+    // the leader carries the token for the SIGINT step, then the pid belongs to another process
+    environ: () => (++reads === 1 ? `A=1\0${GUARD_ENV}=tok` : `A=1\0${GUARD_ENV}=other`),
+  });
+  const out = await runGuard(feed([RUN]), host, OPTIONS);
+  assert.equal(out[0]?.result, "refused");
+  assert.deepEqual(
+    signals.filter((s) => s !== 0),
+    ["SIGINT"],
+    "SIGTERM and SIGKILL never reach the stranger",
+  );
+  assert.equal(reads, 2);
+  assert.match(
+    records.join("\n"),
+    /does not carry this run's token.*no further signal was sent \(SIGINT had been sent\).*Action:/,
+  );
+});
+
+test("a leader that exits between escalation steps ends the run without a harder signal", async () => {
+  let reads = 0;
+  const enoent = Object.assign(new Error("gone"), { code: "ENOENT" });
+  const { host, signals } = fakeHost({
+    survives: ["SIGINT"],
+    environ: () => {
+      if (++reads === 1) return `A=1\0${GUARD_ENV}=tok`;
+      throw enoent;
+    },
+  });
+  const out = await runGuard(feed([RUN]), host, { graceMs: 50, pollMs: 50 });
+  // the group still has members (it ignored SIGINT), so it is ended on the reserved id, by SIGTERM
+  assert.equal(out[0]?.result, "ended");
+  assert.deepEqual(
+    signals.filter((s) => s !== 0),
+    ["SIGINT", "SIGTERM"],
+  );
+});
+
+test("an empty environment (a zombie leader) is refused with its cause and the action, nothing signalled", async () => {
+  const { host, signals, records } = fakeHost({ environ: "" });
+  const out = await runGuard(feed([RUN]), host, OPTIONS);
+  assert.equal(out[0]?.result, "refused");
+  assert.deepEqual(signals, []);
+  assert.match(
+    records.join("\n"),
+    /environment of pid 4242 is empty.*zombie.*nothing was signalled.*Action:/,
+  );
 });

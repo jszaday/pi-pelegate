@@ -116,38 +116,68 @@ export async function runGuard(
   return outcomes;
 }
 
+type Proof = { kind: "ok"; basis: string } | { kind: "gone" } | { kind: "refused"; reason: string };
+
+/** Whether the recorded group is still this run's, read fresh: the leader's token, or a live group without a leader. */
+function prove(host: GuardHost, pid: number, token: string): Proof {
+  try {
+    const environ = host.readEnviron(pid);
+    if (environ === "")
+      return {
+        kind: "refused",
+        reason: `the environment of pid ${pid} is empty, as for a zombie leader its parent has not reaped (or a kernel thread), so it cannot be proven to be the run's`,
+      };
+    if (!environ.split("\0").includes(`${GUARD_ENV}=${token}`))
+      return {
+        kind: "refused",
+        reason: `pid ${pid} does not carry this run's token, so it is a reused pid`,
+      };
+    return { kind: "ok", basis: "its leader carries the run's token" };
+  } catch (error) {
+    const code = errorCode(error);
+    if (code !== "ENOENT" && code !== "ESRCH")
+      return {
+        kind: "refused",
+        reason: `the environment of pid ${pid} could not be read to confirm it (${error instanceof Error ? error.message : String(error)})`,
+      };
+    // The leader is gone. Members keep the group id reserved, so a live group is still the run's.
+    if (!groupAlive(host, pid)) return { kind: "gone" };
+    return {
+      kind: "ok",
+      basis:
+        "its leader has exited but the group still has members, which keep the group id reserved",
+    };
+  }
+}
+
 async function endGroup(
   host: GuardHost,
   options: GuardOptions,
   pid: number,
   token: string,
 ): Promise<GuardOutcome> {
-  const refuse = (reason: string): GuardOutcome => {
+  const refuse = (reason: string, signalled?: string): GuardOutcome => {
     host.record(
-      `guard: the driver ended while FreeHand group ${pid} was recorded, but ${reason}, so nothing was signalled. Action: if a freehand process of this child is still running, end it by hand.`,
+      `guard: the driver ended while FreeHand group ${pid} was recorded, but ${reason}, so ${signalled === undefined ? "nothing was signalled" : `no further signal was sent (${signalled} had been sent)`}. Action: if a freehand process of this child is still running, end it by hand.`,
     );
     return { pid, result: "refused", reason };
   };
   if (!Number.isInteger(pid) || pid <= 1) return refuse(`pid ${pid} cannot be a FreeHand run`);
   if (host.platform !== "linux")
     return refuse(`process groups are only verified on Linux, and this is ${host.platform}`);
-  let basis: string;
-  try {
-    if (!host.readEnviron(pid).split("\0").includes(`${GUARD_ENV}=${token}`))
-      return refuse(`pid ${pid} does not carry this run's token, so it is a reused pid`);
-    basis = "its leader carries the run's token";
-  } catch (error) {
-    const code = errorCode(error);
-    if (code !== "ENOENT" && code !== "ESRCH")
-      return refuse(
-        `the environment of pid ${pid} could not be read to confirm it (${error instanceof Error ? error.message : String(error)})`,
-      );
-    // The leader is gone. Members keep the group id reserved, so a live group is still the run's.
-    if (!groupAlive(host, pid)) return { pid, result: "gone" };
-    basis =
-      "its leader has exited but the group still has members, which keep the group id reserved";
-  }
-  for (const signal of ["SIGINT", "SIGTERM", "SIGKILL"] as const) {
+  const signals = ["SIGINT", "SIGTERM", "SIGKILL"] as const;
+  let basis = "";
+  for (const [step, signal] of signals.entries()) {
+    // The proof is taken again before every escalation, not once: the grace periods are long enough
+    // for the leader to end and its pid to be reused, and a signal must never reach a stranger.
+    const proof = prove(host, pid, token);
+    if (proof.kind === "gone") {
+      if (step === 0) return { pid, result: "gone" };
+      return { pid, result: "ended", signal: signals[step - 1]! };
+    }
+    if (proof.kind === "refused")
+      return refuse(proof.reason, step === 0 ? undefined : signals[step - 1]);
+    basis = proof.basis;
     try {
       host.signalGroup(pid, signal);
     } catch (error) {
