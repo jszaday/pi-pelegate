@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Fixed
+
+- `npm run version:sync` copies the root changelog into both packages. (#124)
+
 ## [0.3.0] - 2026-12-12
 
 0.3.0 is a compatibility flag day for the shared data root, and its version skips 0.2.0 to release in step with pi-bg 0.3.0. Builds before the tolerant-read change below (0.1.0 is the only released one) reject a mailbox file that carries a field they do not know, such as the optional `backgroundTasks` in a child's `state.json`, so a 0.1.0 session sharing a data root with 0.3.0 can see those records as corrupt. From 0.3.0 on, readers ignore unknown fields, so a field added by a later release no longer repeats this. Upgrade every pelegate and pi-pelegate on a machine together.
