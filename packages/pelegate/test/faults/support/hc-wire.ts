@@ -2,7 +2,8 @@
 // fake clock, and `Core`, a second server that can be started on the path of one that went away
 // (a restarted core, a replaced socket file).
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -68,10 +69,18 @@ export function tempDir(): { dir: string; cleanup(): void } {
   return { dir, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
-/** A regular file where a socket should be: connect fails with ECONNREFUSED, not ENOENT. */
-export function staleSocketFile(path: string): void {
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, "");
+/** Leave a Unix socket on disk without a listener so connect fails with ECONNREFUSED. */
+export async function staleSocketFile(path: string): Promise<void> {
+  const server = net.createServer();
+  const originalPath = `${path}.live`;
+  server.listen(originalPath);
+  await once(server, "listening");
+  try {
+    // Node removes the original path when the server closes.
+    renameSync(originalPath, path);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 }
 
 export const kindOf = (e: unknown) => (isHcError(e) ? e.kind : "not-an-HcError");

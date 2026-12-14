@@ -1,8 +1,8 @@
 // Fault injection for process locks: recycled and dead holder pids, damaged owner records, clock
 // and mtime skew, a stale sequence lock under append, and real multi-process contention.
 //
-// lock.ts identifies a holder by pid plus {boot id, process start ticks} and never reads a clock,
-// so "clock skew" is tested as: file mtimes and the store clock are irrelevant to liveness.
+// lock.ts verifies a holder by pid and, on Linux, boot id and start ticks. The lock never
+// reads a clock, so file mtimes and the store clock are irrelevant to liveness.
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -28,10 +28,12 @@ import {
 } from "./support/store-lock.ts";
 
 const isOccupied = (error: unknown) => error instanceof ProcessLockOccupiedError;
+const deadBirth = { bootId: "00000000-0000-4000-8000-000000000000", startTicks: "1" };
 
 // -- pid recycling ------------------------------------------------------------------------------
 
 test("a lock whose pid was recycled by an unrelated live process is recovered; the same process with the recorded start time is not", async (t) => {
+  if (process.platform !== "linux") return t.skip("Linux process identity");
   // Source: herdsman stale-lock recovery; pid reuse (identity = pid + boot id + start ticks).
   const bystander = await startBystander();
   t.after(() => bystander.stop());
@@ -52,6 +54,7 @@ test("a lock whose pid was recycled by an unrelated live process is recovered; t
 });
 
 test("a lock from before a reboot (other boot id) whose pid is live today is recovered", async (t) => {
+  if (process.platform !== "linux") return t.skip("Linux process identity");
   // Source: boot id in the lock identity; pid numbers restart after a reboot.
   const bystander = await startBystander();
   t.after(() => bystander.stop());
@@ -72,7 +75,7 @@ test("a lock left by a dead pid is recovered whether or not it recorded a start 
   const dir = tempDir();
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const withBirth = join(dir, "with");
-  writeLock(withBirth, DEAD_PID, { bootId: birthOf(process.pid).bootId, startTicks: "12345" });
+  writeLock(withBirth, DEAD_PID, deadBirth);
   const withoutBirth = join(dir, "without");
   writeLock(withoutBirth, DEAD_PID);
   claimProcessLock(withBirth)();
@@ -84,8 +87,8 @@ test("a lock left by a dead pid is recovered whether or not it recorded a start 
   release();
 });
 
-test("a live pid with an old-format lock (no start time) fails closed and leaves the lock untouched", async (t) => {
-  // Source: processOwnerExists: a Linux owner without linuxBirth is unverifiable.
+test("a live pid with no recorded birth keeps its lock", async (t) => {
+  // Linux requires birth data to verify the owner. Other platforms check pid liveness.
   const bystander = await startBystander();
   t.after(() => bystander.stop());
   const dir = tempDir();
@@ -94,7 +97,7 @@ test("a live pid with an old-format lock (no start time) fails closed and leaves
   const id = writeLock(path, bystander.pid);
   assert.throws(
     () => claimProcessLock(path, { name: "mailbox startup claim" }),
-    /Unable to verify mailbox startup claim/,
+    process.platform === "linux" ? /Unable to verify mailbox startup claim/ : isOccupied,
   );
   assert.deepEqual(readdirSync(path), [`${bystander.pid}-${id}`], "nothing was removed");
   // Negative control: once the holder is gone the same lock is recoverable.
@@ -209,8 +212,18 @@ test("clock skew: the store clock jumping far forward never lets append break a 
 
 // -- stale sequence lock under append ----------------------------------------------------------
 
-test("a sequence lock left by a dead writer or a recycled pid does not wedge append", async (t) => {
-  // Source: crash of an appender mid-allocation; FM-58 (concurrent writers).
+test("a sequence lock left by a dead writer does not wedge append", (t) => {
+  const ws = storeWorkspace();
+  t.after(ws.cleanup);
+  const box = ws.store.locate("scope-session", "worker");
+  const hash = createHash("sha256").update(join(box, "to-child")).digest("hex");
+  writeLock(join(ws.locksDir, `mailbox-seq-${hash}`), DEAD_PID, deadBirth);
+  assert.equal(ws.store.append(box, "request", request(1)).seq, 1);
+  assert.equal(readdirSync(ws.locksDir).filter((n) => n.startsWith("mailbox-seq-")).length, 0);
+});
+
+test("a sequence lock held by a recycled pid does not wedge append", async (t) => {
+  if (process.platform !== "linux") return t.skip("Linux process identity");
   const ws = storeWorkspace();
   t.after(ws.cleanup);
   const bystander = await startBystander();
@@ -219,10 +232,7 @@ test("a sequence lock left by a dead writer or a recycled pid does not wedge app
   const lockFor = (directory: string) =>
     join(ws.locksDir, `mailbox-seq-${createHash("sha256").update(directory).digest("hex")}`);
   const dir = join(box, "to-child");
-
-  writeLock(lockFor(dir), DEAD_PID, { bootId: birthOf(process.pid).bootId, startTicks: "1" });
-  assert.equal(ws.store.append(box, "request", request(1)).seq, 1);
-  assert.equal(readdirSync(ws.locksDir).filter((n) => n.startsWith("mailbox-seq-")).length, 0);
+  ws.store.append(box, "request", request(1));
 
   const real = birthOf(bystander.pid);
   writeLock(lockFor(dir), bystander.pid, { ...real, startTicks: otherTicks(real.startTicks) });
@@ -254,7 +264,7 @@ test("four processes racing to break one stale lock: exactly one wins and the lo
   const dir = tempDir();
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, "contended");
-  writeLock(path, DEAD_PID, { bootId: birthOf(process.pid).bootId, startTicks: "1" });
+  writeLock(path, DEAD_PID, deadBirth);
   const run = await race(
     dir,
     Array.from({ length: 4 }, () => ({ mode: "lock", path })),
@@ -284,7 +294,7 @@ test("a contender that loses the stale-break race is told occupied", (t) => {
   const dir = tempDir();
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, "lock");
-  writeLock(path, DEAD_PID, { bootId: birthOf(process.pid).bootId, startTicks: "1" });
+  writeLock(path, DEAD_PID, deadBirth);
   const original = fs.readdirSync;
   let calls = 0;
   t.mock.method(fs, "readdirSync", (...args: Parameters<typeof fs.readdirSync>) => {

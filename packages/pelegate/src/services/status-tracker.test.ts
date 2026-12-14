@@ -1015,17 +1015,22 @@ test("status: a shown agent's state write reaches the view before the fallback p
 test("status: a burst of mailbox writes is read once, after statusReloadCoalesceMs", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w, { state: { contextPercent: 10 } });
+  let notifyChange: (() => void) | undefined;
+  t.mock.method(w.store, "watchAll", (onChange: () => void) => {
+    notifyChange = onChange;
+    return () => {
+      notifyChange = undefined;
+    };
+  });
   await started(tracker);
-  // Drain the launch's own writes first.
-  await realPause(FS_ATTEMPT_MS);
-  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  assert.ok(notifyChange);
   // Two writes, both well inside one window.
   const gap = Math.floor(w.settings.ui.statusReloadCoalesceMs / 4);
   let changes = 0;
   tracker.onChange(() => (changes += 1));
   for (const contextPercent of [20, 30]) {
     w.store.writeState(a.mailbox, { ...a.state, contextPercent, updatedAt: w.clock.now() });
-    await realPause(FS_ATTEMPT_MS);
+    notifyChange();
     await w.clock.advanceAsync(gap);
   }
   assert.equal(changes, 0, "nothing read inside the window");
