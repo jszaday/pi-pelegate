@@ -146,10 +146,10 @@ for (const code of ["ENOENT", "ECONNREFUSED"] as const) {
   test(`${code} on the request connection names the code, the socket and the action; the next call retries`, async () => {
     const tmp = tempDir();
     const path = join(tmp.dir, "s.sock");
-    if (code === "ECONNREFUSED") staleSocketFile(path);
     const rig = clientAt(path);
     let core: Core | undefined;
     try {
+      if (code === "ECONNREFUSED") await staleSocketFile(path);
       await assert.rejects(rig.client.hello(), (e: unknown) => {
         const err = e as HcError;
         assert.equal(err.kind, "connect");
@@ -172,7 +172,6 @@ for (const code of ["ENOENT", "ECONNREFUSED"] as const) {
   test(`${code} on the event connection: one disconnected per outage, settings-driven backoff, resync when the core is back`, async () => {
     const tmp = tempDir();
     const path = join(tmp.dir, "s.sock");
-    if (code === "ECONNREFUSED") staleSocketFile(path);
     const rig = clientAt(path, {
       eventReconnectMs: 200,
       eventReconnectBackoffFactor: 3,
@@ -180,6 +179,7 @@ for (const code of ["ENOENT", "ECONNREFUSED"] as const) {
     });
     let core: Core | undefined;
     try {
+      if (code === "ECONNREFUSED") await staleSocketFile(path);
       const { items } = collect(rig.client);
       await until(() => disconnects(items).length === 1, "disconnected");
       assert.equal(errorOf(items[0]).kind, "connect");
