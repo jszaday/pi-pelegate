@@ -1,7 +1,7 @@
 // Lockstep versions for the workspace packages.
 //   node scripts/version-sync.ts <version>   set the version of the root and every package, and the
 //                                            exact `pelegate` pin in pi-pelegate and the Claude
-//                                            Code plugin manifest, together
+//                                            Code plugin manifest, and copy the root changelog
 //   node scripts/version-sync.ts             print the current versions
 // `checkWorkspace` (run by `npm run check`) fails when they disagree, when a package's LICENSE,
 // NOTICE or CHANGELOG.md differs from the root copy that GitHub and npm readers see, or when it has
@@ -12,7 +12,8 @@ import { fileURLToPath } from "node:url";
 import { type Finding } from "./check-util.ts";
 
 const PINNED = { pkg: "pi-pelegate", dependency: "@jszaday/pelegate" };
-const COPIED_FILES = ["LICENSE", "NOTICE", "CHANGELOG.md"];
+const CHANGELOG = "CHANGELOG.md";
+const COPIED_FILES = ["LICENSE", "NOTICE", CHANGELOG];
 /** Files a package must have of its own, because npm shows its README on the package page. */
 const OWN_FILES = ["README.md"];
 /** Semantic Versioning 2.0.0: a release, optional prerelease and optional build metadata. */
@@ -85,8 +86,13 @@ export function checkWorkspace(root: string): Finding[] {
       } catch {
         // missing: reported below
       }
-      if (!same)
-        at(copy, `${name} is missing or differs from the root's; copy the root ${name} here`);
+      if (!same) {
+        const action =
+          name === CHANGELOG
+            ? `run \`npm run version:sync -- ${version}\``
+            : `copy the root ${name} here`;
+        at(copy, `${name} is missing or differs from the root's; ${action}`);
+      }
     }
     for (const name of OWN_FILES)
       if (!existsSync(join(root, "packages", dir, name)))
@@ -98,14 +104,17 @@ export function checkWorkspace(root: string): Finding[] {
 function sync(root: string, version: string): void {
   if (!SEMVER.test(version))
     throw new Error(`"${version}" is not a semver version. Action: pass e.g. 0.2.0.`);
+  const changelog = readFileSync(join(root, CHANGELOG));
   const rootFile = join(root, "package.json");
   write(rootFile, { ...read(rootFile), version });
   for (const dir of packageDirs(root)) {
-    const file = join(root, "packages", dir, "package.json");
+    const packageDir = join(root, "packages", dir);
+    const file = join(packageDir, "package.json");
     const manifest = { ...read(file), version };
     if (dir === PINNED.pkg)
       manifest.dependencies = { ...manifest.dependencies, [PINNED.dependency]: version };
     write(file, manifest);
+    writeFileSync(join(packageDir, CHANGELOG), changelog);
   }
   const pluginFile = join(root, PLUGIN_MANIFEST);
   write(pluginFile, { ...read(pluginFile), version });
@@ -121,7 +130,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   } else {
     sync(root, version);
     console.log(
-      `versions set to ${version}. Action: run \`npm install\` so package-lock.json follows, then \`npm run check\`.`,
+      `versions set to ${version} and package changelogs synced. Action: run \`npm install\` so package-lock.json follows, then \`npm run check\`.`,
     );
   }
 }
