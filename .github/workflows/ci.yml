@@ -38,6 +38,28 @@ jobs:
       - run: npm run validate
         timeout-minutes: 10
 
+  validate-macos:
+    name: Validate macOS (Node 24, advisory)
+    runs-on: macos-15
+    # Keep failures visible while we establish a clean native watcher and lifecycle baseline.
+    continue-on-error: true
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+        timeout-minutes: 5
+      - run: npm run validate
+        env:
+          # A short real path: /tmp is a symlink here, and Unix socket paths have a length limit.
+          TMPDIR: /private/tmp
+        timeout-minutes: 10
+
   # What a user installs: pack both workspace packages, install the tarballs into an empty directory
   # and run the CLI from the installed copy. The packed `pelegate` points at compiled `dist/`.
   pack-install:
