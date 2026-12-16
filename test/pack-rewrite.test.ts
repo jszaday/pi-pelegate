@@ -140,8 +140,12 @@ function packageDir(t: { after(fn: () => void): void }, manifest: object): strin
   return dir;
 }
 
-const run = (dir: string, step: string) =>
-  spawnSync(process.execPath, [SCRIPT, step], { cwd: dir, encoding: "utf8" });
+const run = (dir: string, step: string, env: Record<string, string> = {}) =>
+  spawnSync(process.execPath, [SCRIPT, step], {
+    cwd: dir,
+    encoding: "utf8",
+    env: { ...process.env, ...env },
+  });
 
 test("prepack refuses to run over a leftover backup and says how to restore", (t) => {
   const dir = packageDir(t, source);
@@ -152,6 +156,37 @@ test("prepack refuses to run over a leftover backup and says how to restore", (t
   assert.match(result.stderr, /Refusing to pack: package\.json\.pre-pack already exists/);
   assert.match(result.stderr, /mv package\.json\.pre-pack package\.json/);
   assert.equal(readFileSync(join(dir, "package.json"), "utf8"), before, "nothing was touched");
+});
+
+test("prepack creates a missing pack destination, relative to where npm was run (#232)", (t) => {
+  const dir = packageDir(t, source); // no tsconfig.build.json, so tsc fails after the destination step
+  const from = mkdtempSync(join(tmpdir(), "pelegate-pack-from-"));
+  t.after(() => rmSync(from, { recursive: true, force: true }));
+  const result = run(dir, "prepack", {
+    npm_config_pack_destination: join("missing", "nested"),
+    INIT_CWD: from,
+  });
+  assert.ok(existsSync(join(from, "missing", "nested")), result.stderr);
+  assert.equal(existsSync(join(dir, "missing")), false, "not relative to the package directory");
+});
+
+test("prepack refuses an uncreatable pack destination before touching package.json (#232)", (t) => {
+  const dir = packageDir(t, source);
+  writeFileSync(join(dir, "blocker"), "a file, not a directory\n");
+  const before = readFileSync(join(dir, "package.json"), "utf8");
+  const result = run(dir, "prepack", {
+    npm_config_pack_destination: join(dir, "blocker", "out"),
+    INIT_CWD: dir,
+  });
+  assert.equal(result.status, 1);
+  assert.match(
+    result.stderr,
+    /Refusing to pack: the pack destination .*blocker\/out does not exist/,
+  );
+  assert.match(result.stderr, /Action: create the directory/);
+  assert.doesNotMatch(result.stderr, /tsc failed/, "refused before the build");
+  assert.equal(readFileSync(join(dir, "package.json"), "utf8"), before);
+  assert.equal(existsSync(join(dir, "package.json.pre-pack")), false);
 });
 
 test("a failed build leaves package.json as it was and no backup", (t) => {

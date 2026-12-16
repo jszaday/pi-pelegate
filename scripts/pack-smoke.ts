@@ -152,8 +152,8 @@ async function registryInstall(version: string, pelegateTarball: string): Promis
 }
 
 try {
-  const tarballs = join(work, "tarballs");
-  mkdirSync(tarballs);
+  // Not created here: pelegate's prepack must create a missing destination (#232).
+  const tarballs = join(work, "tarballs", "not-yet");
   const before = readFileSync(join(root, "packages", "pelegate", "package.json"), "utf8");
   run(
     "npm",

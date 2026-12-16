@@ -12,6 +12,11 @@
 // is still there: prepack then refuses to run, so the rewritten manifest can never be mistaken for
 // the source one or backed up over the original.
 //
+// npm does not create a missing `--pack-destination` and fails after prepack, so postpack never runs
+// and the checkout is left rewritten (#232). prepack therefore creates the destination first, and
+// refuses before touching anything when it cannot. If npm fails after prepack for any other reason,
+// `node ../../scripts/pack-rewrite.ts postpack` in the package directory restores the manifest.
+//
 // `npm publish` of a directory uploads the source `package.json` (read again after postpack), so the
 // registry would list `exports` at `src/**/*.ts`, files the tarball does not ship, to CDNs and other
 // tools that read registry metadata (#219). Publishing the packed tarball uploads the tarball's own
@@ -20,13 +25,14 @@ import { spawnSync } from "node:child_process";
 import {
   cpSync,
   existsSync,
+  mkdirSync,
   readdirSync,
   readFileSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const BACKUP = "package.json.pre-pack";
@@ -135,11 +141,33 @@ export function restoreHint(dir: string): string {
   return `Action: the previous pack left ${join(dir, BACKUP)} behind, so ${join(dir, "package.json")} may be the rewritten copy. Run \`git diff ${join(dir, "package.json")}\`; then \`mv ${BACKUP} package.json\` in ${dir} to restore the source manifest, delete ${DIST}/, and pack again.`;
 }
 
+/**
+ * Creates npm's `--pack-destination` if it is missing, so npm can write the tarball after prepack
+ * (#232). npm passes the option to lifecycle scripts as written in `npm_config_pack_destination`,
+ * relative to the directory npm was run from (`INIT_CWD`), not to the package directory.
+ */
+export function ensurePackDestination(
+  env: { npm_config_pack_destination?: string; INIT_CWD?: string },
+  cwd: string,
+): void {
+  const destination = env.npm_config_pack_destination;
+  if (!destination) return;
+  const path = resolve(env.INIT_CWD ?? cwd, destination);
+  try {
+    mkdirSync(path, { recursive: true });
+  } catch (error) {
+    throw new Error(
+      `Refusing to pack: the pack destination ${path} does not exist and could not be created (${(error as Error).message}); package.json is unchanged. Action: create the directory, or pass a writable directory to --pack-destination.`,
+    );
+  }
+}
+
 function prepack(dir: string): void {
   const manifestPath = join(dir, "package.json");
   const backupPath = join(dir, BACKUP);
   if (existsSync(backupPath))
     throw new Error(`Refusing to pack: ${BACKUP} already exists. ${restoreHint(dir)}`);
+  ensurePackDestination(process.env, process.cwd());
   const original = readFileSync(manifestPath, "utf8");
   const packed = packedManifest(JSON.parse(original) as Manifest);
   writeFileSync(backupPath, original);

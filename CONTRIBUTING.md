@@ -31,6 +31,8 @@ npm publish <dir>/jszaday-pelegate-<version>.tgz
 npm publish -w @jszaday/pi-pelegate
 ```
 
+`prepack` creates `<dir>` if it is missing. If a pack fails after `prepack` has run, `packages/pelegate/package.json` is left rewritten and `npm run check` stops at the leftover `package.json.pre-pack`; run `node ../../scripts/pack-rewrite.ts postpack` in `packages/pelegate` to restore it, then pack again.
+
 Do not pass `--ignore-scripts` to a directory publish: it skips the guard, and the registry would get the source manifest. `pi-pelegate` ships its TypeScript with no `exports`, so its directory publish is correct.
 
 ### Performance regression check
