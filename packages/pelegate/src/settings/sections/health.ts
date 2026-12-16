@@ -8,6 +8,13 @@ export const healthSection = section({
     description: "Child silence after which the owner is alerted.",
     po: true,
   }),
+  activityRefreshDivisor: count({
+    default: 10,
+    minimum: 2,
+    maximum: 1000,
+    description:
+      "A working child refreshes its last-activity time at most once per inactivityMs divided by this (60 s at the defaults), instead of on every pulse. The inactivity alert may therefore fire that much early.",
+  }),
   handoffAttentionAfterMs: ms({
     default: 600000,
     minimum: 10000,
