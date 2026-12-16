@@ -53,8 +53,7 @@ export const steerAgent: ToolDef<typeof steerParameters> = {
 
 function formatSteered(r: MessageReceipt) {
   const lines = [
-    `Steering message recorded for agent "${r.label}" (record ${r.recordId}, request ${r.requestId}).`,
-    "It does not interrupt the current operation. Do not poll for a reply.",
+    `Steering message recorded for agent "${r.label}". It does not interrupt the current operation.`,
   ];
   return {
     text: lines.join("\n"),

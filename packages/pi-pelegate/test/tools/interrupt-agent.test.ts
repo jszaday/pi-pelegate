@@ -41,6 +41,8 @@ test("interrupt_agent: success reports the hc key and outcome, and says acceptan
   });
   assert.equal(run.isError, false);
   assert.match(run.text, /Interrupt requested for agent "reviewer"/);
+  assert.doesNotMatch(run.text, /[0-9a-f]{8}-[0-9a-f]{4}/);
+  assert.match(String(run.details["recordId"]), /^4{8}-/);
   assert.match(run.text, /hc reported key Escape and outcome stopped\./);
   assert.doesNotMatch(run.text, /No live terminal/);
   assert.match(run.text, /Acceptance does not prove the agent settled/);

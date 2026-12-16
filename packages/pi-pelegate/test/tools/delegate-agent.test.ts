@@ -77,7 +77,11 @@ test("delegate_agent: success passes the request to the service and reports the 
   });
   assert.equal(run.isError, false);
   assert.match(run.text, /Delegated to reviewer agent "reviewer"/);
-  assert.match(run.text, /hc attach t-1/);
+  assert.doesNotMatch(run.text, /hc attach|22222222|\/work\/project/);
+  assert.match(run.text, /do not poll/);
+  assert.equal(run.details["attachCommand"], "hc attach t-1");
+  assert.equal(run.details["requestId"], "22222222-2222-4222-8222-222222222222");
+  assert.equal(run.details["cwd"], "/work/project");
   assert.match(run.text, /Warning: skipped notes.bin/);
   assert.equal(run.details["terminalId"], "t-1");
   const [[request]] = h.stubs.delegation.callsOf("delegate");

@@ -35,8 +35,9 @@ test("message_peer: success passes the request and names the peer and record", a
     message: "Is the schema frozen?",
   });
   assert.equal(run.isError, false);
-  assert.match(run.text, /Message recorded for peer "peer" \(session s-2, record 5{8}-/);
-  assert.match(run.text, /Do not poll for a reply/);
+  assert.match(run.text, /^Message recorded for peer "peer"; any answer arrives as a message\.$/);
+  assert.doesNotMatch(run.text, /s-2|5{8}-|poll/);
+  assert.equal(run.details["recordId"], "55555555-5555-4555-8555-555555555555");
   assert.deepEqual(h.stubs.peers.callsOf("message")[0]![0], {
     peer: "peer",
     message: "Is the schema frozen?",

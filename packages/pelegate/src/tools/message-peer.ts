@@ -42,10 +42,7 @@ export const messagePeer: ToolDef<typeof messageParameters> = {
 
 function formatSent(r: PeerMessageReceipt): ToolResult {
   return {
-    text: [
-      `Message recorded for peer ${JSON.stringify(r.peer.name)} (session ${r.peer.sessionId}, record ${r.recordId}).`,
-      "It is delivered into that session's conversation. Do not poll for a reply.",
-    ].join("\n"),
+    text: `Message recorded for peer ${JSON.stringify(r.peer.name)}; any answer arrives as a message.`,
     details: { peer: { ...r.peer }, recordId: r.recordId },
   };
 }

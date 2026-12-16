@@ -98,7 +98,10 @@ test("inspect_agent: truncated output names the setting and its current value", 
   const h = makeToolContext({ settings: settingsWith((s) => (s.inspect.maxBytes = 2048)) });
   h.stubs.inspection.setResult("inspect", { ok: true, value: inspectResult({ truncated: true }) });
   const run = await registerOne(inspectAgent, { ctx: h.ctx }).run({ agent: "reviewer" });
-  assert.match(run.text, /truncated: it was cut at the inspect\.maxBytes limit of 2048 bytes/);
+  assert.match(
+    run.text,
+    /truncated at inspect\.maxBytes \(2048 bytes\)\. The user can raise it in \/pelegate-settings/,
+  );
   assert.match(run.text, /\/pelegate-settings/);
 });
 

@@ -47,7 +47,7 @@ function formatInspect(r: InspectResult, settings: Settings): ToolResult {
     );
   if (r.truncated)
     notes.push(
-      `Output is truncated: it was cut at the inspect.maxBytes limit of ${settings.inspect.maxBytes} bytes. To read more, raise inspect.maxBytes in /pelegate-settings.`,
+      `Output is truncated at inspect.maxBytes (${settings.inspect.maxBytes} bytes). The user can raise it in /pelegate-settings.`,
     );
   const lines = [
     `Agent "${r.label}" is in terminal ${r.terminalId}: liveness ${r.liveness}, activity ${r.activity}${usageClause(r)}.`,

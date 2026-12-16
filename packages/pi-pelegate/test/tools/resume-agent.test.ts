@@ -31,7 +31,9 @@ test("resume_agent: success passes the request to the service and reports the ag
   });
   assert.equal(run.isError, false);
   assert.match(run.text, /Resumed reviewer agent "scout"/);
-  assert.match(run.text, /hc attach t-1/);
+  assert.doesNotMatch(run.text, /hc attach|22222222|\/work\/project/);
+  assert.equal(run.details["attachCommand"], "hc attach t-1");
+  assert.equal(run.details["requestId"], "22222222-2222-4222-8222-222222222222");
   assert.deepEqual(h.stubs.delegation.callsOf("resume")[0]![0], {
     session: "result:scout#1",
     task: "Continue with part two.",
