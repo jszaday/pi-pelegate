@@ -18,8 +18,11 @@ const SLOT_CHAR = cp(0xe000);
 const ESC = "\x1b";
 const BEL = "\x07";
 
-/** Runs `body` and returns how many times the grapheme segmenter ran meanwhile. */
-function segmenterCalls(body: () => void): number {
+/**
+ * Runs `body` and returns how many times the grapheme segmenter ran meanwhile. `body` may read the
+ * running count, so one patch serves many probes.
+ */
+function segmenterCalls(body: (count: () => number) => void): number {
   const proto = Intl.Segmenter.prototype;
   const original = proto.segment;
   let calls = 0;
@@ -28,7 +31,7 @@ function segmenterCalls(body: () => void): number {
     return original.call(this, text);
   };
   try {
-    body();
+    body(() => calls);
   } finally {
     proto.segment = original;
   }
@@ -60,17 +63,23 @@ const base = {
 };
 
 test("visibleWidth fast path: every code unit and neighbour pairing agrees with the grapheme path", () => {
+  // One pass finds the code units that take the fast path (no segmenter call), with the segmenter
+  // patched once. A code unit off the fast path is measured by graphemeWidth itself, so comparing
+  // the two there would test nothing: the comparisons run on the fast set, where they can fail.
   const fast = new Set<string>();
-  for (let code = 0; code <= 0xffff; code++) {
-    const char = String.fromCharCode(code);
-    assert.equal(visibleWidth(char), graphemeWidth(char), code.toString(16));
+  segmenterCalls((count) => {
+    for (let code = 0; code <= 0xffff; code++) {
+      const char = String.fromCharCode(code);
+      const before = count();
+      visibleWidth(char);
+      if (count() === before) fast.add(char);
+    }
+  });
+  for (const char of fast) {
+    const code = char.charCodeAt(0).toString(16);
+    assert.equal(visibleWidth(char), graphemeWidth(char), code);
     for (const text of [`a${char}b`, char + char, char + ACUTE])
-      assert.equal(
-        visibleWidth(text),
-        graphemeWidth(text),
-        `${code.toString(16)} in ${JSON.stringify(text)}`,
-      );
-    if (segmenterCalls(() => visibleWidth(char)) === 0) fast.add(char);
+      assert.equal(visibleWidth(text), graphemeWidth(text), `${code} in ${JSON.stringify(text)}`);
   }
   // The fast path covers printable ASCII and the spinner, and nothing that needs the segmenter.
   for (const char of ["a", " ", "⠋", "├", "…", "●"]) assert.ok(fast.has(char), char);
