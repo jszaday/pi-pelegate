@@ -317,10 +317,18 @@ export class RecoveryService implements Recovery {
     const cutoff = clock.now() - settings.mailbox.retentionMs;
 
     try {
-      const collected = store.collect(cutoff);
+      const sweep = store.collectBatches(cutoff, settings.mailbox.gcBatchSize);
+      let step = sweep.next();
+      // A turn for the event loop between batches; the sweep holds nothing while it waits.
+      while (!step.done) {
+        await clock.sleep(0, signal);
+        step = sweep.next();
+      }
+      const collected = step.value;
       report.removedMailboxes = collected.removed.length;
       for (const issue of collected.issues) report.issues.push(issue.message);
     } catch (error) {
+      if (isAbortError(error) || signal?.aborted) throw error;
       report.issues.push(
         `Mailbox cleanup failed (${describe(error)}); nothing more was removed from the mailbox store. Check the data directory and run again.`,
       );

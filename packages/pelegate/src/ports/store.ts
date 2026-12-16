@@ -172,6 +172,11 @@ export interface MailboxStore {
   scan(scopeId?: string): { entries: MailboxEntry[]; issues: MailboxIssue[] };
   /** Remove settled or exited mailboxes whose state is older than `olderThan` (epoch ms). */
   collect(olderThan: number): MailboxGcReport;
+  /**
+   * `collect` in steps: the generator yields, holding no claim or lock, after every `batchSize`
+   * removal attempts so the caller can give the event loop a turn, and returns the report.
+   */
+  collectBatches(olderThan: number, batchSize: number): Generator<void, MailboxGcReport, void>;
 }
 
 /** A stored evidence snapshot. */

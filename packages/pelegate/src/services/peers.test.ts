@@ -675,6 +675,32 @@ test("GC: a dead inbox written within peers.deadInboxGraceMs is kept", async (t)
   assert.deepEqual(expectOk(await alice.svc.collectGarbage()).removedInboxes, [fresh]);
 });
 
+test("GC (#170): a sweep of many dead inboxes yields between batches and removes them all", async (t) => {
+  const p = peersWorld(t, { ...GC_FAST, mailbox: { ...GC_FAST.mailbox, gcBatchSize: 3 } });
+  const alice = await p.session(ALICE, "alice");
+  await alice.svc.start();
+  await p.w.clock.advanceAsync(0); // the start-up sweep finishes first
+  const dead = Array.from(
+    { length: 8 },
+    (_, n) => `eeeeeeee-0000-4000-8000-${String(n + 100).padStart(12, "0")}`,
+  );
+  for (const id of dead)
+    p.store.markProcessed(p.store.peerInbox(id), "peer", "00000000-0000-4000-8000-000000000099");
+  p.w.clock.advance(p.settings.peers.deadInboxGraceMs + p.settings.mailbox.watchFallbackPollMs);
+  const sleeps: number[] = [];
+  const sleep = p.w.clock.sleep.bind(p.w.clock);
+  t.mock.method(p.w.clock, "sleep", (ms: number, signal?: AbortSignal) => {
+    sleeps.push(ms);
+    return sleep(ms, signal);
+  });
+  const pending = alice.svc.collectGarbage();
+  let done = false;
+  void pending.finally(() => (done = true));
+  while (!done) await p.w.clock.advanceAsync(0);
+  assert.deepEqual([...expectOk(await pending).removedInboxes].sort(), dead);
+  assert.deepEqual(sleeps, [0, 0], "8 removals in batches of 3 yield twice");
+});
+
 test("GC: issues reach the user as alerts from the periodic sweep", async (t) => {
   const p = peersWorld(t);
   const alice = await p.session(ALICE, "alice");

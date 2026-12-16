@@ -89,6 +89,13 @@ export const mailboxSection = section({
     maximum: 86400000,
     description: "Interval of the periodic retention cleanup of settled mailboxes and evidence.",
   }),
+  gcBatchSize: count({
+    default: 5,
+    minimum: 1,
+    maximum: 10000,
+    description:
+      "Most mailboxes or peer inboxes the retention and peer cleanups remove before they give the event loop a turn, so a large cleanup never freezes the session for long.",
+  }),
   retentionMs: ms({
     default: 604800000,
     minimum: 3600000,

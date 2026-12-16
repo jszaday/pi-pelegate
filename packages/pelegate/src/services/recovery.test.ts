@@ -5,6 +5,7 @@ import test from "node:test";
 import { serviceWorld, type ServiceWorld } from "../../test/support/service-harness.ts";
 import { FakeSessions, launchAgent } from "../../test/support/status-world.ts";
 import { agentState, settingsWith } from "../../test/support/store-fixtures.ts";
+import { createNodeClock } from "../adapters/node-clock.ts";
 import { occupiesSlot } from "../core/capacity.ts";
 import { RecoveryService } from "./recovery.ts";
 import { agentLabels } from "./shared/hc-labels.ts";
@@ -748,4 +749,68 @@ test("owner start: finishing a cut-short stop drains the fenced agents too; no s
     bare.w.logger.at("warn").some((l) => /gracefully/.test(l.message)),
     false,
   );
+});
+
+test("gc (#170): a large sweep gives the event loop a turn between batches, and removes everything", async (t) => {
+  const { w, recovery } = setup(t, { mailbox: { gcBatchSize: 5 } });
+  const old = w.clock.now() - w.settings.mailbox.retentionMs - 1;
+  for (let n = 0; n < 23; n++)
+    await launchAgent(w, {
+      label: `old${n}`,
+      lifecycle: "settled",
+      withTerminal: false,
+      state: { updatedAt: old, activeRequestId: undefined },
+    });
+  const sleeps: number[] = [];
+  const sleep = w.clock.sleep.bind(w.clock);
+  t.mock.method(w.clock, "sleep", (ms: number, signal?: AbortSignal) => {
+    sleeps.push(ms);
+    return sleep(ms, signal);
+  });
+  const report = await drive(w, () => recovery.collectGarbage());
+  assert.equal(report.removedMailboxes, 23);
+  assert.deepEqual(
+    sleeps.slice(0, 4),
+    [0, 0, 0, 0],
+    "23 removals in batches of 5 yield four times",
+  );
+  assert.equal(sleeps.filter((ms) => ms === 0).length, 4);
+});
+
+test("gc (#170): a timer interleaves with a large sweep, which a single synchronous pass would starve", async (t) => {
+  const real = createNodeClock();
+  const { w, recovery } = setup(t, { mailbox: { gcBatchSize: 2 } }, {}, { clock: real });
+  const old = w.clock.now() - w.settings.mailbox.retentionMs - 1;
+  for (let n = 0; n < 11; n++)
+    await launchAgent(w, {
+      label: `old${n}`,
+      lifecycle: "settled",
+      withTerminal: false,
+      state: { updatedAt: old, activeRequestId: undefined },
+    });
+  let ticks = 0;
+  const timer = setInterval(() => (ticks += 1), 0);
+  t.after(() => clearInterval(timer));
+  const report = await recovery.collectGarbage();
+  clearInterval(timer);
+  assert.equal(report.removedMailboxes, 11);
+  assert.ok(ticks >= 1, "the interval fired while the sweep was between batches");
+});
+
+test("gc (#170): an abort during a yield stops the sweep with the abort, not a cleanup issue", async (t) => {
+  const { w, recovery } = setup(t, { mailbox: { gcBatchSize: 1 } });
+  const old = w.clock.now() - w.settings.mailbox.retentionMs - 1;
+  for (let n = 0; n < 3; n++)
+    await launchAgent(w, {
+      label: `old${n}`,
+      lifecycle: "settled",
+      withTerminal: false,
+      state: { updatedAt: old, activeRequestId: undefined },
+    });
+  const controller = new AbortController();
+  const done = recovery.collectGarbage(controller.signal);
+  const rejected = assert.rejects(done, (error: Error) => error.name === "AbortError");
+  controller.abort();
+  await rejected;
+  assert.ok(w.store.scan().entries.length >= 1, "the sweep stopped part-way");
 });

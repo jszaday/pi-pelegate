@@ -1785,3 +1785,93 @@ test("peer inbox creation is persisted back to the peers root's parent", (t) => 
   }
   for (const directory of [ws.peersRoot, ws.dir]) assert.ok(synced.includes(directory), directory);
 });
+
+// -- retention removals: no fsync, bounded batches (#170) ---------------------------------------
+
+/** Counts every fsync made while it is installed; `stop` restores fs and returns the count. */
+function countFsyncs(t: import("node:test").TestContext) {
+  let count = 0;
+  const original = fs.fsyncSync;
+  t.mock.method(fs, "fsyncSync", (fd: number) => {
+    count += 1;
+    original(fd);
+  });
+  syncBuiltinESMExports();
+  return () => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    return count;
+  };
+}
+
+/** `count` settled mailboxes last updated at 1, far past any retention cutoff. */
+function expiredMailboxes(count: number): string[] {
+  return Array.from({ length: count }, (_, n) => {
+    const mb = ws.store.locate("scope-session", `worker-${n}`);
+    ws.store.writeState(mb, agentState({ lifecycle: "settled", updatedAt: 1 }));
+    return mb;
+  });
+}
+
+test("collect (#170): removing expired mailboxes fsyncs only the claim, once each, and the counter can see more", (t) => {
+  const stopSetup = countFsyncs(t);
+  const boxes = expiredMailboxes(12);
+  assert.ok(
+    stopSetup() > boxes.length,
+    "negative control: writing the mailboxes does fsync, so the counter works",
+  );
+  const stop = countFsyncs(t);
+  const report = ws.store.collect(ws.clock.now());
+  // The claim shares its path with a resume's, so it stays durable; its directory chain sync, the
+  // locks' neighbours and the deletes are what the sweep no longer pays (3 per mailbox before).
+  assert.equal(stop(), boxes.length, "one fsync per removed mailbox: the durable claim");
+  assert.deepEqual([...report.removed].sort(), [...boxes].sort());
+  for (const mb of boxes) assert.equal(existsSync(mb), false);
+});
+
+test("claim (#170 negative control): a startup claim is still durable", (t) => {
+  const mb = ws.store.locate("scope-session", "worker");
+  const stop = countFsyncs(t);
+  ws.store.claim(mb)();
+  assert.ok(stop() > 0, "only the retention sweep skips the claim's fsync");
+});
+
+test("collectBatches (#170): yields between batches holding no claim, then reports like collect", () => {
+  const boxes = expiredMailboxes(7);
+  const sweep = ws.store.collectBatches(ws.clock.now(), 3);
+  let yields = 0;
+  for (let step = sweep.next(); ; step = sweep.next()) {
+    if (step.done) {
+      assert.deepEqual([...step.value.removed].sort(), [...boxes].sort());
+      break;
+    }
+    yields += 1;
+    // A yield holds nothing: a resume can claim any mailbox right now.
+    for (const mb of boxes) if (existsSync(mb)) ws.store.claim(mb)();
+  }
+  assert.equal(yields, 2, "7 removals in batches of 3 yield after the 3rd and the 6th");
+});
+
+test("collectBatches (#170): no yield when everything fits one batch", () => {
+  expiredMailboxes(3);
+  const step = ws.store.collectBatches(ws.clock.now(), 3).next();
+  assert.equal(step.done, true);
+});
+
+test("collectBatches (#170): a mailbox resumed during a yield is kept", () => {
+  const boxes = expiredMailboxes(2);
+  const sweep = ws.store.collectBatches(ws.clock.now(), 1);
+  assert.equal(sweep.next().done, false, "yielded before the second removal");
+  // The scan saw both settled and old; one is already gone, the other has not been visited yet.
+  const pending = boxes.filter((mb) => existsSync(mb));
+  assert.equal(pending.length, 1);
+  const [resumed] = pending as [string];
+  ws.store.writeState(resumed, agentState({ lifecycle: "running", updatedAt: ws.clock.now() }));
+  const step = sweep.next();
+  assert.equal(step.done, true);
+  assert.equal(existsSync(resumed), true, "the resumed mailbox survives");
+  assert.deepEqual(
+    step.value!.removed,
+    boxes.filter((mb) => mb !== resumed),
+  );
+});

@@ -1,5 +1,15 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -136,5 +146,80 @@ test("peer GC: a missing peers root is an empty report", (t) => {
       deadBefore: 0,
     }),
     { removedInboxes: [], removedMessages: 0, issues: [] },
+  );
+});
+
+// -- removals: no fsync, bounded batches (#170) -------------------------------------------------
+
+const deadId = (n: number) => `dddddddd-0000-4000-8000-${String(n).padStart(12, "0")}`;
+
+function deadInboxes(ws: ReturnType<typeof workspace>, count: number): string[] {
+  return Array.from({ length: count }, (_, n) => {
+    ws.store.append(ws.store.peerInbox(deadId(n)), "peerMessage", record(n + 1, deadId(n), 100));
+    return deadId(n);
+  });
+}
+
+function countFsyncs(t: test.TestContext) {
+  let count = 0;
+  const original = fs.fsyncSync;
+  t.mock.method(fs, "fsyncSync", (fd: number) => {
+    count += 1;
+    original(fd);
+  });
+  syncBuiltinESMExports();
+  return () => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    return count;
+  };
+}
+
+const sweepAll = { liveSessionIds: new Set<string>(), olderThan: 0, deadBefore: FAR_FUTURE };
+
+test("peer GC (#170): the dead-check sequence locks stay durable (they share their path with append)", (t) => {
+  const ws = workspace(t);
+  const ids = deadInboxes(ws, 4);
+  const stop = countFsyncs(t);
+  const report = ws.collector.collect(sweepAll);
+  assert.ok(stop() >= ids.length, "each removal publishes durable locks; none is skipped");
+  assert.deepEqual([...report.removedInboxes].sort(), ids);
+});
+
+test("peer GC (#170): collectBatches yields between batches and reports like collect", (t) => {
+  const ws = workspace(t);
+  const ids = deadInboxes(ws, 7);
+  const sweep = ws.collector.collectBatches(sweepAll, 3);
+  let yields = 0;
+  for (let step = sweep.next(); ; step = sweep.next()) {
+    if (step.done) {
+      assert.deepEqual([...step.value.removedInboxes].sort(), ids);
+      break;
+    }
+    yields += 1;
+  }
+  assert.equal(yields, 2, "7 removals in batches of 3 yield after the 3rd and the 6th");
+});
+
+test("peer GC (#170): an inbox written to during a yield is kept, and the others go", (t) => {
+  const ws = workspace(t);
+  const ids = deadInboxes(ws, 3);
+  const aged = (Date.now() - 86_400_000) / 1000;
+  for (const id of ids) {
+    const inbox = ws.store.peerInbox(id);
+    for (const entry of readdirSync(inbox, { withFileTypes: true }))
+      if (entry.isDirectory()) utimesSync(join(inbox, entry.name), aged, aged);
+    utimesSync(inbox, aged, aged);
+  }
+  const sweep = ws.collector.collectBatches({ ...sweepAll, deadBefore: Date.now() - 3_600_000 }, 1);
+  assert.equal(sweep.next().done, false, "yielded after the first removal");
+  const [racing] = ids.filter((id) => existsSync(ws.store.peerInbox(id)));
+  ws.store.append(ws.store.peerInbox(racing!), "peerMessage", record(99, racing!, Date.now()));
+  const step = sweep.next();
+  assert.equal(step.done, true);
+  assert.equal(existsSync(ws.store.peerInbox(racing!)), true, "the written inbox survives");
+  assert.deepEqual(
+    [...step.value!.removedInboxes].sort(),
+    ids.filter((id) => id !== racing),
   );
 });

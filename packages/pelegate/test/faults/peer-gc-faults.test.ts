@@ -368,6 +368,11 @@ test("a collector that throws once does not stop the periodic sweep", async (t) 
       if (calls === 1) throw new Error("EIO: i/o error, scandir");
       return p.collector.collect(input);
     },
+    collectBatches: (input, batchSize) => {
+      calls += 1;
+      if (calls === 1) throw new Error("EIO: i/o error, scandir");
+      return p.collector.collectBatches(input, batchSize);
+    },
   };
   const svc = p.restart(alice, undefined, flaky);
   await svc.start();
