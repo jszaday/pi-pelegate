@@ -116,6 +116,11 @@ class Run {
   readonly passing = new Set<MailboxId>();
   /** Open problem per mailbox, so a repeated failure is reported once. */
   readonly problems = new Map<MailboxId, string>();
+  /**
+   * Exited mailboxes with nothing left to deliver, by the content signature they were parked at.
+   * They have no watch or poll of their own and are not drained until that signature changes.
+   */
+  readonly dormant = new Map<MailboxId, string>();
   retry?: TimerHandle;
   constructor(guard: LifecycleGuard) {
     this.guard = guard;
@@ -127,6 +132,13 @@ export class OwnerWatcher implements Lifecycle {
   readonly #kinds: readonly AnyKindDef[];
   readonly #ownerKinds: KindName[];
   #run?: Run;
+  /**
+   * Problems reported so far; a pass that reported none is the one that may clear its entry. One
+   * counter for all mailboxes is safe only because #drainMailbox and #deliverRecords contain no
+   * awaits, so no other mailbox's pass can report in the middle of one. If a pass ever becomes
+   * async, this must be a counter per mailbox.
+   */
+  #reports = 0;
 
   constructor(deps: OwnerWatcherDeps) {
     this.#deps = deps;
@@ -144,7 +156,7 @@ export class OwnerWatcher implements Lifecycle {
     run.guard.own(
       store.watchAll(
         run.guard.callback(() => this.#sync(run)),
-        { scopeId: this.#deps.identity.scopeId },
+        { scopeId: this.#deps.identity.scopeId, content: true },
       ),
     );
     run.guard.own(() => {
@@ -190,8 +202,21 @@ export class OwnerWatcher implements Lifecycle {
       run.claims.get(mailbox)?.();
       run.claims.delete(mailbox);
     }
+    for (const mailbox of run.dormant.keys()) {
+      if (live.has(mailbox)) continue;
+      run.dormant.delete(mailbox);
+      run.cursor.delete(mailbox);
+      run.runIds.delete(mailbox);
+      run.labels.delete(mailbox);
+    }
+    const parked = new Set([...live].filter((mailbox) => this.#stillDormant(run, mailbox)));
+    const before = new Map(
+      entries
+        .filter((e) => e.state.lifecycle === "exited" && !parked.has(e.mailbox))
+        .map((e) => [e.mailbox, this.#signatureOf(e.mailbox)]),
+    );
     for (const mailbox of live) {
-      if (run.subscriptions.has(mailbox)) continue;
+      if (run.subscriptions.has(mailbox) || parked.has(mailbox)) continue;
       run.subscriptions.set(
         mailbox,
         store.watch(
@@ -200,7 +225,42 @@ export class OwnerWatcher implements Lifecycle {
         ),
       );
     }
-    for (const mailbox of live) this.#drain(run, mailbox);
+    for (const mailbox of live) if (!parked.has(mailbox)) this.#drain(run, mailbox);
+    for (const [mailbox, signature] of before) this.#park(run, mailbox, signature);
+  }
+
+  #signatureOf(mailbox: MailboxId): string | undefined {
+    try {
+      return this.#deps.store.contentSignature(mailbox);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Whether a parked mailbox is unchanged since it was parked; a changed one is released. */
+  #stillDormant(run: Run, mailbox: MailboxId): boolean {
+    const signature = run.dormant.get(mailbox);
+    if (signature === undefined) return false;
+    if (this.#signatureOf(mailbox) === signature) return true;
+    run.dormant.delete(mailbox);
+    return false;
+  }
+
+  /**
+   * An exited agent whose records were all delivered and marked needs no watch of its own: the
+   * shared `watchAll` sees any change to the mailbox, and a change wakes it again. It stays
+   * watched while anything is undelivered, held, retried or being marked, while this owner is
+   * fenced, and when the mailbox changed during the pass (the next wake parks it).
+   */
+  #park(run: Run, mailbox: MailboxId, before: string | undefined): void {
+    const { store, identity } = this.#deps;
+    if (before === undefined || !run.subscriptions.has(mailbox)) return;
+    if ((run.queues.get(mailbox)?.length ?? 0) > 0 || run.problems.has(mailbox)) return;
+    if (run.claims.has(mailbox) || run.passing.has(mailbox) || run.retry) return;
+    if (isFenced(store, identity) || this.#signatureOf(mailbox) !== before) return;
+    run.subscriptions.get(mailbox)?.();
+    run.subscriptions.delete(mailbox);
+    run.dormant.set(mailbox, before);
   }
 
   /**
@@ -286,12 +346,14 @@ export class OwnerWatcher implements Lifecycle {
       this.#scheduleRetry(run);
       return;
     }
-    // Cleared only once the lock is taken, so a lock failure retried on the timer reports once.
-    run.problems.delete(mailbox);
     if (release) run.claims.set(mailbox, release);
     run.passing.add(mailbox);
     try {
+      const reports = this.#reports;
       this.#deliverRecords(run, mailbox, label, records);
+      // Cleared only by a pass that ran without reporting a problem, so a lock failure retried
+      // on the timer, or a pass that fails the same way again, reports once.
+      if (this.#reports === reports) run.problems.delete(mailbox);
     } finally {
       run.passing.delete(mailbox);
       this.#releaseIfIdle(run, mailbox);
@@ -568,6 +630,7 @@ export class OwnerWatcher implements Lifecycle {
 
   /** One alert and one attention notice per distinct problem (FM-07). */
   #reportProblem(run: Run, mailbox: MailboxId, label: string, message: string): void {
+    this.#reports += 1;
     if (run.problems.get(mailbox) === message) return;
     run.problems.set(mailbox, message);
     this.#deps.logger.error("owner watcher: unreadable mailbox record", { label, message });

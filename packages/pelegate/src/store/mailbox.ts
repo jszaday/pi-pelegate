@@ -687,6 +687,13 @@ export class FileMailboxStore implements MailboxStore {
     );
   }
 
+  contentSignature(mailbox: MailboxId): string {
+    const path = this.#assertManaged(mailbox);
+    return [path, ...this.#directories.map((d) => join(path, d))]
+      .map((dir) => directorySignature(dir))
+      .join("|");
+  }
+
   watchAll(onChange: () => void, options: WatchAllOptions = {}): Unsubscribe {
     const root = this.#mailboxRoot;
     const { scopeId, content = false } = options;

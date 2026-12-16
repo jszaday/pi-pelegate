@@ -347,6 +347,91 @@ test("a kind with owner delivery but no formatter is reported, never dropped sil
   assert.match(w.notifier.alerts[0]!.text, /no owner-notice format/);
 });
 
+test("a record with no owner-notice format is reported once across passes, not once per pass", async (t) => {
+  const w = world(t);
+  const agent = addAgent(w, "worker");
+  const reply = KINDS.find((k) => k.name === "reply")!;
+  const odd = [
+    ...KINDS.filter((k) => k.name !== "reply"),
+    {
+      ...reply,
+      delivery: { ...reply.delivery, recipient: "owner" as const, injection: "notify" as const },
+    },
+  ];
+  w.store.append(agent.mailbox, "reply", {
+    version: 1,
+    id: w.ids.uuid(),
+    runId: agent.runId,
+    ownerSessionId: OWNER_SESSION_ID,
+    scopeId: w.identity.scopeId,
+    label: "worker",
+    createdAt: 1,
+    kind: "reply",
+    requestId: agent.requestId,
+    askId: w.ids.uuid(),
+    text: "hi",
+  });
+  const watcher = build(w, odd);
+  await watcher.start();
+  t.after(() => watcher.stop());
+  // Two more passes over the same unformattable record: a second mailbox change each time.
+  for (let pass = 0; pass < 2; pass++) {
+    writeOwnerMessage(w, agent, { text: `change ${pass}` });
+    pollWatchers(w);
+  }
+  const noFormat = w.notifier.alerts.filter((a) => /no owner-notice format/.test(a.text));
+  assert.equal(noFormat.length, 1, "one alert, not one per pass");
+  const attention = w.notifier.delivered.filter(
+    (n) => n.kind === "attention" && /no owner-notice format/.test(n.content),
+  );
+  assert.equal(attention.length, 1, "one owner notice, not one per pass");
+});
+
+test("a problem, then a clean pass, then the same problem again alerts again", async (t) => {
+  const w = world(t);
+  const agent = addAgent(w, "worker");
+  const reply = KINDS.find((k) => k.name === "reply")!;
+  const odd = [
+    ...KINDS.filter((k) => k.name !== "reply"),
+    {
+      ...reply,
+      delivery: { ...reply.delivery, recipient: "owner" as const, injection: "notify" as const },
+    },
+  ];
+  const record = {
+    version: 1 as const,
+    id: w.ids.uuid(),
+    runId: agent.runId,
+    ownerSessionId: OWNER_SESSION_ID,
+    scopeId: w.identity.scopeId,
+    label: "worker",
+    createdAt: 1,
+    kind: "reply" as const,
+    requestId: agent.requestId,
+    askId: w.ids.uuid(),
+    text: "hi",
+  };
+  const alerts = () => w.notifier.alerts.filter((a) => /no owner-notice format/.test(a.text));
+  w.store.append(agent.mailbox, "reply", record);
+  const watcher = build(w, odd);
+  await watcher.start();
+  t.after(() => watcher.stop());
+  assert.equal(alerts().length, 1, "reported");
+  // The record goes away and a normal one is delivered: a clean pass clears the problem.
+  w.store.delete(agent.mailbox, "reply", record.id);
+  writeOwnerMessage(w, agent, { text: "all fine" });
+  pollWatchers(w);
+  assert.deepEqual(
+    w.notifier.delivered.map((n) => n.kind).filter((k) => k !== "attention"),
+    ["ownerMessage"],
+  );
+  assert.equal(alerts().length, 1, "nothing new reported by the clean pass");
+  // The same problem coming back is a new report.
+  w.store.append(agent.mailbox, "reply", record);
+  pollWatchers(w);
+  assert.equal(alerts().length, 2, "reported again after it had cleared");
+});
+
 test("R13: only this owner session's mailboxes are delivered", async (t) => {
   const w = world(t);
   const mine = addAgent(w, "mine");
@@ -819,4 +904,68 @@ test("receipt: a failed entry whose record disappeared is dropped, so later mark
   w.clock.advance(w.settings.mailbox.deliveryRetryMs);
   assert.equal(processed(w, agent.mailbox, result), true, "not held behind the vanished ask");
   assert.equal(processed(w, agent.mailbox, ask), false, "the vanished record is not marked");
+});
+
+// -- finished mailboxes (#143) ----------------------------------------------------------------
+
+/** Wraps `store.watch` to record which mailboxes still have a watch open. */
+function trackWatches(t: test.TestContext, w: ServiceWorld): string[] {
+  const open: string[] = [];
+  const original = w.store.watch.bind(w.store);
+  t.mock.method(w.store, "watch", (mailbox: string, onChange: () => void) => {
+    open.push(mailbox);
+    const stop = original(mailbox, onChange);
+    return () => {
+      const at = open.indexOf(mailbox);
+      if (at >= 0) open.splice(at, 1);
+      stop();
+    };
+  });
+  return open;
+}
+
+test("an exited agent whose records were all delivered has no watch of its own and is not drained, until it changes", async (t) => {
+  const w = world(t);
+  const agent = addAgent(w, "worker", { lifecycle: "exited" });
+  writeResult(w, agent, { text: "last words" });
+  const open = trackWatches(t, w);
+  await started(t, w);
+  assert.equal(w.notifier.delivered.length, 1);
+  pollWatchers(w);
+  assert.deepEqual(open, [], "parked: no per-mailbox watch or poll");
+  const list = t.mock.method(w.store, "list");
+  for (let tick = 0; tick < 3; tick++) pollWatchers(w);
+  assert.equal(list.mock.calls.length, 0, "an unchanged finished mailbox is not listed");
+  // Negative control: a late record, with no state write, is still delivered.
+  writeOwnerMessage(w, agent, { text: "late word" });
+  pollWatchers(w);
+  assert.deepEqual(
+    w.notifier.delivered.map((n) => n.kind),
+    ["result", "ownerMessage"],
+  );
+});
+
+test("an exited agent with a record still undelivered keeps its watch", async (t) => {
+  const w = world(t);
+  const agent = addAgent(w, "worker", { lifecycle: "exited" });
+  const stored = writeResult(w, agent, { text: "stuck" });
+  w.notifier.failDeliveryWith = new Error("pi rejected the message");
+  const open = trackWatches(t, w);
+  await started(t, w);
+  for (let tick = 0; tick < 3; tick++) pollWatchers(w);
+  assert.deepEqual(open, [agent.mailbox], "still watched while a record waits");
+  assert.equal(w.store.isProcessed(agent.mailbox, "owner", stored.record.id), false);
+  w.notifier.failDeliveryWith = undefined;
+  pollWatchers(w);
+  assert.equal(w.notifier.delivered.length, 1, "delivered once the notifier accepts it");
+});
+
+test("a settled agent that is still alive keeps its watch", async (t) => {
+  const w = world(t);
+  const agent = addAgent(w, "worker", { lifecycle: "settled" });
+  writeResult(w, agent, { text: "done for now" });
+  const open = trackWatches(t, w);
+  await started(t, w);
+  for (let tick = 0; tick < 3; tick++) pollWatchers(w);
+  assert.deepEqual(open, [agent.mailbox], "only an exited agent is parked");
 });
