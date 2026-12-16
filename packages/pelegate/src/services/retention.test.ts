@@ -29,7 +29,14 @@ async function advance(
   do {
     const d = Math.min(step, left);
     await w.clock.advanceAsync(d);
-    await retention.whenIdle();
+    // The pass sleeps (clock.sleep(0)) between mailboxes, and the fake clock fires a sleep only when advanced: turn it until the pass is idle.
+    let idle = false;
+    const done = retention.whenIdle().then(() => (idle = true));
+    while (!idle) {
+      await w.clock.advanceAsync(0);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    await done;
     left -= d;
   } while (left > 0);
 }

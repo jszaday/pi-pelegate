@@ -1199,12 +1199,33 @@ export class FileMailboxStore implements MailboxStore {
   // -- scan and collect ----------------------------------------------------------------------
 
   scan(scopeId?: string): { entries: MailboxEntry[]; issues: MailboxIssue[] } {
+    // Never yields (an infinite batch), so this is the one-pass scan the hot paths call.
+    const steps = this.scanBatches(Number.POSITIVE_INFINITY, scopeId);
+    for (;;) {
+      const step = steps.next();
+      if (step.done) return step.value;
+    }
+  }
+
+  /**
+   * `scan` in steps: the generator yields, holding nothing, after every `batchSize` mailboxes
+   * (each listed or read), so the retention pass can give the event loop a turn and a scan over a
+   * slow file system never blocks it for the whole store. `scan` is this generator drained, so the
+   * read, validate and index logic is one implementation. The result is a snapshot, as for `scan`.
+   */
+  *scanBatches(
+    batchSize: number,
+    scopeId?: string,
+  ): Generator<void, { entries: MailboxEntry[]; issues: MailboxIssue[] }, void> {
     const entries: MailboxEntry[] = [];
     const issues: MailboxIssue[] = [];
     const issueLimit = this.#o.settings().mailbox.issueLimit;
     const found: { path: string; mtimeMs: number }[] = [];
     const names = this.#listRoot(true);
+    let listed = 0;
     for (const name of names) {
+      if (listed > 0 && listed % batchSize === 0) yield;
+      listed += 1;
       const known = this.#scopes.get(name);
       // TODO(#146): a mailbox known to belong to another scope is not opened, so a state that later turns corrupt is no longer reported to this scope's scans; the all-scope retention pass still reports it.
       if (scopeId !== undefined && known !== undefined && known !== scopeId) continue;
@@ -1219,7 +1240,10 @@ export class FileMailboxStore implements MailboxStore {
     }
     // Recently touched mailboxes first, so the bounded issue list reports current failures.
     found.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    let read = 0;
     for (const { path } of found) {
+      if (read > 0 && read % batchSize === 0) yield;
+      read += 1;
       const name = basename(path);
       const signature = fileSignature(join(path, STATE_FILE));
       const broken = this.#broken.get(name);
@@ -1255,14 +1279,15 @@ export class FileMailboxStore implements MailboxStore {
   /**
    * `collect` in steps: it yields (nothing held: no claim, no lock) before each removal attempt
    * after the first `batchSize` since the last yield, so the caller can give the event loop a turn
-   * and a large sweep never blocks it for long. The returned report is the same as `collect`'s.
+   * and a large sweep never blocks it for long (its scan yields every `batchSize` mailboxes too).
+   * The returned report is the same as `collect`'s.
    * The scan is a snapshot, so each candidate is checked again under its claim: a mailbox resumed
    * during a yield is no longer settled or exited, or no longer past retention, and is kept.
    */
   *collectBatches(olderThan: number, batchSize: number): Generator<void, MailboxGcReport, void> {
     const report: MailboxGcReport = { removed: [], issues: [] };
-    // TODO(#204): one synchronous pass over every mailbox state before the first yield.
-    const { entries, issues } = this.scan();
+    // The scan yields too (every `batchSize` mailboxes), so no part of the sweep holds the thread for the whole store.
+    const { entries, issues } = yield* this.scanBatches(batchSize);
     report.issues.push(...issues);
     let attempts = 0;
     for (const { mailbox, state } of entries) {
