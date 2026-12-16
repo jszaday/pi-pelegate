@@ -179,6 +179,15 @@ export interface MailboxStore {
 
   /** Every mailbox with a readable state, optionally only those of `scopeId`, plus problems found. */
   scan(scopeId?: string): { entries: MailboxEntry[]; issues: MailboxIssue[] };
+  /**
+   * `scan` in steps: the generator yields, holding nothing, after every `batchSize` mailboxes so
+   * the caller can give the event loop a turn, and returns what `scan` returns. For the retention
+   * pass; the hot paths keep the one-pass `scan`.
+   */
+  scanBatches(
+    batchSize: number,
+    scopeId?: string,
+  ): Generator<void, { entries: MailboxEntry[]; issues: MailboxIssue[] }, void>;
   /** Remove settled or exited mailboxes whose state is older than `olderThan` (epoch ms). Temp-file debris is `sweepTemporaryFiles`. */
   collect(olderThan: number): MailboxGcReport;
   /**

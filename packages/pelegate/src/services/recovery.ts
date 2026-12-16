@@ -37,6 +37,7 @@ import type { Notifier, SignalProcess } from "../ports/runtime.ts";
 import type {
   EvidenceStore,
   MailboxEntry,
+  MailboxIssue,
   MailboxStore,
   RecipientSide,
   SessionReader,
@@ -58,6 +59,9 @@ import { isTerminated, terminate } from "./shared/terminate.ts";
 import { traced } from "./shared/trace.ts";
 import { type ResumableAgent, recoveryNotice } from "./status-attention.ts";
 import { type DeadFacts, settleDeadAgent, unansweredRequestId } from "./status-exit.ts";
+
+/** What `MailboxStore.scan` returns; the retention pass shares one between orphan reclaim and evidence usage. */
+type ScanResult = { entries: MailboxEntry[]; issues: MailboxIssue[] };
 
 const ATTACHMENT_KINDS = [
   "request",
@@ -326,10 +330,14 @@ export class RecoveryService implements Recovery {
     // terminals. Store-wide work (every scope's mailboxes, peer inboxes and evidence) runs in one
     // session per data root per interval; the others skip it. Where it runs, the orphan work sits
     // between the mailbox cleanup and the evidence cleanup, as it always did (the reclaim settles
-    // mailboxes the evidence sets then see).
+    // mailboxes the evidence sets then see, so a reclaim that changed one hands on no scan).
     let orphansRan = false;
-    const orphans = async (): Promise<void> => {
+    // Returns the store scan the reclaim took, so the evidence usage that follows in the same pass
+    // reads from it instead of walking the store again; undefined when it took none or changed a
+    // mailbox (its scan would show the state from before the change).
+    const orphans = async (): Promise<ScanResult | undefined> => {
       orphansRan = true;
+      let scanned: ScanResult | undefined;
       try {
         report.reclaimedOrphans.push(...(await this.#sweepOrphans(signal)));
       } catch (error) {
@@ -339,19 +347,21 @@ export class RecoveryService implements Recovery {
         );
       }
       try {
-        await this.#reclaimOrphans(report, signal);
+        scanned = await this.#reclaimOrphans(report, signal);
       } catch (error) {
         if (isAbortError(error) || signal?.aborted) throw error;
         report.issues.push(
           `Orphan cleanup failed (${describe(error)}); no further orphans were stopped this round. Check hc and run again.`,
         );
       }
+      return scanned;
     };
     const storeWide = async (): Promise<void> => {
       try {
         const sweep = store.collectBatches(cutoff, settings.mailbox.gcBatchSize);
         let step = sweep.next();
-        // A turn for the event loop between batches; the sweep holds nothing while it waits.
+        // A turn for the event loop between batches (of the scan and of the removals); the sweep
+        // holds nothing while it waits.
         while (!step.done) {
           await clock.sleep(0, signal);
           step = sweep.next();
@@ -375,9 +385,12 @@ export class RecoveryService implements Recovery {
         );
       }
 
-      await orphans();
+      const reclaimScan = await orphans();
       try {
-        const usage = await this.#evidenceUsage(signal);
+        // The first usage may reuse the reclaim's scan, taken just now (after the mailbox cleanup, so
+        // it already reflects the removals) when the reclaim changed no mailbox. That is safe because nothing is removed on this read
+        // alone: the recheck below is what guards removal, and it always scans and reads afresh.
+        const usage = await this.#evidenceUsage(signal, reclaimScan);
         const referenced = usage?.referenced;
         const recheck = () => this.#evidenceUsage(signal);
         if (usage === undefined || referenced === undefined) {
@@ -462,7 +475,10 @@ export class RecoveryService implements Recovery {
    * `settledAt`: per referenced id, the newest `updatedAt` (the mailbox's settle or exit time; the
    * state has no separate settle timestamp) among the mailboxes naming it.
    */
-  async #evidenceUsage(signal?: AbortSignal): Promise<
+  async #evidenceUsage(
+    signal?: AbortSignal,
+    scanned?: ScanResult,
+  ): Promise<
     | {
         referenced: Set<string>;
         protected: Set<string>;
@@ -470,21 +486,31 @@ export class RecoveryService implements Recovery {
       }
     | undefined
   > {
-    const { store, clock, settings } = this.#d;
-    // TODO(#204): the scan is one synchronous pass over every mailbox state; only the record reads below yield.
-    const { entries, issues } = store.scan();
+    const { store, clock } = this.#d;
+    const { entries, issues } = scanned ?? (await this.#scan(signal));
     if (issues.length > 0) return undefined;
     const referenced = new Set<string>();
     const protectedIds = new Set<string>();
     const settledAt = new Map<string, number>();
     let read = 0;
     for (const { mailbox, state } of entries) {
-      // A turn for the event loop every `mailbox.gcBatchSize` mailboxes; nothing is held meanwhile.
-      if (read++ > 0 && read % settings.mailbox.gcBatchSize === 0) await clock.sleep(0, signal);
+      // A turn for the event loop before every mailbox after the first, and the pass ends if
+      // aborted; nothing is held meanwhile. A mailbox's reads (a listing per kind, two calls per
+      // record, its processed sets) cost about eight times its scan step, so they yield one at a
+      // time, not every `mailbox.gcBatchSize`: five would put the longest block over 100 ms at 2 ms per call.
+      if (read++ > 0) await clock.sleep(0, signal);
+      signal?.throwIfAborted();
       const done = state.lifecycle === "settled" || state.lifecycle === "exited";
+      // Each side's processed set is read once per mailbox, not once per record.
+      const processed = new Map<RecipientSide, ReadonlySet<string>>();
       for (const { record } of store.list(mailbox, ATTACHMENT_KINDS)) {
         const side = RECIPIENT_OF.get(record.kind);
-        const pending = side === undefined || !store.isProcessed(mailbox, side, record.id);
+        let marks = side === undefined ? undefined : processed.get(side);
+        if (side !== undefined && marks === undefined) {
+          marks = store.processedIds(mailbox, side);
+          processed.set(side, marks);
+        }
+        const pending = side === undefined || !marks?.has(record.id);
         for (const attachment of record.attachments ?? []) {
           if (attachment.type !== "file") continue;
           const id = attachment.evidenceId;
@@ -497,15 +523,33 @@ export class RecoveryService implements Recovery {
     return { referenced, protected: protectedIds, settledAt };
   }
 
-  async #reclaimOrphans(report: GcReport, signal?: AbortSignal): Promise<void> {
+  /** `store.scan()` stepped: a turn for the event loop every `mailbox.gcBatchSize` mailboxes, the pass ending if aborted. */
+  async #scan(signal?: AbortSignal): Promise<ScanResult> {
+    const { store, clock, settings } = this.#d;
+    const steps = store.scanBatches(settings.mailbox.gcBatchSize);
+    for (;;) {
+      signal?.throwIfAborted();
+      const step = steps.next();
+      if (step.done) return step.value;
+      await clock.sleep(0, signal);
+    }
+  }
+
+  /**
+   * Returns the scan it took, or undefined when it took none (orphan reclaim disabled) or when it
+   * settled or stopped any agent, since the scan then shows mailbox states from before that.
+   */
+  async #reclaimOrphans(report: GcReport, signal?: AbortSignal): Promise<ScanResult | undefined> {
     const { store, hc, identity, clock, settings, logger } = this.#d;
     const ttl = settings.delegation.orphanTtlMs;
-    if (ttl === 0) return;
+    if (ttl === 0) return undefined;
     // One core id per sweep; an agent from another core, or one with no recorded core, is left alone
     // because its terminal's absence from this core's list proves nothing (R17).
     const coreId = (await hc.serverStatus(signal)).core.id;
-    // TODO(#204): a synchronous unscoped scan; it needs the same yielding scan as the mailbox sweep's.
-    const { entries } = store.scan();
+    const scanned = await this.#scan(signal);
+    // Set once the loop may have changed a mailbox (settle, terminate): the scan is then stale.
+    let changed = false;
+    const { entries } = scanned;
     const byPiSession = new Map(entries.map((e) => [e.state.piSessionId, e]));
     const rootOwner = (entry: MailboxEntry): string => {
       let current = entry;
@@ -531,6 +575,7 @@ export class RecoveryService implements Recovery {
         const term = listed.terminals.find((t) => t.labels[LABEL_RUN] === state.runId);
         if (term === undefined || term.state !== "live") {
           // Nothing is running: just record it, so retention can collect the mailbox later.
+          changed = true;
           await settleDeadAgent(
             this.#d,
             mailbox,
@@ -559,6 +604,7 @@ export class RecoveryService implements Recovery {
           fresh.updatedAt !== state.updatedAt
         )
           continue;
+        changed = true;
         const result = await terminate(
           {
             hc,
@@ -580,6 +626,7 @@ export class RecoveryService implements Recovery {
           for (const warning of result.warnings) report.issues.push(warning);
           continue;
         }
+        changed = true;
         await settleDeadAgent(this.#d, mailbox, state.runId, { gone: true, coreId }, signal);
         report.reclaimedOrphans.push(state.label);
         logger.info("orphaned agent stopped", { label: state.label, runId: state.runId });
@@ -590,6 +637,7 @@ export class RecoveryService implements Recovery {
         );
       }
     }
+    return changed ? undefined : scanned;
   }
 
   /** Finishes the stops a restart cut short (see the header). Returns the labels it stopped. */

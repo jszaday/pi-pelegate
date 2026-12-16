@@ -370,7 +370,7 @@ test("gc: settled and exited mailboxes past retention are removed; fresh and run
     state: { activeRequestId: undefined },
   });
   const running = await launchAgent(w, { label: "running", state: { updatedAt: old } });
-  const report = await recovery.collectGarbage();
+  const report = await drive(w, () => recovery.collectGarbage());
   assert.equal(report.removedMailboxes, 2);
   assert.equal(w.store.readState(settledOld.mailbox), undefined);
   assert.equal(w.store.readState(exitedOld.mailbox), undefined);
@@ -729,6 +729,18 @@ test("gc: an orphan whose terminal is already gone is only marked exited, not co
   assert.equal(w.store.readState(o.mailbox)?.lifecycle, "exited");
 });
 
+test("gc (#204): a reclaim that settles a mailbox hands evidence usage no scan, so it scans afresh", async (t) => {
+  const { w, recovery } = setup(t);
+  const o = await orphan(w);
+  await w.hc.kill(o.term!.address);
+  await w.hc.rm(o.term!.address);
+  w.clock.advance(w.settings.delegation.orphanTtlMs + 1);
+  const scans = countScans(t, w);
+  await drive(w, () => recovery.collectGarbage());
+  assert.equal(w.store.readState(o.mailbox)?.lifecycle, "exited", "the reclaim settled it");
+  assert.equal(scans(), 3, "mailbox sweep, the reclaim's, and a fresh one for evidence usage");
+});
+
 test("gc: an hc failure while reclaiming is an issue, and the other cleanups still ran", async (t) => {
   const { w, recovery } = setup(t);
   const old = w.clock.now() - w.settings.mailbox.retentionMs - 1;
@@ -917,9 +929,10 @@ test("gc (#170): a large sweep gives the event loop a turn between batches, and 
   assert.deepEqual(
     sleeps.slice(0, 4),
     [0, 0, 0, 0],
-    "23 removals in batches of 5 yield four times",
+    "the sweep yields every 5 mailboxes while it scans and every 5 removals",
   );
-  assert.equal(sleeps.filter((ms) => ms === 0).length, 4);
+  // Four turns while the scan lists 23 mailboxes, four while it reads them, four between the 23 removals.
+  assert.equal(sleeps.filter((ms) => ms === 0).length, 12);
 });
 
 test("gc (#170): a timer interleaves with a large sweep, which a single synchronous pass would starve", async (t) => {
@@ -958,4 +971,199 @@ test("gc (#170): an abort during a yield stops the sweep with the abort, not a c
   controller.abort();
   await rejected;
   assert.ok(w.store.scan().entries.length >= 1, "the sweep stopped part-way");
+});
+
+// -- #204: the retention pass's scans yield and are shared ---------------------------------------
+
+/** Another scope than the session's, so the orphan sweep's scoped scan (its own path) skips these mailboxes. */
+const OTHER_SCOPE = "scope-other";
+
+/** `n` running mailboxes (nothing to remove, no orphan candidate) on a fake clock. */
+async function runningStore(w: ServiceWorld, n: number): Promise<void> {
+  for (let i = 0; i < n; i++)
+    await launchAgent(w, { label: `run${i}`, withTerminal: false, scopeId: OTHER_SCOPE });
+}
+
+/** Counts every store scan the pass takes, however it is spelled (`scan` or its stepped form). */
+function countScans(t: test.TestContext, w: ServiceWorld): () => number {
+  let calls = 0;
+  const store = w.store as unknown as Record<string, (...args: unknown[]) => unknown>;
+  // The stepped form when the store has it (`scan` drains it, so counting both would count twice).
+  const name = typeof store["scanBatches"] === "function" ? "scanBatches" : "scan";
+  const scopeAt = name === "scan" ? 0 : 1;
+  const real = store[name]!.bind(w.store);
+  t.mock.method(store, name, (...args: unknown[]) => {
+    // Only the unscoped, store-wide scans: the orphan sweep's scoped scan is another path.
+    if (args[scopeAt] === undefined) calls += 1;
+    return real(...args);
+  });
+  return () => calls;
+}
+
+test("gc (#204): the pass's scans give the event loop a turn every gcBatchSize mailboxes", async (t) => {
+  const { w, recovery } = setup(t, { mailbox: { gcBatchSize: 3 } });
+  await runningStore(w, 12);
+  // Mailbox states read since the last turn: the store's synchronous run between two turns.
+  let reads = 0;
+  let longest = 0;
+  const readState = w.store.readState.bind(w.store);
+  t.mock.method(w.store, "readState", (...args: Parameters<typeof readState>) => {
+    reads += 1;
+    return readState(...args);
+  });
+  const sleep = w.clock.sleep.bind(w.clock);
+  let turns = 0;
+  t.mock.method(w.clock, "sleep", (ms: number, signal?: AbortSignal) => {
+    turns += 1;
+    longest = Math.max(longest, reads);
+    reads = 0;
+    return sleep(ms, signal);
+  });
+  const report = await drive(w, () => recovery.collectGarbage());
+  longest = Math.max(longest, reads);
+  assert.deepEqual(report.issues, []);
+  assert.ok(turns >= 12, `turns for the event loop: ${turns}`);
+  assert.ok(longest <= 3, `most mailbox states read without a turn: ${longest}`);
+});
+
+test("gc (#204 negative control): a store of one batch takes no turns in its scans, only the per-mailbox evidence reads do", async (t) => {
+  const { w, recovery } = setup(t, { mailbox: { gcBatchSize: 5 } });
+  await runningStore(w, 3);
+  const sleeps: number[] = [];
+  const sleep = w.clock.sleep.bind(w.clock);
+  t.mock.method(w.clock, "sleep", (ms: number, signal?: AbortSignal) => {
+    sleeps.push(ms);
+    return sleep(ms, signal);
+  });
+  await drive(w, () => recovery.collectGarbage());
+  assert.equal(sleeps.length, 2, "three mailboxes: a turn before the 2nd and 3rd evidence read");
+});
+
+test("gc (#204): an abort between mailboxes ends the scan with the abort", async (t) => {
+  const { w, recovery } = setup(t, { mailbox: { gcBatchSize: 1 } });
+  await runningStore(w, 6);
+  const controller = new AbortController();
+  const readState = w.store.readState.bind(w.store);
+  let reads = 0;
+  t.mock.method(w.store, "readState", (...args: Parameters<typeof readState>) => {
+    if (++reads === 2) controller.abort();
+    return readState(...args);
+  });
+  let finished = false;
+  const rejected = assert.rejects(
+    recovery.collectGarbage(controller.signal),
+    (error: Error) => error.name === "AbortError",
+  );
+  void rejected.finally(() => (finished = true));
+  while (!finished) await w.clock.advanceAsync(0);
+  await rejected;
+  assert.ok(reads < 6, `the scan stopped part-way: ${reads} states read`);
+});
+
+test("gc (#204): each mailbox's processed set is read once per side, not once per record", async (t) => {
+  const { w, recovery } = setup(t);
+  const agent = await launchAgent(w, { label: "busy", withTerminal: false });
+  for (let i = 0; i < 6; i++)
+    await w.store.append(agent.mailbox, "steer", {
+      version: 1,
+      id: w.ids.uuid(),
+      runId: agent.runId,
+      ownerSessionId: w.identity.sessionId,
+      scopeId: w.identity.scopeId,
+      label: "busy",
+      createdAt: w.clock.now(),
+      kind: "steer",
+      requestId: agent.requestId ?? w.ids.uuid(),
+      text: `steer ${i}`,
+    });
+  await launchAgent(w, { label: "other", withTerminal: false });
+  const sets: string[] = [];
+  const processedIds = w.store.processedIds.bind(w.store);
+  t.mock.method(w.store, "processedIds", (mailbox: string, side: "owner" | "child") => {
+    sets.push(`${mailbox}|${side}`);
+    return processedIds(mailbox, side);
+  });
+  const single = t.mock.method(w.store, "isProcessed");
+  await drive(w, () => recovery.collectGarbage());
+  assert.equal(single.mock.callCount(), 0, "no per-record isProcessed");
+  assert.equal(sets.length, 2, "one read of the child set for each of the two mailboxes");
+  assert.equal(new Set(sets).size, 2);
+});
+
+test("gc (#204): orphan reclaim and the first evidence usage share one scan; the recheck scans afresh", async (t) => {
+  const { w, recovery } = setup(t);
+  await runningStore(w, 2);
+  const scans = countScans(t, w);
+  await drive(w, () => recovery.collectGarbage());
+  assert.equal(scans(), 2, "mailbox sweep + one scan shared by reclaim and evidence usage");
+});
+
+test("gc (#204): an evidence removal adds exactly one more scan, the recheck's", async (t) => {
+  const { w, recovery } = setup(t);
+  await runningStore(w, 2);
+  await w.evidence.putText("old.txt", "nobody wants it");
+  w.clock.advance(w.settings.mailbox.retentionMs + 1);
+  const scans = countScans(t, w);
+  const report = await drive(w, () => recovery.collectGarbage());
+  assert.equal(report.removedEvidence, 1);
+  assert.equal(scans(), 3, "mailbox sweep, the shared scan, and the recheck before removal");
+});
+
+test("gc (#204): with orphan reclaim disabled, evidence usage takes its own scan", async (t) => {
+  const { w, recovery } = setup(t, { delegation: { orphanTtlMs: 0 } });
+  await runningStore(w, 2);
+  const scans = countScans(t, w);
+  await drive(w, () => recovery.collectGarbage());
+  assert.equal(scans(), 2, "mailbox sweep + evidence usage");
+});
+
+test("gc (#204): a scan that reports an issue still stops evidence cleanup, through the shared scan", async (t) => {
+  const { w, recovery } = setup(t);
+  await runningStore(w, 2);
+  const item = await w.evidence.putText("old.txt", "kept: a mailbox is unreadable");
+  const broken = w.store.locate(w.identity.scopeId, "broken");
+  w.store.claim(broken)();
+  writeFileSync(join(broken, "state.json"), "{not json");
+  w.clock.advance(w.settings.mailbox.retentionMs + 1);
+  const report = await drive(w, () => recovery.collectGarbage());
+  assert.equal(report.removedEvidence, 0);
+  assert.ok(await w.evidence.get(item.id), "an unreadable mailbox may name it");
+  assert.ok(report.issues.some((i) => i.includes("Evidence cleanup was skipped")));
+});
+
+test("gc (#204): a mailbox created after the shared scan, naming an old snapshot, still spares it at the recheck", async (t) => {
+  const { w, recovery } = setup(t);
+  await runningStore(w, 2);
+  const item = await w.evidence.putText("late.txt", "named by a mailbox born mid-pass");
+  w.clock.advance(w.settings.mailbox.retentionMs + 1);
+  // The first usage (from the shared scan) names nothing; the mailbox appears before the removal.
+  const real = w.evidence.collect.bind(w.evidence);
+  w.evidence.collect = async (...args) => {
+    const born = await launchAgent(w, { label: "born", withTerminal: false });
+    await w.store.append(born.mailbox, "steer", {
+      version: 1,
+      id: w.ids.uuid(),
+      runId: born.runId,
+      ownerSessionId: w.identity.sessionId,
+      scopeId: w.identity.scopeId,
+      label: "born",
+      createdAt: w.clock.now(),
+      kind: "steer",
+      requestId: born.requestId ?? w.ids.uuid(),
+      text: "see file",
+      attachments: [
+        {
+          type: "file",
+          evidenceId: item.id,
+          name: item.name,
+          sha256: item.sha256,
+          bytes: item.bytes,
+        },
+      ],
+    });
+    return real(...args);
+  };
+  const report = await drive(w, () => recovery.collectGarbage());
+  assert.equal(report.removedEvidence, 0);
+  assert.ok(await w.evidence.get(item.id), "the recheck scanned afresh and found the new mailbox");
 });

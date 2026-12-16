@@ -2012,7 +2012,32 @@ test("collectBatches (#170): yields between batches holding no claim, then repor
     // A yield holds nothing: a resume can claim any mailbox right now.
     for (const mb of boxes) if (existsSync(mb)) ws.store.claim(mb)();
   }
-  assert.equal(yields, 2, "7 removals in batches of 3 yield after the 3rd and the 6th");
+  // The scan yields too (7 mailboxes in batches of 3: twice listing, twice reading).
+  assert.equal(yields, 4 + 2, "7 removals in batches of 3 yield after the 3rd and the 6th");
+});
+
+test("scanBatches (#204): yields every batchSize mailboxes, holds nothing, and returns what scan returns", () => {
+  expiredMailboxes(7);
+  const expected = ws.store.scan();
+  const steps = ws.store.scanBatches(3);
+  let yields = 0;
+  for (let step = steps.next(); ; step = steps.next()) {
+    if (step.done) {
+      assert.deepEqual(step.value, expected);
+      break;
+    }
+    yields += 1;
+  }
+  assert.equal(expected.entries.length, 7);
+  assert.equal(yields, 4, "7 mailboxes listed and read in batches of 3: two turns for each phase");
+});
+
+test("scanBatches (#204): one batch is not interrupted, and a scoped scan stays scoped", () => {
+  expiredMailboxes(3);
+  assert.equal(ws.store.scanBatches(3).next().done, true);
+  const scoped = ws.store.scanBatches(Number.POSITIVE_INFINITY, "no-such-scope").next();
+  assert.equal(scoped.done, true);
+  assert.deepEqual(scoped.done ? scoped.value.entries : undefined, []);
 });
 
 test("collectBatches (#170): no yield when everything fits one batch", () => {
@@ -2024,7 +2049,9 @@ test("collectBatches (#170): no yield when everything fits one batch", () => {
 test("collectBatches (#170): a mailbox resumed during a yield is kept", () => {
   const boxes = expiredMailboxes(2);
   const sweep = ws.store.collectBatches(ws.clock.now(), 1);
-  assert.equal(sweep.next().done, false, "yielded before the second removal");
+  // Past the scan's own turns, to the yield before the second removal.
+  while (boxes.every((mb) => existsSync(mb))) assert.equal(sweep.next().done, false);
+  // The last of those turns is the one before the second removal.
   // The scan saw both settled and old; one is already gone, the other has not been visited yet.
   const pending = boxes.filter((mb) => existsSync(mb));
   assert.equal(pending.length, 1);
