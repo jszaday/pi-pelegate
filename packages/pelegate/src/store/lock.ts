@@ -625,12 +625,13 @@ function joinQueue(queue: string): string {
   const name = `${String(Date.now()).padStart(TICKET_TIME_DIGITS, "0")}-${claim.pid}-${claim.id}`;
   const payload = JSON.stringify(currentOwner(claim));
   for (let attempt = 0; ; attempt++) {
-    fs.mkdirSync(queue, { recursive: true, mode: PRIVATE_DIR_MODE });
     try {
+      fs.mkdirSync(queue, { recursive: true, mode: PRIVATE_DIR_MODE });
       fs.writeFileSync(join(queue, name), payload, { flag: "wx", mode: PRIVATE_FILE_MODE });
       return name;
     } catch (error) {
-      // A claimant that found the queue empty removed the directory between mkdir and the write.
+      // A claimant that found the queue empty removed the directory between mkdir and the write, or
+      // while mkdir (which finds it existing, then stats it) was looking at it.
       if ((error as NodeJS.ErrnoException).code !== "ENOENT" || attempt >= JOIN_RETRIES)
         throw error;
     }

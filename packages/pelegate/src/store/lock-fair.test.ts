@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import {
+import fs, {
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { syncBuiltinESMExports } from "node:module";
 import { setTimeout as delay } from "node:timers/promises";
 import { after, test } from "node:test";
 import {
@@ -290,4 +291,49 @@ test("tryClaimProcessLockFair stands back for a live queued ticket, but not for 
   assert.ok(release, "dead and expired tickets do not count");
   release();
   assert.deepEqual(ticketsLeft(path), [], "they are retired");
+});
+
+test("a queue directory that vanishes while it is being created is created again, not thrown as ENOENT", async (t) => {
+  // A recursive mkdir that finds the directory existing stats it, and ENOENT follows if the head's
+  // rmdir lands in between. Inject that ENOENT from the mkdir of the queue.
+  const path = lockPath();
+  const held = claimProcessLock(path, OPTIONS);
+  const mkdir = fs.mkdirSync;
+  let injected = 0;
+  t.mock.method(fs, "mkdirSync", (dir: fs.PathLike, ...rest: unknown[]) => {
+    if (String(dir) === `${path}.queue` && injected++ < 2)
+      throw Object.assign(new Error("ENOENT: injected"), { code: "ENOENT" });
+    return (mkdir as (...a: unknown[]) => unknown)(dir, ...rest);
+  });
+  syncBuiltinESMExports();
+  const claim = claimProcessLockFair(
+    path,
+    { ...OPTIONS },
+    { waitMs: 5000, pollMs: 2, headPollMs: 1 },
+  );
+  await until(() => ticketsLeft(path).length === 1, "the waiter to take a ticket");
+  held();
+  (await claim)();
+  t.mock.restoreAll();
+  syncBuiltinESMExports();
+  assert.equal(injected >= 2, true, "the injected failures were hit and retried");
+  // Negative control: more failures than JOIN_RETRIES still surface the error (no endless loop).
+  const other = lockPath();
+  const heldOther = claimProcessLock(other, OPTIONS);
+  t.mock.method(fs, "mkdirSync", (dir: fs.PathLike, ...rest: unknown[]) => {
+    if (String(dir) === `${other}.queue`)
+      throw Object.assign(new Error("ENOENT: persistent"), { code: "ENOENT" });
+    return (mkdir as (...a: unknown[]) => unknown)(dir, ...rest);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(
+      claimProcessLockFair(other, OPTIONS, { waitMs: 5000, pollMs: 2, headPollMs: 1 }),
+      /ENOENT: persistent/,
+    );
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    heldOther();
+  }
 });
