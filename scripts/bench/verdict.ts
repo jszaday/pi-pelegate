@@ -1,7 +1,7 @@
 // The verdict rule, apart from the CLI so a test can drive it.
 
 // A counter regresses when head exceeds base by more than max(TOLERANCE * base, FLOOR) per unit of
-// work. See README.md, "Performance regression check", for how the values were chosen.
+// work. See CONTRIBUTING.md, "Performance regression check", for how the values were chosen.
 export const TOLERANCE = 0.1;
 export const FLOOR = 0.1;
 

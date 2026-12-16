@@ -1,5 +1,5 @@
 ---
-description: Placeholder built-in with no opinions. Disable it and define your own agents (see the README).
+description: Placeholder built-in with no opinions. Disable it and define your own agents (see docs/usage.md, "Agent definitions", in the pelegate repository).
 inheritProjectContext: true
 inheritSkills: true
 name: generalist
