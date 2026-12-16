@@ -1,0 +1,102 @@
+# Using pelegate
+
+Reference for what the README only introduces: the two packages, the pi extension's tools and commands, settings, agent definitions, the command-line client, the Claude Code integration and moving from pi-herdsman. Installing is in [install.md](install.md).
+
+## Packages
+
+This repository is an npm workspace that releases two packages in lockstep at one version (why: [#60](https://github.com/jszaday/pi-pelegate/issues/60); layout: `docs/design.md`, section 2.1).
+
+| Package                                         | What it is                                                                                                                                  | Use it to                                                                                                             |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `@jszaday/pelegate` (`packages/pelegate`)       | The host-neutral runtime (mailbox, `hc` client, delegation and messaging services, tool definitions) and the `pelegate` command-line client | message peer sessions from a shell; build another host on the runtime; run the Claude Code integration (experimental) |
+| `@jszaday/pi-pelegate` (`packages/pi-pelegate`) | The [pi](https://github.com/earendil-works/pi) extension, the skill and the pi composition roots, built on `@jszaday/pelegate`              | delegate and message from inside pi                                                                                   |
+
+`@jszaday/pi-pelegate` depends on `@jszaday/pelegate` at the exact same version and imports it only through `@jszaday/pelegate`'s published subpaths (`@jszaday/pelegate/services/launch`, ...). The pi extension is the supported way to use pelegate; the CLI and the Claude Code integration are newer.
+
+## Use in pi
+
+Once loaded, the model gets the delegation tools (it starts with `list_agents`, then `delegate_agent`) and, in top-level sessions, `list_peers` and `message_peer`. Two commands are for you:
+
+- `/pelegate` lists the agents this session delegated to, with the `hc attach <terminal>` command to watch one. A finished agent's terminal closes once its result has been delivered, and it drops off the list; `ui.showFinishedAgents` keeps finished agents listed.
+- `/pelegate-settings [prefix]` shows every effective setting and where it came from.
+
+The tools and commands are documented in [`docs/tools.md`](tools.md) and the architecture in [`docs/design.md`](design.md). [`docs/cli.md`](cli.md) documents the `pelegate` command-line client for peer messaging. [`docs/prior-art.md`](prior-art.md) surveys other agent harnesses and the failure modes (`FM-nn`) pelegate mitigates. [`docs/claude-plugin.md`](claude-plugin.md) describes the Claude Code plugin (`claude-plugin/` in the `@jszaday/pelegate` package) that sets up the MCP server and wake hooks in one step. `packages/pi-pelegate/skills/pelegate-guide/SKILL.md` is a skill that teaches a pi agent to use the tools well.
+
+## Settings
+
+Settings live under the `pelegate` key of pi's global `settings.json`; a trusted project's `.pi/settings.json` may override only keys marked as project-overridable. Every key, default, bound and unit is in [`docs/settings.md`](settings.md), which is generated from the schema. A bad value is reported by `/pelegate-settings` and falls back to the next layer, so one typo never disables delegation.
+
+## Agent definitions
+
+pelegate bundles one definition, `generalist`, as a blank placeholder: its prompt is one neutral sentence and its description says to replace it. Disable it and define your own. Definitions are markdown files with YAML frontmatter and the prompt as the body, read from the locations listed under "Migrating from pi-herdsman" below; a later location overrides an earlier one by `name`.
+
+To disable the built-in, add a file with the same name and `enabled: false` to your global (`<agentDir>/pelegate/agents`) or trusted-project (`<cwd>/.pi/pelegate/agents`) directory. A disabled definition is listed as disabled and cannot be delegated to.
+
+```markdown
+---
+name: generalist
+enabled: false
+---
+```
+
+To add one, put another file in the same directory:
+
+```markdown
+---
+name: reviewer
+description: Reviews a diff and reports findings; never edits.
+tools: [read, bash]
+---
+
+Review the change you are given. Report each finding with the file and the evidence.
+```
+
+The bundled `generalist` sets only `inheritProjectContext` and `inheritSkills`, because pelegate's loader otherwise defaults to no context files (`--no-context-files`) and no skills (`--no-skills`). It sets no `tools`, `noExtensions`, `noSkills` or `extensions`, so the child gets pi's default tools and discovers the user's extensions. Every other field is documented in `packages/pelegate/src/definitions/agent-definitions.ts`. Earlier versions bundled `implementer`, `researcher`, `reviewer`, `scout`, `ship` and `validator`; recreate any you used as your own definitions.
+
+## Migrating from pi-herdsman
+
+pelegate keeps herdsman's delegation and messaging model but not its supervision features. The differences you will meet:
+
+- **Tool name.** `delegate_agent` replaces herdsman's `agent` tool. A definition that lists `agent` in `tools` or `excludeTools`, or mentions it in its prompt, must say `delegate_agent` instead. The `agents` allowlist field is unchanged.
+- **Skills.** herdsman's `load_skill` tool is not ported. Skills reach a child through pi's native `--skill <path>`, driven by the definition's `skills` field.
+- **Definition locations.** pelegate searches, lowest precedence first: the bundled definition in `packages/pelegate/src/definitions/agents`; herdsman's old global directory `<agentDir>/agents` (still read, so existing definitions keep working); pelegate's global directory `<agentDir>/pelegate/agents`; and, for a trusted project, `<cwd>/.pi/pelegate/agents`. herdsman's project directory `<cwd>/.pi/agents` and its private-repository layer are not read: move or copy those definitions to the new project path.
+- **Frontmatter and YAML.** Definitions are parsed with pi's own frontmatter parser instead of herdsman's reader. A file that does not parse, or whose frontmatter is not a YAML mapping, is skipped with a warning that names the file and the fix, rather than failing discovery as a whole. `list_agents` shows the warnings.
+- **Model and directory overrides.** A `model` or `thinking` passed to `delegate_agent` is honored only when `delegation.allowAgentModelOverrides` is on; an inherited owner model is added by launch itself. `cwd` needs `delegation.allowAgentCwdOverride` and a top-level owner.
+- **Depth.** `delegation.maxAgentDepth` defaults to 4, and `delegation.maxScopeAgents` caps live agents across the whole tree. At the depth limit a child runs as a leaf, with `delegate_agent` removed from its tools.
+- **Terminals, not panes.** Panes, splits, focus, workspaces, worktree management, projects and the Chief, Manager and Lead roles are not ported. Use `hc attach <terminal>` to watch an agent.
+- **Stop.** A child's terminal closes by itself once its owner has its result (`delegation.closeOnResult`); `stop_agent` is only for abandoning unfinished work. It fences the subtree, then interrupts, waits for the child to go idle (at most `delegation.stopGraceMs`), kills and removes each terminal, top-down. The saved session stays resumable with `resume_agent`.
+- **Peers.** `list_peers` and `message_peer` reach other top-level sessions in the same `hc` core on this machine (`peers.enabled`). Delegated children get `peers_unavailable`, and sessions outside `hc` are not listed. Cross-machine peers are deferred (#22).
+
+## The `pelegate` command-line client
+
+```sh
+npm install --global @jszaday/pelegate
+pelegate --help
+```
+
+The peer commands work from any shell inside an `hc` terminal:
+
+- `pelegate whoami` shows this session's peer id, name and terminal.
+- `pelegate peers` lists the other live peer sessions in the same `hc` core.
+- `pelegate message <peer> <text...>` sends a message to a peer (session id or unique name).
+- `pelegate watch` waits for one message to this terminal, prints it and exits.
+
+Output is JSON; `--text` prints it for people. `pelegate help <command>` documents each command, its environment variables and its exit codes; the generated reference is [`docs/cli.md`](cli.md). The data root defaults to `<agent dir>/pelegate`, the place pi sessions use, so CLI and pi sessions see each other; `PELEGATE_DATA_DIR` overrides it.
+
+The package ships compiled JavaScript, so it runs from an installed copy; from a checkout it runs the TypeScript directly (`node packages/pelegate/src/cli/main.ts --help`). Run it from a terminal inside `hc`.
+
+## Claude Code (experimental)
+
+pelegate also ships an experimental Claude Code integration: an MCP server and wake hooks (`pelegate mcp`, `pelegate hook ...`, the group labelled experimental in `pelegate --help`) and a Claude Code plugin that sets them up (`claude-plugin/` inside the `@jszaday/pelegate` package, for example `claude --plugin-dir "$(npm root -g)/@jszaday/pelegate/claude-plugin"`). It lets a Claude Code session own pi or Claude children and be messaged by peers, and a pi owner can launch Claude Code children. Names and behavior may change in any release; the library surface is `@jszaday/pelegate/experimental/claude`. See `docs/claude-plugin.md` and `docs/cli.md`.
+
+`pelegate mcp` serves pelegate's tools to Claude Code over MCP, and `pelegate hook ...` registers the wake hooks that deliver messages to a running session. With them a Claude Code session can own delegated pi or Claude Code children, or run as one. A Claude child is a definition with `harness: claude`; `launch.claudeCommand` names the `claude` binary. The package also ships a Claude Code plugin that sets the MCP server and hooks up in one step:
+
+```sh
+claude --plugin-dir "$(npm root -g)/@jszaday/pelegate/claude-plugin"
+```
+
+Everything in this group is labelled experimental in `pelegate --help`. See [`docs/claude-plugin.md`](claude-plugin.md) and [`docs/cli.md`](cli.md) for what works and what is deferred.
+
+## Runtime API (unstable)
+
+The package's `exports` publish the runtime's layers as subpaths (`@jszaday/pelegate/services/launch`, `@jszaday/pelegate/store/mailbox`, `@jszaday/pelegate/adapters/host`, ...), because `@jszaday/pi-pelegate` composes its extension from them. Only `@jszaday/pi-pelegate` is a supported consumer: every subpath, including the `adapters`, `cli`, `runtime` and `tools` ones, may change in any release before 1.0 without a deprecation. The architecture and the layer rules are in [`docs/design.md`](design.md).

@@ -1,70 +1,99 @@
+<p align="center"><img src="docs/assets/banner.png" alt="pelegate: an owner agent delegating to child agents through a mailbox" width="100%"></p>
+
 # pelegate
 
-pelegate lets one coding-agent session (the owner) delegate bounded work to other sessions (children), each running in its own [herdr-core](https://github.com/herdrdev/herdr-core) (`hc`) terminal, and lets sessions message each other, all through a file mailbox. It is derived from pi-herdsman (Copyright 2026 Jeffrey Boadi, Apache-2.0) and does not use the "Herdsman" name for this project.
+[![CI](https://github.com/jszaday/pi-pelegate/actions/workflows/ci.yml/badge.svg)](https://github.com/jszaday/pi-pelegate/actions/workflows/ci.yml) [![npm](https://img.shields.io/npm/v/@jszaday/pi-pelegate)](https://www.npmjs.com/package/@jszaday/pi-pelegate) [![license](https://img.shields.io/github/license/jszaday/pi-pelegate)](LICENSE)
 
-**Status:** experimental and unofficial. pelegate is a personal port of the delegation and messaging parts of [pi-herdsman](https://github.com/boadij/pi-herdsman) to [herdr-core](https://github.com/herdrdev/herdr-core). It is not affiliated with or endorsed by either project.
+pelegate lets one [pi](https://github.com/earendil-works/pi) session (the owner) delegate bounded work to other pi sessions (children), each in its own terminal run by [herdr-core](https://github.com/herdrdev/herdr-core) (`hc`, a headless terminal supervisor), and lets sessions message each other through a file mailbox. It removes the need to babysit an agent tree: you can watch any child, and limits end in an interrupt and a notice, never an automatic kill.
 
-## Packages
+**Status:** experimental and unofficial, derived from [pi-herdsman](https://github.com/boadij/pi-herdsman); not affiliated with or endorsed by it or by [herdr-core](https://github.com/herdrdev/herdr-core).
 
-This repository is an npm workspace that releases two packages in lockstep at one version (why: [#60](https://github.com/jszaday/pi-pelegate/issues/60); layout: `docs/design.md`, section 2.1).
+## Why use it
 
-| Package                                         | What it is                                                                                                                                  | Use it to                                                                                                             |
-| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `@jszaday/pelegate` (`packages/pelegate`)       | The host-neutral runtime (mailbox, `hc` client, delegation and messaging services, tool definitions) and the `pelegate` command-line client | message peer sessions from a shell; build another host on the runtime; run the Claude Code integration (experimental) |
-| `@jszaday/pi-pelegate` (`packages/pi-pelegate`) | The [pi](https://github.com/earendil-works/pi) extension, the skill and the pi composition roots, built on `@jszaday/pelegate`              | delegate and message from inside pi                                                                                   |
+- A long task fills your context -> delegate it to a child with its own context and terminal, and read back only its result.
+- You want to leave agents running -> depth and concurrency caps bound the tree, and a limit asks you to look instead of killing anything.
+- Sessions cannot talk to each other -> peers in the same `hc` core message each other through a durable file mailbox.
+- You cannot see what a child is doing -> `hc attach` shows its terminal, and the owner can inspect its transcript and evidence.
 
-`@jszaday/pi-pelegate` depends on `@jszaday/pelegate` at the exact same version and imports it only through `@jszaday/pelegate`'s published subpaths (`@jszaday/pelegate/services/launch`, ...). The pi extension is the supported way to use pelegate; the CLI and the Claude Code integration are newer.
+## Quick start
 
-## Requirements
+Requirements:
 
 - Node.js 22.19 or newer.
-- herdr-core `hc` 0.1.23, with its server running (`hc server start`). pelegate does not start the core; when the socket is missing it reports the command to run.
-- For the pi extension, pi. The tests and smoke runs use pi 1.10.0; versions before it are no longer tested.
-
-## Install
-
-The pi extension, which is what most people want. Install it as a pi package, then start pi inside an `hc` terminal:
+- pi. The tests and smoke runs use pi 1.10.0; versions before it are not tested.
+- herdr-core `hc` 0.1.23 with its server running (`hc server start`). pelegate does not start it.
+- No pi-herdsman: remove or disable it first, because both register delegation tools.
 
 ```sh
 pi install npm:@jszaday/pi-pelegate
 ```
 
-Alternatives: `pi install git:github.com/jszaday/pi-pelegate` (the repository root declares the extension and skill, so a git install loads `packages/pi-pelegate`; there is no build step), `pi install <path-to-checkout>` after `npm ci`, or `pi -e <path-to-checkout>/packages/pi-pelegate/src/index.ts` for one run. pelegate replaces pi-herdsman, so remove or disable pi-herdsman first; `docs/install.md` has the details and a no-model check that the extension loaded.
+Start pi inside an `hc` terminal. The model gets the delegation tools, starting with `list_agents` and then `delegate_agent`. Two commands are for you: `/pelegate` lists the agents this session delegated to, with the `hc attach <terminal>` command to watch one, and `/pelegate-settings` shows every effective setting and where it came from.
 
-The command-line client, for messaging peer sessions from a shell:
+Try this prompt: "Delegate to a child agent: list the TODO comments in this repository and report the count. Then tell me what it found." The model lists the available definitions, delegates, and the child's terminal appears in `/pelegate`. Its result arrives in your session as a message, and the terminal closes once you have it.
 
-```sh
-npm install --global @jszaday/pelegate
-pelegate --help
-```
-
-The package ships compiled JavaScript, so it runs from an installed copy; from a checkout it runs the TypeScript directly (`node packages/pelegate/src/cli/main.ts --help`). Run it from a terminal inside `hc`.
-
-### Claude Code (experimental)
-
-pelegate also ships an experimental Claude Code integration: an MCP server and wake hooks (`pelegate mcp`, `pelegate hook ...`, the group labelled experimental in `pelegate --help`) and a Claude Code plugin that sets them up (`claude-plugin/` inside the `@jszaday/pelegate` package, for example `claude --plugin-dir "$(npm root -g)/@jszaday/pelegate/claude-plugin"`). It lets a Claude Code session own pi or Claude children and be messaged by peers, and a pi owner can launch Claude Code children. Names and behavior may change in any release; the library surface is `@jszaday/pelegate/experimental/claude`. See `docs/claude-plugin.md` and `docs/cli.md`.
-
-## Use
-
-The pi extension is documented in [`packages/pi-pelegate/README.md`](packages/pi-pelegate/README.md): the tools and commands, settings, agent definitions and migrating from pi-herdsman. The command-line client and the Claude Code integration are documented in [`packages/pelegate/README.md`](packages/pelegate/README.md). The tools are in `docs/tools.md`, the architecture in `docs/design.md`, and `docs/prior-art.md` surveys other agent harnesses and the failure modes (`FM-nn`) pelegate mitigates.
-
-## Development
+To check that the extension loaded without calling a model:
 
 ```sh
-npm ci
-npm run validate
+pi list
+echo '{"type":"get_commands"}' | pi --mode rpc --no-session
 ```
 
-On macOS, run `TMPDIR=/private/tmp npm run validate` to give the tests a short, canonical temporary path for Unix sockets.
+The second command lists `pelegate` and `pelegate-settings`. Usage reference: [docs/usage.md](docs/usage.md). Other install routes (git, a local checkout): [docs/install.md](docs/install.md).
 
-`npm ci` links the workspace packages into `node_modules`, so `pi-pelegate` imports `@jszaday/pelegate` from the checkout. `npm run validate` runs the format check, typecheck, lint, the architecture checks (`npm run check`: numeric literals, the layer table and package boundary, deferred-work tags, and lockstep versions and license files) and the tests of both packages, in an environment isolated from any real `hc` core. After changing the settings schema run `npm run docs:settings`; after changing the CLI command table run `npm run docs:cli`. Set every package's version together with `npm run version:sync -- <version>` (it also rewrites the exact `@jszaday/pelegate` pin in `pi-pelegate`); `npm run check` fails when they disagree. `@jszaday/pi-pelegate@0.1.0` is the older single-package layout and 0.3.0 is the first release of the two-package layout; after `version:sync` run `npm install` so the lockfile follows. Publish `@jszaday/pelegate` before `@jszaday/pi-pelegate` (#84). `npm run pack:smoke` packs both packages, installs the tarballs into an empty directory and runs the installed CLI. CI runs `npm run validate` on Node 22.19.0 and 24, plus the pack checks, for every pull request and push to `main`.
+## Using pelegate and pi-bg together
 
-### Performance regression check
+[pelegate](https://github.com/jszaday/pi-pelegate) delegates work to child pi sessions; [pi-bg](https://github.com/jszaday/pi-bg) runs shell commands in the background. Each works on its own. Installed together, they connect through pi-bg's versioned event contract on pi's event bus (`pi-bg:query` and `pi-bg:wake`; the contract is defined in [pi-bg's DESIGN.md](https://github.com/jszaday/pi-bg/blob/main/DESIGN.md), sections 8.5 and 18). Neither package imports the other, and removing either one leaves the other working as it does alone.
 
-`npm run bench -- --base TREE_A --head TREE_B` compares two checkouts of any commits (each a path to a repository root; `git worktree add --detach DIR SHA` makes one) and exits 0 when no regression is flagged, 1 when one is, and 2 on a usage error or a scenario that fails to run. Work counters decide. Each scenario runs once per tree in a fresh process and counts, per unit of work, every call to a function of `node:fs` and `node:fs/promises` under its own name (`readFileSync`, `openSync`, `promises.readFile`, `chmodSync`, ...), the watch callbacks and the store scans: `idle-watch` (an owner watching 285 mailboxes in 41 scopes while foreign children write state, per write), `peer-burst` (delivering a burst of peer messages with held receipts, per message) and `status-read` (reading a mailbox view with many processed records, per read). A short CPU timing of the peer burst, alternating base and head inside one process tree, only confirms: it flags a median ratio above 1.1 when the interquartile ranges of base and head CPU times also separate, and repeats until that is settled or a cap is hit. A tree is loaded as it is, so old commits work; a scenario whose modules a tree lacks reports n/a. `npm run bench -- --tree TREE` prints the counters of one tree. Add `--out FILE` for JSON, `--scenario NAME` for one scenario, `--no-timing` to skip timing, `--scenarios DIR` to use another scenario directory. `test/bench.test.ts` checks that every fs function is counted and that a crash exits 2.
+| Capability                                                                                                                                            | pi-bg alone | pelegate alone | Both                                                  |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- | -------------- | ----------------------------------------------------- |
+| Background shell tasks (`ctrl+b`, `bg_*` tools, `/bg`)                                                                                                | Yes         | No             | Yes, also in children that load the user's extensions |
+| Delegate to child sessions, message peers                                                                                                             | No          | Yes            | Yes                                                   |
+| Owner sees a child's running background tasks                                                                                                         | No          | No             | Yes, in `list_agents` and the status widget           |
+| A child that ends its turn with tasks running is asked once to wait for, stop or keep them                                                            | No          | No             | Yes                                                   |
+| A child's result lists tasks still running, and its terminal stays open until they end (up to `delegation.closeOnResultHoldMs`, 5 minutes by default) | No          | No             | Yes                                                   |
+| `bg_wait` ends early when pelegate delivers a message                                                                                                 | No          | No             | Yes                                                   |
 
-The output has one row per counter: `base` and `head` are per unit of work, `ratio` is head divided by base, and `inf` means base is 0 and head is above 0. A compare takes seconds, not minutes. Run it once per version you support, with both sides under the same pinned cores (for example `taskset -c 2,3 npm run bench -- ...`) and while the machine is otherwise quiet. Tolerance: a counter regresses when head exceeds base by more than the larger of 10% of base and 0.1 per unit. Every counter was identical over three runs of each scenario on two trees on Node 22 and 24, so the 10% is a margin for watch-event coalescing under load, not a measured spread; the 0.1 stops a one-off call from flagging. The fallback poll is moved out of the idle-watch window so counts do not depend on its length. The verdict is blind below that margin: one extra read per status read (about 0.5% of that scenario) passes. The suite catches per-record and per-write regressions, not small constant ones.
+```sh
+pi install npm:@jszaday/pi-bg
+pi install npm:@jszaday/pi-pelegate
+```
+
+## Features
+
+| Feature           | What you get                                                                                                                           |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| Delegation        | `delegate_agent` starts a child in its own `hc` terminal ([tools](docs/tools.md))                                                      |
+| Owner control     | `resume_agent`, `steer_agent`, `interrupt_agent`, `reply_agent` and `stop_agent` ([tools](docs/tools.md))                              |
+| Inspection        | `list_agents`, `inspect_agent`, `read_agent_transcript` and `read_evidence` ([tools](docs/tools.md))                                   |
+| Child tools       | `await_owner`, `notify_owner` and `attach_handoff` let a child ask, notify and hand files back ([tools](docs/tools.md))                |
+| Peer messaging    | `list_peers`, `message_peer` and the `pelegate` command between sessions in one `hc` core ([usage](docs/usage.md), [CLI](docs/cli.md)) |
+| File mailbox      | the only transport between agents; at-least-once delivery with receipts ([design](docs/design.md))                                     |
+| Run limits        | depth, concurrent children and live agents per tree are settings ([settings](docs/settings.md))                                        |
+| Agent definitions | markdown files with YAML frontmatter, layered global and per project ([usage](docs/usage.md#agent-definitions))                        |
+
+## Metrics
+
+Counts of file system work (calls and directory entries), not timings, so they do not depend on the machine. Each comes from a merged pull request, which describes the workload; unreleased, planned for 0.4.0. `npm run bench` reproduces the method; see [CONTRIBUTING.md](CONTRIBUTING.md#performance-regression-check).
+
+| Change                                                                           | Before to after                                                                         | Scope                                                                                         |
+| -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| Idle mailbox poll ([#208](https://github.com/jszaday/pi-pelegate/pull/208))      | 1,048 to 48 directory entries per tick; 1,548 to 548 at session start                   | 500 mailboxes in 8 scopes (a scope is one root session and its delegated children)            |
+| Burst of peer messages ([#193](https://github.com/jszaday/pi-pelegate/pull/193)) | 20 records parsed and at most 3 listings, where each receipt re-listed the inbox        | burst of 20 after 60 retained                                                                 |
+| Retention sweep ([#186](https://github.com/jszaday/pi-pelegate/pull/186))        | 298 to 100 fsyncs                                                                       | 100 expired mailboxes                                                                         |
+| Retention pass ([#222](https://github.com/jszaday/pi-pelegate/pull/222))         | 109,977 to 59,825 synchronous fs calls per pass; asynchronous calls unchanged at 12,135 | synthetic store of 500 mailboxes x 16 records and 4,000 evidence snapshots, steady-state pass |
+
+## Documentation
+
+- [Usage](docs/usage.md): packages, tools and commands, settings, agent definitions, the command-line client, migrating from pi-herdsman
+- [Install](docs/install.md), [tools](docs/tools.md), [settings](docs/settings.md), [CLI](docs/cli.md), [Claude Code plugin](docs/claude-plugin.md)
+- [Design](docs/design.md) and [prior art](docs/prior-art.md)
+- [Changelog](CHANGELOG.md) and [contributing](CONTRIBUTING.md)
+
+## Status
+
+Experimental and unofficial: a personal port of the delegation and messaging parts of pi-herdsman to herdr-core. `@jszaday/pi-pelegate` (the pi extension) and `@jszaday/pelegate` (the runtime and the `pelegate` command-line client, a separate package that does not need pi) release at one version, shown by the npm badge. Tested with pi 1.10.0 on Node 22.19.0 and 24 in CI. The Claude Code integration is experimental and may change in any release. The runtime API is unstable before 1.0. Security reports: [SECURITY.md](SECURITY.md). Questions and bugs: [issues](https://github.com/jszaday/pi-pelegate/issues).
 
 ## License
 
-Apache-2.0. pelegate is derived from pi-herdsman by Jeffrey Boadi; files copied or adapted from it (source files, the bundled agent definition and the skill) carry a note naming the original, and `NOTICE` records the derivation.
+Apache-2.0. pelegate is derived from pi-herdsman by Jeffrey Boadi; files copied or adapted from it carry a note naming the original, and [NOTICE](NOTICE) records the derivation.
