@@ -106,3 +106,39 @@ test("node clock sleeps, cancels and aborts", async () => {
   ac.abort();
   await assert.rejects(p, { name: "AbortError" });
 });
+
+test("node clock sleep(0) yields with setImmediate, not a clamped timer", async (t) => {
+  const clock = createNodeClock();
+  const timers = t.mock.method(globalThis, "setTimeout");
+  const immediates = t.mock.method(globalThis, "setImmediate");
+  await clock.sleep(0);
+  assert.equal(timers.mock.callCount(), 0);
+  assert.equal(immediates.mock.callCount(), 1);
+  // A positive delay still uses a timer.
+  await clock.sleep(1);
+  assert.equal(timers.mock.callCount(), 1);
+  assert.equal(immediates.mock.callCount(), 1);
+});
+
+test("node clock sleep(0) lets an already-ready I/O callback run first, then resolves", async () => {
+  const clock = createNodeClock();
+  const order: string[] = [];
+  setImmediate(() => order.push("earlier immediate"));
+  await clock.sleep(0);
+  order.push("sleep");
+  assert.deepEqual(order, ["earlier immediate", "sleep"]);
+});
+
+test("node clock sleep(0) rejects on an aborted signal and on abort while waiting", async (t) => {
+  const clock = createNodeClock();
+  const done = new AbortController();
+  done.abort(new Error("already"));
+  await assert.rejects(clock.sleep(0, done.signal), { message: "already" });
+
+  const clear = t.mock.method(globalThis, "clearImmediate");
+  const ac = new AbortController();
+  const p = clock.sleep(0, ac.signal);
+  ac.abort();
+  await assert.rejects(p, { name: "AbortError" });
+  assert.equal(clear.mock.callCount(), 1);
+});

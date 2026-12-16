@@ -20,11 +20,23 @@ export function createNodeClock(): Clock {
       t.unref();
       return { cancel: () => clearInterval(t) };
     },
-    // TODO(#221): sleep(0) is a setTimeout clamped to about 1 ms, so each turn the retention pass takes costs about 1 ms (about 1.2 s per pass at zero latency).
+    // A zero delay is a yield, not a wait: setTimeout(0) is clamped to about 1 ms, which a loop that yields thousands of times (the retention pass) pays in full, so yield one macrotask turn with setImmediate. Pending I/O callbacks still get a turn before it resolves.
     sleep(delayMs, signal) {
       return new Promise<void>((resolve, reject) => {
         if (signal?.aborted) {
           reject(abortReason(signal));
+          return;
+        }
+        if (delayMs === 0) {
+          const onYieldAbort = () => {
+            clearImmediate(i);
+            reject(abortReason(signal!));
+          };
+          const i = setImmediate(() => {
+            signal?.removeEventListener("abort", onYieldAbort);
+            resolve();
+          });
+          signal?.addEventListener("abort", onYieldAbort, { once: true });
           return;
         }
         const onAbort = () => {
