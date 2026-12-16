@@ -86,6 +86,18 @@ jobs:
           cp scripts/ci-every-commit.sh "$RUNNER_TEMP/ci-every-commit.sh"
           bash "$RUNNER_TEMP/ci-every-commit.sh"
 
+  # Portability of the shell scripts the repository ships or runs: shellcheck (preinstalled on the ubuntu
+  # runner images, so no install step) plus a denylist of GNU-only flags, because CI runs on Linux only.
+  shell-lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: shellcheck --version
+      - run: scripts/lint-shell.sh
+
   # What a user installs: pack both workspace packages, install the tarballs into an empty directory
   # and run the CLI from the installed copy. The packed `pelegate` points at compiled `dist/`.
   pack-install:
