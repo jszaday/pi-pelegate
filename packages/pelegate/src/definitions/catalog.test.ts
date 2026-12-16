@@ -90,7 +90,9 @@ test("the bundled catalog is exactly one neutral generalist that inherits pi's d
     assert.equal(generalist!.origin, "builtin");
     assert.equal(generalist!.frontmatter.enabled, true);
     assert.match(generalist!.frontmatter.description ?? "", /placeholder/i);
-    assert.doesNotMatch(JSON.stringify(generalist), /herdsman|supervisor|coordinator|codemode/i);
+    // Content fields only: `path` is the checkout's absolute path and may legitimately contain any word.
+    const { path: _path, ...content } = generalist!;
+    assert.doesNotMatch(JSON.stringify(content), /herdsman|supervisor|coordinator|codemode/i);
     const plan = await catalog.plan(generalist!, { cwd: dir });
     // Negative control: the former generalist emitted all of these.
     for (const flag of [
