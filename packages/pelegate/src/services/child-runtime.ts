@@ -79,11 +79,6 @@ import {
   type OwnerToChildRecord,
 } from "./child-text.ts";
 
-// TODO(#29): P3. Herdsman cancelled session_before_switch and
-// session_before_fork in a managed agent so its identity cannot be replaced; the ChildSession
-// adapter registers no such handlers. Current behavior: a user at the child's terminal can switch
-// sessions, after which the runtime's session id no longer matches its state.
-
 /** Session entry written when the context is retired; the session reader looks for the same name. */
 export const CONTEXT_RETIRED_ENTRY = "pelegate-agent-context-retired";
 
