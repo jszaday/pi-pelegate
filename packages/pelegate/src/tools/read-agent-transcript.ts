@@ -47,7 +47,7 @@ function formatTranscript(r: TranscriptResult, settings: Settings): ToolResult {
   };
   if (r.entries.length === 0)
     return {
-      text: `Agent "${r.label}" has no transcript entries yet (session file ${r.sessionFile}).`,
+      text: `Agent "${r.label}" has no transcript entries yet.`,
       details,
     };
   const body = r.entries
@@ -57,12 +57,12 @@ function formatTranscript(r: TranscriptResult, settings: Settings): ToolResult {
     })
     .join("\n");
   const lines = [
-    `Transcript of agent "${r.label}" (session file ${r.sessionFile}), ${r.entries.length} entries:`,
+    `Transcript of agent "${r.label}", ${r.entries.length} entries:`,
     envelope(`child:${r.label}`, "transcript", body),
   ];
   if (r.truncated)
     lines.push(
-      `Transcript is truncated: it was cut at transcript.maxBytes (${settings.transcript.maxBytes} bytes) or transcript.toolResultMaxBytes (${settings.transcript.toolResultMaxBytes} bytes per tool result). To read more, raise those settings in /pelegate-settings.`,
+      `Transcript is truncated at transcript.maxBytes (${settings.transcript.maxBytes} bytes) or transcript.toolResultMaxBytes (${settings.transcript.toolResultMaxBytes} bytes per tool result). The user can raise these in /pelegate-settings.`,
     );
   return { text: lines.join("\n"), details };
 }

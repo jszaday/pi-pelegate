@@ -164,8 +164,10 @@ test("list_agents: definitions show origin and enabled state; models and warning
     }),
   });
   const run = await registerOne(listAgents, { ctx: h.ctx }).run({});
-  assert.match(run.text, /^- reviewer \(builtin, enabled, harness pi\)$/m);
-  assert.match(run.text, /^- ship \(project, disabled, harness claude, model p\/m\)$/m);
+  assert.match(run.text, /^- reviewer \(builtin, harness pi\)$/m);
+  assert.match(run.text, /^Disabled: ship\.$/m);
+  assert.doesNotMatch(run.text, /^- ship/m);
+  assert.doesNotMatch(run.text, /enabled/);
   assert.match(run.text, /Models you may pass as `model`: p\/m, q\/n\./);
   assert.match(run.text, /^Warning: skipped broken\.md/m);
 });
@@ -275,5 +277,7 @@ test("list_agents: details.definitions carry each definition's harness, not only
     { name: "cc", harness: "claude" },
   ]);
   // The text rows agree with the structured result.
-  assert.match(run.text, /- cc \(global, enabled, harness claude\)/);
+  assert.match(run.text, /^- cc \(harness claude\)$/m);
+  // The default origin is omitted; a non-default origin is shown.
+  assert.match(run.text, /^- scout \(builtin, harness pi\)$/m);
 });

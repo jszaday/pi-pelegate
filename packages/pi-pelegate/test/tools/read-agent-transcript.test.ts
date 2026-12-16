@@ -49,10 +49,9 @@ test("read_agent_transcript: entries are wrapped in the transcript envelope with
   h.stubs.inspection.setResult("transcript", { ok: true, value: transcriptResult() });
   const run = await registerOne(readAgentTranscript, { ctx: h.ctx }).run({ agent: "reviewer" });
   assert.equal(run.isError, false);
-  assert.match(
-    run.text,
-    /^Transcript of agent "reviewer" \(session file \/s\/session\.jsonl\), 3 entries:/,
-  );
+  assert.match(run.text, /^Transcript of agent "reviewer", 3 entries:/);
+  assert.doesNotMatch(run.text, /session\.jsonl/);
+  assert.equal(run.details["sessionFile"], "/s/session.jsonl");
   assert.ok(run.text.includes('<pelegate from="child:reviewer" kind="transcript">\n'), run.text);
   assert.ok(run.text.includes("[user] Review auth."), run.text);
   assert.ok(run.text.includes("[tool bash] npm test: 12 passed"), run.text);
@@ -95,10 +94,8 @@ test("read_agent_transcript: an empty transcript says so and carries no envelope
     value: transcriptResult({ entries: [] }),
   });
   const run = await registerOne(readAgentTranscript, { ctx: h.ctx }).run({ agent: "reviewer" });
-  assert.equal(
-    run.text,
-    'Agent "reviewer" has no transcript entries yet (session file /s/session.jsonl).',
-  );
+  assert.equal(run.text, 'Agent "reviewer" has no transcript entries yet.');
+  assert.equal(run.details["sessionFile"], "/s/session.jsonl");
   assert.equal(run.details["entryCount"], 0);
 });
 
@@ -116,7 +113,7 @@ test("read_agent_transcript: truncated output names both limits and their values
   const run = await registerOne(readAgentTranscript, { ctx: h.ctx }).run({ agent: "reviewer" });
   assert.match(run.text, /transcript\.maxBytes \(4096 bytes\)/);
   assert.match(run.text, /transcript\.toolResultMaxBytes \(512 bytes per tool result\)/);
-  assert.match(run.text, /\/pelegate-settings/);
+  assert.match(run.text, /The user can raise these in \/pelegate-settings/);
 });
 
 test("read_agent_transcript: a ServiceError is formatted with cause, action and code", async () => {

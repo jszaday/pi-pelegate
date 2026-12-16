@@ -69,6 +69,8 @@ test("reply_agent: success passes the request and records the reply", async () =
   });
   assert.equal(run.isError, false);
   assert.match(run.text, /Reply recorded for agent "reviewer"/);
+  assert.doesNotMatch(run.text, /[0-9a-f]{8}-[0-9a-f]{4}/);
+  assert.match(String(run.details["recordId"]), /^[0-9a-f]{8}-/);
   const [[request]] = h.stubs.messaging.callsOf("reply");
   assert.deepEqual(request, {
     agent: "reviewer",

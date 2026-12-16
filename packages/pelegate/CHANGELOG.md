@@ -8,9 +8,12 @@ All notable changes to this project are documented in this file. The format foll
 
 - `npm run check` fails when a backtick-quoted path in the Markdown does not exist in the tree. (#131)
 - `npm run check` fails when the README, the design doc or the Unreleased changelog says pi X.Y.Z is tested but the lockfile pins another version. (#132)
+
 ### Changed
 
 - The static tool text the model reads on every request is smaller (#103): the tool descriptions, the four `list_agents` guidelines and the file-handoff guidance are shorter, the `files` parameter has one array-level description instead of one per item as well, "do not poll" is stated once in `delegate_agent` and once in the `list_agents` guidance, and the guidance no longer says "for pi to deliver". The instruction-file paragraph of the handoff guidance is kept. No tool or parameter changed.
+
+- Tool results carry less text the model cannot act on (#105): `delegate_agent` and `resume_agent` no longer print the request id, working directory or `hc attach` command, `steer_agent`, `interrupt_agent` and `reply_agent` no longer print record and request ids, `message_peer` no longer prints the session and record ids, and `read_agent_transcript` no longer prints the session file path. They stay in the structured `details`, and the user finds the attach command in `/pelegate`. `list_agents` omits `enabled` and the default `global` origin from definition lines and names disabled definitions on one line. Truncation notices from `inspect_agent` and `read_agent_transcript` say that the user can raise the limit in `/pelegate-settings`.
 
 ### Fixed
 

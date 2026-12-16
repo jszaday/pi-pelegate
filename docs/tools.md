@@ -22,7 +22,7 @@ Parameters:
 - `thinking` (string, optional): one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. Present only when `delegation.allowAgentModelOverrides` is on.
 - `cwd` (string, optional): execution directory for the agent; relative paths resolve against the caller's directory. Present only for a top-level owner when `delegation.allowAgentCwdOverride` is on.
 
-Result: a confirmation naming the definition, label, request id and working directory, plus the `hc attach <terminal>` command the user can run to watch the agent, and any warnings. The structured details also carry the run id, terminal id and session id.
+Result: a confirmation naming the definition and label, a reminder that the result and questions arrive as messages, and any warnings. The request id, working directory, run id, terminal id, session id and the `hc attach <terminal>` command are in the structured details, not the model-facing text; the user finds the attach command in `/pelegate`.
 
 Once the caller has received the agent's result, pelegate closes the agent's terminal by itself (`delegation.closeOnResult`, after `delegation.closeOnResultDelayMs`), together with any descendant still live. The mailbox, evidence and pi session file stay, so `read_evidence` keeps working and `resume_agent` continues the agent in a fresh terminal; that is how to follow up on a finished agent.
 
@@ -52,7 +52,7 @@ Parameters:
 - `message` (string, required): replacement or additional direction, stated in full.
 - `files` (array of strings, optional): files or result refs handed to the agent.
 
-Result: confirmation that a steering record was written, naming the record id and request id. The caller must not poll for a reply.
+Result: confirmation that a steering record was written, and that it does not interrupt the current operation. The record id and request id are in the structured details.
 
 Failure cases: a malformed `agent` label or an empty `message` (`invalid_request`); an unknown agent (`not_found`); an agent that is not live or has no active request (`not_live`); an oversized message or attachment (`too_large`).
 
@@ -66,7 +66,7 @@ Parameters:
 - `message` (string, required): replacement direction, given after the current operation is cancelled, stated in full.
 - `files` (array of strings, optional): files or result refs handed to the agent.
 
-Result: confirmation naming the record id and request id, and what `hc` reported (the key sent and the outcome), or a note that no live terminal was found so only the record was written. If the agent does not return to idle within `delegation.interruptRecoveryGraceMs`, the owner receives an attention notice; the agent is never killed automatically.
+Result: confirmation (the record id and request id are in the structured details) and what `hc` reported (the key sent and the outcome), or a note that no live terminal was found so only the record was written. If the agent does not return to idle within `delegation.interruptRecoveryGraceMs`, the owner receives an attention notice; the agent is never killed automatically.
 
 Failure cases: as for `steer_agent`. A terminal that belongs to another `hc` core or no longer carries the run's labels is not signalled, and the result says so.
 
@@ -80,7 +80,7 @@ Parameters:
 - `message` (string, required): the answer, stated in full.
 - `files` (array of strings, optional): files or result refs handed to the agent.
 
-Result: confirmation naming the record id and request id, with a reminder that the reply is not user approval.
+Result: confirmation, with a reminder that the reply is not user approval; the record id and request id are in the structured details.
 
 Failure cases: as for `steer_agent`, and an agent with no pending question (`no_pending_ask`).
 
@@ -116,7 +116,7 @@ Parameters:
 
 - `agent` (string, required): label of an agent the caller owns.
 
-Result: the session file path, the entry count, and the entries as `[role tool] text` lines inside an envelope. A note says when the transcript was cut at `transcript.maxBytes` or `transcript.toolResultMaxBytes`; a session file larger than `transcript.sessionFileMaxBytes` is read from its header and tail, and the result says so.
+Result: the entry count and the entries as `[role tool] text` lines inside an envelope. The structured details carry the session file path. A note says when the transcript was cut at `transcript.maxBytes` or `transcript.toolResultMaxBytes` and that the user can raise them in `/pelegate-settings`; a session file larger than `transcript.sessionFileMaxBytes` is read from its header and tail, and the result says so.
 
 Failure cases: a malformed label (`invalid_request`); an unknown agent or missing session file (`not_found`); an unreadable file (`io`).
 
@@ -143,7 +143,7 @@ Parameters:
 
 - `include_finished` (boolean, optional): also list finished agents.
 
-Result: one line per agent (with its usage, and its usage with descendants when that differs, when published) and per definition (name, origin, enabled or disabled, harness `pi` or `claude`, model when set; the structured result lists each definition as `{ name, harness }`), a line such as `3 finished hidden; call list_agents with include_finished: true to see them` when some are hidden, the permitted models when applicable, and warnings such as unreadable mailboxes or definition files that were skipped.
+Result: one line per agent (with its usage, and its usage with descendants when that differs, when published) and per enabled definition (name, origin only when it is not `global`, harness `pi` or `claude`, model when set; the structured result lists each definition as `{ name, harness }`), with the disabled definitions named on one line, a line such as `3 finished hidden; call list_agents with include_finished: true to see them` when some are hidden, the permitted models when applicable, and warnings such as unreadable mailboxes or definition files that were skipped.
 
 Failure cases: `hc` or the store unreadable (`hc_unavailable`, `io`); the listing still names what could be read where it can.
 
@@ -166,7 +166,7 @@ Parameters:
 - `peer` (string, required): the exact session id from `list_peers`, or a peer name that is unique among them.
 - `message` (string, required): the full text the peer needs. The peer does not see the caller's conversation.
 
-Result: a confirmation naming the peer, its session id and the record id. Delivery is at least once and deduplicated by record id.
+Result: a confirmation naming the peer, and that any answer arrives as a message; the session id and record id are in the structured details. Delivery is at least once and deduplicated by record id.
 
 Failure cases: an empty `peer` or `message`, this session's own id, or a name shared by several live peers, in which case the candidates are listed (`invalid_request`); a message over `peers.messageMaxBytes` (`too_large`); an unknown peer (`not_found`); peers off, outside `hc`, or in a delegated agent (`peers_unavailable`, top-level only as for `list_peers`); `hc` not running (`hc_unavailable`); a failed inbox write (`io`).
 

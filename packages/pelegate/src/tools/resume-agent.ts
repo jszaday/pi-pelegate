@@ -49,9 +49,7 @@ export const resumeAgent: ToolDef<typeof resumeParameters> = {
 
 function formatResumed(r: DelegateResult) {
   const lines = [
-    `Resumed ${r.definition} agent "${r.label}" (request ${r.requestId}) in ${r.cwd}.`,
-    "It runs asynchronously; its result and any questions arrive as messages. Do not poll.",
-    `To watch it, the user can run: ${r.attachCommand}`,
+    `Resumed ${r.definition} agent "${r.label}". Its result and questions arrive as messages; do not poll.`,
     ...r.warnings.map((w) => `Warning: ${w}`),
   ];
   return {

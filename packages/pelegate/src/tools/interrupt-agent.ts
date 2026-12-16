@@ -58,7 +58,7 @@ function formatInterrupted(r: InterruptReceipt) {
       ? `hc reported key ${r.hc.key} and outcome ${r.hc.outcome}.`
       : "No live terminal for this agent, so hc was not signalled; only the interrupt record was written.";
   const lines = [
-    `Interrupt requested for agent "${r.label}" (record ${r.recordId}, request ${r.requestId}).`,
+    `Interrupt requested for agent "${r.label}".`,
     hcLine,
     "Acceptance does not prove the agent settled or continued its assignment; check list_agents before assuming it did.",
   ];

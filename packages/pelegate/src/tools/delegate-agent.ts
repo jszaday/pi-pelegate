@@ -142,9 +142,7 @@ function notAllowed(field: string, message: string, action: string) {
 
 function formatDelegated(r: DelegateResult) {
   const lines = [
-    `Delegated to ${r.definition} agent "${r.label}" (request ${r.requestId}) in ${r.cwd}.`,
-    "It runs asynchronously; its result and any questions arrive as messages. Do not poll.",
-    `To watch it, the user can run: ${r.attachCommand}`,
+    `Delegated to ${r.definition} agent "${r.label}". Its result and questions arrive as messages; do not poll.`,
     ...r.warnings.map((w) => `Warning: ${w}`),
   ];
   return {

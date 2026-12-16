@@ -56,10 +56,7 @@ export const replyAgent: ToolDef<typeof replyParameters> = {
 };
 
 function formatReplied(r: MessageReceipt) {
-  const lines = [
-    `Reply recorded for agent "${r.label}" (record ${r.recordId}, request ${r.requestId}).`,
-    NOT_USER_APPROVAL_NOTICE,
-  ];
+  const lines = [`Reply recorded for agent "${r.label}".`, NOT_USER_APPROVAL_NOTICE];
   return {
     text: lines.join("\n"),
     details: {

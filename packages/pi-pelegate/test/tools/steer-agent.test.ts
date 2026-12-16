@@ -36,6 +36,9 @@ test("steer_agent: success passes the request and reports the record without int
   assert.equal(run.isError, false);
   assert.match(run.text, /Steering message recorded for agent "reviewer"/);
   assert.match(run.text, /does not interrupt the current operation/);
+  assert.doesNotMatch(run.text, /[0-9a-f]{8}-[0-9a-f]{4}|poll/);
+  assert.match(String(run.details["recordId"]), /^4{8}-/);
+  assert.match(String(run.details["requestId"]), /^2{8}-/);
   const [[request]] = h.stubs.messaging.callsOf("steer");
   assert.deepEqual(request, {
     agent: "reviewer",
