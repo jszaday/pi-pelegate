@@ -17,7 +17,7 @@ import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { after, test } from "node:test";
+import { after, test, type TestContext } from "node:test";
 import {
   claimAssignmentLock,
   waitForAssignmentLock,
@@ -378,6 +378,97 @@ test("Linux reused PID owner is recovered without exposing private identity", (t
   } finally {
     rmSync(path, { recursive: true, force: true });
   }
+});
+
+// kill(pid, 0) fails with EPERM when the PID exists but belongs to another user. On Linux the
+// recorded birth decides whether that process is the owner; without birth evidence it stays
+// unverifiable (fail closed).
+function seedEpermOwner(t: TestContext, startTicks?: string) {
+  const path = temporaryPath();
+  const id = randomUUID();
+  const pid = process.pid;
+  const record: Record<string, unknown> = { pid, id };
+  if (startTicks !== undefined) {
+    const bootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    record.linuxBirth = { bootId, startTicks };
+  }
+  mkdirSync(path, 0o700);
+  writeFileSync(join(path, `${pid}-${id}`), JSON.stringify(record));
+  const kill = process.kill.bind(process);
+  t.mock.method(process, "kill", (target: number, signal?: string | number) => {
+    if (target === pid && signal === 0)
+      throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+    return kill(target, signal);
+  });
+  return path;
+}
+
+function ownStartTicks(): string {
+  const stat = readFileSync(`/proc/${process.pid}/stat`, "utf8");
+  return stat
+    .slice(stat.lastIndexOf(") ") + 2)
+    .trim()
+    .split(/\s+/)[19]!;
+}
+
+test("EPERM owner whose PID was reused by another user's process is recovered as stale on Linux", (t) => {
+  if (process.platform !== "linux") return t.skip("Linux process identity");
+  const actualTicks = ownStartTicks();
+  const path = seedEpermOwner(t, actualTicks === "0" ? "1" : "0");
+  try {
+    const release = claimProcessLock(path);
+    t.mock.restoreAll();
+    deepEqual(readProcessLockStatus(path).live, true);
+    release();
+  } finally {
+    t.mock.restoreAll();
+  }
+});
+
+test("EPERM owner with matching Linux birth stays occupied", (t) => {
+  if (process.platform !== "linux") return t.skip("Linux process identity");
+  const path = seedEpermOwner(t, ownStartTicks());
+  try {
+    throws(
+      () => claimProcessLock(path),
+      (error: unknown) =>
+        error instanceof ProcessLockOccupiedError &&
+        !(error instanceof ProcessLockUnverifiableError),
+    );
+  } finally {
+    t.mock.restoreAll();
+  }
+});
+
+test("EPERM owner without birth evidence stays unverifiable (fail closed)", (t) => {
+  const path = seedEpermOwner(t);
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { value: "darwin" });
+  try {
+    throws(
+      () => claimProcessLock(path),
+      (error: unknown) => error instanceof ProcessLockUnverifiableError,
+    );
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+    t.mock.restoreAll();
+  }
+});
+
+test("a dead holder's PID reused by a root-owned process is recovered on Linux (real EPERM)", (t) => {
+  if (process.platform !== "linux" || process.getuid?.() === 0)
+    return t.skip("needs Linux and a non-root user, so that kill(1, 0) gives EPERM");
+  const path = temporaryPath();
+  const id = randomUUID();
+  const bootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+  mkdirSync(path, 0o700);
+  // PID 1 is root's; its recorded start ticks differ from the real ones, so the claim is stale.
+  writeFileSync(
+    join(path, `1-${id}`),
+    JSON.stringify({ pid: 1, id, linuxBirth: { bootId, startTicks: "1" } }),
+  );
+  const release = claimProcessLock(path);
+  release();
 });
 
 test("release rejects a dangling owner symlink", () => {

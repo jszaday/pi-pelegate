@@ -15,6 +15,7 @@ All notable changes to this project are documented in this file. The format foll
 - `npm run version:sync` copies the root changelog into both packages. (#124)
 - Reading evidence whose snapshot was removed by cleanup now says the `evidence.totalMaxBytes` cap (or `mailbox.retentionMs`) removed it and what to do, instead of "it may have been collected or never existed". (#52)
 - The catalog neutrality test checks only the generalist definition's content, so a checkout path containing a project name no longer fails it. (#156)
+- A process lock whose recorded owner had died, with its PID since reused by another user's process, was reported as "Unable to verify" forever, because `kill(pid, 0)` answers EPERM for such a process. On Linux the recorded boot id and start time now decide whether that process is the owner, so a stale lock is recovered; without that record (other platforms, older claims) the lock stays unverifiable as before.
 
 ## [0.3.0] - 2026-12-12
 

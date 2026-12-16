@@ -198,7 +198,22 @@ function readLinuxBirth(pid: number): NonNullable<LockOwner["linuxBirth"]> | und
 }
 
 function processOwnerExists(owner: LockOwner): boolean {
-  if (!processExists(owner.pid)) return false;
+  let exists: boolean;
+  try {
+    exists = processExists(owner.pid);
+  } catch (error) {
+    // EPERM: a process with this PID exists but belongs to another user. Whether it is the
+    // recorded owner is decided below by the Linux birth record; without that evidence the
+    // error stands, so the lock stays unverifiable (fail closed).
+    if (
+      (error as NodeJS.ErrnoException).code !== "EPERM" ||
+      process.platform !== "linux" ||
+      !owner.linuxBirth
+    )
+      throw error;
+    exists = true;
+  }
+  if (!exists) return false;
   if (process.platform !== "linux") return true;
   if (!owner.linuxBirth) throw new Error("Linux lock owner identity is unverifiable");
   const current = readLinuxBirth(owner.pid);
