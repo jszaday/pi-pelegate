@@ -76,6 +76,20 @@ export const mailboxSection = section({
     description:
       "Longest interval the backstop poll backs off to while nothing changes (raised to mailbox.watchFallbackPollMs if lower). The poll keeps its base interval when filesystem watching is unavailable.",
   }),
+  rootRelistMaxMs: ms({
+    default: 60000,
+    minimum: 0,
+    maximum: 3600000,
+    description:
+      "Longest time the watch poll reuses its list of the mailbox root while the root's modification time and inode are unchanged and older than the timestamp granularity. A directory entry added or removed without a visible timestamp change (a file system or an attribute cache that hides it, such as NFS) is seen at the latest after this long plus one poll interval. 0 lists the root on every poll.",
+  }),
+  scopeIndexLimitBytes: bytes({
+    default: 4194304,
+    minimum: 65536,
+    maximum: 67108864,
+    description:
+      "Largest mailbox scope index file read. The index is a cache of which scope each mailbox directory belongs to, so a larger or unreadable file is ignored and rebuilt, and an index that would grow past this is not written.",
+  }),
   noticeCoalesceMs: ms({
     default: 500,
     minimum: 0,
