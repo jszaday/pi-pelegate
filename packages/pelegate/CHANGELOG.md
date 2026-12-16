@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-16
+
 ### Added
 
 - pelegate now warns when another source takes one of its tool names over after startup, for example an extension that loads earlier and registers the name from a command or event handler, or an SDK tool. The check runs at the start of each agent run and warns once per holder, naming the cause and the `tools.namePrefix` setting as the action. An extension that loads after pelegate and registers the same name is shadowed by pelegate's tool; pi 1.10 exposes no signal for that, so it is not detected. (#155)
