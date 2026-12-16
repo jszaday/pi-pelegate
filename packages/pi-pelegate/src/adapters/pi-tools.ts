@@ -6,6 +6,17 @@
 // is skipped (pelegate's copy is not registered) and reported with both sources. pi's
 // `getActiveTools`/`getAllTools` throw while extensions load, so the root calls this in
 // `session_start`, after the other extensions' factories registered their tools.
+//
+// #155: a tool registered under a pelegate name after pelegate's own registration is observable
+// only when it takes the name over. In pi 1.10.0 the registry holds one tool per name:
+// `ExtensionRunner.getAllRegisteredTools` keeps the first extension in load order that
+// registered a name, and `AgentSession._refreshToolRegistry` lets an SDK custom tool replace it.
+// So an extension that loads later than pelegate never replaces pelegate's tool, and the registry
+// does not list its shadowed copy anywhere (`getAllTools` is the only public view; pi emits no
+// tool-registered event), so that case cannot be detected. An earlier-loaded extension that
+// registers the name after pelegate did (for example from a command or event handler) does win,
+// and `ToolInfo.sourceInfo` of `getAllTools` then names it: `recheck` compares it with the source
+// seen right after pelegate registered.
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { TSchema } from "typebox";
@@ -48,6 +59,12 @@ export interface ToolRegistration {
   readonly names: readonly string[];
   /** Tools skipped because their name was taken by another source. */
   readonly collisions: readonly ToolCollision[];
+  /**
+   * Tools that another source took over since pelegate registered them, newly found by this call
+   * (each takeover is reported once). Cheap and read-only; call it at a later lifecycle point,
+   * such as the start of an agent run. Empty when pi cannot list tools.
+   */
+  recheck(): ToolCollision[];
   /**
    * Re-evaluate schemas and gates against `gateInput()`. Call after settings resolve in
    * `session_start` and whenever settings or scope change.
@@ -156,9 +173,34 @@ export function registerAll<C extends ToolContext>(
   for (const { def, name } of entries) register(def, name, schemaOf(def, initial));
   applyGates(initial);
 
+  const holderOf = (info: { sourceInfo: { source: string; path: string } }): string =>
+    `${info.sourceInfo.source} (${info.sourceInfo.path})`;
+  // Who pi says holds each of our names right after we registered them.
+  const baseline = new Map<string, string>();
+  for (const info of pi.getAllTools?.() ?? [])
+    if (names.includes(info.name)) baseline.set(info.name, holderOf(info));
+  const reported = new Set<string>();
+
   return {
     names,
     collisions,
+    recheck() {
+      const found: ToolCollision[] = [];
+      for (const info of pi.getAllTools?.() ?? []) {
+        const own = baseline.get(info.name);
+        if (own === undefined) continue;
+        const holder = holderOf(info);
+        const key = `${info.name}::${holder}`;
+        if (holder === own || reported.has(key)) continue;
+        reported.add(key);
+        found.push({
+          name: info.name,
+          source: holder,
+          message: `pelegate's tool "${info.name}" now resolves to ${holder}, which registered a tool of that name after pelegate did; the model's calls to "${info.name}" reach that tool, not pelegate's ${own} copy (${options.ownSource ?? "pelegate"}). Set "tools.namePrefix" under the "pelegate" key of your global pi settings.json (for example "pg_") to rename every pelegate tool, then run /reload.`,
+        });
+      }
+      return found;
+    },
     refresh() {
       const gate = gateInput();
       for (const { def, name } of entries) {

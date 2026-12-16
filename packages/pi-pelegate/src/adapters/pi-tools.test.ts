@@ -23,8 +23,9 @@ class FakePi implements PiToolHost {
   ]);
   getAllTools(): ToolInfo[] {
     const infos = [...this.others].map(([name, src]) => ({ name, ...src }));
+    // pi lists one tool per name: an earlier-loaded source's registration wins over ours.
     for (const name of this.tools.keys())
-      infos.push({ name, source: "local", path: "/x/pelegate" });
+      if (!this.others.has(name)) infos.push({ name, source: "local", path: "/x/pelegate" });
     return infos.map(
       ({ name, source, path }) =>
         ({
@@ -298,4 +299,53 @@ test("a prefix avoids the collision; re-registering on the same host is not a co
   );
   assert.deepEqual(again.collisions, [], "pelegate's own earlier registration is not foreign");
   assert.deepEqual(again.names, ["pg_list_agents"]);
+});
+
+test("recheck reports a tool another source took over after pelegate registered, once", () => {
+  const pi = new FakePi();
+  const reg = registerAll(
+    pi,
+    [tool("list_agents"), tool("stop_agent")],
+    () => ctxFor("x"),
+    () => gate(),
+    { ownSource: "/opt/pelegate/src/index.ts" },
+  );
+  assert.deepEqual(reg.recheck(), [], "nothing changed since registration");
+  pi.others.set("list_agents", { source: "npm:late-ext", path: "/ext/late/index.ts" });
+  const [shadowed, ...rest] = reg.recheck();
+  assert.deepEqual(rest, []);
+  assert.equal(shadowed!.name, "list_agents");
+  assert.equal(shadowed!.source, "npm:late-ext (/ext/late/index.ts)");
+  assert.match(
+    shadowed!.message,
+    /"list_agents" now resolves to npm:late-ext \(\/ext\/late\/index\.ts\)/,
+  );
+  assert.match(shadowed!.message, /\/opt\/pelegate\/src\/index\.ts/);
+  assert.match(shadowed!.message, /tools\.namePrefix/);
+  assert.match(shadowed!.message, /\/reload/);
+  assert.deepEqual(reg.recheck(), [], "the same takeover is reported once");
+  pi.others.set("list_agents", { source: "npm:third-ext", path: "/ext/third/index.ts" });
+  assert.equal(reg.recheck().length, 1, "a different holder is a new report");
+});
+
+test("recheck stays quiet when nothing is taken over or pi cannot list tools", () => {
+  const pi = new FakePi();
+  pi.others.set("web_search", { source: "npm:search", path: "/ext/search/index.ts" });
+  const reg = registerAll(
+    pi,
+    [tool("list_agents")],
+    () => ctxFor("x"),
+    () => gate(),
+  );
+  pi.others.set("grep", { source: "npm:other", path: "/ext/other/index.ts" });
+  assert.deepEqual(reg.recheck(), [], "an unrelated tool arriving is not a collision");
+  const bare = new FakePi();
+  Object.defineProperty(bare, "getAllTools", { value: undefined });
+  const noList = registerAll(
+    bare,
+    [tool("list_agents")],
+    () => ctxFor("x"),
+    () => gate(),
+  );
+  assert.deepEqual(noList.recheck(), []);
 });

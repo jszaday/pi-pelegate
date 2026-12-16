@@ -20,9 +20,10 @@ import { HcView, rootWorld, type RootProcess, type RootWorld } from "./support/r
 /**
  * Handlers left once a session is gone: session_start and session_shutdown, plus the owner's
  * turn_start and model_select context captures and its agent_start and agent_end header redraws.
- * Scripted child sessions register none.
+ * A child adds one agent_start check for tool names another source took over (#155). Scripted
+ * child sessions register none.
  */
-const FACTORY_HANDLERS = { owner: 6, child: 2 } as const;
+const FACTORY_HANDLERS = { owner: 6, child: 3 } as const;
 
 function assertStopped(world: RootWorld, proc: RootProcess, what: string): void {
   assert.ok(proc.views.length > 0, `${what}: an hc connection was opened`);

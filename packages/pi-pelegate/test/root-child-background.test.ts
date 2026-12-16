@@ -54,3 +54,24 @@ test("negative control: no pi-bg answering means no nudge and an unmarked result
   const notice = owner.pi.messageTexts().find((m) => m.includes("plain result"))!;
   assert.doesNotMatch(notice, /background task/);
 });
+
+test("a child warns once when another source takes one of its tool names over (#155)", async (t) => {
+  const world = rootWorld(t);
+  world.writeDefinition("worker", {});
+  let child: RootProcess | undefined;
+  world.script = (proc: RootProcess) => {
+    child = proc;
+    void proc.pi.emit("agent_start");
+    proc.pi.toolSources.set("notify_owner", "npm:late-ext (/ext/late/index.ts)");
+    void proc.pi.emit("agent_start");
+    void proc.pi.emit("agent_start");
+    proc.reply("done");
+  };
+  const owner = await world.startOwner();
+  await world.drive(owner.pi.callTool("delegate_agent", { definition: "worker", task: "go" }));
+  await world.until(() => owner.pi.messageTexts().some((m) => m.includes("done")));
+  const notes = child!.pi.notifications.filter((n) => n.text.includes('"notify_owner"'));
+  assert.equal(notes.length, 1, "reported once, and not before the takeover");
+  assert.match(notes[0]!.text, /npm:late-ext/);
+  assert.match(notes[0]!.text, /tools\.namePrefix/);
+});
