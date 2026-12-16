@@ -690,11 +690,25 @@ export class ChildRuntime implements ChildRuntimeService {
   stop(): Promise<void> {
     return traced(this.#deps, "child-runtime", "stop", async () => {
       this.#ready = false;
+      // A settle already observed (pi reported it, the result is not yet written) finishes before
+      // the guard goes, so a /reload right after a turn ends does not lose it (#32). pi refuses a
+      // reload while a run streams, so no settle can arrive after this instance stops listening.
+      // Only one write attempt is waited for: a failed one keeps resultError for the next start.
+      await this.#drainSettles();
       this.#guard.dispose();
       this.#retryTimer = undefined;
       this.#releaseClaim();
       this.#changed();
     });
+  }
+
+  /** Waits until no settle is queued or being handled, including ones queued meanwhile. */
+  async #drainSettles(): Promise<void> {
+    let seen: Promise<void>;
+    do {
+      seen = this.#chain;
+      await seen;
+    } while (seen !== this.#chain);
   }
 
   // -- state --------------------------------------------------------------------------------
@@ -1166,10 +1180,6 @@ export class ChildRuntime implements ChildRuntimeService {
       );
   }
 
-  // TODO(#32): P3. A settle that fires between stop() and the next start() (a /reload)
-  // is lost; the new instance does not infer it from an idle session, because pi reports idle
-  // briefly before a just-injected run starts. Current behavior: the assignment stays active until
-  // the next settle or until the owner notices through hc.
   async #onSettled(info: Parameters<Parameters<ChildSession["onSettled"]>[0]>[0]): Promise<void> {
     const state = this.#readState();
     if (!state) {
