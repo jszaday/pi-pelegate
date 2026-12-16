@@ -192,7 +192,31 @@ export interface MailboxStore {
    * follows a symlink. Returns the problems found; `signal` ends it between directories.
    */
   sweepTemporaryFiles(olderThan: number, signal?: AbortSignal): Promise<MailboxIssue[]>;
+  /**
+   * Run `sweep` unless another session sharing this data root swept less than `intervalMs` ago or
+   * is sweeping now, so one session per root does the whole-store work per interval. A holder that is
+   * gone (proved by pid and start time) loses its lease; a live one never does, and nothing is killed.
+   * A sweep that throws or is aborted writes no record, so the next tick retries; one that returns,
+   * whatever it reports, counts as done.
+   */
+  runExclusiveSweep<T>(intervalMs: number, sweep: () => Promise<T>): Promise<SweepLeaseOutcome<T>>;
 }
+
+/** The result of `runExclusiveSweep`: the sweep's value, or why this session did not run it. */
+export type SweepLeaseOutcome<T> =
+  | {
+      ran: true;
+      value: T;
+      /** Set when the sweep finished but the lease could not be released: why (the sweep itself ran). */
+      releaseFailure?: string;
+    }
+  | {
+      ran: false;
+      /** Names the other holder or the unverifiable lease. */
+      reason: string;
+      /** True when an operator should look (an unverifiable lease, a stuck live holder), false for the ordinary skip. */
+      problem: boolean;
+    };
 
 /** A stored evidence snapshot. */
 export interface EvidenceItem {

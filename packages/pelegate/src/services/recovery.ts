@@ -86,6 +86,12 @@ export interface RecoveryDeps extends CommonDeps {
   sessions: SessionReader;
   notifier: Notifier;
   status?: Pick<StatusTracker, "refresh">;
+  /**
+   * The store-level lease that lets one session per data root run each interval's store-wide
+   * cleanup (mailboxes, temp files, evidence). Without it (no shared data root, a test) every
+   * pass runs it.
+   */
+  lease?: Pick<MailboxStore, "runExclusiveSweep">;
   /** As `DelegationDeps.signalProcess`: the fence sweeps and the orphan sweep drain too. */
   signalProcess?: SignalProcess;
 }
@@ -316,80 +322,119 @@ export class RecoveryService implements Recovery {
     };
     const cutoff = clock.now() - settings.mailbox.retentionMs;
 
-    try {
-      const sweep = store.collectBatches(cutoff, settings.mailbox.gcBatchSize);
-      let step = sweep.next();
-      // A turn for the event loop between batches; the sweep holds nothing while it waits.
-      while (!step.done) {
-        await clock.sleep(0, signal);
-        step = sweep.next();
-      }
-      const collected = step.value;
-      report.removedMailboxes = collected.removed.length;
-      for (const issue of collected.issues) report.issues.push(issue.message);
-    } catch (error) {
-      if (isAbortError(error) || signal?.aborted) throw error;
-      report.issues.push(
-        `Mailbox cleanup failed (${describe(error)}); nothing more was removed from the mailbox store. Check the data directory and run again.`,
-      );
-    }
-    try {
-      for (const issue of await store.sweepTemporaryFiles(cutoff, signal))
-        report.issues.push(issue.message);
-    } catch (error) {
-      if (isAbortError(error) || signal?.aborted) throw error;
-      report.issues.push(
-        `Temporary-file cleanup failed (${describe(error)}); leftover temp files were not removed this round. Check the data directory and run again.`,
-      );
-    }
-
-    try {
-      report.reclaimedOrphans.push(...(await this.#sweepOrphans(signal)));
-    } catch (error) {
-      if (isAbortError(error) || signal?.aborted) throw error;
-      report.issues.push(
-        `The orphan sweep failed (${describe(error)}); orphaned agents may still run. Check hc and run again.`,
-      );
-    }
-    try {
-      await this.#reclaimOrphans(report, signal);
-    } catch (error) {
-      if (isAbortError(error) || signal?.aborted) throw error;
-      report.issues.push(
-        `Orphan cleanup failed (${describe(error)}); no further orphans were stopped this round. Check hc and run again.`,
-      );
-    }
-
-    try {
-      const usage = await this.#evidenceUsage(signal);
-      const referenced = usage?.referenced;
-      if (usage === undefined || referenced === undefined) {
+    // Orphan work is per-session safety work and always runs, since it acts only on this hc core's
+    // terminals. Store-wide work (every scope's mailboxes, peer inboxes and evidence) runs in one
+    // session per data root per interval; the others skip it. Where it runs, the orphan work sits
+    // between the mailbox cleanup and the evidence cleanup, as it always did (the reclaim settles
+    // mailboxes the evidence sets then see).
+    let orphansRan = false;
+    const orphans = async (): Promise<void> => {
+      orphansRan = true;
+      try {
+        report.reclaimedOrphans.push(...(await this.#sweepOrphans(signal)));
+      } catch (error) {
+        if (isAbortError(error) || signal?.aborted) throw error;
         report.issues.push(
-          "Evidence cleanup was skipped because a mailbox could not be read, so its attachments might still be needed. Fix or remove the unreadable mailbox (see the other issues) and run again.",
+          `The orphan sweep failed (${describe(error)}); orphaned agents may still run. Check hc and run again.`,
         );
-      } else {
-        const removed = await evidence.collect(cutoff, referenced, signal);
-        report.removedEvidence = removed.removed.length;
-        // The cap never removes a snapshot a record still awaiting its recipient names, nor one of a
-        // mailbox that is not settled or exited (`usage.protected`), nor an unnamed one younger than
-        // the retention cutoff (its record may be about to be written).
-        const cap = settings.evidence.totalMaxBytes;
-        const trimmed = await evidence.trim(cap, { ...usage, keepNewerThan: cutoff }, signal);
-        report.removedEvidence += trimmed.removed.length;
-        // Reported once per condition: again only after the total has fit.
-        if (trimmed.bytes > cap) {
-          if (!this.#overCapReported)
-            report.issues.push(
-              `Evidence is ${trimmed.bytes} bytes, over the evidence.totalMaxBytes cap of ${cap}, and every remaining snapshot is still needed (an agent is running, a record is undelivered, or the snapshot is newer than mailbox.retentionMs), so nothing more could be removed. Stop or remove the agents that hold the attachments, wait for the retention window, or raise evidence.totalMaxBytes.`,
-            );
-          this.#overCapReported = true;
-        } else this.#overCapReported = false;
       }
-    } catch (error) {
-      if (isAbortError(error) || signal?.aborted) throw error;
-      report.issues.push(
-        `Evidence cleanup failed (${describe(error)}); no evidence was removed. Check the data directory and run again.`,
-      );
+      try {
+        await this.#reclaimOrphans(report, signal);
+      } catch (error) {
+        if (isAbortError(error) || signal?.aborted) throw error;
+        report.issues.push(
+          `Orphan cleanup failed (${describe(error)}); no further orphans were stopped this round. Check hc and run again.`,
+        );
+      }
+    };
+    const storeWide = async (): Promise<void> => {
+      try {
+        const sweep = store.collectBatches(cutoff, settings.mailbox.gcBatchSize);
+        let step = sweep.next();
+        // A turn for the event loop between batches; the sweep holds nothing while it waits.
+        while (!step.done) {
+          await clock.sleep(0, signal);
+          step = sweep.next();
+        }
+        const collected = step.value;
+        report.removedMailboxes = collected.removed.length;
+        for (const issue of collected.issues) report.issues.push(issue.message);
+      } catch (error) {
+        if (isAbortError(error) || signal?.aborted) throw error;
+        report.issues.push(
+          `Mailbox cleanup failed (${describe(error)}); nothing more was removed from the mailbox store. Check the data directory and run again.`,
+        );
+      }
+      try {
+        for (const issue of await store.sweepTemporaryFiles(cutoff, signal))
+          report.issues.push(issue.message);
+      } catch (error) {
+        if (isAbortError(error) || signal?.aborted) throw error;
+        report.issues.push(
+          `Temporary-file cleanup failed (${describe(error)}); leftover temp files were not removed this round. Check the data directory and run again.`,
+        );
+      }
+
+      await orphans();
+      try {
+        const usage = await this.#evidenceUsage(signal);
+        const referenced = usage?.referenced;
+        if (usage === undefined || referenced === undefined) {
+          report.issues.push(
+            "Evidence cleanup was skipped because a mailbox could not be read, so its attachments might still be needed. Fix or remove the unreadable mailbox (see the other issues) and run again.",
+          );
+        } else {
+          const removed = await evidence.collect(cutoff, referenced, signal);
+          report.removedEvidence = removed.removed.length;
+          // The cap never removes a snapshot a record still awaiting its recipient names, nor one of a
+          // mailbox that is not settled or exited (`usage.protected`), nor an unnamed one younger than
+          // the retention cutoff (its record may be about to be written).
+          const cap = settings.evidence.totalMaxBytes;
+          const trimmed = await evidence.trim(cap, { ...usage, keepNewerThan: cutoff }, signal);
+          report.removedEvidence += trimmed.removed.length;
+          // Reported once per condition: again only after the total has fit.
+          if (trimmed.bytes > cap) {
+            if (!this.#overCapReported)
+              report.issues.push(
+                `Evidence is ${trimmed.bytes} bytes, over the evidence.totalMaxBytes cap of ${cap}, and every remaining snapshot is still needed (an agent is running, a record is undelivered, or the snapshot is newer than mailbox.retentionMs), so nothing more could be removed. Stop or remove the agents that hold the attachments, wait for the retention window, or raise evidence.totalMaxBytes.`,
+              );
+            this.#overCapReported = true;
+          } else this.#overCapReported = false;
+        }
+      } catch (error) {
+        if (isAbortError(error) || signal?.aborted) throw error;
+        report.issues.push(
+          `Evidence cleanup failed (${describe(error)}); no evidence was removed. Check the data directory and run again.`,
+        );
+      }
+    };
+    const { lease } = this.#d;
+    if (lease === undefined) await storeWide();
+    else {
+      let outcome: Awaited<ReturnType<typeof lease.runExclusiveSweep>> | undefined;
+      try {
+        outcome = await lease.runExclusiveSweep(settings.mailbox.gcIntervalMs, storeWide);
+      } catch (error) {
+        if (isAbortError(error) || signal?.aborted) throw error;
+        report.issues.push(
+          `The store-wide cleanup lease failed (${describe(error)}); the store-wide cleanup was skipped this round. Check that the data directory's locks folder is writable and run again.`,
+        );
+        if (!orphansRan) await orphans();
+      }
+      if (outcome?.ran && outcome.releaseFailure !== undefined)
+        report.issues.push(
+          `The store-wide cleanup ran, but releasing its lease failed (${outcome.releaseFailure}); other sessions may skip their cleanup until it is released. If no pelegate session is sweeping, remove the retention-sweep lock directory in the data directory's locks folder by hand.`,
+        );
+      if (outcome && !outcome.ran) {
+        logger[outcome.problem ? "warn" : "info"](
+          "store-wide cleanup skipped for this interval; another session of this data root does it",
+          { reason: outcome.reason },
+        );
+        // A warning is dropped by some hosts, so a problem also goes into the report the owner is alerted from.
+        if (outcome.problem)
+          report.issues.push(`The store-wide cleanup was skipped this round: ${outcome.reason}.`);
+        await orphans();
+      }
     }
     logger.info("garbage collection finished", {
       removedMailboxes: report.removedMailboxes,
