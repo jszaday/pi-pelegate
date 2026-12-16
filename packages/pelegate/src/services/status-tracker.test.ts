@@ -6,7 +6,7 @@ import {
   type ServiceWorld,
 } from "../../test/support/service-harness.ts";
 import { FakeSessions, launchAgent, settle } from "../../test/support/status-world.ts";
-import { settingsWith } from "../../test/support/store-fixtures.ts";
+import { request, settingsWith } from "../../test/support/store-fixtures.ts";
 import { agentLabels } from "./shared/hc-labels.ts";
 import { StatusTrackerService } from "./status-tracker.ts";
 
@@ -1063,6 +1063,49 @@ test("status: a wake-up that finds no change reads the mailboxes but does not re
   await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
   assert.equal(changes, 1);
   assert.equal(tracker.snapshot().agents[0]?.contextPercent, 40);
+});
+
+test("status: a finished agent's view is reused while its mailbox is unchanged, and read again when it changes", async (t) => {
+  const { w, tracker } = setup(t);
+  const done = await launchAgent(w, { label: "done", lifecycle: "settled", withRequest: false });
+  const working = await launchAgent(w, { label: "busy", state: { contextPercent: 5 } });
+  let notifyChange: (() => void) | undefined;
+  t.mock.method(w.store, "watchAll", (onChange: () => void) => {
+    notifyChange = onChange;
+    return () => {
+      notifyChange = undefined;
+    };
+  });
+  await started(tracker);
+  assert.ok(notifyChange);
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  const reads = (mailbox: string) =>
+    list.mock.calls.filter((c) => c.arguments[0] === mailbox).length;
+  const list = t.mock.method(w.store, "list");
+  const reload = async () => {
+    notifyChange!();
+    await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  };
+  // The working agent changes on every write, so it is read each time; the finished one is not.
+  for (const contextPercent of [10, 20, 30]) {
+    w.store.writeState(working.mailbox, {
+      ...working.state,
+      contextPercent,
+      updatedAt: w.clock.now(),
+    });
+    await reload();
+  }
+  assert.equal(reads(working.mailbox), 3, "a changing agent is read on every reload");
+  assert.equal(reads(done.mailbox), 0, "a finished, unchanged agent is not read again");
+  assert.equal(tracker.status("done")?.lifecycle, "settled");
+  // Negative control: a record written with no state write is still seen.
+  w.store.append(done.mailbox, "request", request(7));
+  await reload();
+  assert.equal(reads(done.mailbox), 1, "a changed mailbox is read again");
+  // A processed mark is a change too: it can end a pending result.
+  w.store.markProcessed(done.mailbox, "child", request(7).id);
+  await reload();
+  assert.equal(reads(done.mailbox), 2);
 });
 
 test("status: a terminal of a run with no row yet reads the launch's state at once", async (t) => {

@@ -48,7 +48,7 @@ import {
 import type { HcBackend, HcEvent, HcStreamItem, HcTerminal, TerminalId } from "../ports/hc.ts";
 import type { AgentLifecycle, AgentState, UsageTotals } from "../ports/records.ts";
 import type { Notifier, TimerHandle } from "../ports/runtime.ts";
-import type { MailboxEntry, MailboxStore, SessionReader } from "../ports/store.ts";
+import type { MailboxEntry, MailboxId, MailboxStore, SessionReader } from "../ports/store.ts";
 import type {
   AgentStatus,
   AgentViewRow,
@@ -128,6 +128,8 @@ export class StatusTrackerService implements StatusTracker {
   readonly #d: StatusTrackerDeps;
   #guard: LifecycleGuard | undefined;
   #views = new Map<string, MailboxView>();
+  /** The `contentSignature` each finished agent's view in `#views` was read at. */
+  readonly #viewSignatures = new Map<string, string>();
   #agents = new Map<string, Agent>();
   #terms = new Map<TerminalId, HcTerminal>();
   /** Deeper descendants (display and usage only), by label; see the header. */
@@ -215,6 +217,7 @@ export class StatusTrackerService implements StatusTracker {
     this.#settling.clear();
     this.#scanning = false;
     this.#loadKey = undefined;
+    this.#viewSignatures.clear();
     this.#snapshotSeq = undefined;
     this.#termSeq.clear();
     this.#load();
@@ -610,7 +613,7 @@ export class StatusTrackerService implements StatusTracker {
 
   /** Re-reads the scope's mailboxes; false when what was read is exactly what the last read found. */
   #load(): boolean {
-    const { store, identity, settings, logger } = this.#d;
+    const { store, identity, logger } = this.#d;
     let scope;
     try {
       scope = store.scan(identity.scopeId).entries;
@@ -635,7 +638,7 @@ export class StatusTrackerService implements StatusTracker {
     this.#loadDescendants(scope, entries, waiting);
     for (const entry of entries) {
       try {
-        const view = readMailboxView(store, settings, entry.mailbox, entry.state);
+        const view = this.#readView(entry);
         if (waiting.has(entry.state.piSessionId)) view.facts.waitingForChildren = true;
         next.set(entry.state.label, view);
         this.#unreadable.delete(`agent:${entry.state.label}`);
@@ -651,6 +654,8 @@ export class StatusTrackerService implements StatusTracker {
       }
     }
     this.#views = next;
+    for (const label of this.#viewSignatures.keys())
+      if (!next.has(label)) this.#viewSignatures.delete(label);
     const runs = new Set([...next.values()].map((v) => v.state.runId));
     for (const map of [this.#lastProgress, this.#blockedSince]) {
       for (const run of map.keys()) if (!runs.has(run)) map.delete(run);
@@ -662,6 +667,45 @@ export class StatusTrackerService implements StatusTracker {
     const changed = key !== this.#loadKey;
     this.#loadKey = key;
     return changed;
+  }
+
+  /**
+   * The view of one of our own mailboxes. A finished agent (settled or exited) whose state and
+   * mailbox contents are exactly what the last read saw gets that view again, because reading it
+   * means listing and validating every record it ever had. Anything that could change what the
+   * view shows (a record, a processed mark, a state write) changes `contentSignature`.
+   */
+  #readView(entry: MailboxEntry): MailboxView {
+    const { store, settings } = this.#d;
+    const { state, mailbox } = entry;
+    const finished = state.lifecycle === "settled" || state.lifecycle === "exited";
+    // Taken before the read: a change in between only costs one more read next time.
+    const signature = finished ? this.#signatureOf(mailbox) : undefined;
+    const previous = this.#views.get(state.label);
+    if (
+      signature !== undefined &&
+      previous !== undefined &&
+      previous.mailbox === mailbox &&
+      previous.state.runId === state.runId &&
+      previous.state.updatedAt === state.updatedAt &&
+      previous.state.lifecycle === state.lifecycle &&
+      this.#viewSignatures.get(state.label) === signature
+    ) {
+      const { waitingForChildren: _w, ...facts } = previous.facts;
+      return { ...previous, state, facts: { ...facts, state } };
+    }
+    const view = readMailboxView(store, settings, mailbox, state);
+    if (signature !== undefined) this.#viewSignatures.set(state.label, signature);
+    else this.#viewSignatures.delete(state.label);
+    return view;
+  }
+
+  #signatureOf(mailbox: MailboxId): string | undefined {
+    try {
+      return this.#d.store.contentSignature(mailbox);
+    } catch {
+      return undefined;
+    }
   }
 
   /** Warns when a mailbox's read failure is new or changed; silent while the same cause persists. */

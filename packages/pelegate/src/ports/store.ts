@@ -154,6 +154,12 @@ export interface MailboxStore {
    */
   watchAll(onChange: () => void, options?: WatchAllOptions): Unsubscribe;
 
+  /**
+   * A string that differs whenever anything in the mailbox changed: its state, records and processed
+   * marks. Lists and stats files and reads none, so it is far cheaper than reading the mailbox.
+   */
+  contentSignature(mailbox: MailboxId): string;
+
   /** Every mailbox with a readable state, optionally only those of `scopeId`, plus problems found. */
   scan(scopeId?: string): { entries: MailboxEntry[]; issues: MailboxIssue[] };
   /** Remove settled or exited mailboxes whose state is older than `olderThan` (epoch ms). */
