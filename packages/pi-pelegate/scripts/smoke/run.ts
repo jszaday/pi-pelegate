@@ -23,7 +23,7 @@ import { fileURLToPath } from "node:url";
 import { DEFAULTS } from "@jszaday/pelegate/settings/schema";
 import { SMOKE, SMOKE_BG } from "./config.ts";
 import { runBgScenario } from "./bg-scenario.ts";
-import { isolatedEnv, type IsolatedEnv } from "./env.ts";
+import { isolatedEnv, pruneKeptRuns, type IsolatedEnv } from "./env.ts";
 import { check, entryText, readJsonl, walk, type SessionEntry } from "./files.ts";
 import { footerDepths } from "./footer.ts";
 import { hcCli, type Hc, type HcTerminal } from "./hc.ts";
@@ -167,6 +167,10 @@ export async function runSmoke(
     options.log?.(stamped);
   };
 
+  for (const path of pruneKeptRuns(tmpdir(), SMOKE.keepFailedRuns, SMOKE.pruneMinAgeMs, Date.now()))
+    log(
+      `pruned an old kept run from the temp dir (keeping the newest ${SMOKE.keepFailedRuns} failed runs): ${path}`,
+    );
   const iso = isolatedEnv();
   log(`isolated: session=${iso.session} socket=${iso.socket} base=${iso.dirs.base}`);
   // The pi-bg scenario: the task's log path goes to the scripted model and its children.
@@ -228,7 +232,10 @@ export async function runSmoke(
   };
   const onSignal = (signal: NodeJS.Signals) => {
     log(`received ${signal}; tearing down`);
-    void teardown().finally(() => process.exit(1));
+    void teardown().finally(() => {
+      log(`kept the temp base for inspection: ${iso.dirs.base}`);
+      process.exit(1);
+    });
   };
   process.once("SIGINT", onSignal);
   process.once("SIGTERM", onSignal);
@@ -521,7 +528,10 @@ export async function runSmoke(
     for (const problem of problems) log(`TEARDOWN FAILED: ${problem}`);
     if (problems.length && !failure) failure = new Error(problems.join("; "));
     if (!failure) rmSync(iso.dirs.base, { recursive: true, force: true });
-    else log(`kept the temp base for inspection: ${iso.dirs.base}`);
+    else
+      log(
+        `kept the temp base for inspection: ${iso.dirs.base} (the newest ${SMOKE.keepFailedRuns} are kept; older ones are removed at the next start)`,
+      );
   }
   return {
     ok: !failure,
