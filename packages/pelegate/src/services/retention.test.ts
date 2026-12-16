@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 import { serviceWorld } from "../../test/support/service-harness.ts";
 import { FakeSessions, launchAgent, settle } from "../../test/support/status-world.ts";
-import { settingsWith } from "../../test/support/store-fixtures.ts";
+import { agentState, settingsWith } from "../../test/support/store-fixtures.ts";
 import { RecoveryService } from "./recovery.ts";
 import type { GcReport } from "../ports/services.ts";
 import { RetentionLifecycle } from "./retention.ts";
@@ -74,17 +76,98 @@ test("retention: a sweep still running makes the next tick a no-op (single fligh
 });
 
 test("retention: issues reach the owner as warnings; a clean sweep says nothing", async (t) => {
-  let report = empty({ issues: ["Mailbox /x is a symbolic link; delete the link by hand"] });
+  let report = empty({
+    issues: ["Mailbox /x is a symbolic link; delete the link by hand"],
+  });
   const { w, retention } = setup(t, async () => report);
   await retention.start();
   await w.clock.advanceAsync(0);
   await settle();
   assert.deepEqual(w.notifier.alerts, [
-    { text: "Mailbox /x is a symbolic link; delete the link by hand", level: "warning" },
+    {
+      text: "Mailbox /x is a symbolic link; delete the link by hand",
+      level: "warning",
+    },
   ]);
   report = empty();
   await w.clock.advanceAsync(w.settings.mailbox.gcIntervalMs);
   assert.equal(w.notifier.alerts.length, 1);
+});
+
+test("retention: an issue that persists is alerted once per session; a new one alerts alone; one that clears and recurs alerts again", async (t) => {
+  let report = empty({ issues: ["A is broken", "B is broken"] });
+  const { w, retention } = setup(t, async () => report);
+  const interval = w.settings.mailbox.gcIntervalMs;
+  const texts = () => w.notifier.alerts.map((a) => a.text);
+  await retention.start();
+  await w.clock.advanceAsync(0);
+  await settle();
+  await w.clock.advanceAsync(interval);
+  await w.clock.advanceAsync(interval);
+  assert.deepEqual(texts(), ["A is broken", "B is broken"], "each issue once across three sweeps");
+  report = empty({ issues: ["B is broken", "C is broken"] });
+  await w.clock.advanceAsync(interval);
+  assert.deepEqual(texts(), ["A is broken", "B is broken", "C is broken"], "only the new one");
+  report = empty({ issues: ["A is broken"] });
+  await w.clock.advanceAsync(interval);
+  assert.equal(w.notifier.alerts.length, 4, "A recurred after clearing: alerted again");
+  await w.clock.advanceAsync(interval);
+  assert.equal(w.notifier.alerts.length, 4, "and then quiet again");
+});
+
+test("retention: a failed sweep neither alerts nor forgets what was already reported", async (t) => {
+  let fail = false;
+  const { w, retention } = setup(t, async () => {
+    if (fail) throw new Error("disk went away");
+    return empty({ issues: ["A is broken"] });
+  });
+  await retention.start();
+  await w.clock.advanceAsync(0);
+  await settle();
+  fail = true;
+  await w.clock.advanceAsync(w.settings.mailbox.gcIntervalMs);
+  fail = false;
+  await w.clock.advanceAsync(w.settings.mailbox.gcIntervalMs);
+  assert.equal(w.notifier.alerts.length, 1);
+});
+
+test("retention: a broken mailbox of another scope surfaces once per session across sweeps (#146)", async (t) => {
+  const w = serviceWorld();
+  t.after(w.cleanup);
+  const recovery = new RecoveryService({
+    ...w.deps,
+    hc: w.hc,
+    store: w.store,
+    evidence: w.evidence,
+    sessions: new FakeSessions(),
+    notifier: w.notifier,
+  });
+  const retention = new RetentionLifecycle({
+    ...w.deps,
+    notifier: w.notifier,
+    recovery,
+  });
+  t.after(() => retention.stop());
+  const other = w.store.locate("another-scope", "stranger");
+  w.store.writeState(other, agentState({ label: "stranger", scopeId: "another-scope" }));
+  writeFileSync(join(other, "state.json"), "{ not json");
+  const interval = w.settings.mailbox.gcIntervalMs;
+  await retention.start();
+  await w.clock.advanceAsync(0);
+  await settle();
+  await w.clock.advanceAsync(interval);
+  await w.clock.advanceAsync(interval);
+  // The unreadable mailbox, plus the evidence-cleanup skip it causes: two issues, once each.
+  assert.equal(w.notifier.alerts.length, 2, "reported once, not once per sweep");
+  assert.match(w.notifier.alerts[0]!.text, /state\.json is not valid JSON/);
+  writeFileSync(
+    join(other, "state.json"),
+    JSON.stringify(agentState({ label: "stranger", scopeId: "another-scope" })),
+  );
+  await w.clock.advanceAsync(interval);
+  writeFileSync(join(other, "state.json"), "{ not json");
+  await w.clock.advanceAsync(interval);
+  assert.equal(w.notifier.alerts.length, 4, "recurred after it had cleared: reported again");
 });
 
 test("retention: a failing sweep is logged and retried at the next interval", async (t) => {
@@ -143,7 +226,9 @@ const CAP = 4096; // evidence.totalMaxBytes minimum, so the test needs no new tu
 const BIG = "x".repeat(3000);
 
 async function capWorld(t: test.TestContext) {
-  const w = serviceWorld({ settings: settingsWith({ evidence: { totalMaxBytes: CAP } }) });
+  const w = serviceWorld({
+    settings: settingsWith({ evidence: { totalMaxBytes: CAP } }),
+  });
   t.after(w.cleanup);
   const recovery = new RecoveryService({
     ...w.deps,
@@ -153,7 +238,11 @@ async function capWorld(t: test.TestContext) {
     sessions: new FakeSessions(),
     notifier: w.notifier,
   });
-  const retention = new RetentionLifecycle({ ...w.deps, notifier: w.notifier, recovery });
+  const retention = new RetentionLifecycle({
+    ...w.deps,
+    notifier: w.notifier,
+    recovery,
+  });
   t.after(() => retention.stop());
   /** Snapshots created one clock tick apart, so "oldest" is unambiguous. */
   const put = async (name: string) => {

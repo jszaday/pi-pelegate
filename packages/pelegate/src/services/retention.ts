@@ -19,6 +19,14 @@ export class RetentionLifecycle implements Lifecycle {
   readonly #d: RetentionDeps;
   #guard: LifecycleGuard | undefined;
   #running = false;
+  /**
+   * The issues reported by the last completed sweep, keyed by their message (which names the
+   * mailbox and cause, so it is stable while the same mailbox stays broken). An issue alerts when
+   * it is not in this set; the set is replaced by each sweep's issues, so one that clears and
+   * recurs alerts again, and its size never exceeds what a sweep reports (each source of issues
+   * is capped at `mailbox.issueLimit`). A failed sweep leaves it untouched.
+   */
+  #reported = new Set<string>();
 
   constructor(deps: RetentionDeps) {
     this.#d = deps;
@@ -46,7 +54,10 @@ export class RetentionLifecycle implements Lifecycle {
         this.#d.recovery.collectGarbage(guard.signal),
       );
       if (guard.disposed) return;
-      for (const issue of report.issues) this.#d.notifier.alert(issue, "warning");
+      const current = new Set(report.issues);
+      for (const issue of current)
+        if (!this.#reported.has(issue)) this.#d.notifier.alert(issue, "warning");
+      this.#reported = current;
     } catch (error) {
       if (isAbortError(error) || guard.disposed) return;
       this.#d.logger.warn("retention sweep failed; it is retried at the next interval", {
