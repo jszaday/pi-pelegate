@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Changed
+
+- The `idle-watch` bench scenario checks that its setup population (every mailbox's request, state and processed marker, and each settled mailbox's result) is on disk before the measured window opens, and fails naming the mailbox and the action when it is not, so a missing setup write can no longer skew the numbers silently. (#215)
+
 ## [0.4.0] - 2026-12-16
 
 ### Added
