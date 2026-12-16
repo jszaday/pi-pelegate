@@ -21,6 +21,18 @@ On macOS, run `TMPDIR=/private/tmp npm run validate` to give the tests a short, 
 
 `npm ci` links the workspace packages into `node_modules`, so `pi-pelegate` imports `@jszaday/pelegate` from the checkout. `npm run validate` runs the format check, typecheck, lint, the architecture checks (`npm run check`: numeric literals, the layer table and package boundary, deferred-work tags, and lockstep versions and license files) and the tests of both packages, in an environment isolated from any real `hc` core. After changing the settings schema run `npm run docs:settings`; after changing the CLI command table run `npm run docs:cli`. Set every package's version together with `npm run version:sync -- <version>` (it also rewrites the exact `@jszaday/pelegate` pin in `pi-pelegate`); `npm run check` fails when they disagree. `@jszaday/pi-pelegate@0.1.0` is the older single-package layout and 0.3.0 is the first release of the two-package layout; after `version:sync` run `npm install` so the lockfile follows. Publish `@jszaday/pelegate` before `@jszaday/pi-pelegate` (#84). `npm run pack:smoke` packs both packages, installs the tarballs into an empty directory and runs the installed CLI. CI runs `npm run validate` on Node 22.19.0 and 24, plus the pack checks, for every pull request and push to `main`.
 
+### Publishing a release (maintainers)
+
+Publish the packed tarball of `@jszaday/pelegate`, never its directory: `npm publish` of a directory uploads the source `package.json`, whose `exports` name `src/**/*.ts` files the tarball does not ship, so the registry metadata would disagree with the package (#219). A `prepublishOnly` guard refuses the directory. Publish `@jszaday/pelegate` before `@jszaday/pi-pelegate` (#84), after `npm run validate` and `npm run pack:smoke` pass:
+
+```sh
+npm pack -w @jszaday/pelegate --pack-destination <dir>
+npm publish <dir>/jszaday-pelegate-<version>.tgz
+npm publish -w @jszaday/pi-pelegate
+```
+
+Do not pass `--ignore-scripts` to a directory publish: it skips the guard, and the registry would get the source manifest. `pi-pelegate` ships its TypeScript with no `exports`, so its directory publish is correct.
+
 ### Performance regression check
 
 `npm run bench -- --base TREE_A --head TREE_B` compares two checkouts of any commits (each a path to a repository root; `git worktree add --detach DIR SHA` makes one) and exits 0 when no regression is flagged, 1 when one is, and 2 on a usage error or a scenario that fails to run. Work counters decide. Each scenario runs once per tree in a fresh process and counts, per unit of work, every call to a function of `node:fs` and `node:fs/promises` under its own name (`readFileSync`, `openSync`, `promises.readFile`, `chmodSync`, ...), the watch callbacks and the store scans: `idle-watch` (an owner watching 285 mailboxes in 41 scopes while foreign children write state, per write), `peer-burst` (delivering a burst of peer messages with held receipts, per message) and `status-read` (reading a mailbox view with many processed records, per read). A short CPU timing of the peer burst, alternating base and head inside one process tree, only confirms: it flags a median ratio above 1.1 when the interquartile ranges of base and head CPU times also separate, and repeats until that is settled or a cap is hit. A tree is loaded as it is, so old commits work; a scenario whose modules a tree lacks reports n/a. `npm run bench -- --tree TREE` prints the counters of one tree. Add `--out FILE` for JSON, `--scenario NAME` for one scenario, `--no-timing` to skip timing, `--scenarios DIR` to use another scenario directory. `test/bench.test.ts` checks that every fs function is counted and that a crash exits 2.

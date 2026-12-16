@@ -54,6 +54,7 @@
     "access": "public"
   },
   "scripts": {
+    "prepublishOnly": "node ../../scripts/pack-rewrite.ts refuse-publish",
     "prepack": "node ../../scripts/pack-rewrite.ts prepack",
     "postpack": "node ../../scripts/pack-rewrite.ts postpack"
   },

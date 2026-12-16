@@ -11,6 +11,7 @@ All notable changes to this project are documented in this file. The format foll
 ### Fixed
 
 - Test runs no longer leave directories in the system temp dir (#225): the service test harness removes the `pelegate-service-*` directory of a world whose test did not clean it up when the process exits (a hundred a day had accumulated), and the opt-in smoke run removes its oldest kept failed-run directories beyond the newest five (`SMOKE.keepFailedRuns`, never one younger than 15 minutes), logging the kept path on failure and on a signal.
+- The registry manifest of `@jszaday/pelegate` now lists `exports` at `dist/`, like the tarball, instead of at `src/**/*.ts` files the tarball does not ship (#219), for CDNs and other tools that read registry metadata. Publish the packed tarball (`npm pack -w @jszaday/pelegate --pack-destination <dir>`, then `npm publish <dir>/jszaday-pelegate-<version>.tgz`): `npm publish` of the package directory uploads the source manifest, so a `prepublishOnly` guard now refuses it and prints that command. `npm run pack:smoke` publishes the tarball to its loopback registry and checks both.
 
 ## [0.4.0] - 2026-12-16
 
