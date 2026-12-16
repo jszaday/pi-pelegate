@@ -118,7 +118,11 @@ export default {
         });
         await setupStore.markProcessed(mailbox, "owner", resultId);
       }
-      return { mailbox, runId, requestId, scopeId, owner, label, state };
+      // What this mailbox must hold on disk once the population is built (checked before the window).
+      const processed = working
+        ? { side: "child", id: requestId }
+        : { side: "owner", id: uuid(300000 + counter) };
+      return { mailbox, runId, requestId, scopeId, owner, label, state, working, processed };
     };
     const own = [
       await make(OWNER, OWNER, "own-done-1", false),
@@ -134,6 +138,27 @@ export default {
         foreign.push(await make(scopeId, `${scopeId}-owner`, `w${j}`, j === 0));
     }
     const writers = foreign.filter((f) => f.label === "w0").slice(0, writerCount);
+
+    // A missing setup write would leave the population incomplete (or land inside the measured window)
+    // and skew it silently, so check the
+    // whole population is on disk first: the request, the state and the processed marker of every
+    // mailbox, and the result of every settled one. A missing write fails here; a dropped
+    // await on an uncontended write does not, because those finish synchronously.
+    for (const m of [...own, ...foreign]) {
+      const where = `${m.scopeId}/${m.label}`;
+      const problems = [
+        setupStore.read(m.mailbox, "request", m.requestId) ? "" : "request record",
+        setupStore.readState(m.mailbox) ? "" : "state",
+        setupStore.isProcessed(m.mailbox, m.processed.side, m.processed.id)
+          ? ""
+          : "processed marker",
+        m.working || setupStore.read(m.mailbox, "result", m.processed.id) ? "" : "result record",
+      ].filter(Boolean);
+      if (problems.length > 0)
+        throw new Error(
+          `idle-watch: setup is not on disk before the measured window (${where} lacks its ${problems.join(", ")}); a setup write is missing, so the window would measure an incomplete population or its late writes. Action: make sure every store write in make() is awaited and completes.`,
+        );
+    }
 
     // The owner session, wired like the owner root (default settings but the poll).
     let ids = 0;
