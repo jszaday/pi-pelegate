@@ -35,8 +35,25 @@ jobs:
       # Format check, typecheck, lint (warnings denied), architecture/literal/TODO/workspace checks and
       # unit tests, over both packages. The opt-in smoke test (PELEGATE_SMOKE=1, needs the `pi` and `hc`
       # binaries) is deliberately not run here.
+      # The spec reporter keeps the log as it was; the second reporter (scripts/ci-test-durations.ts) writes
+      # the slowest test files to a file, shown below. It asserts nothing: a timing assertion would flake.
       - run: npm run validate
         timeout-minutes: 10
+        env:
+          NODE_OPTIONS: >-
+            --test-reporter=spec --test-reporter-destination=stdout
+            --test-reporter=${{ github.workspace }}/scripts/ci-test-durations.ts
+            --test-reporter-destination=${{ runner.temp }}/test-durations.md
+      # Print the slowest test files, slowest first, in the log and the job summary, so a slowdown shows
+      # before a file reaches the `--test-timeout` bound. Compare with the base branch's latest run.
+      - name: Slowest test files
+        if: ${{ !cancelled() }}
+        run: |
+          if [ -f "$RUNNER_TEMP/test-durations.md" ]; then
+            { echo "#### Node ${{ matrix.node-version }}"; cat "$RUNNER_TEMP/test-durations.md"; } | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No duration table: the test step did not reach the reporter."
+          fi
 
   # What a user installs: pack both workspace packages, install the tarballs into an empty directory
   # and run the CLI from the installed copy. The packed `pelegate` points at compiled `dist/`.
