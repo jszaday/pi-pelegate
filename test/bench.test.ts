@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { readKind } from "../scripts/bench/read-kinds.ts";
 import { compare } from "../scripts/bench/verdict.ts";
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -195,5 +196,39 @@ test("every bench scenario runs to completion on this tree (smoke sizes)", async
     assert.equal(out.ok, true, `${name} failed:\n${out.error}`);
     assert.equal(out.result.skipped, undefined, `${name} skipped: ${out.result.skipped}`);
     assert.ok(out.result.units > 0, `${name} measured no units`);
+  }
+});
+
+test("readKind sorts mailbox files by what the store reads them as", () => {
+  const box = "/data/mailboxes/scope/agent";
+  assert.equal(readKind(`${box}/state.json`), "state");
+  assert.equal(readKind(`${box}/processed-owner.json`), "processed");
+  assert.equal(readKind(`${box}/bootstrap.json`), "other");
+  assert.equal(readKind(`${box}/steer/0001-abc.json`), "record");
+  assert.equal(readKind("/proc/sys/kernel/random/boot_id"), "other");
+  assert.equal(readKind(`${box}/steer/0001-abc.tmp`), "other");
+});
+
+// The status-cost scenarios exist to count which files the tracker reads; a scenario that counted
+// nothing would pass the smoke test above and compare nothing.
+test("the status-cost scenarios count the state, record and processed reads they exist to compare", async () => {
+  const expected: Record<string, string[]> = {
+    "status-scan-idle": ["read.state"],
+    "status-reload-burst": ["read.state", "read.record", "read.processed"],
+    "status-reload-records": ["read.state", "read.record", "read.processed"],
+  };
+  for (const [name, counters] of Object.entries(expected)) {
+    const { stdout } = await promisify(execFile)(
+      process.execPath,
+      [childScript, "--scenario", name, "--tree", repo, "--smoke"],
+      { encoding: "utf8", timeout: 60_000, maxBuffer: 16 * 1024 * 1024 },
+    );
+    const line = stdout.split("\n").find((l) => l.startsWith("BENCH_RESULT "));
+    assert.ok(line, `${name}: no BENCH_RESULT line\n${stdout}`);
+    const out = JSON.parse(line.slice("BENCH_RESULT ".length));
+    assert.equal(out.ok, true, `${name} failed:\n${out.error}`);
+    for (const counter of counters)
+      assert.ok(out.result.counters[counter] > 0, `${name}: ${counter} is zero\n${line}`);
+    assert.ok(out.result.wallMs > 0, `${name}: no wall time reported`);
   }
 });
