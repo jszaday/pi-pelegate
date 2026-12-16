@@ -26,6 +26,8 @@ import { Type } from "typebox";
 import type { AnyKindDef } from "../kinds/contract.ts";
 import { KINDS } from "../kinds/registry.ts";
 import { createNodeClock } from "../adapters/node-clock.ts";
+import type { Clock } from "../ports/runtime.ts";
+import type { FakeClock } from "../../test/support/fake-clock.ts";
 import {
   agentState,
   bootstrap,
@@ -1222,6 +1224,40 @@ test("watch falls back to polling every mailbox.watchFallbackPollMs and reports 
   assert.equal(calls, seen, "stopped watchers stay quiet");
 });
 
+/**
+ * A clock for tests of real fs events: polls (positive delays) run on `fake` and so fire only when
+ * the test advances it, while the watcher's zero-delay debounce of an fs event runs for real.
+ * `nextDebounce` resolves once a debounce has run, and rejects if none does within five seconds.
+ */
+function pollOnFakeClock(fake: FakeClock) {
+  const waiting: (() => void)[] = [];
+  const clock: Clock = {
+    now: () => fake.now(),
+    setTimeout(fn, delayMs) {
+      if (delayMs > 0) return fake.setTimeout(fn, delayMs);
+      const handle = setTimeout(() => {
+        fn();
+        for (const wake of waiting.splice(0)) wake();
+      }, 0);
+      return { cancel: () => clearTimeout(handle) };
+    },
+    setInterval: (fn, intervalMs) => fake.setInterval(fn, intervalMs),
+    sleep: (delayMs, signal) => fake.sleep(delayMs, signal),
+  };
+  const nextDebounce = () =>
+    new Promise<void>((resolve, reject) => {
+      const guard = setTimeout(
+        () => reject(new Error("no fs event reached the watcher within 5 s")),
+        5000,
+      );
+      waiting.push(() => {
+        clearTimeout(guard);
+        resolve();
+      });
+    });
+  return { clock, nextDebounce };
+}
+
 test("watch sees a change through fs.watch before any poll (real clock, poll set to its maximum)", async () => {
   const slow = settingsWith({ mailbox: { watchFallbackPollMs: 60000 } });
   const store = new FileMailboxStore({
@@ -1236,13 +1272,19 @@ test("watch sees a change through fs.watch before any poll (real clock, poll set
   let notify!: () => void;
   const changed = new Promise<void>((resolve) => (notify = resolve));
   const stop = store.watch(box(), notify);
+  // The guard is cleared once the race is over: left pending, it would keep the test process alive
+  // for its full five seconds after the last test finished.
+  let guard: ReturnType<typeof setTimeout> | undefined;
   try {
     store.append(box(), "request", request(1));
     await Promise.race([
       changed,
-      new Promise((_, reject) => setTimeout(() => reject(new Error("fs.watch never fired")), 5000)),
+      new Promise((_, reject) => {
+        guard = setTimeout(() => reject(new Error("fs.watch never fired")), 5000);
+      }),
     ]);
   } finally {
+    clearTimeout(guard);
     stop();
   }
 });
@@ -1366,25 +1408,28 @@ test("watchAll(scope) reports its own mailboxes' state, not another scope's", ()
 });
 
 test("watchAll does not call back when a wake-up changed nothing in scope", async () => {
+  const { clock, nextDebounce } = pollOnFakeClock(ws.clock);
   const store = new FileMailboxStore({
     mailboxRoot: ws.mailboxRoot,
     peersRoot: ws.peersRoot,
     locksDir: ws.locksDir,
     kinds: KINDS,
     settings: () => ws.settings,
-    clock: createNodeClock(),
+    clock,
   });
   const mine = scopedBox("scope-a", "one");
   let calls = 0;
   const stop = store.watchAll(() => calls++, { scopeId: "scope-a" });
   try {
     // The directory event is real, the signature is unchanged: no callback.
+    const woken = nextDebounce();
     chmodSync(mine, 0o700);
     utimesSync(mine, new Date(), new Date());
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await woken;
     assert.equal(calls, 0, "an event with no change in scope is not reported");
+    const written = nextDebounce();
     store.writeState(mine, agentState({ scopeId: "scope-a", label: "one", cwd: "/z" }));
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await written;
     assert.equal(calls, 1, "a real change is, through the mailbox's own watch");
   } finally {
     stop();
@@ -1592,27 +1637,29 @@ test("watchAll sees a state written into a mailbox claimed by another process, l
   const settings = settingsWith({
     mailbox: { watchFallbackPollMs: 50, watchFallbackPollMaxMs: 60000 },
   });
+  // The poll runs on the fake clock, so it fires only when advanced: a callback after the state
+  // write can come only from fs.watch, however long the poll has backed off.
+  const { clock, nextDebounce } = pollOnFakeClock(ws.clock);
   const options = {
     mailboxRoot: ws.mailboxRoot,
     peersRoot: ws.peersRoot,
     locksDir: ws.locksDir,
     kinds: KINDS,
     settings: () => settings,
-    clock: createNodeClock(),
+    clock,
   };
   const watcher = new FileMailboxStore(options);
   const writer = new FileMailboxStore(options);
   mkdirSync(ws.mailboxRoot, { recursive: true });
-  const started = Date.now();
-  const seen: number[] = [];
-  const stop = watcher.watchAll(() => seen.push(Date.now() - started), { scopeId: "scope-a" });
+  let seen = 0;
+  const stop = watcher.watchAll(() => seen++, { scopeId: "scope-a" });
   // Raw watches, only to log which event drove the callback.
   const events: string[] = [];
   const mailbox = writer.locate("scope-a", "late");
   const spy = (dir: string, name: string) => {
     try {
       return fs.watch(dir, { persistent: false }, (type, file) =>
-        events.push(`+${Date.now() - started}ms ${name} ${type} ${file}`),
+        events.push(`${name} ${type} ${file}`),
       );
     } catch {
       return undefined;
@@ -1621,26 +1668,24 @@ test("watchAll sees a state written into a mailbox claimed by another process, l
   const rootSpy = spy(ws.mailboxRoot, "root");
   let mailboxSpy: ReturnType<typeof spy>;
   try {
-    // Let the poll back off: ticks at 50, 150, 350, 750 ms leave the next one at about 1550 ms.
-    await new Promise((resolve) => setTimeout(resolve, 900));
-    assert.deepEqual(seen, [], "nothing changed yet");
-    const claimedAt = Date.now() - started;
+    // Let the poll back off: ticks at 50, 150, 350 and 750 ms leave the next one at about 1550 ms.
+    ws.clock.advance(900);
+    assert.equal(seen, 0, "nothing changed yet");
+    const claimed = nextDebounce();
     const release = writer.claim(mailbox);
     mailboxSpy = spy(mailbox, "mailbox");
+    await claimed;
     // A claim is held while the child starts, long enough for the poll to back off again.
-    await new Promise((resolve) => setTimeout(resolve, 1000));
+    ws.clock.advance(1000);
     release();
-    const wroteAt = Date.now() - started;
+    const seenBeforeWrite = seen;
+    const reported = nextDebounce();
     writer.writeState(mailbox, agentState({ scopeId: "scope-a", label: "late" }));
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    t.diagnostic(
-      `claimed at ${claimedAt} ms, state written at ${wroteAt} ms, callbacks at ${seen.join(", ")} ms; events: ${events.join("; ")}`,
-    );
-    const afterWrite = seen.filter((at) => at >= wroteAt);
-    assert.ok(afterWrite.length > 0, "the state write was reported");
+    await reported;
+    t.diagnostic(`events: ${events.join("; ")}`);
     assert.ok(
-      afterWrite[0]! < wroteAt + 250,
-      "reported well before the backed-off poll at 1550 ms",
+      seen > seenBeforeWrite,
+      "the state write was reported by fs.watch, with no poll tick",
     );
   } finally {
     rootSpy?.close();
