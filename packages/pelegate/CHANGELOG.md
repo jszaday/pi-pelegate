@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Added
+
+- `npm run check` fails when a backtick-quoted path in the Markdown does not exist in the tree. (#131)
+
 ### Fixed
 
 - `npm run version:sync` copies the root changelog into both packages. (#124)
