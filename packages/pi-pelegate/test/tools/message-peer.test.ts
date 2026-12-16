@@ -17,7 +17,7 @@ test("message_peer: schema has peer and message, and round-trips", () => {
   assertJsonRoundTrip(t.schema);
   assert.equal(t.tool.name, "message_peer");
   assert.deepEqual(t.tool.promptGuidelines, [PEER_GUIDANCE]);
-  assert.match(t.tool.description, /not routine broadcasts or gratuitous acknowledgments/);
+  assert.match(PEER_GUIDANCE, /not broadcasts, progress updates or acknowledgments/);
 });
 
 test("message_peer: hidden when peers.enabled is false; negative control, shown when true", () => {

@@ -9,28 +9,24 @@ import { formatTaskIds } from "../presentation/background-tasks.ts";
 import { usageClause } from "../presentation/usage.ts";
 
 const DELEGATION_GUIDANCE =
-  "Delegate bounded execution work when an agent can reasonably own it and delegation is useful. " +
-  "Keep work local when it is trivial, inseparable from work you must own, " +
-  "otherwise unsuitable for an agent, or delegation would add more coordination than value.";
+  "Delegate bounded execution work an agent can reasonably own. " +
+  "Keep work local when it is trivial, inseparable from work you must own, or would add more coordination than value.";
 
 const EXECUTION_OWNERSHIP_GUIDANCE =
-  "Each unresolved unit of work has one executor. Using delegate_agent transfers that assignment's execution ownership to the agent until it resolves. After delegation succeeds, stop executing, inspecting, or analyzing that delegated scope locally; do not assign overlapping work. Continue only concrete, necessary work clearly outside the delegated scope that you still own.";
+  "Each unresolved unit of work has one executor. delegate_agent transfers execution ownership of that assignment to the agent until it resolves: do not execute, inspect or analyze the delegated scope locally, and do not assign overlapping work. Continue only concrete work clearly outside it that you still own.";
 
 const HANDOFF_GUIDANCE =
-  "When delegating a bounded task, prefer resume_agent if a known exact historical agent session carries substantial context relevant to that task and remains eligible; otherwise use delegate_agent to start fresh from a definition. " +
-  "When a result ref is shown, prefer it to the exact session UUID or path. " +
-  "Retired sessions cannot be continued while context retirement is enabled. " +
-  "If further work is needed, delegate a fresh agent with the prior handoff and relevant files. " +
+  "To continue a bounded task with context from a known earlier agent session that remains eligible, prefer resume_agent; otherwise use delegate_agent. Prefer a shown result ref to a session UUID or path. " +
+  "Retired sessions cannot be continued while context retirement is enabled; delegate a fresh agent with the prior handoff and relevant files instead. " +
   "Do not attach or mention agent instruction files such as AGENTS.md, CLAUDE.md, GEMINI.md, or equivalents merely because they exist. Rely on normal instruction discovery by the runtime when it supplies those instructions. Attach such a file only when the task itself requires inspecting, modifying, comparing, or transmitting it, the user explicitly requests it, or required instructions would not otherwise reach the target. " +
-  "Skills are separate; attach SKILL.md only when the task needs it and the selected definition does not already provide that skill.";
+  "Attach SKILL.md only when the task needs it and the selected definition does not already provide that skill.";
 
 const UNRESOLVED_GUIDANCE =
-  "Use list_agents when fresh agent state is materially needed for a control or recovery decision; do not use it for progress polling. " +
-  "Follow current available_tools and revalidation: steer_agent queues a cooperative correction for pi to deliver after the current assistant turn and its tool calls reach a steering boundary; it does not preempt the current operation. interrupt_agent requests cancellation and replacement; acknowledgement is not proof of settlement or continuation. " +
-  "Use reply_agent only to answer that agent's exact pending await_owner question. stop_agent abandons an eligible agent and its unfinished assignment. inspect_agent provides bounded live terminal evidence; read_agent_transcript provides bounded persisted conversation and tool evidence. " +
-  "When further progress depends only on unresolved agent work, handle required control and continue necessary work you still own, then end the turn without concluding; pelegate delivers results and questions automatically. " +
-  "Do not poll or actively wait solely for those agent results. " +
-  "A lost agent remains unresolved; its terminal disappearing is not completion. Do not control, close, replace, or infer completion of an agent whose state is unknown. Do not take over an agent's unresolved assignment.";
+  "Use list_agents only when fresh agent state is needed for a control or recovery decision; do not poll with it. " +
+  "steer_agent queues a correction the agent receives at its next steering boundary; it does not preempt the current operation. interrupt_agent requests cancellation and replacement; acknowledgement is not proof of settlement or continuation. " +
+  "reply_agent answers only that agent's exact pending await_owner question. stop_agent abandons an eligible agent and its unfinished assignment. inspect_agent gives bounded live terminal evidence; read_agent_transcript gives bounded persisted conversation and tool evidence. " +
+  "When progress depends only on unresolved agent work, handle required control and any work you still own, then end the turn without concluding: pelegate delivers results and questions automatically, so do not poll or wait for them. " +
+  "A lost agent remains unresolved; its terminal disappearing is not completion. Do not control, close, replace, or infer completion of an agent whose state is unknown, and do not take over an unresolved assignment.";
 
 const listParameters = Type.Object(
   {
@@ -48,7 +44,7 @@ export const listAgents: ToolDef<typeof listParameters> = {
   name: "list_agents",
   label: "list agents",
   description:
-    "List the agents you own with their current state, and the agent definitions you may delegate to. Finished agents (their result already delivered to you) are hidden unless include_finished is true; their terminals close automatically, and resume_agent continues one. When agent model overrides are enabled, the listing also shows the models you may pass. Do not use this for progress polling; results arrive as messages.",
+    "List the agents you own with their current state, and the agent definitions you may delegate to. Finished agents (their result already delivered to you) are hidden unless include_finished is true; their terminals close automatically, and resume_agent continues one. When agent model overrides are enabled, the listing also shows the models you may pass.",
   promptSnippet: "Delegate and coordinate work with owned asynchronous agents",
   promptGuidelines: [
     DELEGATION_GUIDANCE,

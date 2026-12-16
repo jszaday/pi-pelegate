@@ -13,30 +13,19 @@ export const NOT_USER_APPROVAL_NOTICE =
 
 // Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: renamed, "completed-Agent" wording replaced by "completed agent".
 export const FILE_HANDOFF_GUIDANCE =
-  "Pass user-supplied or already-available artifacts relevant to the " +
-  "recipient's assignment, decisions, integration, validation, or onward " +
-  "handoff through `files`, unless the recipient already inherits the same " +
-  "evidence version as required evidence. Forward changed versions " +
-  "explicitly. For dependent work, include relevant completed-agent result " +
-  "refs in the recipient's `files` even when `task` or `message` " +
-  "summarizes their findings. Do not assume the recipient " +
-  "inherits the sender's conversation or arbitrary attachments. Preserve " +
-  "exact supplied result refs when forwarding them and omit unrelated " +
-  "evidence. `files` carries evidence, not runtime capability.";
+  "Pass artifacts the recipient needs for its assignment through `files`, unless it already " +
+  "inherits that exact version as required evidence; forward changed versions. For dependent " +
+  "work, include the relevant completed agents' result refs even when you summarize their " +
+  "findings. The recipient does not inherit your conversation. Copy result refs exactly and omit " +
+  "unrelated evidence. `files` carries evidence, not runtime capability.";
 
 /** Shared `files` parameter: optional list of file paths or exact result refs. */
 export const filesParameter = () =>
   Type.Optional(
-    Type.Array(
-      Type.String({
-        minLength: 1,
-        description: "Readable regular local file path or exact result ref (result:<label>#<n>).",
-      }),
-      {
-        description:
-          "File or result evidence transferred to the recipient. Copy result refs exactly. Files do not grant runtime capabilities.",
-      },
-    ),
+    Type.Array(Type.String({ minLength: 1 }), {
+      description:
+        "Evidence for the recipient: readable local file paths or exact result refs (result:<label>#<n>).",
+    }),
   );
 
 /** Error text: cause, then action, then the code. Every service failure goes through here. */

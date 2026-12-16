@@ -8,6 +8,9 @@ All notable changes to this project are documented in this file. The format foll
 
 - `npm run check` fails when a backtick-quoted path in the Markdown does not exist in the tree. (#131)
 - `npm run check` fails when the README, the design doc or the Unreleased changelog says pi X.Y.Z is tested but the lockfile pins another version. (#132)
+### Changed
+
+- The static tool text the model reads on every request is smaller (#103): the tool descriptions, the four `list_agents` guidelines and the file-handoff guidance are shorter, the `files` parameter has one array-level description instead of one per item as well, "do not poll" is stated once in `delegate_agent` and once in the `list_agents` guidance, and the guidance no longer says "for pi to deliver". The instruction-file paragraph of the handoff guidance is kept. No tool or parameter changed.
 
 ### Fixed
 

@@ -30,7 +30,7 @@ export const resumeAgent: ToolDef<typeof resumeParameters> = {
   name: "resume_agent",
   label: "resume agent",
   description:
-    "Start one bounded assignment from an eligible historical agent session selected by a directly owned result ref, exact path, or UUID. Retired sessions cannot be continued while context retirement is enabled. The agent runs asynchronously: its result arrives as a message, so do not poll.",
+    "Start one bounded assignment from an eligible historical agent session, selected by a directly owned result ref, exact path, or UUID. Retired sessions cannot be continued while context retirement is enabled.",
   promptGuidelines: [FILE_HANDOFF_GUIDANCE],
   parameters: resumeParameters,
   async execute(params, ctx, signal) {

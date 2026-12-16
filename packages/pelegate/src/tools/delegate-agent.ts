@@ -80,12 +80,9 @@ export const delegateAgent: ToolDef<DelegateSchema> = {
   name: "delegate_agent",
   label: "delegate agent",
   description:
-    "Start one fresh bounded assignment in its own terminal. Choose the most focused eligible agent definition capable of completing the full task using its effective tools. The agent roster describes potential child capabilities, not your own callable tools. Parent and child tool permissions are independent; delegation does not grant either session the other's tools. Each definition runs on a harness, shown in list_agents: pi by default, or Claude Code when its frontmatter says `harness: claude`; a definition that uses a Claude model through pi is still a pi definition. Prefer the most focused definition; use a general-purpose definition when broader capabilities are needed or no focused definition fits. The agent runs asynchronously: its result arrives as a message, so do not poll. Once you have its result its terminal closes by itself; follow up on a finished agent with resume_agent.",
+    "Start one fresh bounded assignment in its own terminal. Choose the most focused eligible definition that can complete the full task with its effective tools; the roster lists the child's capabilities, not your own tools, and delegation grants neither session the other's tools. Each definition runs on a harness shown in list_agents: pi by default, or Claude Code when its frontmatter says `harness: claude`. Use a general-purpose definition only when no focused one fits. The result arrives as a message, so do not poll. Its terminal closes once you have the result; follow up with resume_agent.",
   promptSnippet: "Delegate work to owned asynchronous agents",
-  promptGuidelines: [
-    "In `delegate_agent`, the `task` should state the purpose and the expected output.",
-    FILE_HANDOFF_GUIDANCE,
-  ],
+  promptGuidelines: [FILE_HANDOFF_GUIDANCE],
   parameters: delegateParameters,
   async execute(params, ctx, signal) {
     if (params.task.trim() === "")
