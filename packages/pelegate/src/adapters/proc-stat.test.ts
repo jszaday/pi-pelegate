@@ -4,7 +4,7 @@ import { parseStartTicks } from "./proc-stat.ts";
 
 // Fields after comm: state ppid pgrp session tty_nr tpgid flags minflt cminflt majflt cmajflt utime
 // stime cutime cstime priority nice num_threads itrealvalue, then starttime (index 19).
-export function statLine(pid: number, comm: string, startTicks: string): string {
+function statLine(pid: number, comm: string, startTicks: string): string {
   const rest = ["S", ...Array.from({ length: 18 }, () => "0"), startTicks, "1", "2"];
   return `${pid} (${comm}) ${rest.join(" ")}\n`;
 }

@@ -6,6 +6,7 @@ const STAT_AFTER_COMM_SKIP = 2; // pelegate-protocol: length of ") " closing the
 const STAT_START_TICKS_INDEX = 19; // pelegate-protocol: starttime offset after comm in /proc/<pid>/stat (proc(5))
 const STAT_MIN_FIELDS = 20; // pelegate-protocol: fields needed to reach starttime in /proc/<pid>/stat
 
+// TODO(#167): share with readLinuxBirth in store/lock.ts
 /** The start ticks of `pid` from raw `/proc/<pid>/stat` text; throws on anything malformed. */
 export function parseStartTicks(stat: string, pid: number): string {
   const end = stat.lastIndexOf(") ");
