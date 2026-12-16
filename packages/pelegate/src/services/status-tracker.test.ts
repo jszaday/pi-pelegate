@@ -248,6 +248,30 @@ test("status (R5): finished with an active request and no result appends one syn
   assert.equal(tracker.snapshot().agents[0]?.state, "lost");
 });
 
+test("status (#141): noteMailboxChange settles a row on a processed mark that no watch reported", async (t) => {
+  const { w, tracker } = setup(t);
+  const a = await launchAgent(w);
+  // The store's watch never reports anything: only the direct call and the periodic scan can.
+  t.mock.method(w.store, "watchAll", () => () => {});
+  await started(tracker);
+  w.hc.exit(a.term!.address, { exit_code: 3 });
+  await settle();
+  const [result] = kinds(w, a.mailbox);
+  assert.equal(tracker.snapshot().agents[0]?.state, "settling");
+  w.store.markProcessed(a.mailbox, "owner", result!.id);
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  assert.equal(
+    tracker.snapshot().agents[0]?.state,
+    "settling",
+    "negative control: with no notification the view stays behind",
+  );
+  tracker.noteMailboxChange();
+  tracker.noteMailboxChange();
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  assert.deepEqual(tracker.snapshot().agents, [], "the mark settled the row");
+  assert.equal(tracker.snapshot().hiddenFinished, 1);
+});
+
 test("status (R5): duplicate finished events and a restarted tracker append the result once", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);

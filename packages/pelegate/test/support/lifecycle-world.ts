@@ -472,6 +472,7 @@ export class LifecycleWorld {
         evidence: w.evidence,
         hc: w.hc,
         notifier: coalescer,
+        onMarked: () => status.noteMailboxChange(),
       }),
       status,
       recovery: new RecoveryService({

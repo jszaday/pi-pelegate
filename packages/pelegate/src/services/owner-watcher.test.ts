@@ -518,6 +518,57 @@ test("a failing processed mark is retried without delivering the notice again", 
   assert.equal(w.notifier.delivered.length, 1, "no duplicate");
 });
 
+test("a saved processed mark calls onMarked once per flush; a failed save does not (#141)", async (t) => {
+  const w = world(t);
+  const agent = addAgent(w, "worker");
+  const stored = writeResult(w, agent);
+  const real = w.store.markProcessed.bind(w.store);
+  let failures = 1;
+  w.store.markProcessed = (mailbox, side, id) => {
+    if (failures-- > 0) throw new Error("disk full");
+    real(mailbox, side, id);
+  };
+  let marked = 0;
+  const watcher = new OwnerWatcher({
+    ...w.deps,
+    store: w.store,
+    notifier: w.notifier,
+    kinds: KINDS,
+    onMarked: () => {
+      marked += 1;
+      assert.equal(processed(w, agent.mailbox, stored), true, "called after the mark is durable");
+    },
+  });
+  await watcher.start();
+  t.after(() => watcher.stop());
+  assert.equal(marked, 0, "negative control: the failed save is not announced");
+  w.clock.advance(w.settings.mailbox.deliveryRetryMs);
+  assert.equal(marked, 1, "the retried save is announced");
+  pollWatchers(w);
+  assert.equal(marked, 1, "a pass that marks nothing announces nothing");
+});
+
+test("a throwing onMarked does not break marking or later records (#141)", async (t) => {
+  const w = world(t);
+  const agent = addAgent(w, "worker");
+  const first = writeResult(w, agent, { requestId: w.ids.uuid() });
+  const watcher = new OwnerWatcher({
+    ...w.deps,
+    store: w.store,
+    notifier: w.notifier,
+    kinds: KINDS,
+    onMarked: () => {
+      throw new Error("tracker gone");
+    },
+  });
+  await watcher.start();
+  t.after(() => watcher.stop());
+  assert.equal(processed(w, agent.mailbox, first), true);
+  assert.ok(
+    w.logger.at("warn").some((l) => /status refresh after a processed mark/.test(l.message)),
+  );
+});
+
 test("FM-58: many children writing at once are each delivered exactly once, in order per mailbox", async (t) => {
   const w = world(t);
   const agents = Array.from({ length: 16 }, (_, i) => addAgent(w, `child-${i}`));

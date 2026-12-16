@@ -66,6 +66,8 @@ export interface MessagingDeps extends CommonDeps {
   kinds?: readonly AnyKindDef[];
   /** Cross-process delivery lock for the watcher (see OwnerWatcherDeps); the owner root passes it. */
   claimDelivery?: OwnerWatcherDeps["claimDelivery"];
+  /** Called after the owner watcher saved a processed mark; the owner root passes the status refresh. */
+  onMarked?: OwnerWatcherDeps["onMarked"];
 }
 
 type OwnerToChildKind = "steer" | "interrupt" | "reply";
