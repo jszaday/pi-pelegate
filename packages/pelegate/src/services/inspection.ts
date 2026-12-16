@@ -300,14 +300,24 @@ export class AgentInspectionService implements InspectionService {
           "Use the evidence id from an attachment you received, or `result:<label>#<n>`.",
           { ref },
         );
-      // TODO(#52): a snapshot removed by evidence.totalMaxBytes gets this generic message, not the cap as cause.
-      if ((await evidence.get(ref)) === undefined)
+      if ((await evidence.get(ref)) === undefined) {
+        // A snapshot an owned record names but the store no longer holds was collected: by the
+        // retention sweep, or trimmed to fit the evidence.totalMaxBytes cap. Say so rather than
+        // "never existed". (A `result:` ref is not a snapshot.)
+        if (!parseResultRef(ref))
+          return fail(
+            "not_found",
+            `Evidence ${JSON.stringify(ref)} is named by an attachment but its snapshot is gone: cleanup removed it, most likely to keep the total under the evidence.totalMaxBytes cap (or because it outlived mailbox.retentionMs).`,
+            "Ask the sender to attach the file again; to keep more snapshots, raise evidence.totalMaxBytes.",
+            { ref },
+          );
         return fail(
           "not_found",
           `No evidence matches ${JSON.stringify(ref)}; it may have been collected or never existed.`,
           "Ask the sender to attach it again, or check the reference spelling (`result:<label>#<n>` or an evidence id).",
           { ref },
         );
+      }
       return ok(await evidence.readPage(ref, page, signal));
     } catch (error) {
       if (isAbortError(error) || signal?.aborted) return aborted("read_evidence");
