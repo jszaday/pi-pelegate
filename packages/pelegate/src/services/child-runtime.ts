@@ -695,9 +695,12 @@ export class ChildRuntime implements ChildRuntimeService {
     return traced(this.#deps, "child-runtime", "stop", async () => {
       this.#ready = false;
       // A settle already observed (pi reported it, the result is not yet written) finishes before
-      // the guard goes, so a /reload right after a turn ends does not lose it (#32). pi refuses a
-      // reload while a run streams, so no settle can arrive after this instance stops listening.
-      // Only one write attempt is waited for: a failed one keeps resultError for the next start.
+      // the guard goes, so a /reload right after a turn ends does not lose it (#32). In pi 1.10,
+      // AgentSession.reload throws while isStreaming, and AgentSession._emitAgentSettled clears the
+      // run flag just before it emits agent_settled, so a reload cannot start between a run's end
+      // and its settle reaching this instance. Only one write attempt is waited for: a failed one
+      // keeps resultError for the next start.
+      // TODO(#168): the wait has no bound, so a write that never returns blocks stop().
       await this.#drainSettles();
       this.#guard.dispose();
       this.#retryTimer = undefined;
