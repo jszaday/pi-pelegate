@@ -83,6 +83,13 @@ export const mailboxSection = section({
     description:
       "Longest time the watch poll reuses its list of the mailbox root while the root's modification time and inode are unchanged and older than the timestamp granularity. A directory entry added or removed without a visible timestamp change (a file system or an attribute cache that hides it, such as NFS) is seen at the latest after this long plus one poll interval. 0 lists the root on every poll.",
   }),
+  stateCacheMaxMs: ms({
+    default: 60000,
+    minimum: 0,
+    maximum: 3600000,
+    description:
+      "Longest time a read that asks for the cache (the owner status scan and the child presentation pulse) reuses a parsed state.json whose modification time, change time, size and inode are unchanged and old enough to be trusted. Bounds how late a write another host makes without a visible timestamp change (NFS) shows there; every other read is fresh. 0 reads every time.",
+  }),
   scopeIndexLimitBytes: bytes({
     default: 4194304,
     minimum: 65536,

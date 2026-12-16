@@ -637,7 +637,13 @@ export class StatusTrackerService implements StatusTracker {
     const { store, identity, logger } = this.#d;
     let scope;
     try {
-      scope = store.scan(identity.scopeId).entries;
+      // Cached (#212). Downstream, the cached state feeds the display, the dead-agent skip filter in
+      // #reconcile (settleDeadAgent re-reads fresh and checks run, core and lifecycle), and the
+      // health and blocked notices (a stale view can only delay or add a notice). The spend
+      // ceiling in #attendSpend re-reads the file before it interrupts. On NFS a state another host
+      // wrote can be up to mailbox.stateCacheMaxMs late; the watch signature that triggers a
+      // reload is stat based too, so it has the same window.
+      scope = store.scan(identity.scopeId, { cached: true }).entries;
     } catch (error) {
       this.#stale = true;
       // Once when it starts failing (and again if the cause changes), not on every reload.
@@ -1443,12 +1449,17 @@ export class StatusTrackerService implements StatusTracker {
         limit: delegation.maxAssignmentWallClockMs,
       },
     ];
+    let confirmed: boolean | undefined;
     for (const { ceiling, actual, limit } of checks) {
       if (limit === 0 || actual < limit) continue;
       const key = `${state.runId}:spend-${ceiling}`;
       const episode = `spend:${ceiling}:${requestId}`;
       const reminder = this.#reminders.get(key);
       if (!attentionDue(reminder, episode, now)) continue;
+      // The view is cached (#212): before acting on it, confirm with the file that this run still
+      // has this request active. A different state skips quietly; the next scan re-evaluates.
+      confirmed ??= this.#stillActive(view, requestId);
+      if (!confirmed) return;
       const intervalMs = nextAttentionInterval(reminder, episode, this.#d.settings.health);
       const interruptKey = `${requestId}:${ceiling}`;
       let interrupted = this.#interrupted.has(interruptKey);
@@ -1479,6 +1490,24 @@ export class StatusTrackerService implements StatusTracker {
         }),
       );
       if (sent) this.#reminders.set(key, recordAttention(now, episode, intervalMs, reminder));
+    }
+  }
+
+  /**
+   * Whether the mailbox's own state.json (a fresh read, not the cached scan) still names this run
+   * and `requestId` as the active assignment. An unreadable state counts as not confirmed.
+   */
+  #stillActive(view: MailboxView, requestId: string): boolean {
+    try {
+      const fresh = this.#d.store.readState(view.mailbox);
+      return (
+        fresh !== undefined &&
+        fresh.runId === view.state.runId &&
+        fresh.coreId === view.state.coreId &&
+        fresh.activeRequestId === requestId
+      );
+    } catch {
+      return false;
     }
   }
 
