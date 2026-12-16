@@ -280,6 +280,7 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
         realCwd: () => deps.endpointFs.realpath(ctx.cwd),
         ...(session.retirement ? { retirement: session.retirement } : {}),
         backgroundTasks: (deps.backgroundTasks ?? ((host) => new PiBgTasks(host.events)))(pi),
+        sessions: stores.sessions,
         ownTools: () => [...(current.tools?.names ?? [])],
         shouldDeferSettle: () =>
           (parts.side?.coalescer.pending() ?? 0) > 0 || hasOpenDelegations(stores, identity),
@@ -318,7 +319,9 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
             retention: false,
           });
         }
-        const services = parts.side?.services ?? depthLimited();
+        const owned = parts.side?.services ?? depthLimited();
+        // A child whose context is retired may not start agents (#51); the runtime owns that state.
+        const services = { ...owned, delegation: rt.gateDelegation(owned.delegation) };
         const defs = [
           ...CHILD_TOOLS,
           ...(COMMON_TOOLS as readonly ToolDef<TSchema, ChildToolContext>[]),

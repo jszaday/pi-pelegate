@@ -26,7 +26,7 @@ Result: a confirmation naming the definition and label, a reminder that the resu
 
 Once the caller has received the agent's result, pelegate closes the agent's terminal by itself (`delegation.closeOnResult`, after `delegation.closeOnResultDelayMs`), together with any descendant still live. The mailbox, evidence and pi session file stay, so `read_evidence` keeps working and `resume_agent` continues the agent in a fresh terminal; that is how to follow up on a finished agent.
 
-Failure cases: an empty `task` or `definition`, or a malformed `label` or `thinking` value (`invalid_request`); `model`, `thinking` or `cwd` sent while their setting is off, or `cwd` from a child (`not_allowed`); an unknown definition (`not_found`); the depth limit (`depth_exceeded`); the per-owner or per-scope agent cap (`capacity`); a label already used by a live agent (`label_taken`); `hc` not running or incompatible (`hc_unavailable`); a child that failed to start or did not report in time (`launch_failed`, `startup_timeout`), after which the launch is rolled back; and an aborted call (`aborted`), also rolled back.
+Failure cases: an empty `task` or `definition`, or a malformed `label` or `thinking` value (`invalid_request`); `model`, `thinking` or `cwd` sent while their setting is off, or `cwd` from a child (`not_allowed`); an unknown definition (`not_found`); the depth limit (`depth_exceeded`); the per-owner or per-scope agent cap (`capacity`); a label already used by a live agent (`label_taken`); `hc` not running or incompatible (`hc_unavailable`); a child that failed to start or did not report in time (`launch_failed`, `startup_timeout`), after which the launch is rolled back; a call from a child whose own context is retired while `delegation.contextRetirement` is on and its assignment is active (`retired`); and an aborted call (`aborted`), also rolled back.
 
 ### `resume_agent`
 
@@ -40,7 +40,7 @@ Parameters:
 
 Result: the same confirmation as `delegate_agent`, worded "Resumed".
 
-Failure cases: an empty `session` or `task` (`invalid_request`); a session that cannot be found or does not belong to this owner (`not_found`); a session whose context is retired while `delegation.contextRetirement` is on (`retired`); an agent in this scope that is still running that session (`label_taken`, with a pointer to `steer_agent` or `stop_agent`); depth and capacity limits as for `delegate_agent`; and the launch failures listed there.
+Failure cases: an empty `session` or `task` (`invalid_request`); a session that cannot be found or does not belong to this owner (`not_found`); a session whose context is retired while `delegation.contextRetirement` is on (`retired`); an agent in this scope that is still running that session (`label_taken`, with a pointer to `steer_agent` or `stop_agent`); depth and capacity limits, and a retired caller, as for `delegate_agent`; and the launch failures listed there.
 
 ### `steer_agent`
 
