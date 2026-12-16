@@ -14,6 +14,12 @@
 //   more turn. The boundary is skipped for an aborted run, and a listener that throws is ignored, so a bug in a nudge never blocks a settle.
 // - While the session is streaming, a message needs `deliverAs`: `steer` for a steer, `followUp`
 //   for a prompt. An idle session takes it as a new turn.
+// - A child is bound to the session the owner started: its runtime state, mailbox identity and run
+//   id all name that session. `session_before_switch` (`reason` new or resume) and
+//   `session_before_fork` are cancelled with a notice at the child's terminal, so the runtime's session id
+//   cannot drift from its state (#29; pi-herdsman cancelled the same events). pi 1.10 lets an
+//   extension cancel both (`SessionBeforeSwitchResult`, `SessionBeforeForkResult`). `/tree`
+//   navigation stays inside the same session and is not cancelled.
 // - The model is reported as `provider/id`, as pi's `--model` flag spells it.
 // - Usage is summed over every entry of the session file the way pi's footer and `/session` sum
 //   it (`getSessionStats`, core/usage-totals.js in pi 1.8.0): assistant messages, tool results
@@ -27,6 +33,8 @@ import {
   type ExtensionAPI,
   type ExtensionContext,
   type SessionBeforeCompactEvent,
+  type SessionBeforeForkEvent,
+  type SessionBeforeSwitchEvent,
   type SessionCompactFailedEvent,
   type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
@@ -126,6 +134,10 @@ export function sessionUsageTotals(entries: readonly unknown[]): UsageTotals {
 /** customType of the entry that carries a before-settle nudge into the session. */
 const NUDGE_TYPE = "pelegate-background-tasks";
 
+/** Shown at the child's terminal when a switch or fork is cancelled: cause, then action. */
+const SESSION_LOCKED =
+  "pelegate cancelled this session change: this agent is bound to the session the owner started, and switching or forking would leave its run state pointing at another session. Stay in this session, or ask the owner to stop this agent and delegate again.";
+
 const NO_CONTEXT =
   "pi has not delivered a session event to pelegate yet, so the child session is not available";
 
@@ -198,6 +210,14 @@ export class PiChildSession implements ChildSession {
             if (listener(event.reason, event.willRetry)?.cancel) cancel = true;
           return cancel ? { cancel: true } : undefined;
         }),
+      ),
+      pi.on(
+        "session_before_switch",
+        capture((_event: SessionBeforeSwitchEvent, ctx) => this.#refuseSessionChange(ctx)),
+      ),
+      pi.on(
+        "session_before_fork",
+        capture((_event: SessionBeforeForkEvent, ctx) => this.#refuseSessionChange(ctx)),
       ),
       pi.on(
         "session_compact_failed",
@@ -286,6 +306,15 @@ export class PiChildSession implements ChildSession {
         }),
       ),
     );
+  }
+
+  #refuseSessionChange(ctx: ExtensionContext): { cancel: true } {
+    try {
+      ctx.ui.notify(SESSION_LOCKED, "warning");
+    } catch {
+      // A stale or UI-less context: the cancel below is what protects the session.
+    }
+    return { cancel: true };
   }
 
   /** Detaches every pi subscription. Idempotent; call from `session_shutdown`. */

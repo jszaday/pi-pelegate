@@ -537,3 +537,62 @@ test("child session: an injected message wakes pi-bg; a throwing bus never fails
   bad.sendUserMessage("still delivered", "prompt");
   assert.equal(throwing.sent.length, 1);
 });
+
+test("child session: a switch or fork at the child's terminal is cancelled with a notice", () => {
+  const { pi, state } = setup();
+  const notices: { text: string; level: unknown }[] = [];
+  const ctx = fakeCtx(state, {
+    ui: { notify: (text: string, level?: unknown) => void notices.push({ text, level }) },
+  });
+  const events: [string, unknown][] = [
+    ["session_before_switch", { type: "session_before_switch", reason: "new" }],
+    [
+      "session_before_switch",
+      { type: "session_before_switch", reason: "resume", targetSessionFile: "/s/other.jsonl" },
+    ],
+    ["session_before_fork", { type: "session_before_fork", entryId: "e1", position: "at" }],
+  ];
+  for (const [name, event] of events)
+    assert.deepEqual(emitResult(pi, name, event, ctx), { cancel: true }, name);
+  assert.equal(notices.length, 3);
+  for (const { text, level } of notices) {
+    assert.equal(level, "warning");
+    assert.match(text, /bound to the session the owner started/, "names the cause");
+    assert.match(text, /ask the owner to stop this agent/i, "names the action");
+  }
+  assert.equal(
+    state.aborts,
+    0,
+    "negative control: cancelling a switch does not abort the running turn",
+  );
+});
+
+test("child session: a failing notice does not stop the cancel, and dispose detaches both handlers", () => {
+  const { pi, state, session } = setup();
+  const ctx = fakeCtx(state, {
+    ui: {
+      notify: () => {
+        throw new Error("stale ctx");
+      },
+    },
+  });
+  assert.deepEqual(
+    emitResult(pi, "session_before_switch", { type: "session_before_switch", reason: "new" }, ctx),
+    { cancel: true },
+  );
+  session.dispose();
+  assert.equal(
+    emitResult(pi, "session_before_switch", { type: "session_before_switch", reason: "new" }, ctx),
+    undefined,
+    "negative control: after dispose the session is no longer protected",
+  );
+  assert.equal(
+    emitResult(
+      pi,
+      "session_before_fork",
+      { type: "session_before_fork", entryId: "e1", position: "at" },
+      ctx,
+    ),
+    undefined,
+  );
+});
