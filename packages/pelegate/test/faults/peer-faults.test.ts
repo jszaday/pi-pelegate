@@ -281,15 +281,15 @@ test("mark save fails but the process lives: no redelivery within the run, the m
   const [id] = await queue(p, alice, bob, 2);
   let failures = 3; // the first retry of the first mark fails too
   const flaky = wrapStore(p.store, {
-    markProcessed: (inbox: never, side: never, rid: never) => {
+    markProcessed: async (inbox: never, side: never, rid: never) => {
       if (failures-- > 0) throw new Error("ENOSPC: no space left on device");
-      return p.store.markProcessed(inbox, side, rid);
+      return await p.store.markProcessed(inbox, side, rid);
     },
   });
   const svc = p.restart(bob, flaky);
   await svc.start();
   assert.equal(bob.notifier.delivered.length, 2, "both delivered once");
-  p.w.clock.advance(p.settings.mailbox.deliveryRetryMs * 3);
+  await p.w.clock.advanceAsync(p.settings.mailbox.deliveryRetryMs * 3);
   assert.equal(bob.notifier.delivered.length, 2, "retries only re-save the marks");
   assert.equal(
     p.store.isProcessed(p.inbox(BOB), "peer", id!),
@@ -307,16 +307,16 @@ test("sender retry after a crash: appending the same record id twice stores and 
   const p = peerWorld(t);
   const bob = await p.session(BOB, "bob");
   const record = peerRecord(1, ALICE, BOB);
-  p.store.append(p.inbox(BOB), "peerMessage", record);
-  p.store.append(p.inbox(BOB), "peerMessage", record);
+  await p.store.append(p.inbox(BOB), "peerMessage", record);
+  await p.store.append(p.inbox(BOB), "peerMessage", record);
   assert.equal(inboxNames(p.inbox(BOB)).length, 1);
   await bob.svc.start();
   assert.equal(bob.notifier.delivered.length, 1);
-  p.store.append(p.inbox(BOB), "peerMessage", record);
+  await p.store.append(p.inbox(BOB), "peerMessage", record);
   p.poll();
   assert.equal(bob.notifier.delivered.length, 1, "a late retry of a delivered id is not delivered");
   // Negative control: a different id with the same text is a second message.
-  p.store.append(p.inbox(BOB), "peerMessage", peerRecord(2, ALICE, BOB));
+  await p.store.append(p.inbox(BOB), "peerMessage", peerRecord(2, ALICE, BOB));
   p.poll();
   assert.equal(bob.notifier.delivered.length, 2);
 });

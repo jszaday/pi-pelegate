@@ -94,15 +94,15 @@ test("peer GC: a peers root outside the data root is refused", (t) => {
   assert.ok(existsSync(join(ws.peers, DEAD)));
 });
 
-test("peer GC: trims processed old messages of live inboxes, removes dead ones, skips links", (t) => {
+test("peer GC: trims processed old messages of live inboxes, removes dead ones, skips links", async (t) => {
   const ws = workspace(t);
   const live = ws.store.peerInbox(LIVE);
-  ws.store.append(live, "peerMessage", record(1, LIVE, 100));
-  ws.store.append(live, "peerMessage", record(2, LIVE, 100));
-  ws.store.append(live, "peerMessage", record(3, LIVE, 900));
-  ws.store.markProcessed(live, "peer", record(1, LIVE, 0).id);
-  ws.store.markProcessed(live, "peer", record(3, LIVE, 0).id);
-  ws.store.append(ws.store.peerInbox(DEAD), "peerMessage", record(4, DEAD, 100));
+  await ws.store.append(live, "peerMessage", record(1, LIVE, 100));
+  await ws.store.append(live, "peerMessage", record(2, LIVE, 100));
+  await ws.store.append(live, "peerMessage", record(3, LIVE, 900));
+  await ws.store.markProcessed(live, "peer", record(1, LIVE, 0).id);
+  await ws.store.markProcessed(live, "peer", record(3, LIVE, 0).id);
+  await ws.store.append(ws.store.peerInbox(DEAD), "peerMessage", record(4, DEAD, 100));
   const target = join(ws.base, "target");
   mkdirSync(target);
   writeFileSync(join(target, "keep.txt"), "x");
@@ -125,9 +125,9 @@ test("peer GC: trims processed old messages of live inboxes, removes dead ones, 
   assert.equal(existsSync(ws.store.peerInbox(DEAD)), false);
 });
 
-test("peer GC: negative control, a dead inbox newer than deadBefore is kept", (t) => {
+test("peer GC: negative control, a dead inbox newer than deadBefore is kept", async (t) => {
   const ws = workspace(t);
-  ws.store.append(ws.store.peerInbox(DEAD), "peerMessage", record(4, DEAD, 100));
+  await ws.store.append(ws.store.peerInbox(DEAD), "peerMessage", record(4, DEAD, 100));
   const report = ws.collector.collect({
     liveSessionIds: new Set(),
     olderThan: 0,
@@ -153,11 +153,17 @@ test("peer GC: a missing peers root is an empty report", (t) => {
 
 const deadId = (n: number) => `dddddddd-0000-4000-8000-${String(n).padStart(12, "0")}`;
 
-function deadInboxes(ws: ReturnType<typeof workspace>, count: number): string[] {
-  return Array.from({ length: count }, (_, n) => {
-    ws.store.append(ws.store.peerInbox(deadId(n)), "peerMessage", record(n + 1, deadId(n), 100));
-    return deadId(n);
-  });
+async function deadInboxes(ws: ReturnType<typeof workspace>, count: number): Promise<string[]> {
+  const ids: string[] = [];
+  for (let n = 0; n < count; n++) {
+    await ws.store.append(
+      ws.store.peerInbox(deadId(n)),
+      "peerMessage",
+      record(n + 1, deadId(n), 100),
+    );
+    ids.push(deadId(n));
+  }
+  return ids;
 }
 
 function countFsyncs(t: test.TestContext) {
@@ -177,18 +183,18 @@ function countFsyncs(t: test.TestContext) {
 
 const sweepAll = { liveSessionIds: new Set<string>(), olderThan: 0, deadBefore: FAR_FUTURE };
 
-test("peer GC (#170): the dead-check sequence locks stay durable (they share their path with append)", (t) => {
+test("peer GC (#170): the dead-check sequence locks stay durable (they share their path with append)", async (t) => {
   const ws = workspace(t);
-  const ids = deadInboxes(ws, 4);
+  const ids = await deadInboxes(ws, 4);
   const stop = countFsyncs(t);
   const report = ws.collector.collect(sweepAll);
   assert.ok(stop() >= ids.length, "each removal publishes durable locks; none is skipped");
   assert.deepEqual([...report.removedInboxes].sort(), ids);
 });
 
-test("peer GC (#170): collectBatches yields between batches and reports like collect", (t) => {
+test("peer GC (#170): collectBatches yields between batches and reports like collect", async (t) => {
   const ws = workspace(t);
-  const ids = deadInboxes(ws, 7);
+  const ids = await deadInboxes(ws, 7);
   const sweep = ws.collector.collectBatches(sweepAll, 3);
   let yields = 0;
   for (let step = sweep.next(); ; step = sweep.next()) {
@@ -201,9 +207,9 @@ test("peer GC (#170): collectBatches yields between batches and reports like col
   assert.equal(yields, 2, "7 removals in batches of 3 yield after the 3rd and the 6th");
 });
 
-test("peer GC (#170): an inbox written to during a yield is kept, and the others go", (t) => {
+test("peer GC (#170): an inbox written to during a yield is kept, and the others go", async (t) => {
   const ws = workspace(t);
-  const ids = deadInboxes(ws, 3);
+  const ids = await deadInboxes(ws, 3);
   const aged = (Date.now() - 86_400_000) / 1000;
   for (const id of ids) {
     const inbox = ws.store.peerInbox(id);
@@ -214,7 +220,11 @@ test("peer GC (#170): an inbox written to during a yield is kept, and the others
   const sweep = ws.collector.collectBatches({ ...sweepAll, deadBefore: Date.now() - 3_600_000 }, 1);
   assert.equal(sweep.next().done, false, "yielded after the first removal");
   const [racing] = ids.filter((id) => existsSync(ws.store.peerInbox(id)));
-  ws.store.append(ws.store.peerInbox(racing!), "peerMessage", record(99, racing!, Date.now()));
+  await ws.store.append(
+    ws.store.peerInbox(racing!),
+    "peerMessage",
+    record(99, racing!, Date.now()),
+  );
   const step = sweep.next();
   assert.equal(step.done, true);
   assert.equal(existsSync(ws.store.peerInbox(racing!)), true, "the written inbox survives");

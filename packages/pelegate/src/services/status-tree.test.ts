@@ -184,7 +184,7 @@ test("status tree: a settled descendant whose result is not yet consumed stays v
   delete settledState.activeRequestId;
   w.store.writeState(leaf.mailbox, settledState);
   const resultId = w.ids.uuid();
-  w.store.append(leaf.mailbox, "result", {
+  await w.store.append(leaf.mailbox, "result", {
     version: 1,
     id: resultId,
     runId: leaf.runId,
@@ -204,7 +204,7 @@ test("status tree: a settled descendant whose result is not yet consumed stays v
   assert.equal(rows(tracker).get("leaf")?.state, "settling", "its owner has not read the result");
   // Negative control: once its owner (lead) marks the result processed, it hides, even though
   // its state did not change (the cached view must not hold it).
-  w.store.markProcessed(leaf.mailbox, "owner", resultId);
+  await w.store.markProcessed(leaf.mailbox, "owner", resultId);
   await tracker.refresh();
   assert.equal(rows(tracker).has("leaf"), false);
 });

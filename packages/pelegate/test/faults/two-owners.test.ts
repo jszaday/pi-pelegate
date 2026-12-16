@@ -45,8 +45,8 @@ const results = (n: RecordingNotifier) => n.delivered.filter((d) => d.kind === "
 test("two owner processes on one session id: a later one starts after the first marked, so the record is delivered once", async (t) => {
   // Source: FM-03; the processed set is the cross-process dedupe.
   const w = world(t);
-  const agent = addAgent(w, "worker");
-  writeResult(w, agent, { text: "only once" });
+  const agent = await addAgent(w, "worker");
+  await writeResult(w, agent, { text: "only once" });
   const a = new RecordingNotifier();
   const b = new RecordingNotifier();
   const first = watcher(w, a);
@@ -78,8 +78,8 @@ function lockFor(w: ServiceWorld): (mailbox: string) => (() => void) | undefined
 for (const lock of [true, false]) {
   test(`two owners on one session id inject a record ${lock ? "once" : "twice without the lock (negative control)"}`, async (t) => {
     const w = world(t);
-    const agent = addAgent(w, "worker");
-    writeResult(w, agent, { text: "only once" });
+    const agent = await addAgent(w, "worker");
+    await writeResult(w, agent, { text: "only once" });
     const a = new RecordingNotifier();
     const b = new RecordingNotifier();
     const claimDelivery = lock ? lockFor(w) : undefined;
@@ -122,10 +122,10 @@ for (const lock of [true, false]) {
 test("two owner sessions in one scope: each delivers only its own children and the other cannot address them", async (t) => {
   // Source: R13 (a mailbox belongs to the owner session that launched it).
   const w = world(t);
-  const mine = addAgent(w, "mine");
-  const theirs = addAgent(w, "theirs", { state: { ownerSessionId: "other-owner" } });
-  writeResult(w, mine, { text: "for owner-session" });
-  writeResult(w, theirs, { text: "for other-owner" });
+  const mine = await addAgent(w, "mine");
+  const theirs = await addAgent(w, "theirs", { state: { ownerSessionId: "other-owner" } });
+  await writeResult(w, mine, { text: "for owner-session" });
+  await writeResult(w, theirs, { text: "for other-owner" });
   const a = new RecordingNotifier();
   const b = new RecordingNotifier();
   const watchA = watcher(w, a);

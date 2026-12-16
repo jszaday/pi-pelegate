@@ -34,7 +34,7 @@ const ops: { start: number; end: number; seq: number }[] = [];
 for (let i = 1; i <= Number(count); i++) {
   const id = `${tag.padStart(8, "0")}-0000-4000-8000-${String(i).padStart(12, "0")}`;
   const start = epoch();
-  const { seq } = store.append(mailbox, "request", { ...request(i), id });
+  const { seq } = await store.append(mailbox, "request", { ...request(i), id });
   ops.push({ start, end: epoch(), seq });
 }
 process.stdout.write(JSON.stringify(ops));

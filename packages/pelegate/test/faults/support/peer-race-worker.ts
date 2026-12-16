@@ -39,7 +39,7 @@ const store = new FileMailboxStore({
 });
 try {
   for (let i = 0; i < job.count; i++)
-    store.append(job.inbox, "peerMessage", peerRecord(job.from + i, job.sender, job.to));
+    await store.append(job.inbox, "peerMessage", peerRecord(job.from + i, job.sender, job.to));
   process.stdout.write(`${JSON.stringify({ outcome: "appended" })}\n`);
 } catch (error) {
   process.stdout.write(

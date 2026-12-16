@@ -79,7 +79,7 @@ async function finished(
   const label = options.label ?? "worker";
   const a = await launchAgent(w, { label, lifecycle: "settled" });
   const id = w.ids.uuid();
-  w.store.append(a.mailbox, "result", {
+  await w.store.append(a.mailbox, "result", {
     version: 1,
     kind: "result",
     id,
@@ -98,7 +98,7 @@ async function finished(
   const next = { ...state, completedRequestId: a.requestId!, updatedAt: w.clock.now() };
   delete next.activeRequestId;
   w.store.writeState(a.mailbox, next);
-  if (options.consumed !== false) w.store.markProcessed(a.mailbox, "owner", id);
+  if (options.consumed !== false) await w.store.markProcessed(a.mailbox, "owner", id);
   return { ...a, resultId: id };
 }
 

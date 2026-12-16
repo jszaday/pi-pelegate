@@ -51,6 +51,7 @@ import {
 import {
   claimProcessLock,
   claimProcessLockFair,
+  tryClaimProcessLockFair,
   ProcessLockOccupiedError,
   ProcessLockUnverifiableError,
 } from "./lock.ts";
@@ -75,6 +76,19 @@ const CLAIM_FILE = ".starting";
 /** Quarantine directory for record files `list` could not read; ignored by every listing and signature. */
 const REJECTED_DIR = "rejected";
 const SEQ_FILE = ".seq";
+/**
+ * The sequence lock of a record directory (a kind directory for `append`, the mailbox directory for
+ * `markProcessed`): `<locksDir>/mailbox-seq-<sha256 of the directory>`. `locksDir` and `directory` are
+ * the real paths the store keys on; its waiters queue in `lockQueuePath` of the result.
+ */
+export function mailboxSequenceLockPath(locksDir: string, directory: string): string {
+  return join(locksDir, `mailbox-seq-${createHash("sha256").update(directory).digest("hex")}`);
+}
+
+const SEQUENCE_LOCK_OPTIONS = {
+  name: "mailbox sequence lock",
+  occupiedMessage: "Mailbox sequence lock is busy",
+};
 const processedFile = (side: RecipientSide) => `processed-${side}.json`;
 /** Generous width of one JSON-quoted id plus its separator, bounding the processed-id file. */
 const MODE_BITS = 0o777; // pelegate-protocol: the permission bits of a mode, not a tunable
@@ -152,6 +166,13 @@ export class FileMailboxStore implements MailboxStore {
   readonly #mailboxRoot: string;
   readonly #peersRoot: string;
   readonly #locksDir: string;
+  /**
+   * Sequence-lock paths with a same-process writer in line, each mapped to the promise that settles
+   * when the newest of them is done. A writer waits on its predecessor's promise instead of the lock,
+   * so same-process writers pass the lock on with no ticket and no poll sleep; only the head of the
+   * line meets other processes. An entry is dropped once its writer finishes and nobody queued behind.
+   */
+  readonly #lockChains = new Map<string, Promise<void>>();
   /** Mailboxes already reported as kept for an unprocessed result, so a sweep does not repeat the notice. */
   readonly #kept = new Set<MailboxId>();
   /** Directories whose mode this instance has set or checked; see #ensureDirectory. */
@@ -300,7 +321,10 @@ export class FileMailboxStore implements MailboxStore {
    * operating-system crash the worst outcome is a directory the next sweep removes again.
    * `state.json` goes first, so a directory that lost only part of its files has no state and no
    * reader treats it as a live mailbox. The sequence locks taken for `stillDead` are the same
-   * durable locks `append` and `markProcessed` take on those paths, so they stay durable.
+   * durable locks `append` and `markProcessed` take on those paths, so they stay durable. Each is
+   * tried once without waiting: a busy lock or a queued writer means a writer is active, so the
+   * removal is vetoed (false, nothing touched) and the next sweep retries. That keeps this
+   * method synchronous, since it never waits.
    */
   remove(mailbox: MailboxId, stillDead?: () => boolean): boolean {
     const path = this.#assertManaged(mailbox);
@@ -309,16 +333,23 @@ export class FileMailboxStore implements MailboxStore {
       this.#removeFiles(path);
       return true;
     }
-    // The locks `append` (a kind directory) and `markProcessed` (the mailbox) take, nested in a
-    // fixed order, so the check and the delete are atomic against every writer.
+    // The locks `append` (a kind directory) and `markProcessed` (the mailbox) take, in a fixed
+    // order, so the check and the delete are atomic against every writer. A lock that is busy
+    // vetoes the removal: everything taken so far is released and nothing is touched.
     const locked = [path, ...this.#directories.map((directory) => join(path, directory))];
-    const run = (index: number): boolean =>
-      index < locked.length
-        ? this.#withSequenceLock(locked[index]!, () => run(index + 1))
-        : stillDead()
-          ? (this.#removeFiles(path), true)
-          : false;
-    return run(0);
+    const releases: (() => void)[] = [];
+    try {
+      for (const directory of locked) {
+        const release = this.#tryClaimSequenceLock(directory);
+        if (!release) return false;
+        releases.push(release);
+      }
+      if (!stillDead()) return false;
+      this.#removeFiles(path);
+      return true;
+    } finally {
+      for (const release of releases.reverse()) release();
+    }
   }
 
   #removeFiles(path: string): void {
@@ -448,11 +479,11 @@ export class FileMailboxStore implements MailboxStore {
 
   // -- records -------------------------------------------------------------------------------
 
-  append<K extends KindName>(
+  async append<K extends KindName>(
     mailbox: MailboxId,
     kind: K,
     record: RecordKindMap[K],
-  ): StoredRecord<K> {
+  ): Promise<StoredRecord<K>> {
     const path = this.#assertManaged(mailbox);
     const def = this.#def(kind);
     const settings = this.#o.settings();
@@ -484,7 +515,7 @@ export class FileMailboxStore implements MailboxStore {
     const directory = join(path, def.storage.directory);
     this.#ensureDirectory(directory);
     const id = (record as { id: string }).id;
-    return this.#withSequenceLock(directory, () => {
+    return await this.#withSequenceLock(directory, () => {
       let highest = this.#readCounter(directory);
       for (const name of listNames(directory)) {
         const parsed = parseRecordFileName(name);
@@ -623,24 +654,49 @@ export class FileMailboxStore implements MailboxStore {
     }
   }
 
-  /** Sequence allocation is serialized across processes by a lock directory in `locksDir`. */
-  #withSequenceLock<T>(directory: string, fn: () => T): T {
-    const lockPath = join(
-      this.#locksDir,
-      `mailbox-seq-${createHash("sha256").update(directory).digest("hex")}`,
+  #sequenceLockPath(directory: string): string {
+    return mailboxSequenceLockPath(this.#locksDir, directory);
+  }
+
+  /** One non-waiting claim of the sequence lock; undefined when a writer holds or awaits it. */
+  #tryClaimSequenceLock(directory: string): (() => void) | undefined {
+    const lockPath = this.#sequenceLockPath(directory);
+    if (this.#lockChains.has(lockPath)) return undefined; // a writer of this process is in line
+    return tryClaimProcessLockFair(
+      lockPath,
+      SEQUENCE_LOCK_OPTIONS,
+      this.#o.settings().lock.assignmentWaitMs,
     );
+  }
+
+  /**
+   * Sequence allocation is serialized across processes by a lock directory in `locksDir`. Only the
+   * wait is asynchronous: `fn` runs synchronously in the tick that the claim resolves in (nothing
+   * is awaited while the lock is held), so hold time does not include event-loop latency.
+   */
+  async #withSequenceLock<T>(directory: string, fn: () => T): Promise<T> {
+    const lockPath = this.#sequenceLockPath(directory);
     const { assignmentWaitMs, assignmentPollMs, queueHeadPollMs } = this.#o.settings().lock;
+    const deadline = performance.now() + assignmentWaitMs;
+    // Same-process writers queue here, in call order, on a promise: no timer, no ticket, no file
+    // access. The chain only ever resolves (never rejects), so a failed writer does not fail the next.
+    const ahead = this.#lockChains.get(lockPath);
+    let leave!: () => void;
+    const turn = new Promise<void>((resolve) => (leave = resolve));
+    this.#lockChains.set(lockPath, turn);
     let release: () => void;
     try {
-      release = claimProcessLockFair(
-        lockPath,
-        {
-          name: "mailbox sequence lock",
-          occupiedMessage: "Mailbox sequence lock is busy",
-        },
-        { waitMs: assignmentWaitMs, pollMs: assignmentPollMs, headPollMs: queueHeadPollMs },
-      );
+      if (ahead) await ahead;
+      // The wait bound covers the line in this process too, so a stuck holder fails every queued
+      // writer at about assignmentWaitMs, not one after another.
+      release = await claimProcessLockFair(lockPath, SEQUENCE_LOCK_OPTIONS, {
+        waitMs: Math.max(0, deadline - performance.now()),
+        pollMs: assignmentPollMs,
+        headPollMs: queueHeadPollMs,
+      });
     } catch (error) {
+      leave();
+      if (this.#lockChains.get(lockPath) === turn) this.#lockChains.delete(lockPath);
       if (!(error instanceof ProcessLockOccupiedError)) throw error;
       throw new MailboxError(
         "SEQ_LOCK_BUSY",
@@ -651,7 +707,12 @@ export class FileMailboxStore implements MailboxStore {
     try {
       return fn();
     } finally {
-      release();
+      try {
+        release();
+      } finally {
+        leave();
+        if (this.#lockChains.get(lockPath) === turn) this.#lockChains.delete(lockPath);
+      }
     }
   }
 
@@ -665,10 +726,10 @@ export class FileMailboxStore implements MailboxStore {
     return new Set(this.#readProcessed(mailbox, side));
   }
 
-  markProcessed(mailbox: MailboxId, side: RecipientSide, id: string): void {
+  async markProcessed(mailbox: MailboxId, side: RecipientSide, id: string): Promise<void> {
     const path = this.#assertManaged(mailbox);
     this.#ensureDirectory(path);
-    this.#withSequenceLock(path, () => {
+    await this.#withSequenceLock(path, () => {
       const ids = this.#readProcessed(mailbox, side);
       if (ids.includes(id)) return;
       ids.push(id);

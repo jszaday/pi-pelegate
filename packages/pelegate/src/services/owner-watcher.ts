@@ -125,6 +125,10 @@ class Run {
   readonly claims = new Map<MailboxId, () => void>();
   /** Mailboxes in the middle of a pass: their lock is released at the end of it, not before. */
   readonly passing = new Set<MailboxId>();
+  /** Mailboxes with a mark flush in progress; a second flush for one waits behind it (one at a time). */
+  readonly flushing = new Set<MailboxId>();
+  /** Flushes in progress, so stop() leaves no saved-but-unfinished mark behind. */
+  readonly flushes = new Set<Promise<void>>();
   /** Open problem per mailbox, so a repeated failure is reported once. */
   readonly problems = new Map<MailboxId, string>();
   /**
@@ -192,6 +196,9 @@ export class OwnerWatcher implements Lifecycle {
   async stop(): Promise<void> {
     const run = this.#run;
     this.#run = undefined;
+    // Marks being saved finish before the delivery locks go, or a second process could deliver
+    // the record again.
+    if (run) await Promise.all(run.flushes);
     run?.guard.dispose();
   }
 
@@ -398,7 +405,7 @@ export class OwnerWatcher implements Lifecycle {
           held.received = true;
           held.failed = false;
         } else this.#enqueue(run, mailbox, record.id, stored.seq, true);
-        this.#flushMarks(run, mailbox);
+        this.#flush(run, mailbox);
         run.cursor.set(mailbox, stored.seq);
         continue;
       }
@@ -442,7 +449,7 @@ export class OwnerWatcher implements Lifecycle {
           settled = true;
           run.attempts.delete(record.id);
           pending.received = true;
-          this.#flushMarks(run, mailbox);
+          this.#flush(run, mailbox);
         },
         failed,
       );
@@ -528,7 +535,7 @@ export class OwnerWatcher implements Lifecycle {
     const kept = queue.filter((p) => !p.failed || listed.has(p.id));
     if (kept.length === queue.length) return;
     run.queues.set(mailbox, kept);
-    this.#flushMarks(run, mailbox);
+    this.#flush(run, mailbox);
   }
 
   #enqueue(run: Run, mailbox: MailboxId, id: string, seq: number, received: boolean): Pending {
@@ -539,32 +546,61 @@ export class OwnerWatcher implements Lifecycle {
     return pending;
   }
 
+  /** Starts a flush that only stop() waits for; it never rejects, a failure is logged and retried. */
+  #flush(run: Run, mailbox: MailboxId): void {
+    const flush = this.#flushMarks(run, mailbox)
+      .catch((error: unknown) => {
+        // A throwing logger must not leak a rejection from a flush nothing awaits.
+        try {
+          this.#deps.logger.error("owner watcher: marking processed records failed", {
+            error: errorText(error),
+          });
+        } catch {}
+      })
+      .finally(() => run.flushes.delete(flush));
+    run.flushes.add(flush);
+  }
+
   /**
    * Mark the received records at the head of the mailbox's queue, in order. A failed save stops the
    * flush and retries on the next pass, so a later record is never marked before an earlier one.
+   * One flush runs per mailbox: a call that arrives while a save is pending returns at once, and
+   * the running flush reads the queue again after each save, so it marks what the call announced.
+   * A record stays in the queue until its mark is durable, so a delivery pass in between neither
+   * re-injects it nor releases the delivery lock.
    */
-  #flushMarks(run: Run, mailbox: MailboxId): void {
-    const queue = run.queues.get(mailbox);
-    if (!queue) return;
+  async #flushMarks(run: Run, mailbox: MailboxId): Promise<void> {
+    if (run.flushing.has(mailbox)) return;
+    run.flushing.add(mailbox);
     let marked = false;
-    while (queue[0]?.received) {
-      try {
-        this.#deps.store.markProcessed(mailbox, "owner", queue[0].id);
-      } catch (error) {
-        this.#deps.logger.error("owner watcher: could not save the processed mark", {
-          id: queue[0].id,
-          error: errorText(error),
-        });
-        this.#scheduleRetry(run);
-        this.#noteMarked(marked);
-        return;
+    try {
+      // Read again each time: a pass can replace or drop the mailbox's queue during a save.
+      for (
+        let head = run.queues.get(mailbox)?.[0];
+        head?.received;
+        head = run.queues.get(mailbox)?.[0]
+      ) {
+        try {
+          await this.#deps.store.markProcessed(mailbox, "owner", head.id);
+        } catch (error) {
+          this.#deps.logger.error("owner watcher: could not save the processed mark", {
+            id: head.id,
+            error: errorText(error),
+          });
+          this.#scheduleRetry(run);
+          return;
+        }
+        const queue = run.queues.get(mailbox);
+        const at = queue?.indexOf(head) ?? -1;
+        if (at >= 0) queue!.splice(at, 1);
+        marked = true;
       }
-      queue.shift();
-      marked = true;
+      if (run.queues.get(mailbox)?.length === 0) run.queues.delete(mailbox);
+      this.#releaseIfIdle(run, mailbox);
+    } finally {
+      run.flushing.delete(mailbox);
+      this.#noteMarked(marked);
     }
-    if (queue.length === 0) run.queues.delete(mailbox);
-    this.#releaseIfIdle(run, mailbox);
-    this.#noteMarked(marked);
   }
 
   /** Tells the root that marks were saved; a throwing callback must not break the flush. */
@@ -596,7 +632,7 @@ export class OwnerWatcher implements Lifecycle {
   }
 
   #retryMarks(run: Run, mailbox: MailboxId): void {
-    this.#flushMarks(run, mailbox);
+    this.#flush(run, mailbox);
   }
 
   #askIsStale(

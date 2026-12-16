@@ -3,7 +3,7 @@
 // dedupe, ordering and retention contracts of pelegate.
 
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -41,7 +41,8 @@ import {
 } from "../../test/support/store-fixtures.ts";
 import type { RejectedRecord } from "../ports/store.ts";
 import { DEFAULTS } from "../settings/schema.ts";
-import { FileMailboxStore, MailboxError } from "./mailbox.ts";
+import { claimProcessLock, lockQueuePath } from "./lock.ts";
+import { FileMailboxStore, MailboxError, mailboxSequenceLockPath } from "./mailbox.ts";
 import { CapturingLogger } from "../../test/support/service-harness.ts";
 import { MAILBOX_DIR_LENGTH } from "./paths.ts";
 
@@ -55,6 +56,20 @@ const box = () => ws.store.locate("scope-session", "worker");
 
 function assertMailboxError(fn: () => unknown, code: string, ...fragments: (string | RegExp)[]) {
   assert.throws(fn, (error: unknown) => {
+    assert.ok(error instanceof MailboxError, String(error));
+    assert.equal(error.code, code);
+    for (const fragment of fragments) assert.match(error.message, fragment as RegExp);
+    return true;
+  });
+}
+
+/** `assertMailboxError` for an async call: it must reject with a MailboxError of that code. */
+async function assertMailboxRejects(
+  fn: () => Promise<unknown>,
+  code: string,
+  ...fragments: (string | RegExp)[]
+) {
+  await assert.rejects(fn, (error: unknown) => {
     assert.ok(error instanceof MailboxError, String(error));
     assert.equal(error.code, code);
     for (const fragment of fragments) assert.match(error.message, fragment as RegExp);
@@ -192,8 +207,8 @@ test("a wrong-typed or missing known field is still corrupt despite tolerance (n
   assert.equal(ws.store.scan().issues.length, 1);
 });
 
-test("a record with an unknown extra field is read by list and not quarantined", () => {
-  ws.store.append(box(), "request", request(1));
+test("a record with an unknown extra field is read by list and not quarantined", async () => {
+  await ws.store.append(box(), "request", request(1));
   const file = toChild(1);
   const onDisk = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
   writeFileSync(file, JSON.stringify({ ...onDisk, priority: "high" }));
@@ -226,8 +241,8 @@ test("a carried extra that would exceed stateLimitBytes is dropped with a warnin
   assert.equal(logger.at("warn").filter((l) => /newer pelegate build/.test(l.message)).length, 1);
 });
 
-test("a listed record carries no unknown field", () => {
-  ws.store.append(box(), "request", request(1));
+test("a listed record carries no unknown field", async () => {
+  await ws.store.append(box(), "request", request(1));
   const file = toChild(1);
   const onDisk = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
   writeFileSync(file, JSON.stringify({ ...onDisk, priority: "high" }));
@@ -235,8 +250,8 @@ test("a listed record carries no unknown field", () => {
   assert.equal("priority" in record!.record, false);
 });
 
-test("a record with a wrong-typed known field is still quarantined (negative control)", () => {
-  ws.store.append(box(), "request", request(1));
+test("a record with a wrong-typed known field is still quarantined (negative control)", async () => {
+  await ws.store.append(box(), "request", request(1));
   const file = toChild(1);
   const onDisk = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
   writeFileSync(file, JSON.stringify({ ...onDisk, priority: "high", runId: 5 }));
@@ -310,16 +325,16 @@ test("state over mailbox.stateLimitBytes is refused on write and on read", () =>
 
 // -- records -------------------------------------------------------------------------------
 
-test("append assigns monotonic sequence numbers shared by kinds that travel the same way", () => {
+test("append assigns monotonic sequence numbers shared by kinds that travel the same way", async () => {
   const req = request(1);
-  const a = ws.store.append(box(), "request", req);
-  const b = ws.store.append(box(), "steer", {
+  const a = await ws.store.append(box(), "request", req);
+  const b = await ws.store.append(box(), "steer", {
     ...request(2),
     kind: "steer",
     requestId: req.id,
     text: "left",
   } as never);
-  const c = ws.store.append(box(), "request", request(3));
+  const c = await ws.store.append(box(), "request", request(3));
   assert.deepEqual([a.seq, b.seq, c.seq], [1, 2, 3]);
   const names = readdirSync(join(box(), "to-child"))
     .filter((n) => n.endsWith(".json"))
@@ -330,20 +345,20 @@ test("append assigns monotonic sequence numbers shared by kinds that travel the 
     `000000000003-request-${uuid(3)}.json`,
   ]);
   // The other direction numbers independently.
-  const r = ws.store.append(box(), "result", result(4, req.id));
+  const r = await ws.store.append(box(), "result", result(4, req.id));
   assert.equal(r.seq, 1);
   assert.ok(existsSync(join(box(), "to-owner", `000000000001-result-${uuid(4)}.json`)));
 });
 
-test("list returns records in sequence order and honors kinds and afterSeq", () => {
-  ws.store.append(box(), "request", request(1));
-  ws.store.append(box(), "steer", {
+test("list returns records in sequence order and honors kinds and afterSeq", async () => {
+  await ws.store.append(box(), "request", request(1));
+  await ws.store.append(box(), "steer", {
     ...request(2),
     kind: "steer",
     requestId: uuid(1),
     text: "s",
   } as never);
-  ws.store.append(box(), "request", request(3));
+  await ws.store.append(box(), "request", request(3));
   assert.deepEqual(
     ws.store.list(box(), ["request", "steer"]).map((s) => s.seq),
     [1, 2, 3],
@@ -361,17 +376,17 @@ test("list returns records in sequence order and honors kinds and afterSeq", () 
   assert.deepEqual(ws.store.list(box(), ["result"]), []);
 });
 
-test("sequence numbers never repeat after a record is deleted", () => {
-  ws.store.append(box(), "request", request(1));
-  const second = ws.store.append(box(), "request", request(2));
+test("sequence numbers never repeat after a record is deleted", async () => {
+  await ws.store.append(box(), "request", request(1));
+  const second = await ws.store.append(box(), "request", request(2));
   ws.store.delete(box(), "request", uuid(2));
   ws.store.delete(box(), "request", uuid(1));
   assert.deepEqual(ws.store.list(box(), ["request"]), []);
-  assert.equal(ws.store.append(box(), "request", request(3)).seq, second.seq + 1);
+  assert.equal((await ws.store.append(box(), "request", request(3))).seq, second.seq + 1);
 });
 
-test("read finds a record by id and delete tolerates a missing one", () => {
-  ws.store.append(box(), "request", request(1));
+test("read finds a record by id and delete tolerates a missing one", async () => {
+  await ws.store.append(box(), "request", request(1));
   assert.equal(ws.store.read(box(), "request", uuid(1))?.record.text, "task 1");
   assert.equal(ws.store.read(box(), "request", uuid(5)), undefined);
   ws.store.delete(box(), "request", uuid(5));
@@ -379,29 +394,29 @@ test("read finds a record by id and delete tolerates a missing one", () => {
   assert.equal(ws.store.read(box(), "request", uuid(1)), undefined);
 });
 
-test("re-appending the same id returns the stored record without a new file", () => {
-  const first = ws.store.append(box(), "request", request(1));
-  const again = ws.store.append(box(), "request", request(1));
+test("re-appending the same id returns the stored record without a new file", async () => {
+  const first = await ws.store.append(box(), "request", request(1));
+  const again = await ws.store.append(box(), "request", request(1));
   assert.equal(again.seq, first.seq);
   assert.equal(ws.store.list(box(), ["request"]).length, 1);
 });
 
-test("a record that fails its kind schema is rejected before anything is written", () => {
-  assertMailboxError(
+test("a record that fails its kind schema is rejected before anything is written", async () => {
+  await assertMailboxRejects(
     () => ws.store.append(box(), "request", { ...request(1), text: "" }),
     "RECORD_INVALID",
     /request record/,
     /fix the field/,
   );
-  assertMailboxError(
+  await assertMailboxRejects(
     () => ws.store.append(box(), "request", { ...request(1), id: "not-a-uuid" }),
     "RECORD_INVALID",
   );
   assert.deepEqual(ws.store.list(box(), ["request"]), []);
 });
 
-test("an unregistered kind is rejected naming the registry", () => {
-  assertMailboxError(
+test("an unregistered kind is rejected naming the registry", async () => {
+  await assertMailboxRejects(
     () => ws.store.append(box(), "nope" as never, request(1) as never),
     "UNKNOWN_KIND",
     /kind registry/,
@@ -409,7 +424,7 @@ test("an unregistered kind is rejected naming the registry", () => {
   );
 });
 
-test("an oversize record is rejected with cause and action, and an at-limit one is kept", () => {
+test("an oversize record is rejected with cause and action, and an at-limit one is kept", async () => {
   const limit = 65536;
   const tight = storeWorkspace(
     settingsWith({ mailbox: { protocolLimitBytes: limit, payloadLimitBytes: 1024 } }),
@@ -417,7 +432,7 @@ test("an oversize record is rejected with cause and action, and an at-limit one 
   try {
     const mb = tight.store.locate("scope-session", "worker");
     // Body over mailbox.payloadLimitBytes.
-    assertMailboxError(
+    await assertMailboxRejects(
       () => tight.store.append(mb, "request", request(1, "x".repeat(2000))),
       "RECORD_TOO_LARGE",
       /mailbox\.payloadLimitBytes/,
@@ -436,7 +451,7 @@ test("an oversize record is rejected with cause and action, and an at-limit one 
         },
       ],
     };
-    assertMailboxError(
+    await assertMailboxRejects(
       () => tight.store.append(mb, "request", big),
       "RECORD_TOO_LARGE",
       /mailbox\.protocolLimitBytes/,
@@ -444,15 +459,15 @@ test("an oversize record is rejected with cause and action, and an at-limit one 
     );
     assert.deepEqual(tight.store.list(mb, ["request"]), []);
     // Negative control: a body exactly at the limit is accepted.
-    tight.store.append(mb, "request", request(3, "z".repeat(1024)));
+    await tight.store.append(mb, "request", request(3, "z".repeat(1024)));
     assert.equal(tight.store.list(mb, ["request"]).length, 1);
   } finally {
     tight.cleanup();
   }
 });
 
-test("a corrupt record file fails list naming the file; deleting it unblocks the mailbox", () => {
-  ws.store.append(box(), "request", request(1));
+test("a corrupt record file fails list naming the file; deleting it unblocks the mailbox", async () => {
+  await ws.store.append(box(), "request", request(1));
   const file = join(box(), "to-child", `000000000001-request-${uuid(1)}.json`);
   writeFileSync(file, "{broken");
   assertMailboxError(
@@ -465,8 +480,8 @@ test("a corrupt record file fails list naming the file; deleting it unblocks the
   assert.deepEqual(ws.store.list(box(), ["request"]), []);
 });
 
-test("an unreadable record's error keeps cause and action as fields and its message unchanged", () => {
-  ws.store.append(box(), "request", request(1));
+test("an unreadable record's error keeps cause and action as fields and its message unchanged", async () => {
+  await ws.store.append(box(), "request", request(1));
   writeFileSync(toChild(1), "{broken");
   let caught: unknown;
   try {
@@ -481,7 +496,7 @@ test("an unreadable record's error keeps cause and action as fields and its mess
   assert.equal(caught.message, `${caught.reason}; ${caught.action}`);
   // A write-side error built from one sentence has neither field (negative control).
   try {
-    ws.store.append(box(), "request", { version: 1 } as never);
+    await ws.store.append(box(), "request", { version: 1 } as never);
   } catch (error) {
     assert.ok(error instanceof MailboxError);
     assert.equal(error.reason, undefined);
@@ -493,8 +508,8 @@ test("an unreadable record's error keeps cause and action as fields and its mess
 
 const toChild = (n: number) => join(box(), "to-child", `00000000000${n}-request-${uuid(n)}.json`);
 
-test("list with onInvalid quarantines a corrupt record into rejected/, reports it and goes on", () => {
-  for (const n of [1, 2, 3]) ws.store.append(box(), "request", request(n));
+test("list with onInvalid quarantines a corrupt record into rejected/, reports it and goes on", async () => {
+  for (const n of [1, 2, 3]) await ws.store.append(box(), "request", request(n));
   writeFileSync(toChild(2), "{broken");
   const rejected: RejectedRecord[] = [];
   const out = ws.store.list(box(), ["request"], {
@@ -524,11 +539,11 @@ test("list with onInvalid quarantines a corrupt record into rejected/, reports i
   assert.deepEqual(again, []);
 });
 
-test("list quarantines a schema-invalid and an over-limit record the same way", () => {
+test("list quarantines a schema-invalid and an over-limit record the same way", async () => {
   const tight = storeWorkspace(settingsWith({ mailbox: { protocolLimitBytes: 4096 } }));
   try {
     const mb = tight.store.locate("scope-session", "worker");
-    for (const n of [1, 2, 3]) tight.store.append(mb, "request", request(n));
+    for (const n of [1, 2, 3]) await tight.store.append(mb, "request", request(n));
     const file = (n: number) => join(mb, "to-child", `00000000000${n}-request-${uuid(n)}.json`);
     writeFileSync(file(1), JSON.stringify({ version: 1 }));
     writeFileSync(file(2), JSON.stringify(request(2, "x".repeat(5000))));
@@ -562,8 +577,8 @@ test("list quarantines a schema-invalid and an over-limit record the same way", 
   }
 });
 
-test("a rejected name clash gets a unique suffix and keeps both files", () => {
-  ws.store.append(box(), "request", request(1));
+test("a rejected name clash gets a unique suffix and keeps both files", async () => {
+  await ws.store.append(box(), "request", request(1));
   mkdirSync(join(box(), "rejected"), { recursive: true });
   const name = `000000000001-request-${uuid(1)}.json`;
   writeFileSync(join(box(), "rejected", name), "older");
@@ -575,13 +590,13 @@ test("a rejected name clash gets a unique suffix and keeps both files", () => {
   assert.equal(readFileSync(rejected[0]!.quarantinedTo, "utf8"), "{broken");
 });
 
-test("rejected/ is ignored by list, sequence numbering, watch and scan, and removed with the mailbox", () => {
+test("rejected/ is ignored by list, sequence numbering, watch and scan, and removed with the mailbox", async () => {
   ws.store.writeState(box(), agentState({ lifecycle: "settled" }));
-  ws.store.append(box(), "request", request(1));
+  await ws.store.append(box(), "request", request(1));
   writeFileSync(toChild(1), "{broken");
   ws.store.list(box(), ["request"], { onInvalid: () => {} });
   // Sequence numbers are never reused: the next record is 2, not 1.
-  assert.equal(ws.store.append(box(), "request", request(2)).seq, 2);
+  assert.equal((await ws.store.append(box(), "request", request(2))).seq, 2);
   assert.deepEqual(
     ws.store.list(box(), ["request"]).map((r) => r.seq),
     [2],
@@ -610,8 +625,8 @@ test("watch does not fire for a change inside rejected/ alone", () => {
   }
 });
 
-test("reset clears rejected/ along with the records", () => {
-  ws.store.append(box(), "request", request(1));
+test("reset clears rejected/ along with the records", async () => {
+  await ws.store.append(box(), "request", request(1));
   writeFileSync(toChild(1), "{broken");
   ws.store.list(box(), ["request"], { onInvalid: () => {} });
   assert.equal(existsSync(join(box(), "rejected")), true);
@@ -619,17 +634,17 @@ test("reset clears rejected/ along with the records", () => {
   assert.equal(existsSync(join(box(), "rejected")), false);
 });
 
-test("collect removes a mailbox holding rejected/ records", () => {
+test("collect removes a mailbox holding rejected/ records", async () => {
   ws.store.writeState(box(), agentState({ lifecycle: "settled", updatedAt: 1 }));
-  ws.store.append(box(), "request", request(1));
+  await ws.store.append(box(), "request", request(1));
   writeFileSync(toChild(1), "{broken");
   ws.store.list(box(), ["request"], { onInvalid: () => {} });
   assert.deepEqual(ws.store.collect(Date.now()).removed, [box()]);
   assert.equal(existsSync(box()), false);
 });
 
-test("when the quarantine cannot be created, onInvalid is not called and list throws naming the action", () => {
-  ws.store.append(box(), "request", request(1));
+test("when the quarantine cannot be created, onInvalid is not called and list throws naming the action", async () => {
+  await ws.store.append(box(), "request", request(1));
   writeFileSync(toChild(1), "{broken");
   writeFileSync(join(box(), "rejected"), "a file where the directory belongs");
   let called = false;
@@ -643,8 +658,8 @@ test("when the quarantine cannot be created, onInvalid is not called and list th
   assert.equal(existsSync(toChild(1)), true, "the file stays where it was");
 });
 
-test("temp files and unrelated files are ignored by list", () => {
-  ws.store.append(box(), "request", request(1));
+test("temp files and unrelated files are ignored by list", async () => {
+  await ws.store.append(box(), "request", request(1));
   writeFileSync(join(box(), "to-child", ".000000000002-request.json.tmp"), "x");
   writeFileSync(join(box(), "to-child", "notes.txt"), "x");
   assert.equal(ws.store.list(box(), ["request"]).length, 1);
@@ -652,7 +667,7 @@ test("temp files and unrelated files are ignored by list", () => {
 
 // -- the registry drives the layout ---------------------------------------------------------
 
-test("a synthetic kind registered at construction round-trips with no store change", () => {
+test("a synthetic kind registered at construction round-trips with no store change", async () => {
   const SyntheticSchema = Type.Object(
     {
       version: Type.Literal(1),
@@ -688,14 +703,20 @@ test("a synthetic kind registered at construction round-trips with no store chan
     settings: () => ws.settings,
     clock: ws.clock,
   });
-  const record = { version: 1, id: uuid(77), label: "worker", kind: "synthetic", note: "hello" };
-  const stored = store.append(box(), "synthetic" as never, record as never);
+  const record = {
+    version: 1,
+    id: uuid(77),
+    label: "worker",
+    kind: "synthetic",
+    note: "hello",
+  };
+  const stored = await store.append(box(), "synthetic" as never, record as never);
   assert.equal(stored.seq, 1);
   assert.ok(existsSync(join(box(), "to-moon", `000000000001-synthetic-note-${uuid(77)}.json`)));
   assert.deepEqual(store.list(box(), ["synthetic" as never]), [{ seq: 1, record }]);
   assert.deepEqual(store.read(box(), "synthetic" as never, uuid(77)), { seq: 1, record });
   // Its size limit key is honored: startupLimitBytes defaults to 2048 bytes.
-  assertMailboxError(
+  await assertMailboxRejects(
     () =>
       store.append(
         box(),
@@ -730,19 +751,19 @@ test("two kinds sharing a prefix, or one kind registered twice, are refused at c
 
 // -- dedupe (A9) ----------------------------------------------------------------------------
 
-test("markProcessed makes isProcessed true for that side and id only", () => {
+test("markProcessed makes isProcessed true for that side and id only", async () => {
   assert.equal(ws.store.isProcessed(box(), "child", uuid(1)), false);
-  ws.store.markProcessed(box(), "child", uuid(1));
+  await ws.store.markProcessed(box(), "child", uuid(1));
   assert.equal(ws.store.isProcessed(box(), "child", uuid(1)), true);
   assert.equal(ws.store.isProcessed(box(), "child", uuid(2)), false);
   assert.equal(ws.store.isProcessed(box(), "owner", uuid(1)), false);
-  ws.store.markProcessed(box(), "child", uuid(1));
+  await ws.store.markProcessed(box(), "child", uuid(1));
   assert.equal(readdirSync(box()).filter((n) => n.startsWith("processed-")).length, 1);
 });
 
-test("processed ids are durable across store instances and a redelivered record is recognised", () => {
-  ws.store.append(box(), "request", request(1));
-  ws.store.markProcessed(box(), "child", uuid(1));
+test("processed ids are durable across store instances and a redelivered record is recognised", async () => {
+  await ws.store.append(box(), "request", request(1));
+  await ws.store.markProcessed(box(), "child", uuid(1));
   const reopened = new FileMailboxStore({
     mailboxRoot: ws.mailboxRoot,
     peersRoot: ws.peersRoot,
@@ -757,11 +778,11 @@ test("processed ids are durable across store instances and a redelivered record 
   assert.deepEqual(redelivered, []);
 });
 
-test("the processed set forgets the oldest ids beyond mailbox.processedIdLimit", () => {
+test("the processed set forgets the oldest ids beyond mailbox.processedIdLimit", async () => {
   const small = storeWorkspace(settingsWith({ mailbox: { processedIdLimit: 64 } }));
   try {
     const mb = small.store.locate("scope-session", "worker");
-    for (let i = 1; i <= 66; i++) small.store.markProcessed(mb, "owner", uuid(i));
+    for (let i = 1; i <= 66; i++) await small.store.markProcessed(mb, "owner", uuid(i));
     assert.equal(small.store.isProcessed(mb, "owner", uuid(1)), false);
     assert.equal(small.store.isProcessed(mb, "owner", uuid(2)), false);
     assert.equal(small.store.isProcessed(mb, "owner", uuid(3)), true);
@@ -784,14 +805,14 @@ test("claim is exclusive with a code, and a released claim can be retaken", () =
   ws.store.claim(box())();
 });
 
-test("reset removes records and state files but keeps the claim and the sequence counter", () => {
+test("reset removes records and state files but keeps the claim and the sequence counter", async () => {
   const release = ws.store.claim(box());
   ws.store.writeState(box(), agentState());
   ws.store.writeStartup(box(), startupReady());
   ws.store.writeBootstrap(box(), bootstrap());
-  ws.store.append(box(), "request", request(1));
-  ws.store.append(box(), "result", result(2, uuid(1)));
-  ws.store.markProcessed(box(), "child", uuid(1));
+  await ws.store.append(box(), "request", request(1));
+  await ws.store.append(box(), "result", result(2, uuid(1)));
+  await ws.store.markProcessed(box(), "child", uuid(1));
   ws.store.reset(box());
   assert.equal(ws.store.readState(box()), undefined);
   assert.equal(ws.store.readStartup(box()), undefined);
@@ -799,13 +820,13 @@ test("reset removes records and state files but keeps the claim and the sequence
   assert.deepEqual(ws.store.list(box(), ["request", "result"]), []);
   assert.equal(ws.store.isProcessed(box(), "child", uuid(1)), false);
   assertMailboxError(() => ws.store.claim(box()), "MAILBOX_CLAIM_OCCUPIED");
-  assert.equal(ws.store.append(box(), "request", request(3)).seq, 2);
+  assert.equal((await ws.store.append(box(), "request", request(3))).seq, 2);
   release();
 });
 
-test("remove deletes the whole mailbox and tolerates a missing one", () => {
+test("remove deletes the whole mailbox and tolerates a missing one", async () => {
   ws.store.writeState(box(), agentState());
-  ws.store.append(box(), "request", request(1));
+  await ws.store.append(box(), "request", request(1));
   ws.store.remove(box());
   assert.equal(existsSync(box()), false);
   ws.store.remove(box());
@@ -855,7 +876,7 @@ test("scan of a root that does not exist is empty, and issues are capped by mail
 
 // -- retention GC ---------------------------------------------------------------------------
 
-test("collect removes settled and exited mailboxes older than the cutoff and keeps the rest", () => {
+test("collect removes settled and exited mailboxes older than the cutoff and keeps the rest", async () => {
   const retention = ws.settings.mailbox.retentionMs;
   const now = ws.clock.now();
   const cases: Record<string, Parameters<typeof agentState>[0]> = {
@@ -869,7 +890,7 @@ test("collect removes settled and exited mailboxes older than the cutoff and kee
   for (const [label, patch] of Object.entries(cases)) {
     boxes[label] = ws.store.locate("scope-session", label);
     ws.store.writeState(boxes[label], agentState({ label, ...patch }));
-    ws.store.append(boxes[label], "request", request(1));
+    await ws.store.append(boxes[label], "request", request(1));
   }
   const report = ws.store.collect(ws.store.retentionCutoff());
   assert.deepEqual(report.removed.sort(), [boxes.oldSettled, boxes.oldExited].sort());
@@ -952,16 +973,16 @@ function retentionWorkspace(
   return { w, store, mb };
 }
 
-test("collect removes a mailbox whose processed result fell out of the processed window", () => {
+test("collect removes a mailbox whose processed result fell out of the processed window", async () => {
   const { w, store, mb } = retentionWorkspace();
   try {
     // 70 owner records, all processed in order: only the last 64 ids are remembered.
     for (let n = 1; n <= 69; n++) {
-      store.append(mb, "ownerMessage", ownerMessageRecord(n));
-      store.markProcessed(mb, "owner", uuid(n));
+      await store.append(mb, "ownerMessage", ownerMessageRecord(n));
+      await store.markProcessed(mb, "owner", uuid(n));
     }
-    store.append(mb, "result", result(70, uuid(900)));
-    store.markProcessed(mb, "owner", uuid(70));
+    await store.append(mb, "result", result(70, uuid(900)));
+    await store.markProcessed(mb, "owner", uuid(70));
     assert.equal(store.isProcessed(mb, "owner", uuid(1)), false, "the window really overflowed");
     const report = store.collect(w.clock.now());
     assert.deepEqual(report.removed, [mb]);
@@ -971,14 +992,14 @@ test("collect removes a mailbox whose processed result fell out of the processed
   }
 });
 
-test("collect removes a mailbox whose old result id was forgotten and ignores owner messages", () => {
+test("collect removes a mailbox whose old result id was forgotten and ignores owner messages", async () => {
   const { w, store, mb } = retentionWorkspace();
   try {
-    store.append(mb, "result", result(1, uuid(900)));
-    store.markProcessed(mb, "owner", uuid(1));
+    await store.append(mb, "result", result(1, uuid(900)));
+    await store.markProcessed(mb, "owner", uuid(1));
     for (let n = 2; n <= 70; n++) {
-      store.append(mb, "ownerMessage", ownerMessageRecord(n));
-      store.markProcessed(mb, "owner", uuid(n));
+      await store.append(mb, "ownerMessage", ownerMessageRecord(n));
+      await store.markProcessed(mb, "owner", uuid(n));
     }
     assert.equal(store.isProcessed(mb, "owner", uuid(1)), false);
     assert.deepEqual(store.collect(w.clock.now()).removed, [mb]);
@@ -987,14 +1008,14 @@ test("collect removes a mailbox whose old result id was forgotten and ignores ow
   }
 });
 
-test("collect keeps a mailbox with an unprocessed result and says why, once", () => {
+test("collect keeps a mailbox with an unprocessed result and says why, once", async () => {
   const { w, store, mb } = retentionWorkspace();
   try {
     for (let n = 1; n <= 70; n++) {
-      store.append(mb, "ownerMessage", ownerMessageRecord(n));
-      store.markProcessed(mb, "owner", uuid(n));
+      await store.append(mb, "ownerMessage", ownerMessageRecord(n));
+      await store.markProcessed(mb, "owner", uuid(n));
     }
-    store.append(mb, "result", result(71, uuid(900)));
+    await store.append(mb, "result", result(71, uuid(900)));
     const first = store.collect(w.clock.now());
     assert.deepEqual(first.removed, []);
     assert.equal(first.issues.length, 1);
@@ -1006,24 +1027,24 @@ test("collect keeps a mailbox with an unprocessed result and says why, once", ()
     const second = store.collect(w.clock.now());
     assert.deepEqual(second.removed, []);
     assert.deepEqual(second.issues, [], "no repeated notice on the next sweep");
-    store.markProcessed(mb, "owner", uuid(71));
+    await store.markProcessed(mb, "owner", uuid(71));
     assert.deepEqual(store.collect(w.clock.now()).removed, [mb]);
   } finally {
     w.cleanup();
   }
 });
 
-test("a kept mailbox whose notice hit the issue limit is reported on a later sweep", () => {
+test("a kept mailbox whose notice hit the issue limit is reported on a later sweep", async () => {
   const { w, store, mb } = retentionWorkspace(undefined, undefined, 1);
   try {
     const other = store.locate("scope-session", "worker-two");
     store.writeState(other, agentState({ lifecycle: "settled", updatedAt: 1 }));
     for (const box of [mb, other]) {
       for (let n = 1; n <= 70; n++) {
-        store.append(box, "ownerMessage", ownerMessageRecord(n));
-        store.markProcessed(box, "owner", uuid(n));
+        await store.append(box, "ownerMessage", ownerMessageRecord(n));
+        await store.markProcessed(box, "owner", uuid(n));
       }
-      store.append(box, "result", result(71, uuid(900)));
+      await store.append(box, "result", result(71, uuid(900)));
     }
     const first = store.collect(w.clock.now());
     const second = store.collect(w.clock.now());
@@ -1039,12 +1060,12 @@ test("a kept mailbox whose notice hit the issue limit is reported on a later swe
   }
 });
 
-test("collect keeps an unprocessed result while the processed set has never overflowed", () => {
+test("collect keeps an unprocessed result while the processed set has never overflowed", async () => {
   const { w, store, mb } = retentionWorkspace();
   try {
-    store.append(mb, "result", result(1, uuid(900)));
-    store.append(mb, "ownerMessage", ownerMessageRecord(2));
-    store.markProcessed(mb, "owner", uuid(2));
+    await store.append(mb, "result", result(1, uuid(900)));
+    await store.append(mb, "ownerMessage", ownerMessageRecord(2));
+    await store.markProcessed(mb, "owner", uuid(2));
     assert.deepEqual(store.collect(w.clock.now()).removed, []);
     assert.equal(existsSync(mb), true);
   } finally {
@@ -1052,11 +1073,11 @@ test("collect keeps an unprocessed result while the processed set has never over
   }
 });
 
-test("collect reads record names, not record bodies: a damaged processed result does not block removal", () => {
+test("collect reads record names, not record bodies: a damaged processed result does not block removal", async () => {
   const { w, store, mb } = retentionWorkspace();
   try {
-    store.append(mb, "result", result(1, uuid(900)));
-    store.markProcessed(mb, "owner", uuid(1));
+    await store.append(mb, "result", result(1, uuid(900)));
+    await store.markProcessed(mb, "owner", uuid(1));
     const file = join(mb, "to-owner", readdirSync(join(mb, "to-owner"))[0]!);
     writeFileSync(file, "{not json");
     const report = store.collect(w.clock.now());
@@ -1067,7 +1088,7 @@ test("collect reads record names, not record bodies: a damaged processed result 
   }
 });
 
-test("collect checks for unprocessed results while it holds the claim", () => {
+test("collect checks for unprocessed results while it holds the claim", async () => {
   let armed = false;
   let target = "";
   const held: boolean[] = [];
@@ -1083,8 +1104,8 @@ test("collect checks for unprocessed results while it holds the claim", () => {
     armed = true;
   });
   try {
-    store.append(mb, "result", result(1, uuid(900)));
-    store.markProcessed(mb, "owner", uuid(1));
+    await store.append(mb, "result", result(1, uuid(900)));
+    await store.markProcessed(mb, "owner", uuid(1));
     target = mb;
     armed = true;
     assert.deepEqual(store.collect(w.clock.now()).removed, [mb]);
@@ -1095,8 +1116,8 @@ test("collect checks for unprocessed results while it holds the claim", () => {
   }
 });
 
-test("remove with stillDead checks under the sequence locks and removes only when it returns true", () => {
-  ws.store.append(box(), "request", request(1));
+test("remove with stillDead checks under the sequence locks and removes only when it returns true", async () => {
+  await ws.store.append(box(), "request", request(1));
   let lockedDuring: string[] = [];
   const vetoed = ws.store.remove(box(), () => {
     lockedDuring = readdirSync(ws.locksDir).filter((n) => n.startsWith("mailbox-seq-"));
@@ -1116,6 +1137,92 @@ test("remove with stillDead checks under the sequence locks and removes only whe
   assert.equal(existsSync(box()), false);
   // Without stillDead, behavior is unchanged: removed, missing is fine.
   assert.equal(ws.store.remove(box()), true);
+});
+
+const seqLockOf = (directory: string) =>
+  join(ws.locksDir, `mailbox-seq-${createHash("sha256").update(directory).digest("hex")}`);
+const seqLocksLeft = () =>
+  readdirSync(ws.locksDir).filter((n) => n.startsWith("mailbox-seq-") && !n.endsWith(".queue"));
+
+test("mailboxSequenceLockPath and lockQueuePath name the lock and queue the store really uses", async () => {
+  const slow = storeWorkspace(settingsWith({ lock: { assignmentWaitMs: 40 } }));
+  try {
+    const mb = slow.store.locate("scope-session", "worker");
+    const lock = mailboxSequenceLockPath(slow.locksDir, join(mb, "to-child"));
+    const release = claimProcessLock(lock);
+    try {
+      const pending = slow.store.append(mb, "request", request(1));
+      await assert.rejects(
+        pending,
+        (e: unknown) => e instanceof MailboxError && e.code === "SEQ_LOCK_BUSY",
+      );
+      // The append found this lock busy and queued beside it: the helper path is the one it locked.
+      assert.equal(lockQueuePath(lock), `${lock}.queue`);
+    } finally {
+      release();
+    }
+    // Negative control: a lock at another directory's path does not block this append.
+    const other = claimProcessLock(mailboxSequenceLockPath(slow.locksDir, join(mb, "to-owner")));
+    try {
+      assert.equal((await slow.store.append(mb, "request", request(2))).seq, 1);
+    } finally {
+      other();
+    }
+  } finally {
+    slow.cleanup();
+  }
+});
+
+test("remove with stillDead vetoes on a busy sequence lock without waiting, calling stillDead or touching anything (#190)", async () => {
+  await ws.store.append(box(), "request", request(1));
+  // The mailbox lock is free and the first one taken; the busy one is a kind directory's, so the
+  // veto must also release what was already taken.
+  for (const held of [seqLockOf(join(box(), "to-child")), seqLockOf(box())]) {
+    const release = claimProcessLock(held);
+    try {
+      let called = false;
+      const started = performance.now();
+      assert.equal(
+        ws.store.remove(box(), () => ((called = true), true)),
+        false,
+      );
+      assert.ok(performance.now() - started < 1000, "a busy lock is not waited for");
+      assert.equal(called, false, "stillDead is not asked while a writer is active");
+      assert.equal(existsSync(box()), true, "nothing was removed");
+      assert.equal(ws.store.list(box(), ["request"]).length, 1);
+      assert.deepEqual(seqLocksLeft(), [basename(held)], "only the writer's lock is left held");
+    } finally {
+      release();
+    }
+  }
+  // Negative control: once no writer holds a lock the same call removes the mailbox.
+  assert.equal(
+    ws.store.remove(box(), () => true),
+    true,
+  );
+  assert.equal(existsSync(box()), false);
+});
+
+test("remove with stillDead vetoes while a writer is queued for a sequence lock", async () => {
+  await ws.store.append(box(), "request", request(1));
+  const queue = `${seqLockOf(join(box(), "to-child"))}.queue`;
+  mkdirSync(queue, { recursive: true });
+  const ticket = join(
+    queue,
+    `${String(Date.now()).padStart(15, "0")}-${process.pid}-${randomUUID()}`,
+  );
+  writeFileSync(ticket, "{}"); // unverifiable owner: counts as live until the wait bound passes
+  assert.equal(
+    ws.store.remove(box(), () => true),
+    false,
+  );
+  assert.equal(existsSync(box()), true);
+  assert.deepEqual(seqLocksLeft(), [], "no lock was left held");
+  rmSync(queue, { recursive: true });
+  assert.equal(
+    ws.store.remove(box(), () => true),
+    true,
+  );
 });
 
 test("collect and remove refuse a mailbox that is a symlink and leave its target alone", () => {
@@ -1140,7 +1247,7 @@ test("collect and remove refuse a mailbox that is a symlink and leave its target
   }
 });
 
-test("a mailbox reached through a symlinked root is the same mailbox as through the real root", () => {
+test("a mailbox reached through a symlinked root is the same mailbox as through the real root", async () => {
   const link = join(ws.dir, "link-to-mailboxes");
   mkdirSync(ws.mailboxRoot, { recursive: true });
   symlinkSync(ws.mailboxRoot, link);
@@ -1153,15 +1260,15 @@ test("a mailbox reached through a symlinked root is the same mailbox as through 
     clock: ws.clock,
   });
   assert.equal(viaLink.locate("scope-session", "worker"), box());
-  assert.equal(ws.store.append(box(), "request", request(1)).seq, 1);
+  assert.equal((await ws.store.append(box(), "request", request(1))).seq, 1);
   // The link spelling of the same directory is accepted and shares the sequence counter.
-  assert.equal(viaLink.append(join(link, basename(box())), "request", request(2)).seq, 2);
+  assert.equal((await viaLink.append(join(link, basename(box())), "request", request(2))).seq, 2);
 });
 
-test("collect sweeps stale temp files but never a fresh one, a link or a real record", () => {
+test("collect sweeps stale temp files but never a fresh one, a link or a real record", async () => {
   const mb = box();
   ws.store.writeState(mb, agentState({ lifecycle: "running", updatedAt: ws.clock.now() }));
-  ws.store.append(mb, "request", request(1));
+  await ws.store.append(mb, "request", request(1));
   const requests = join(mb, KINDS.find((def) => def.name === "request")!.storage.directory);
   const ancient = new Date(1000);
   const stale = [join(mb, ".state.json.aaa.tmp"), join(requests, ".r.bbb.tmp")];
@@ -1184,10 +1291,10 @@ test("collect sweeps stale temp files but never a fresh one, a link or a real re
   assert.equal(existsSync(record), true);
 });
 
-test("collect never sweeps a symlinked direction directory into an outside directory", () => {
+test("collect never sweeps a symlinked direction directory into an outside directory", async () => {
   const mb = box();
   ws.store.writeState(mb, agentState({ lifecycle: "running", updatedAt: ws.clock.now() }));
-  ws.store.append(mb, "request", request(1));
+  await ws.store.append(mb, "request", request(1));
   const requests = join(mb, KINDS.find((def) => def.name === "request")!.storage.directory);
   const outside = mkdtempSync(join(tmpdir(), "pelegate-outside-"));
   try {
@@ -1205,13 +1312,13 @@ test("collect never sweeps a symlinked direction directory into an outside direc
 
 // -- watching -------------------------------------------------------------------------------
 
-test("watch falls back to polling every mailbox.watchFallbackPollMs and reports only changes", () => {
+test("watch falls back to polling every mailbox.watchFallbackPollMs and reports only changes", async () => {
   mkdirSync(box(), { recursive: true });
   let calls = 0;
   const stop = ws.store.watch(box(), () => calls++);
   ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
   assert.equal(calls, 0, "no change, no callback");
-  ws.store.append(box(), "request", request(1));
+  await ws.store.append(box(), "request", request(1));
   ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
   assert.ok(calls >= 1, "poll noticed the new record");
   const seen = calls;
@@ -1219,7 +1326,7 @@ test("watch falls back to polling every mailbox.watchFallbackPollMs and reports 
   assert.equal(calls, seen, "quiet again");
   stop();
   stop();
-  ws.store.append(box(), "request", request(2));
+  await ws.store.append(box(), "request", request(2));
   ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
   assert.equal(calls, seen, "stopped watchers stay quiet");
 });
@@ -1276,7 +1383,7 @@ test("watch sees a change through fs.watch before any poll (real clock, poll set
   // for its full five seconds after the last test finished.
   let guard: ReturnType<typeof setTimeout> | undefined;
   try {
-    store.append(box(), "request", request(1));
+    await store.append(box(), "request", request(1));
     await Promise.race([
       changed,
       new Promise((_, reject) => {
@@ -1436,15 +1543,15 @@ test("watchAll does not call back when a wake-up changed nothing in scope", asyn
   }
 });
 
-test("watchAll with content reports a record or a processed mark that no state write accompanies", () => {
+test("watchAll with content reports a record or a processed mark that no state write accompanies", async () => {
   const mine = scopedBox("scope-a", "one");
   let calls = 0;
   const stop = ws.store.watchAll(() => calls++, { scopeId: "scope-a", content: true });
   try {
-    ws.store.append(mine, "request", request(1));
+    await ws.store.append(mine, "request", request(1));
     ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
     assert.equal(calls, 1, "a record");
-    ws.store.markProcessed(mine, "owner", uuid(1));
+    await ws.store.markProcessed(mine, "owner", uuid(1));
     ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
     assert.equal(calls, 2, "a processed mark");
   } finally {
@@ -1453,7 +1560,7 @@ test("watchAll with content reports a record or a processed mark that no state w
   let stateOnly = 0;
   const stopState = ws.store.watchAll(() => stateOnly++, { scopeId: "scope-a" });
   try {
-    ws.store.append(mine, "request", request(2));
+    await ws.store.append(mine, "request", request(2));
     ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
     assert.equal(stateOnly, 0, "without content only state and existence count");
   } finally {
@@ -1521,7 +1628,7 @@ test("a mailbox whose state cannot be read is not read again until its file chan
   assert.equal(fixed.entries.length, 1);
 });
 
-test("the poll backs off while nothing changes and returns to its base on a change", () => {
+test("the poll backs off while nothing changes and returns to its base on a change", async () => {
   const base = 1000;
   const settings = settingsWith({
     mailbox: { watchFallbackPollMs: base, watchFallbackPollMaxMs: 4000 },
@@ -1540,12 +1647,12 @@ test("the poll backs off while nothing changes and returns to its base on a chan
   try {
     // Quiet ticks at 1000, 3000 and 7000 double the delay up to the ceiling of 4000.
     ws.clock.advance(7000);
-    store.append(box(), "request", request(1));
+    await store.append(box(), "request", request(1));
     ws.clock.advance(3999);
     assert.equal(calls, 0, "the next tick is a full ceiling away, not one base interval");
     ws.clock.advance(1);
     assert.equal(calls, 1, "found at the backed-off interval");
-    store.append(box(), "request", request(2));
+    await store.append(box(), "request", request(2));
     ws.clock.advance(base);
     assert.equal(calls, 2, "the interval is back at its base after a change");
   } finally {
@@ -1553,7 +1660,7 @@ test("the poll backs off while nothing changes and returns to its base on a chan
   }
 });
 
-test("on the default settings the poll backs off to ten seconds and a change resets it", () => {
+test("on the default settings the poll backs off to ten seconds and a change resets it", async () => {
   assert.equal(DEFAULTS.mailbox.watchFallbackPollMs, 1000);
   assert.equal(DEFAULTS.mailbox.watchFallbackPollMaxMs, 10000);
   const store = new FileMailboxStore({
@@ -1570,12 +1677,12 @@ test("on the default settings the poll backs off to ten seconds and a change res
   try {
     // Quiet ticks at 1, 3, 7 and 15 seconds leave the interval at its ten-second ceiling.
     ws.clock.advance(15000);
-    store.append(box(), "request", request(1));
+    await store.append(box(), "request", request(1));
     ws.clock.advance(9999);
     assert.equal(calls, 0);
     ws.clock.advance(1);
     assert.equal(calls, 1, "found by the poll at the ceiling");
-    store.append(box(), "request", request(2));
+    await store.append(box(), "request", request(2));
     ws.clock.advance(DEFAULTS.mailbox.watchFallbackPollMs);
     assert.equal(calls, 2, "one base interval after a change");
   } finally {
@@ -1583,7 +1690,7 @@ test("on the default settings the poll backs off to ten seconds and a change res
   }
 });
 
-test("a poll ceiling below the base interval leaves the base interval", () => {
+test("a poll ceiling below the base interval leaves the base interval", async () => {
   const settings = settingsWith({
     mailbox: { watchFallbackPollMs: 1000, watchFallbackPollMaxMs: 50 },
   });
@@ -1600,7 +1707,7 @@ test("a poll ceiling below the base interval leaves the base interval", () => {
   const stop = store.watch(box(), () => calls++);
   try {
     ws.clock.advance(5000);
-    store.append(box(), "request", request(1));
+    await store.append(box(), "request", request(1));
     ws.clock.advance(1000);
     assert.equal(calls, 1);
   } finally {
@@ -1608,15 +1715,15 @@ test("a poll ceiling below the base interval leaves the base interval", () => {
   }
 });
 
-test("processedIds is a snapshot of the marked ids and fails like isProcessed on a damaged file", () => {
+test("processedIds is a snapshot of the marked ids and fails like isProcessed on a damaged file", async () => {
   assert.deepEqual([...ws.store.processedIds(box(), "owner")], [], "no file reads as empty");
-  ws.store.markProcessed(box(), "owner", uuid(1));
-  ws.store.markProcessed(box(), "owner", uuid(2));
-  ws.store.markProcessed(box(), "child", uuid(3));
+  await ws.store.markProcessed(box(), "owner", uuid(1));
+  await ws.store.markProcessed(box(), "owner", uuid(2));
+  await ws.store.markProcessed(box(), "child", uuid(3));
   const owner = ws.store.processedIds(box(), "owner");
   assert.deepEqual([...owner].sort(), [uuid(1), uuid(2)], "one side's ids only");
   assert.equal(owner.has(uuid(3)), false);
-  ws.store.markProcessed(box(), "owner", uuid(4));
+  await ws.store.markProcessed(box(), "owner", uuid(4));
   assert.equal(owner.has(uuid(4)), false, "a mark made after the snapshot is not in it");
   assert.equal(
     ws.store.processedIds(box(), "owner").has(uuid(4)),
@@ -1694,9 +1801,9 @@ test("watchAll sees a state written into a mailbox claimed by another process, l
   }
 });
 
-test("files written atomically leave no temp files behind", () => {
+test("files written atomically leave no temp files behind", async () => {
   ws.store.writeState(box(), agentState());
-  ws.store.append(box(), "request", request(1));
+  await ws.store.append(box(), "request", request(1));
   const all = [box(), join(box(), "to-child")].flatMap((d) => readdirSync(d));
   assert.deepEqual(
     all.filter((n) => n.endsWith(".tmp")),

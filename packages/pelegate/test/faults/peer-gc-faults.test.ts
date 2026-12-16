@@ -11,6 +11,7 @@ import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs
 import { join } from "node:path";
 import test from "node:test";
 import type { Outcome } from "../../src/ports/services.ts";
+import { recordFileName } from "../../src/kinds/naming.ts";
 import { LABEL_PEER, LABEL_PEER_CWD, LABEL_PEER_NAME } from "../../src/services/peers.ts";
 import type { PeerInboxCollector } from "../../src/services/peers.ts";
 import { FilePeerInboxCollector } from "../../src/store/peer-gc.ts";
@@ -34,23 +35,30 @@ function expectOk<V>(outcome: Outcome<V>): V {
 }
 
 /** A dead session's inbox holding one message and one processed mark, last written `ageMs` ago. */
-function deadInbox(p: PeerWorld, id: string, ageMs: number): string {
+async function deadInbox(p: PeerWorld, id: string, ageMs: number): Promise<string> {
   const inbox = p.inbox(id);
   const record = peerRecord(50, ALICE, id, p.w.clock.now());
-  p.store.append(inbox, "peerMessage", record);
-  p.store.markProcessed(inbox, "peer", record.id);
+  await p.store.append(inbox, "peerMessage", record);
+  await p.store.markProcessed(inbox, "peer", record.id);
   const old = Date.now() - ageMs;
   for (const path of [join(inbox, "inbox"), inbox]) setMtime(path, old);
   return inbox;
 }
 
 /** Appends `n` messages from `from` created at `createdAt`; marks the first `processed` of them. */
-function fill(p: PeerWorld, to: string, from: number, n: number, createdAt: number, processed = n) {
+async function fill(
+  p: PeerWorld,
+  to: string,
+  from: number,
+  n: number,
+  createdAt: number,
+  processed = n,
+): Promise<string[]> {
   const ids: string[] = [];
   for (let i = 0; i < n; i++) {
     const record = peerRecord(from + i, ALICE, to, createdAt);
-    p.store.append(p.inbox(to), "peerMessage", record);
-    if (i < processed) p.store.markProcessed(p.inbox(to), "peer", record.id);
+    await p.store.append(p.inbox(to), "peerMessage", record);
+    if (i < processed) await p.store.markProcessed(p.inbox(to), "peer", record.id);
     ids.push(record.id);
   }
   return ids;
@@ -68,8 +76,8 @@ test("clock jumps far ahead: a live peer keeps its undelivered messages and its 
   const bob = await p.session(BOB, "bob");
   await alice.svc.start();
   await bob.svc.start();
-  const [done, pending] = fill(p, BOB, 1, 2, p.w.clock.now(), 1);
-  deadInbox(p, DEAD, 2 * DAY);
+  const [done, pending] = await fill(p, BOB, 1, 2, p.w.clock.now(), 1);
+  await deadInbox(p, DEAD, 2 * DAY);
   p.clock.skew = 10 * YEAR;
   const report = expectOk(await alice.svc.collectGarbage());
   assert.deepEqual(remaining(p, BOB), [pending], "the undelivered message survives");
@@ -90,8 +98,8 @@ test("clock jumps backwards: nothing is reclaimed, and the next sweep with the r
   const bob = await p.session(BOB, "bob");
   await alice.svc.start();
   await bob.svc.start();
-  fill(p, BOB, 1, 2, p.w.clock.now() - 2 * YEAR); // processed and a year past retention
-  deadInbox(p, DEAD, 2 * DAY);
+  await fill(p, BOB, 1, 2, p.w.clock.now() - 2 * YEAR); // processed and a year past retention
+  await deadInbox(p, DEAD, 2 * DAY);
   p.clock.skew = -5 * YEAR;
   const during = expectOk(await alice.svc.collectGarbage());
   assert.deepEqual(during.removedInboxes, []);
@@ -111,7 +119,7 @@ test("sweeps keep running after the clock went backwards and forwards: the perio
   const alice = await p.session(ALICE, "alice");
   await alice.svc.start();
   await p.w.clock.advanceAsync(0);
-  const dead = deadInbox(p, DEAD, 2 * DAY);
+  const dead = await deadInbox(p, DEAD, 2 * DAY);
   p.clock.skew = -3 * YEAR;
   await p.w.clock.advanceAsync(p.settings.mailbox.gcIntervalMs);
   assert.ok(existsSync(dead), "kept while the clock reads the past");
@@ -129,7 +137,10 @@ test("a sender clock ahead of the receiver: its processed message waits until th
   await alice.svc.start();
   await bob.svc.start();
   const now = p.w.clock.now();
-  const [old, ahead] = [fill(p, BOB, 1, 1, now - 2 * YEAR)[0]!, fill(p, BOB, 2, 1, now + DAY)[0]!];
+  const [old, ahead] = [
+    (await fill(p, BOB, 1, 1, now - 2 * YEAR))[0]!,
+    (await fill(p, BOB, 2, 1, now + DAY))[0]!,
+  ];
   expectOk(await alice.svc.collectGarbage());
   assert.deepEqual(remaining(p, BOB), [ahead], "future-dated message kept, old one trimmed");
   assert.ok(!remaining(p, BOB).includes(old), "the old processed message was trimmed");
@@ -153,7 +164,7 @@ test("a processed message dated absurdly far in the future is eventually reclaim
   const p = peerWorld(t);
   const alice = await p.session(ALICE, "alice");
   await alice.svc.start();
-  fill(p, ALICE, 1, 1, Number.MAX_SAFE_INTEGER);
+  await fill(p, ALICE, 1, 1, Number.MAX_SAFE_INTEGER);
   p.clock.skew = 50 * YEAR;
   expectOk(await alice.svc.collectGarbage());
   assert.deepEqual(remaining(p, ALICE), []);
@@ -164,7 +175,7 @@ test("a dead inbox with an mtime slightly in the future is kept, then collected 
   const p = peerWorld(t);
   const alice = await p.session(ALICE, "alice");
   await alice.svc.start();
-  const inbox = deadInbox(p, DEAD, 0);
+  const inbox = await deadInbox(p, DEAD, 0);
   for (const path of [join(inbox, "inbox"), inbox]) setMtime(path, Date.now() + DAY);
   assert.deepEqual(expectOk(await alice.svc.collectGarbage()).removedInboxes, []);
   p.clock.skew = 2 * DAY + p.settings.peers.deadInboxGraceMs;
@@ -176,7 +187,7 @@ test("a dead inbox with an mtime decades in the future is eventually reclaimed",
   const p = peerWorld(t);
   const alice = await p.session(ALICE, "alice");
   await alice.svc.start();
-  const inbox = deadInbox(p, DEAD, 0);
+  const inbox = await deadInbox(p, DEAD, 0);
   for (const path of [join(inbox, "inbox"), inbox]) setMtime(path, Date.now() + 30 * YEAR);
   p.clock.skew = 2 * p.settings.peers.deadInboxGraceMs;
   assert.deepEqual(expectOk(await alice.svc.collectGarbage()).removedInboxes, [DEAD]);
@@ -188,7 +199,7 @@ test("a dead inbox with a far-future directory mtime but a recent write is still
   const p = peerWorld(t);
   const alice = await p.session(ALICE, "alice");
   await alice.svc.start();
-  const inbox = deadInbox(p, DEAD, 0);
+  const inbox = await deadInbox(p, DEAD, 0);
   setMtime(inbox, Date.now() + 30 * YEAR);
   assert.deepEqual(expectOk(await alice.svc.collectGarbage()).removedInboxes, []);
   assert.ok(existsSync(inbox));
@@ -203,8 +214,8 @@ test("hc listing fails while the clock is far ahead: the sweep fails closed and 
   const bob = await p.session(BOB, "bob");
   await alice.svc.start();
   await bob.svc.start();
-  fill(p, BOB, 1, 1, 1, 0);
-  const dead = deadInbox(p, DEAD, 2 * DAY);
+  await fill(p, BOB, 1, 1, 1, 0);
+  const dead = await deadInbox(p, DEAD, 2 * DAY);
   p.clock.skew = 10 * YEAR;
   p.w.hc.failOnce("terminal.list", { kind: "connect", message: "hc is not running" });
   const outcome = await alice.svc.collectGarbage();
@@ -225,14 +236,14 @@ test("the sweeping session never collects its own inbox even when its label coul
   const alice = await p.session(ALICE, "alice");
   p.w.hc.failAlways("terminal.label", { kind: "connect", message: "hc is not running" });
   await alice.svc.start();
-  const own = deadInbox(p, ALICE, 5 * DAY);
+  const own = await deadInbox(p, ALICE, 5 * DAY);
   p.w.hc.clearFailures("terminal.label");
   p.clock.skew = 10 * YEAR;
   const report = expectOk(await alice.svc.collectGarbage());
   assert.ok(existsSync(own), "own inbox kept");
   assert.deepEqual(report.removedInboxes, []);
   // Negative control: the same inbox under another id is removed.
-  const other = deadInbox(p, DEAD, 5 * DAY);
+  const other = await deadInbox(p, DEAD, 5 * DAY);
   assert.deepEqual(expectOk(await alice.svc.collectGarbage()).removedInboxes, [DEAD]);
   assert.equal(existsSync(other), false);
 });
@@ -271,13 +282,13 @@ test("partial registrations of dead sessions are removed without being read: tru
   assert.ok(existsSync(p.inbox(a)));
 });
 
-test("a damaged entry never blocks the rest of the sweep: a misnamed directory, an unreadable live inbox and a plain file are reported or skipped while dead inboxes still go", (t) => {
+test("a damaged entry never blocks the rest of the sweep: a misnamed directory, an unreadable live inbox and a plain file are reported or skipped while dead inboxes still go", async (t) => {
   // Source: brief (never wedges); per-entry try/catch in FilePeerInboxCollector.collect.
   const p = peerWorld(t);
   const live = "bbbbbbbb-0000-4000-8000-0000000000b1";
   mkdirSync(join(p.peersRoot, "bad name"), { recursive: true }); // peerInbox() refuses it
   writeFileSync(join(p.peersRoot, "stray-file"), "debris");
-  p.store.append(p.inbox(live), "peerMessage", peerRecord(1, ALICE, live, 1));
+  await p.store.append(p.inbox(live), "peerMessage", peerRecord(1, ALICE, live, 1));
   writeFileSync(
     join(p.inbox(live), "inbox", `000000000002-peer-message-${peerRecord(2, ALICE, live).id}.json`),
     "",
@@ -303,15 +314,15 @@ test("a damaged entry never blocks the rest of the sweep: a misnamed directory, 
   rmSync(
     join(p.inbox(live), "inbox", `000000000002-peer-message-${peerRecord(2, ALICE, live).id}.json`),
   );
-  p.store.markProcessed(p.inbox(live), "peer", peerRecord(1, ALICE, live).id);
+  await p.store.markProcessed(p.inbox(live), "peer", peerRecord(1, ALICE, live).id);
   assert.equal(sweepAll(p, [live]).removedMessages, 1);
 });
 
-test("an unreadable live inbox holds back trimming of its other processed messages, is reported on every sweep, and recovers when the file is removed", (t) => {
+test("an unreadable live inbox holds back trimming of its other processed messages, is reported on every sweep, and recovers when the file is removed", async (t) => {
   // Source: peer-gc.ts #trimLive; list() is all-or-nothing per inbox.
   const p = peerWorld(t);
   const live = "bbbbbbbb-0000-4000-8000-0000000000b1";
-  fill(p, live, 1, 2, 1);
+  await fill(p, live, 1, 2, 1);
   const bad = join(
     p.inbox(live),
     "inbox",
@@ -379,7 +390,7 @@ test("a collector that throws once does not stop the periodic sweep", async (t) 
   await p.w.clock.advanceAsync(0);
   assert.equal(calls, 1);
   assert.ok(p.w.logger.at("error").length > 0, "the failure is logged, not swallowed");
-  const dead = deadInbox(p, DEAD, 2 * DAY);
+  const dead = await deadInbox(p, DEAD, 2 * DAY);
   await p.w.clock.advanceAsync(p.settings.mailbox.gcIntervalMs);
   assert.equal(calls, 2);
   assert.equal(existsSync(dead), false, "the next tick swept normally");
@@ -395,7 +406,7 @@ test("GC collects a stopped peer's inbox and the same session re-registers: it g
   const bob = await p.session(BOB, "bob");
   await alice.svc.start();
   await bob.svc.start();
-  const [id] = fill(p, BOB, 900, 1, p.w.clock.now(), 1);
+  const [id] = await fill(p, BOB, 900, 1, p.w.clock.now(), 1);
   await bob.svc.stop();
   for (const path of [join(p.inbox(BOB), "inbox"), p.inbox(BOB)])
     setMtime(path, Date.now() - 2 * DAY);
@@ -413,10 +424,10 @@ test("GC collects a stopped peer's inbox and the same session re-registers: it g
   assert.equal(existsSync(p.inbox(BOB)), true);
 });
 
-test("GC with a stale live list: a message written to a just re-registered peer is protected by the write grace, and only a cutoff past its mtime removes it", (t) => {
+test("GC with a stale live list: a message written to a just re-registered peer is protected by the write grace, and only a cutoff past its mtime removes it", async (t) => {
   // Source: peer-gc.ts decision on the dead-inbox grace; GC runs on an hc listing taken earlier.
   const p = peerWorld(t);
-  fill(p, BOB, 1, 1, 1, 0); // written just now to a peer the stale list does not know
+  await fill(p, BOB, 1, 1, 1, 0); // written just now to a peer the stale list does not know
   const report = p.collector.collect({
     liveSessionIds: new Set(),
     olderThan: Date.now() - 1,
@@ -433,9 +444,9 @@ test("GC with a stale live list: a message written to a just re-registered peer 
   assert.deepEqual(forced.removedInboxes, [BOB]);
 });
 
-test("GC removal racing a sender that just re-registered the peer: a message appended between the dead check and the delete survives", (t) => {
+test("GC removal racing a sender that just re-registered the peer: a message appended between the dead check and the delete survives", async (t) => {
   const p = peerWorld(t);
-  const id = deadInbox(p, DEAD, 2 * DAY);
+  const id = await deadInbox(p, DEAD, 2 * DAY);
   const late = peerRecord(77, ALICE, DEAD, Date.now());
   const racing = new FilePeerInboxCollector({
     peersRoot: p.peersRoot,
@@ -446,7 +457,12 @@ test("GC removal racing a sender that just re-registered the peer: a message app
         const value = Reflect.get(target, prop, target) as unknown;
         if (prop === "remove")
           return (box: string, stillDead?: () => boolean) => {
-            target.append(box, "peerMessage", late); // the re-registered peer's first message
+            // The re-registered peer's first message, written as `append` would write it: the
+            // store's own append is asynchronous, but `remove` must stay synchronous.
+            writeFileSync(
+              join(box, "inbox", recordFileName("peer-message", 2, late.id)),
+              JSON.stringify(late),
+            );
             return target.remove(box, stillDead);
           };
         return typeof value === "function"

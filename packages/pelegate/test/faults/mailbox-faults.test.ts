@@ -15,6 +15,7 @@ import { KINDS } from "../../src/kinds/registry.ts";
 import { FileMailboxStore, MailboxError } from "../../src/store/mailbox.ts";
 import { OwnerWatcher } from "../../src/services/owner-watcher.ts";
 import { pollWatchers, writeResult, addAgent } from "../support/messaging-world.ts";
+import { settleUntil } from "../support/status-world.ts";
 import { serviceWorld, type ServiceWorld } from "../support/service-harness.ts";
 import {
   agentState,
@@ -42,13 +43,13 @@ const texts = (w: ServiceWorld) =>
 
 // -- damaged record files ----------------------------------------------------------------------
 
-test("torn record: a zero-length record file fails list naming the file and the action", () => {
+test("torn record: a zero-length record file fails list naming the file and the action", async () => {
   // Source: herdsman torn-write recovery; a power loss after rename can leave a zero-length file.
   const ws = storeWorkspace();
   try {
     const box = ws.store.locate("scope-session", "worker");
-    ws.store.append(box, "request", request(1));
-    ws.store.append(box, "request", request(2));
+    await ws.store.append(box, "request", request(1));
+    await ws.store.append(box, "request", request(2));
     const file = join(box, "to-child", `000000000002-request-${uuid(2)}.json`);
     writeFileSync(file, "");
     assert.throws(
@@ -70,12 +71,12 @@ test("torn record: a zero-length record file fails list naming the file and the 
   }
 });
 
-test("torn record: valid JSON of the wrong shape in the middle is FILE_CORRUPT naming the field; records around it stay readable", () => {
+test("torn record: valid JSON of the wrong shape in the middle is FILE_CORRUPT naming the field; records around it stay readable", async () => {
   // Source: mailbox schema check (FM-07 family).
   const ws = storeWorkspace();
   try {
     const box = ws.store.locate("scope-session", "worker");
-    for (const n of [1, 2, 3]) ws.store.append(box, "request", request(n));
+    for (const n of [1, 2, 3]) await ws.store.append(box, "request", request(n));
     const middle = join(box, "to-child", `000000000002-request-${uuid(2)}.json`);
     writeFileSync(middle, JSON.stringify({ ...request(2), text: 42 }));
     assert.throws(
@@ -106,10 +107,10 @@ test("torn record: valid JSON of the wrong shape in the middle is FILE_CORRUPT n
 test("torn record: a record cut mid-JSON is quarantined and reported once, and the valid records around it are delivered once", async (t) => {
   // Source: FM-07 (unreadable record), FM-03 (no duplicate delivery).
   const w = world(t);
-  const agent = addAgent(w, "worker");
-  const first = writeResult(w, agent, { text: "first" });
-  const second = writeResult(w, agent, { text: "second" });
-  const third = writeResult(w, agent, { text: "third" });
+  const agent = await addAgent(w, "worker");
+  const first = await writeResult(w, agent, { text: "first" });
+  const second = await writeResult(w, agent, { text: "second" });
+  const third = await writeResult(w, agent, { text: "third" });
   const file = resultFile(agent.mailbox, second.record.id);
   const name = file.split("/").at(-1)!;
   const whole = readFileSync(file, "utf8");
@@ -126,8 +127,10 @@ test("torn record: a record cut mid-JSON is quarantined and reported once, and t
   assert.equal(w.notifier.alerts.length, 1);
   assert.ok(w.notifier.alerts[0]!.text.includes(name), "names the file");
   assert.match(w.notifier.alerts[0]!.text, /resume or stop the agent/, "and the action");
-  pollWatchers(w);
-  pollWatchers(w);
+  await settleUntil(() => w.store.isProcessed(agent.mailbox, "owner", third.record.id));
+  // Two polls with their asynchronous drains run to completion (no real wait).
+  await w.clock.advanceAsync(w.settings.mailbox.watchFallbackPollMs);
+  await w.clock.advanceAsync(w.settings.mailbox.watchFallbackPollMs);
   assert.equal(w.notifier.alerts.length, 1, "the same fault is not re-reported on every poll");
   assert.equal(texts(w).length, 2, "no redelivery");
   assert.equal(w.store.isProcessed(agent.mailbox, "owner", first.record.id), true);
@@ -135,12 +138,12 @@ test("torn record: a record cut mid-JSON is quarantined and reported once, and t
   assert.equal(w.store.isProcessed(agent.mailbox, "owner", third.record.id), true);
 });
 
-test("torn write: a partial temp file from a writer that died before rename is invisible; the retry of the same id lands once", () => {
+test("torn write: a partial temp file from a writer that died before rename is invisible; the retry of the same id lands once", async () => {
   // Source: writeFileAtomically tmp + rename; FM-01 retry after crash.
   const ws = storeWorkspace();
   try {
     const box = ws.store.locate("scope-session", "worker");
-    ws.store.append(box, "request", request(1));
+    await ws.store.append(box, "request", request(1));
     const dir = join(box, "to-child");
     writeFileSync(
       join(dir, `.000000000002-request-${uuid(2)}.json.deadbeef.tmp`),
@@ -150,8 +153,8 @@ test("torn write: a partial temp file from a writer that died before rename is i
       ws.store.list(box, ["request"]).map((s) => s.record.id),
       [uuid(1)],
     );
-    const stored = ws.store.append(box, "request", request(2));
-    const again = ws.store.append(box, "request", request(2));
+    const stored = await ws.store.append(box, "request", request(2));
+    const again = await ws.store.append(box, "request", request(2));
     assert.equal(again.seq, stored.seq, "the retry returns the same sequence number");
     assert.equal(
       readdirSync(dir).filter((n) => n.includes(`-request-${uuid(2)}`) && n.endsWith(".json"))
@@ -159,7 +162,7 @@ test("torn write: a partial temp file from a writer that died before rename is i
       1,
     );
     // Negative control: a different id is a new record with a new sequence number.
-    assert.equal(ws.store.append(box, "request", request(3)).seq, stored.seq + 1);
+    assert.equal((await ws.store.append(box, "request", request(3))).seq, stored.seq + 1);
   } finally {
     ws.cleanup();
   }
@@ -167,15 +170,15 @@ test("torn write: a partial temp file from a writer that died before rename is i
 
 // -- sequence counter and cursor ------------------------------------------------------------
 
-test("crash between counter write and record write: the number is skipped, never reused, and delivery order holds", () => {
+test("crash between counter write and record write: the number is skipped, never reused, and delivery order holds", async () => {
   // Source: mailbox.ts comment on #withSequenceLock ("a crash skips a number, never reuses one").
   const ws = storeWorkspace();
   try {
     const box = ws.store.locate("scope-session", "worker");
-    ws.store.append(box, "request", request(1));
+    await ws.store.append(box, "request", request(1));
     // The crashed append had already bumped the counter to 2 but never wrote its record.
     writeFileSync(join(box, "to-child", ".seq"), "2");
-    const next = ws.store.append(box, "request", request(3));
+    const next = await ws.store.append(box, "request", request(3));
     assert.equal(next.seq, 3, "seq 2 stays unused");
     assert.deepEqual(
       ws.store.list(box, ["request"]).map((s) => s.seq),
@@ -183,22 +186,22 @@ test("crash between counter write and record write: the number is skipped, never
     );
     // Negative control: with a counter that lags behind the files, the directory scan still wins.
     writeFileSync(join(box, "to-child", ".seq"), "0");
-    assert.equal(ws.store.append(box, "request", request(4)).seq, 4);
+    assert.equal((await ws.store.append(box, "request", request(4))).seq, 4);
   } finally {
     ws.cleanup();
   }
 });
 
-test("a garbage or empty .seq counter falls back to the directory scan instead of wedging append", () => {
+test("a garbage or empty .seq counter falls back to the directory scan instead of wedging append", async () => {
   // Source: #readCounter treats anything but a non-negative safe integer as 0.
   const ws = storeWorkspace();
   try {
     const box = ws.store.locate("scope-session", "worker");
-    ws.store.append(box, "request", request(1));
+    await ws.store.append(box, "request", request(1));
     for (const junk of ["", "not a number", "-5", "1e999"]) {
       writeFileSync(join(box, "to-child", ".seq"), junk);
       const n = ws.store.list(box, ["request"]).length + 1;
-      const stored = ws.store.append(box, "request", request(10 + n));
+      const stored = await ws.store.append(box, "request", request(10 + n));
       assert.equal(stored.seq, n, `counter ${JSON.stringify(junk)} is ignored, scan wins`);
     }
     // Negative control: sequence numbers stayed unique and ascending.
@@ -220,10 +223,10 @@ test("a mailbox removed and recreated between watcher passes still delivers its 
   // Source: owner-watcher.ts `cursor`; sequence numbers restart at 1 in a new mailbox. Models the
   // saved-offset-longer-than-the-file case (the file shrank under the reader).
   const w = world(t);
-  const agent = addAgent(w, "worker");
-  writeResult(w, agent, { text: "old one" });
-  writeResult(w, agent, { text: "old two" });
-  writeResult(w, agent, { text: "old three" });
+  const agent = await addAgent(w, "worker");
+  await writeResult(w, agent, { text: "old one" });
+  await writeResult(w, agent, { text: "old two" });
+  await writeResult(w, agent, { text: "old three" });
   const watch = watcher(w);
   await watch.start();
   t.after(() => watch.stop());
@@ -231,8 +234,8 @@ test("a mailbox removed and recreated between watcher passes still delivers its 
 
   // stop_agent and a new delegate_agent with the same label, with no watcher pass in between.
   w.store.remove(agent.mailbox);
-  const fresh = addAgent(w, "worker", { state: { runId: uuid(900) } });
-  writeResult(w, fresh, { text: "new run result" });
+  const fresh = await addAgent(w, "worker", { state: { runId: uuid(900) } });
+  await writeResult(w, fresh, { text: "new run result" });
   pollWatchers(w);
   assert.ok(
     texts(w).some((c) => c.includes("new run result")),
@@ -242,16 +245,16 @@ test("a mailbox removed and recreated between watcher passes still delivers its 
 
 test("negative control for the cursor reset: with a watcher pass between remove and recreate the new run is delivered", async (t) => {
   const w = world(t);
-  const agent = addAgent(w, "worker");
-  writeResult(w, agent, { text: "old one" });
-  writeResult(w, agent, { text: "old two" });
+  const agent = await addAgent(w, "worker");
+  await writeResult(w, agent, { text: "old one" });
+  await writeResult(w, agent, { text: "old two" });
   const watch = watcher(w);
   await watch.start();
   t.after(() => watch.stop());
   w.store.remove(agent.mailbox);
   pollWatchers(w);
-  const fresh = addAgent(w, "worker", { state: { runId: uuid(900) } });
-  writeResult(w, fresh, { text: "new run result" });
+  const fresh = await addAgent(w, "worker", { state: { runId: uuid(900) } });
+  await writeResult(w, fresh, { text: "new run result" });
   pollWatchers(w);
   assert.ok(texts(w).some((c) => c.includes("new run result")));
 });
@@ -261,8 +264,8 @@ test("negative control for the cursor reset: with a watcher pass between remove 
 test("FM-01: a crash between inject and mark-processed redelivers once on restart, then never again", async (t) => {
   // Source: FM-01; the documented at-least-once window.
   const w = world(t);
-  const agent = addAgent(w, "worker");
-  const stored = writeResult(w, agent, { text: "needs a mark" });
+  const agent = await addAgent(w, "worker");
+  const stored = await writeResult(w, agent, { text: "needs a mark" });
 
   const real = w.store.markProcessed.bind(w.store);
   w.store.markProcessed = () => {
@@ -291,8 +294,8 @@ test("FM-01: a crash between inject and mark-processed redelivers once on restar
 test("a duplicate id written by hand into a second file is delivered once, from the lowest sequence", async (t) => {
   // Source: FM-03; planDelivery keeps the lowest seq for a repeated id.
   const w = world(t);
-  const agent = addAgent(w, "worker");
-  const original = writeResult(w, agent, { text: "original content" });
+  const agent = await addAgent(w, "worker");
+  const original = await writeResult(w, agent, { text: "original content" });
   const dir = join(agent.mailbox, "to-owner");
   const copy = { ...original.record, text: "different content, same id" };
   writeFileSync(join(dir, `000000000009-result-${original.record.id}.json`), JSON.stringify(copy));
@@ -308,13 +311,13 @@ test("a duplicate id written by hand into a second file is delivered once, from 
 });
 
 // A retry of a known id returns the stored record, not the caller's.
-test("re-appending a known id with different content returns the stored record", () => {
+test("re-appending a known id with different content returns the stored record", async () => {
   // Source: mailbox.ts append: the retry path returns the stored record.
   const ws = storeWorkspace();
   try {
     const box = ws.store.locate("scope-session", "worker");
-    ws.store.append(box, "request", request(1, "first text"));
-    const second = ws.store.append(box, "request", request(1, "second text"));
+    await ws.store.append(box, "request", request(1, "first text"));
+    const second = await ws.store.append(box, "request", request(1, "second text"));
     const stored = ws.store.read(box, "request", uuid(1))!.record;
     assert.equal(stored.text, "first text", "the file keeps the first content");
     assert.equal(
@@ -380,14 +383,14 @@ test("clock skew: a running or claimed mailbox is never collected, whatever the 
 
 // -- store reopened ---------------------------------------------------------------------------
 
-test("a store reopened after a crash reads the same records and processed set (no in-memory state)", () => {
+test("a store reopened after a crash reads the same records and processed set (no in-memory state)", async () => {
   // Source: processed-set persistence across restart (FM-01).
   const ws = storeWorkspace();
   try {
     const box = ws.store.locate("scope-session", "worker");
-    ws.store.append(box, "request", request(1));
-    ws.store.append(box, "request", request(2));
-    ws.store.markProcessed(box, "child", uuid(1));
+    await ws.store.append(box, "request", request(1));
+    await ws.store.append(box, "request", request(2));
+    await ws.store.markProcessed(box, "child", uuid(1));
     const reopened = new FileMailboxStore({
       mailboxRoot: ws.mailboxRoot,
       peersRoot: ws.peersRoot,

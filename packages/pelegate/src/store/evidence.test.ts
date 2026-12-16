@@ -271,10 +271,10 @@ test("result refs parse and format, rejecting anything malformed", () => {
     assert.equal(parseResultRef(bad), undefined, bad);
 });
 
-test("resolveResultRef finds the result by its sequence number within the scope", () => {
+test("resolveResultRef finds the result by its sequence number within the scope", async () => {
   const mb = ws.store.locate("scope-session", "worker");
-  ws.store.append(mb, "result", result(1, uuid(100), "first"));
-  ws.store.append(mb, "result", result(2, uuid(101), "second"));
+  await ws.store.append(mb, "result", result(1, uuid(100), "first"));
+  await ws.store.append(mb, "result", result(2, uuid(101), "second"));
   assert.equal(
     resolveResultRef(ws.store, "scope-session", "result:worker#2")?.record.text,
     "second",
@@ -291,8 +291,8 @@ test("resolveResultRef finds the result by its sequence number within the scope"
 
 test("get and readPage resolve result refs through the injected source", async () => {
   const mb = ws.store.locate("scope-session", "worker");
-  ws.store.append(mb, "result", result(1, uuid(100), lines(30)));
-  ws.store.append(mb, "request", request(2));
+  await ws.store.append(mb, "result", result(1, uuid(100), lines(30)));
+  await ws.store.append(mb, "request", request(2));
   const store = evidence(ws.settings, (ref) => {
     const stored = resolveResultRef(ws.store, "scope-session", ref);
     return stored?.record.text === undefined

@@ -221,7 +221,7 @@ test("a result written by a child reaches the owner wake queue through the watch
   const run = x.runs[0]!;
   assert.deepEqual(x.owner.wake.list(), [], "nothing queued before the child answers");
   const mailbox = run.env.PELEGATE_MAILBOX!;
-  x.store.append(mailbox, "result", {
+  await x.store.append(mailbox, "result", {
     version: 1,
     kind: "result",
     id: "99999999-9999-4999-8999-999999999999",
@@ -252,7 +252,7 @@ async function childReplies(x: ReturnType<typeof fixture>) {
   });
   assert.notEqual(reply.isError, true, text(reply));
   const run = x.runs[0]!;
-  x.store.append(run.env.PELEGATE_MAILBOX!, "result", {
+  await x.store.append(run.env.PELEGATE_MAILBOX!, "result", {
     version: 1,
     kind: "result",
     id: "99999999-9999-4999-8999-999999999999",

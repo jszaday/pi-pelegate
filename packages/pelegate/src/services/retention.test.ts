@@ -275,8 +275,8 @@ test("retention: a sweep over the cap does not delete a snapshot whose record is
   const [a, b] = [await put("a"), await put("b")]; // together over the cap
   await sweep();
   const agent = await launchAgent(w);
-  attach(w, agent, a, false);
-  attach(w, agent, b, false);
+  await attach(w, agent, a, false);
+  await attach(w, agent, b, false);
   assert.ok(await w.evidence.get(a.id), "the snapshot a record then names is still there");
   assert.ok(await w.evidence.get(b.id));
 });
@@ -318,7 +318,7 @@ test("retention: a snapshot a mailbox record references survives the cap; unreac
     sha256: item.sha256,
     bytes: item.bytes,
   });
-  w.store.append(a.mailbox, "steer", {
+  await w.store.append(a.mailbox, "steer", {
     version: 1,
     id: w.ids.uuid(),
     runId: a.runId,
@@ -348,13 +348,13 @@ test("retention: a snapshot a mailbox record references survives the cap; unreac
 type World = Awaited<ReturnType<typeof capWorld>>["w"];
 
 /** Appends a steer record carrying `item` to the agent's mailbox; `processed` marks it delivered. */
-function attach(
+async function attach(
   w: World,
   agent: { mailbox: string; runId: string; requestId?: string },
   item: { id: string; name: string; sha256: string; bytes: number },
   processed: boolean,
 ) {
-  const stored = w.store.append(agent.mailbox, "steer", {
+  const stored = await w.store.append(agent.mailbox, "steer", {
     version: 1,
     id: w.ids.uuid(),
     runId: agent.runId,
@@ -375,7 +375,7 @@ function attach(
       },
     ],
   });
-  if (processed) w.store.markProcessed(agent.mailbox, "child", stored.record.id);
+  if (processed) await w.store.markProcessed(agent.mailbox, "child", stored.record.id);
 }
 
 test("retention: evidence of settled mailboxes whose records were delivered is trimmed oldest-settled first", async (t) => {
@@ -393,9 +393,9 @@ test("retention: evidence of settled mailboxes whose records were delivered is t
   const a = await settle("a", now - 100);
   const b = await settle("b", now - 500);
   const c = await settle("c", now - 50);
-  attach(w, a, s1, true);
-  attach(w, b, s2, true);
-  attach(w, c, s3, true);
+  await attach(w, a, s1, true);
+  await attach(w, b, s2, true);
+  await attach(w, c, s3, true);
   await sweep();
   assert.equal(await w.evidence.get(s2.id), undefined, "settled earliest goes first");
   assert.equal(await w.evidence.get(s1.id), undefined);
@@ -415,9 +415,9 @@ test("retention: evidence of an undelivered result or of a running mailbox is ne
   const busy = await launchAgent(w, { label: "busy" });
   // A settled mailbox whose record the recipient has not processed yet, and a running one whose
   // record was processed: both protect their evidence.
-  attach(w, settled, undelivered, false);
-  attach(w, busy, running, true);
-  attach(w, settled, free, true);
+  await attach(w, settled, undelivered, false);
+  await attach(w, busy, running, true);
+  await attach(w, settled, free, true);
   await sweep();
   assert.ok(await w.evidence.get(undelivered.id), "undelivered record: kept");
   assert.ok(await w.evidence.get(running.id), "running mailbox: kept");

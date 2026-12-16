@@ -232,6 +232,8 @@ export class ChildRuntime implements ChildRuntimeService {
   #ready = false;
   #ticking = false;
   #tickAgain = false;
+  /** Resolves when the pass in progress ends, so stop() can wait for its marks. */
+  #tickDone: Promise<void> | undefined;
   #retryTimer: { cancel(): void } | undefined;
   #chain: Promise<void> = Promise.resolve();
   #finishing = false;
@@ -273,8 +275,8 @@ export class ChildRuntime implements ChildRuntimeService {
   }
 
   /** Runs one delivery pass now; the mailbox watcher does the same on every change. */
-  poll(): void {
-    this.#guard.callback(() => this.#tick())();
+  poll(): Promise<void> {
+    return this.#tick();
   }
 
   /** Resolves when no settle is being processed. For tests and orderly shutdown. */
@@ -539,7 +541,7 @@ export class ChildRuntime implements ChildRuntimeService {
       // The outcome is written before the first delivery: a failed write fails startup with no
       // request injected, so pi is never left running an orphaned request.
       this.#ready = true;
-      this.#tick();
+      await this.#tick();
       this.#changed();
       return { status: "ready", requestId };
     } catch (error) {
@@ -699,6 +701,9 @@ export class ChildRuntime implements ChildRuntimeService {
       // keeps resultError for the next start.
       // TODO(#168): the wait has no bound, so a write that never returns blocks stop().
       await this.#drainSettles();
+      // A delivery pass in progress saves its processed mark first, so the next instance does not
+      // inject that record again.
+      await this.#tickDone;
       // The pulse no longer refreshes lastActivityAt every tick, so a working child hands the
       // newest value to the next instance. Best effort: a missing or foreign state is the
       // owner's to report, and a failed write only leaves the older, still bounded, value.
@@ -967,35 +972,45 @@ export class ChildRuntime implements ChildRuntimeService {
     if (this.#retryTimer) return;
     this.#retryTimer = this.#guard.setTimeout(() => {
       this.#retryTimer = undefined;
-      this.#tick();
+      return this.#tick();
     }, this.#settings.mailbox.childRetryMs);
   }
 
-  /** One delivery pass. Synchronous; re-entrant calls are folded into one more pass. */
-  #tick(): void {
+  /**
+   * One delivery pass. Re-entrant calls (including one that arrives while a mark is being saved)
+   * are folded into one more pass, so a record is never delivered twice by overlapping passes.
+   * Never rejects: a failure is logged and retried on the timer.
+   */
+  async #tick(): Promise<void> {
     if (!this.#ready || this.#guard.disposed) return;
     if (this.#ticking) {
       this.#tickAgain = true;
       return;
     }
     this.#ticking = true;
+    let finished!: () => void;
+    this.#tickDone = new Promise<void>((resolve) => (finished = resolve));
     try {
       do {
         this.#tickAgain = false;
-        this.#pass();
+        await this.#pass();
       } while (this.#tickAgain && !this.#guard.disposed);
     } catch (error) {
-      // R4: nothing was marked for the failing record, so the next tick retries it.
-      this.#deps.logger.warn("child-runtime: delivery failed, retrying", {
-        error: errorText(error),
-      });
+      // R4: nothing was marked for the failing record, so the next tick retries it. A broken logger
+      // must not reject the pass (poll and start await it), nor cost the retry.
+      try {
+        this.#deps.logger.warn("child-runtime: delivery failed, retrying", {
+          error: errorText(error),
+        });
+      } catch {}
       this.#scheduleRetry();
     } finally {
       this.#ticking = false;
+      finished();
     }
   }
 
-  #pass(): void {
+  async #pass(): Promise<void> {
     const { store, session } = this.#deps;
     const state = this.#readState();
     if (!state) return;
@@ -1015,7 +1030,7 @@ export class ChildRuntime implements ChildRuntimeService {
         !starting &&
         (state.activeRequestId === id || state.completedRequestId === id)
       ) {
-        this.#mark(id);
+        await this.#mark(id);
         continue;
       }
       // Starting: the owner's state names the one request to run. An older request that was never
@@ -1027,7 +1042,7 @@ export class ChildRuntime implements ChildRuntimeService {
         state.activeRequestId !== undefined &&
         state.activeRequestId !== id
       ) {
-        this.#mark(id);
+        await this.#mark(id);
         continue;
       }
       live.push(stored);
@@ -1044,14 +1059,16 @@ export class ChildRuntime implements ChildRuntimeService {
     const plan = planDelivery(live, "child", this.#kinds, delivery, new Set());
     for (const { stored, reason } of plan.dropped) {
       if (reason !== "stale") continue;
-      this.#refuseRecord(stored, state);
+      await this.#refuseRecord(stored, state);
     }
     for (const { stored } of plan.deliver) {
+      // A mark may wait on the store's lock; a stop that lands meanwhile ends the pass.
+      if (this.#guard.disposed) return;
       try {
-        this.#deliver(stored.record as OwnerToChildRecord);
+        await this.#deliver(stored.record as OwnerToChildRecord);
         this.#failures.delete(stored.record.id);
       } catch (error) {
-        this.#deliveryFailed(stored, error);
+        await this.#deliveryFailed(stored, error);
       }
     }
   }
@@ -1062,7 +1079,7 @@ export class ChildRuntime implements ChildRuntimeService {
    * `lastAck`, so the owner sees the cause, and no longer retried. A record whose text already
    * reached the session is never refused: it keeps retrying the bookkeeping.
    */
-  #deliveryFailed(stored: StoredRecord, error: unknown): void {
+  async #deliveryFailed(stored: StoredRecord, error: unknown): Promise<void> {
     const id = stored.record.id;
     const count = (this.#failures.get(id) ?? 0) + 1;
     this.#failures.set(id, count);
@@ -1077,7 +1094,7 @@ export class ChildRuntime implements ChildRuntimeService {
       ...s,
       lastAck: this.#ack(id, false, "delivery", `${message} Send it again with the owner tools.`),
     }));
-    this.#mark(id);
+    await this.#mark(id);
     this.#failures.delete(id);
     this.#changed();
   }
@@ -1089,8 +1106,8 @@ export class ChildRuntime implements ChildRuntimeService {
     return true;
   }
 
-  #mark(id: string): void {
-    this.#deps.store.markProcessed(this.#mailbox, "child", id);
+  async #mark(id: string): Promise<void> {
+    await this.#deps.store.markProcessed(this.#mailbox, "child", id);
     this.#processed.add(id);
     this.#injected.delete(id);
   }
@@ -1111,7 +1128,7 @@ export class ChildRuntime implements ChildRuntimeService {
   }
 
   /** A record that refers to something that is no longer current: acknowledged as refused, then done. */
-  #refuseRecord(stored: StoredRecord, state: AgentState): void {
+  async #refuseRecord(stored: StoredRecord, state: AgentState): Promise<void> {
     const id = stored.record.id;
     const idle = state.activeRequestId === undefined;
     const message = idle
@@ -1121,7 +1138,7 @@ export class ChildRuntime implements ChildRuntimeService {
       ...s,
       lastAck: this.#ack(id, false, idle ? "idle" : "invalid", message),
     }));
-    this.#mark(id);
+    await this.#mark(id);
     this.#deps.logger.info("child-runtime: stale record refused", { id, kind: stored.record.kind });
   }
 
@@ -1131,7 +1148,7 @@ export class ChildRuntime implements ChildRuntimeService {
     this.#injected.add(record.id);
   }
 
-  #deliver(record: OwnerToChildRecord): void {
+  async #deliver(record: OwnerToChildRecord): Promise<void> {
     const now = this.#deps.clock.now();
     switch (record.kind) {
       case "request": {
@@ -1177,13 +1194,15 @@ export class ChildRuntime implements ChildRuntimeService {
           sent: false,
           clearAttempts: 0,
         };
-        this.#mark(record.id);
-        this.#beginInterrupt();
+        await this.#mark(record.id);
+        // The mark may have waited: a settle that arrived meanwhile has already continued (and
+        // cleared) this interrupt, and aborting now would cancel the text it just sent.
+        if (this.#interrupt?.recordId === record.id) this.#beginInterrupt();
         this.#changed();
         return;
       }
     }
-    this.#mark(record.id);
+    await this.#mark(record.id);
     this.#changed();
   }
 
@@ -1288,7 +1307,7 @@ export class ChildRuntime implements ChildRuntimeService {
       // request to answer; the closed request gets no second result, so its text goes to the owner
       // as a message instead of being dropped (#55).
       await this.#reportLateTurn(info, state);
-      this.#tick();
+      await this.#tick();
       return;
     }
     if (this.#pending || this.#finishing) return;
@@ -1297,7 +1316,7 @@ export class ChildRuntime implements ChildRuntimeService {
         this.#mutate((s) => ({ ...s, lifecycle: "awaiting-owner" }));
       this.#changed();
       // A reply held while the session was busy can go in now.
-      this.#tick();
+      await this.#tick();
       return;
     }
     const marker = state.pendingInterrupt;
@@ -1313,7 +1332,7 @@ export class ChildRuntime implements ChildRuntimeService {
           (s) => !this.#isProcessed(s.record.id) && s.record.requestId === state.activeRequestId,
         );
       if (queued) {
-        this.#tick();
+        await this.#tick();
         return;
       }
     }
@@ -1365,7 +1384,7 @@ export class ChildRuntime implements ChildRuntimeService {
         text: `${LATE_TURN_PREFIX}${body}`,
         ...(draft.attachments.length > 0 ? { attachments: draft.attachments } : {}),
       };
-      const written = this.#append("ownerMessage", record);
+      const written = await this.#append("ownerMessage", record);
       if (!written.ok)
         this.#deps.logger.error("child-runtime: a turn after the hand-back could not be reported", {
           requestId,
@@ -1458,7 +1477,7 @@ export class ChildRuntime implements ChildRuntimeService {
     } finally {
       this.#finishing = false;
     }
-    this.#flush();
+    await this.#flush();
   }
 
   #recordResultError(pending: PendingResult, error: unknown, exhausted: boolean): void {
@@ -1504,7 +1523,7 @@ export class ChildRuntime implements ChildRuntimeService {
    * The result record landed but the state never recorded it, so the state still shows the request
    * as active. The state cannot carry the report, so tell the owner through an ownerMessage record.
    */
-  #reportStateLost(pending: PendingResult, error: unknown): void {
+  async #reportStateLost(pending: PendingResult, error: unknown): Promise<void> {
     const cause = errorText(error);
     this.#deps.logger.error("child-runtime: the state write after the result append kept failing", {
       requestId: pending.record.requestId,
@@ -1521,7 +1540,7 @@ export class ChildRuntime implements ChildRuntimeService {
         this.#settings.mailbox.errorTextMaxBytes,
       ),
     };
-    const written = this.#append("ownerMessage", record);
+    const written = await this.#append("ownerMessage", record);
     if (!written.ok)
       this.#deps.logger.error("child-runtime: the state-loss notice could not be written", {
         error: written.error.message,
@@ -1529,7 +1548,7 @@ export class ChildRuntime implements ChildRuntimeService {
   }
 
   /** One attempt to persist the pending result; reschedules itself within the attempt budget. */
-  #flush(): void {
+  async #flush(): Promise<void> {
     const pending = this.#pending;
     if (!pending || this.#guard.disposed) return;
     let stage: "result" | "state" = "result";
@@ -1545,7 +1564,7 @@ export class ChildRuntime implements ChildRuntimeService {
     }
     try {
       if (!pending.appended) {
-        this.#deps.store.append(this.#mailbox, "result", pending.record);
+        await this.#deps.store.append(this.#mailbox, "result", pending.record);
         pending.appended = true;
       }
       stage = "state";
@@ -1571,7 +1590,7 @@ export class ChildRuntime implements ChildRuntimeService {
       ) {
         pending.record = failedTooLarge(pending.record, errorText(error), this.#settings);
         pending.attempts = 0;
-        this.#flush();
+        await this.#flush();
         return;
       }
       pending.attempts++;
@@ -1581,7 +1600,7 @@ export class ChildRuntime implements ChildRuntimeService {
         // The owner already has the result. Recording resultError would claim it was lost, and a
         // retried append would duplicate it, so only the state write is retried.
         this.#clearResultError();
-        if (exhausted) this.#reportStateLost(pending, error);
+        if (exhausted) await this.#reportStateLost(pending, error);
       } else {
         this.#recordResultError(pending, error, exhausted);
       }
@@ -1597,7 +1616,7 @@ export class ChildRuntime implements ChildRuntimeService {
     this.#pending = undefined;
     this.#selection = undefined;
     this.#changed();
-    this.#tick();
+    await this.#tick();
   }
 
   // -- child tools --------------------------------------------------------------------------
@@ -1759,7 +1778,7 @@ export class ChildRuntime implements ChildRuntimeService {
           question: request.text,
           ...(attachments.value.length > 0 ? { attachments: attachments.value } : {}),
         };
-        const written = this.#append("ask", record);
+        const written = await this.#append("ask", record);
         if (!written.ok) return written;
         try {
           this.#mutate((s) => {
@@ -1816,7 +1835,7 @@ export class ChildRuntime implements ChildRuntimeService {
           text: request.text,
           ...(attachments.value.length > 0 ? { attachments: attachments.value } : {}),
         };
-        const written = this.#append("ownerMessage", record);
+        const written = await this.#append("ownerMessage", record);
         if (!written.ok) return written;
         return ok({ messageId, requestId });
       } catch (error) {
@@ -1848,12 +1867,12 @@ export class ChildRuntime implements ChildRuntimeService {
     });
   }
 
-  #append<K extends "ask" | "ownerMessage">(
+  async #append<K extends "ask" | "ownerMessage">(
     kind: K,
     record: K extends "ask" ? AskRecord : OwnerMessageRecord,
-  ): Outcome<true> {
+  ): Promise<Outcome<true>> {
     try {
-      this.#deps.store.append(this.#mailbox, kind, record as never);
+      await this.#deps.store.append(this.#mailbox, kind, record as never);
       return ok(true);
     } catch (error) {
       if (errorCode(error) === "RECORD_TOO_LARGE")

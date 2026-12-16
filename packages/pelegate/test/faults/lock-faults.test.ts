@@ -183,13 +183,13 @@ test("clock skew: owner-file mtime and clock play no part in liveness, in either
   // Negative control: the two assertions are opposite outcomes for the same mtimes (held vs dead).
 });
 
-test("clock skew: the store clock jumping far forward never lets append break a live sequence lock", (t) => {
-  // Source: #withSequenceLock waits on performance.now(), not the injected clock. FakeClock cannot
+test("clock skew: the store clock jumping far forward never lets append break a live sequence lock", async (t) => {
+  // Source: #withSequenceLock waits on performance.now() and a real timer, not the injected clock. FakeClock cannot
   // run backwards; a backwards jump only moves the retention cutoff (mailbox-faults.test.ts).
   const ws = storeWorkspace(settingsWith({ lock: { assignmentWaitMs: 50 } }));
   t.after(ws.cleanup);
   const box = ws.store.locate("scope-session", "worker");
-  ws.store.append(box, "request", request(1));
+  await ws.store.append(box, "request", request(1));
   const seqLock = join(
     ws.locksDir,
     `mailbox-seq-${createHash("sha256").update(join(box, "to-child")).digest("hex")}`,
@@ -197,7 +197,7 @@ test("clock skew: the store clock jumping far forward never lets append break a 
   const release = claimProcessLock(seqLock);
   for (const jump of [0, 20 * 365 * 86_400_000]) {
     ws.clock.advance(jump);
-    assert.throws(
+    await assert.rejects(
       () => ws.store.append(box, "request", request(2)),
       (error: unknown) =>
         error instanceof MailboxError &&
@@ -207,18 +207,113 @@ test("clock skew: the store clock jumping far forward never lets append break a 
   }
   release();
   // Negative control: after release the same append succeeds.
-  assert.equal(ws.store.append(box, "request", request(2)).seq, 2);
+  assert.equal((await ws.store.append(box, "request", request(2))).seq, 2);
+});
+
+test("a contended append lets the event loop run: a timer fires, releases the lock, then the append lands", async (t) => {
+  // Source: #190. A synchronous wait blocked the loop, so this timer could not run and the append
+  // failed with SEQ_LOCK_BUSY once lock.assignmentWaitMs passed.
+  const ws = storeWorkspace(
+    settingsWith({ lock: { assignmentWaitMs: 5000, assignmentPollMs: 2 } }),
+  );
+  t.after(ws.cleanup);
+  const box = ws.store.locate("scope-session", "worker");
+  await ws.store.append(box, "request", request(1));
+  const seqLock = join(
+    ws.locksDir,
+    `mailbox-seq-${createHash("sha256").update(join(box, "to-child")).digest("hex")}`,
+  );
+  const release = claimProcessLock(seqLock);
+  let timerFired = false;
+  setTimeout(() => {
+    timerFired = true;
+    release();
+  }, 20);
+  const stored = await ws.store.append(box, "request", request(2));
+  assert.equal(timerFired, true, "the append resolved before the loop ran the releasing timer");
+  assert.equal(stored.seq, 2);
+});
+
+test("contended appends from one process all land with distinct, gap-free sequence numbers", async (t) => {
+  const ws = storeWorkspace(
+    settingsWith({ lock: { assignmentWaitMs: 5000, assignmentPollMs: 2 } }),
+  );
+  t.after(ws.cleanup);
+  const box = ws.store.locate("scope-session", "worker");
+  const seqLock = join(
+    ws.locksDir,
+    `mailbox-seq-${createHash("sha256").update(join(box, "to-child")).digest("hex")}`,
+  );
+  const release = claimProcessLock(seqLock);
+  const pending = [1, 2, 3, 4].map((n) => ws.store.append(box, "request", request(n)));
+  setTimeout(release, 20);
+  const seqs = (await Promise.all(pending)).map((stored) => stored.seq).sort();
+  assert.deepEqual(seqs, [1, 2, 3, 4]);
+  assert.equal(ws.store.list(box, ["request"]).length, 4);
+});
+
+test("same-process parallel appends queue on a promise: no queue ticket, no poll sleep, call order kept (#190)", async (t) => {
+  const ws = storeWorkspace();
+  t.after(ws.cleanup);
+  const box = ws.store.locate("scope-session", "worker");
+  // A ticket is taken by creating the `.queue` directory beside the lock; a poll sleep only follows one.
+  const mkdir = fs.mkdirSync;
+  const queues: string[] = [];
+  t.mock.method(fs, "mkdirSync", (path: fs.PathLike, ...rest: unknown[]) => {
+    if (String(path).endsWith(".queue")) queues.push(String(path));
+    return (mkdir as (...a: unknown[]) => unknown)(path, ...rest);
+  });
+  syncBuiltinESMExports();
+  const requests = [1, 2, 3, 4, 5, 6].map((n) => request(n));
+  const stored = await Promise.all(requests.map((r) => ws.store.append(box, "request", r)));
+  t.mock.restoreAll();
+  syncBuiltinESMExports();
+  assert.deepEqual(queues, [], "no writer took a ticket");
+  assert.deepEqual(
+    stored.map((s) => s.seq),
+    [1, 2, 3, 4, 5, 6],
+    "served in call order",
+  );
+  assert.deepEqual(
+    ws.store.list(box, ["request"]).map((r) => r.record.id),
+    requests.map((r) => r.id),
+  );
+  // Negative control: the same appends run one after another land the same way.
+  assert.equal((await ws.store.append(box, "request", request(7))).seq, 7);
+});
+
+test("with another process holding the lock only the head of the in-process line takes a ticket", async (t) => {
+  const ws = storeWorkspace(
+    settingsWith({ lock: { assignmentWaitMs: 5000, assignmentPollMs: 2 } }),
+  );
+  t.after(ws.cleanup);
+  const box = ws.store.locate("scope-session", "worker");
+  const seqLock = join(
+    ws.locksDir,
+    `mailbox-seq-${createHash("sha256").update(join(box, "to-child")).digest("hex")}`,
+  );
+  const release = claimProcessLock(seqLock);
+  const pending = [1, 2, 3, 4].map((n) => ws.store.append(box, "request", request(n)));
+  const tickets = () => (existsSync(`${seqLock}.queue`) ? readdirSync(`${seqLock}.queue`) : []);
+  const deadline = Date.now() + 5000;
+  while (tickets().length === 0 && Date.now() < deadline) await new Promise((r) => setImmediate(r));
+  for (let turn = 0; turn < 20; turn++) await new Promise((r) => setImmediate(r));
+  assert.equal(tickets().length, 1, "one ticket for four writers: the head of the line");
+  release();
+  const seqs = (await Promise.all(pending)).map((s) => s.seq);
+  assert.deepEqual(seqs, [1, 2, 3, 4], "still served in call order");
+  assert.deepEqual(tickets(), [], "the ticket and queue are gone");
 });
 
 // -- stale sequence lock under append ----------------------------------------------------------
 
-test("a sequence lock left by a dead writer does not wedge append", (t) => {
+test("a sequence lock left by a dead writer does not wedge append", async (t) => {
   const ws = storeWorkspace();
   t.after(ws.cleanup);
   const box = ws.store.locate("scope-session", "worker");
   const hash = createHash("sha256").update(join(box, "to-child")).digest("hex");
   writeLock(join(ws.locksDir, `mailbox-seq-${hash}`), DEAD_PID, deadBirth);
-  assert.equal(ws.store.append(box, "request", request(1)).seq, 1);
+  assert.equal((await ws.store.append(box, "request", request(1))).seq, 1);
   assert.equal(readdirSync(ws.locksDir).filter((n) => n.startsWith("mailbox-seq-")).length, 0);
 });
 
@@ -232,11 +327,14 @@ test("a sequence lock held by a recycled pid does not wedge append", async (t) =
   const lockFor = (directory: string) =>
     join(ws.locksDir, `mailbox-seq-${createHash("sha256").update(directory).digest("hex")}`);
   const dir = join(box, "to-child");
-  ws.store.append(box, "request", request(1));
+  await ws.store.append(box, "request", request(1));
 
   const real = birthOf(bystander.pid);
-  writeLock(lockFor(dir), bystander.pid, { ...real, startTicks: otherTicks(real.startTicks) });
-  assert.equal(ws.store.append(box, "request", request(2)).seq, 2);
+  writeLock(lockFor(dir), bystander.pid, {
+    ...real,
+    startTicks: otherTicks(real.startTicks),
+  });
+  assert.equal((await ws.store.append(box, "request", request(2))).seq, 2);
   // Negative control: a lock held by the live bystander with the true start time blocks append.
   const fast = storeWorkspace(settingsWith({ lock: { assignmentWaitMs: 20 } }));
   t.after(fast.cleanup);
@@ -249,7 +347,7 @@ test("a sequence lock held by a recycled pid does not wedge append", async (t) =
     bystander.pid,
     real,
   );
-  assert.throws(
+  await assert.rejects(
     () => fast.store.append(box2, "request", request(1)),
     (error: unknown) => error instanceof MailboxError && error.code === "SEQ_LOCK_BUSY",
   );

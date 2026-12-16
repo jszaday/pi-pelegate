@@ -18,7 +18,8 @@
 //   bad clock pins the message or the dead inbox forever.
 // - Removal of a dead inbox re-checks those mtimes under the inbox's sequence locks (the `stillDead`
 //   argument of `MailboxStore.remove`), so a message appended between the check and the delete
-//   keeps the inbox.
+//   keeps the inbox. A busy sequence lock (a writer is active) also keeps it: the sweep does not wait
+//   and the next sweep tries again.
 // - The dead-inbox grace uses the newest mtime of the inbox and its record directory, so a message
 //   written to a peer that is still starting (not yet labelled) is not removed under it.
 
@@ -211,7 +212,7 @@ export class FilePeerInboxCollector {
     const newest = newestMtime(paths, this.#latest());
     if (newest >= input.deadBefore) return;
     // Re-checked under the inbox's sequence locks: a sender that appended after the check above
-    // (the peer re-registered) makes the inbox newer, and it is kept.
+    // (the peer re-registered) makes the inbox newer, and it is kept; so is an inbox whose lock is busy.
     const removed = this.#o.store.remove(
       this.#o.store.peerInbox(sessionId),
       () => newestMtime(paths, this.#latest()) < input.deadBefore,

@@ -64,7 +64,7 @@ function toChild(w: ServiceWorld, mailbox: string, kind: "steer" | "interrupt" |
 
 test("steer writes a steer record for the active request and says written, with the record id (FM-06)", async (t) => {
   const { w, service } = build(t);
-  const agent = addAgent(w, "worker", { state: { terminalId: "t1" } });
+  const agent = await addAgent(w, "worker", { state: { terminalId: "t1" } });
   const out = await service.steer(say("worker", "focus on the parser"));
   assert.ok(out.ok);
   const stored = toChild(w, agent.mailbox, "steer");
@@ -91,7 +91,7 @@ test("FM-33: steering is accepted in every non-terminal lifecycle state", async 
   const { w, service } = build(t);
   const states: AgentLifecycle[] = ["starting", "accepted", "running", "awaiting-owner"];
   for (const lifecycle of states) {
-    const agent = addAgent(w, `agent-${lifecycle}`, { lifecycle });
+    const agent = await addAgent(w, `agent-${lifecycle}`, { lifecycle });
     const out = await service.steer(say(agent.label));
     assert.ok(out.ok, `${lifecycle} accepts a steer`);
   }
@@ -100,7 +100,7 @@ test("FM-33: steering is accepted in every non-terminal lifecycle state", async 
 test("steering a settled or exited agent is not_live and names how to continue", async (t) => {
   const { w, service } = build(t);
   for (const lifecycle of ["settled", "exited"] as const) {
-    const agent = addAgent(w, lifecycle, { lifecycle });
+    const agent = await addAgent(w, lifecycle, { lifecycle });
     const out = await service.steer(say(agent.label));
     assert.ok(!out.ok);
     assert.equal(out.error.code, "not_live");
@@ -112,7 +112,7 @@ test("steering a settled or exited agent is not_live and names how to continue",
 
 test("an agent with no active request yet is not_live with a wait action", async (t) => {
   const { w, service } = build(t);
-  const agent = addAgent(w, "early", {
+  const agent = await addAgent(w, "early", {
     lifecycle: "starting",
     state: { activeRequestId: undefined },
     withRequest: false,
@@ -126,7 +126,7 @@ test("an agent with no active request yet is not_live with a wait action", async
 
 test("an unknown label or another owner's agent is not_found with a list_agents action (R13)", async (t) => {
   const { w, service } = build(t);
-  addAgent(w, "theirs", { state: { ownerSessionId: "someone-else" } });
+  await addAgent(w, "theirs", { state: { ownerSessionId: "someone-else" } });
   for (const label of ["nobody", "theirs"]) {
     const out = await service.steer(say(label));
     assert.ok(!out.ok);
@@ -137,7 +137,7 @@ test("an unknown label or another owner's agent is not_found with a list_agents 
 
 test("an empty message is invalid_request and writes nothing", async (t) => {
   const { w, service } = build(t);
-  const agent = addAgent(w, "worker");
+  const agent = await addAgent(w, "worker");
   const out = await service.steer(say("worker", "   "));
   assert.ok(!out.ok);
   assert.equal(out.error.code, "invalid_request");
@@ -146,15 +146,15 @@ test("an empty message is invalid_request and writes nothing", async (t) => {
 
 test("reply needs the pending ask: no_pending_ask without one, and a record with its askId with one", async (t) => {
   const { w, service } = build(t);
-  const none = addAgent(w, "quiet");
+  const none = await addAgent(w, "quiet");
   const refused = await service.reply(say("quiet", "yes"));
   assert.ok(!refused.ok);
   assert.equal(refused.error.code, "no_pending_ask");
   assert.match(refused.error.action, /steer_agent/);
   assert.deepEqual(toChild(w, none.mailbox, "reply"), []);
 
-  const asking = addAgent(w, "asking", { lifecycle: "awaiting-owner" });
-  const ask = writeAsk(w, asking, { question: "which file?" });
+  const asking = await addAgent(w, "asking", { lifecycle: "awaiting-owner" });
+  const ask = await writeAsk(w, asking, { question: "which file?" });
   const state = w.store.readState(asking.mailbox)!;
   w.store.writeState(asking.mailbox, { ...state, pendingAskId: ask.record.id });
   const out = await service.reply(say("asking", "use a.ts"));
@@ -168,7 +168,7 @@ test("reply needs the pending ask: no_pending_ask without one, and a record with
 
 test("reply is refused for a settled agent even when a stale ask id remains", async (t) => {
   const { w, service } = build(t);
-  const agent = addAgent(w, "done", {
+  const agent = await addAgent(w, "done", {
     lifecycle: "settled",
     state: { pendingAskId: w.ids.uuid() },
   });
@@ -180,9 +180,11 @@ test("reply is refused for a settled agent even when a stale ask id remains", as
 
 test("interrupt writes the record, then sends terminal.interrupt and returns hc's result (F10)", async (t) => {
   const { w, service } = build(t);
-  const runId = addAgent(w, "probe").runId;
+  const runId = (await addAgent(w, "probe")).runId;
   const terminal = await liveTerminal(w, "worker", runId);
-  const agent = addAgent(w, "worker", { state: { terminalId: terminal, coreId: "fake-core" } });
+  const agent = await addAgent(w, "worker", {
+    state: { terminalId: terminal, coreId: "fake-core" },
+  });
   let recordsAtInterrupt = -1;
   const original = w.hc.interrupt.bind(w.hc);
   w.hc.interrupt = (id, params, signal) => {
@@ -201,13 +203,13 @@ test("interrupt writes the record, then sends terminal.interrupt and returns hc'
 
 test("interrupt without a terminal id only writes the record; a gone terminal does the same", async (t) => {
   const { w, service } = build(t);
-  const noTerminal = addAgent(w, "plain");
+  const noTerminal = await addAgent(w, "plain");
   const first = await service.interrupt(say("plain"));
   assert.ok(first.ok);
   assert.equal(first.value.hc, undefined);
   assert.equal(w.hc.callsTo("terminal.interrupt").length, 0);
 
-  const gone = addAgent(w, "gone", { state: { terminalId: "t-missing" } });
+  const gone = await addAgent(w, "gone", { state: { terminalId: "t-missing" } });
   const second = await service.interrupt(say("gone"));
   assert.ok(second.ok);
   assert.equal(second.value.hc, undefined);
@@ -218,7 +220,7 @@ test("interrupt without a terminal id only writes the record; a gone terminal do
 test("interrupt refuses to press a key in a terminal that is not this run's, naming the written record", async (t) => {
   const { w, service } = build(t);
   const terminal = await liveTerminal(w, "worker", "99999999-9999-4999-8999-999999999999");
-  const agent = addAgent(w, "worker", { state: { terminalId: terminal } });
+  const agent = await addAgent(w, "worker", { state: { terminalId: terminal } });
   const out = await service.interrupt(say("worker"));
   assert.ok(!out.ok);
   assert.equal(out.error.code, "not_live");
@@ -229,9 +231,9 @@ test("interrupt refuses to press a key in a terminal that is not this run's, nam
 
 test("interrupt refuses across hc cores (R17)", async (t) => {
   const { w, service } = build(t);
-  const probe = addAgent(w, "probe");
+  const probe = await addAgent(w, "probe");
   const terminal = await liveTerminal(w, "worker", probe.runId);
-  addAgent(w, "worker", { state: { terminalId: terminal, coreId: "another-core" } });
+  await addAgent(w, "worker", { state: { terminalId: terminal, coreId: "another-core" } });
   const out = await service.interrupt(say("worker"));
   assert.ok(!out.ok);
   assert.equal(out.error.code, "not_live");
@@ -241,9 +243,9 @@ test("interrupt refuses across hc cores (R17)", async (t) => {
 
 test("an hc failure after the record was written is hc_unavailable and says the record exists", async (t) => {
   const { w, service } = build(t);
-  const probe = addAgent(w, "probe");
+  const probe = await addAgent(w, "probe");
   const terminal = await liveTerminal(w, "worker", probe.runId);
-  const agent = addAgent(w, "worker", { state: { terminalId: terminal } });
+  const agent = await addAgent(w, "worker", { state: { terminalId: terminal } });
   w.hc.failOnce("terminal.interrupt", { kind: "unavailable", message: "core restarting" });
   const out = await service.interrupt(say("worker"));
   assert.ok(!out.ok);
@@ -256,9 +258,9 @@ test("an hc failure after the record was written is hc_unavailable and says the 
 
 test("FM-10/11 note: messaging only needs hello, get and interrupt from hc (no terminal.send)", async (t) => {
   const { w, service } = build(t);
-  const probe = addAgent(w, "probe");
+  const probe = await addAgent(w, "probe");
   const terminal = await liveTerminal(w, "worker", probe.runId);
-  addAgent(w, "worker", { state: { terminalId: terminal, coreId: "fake-core" } });
+  await addAgent(w, "worker", { state: { terminalId: terminal, coreId: "fake-core" } });
   await service.steer(say("worker"));
   await service.interrupt(say("worker"));
   const methods = new Set(w.hc.calls.map((c) => c.method));
@@ -270,7 +272,7 @@ test("FM-10/11 note: messaging only needs hello, get and interrupt from hc (no t
 
 test("a small text file is embedded and stored inline; the boundary token comes from IdGen", async (t) => {
   const { w, service } = build(t);
-  const agent = addAgent(w, "worker");
+  const agent = await addAgent(w, "worker");
   const file = join(w.dir, "notes.txt");
   writeFileSync(file, "line one\nline two\n");
   const issuedBefore = w.ids.issued.length;
@@ -289,7 +291,7 @@ test("a small text file is embedded and stored inline; the boundary token comes 
 
 test("a file over the inline limit is kept as an evidence snapshot and referenced", async (t) => {
   const { w, service } = build(t, { mailbox: { inlineAttachmentLimitBytes: 1024 } });
-  const agent = addAgent(w, "worker");
+  const agent = await addAgent(w, "worker");
   const file = join(w.dir, "big.txt");
   writeFileSync(file, "x".repeat(2000));
   const out = await service.steer(say("worker", "see file", [file]));
@@ -308,9 +310,9 @@ test("a file over the inline limit is kept as an evidence snapshot and reference
 
 test("a result ref is attached as a binding to the stored result", async (t) => {
   const { w, service } = build(t);
-  const other = addAgent(w, "researcher");
-  const stored = writeResult(w, other, { text: "the research" });
-  addAgent(w, "worker");
+  const other = await addAgent(w, "researcher");
+  const stored = await writeResult(w, other, { text: "the research" });
+  await addAgent(w, "worker");
   const out = await service.steer(
     say("worker", "build on this", ["result:researcher#" + stored.seq]),
   );
@@ -325,7 +327,7 @@ test("a result ref is attached as a binding to the stored result", async (t) => 
 
 test("an unknown result ref is not_found and writes nothing", async (t) => {
   const { w, service } = build(t);
-  const agent = addAgent(w, "worker");
+  const agent = await addAgent(w, "worker");
   const out = await service.steer(say("worker", "x", ["result:ghost#4"]));
   assert.ok(!out.ok);
   assert.equal(out.error.code, "not_found");
@@ -335,7 +337,7 @@ test("an unknown result ref is not_found and writes nothing", async (t) => {
 
 test("a missing or binary file is invalid_request naming the file and the action", async (t) => {
   const { w, service } = build(t);
-  const agent = addAgent(w, "worker");
+  const agent = await addAgent(w, "worker");
   const binary = join(w.dir, "blob.bin");
   writeFileSync(binary, Buffer.from([0, 1, 2, 255]));
   for (const path of [join(w.dir, "absent.txt"), binary]) {
@@ -350,7 +352,7 @@ test("a missing or binary file is invalid_request naming the file and the action
 
 test("a file over the evidence snapshot limit is too_large", async (t) => {
   const { w, service } = build(t, { evidence: { snapshotMaxBytes: 4096 } });
-  addAgent(w, "worker");
+  await addAgent(w, "worker");
   const file = join(w.dir, "huge.txt");
   writeFileSync(file, "y".repeat(5000));
   const out = await service.steer(say("worker", "x", [file]));
@@ -361,7 +363,7 @@ test("a file over the evidence snapshot limit is too_large", async (t) => {
 
 test("a message over mailbox.payloadLimitBytes is too_large, before and after file rendering", async (t) => {
   const { w, service } = build(t, { mailbox: { payloadLimitBytes: 1024 } });
-  const agent = addAgent(w, "worker");
+  const agent = await addAgent(w, "worker");
   const out = await service.steer(say("worker", "z".repeat(2000)));
   assert.ok(!out.ok);
   assert.equal(out.error.code, "too_large");
@@ -373,7 +375,7 @@ test("a record the store refuses as too large is too_large with the limit named"
   // The body fits payloadLimitBytes, but the whole record (envelope fields included) does not fit
   // protocolLimitBytes: only the store's own check can catch that.
   const { w, service } = build(t, { mailbox: { protocolLimitBytes: 1200 } });
-  const agent = addAgent(w, "worker");
+  const agent = await addAgent(w, "worker");
   const out = await service.steer(say("worker", "w".repeat(1000)));
   assert.ok(!out.ok);
   assert.equal(out.error.code, "too_large");
@@ -384,7 +386,7 @@ test("a record the store refuses as too large is too_large with the limit named"
 
 test("a store failure is io and says nothing was written", async (t) => {
   const { w, service } = build(t);
-  addAgent(w, "worker");
+  await addAgent(w, "worker");
   w.store.append = (() => {
     throw new Error("EACCES: permission denied");
   }) as typeof w.store.append;
@@ -397,7 +399,7 @@ test("a store failure is io and says nothing was written", async (t) => {
 
 test("an aborted call writes nothing", async (t) => {
   const { w, service } = build(t);
-  const agent = addAgent(w, "worker");
+  const agent = await addAgent(w, "worker");
   const controller = new AbortController();
   controller.abort();
   const out = await service.steer(say("worker"), controller.signal);
@@ -408,7 +410,7 @@ test("an aborted call writes nothing", async (t) => {
 
 test("identical messages are two records with different ids (FM-03)", async (t) => {
   const { w, service } = build(t);
-  const agent = addAgent(w, "worker");
+  const agent = await addAgent(w, "worker");
   const a = await service.steer(say("worker", "same words"));
   const b = await service.steer(say("worker", "same words"));
   assert.ok(a.ok && b.ok);
@@ -418,7 +420,7 @@ test("identical messages are two records with different ids (FM-03)", async (t) 
 
 test("every operation is traced, and failures end as errors", async (t) => {
   const { w, service } = build(t);
-  addAgent(w, "worker");
+  await addAgent(w, "worker");
   await service.steer(say("worker"));
   await service.steer(say("nobody"));
   const ends = w.trace.events.filter((e) => e.phase === "end" && e.op === "steer");
@@ -431,8 +433,8 @@ test("every operation is traced, and failures end as errors", async (t) => {
 
 test("start and stop drive the owner watcher: a result is delivered, and stop ends it", async (t) => {
   const { w, service } = build(t);
-  const agent = addAgent(w, "worker");
-  writeResult(w, agent, { text: "all done" });
+  const agent = await addAgent(w, "worker");
+  await writeResult(w, agent, { text: "all done" });
   await service.start();
   assert.equal(w.notifier.delivered.length, 1);
   await service.stop();

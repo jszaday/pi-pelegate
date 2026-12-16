@@ -65,6 +65,8 @@ export interface PeerWorld {
   restart(of: Session, store?: FileMailboxStore, collector?: PeerInboxCollector): PeerServiceImpl;
   /** One watcher poll interval. */
   poll(): void;
+  /** Like `poll`, and lets the asynchronous processed marks that follow a delivery land. */
+  pollAsync(): Promise<void>;
   inbox(id: string): string;
 }
 
@@ -147,6 +149,7 @@ export function peerWorld(t: After, patch?: Parameters<typeof settingsWith>[0]):
       return build(of.id, names.get(of.id)!, of.terminal!, of.notifier, s, c);
     },
     poll: () => w.clock.advance(settings.mailbox.watchFallbackPollMs),
+    pollAsync: () => w.clock.advanceAsync(settings.mailbox.watchFallbackPollMs),
   };
 }
 

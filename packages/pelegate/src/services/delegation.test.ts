@@ -125,7 +125,7 @@ test("files are snapshotted, small ones embedded, and the paths are attached to 
 test("a result ref of this owner's agent is attached; one of another owner's is refused (R13)", async (t) => {
   const world = await newWorld(t);
   const mine = await world.seed({ label: "earlier", lifecycle: "settled", terminal: "none" });
-  world.w.store.append(mine.mailbox, "result", {
+  await world.w.store.append(mine.mailbox, "result", {
     version: 1,
     kind: "result",
     id: world.w.ids.uuid(),
@@ -147,7 +147,7 @@ test("a result ref of this owner's agent is attached; one of another owner's is 
     { type: "result", binding: { ref: "result:earlier#1", canonicalRef: `${SCOPE_ID}/earlier#1` } },
   ]);
   const foreign = await world.seed({ label: "theirs", owner: "other-owner", terminal: "none" });
-  world.w.store.append(foreign.mailbox, "result", {
+  await world.w.store.append(foreign.mailbox, "result", {
     version: 1,
     kind: "result",
     id: world.w.ids.uuid(),
@@ -334,7 +334,7 @@ test("label_taken: request-only remnants in a stateless mailbox reserve the labe
   const world = await newWorld(t);
   const mailbox = world.w.store.locate(SCOPE_ID, "remnant");
   const release = world.w.store.claim(mailbox);
-  world.w.store.append(mailbox, "request", {
+  await world.w.store.append(mailbox, "request", {
     version: 1,
     kind: "request",
     id: world.w.ids.uuid(),

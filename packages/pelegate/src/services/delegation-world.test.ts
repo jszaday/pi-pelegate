@@ -162,7 +162,7 @@ export class DelegationWorld {
   deps!: DelegationDeps;
   svc!: Delegation;
   /** Called with each launched terminal after the child mode ran; tests hook extra effects here. */
-  onRun?: (terminal: HcTerminal, params: HcRunParams) => void;
+  onRun?: (terminal: HcTerminal, params: HcRunParams) => void | Promise<void>;
 
   constructor(
     options: ServiceWorldOptions & { definitions?: string[]; ownerTerminal?: boolean } = {},
@@ -207,7 +207,7 @@ export class DelegationWorld {
       if (params.env.PELEGATE_MAILBOX === undefined) return terminal;
       this.runs.push(params);
       this.#applyChild(terminal, params);
-      this.onRun?.(terminal, params);
+      await this.onRun?.(terminal, params);
       return terminal;
     };
     const realRead = hc.read.bind(hc);

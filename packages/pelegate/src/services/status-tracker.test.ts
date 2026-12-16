@@ -238,7 +238,7 @@ test("status (R5): finished with an active request and no result appends one syn
   assert.equal(tracker.status("worker")?.lifecycle, "exited");
   // The synthetic result still waits for delivery, so the row says "settling" until it is read.
   assert.equal(tracker.snapshot().agents[0]?.state, "settling");
-  w.store.markProcessed(a.mailbox, "owner", result!.id);
+  await w.store.markProcessed(a.mailbox, "owner", result!.id);
   await tracker.refresh();
   // Once the owner has read it, the exit is finished business: the row is hidden by default.
   // Shown, a crash reads lost, not done (only a stop's exit is done).
@@ -258,7 +258,7 @@ test("status (#141): noteMailboxChange settles a row on a processed mark that no
   await settle();
   const [result] = kinds(w, a.mailbox);
   assert.equal(tracker.snapshot().agents[0]?.state, "settling");
-  w.store.markProcessed(a.mailbox, "owner", result!.id);
+  await w.store.markProcessed(a.mailbox, "owner", result!.id);
   await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
   assert.equal(
     tracker.snapshot().agents[0]?.state,
@@ -300,7 +300,7 @@ test("status (R5): a result the child already wrote suppresses the synthetic one
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   const now = w.clock.now();
-  w.store.append(a.mailbox, "result", {
+  await w.store.append(a.mailbox, "result", {
     version: 1,
     id: w.ids.uuid(),
     runId: a.runId,
@@ -400,7 +400,7 @@ test("status: a stopped agent (exited, request still active) is told to the owne
 test("status: an exited agent that already has its result still names the request; a scan closes it", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
-  w.store.append(a.mailbox, "result", {
+  await w.store.append(a.mailbox, "result", {
     version: 1,
     kind: "result",
     id: w.ids.uuid(),
@@ -644,7 +644,7 @@ test("attention: an unacknowledged record becomes a handoff notice after handoff
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   w.hc.setStatus(a.term!.address, { state: "working" });
-  w.store.append(a.mailbox, "steer", {
+  await w.store.append(a.mailbox, "steer", {
     version: 1,
     id: w.ids.uuid(),
     runId: a.runId,
@@ -671,7 +671,7 @@ test("attention (negative control): an acknowledged record raises no handoff not
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   const id = w.ids.uuid();
-  w.store.append(a.mailbox, "steer", {
+  await w.store.append(a.mailbox, "steer", {
     version: 1,
     id,
     runId: a.runId,
@@ -683,7 +683,7 @@ test("attention (negative control): an acknowledged record raises no handoff not
     requestId: a.requestId!,
     text: "change course",
   });
-  w.store.markProcessed(a.mailbox, "child", id);
+  await w.store.markProcessed(a.mailbox, "child", id);
   w.hc.setStatus(a.term!.address, { state: "working" });
   w.hc.bumpTurn(a.term!.address);
   await started(tracker);
@@ -1170,11 +1170,11 @@ test("status: a finished agent's view is reused while its mailbox is unchanged, 
   assert.equal(reads(done.mailbox), 0, "a finished, unchanged agent is not read again");
   assert.equal(tracker.status("done")?.lifecycle, "settled");
   // Negative control: a record written with no state write is still seen.
-  w.store.append(done.mailbox, "request", request(7));
+  await w.store.append(done.mailbox, "request", request(7));
   await reload();
   assert.equal(reads(done.mailbox), 1, "a changed mailbox is read again");
   // A processed mark is a change too: it can end a pending result.
-  w.store.markProcessed(done.mailbox, "child", request(7).id);
+  await w.store.markProcessed(done.mailbox, "child", request(7).id);
   await reload();
   assert.equal(reads(done.mailbox), 2);
 });

@@ -105,8 +105,8 @@ export async function launchAgent(w: ServiceWorld, options: LaunchOptions = {}):
       kind: "request",
       text: `do the thing for ${label}\nsecond line`,
     };
-    w.store.append(mailbox, "request", request);
-    if (options.childAccepted !== false) w.store.markProcessed(mailbox, "child", requestId);
+    await w.store.append(mailbox, "request", request);
+    if (options.childAccepted !== false) await w.store.markProcessed(mailbox, "child", requestId);
   }
   let term: HcTerminal | undefined;
   if (options.withTerminal !== false) {
@@ -150,6 +150,30 @@ export async function launchAgent(w: ServiceWorld, options: LaunchOptions = {}):
     ...(term ? { term } : {}),
     state,
   };
+}
+
+/**
+ * Waits, in real time and at most `timeoutMs`, for a condition that depends on a store write that
+ * had to queue behind another writer's: a contended mailbox lock is retried on a real timer.
+ */
+export async function settleUntil(done: () => boolean, timeoutMs = 2000): Promise<void> {
+  const until = Date.now() + timeoutMs;
+  while (!done() && Date.now() < until)
+    await new Promise<void>((resolve) => setTimeout(resolve, 1));
+}
+
+/**
+ * Collects the process's unhandled rejections for the length of a test, so a fire-and-forget
+ * promise that leaks one fails it explicitly (read `.seen` after `settle()`).
+ */
+export function trackUnhandledRejections(t: { after(fn: () => unknown): void }): {
+  seen: unknown[];
+} {
+  const seen: unknown[] = [];
+  const listener = (reason: unknown) => void seen.push(reason);
+  process.on("unhandledRejection", listener);
+  t.after(() => process.off("unhandledRejection", listener));
+  return { seen };
 }
 
 /** Lets promise callbacks (hc items, guarded background work) run. */

@@ -370,7 +370,7 @@ test("gc (FM-59): evidence is removed past retention unless a live mailbox refer
   w.clock.advance(w.settings.mailbox.retentionMs + 1);
   const young = await w.evidence.putText("young.txt", "fresh");
   const a = await launchAgent(w);
-  w.store.append(a.mailbox, "steer", {
+  await w.store.append(a.mailbox, "steer", {
     version: 1,
     id: w.ids.uuid(),
     runId: a.runId,

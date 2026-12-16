@@ -141,6 +141,9 @@ type InterruptOutcome = Awaited<ReturnType<Launched["world"]["owner"]["messaging
 async function interruptDuringStop(l: Launched, point: "kill" | "rm"): Promise<InterruptOutcome> {
   let outcome: InterruptOutcome | undefined;
   beforeHc(l.world.w.hc, point, async () => {
+    // The kill already reported the terminal finished; the tracker's exit settlement (its result
+    // append waits on the mailbox lock) is asynchronous, so let it land before the interrupt.
+    if (point === "rm") await l.world.flush(3);
     outcome = await l.world.owner.messaging.interrupt({ agent: "scout", message: "redirect" });
   });
   expectOk(await l.world.drive(l.world.owner.delegation.stop("scout")));

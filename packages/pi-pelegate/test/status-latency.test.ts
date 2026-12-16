@@ -91,9 +91,9 @@ async function latency(w: ServiceWorld, host: RenderingHost, shown: (lines: stri
 const row = (lines: string[], label: string) => lines.slice(1).find((l) => l.includes(label));
 
 /** The child settles its assignment: the result record and the settled state. */
-function childSettles(w: ServiceWorld, a: Launched): string {
+async function childSettles(w: ServiceWorld, a: Launched): Promise<string> {
   const id = w.ids.uuid();
-  w.store.append(a.mailbox, "result", {
+  await w.store.append(a.mailbox, "result", {
     version: 1,
     id,
     runId: a.runId,
@@ -173,11 +173,11 @@ test("latency: each event renders within its window, spinners animate, idle leav
   took.blocked = await latency(w, host, (l) => /blocked/u.test(row(l, "worker") ?? ""));
 
   await w.clock.advanceAsync(STEP_MS);
-  const resultId = childSettles(w, a);
+  const resultId = await childSettles(w, a);
   took.settled = await latency(w, host, (l) => /◌/u.test(row(l, "worker") ?? ""));
 
   await w.clock.advanceAsync(STEP_MS);
-  w.store.markProcessed(a.mailbox, "owner", resultId);
+  await w.store.markProcessed(a.mailbox, "owner", resultId);
   took.hidden = await latency(w, host, (l) => row(l, "worker") === undefined);
   // The blocked spell scheduled one attention scan; it is the tracker's, not the footer's.
   await w.clock.advanceAsync(w.settings.health.blockedAttentionMs);
