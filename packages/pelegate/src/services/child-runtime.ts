@@ -736,6 +736,18 @@ export class ChildRuntime implements ChildRuntimeService {
     return this.#deps.store.readState(this.#mailbox);
   }
 
+  /**
+   * The state for the presentation pulse (#212): possibly cached, so an idle child does not parse
+   * its state file every `ui.presentationMinIntervalMs`. The pulse only uses it to decide whether
+   * to attempt a metadata write; the write itself (`#mutate`) re-reads the file fresh and checks
+   * the run id, so a stale view can delay or add one idempotent write but never overwrite a newer
+   * state. The fields it compares are ones this process writes itself (and its own writes drop the
+   * cache entry). On NFS a state another host wrote is at most `mailbox.stateCacheMaxMs` late.
+   */
+  #readStateForPulse(): AgentState | undefined {
+    return this.#deps.store.readState(this.#mailbox, { cached: true });
+  }
+
   /** Re-reads the state, applies `update`, writes it. Throws when the state is gone or foreign. */
   #mutate(update: (state: AgentState) => AgentState): AgentState {
     const contract = this.#deps.identity.child!;
@@ -791,7 +803,7 @@ export class ChildRuntime implements ChildRuntimeService {
 
   /** P5: model, thinking and context percent, plus liveness while working; only writes on change. */
   #pulse(force = false): void {
-    const state = this.#readState();
+    const state = this.#readStateForPulse();
     if (!state || state.runId !== this.#deps.identity.child?.runId) return;
     const working = !this.#deps.session.isIdle();
     const meta = this.#metadata();

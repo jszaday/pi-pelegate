@@ -13,6 +13,7 @@ import {
   unlinkSync,
   watch,
   type FSWatcher,
+  type Stats,
 } from "node:fs";
 import { lstat as lstatAsync, readdir as readdirAsync } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
@@ -41,6 +42,7 @@ import type {
   RejectedRecord,
   Release,
   SweepLeaseOutcome,
+  StateReadOptions,
   WatchAllOptions,
 } from "../ports/store.ts";
 import type { Settings } from "../settings/schema.ts";
@@ -223,6 +225,28 @@ export class FileMailboxStore implements MailboxStore {
   #indexWriteFailed = false;
   /** The index as the last relisting read it, for the save of the same pass to merge into. */
   #indexRead: ReturnType<typeof readScopeIndex> | undefined;
+  /**
+   * The parsed state.json of each mailbox read lately, by file path, with the stat it was read under
+   * and the clock time of that read. Invalidation rule (#212): an entry serves a read only if (1)
+   * the file's mtime, ctime, size and inode are all what the entry was read under (ctime moves on any write, including one that restores the mtime), (2) the mtime was more
+   * than ROOT_MTIME_GRANULARITY_MS behind the clock when it was read (else it is never stored, so a
+   * rewrite in the same tick with the same size cannot share the key; an atomic rename changes the
+   * inode too), (3) the entry is younger than `mailbox.stateCacheMaxMs`, and (4) the size is
+   * within the current limit. This process's own writes and removals drop the entry. On a local file
+   * system (1) and (2) make a hit exact. Only reads that ask for it (`cached`) use the cache; the
+   * display-only owner status scan and child presentation pulse do, and every reader that decides
+   * or writes on what it reads stays fresh. Where stat can be served from an attribute cache while
+   * open() revalidates (NFS), a write by another host that stat does not show is seen at the latest
+   * when (3) expires, the same bound and the same trust as the root listing (#listRoot). As with
+   * the listing, the host clock is compared with the file system's mtime, so a server clock behind
+   * this host's can make a fresh mtime look old enough to trust; (1) still holds, and (3) bounds
+   * the rest. Entries hold a private copy: every read returns a fresh clone, so no caller can
+   * change what a later read sees.
+   */
+  readonly #stateCache = new Map<
+    string,
+    { mtimeMs: number; ctimeMs: number; size: number; ino: number; at: number; state: unknown }
+  >();
   /** Mailboxes whose state.json could not be read, with its signature then: re-read only if it changes. */
   readonly #broken = new Map<string, { signature: string; error: unknown }>();
 
@@ -356,6 +380,7 @@ export class FileMailboxStore implements MailboxStore {
   reset(mailbox: MailboxId): void {
     const path = this.#assertManaged(mailbox);
     this.#ensureDirectory(path);
+    this.#stateCache.delete(join(path, STATE_FILE));
     for (const name of [STATE_FILE, STARTUP_FILE, BOOTSTRAP_FILE, ...SIDES.map(processedFile)])
       unlinkIfPresent(join(path, name));
     for (const directory of this.#directories) {
@@ -406,6 +431,7 @@ export class FileMailboxStore implements MailboxStore {
     // TODO(#37): assertNotLink runs before the state.json unlink, so a swap to a symlink in between can unlink one file at the link target; accepted because mailbox dirs are private 0700.
     // state.json goes first: its absence is the logical removal, the rest is cleanup.
     unlinkIfPresent(join(path, STATE_FILE));
+    this.#stateCache.delete(join(path, STATE_FILE));
     rmSync(path, { recursive: true, force: true });
     this.#modeVerified.delete(path);
     this.#rootListing = undefined;
@@ -461,19 +487,65 @@ export class FileMailboxStore implements MailboxStore {
       "mailbox.stateLimitBytes",
       this.#unknownStateFields(mailbox),
     );
-    const name = basename(this.#assertManaged(mailbox));
+    const managed = this.#assertManaged(mailbox);
+    const name = basename(managed);
     if (MAILBOX_DIR_PATTERN.test(name)) {
       this.#remember(name, state.scopeId, state.label);
       this.#broken.delete(name);
     }
+    this.#stateCache.delete(join(managed, STATE_FILE));
   }
-  readState(mailbox: MailboxId): AgentState | undefined {
-    return this.#readJson(
-      mailbox,
-      STATE_FILE,
-      AgentStateSchema,
-      this.#o.settings().mailbox.stateLimitBytes,
-    ) as AgentState | undefined;
+  readState(mailbox: MailboxId, options: StateReadOptions = {}): AgentState | undefined {
+    const file = join(this.#assertManaged(mailbox), STATE_FILE);
+    const { mailbox: settings } = this.#o.settings();
+    const limit = settings.stateLimitBytes;
+    // Fresh by default: a caller that decides or writes on what it reads must see the file
+    // (open() revalidates on NFS), never a cached parse. It neither reads nor fills the cache.
+    if (!options.cached)
+      return readValidated(file, AgentStateSchema, limit) as AgentState | undefined;
+    const now = this.#o.clock.now();
+    let info: Stats;
+    try {
+      info = statSync(file);
+    } catch (error) {
+      this.#stateCache.delete(file);
+      if (isNotFound(error)) return undefined;
+      throw error;
+    }
+    const cached = this.#stateCache.get(file);
+    if (
+      cached &&
+      cached.mtimeMs === info.mtimeMs &&
+      cached.ctimeMs === info.ctimeMs &&
+      cached.size === info.size &&
+      cached.ino === info.ino &&
+      info.size <= limit &&
+      now - cached.at >= 0 &&
+      now - cached.at < settings.stateCacheMaxMs
+    )
+      return structuredClone(cached.state) as AgentState;
+    let state: unknown;
+    try {
+      state = readValidated(file, AgentStateSchema, limit, info);
+    } catch (error) {
+      this.#stateCache.delete(file);
+      throw error;
+    }
+    if (
+      state !== undefined &&
+      settings.stateCacheMaxMs > 0 &&
+      now - info.mtimeMs > ROOT_MTIME_GRANULARITY_MS
+    )
+      this.#stateCache.set(file, {
+        mtimeMs: info.mtimeMs,
+        ctimeMs: info.ctimeMs,
+        size: info.size,
+        ino: info.ino,
+        at: now,
+        state: structuredClone(state),
+      });
+    else this.#stateCache.delete(file);
+    return state as AgentState | undefined;
   }
 
   #writeJson(
@@ -1083,8 +1155,11 @@ export class FileMailboxStore implements MailboxStore {
 
   /** Drops what was learned about directories that are gone. */
   #forget(names: readonly string[]): void {
-    if (this.#scopes.size + this.#labels.size + this.#broken.size === 0) return;
+    if (this.#scopes.size + this.#labels.size + this.#broken.size + this.#stateCache.size === 0)
+      return;
     const present = new Set(names);
+    for (const file of this.#stateCache.keys())
+      if (!present.has(basename(dirname(file)))) this.#stateCache.delete(file);
     for (const map of [this.#scopes, this.#labels, this.#broken])
       for (const name of map.keys()) if (!present.has(name)) map.delete(name);
   }
@@ -1229,9 +1304,12 @@ export class FileMailboxStore implements MailboxStore {
 
   // -- scan and collect ----------------------------------------------------------------------
 
-  scan(scopeId?: string): { entries: MailboxEntry[]; issues: MailboxIssue[] } {
+  scan(
+    scopeId?: string,
+    options: StateReadOptions = {},
+  ): { entries: MailboxEntry[]; issues: MailboxIssue[] } {
     // Never yields (an infinite batch), so this is the one-pass scan the hot paths call.
-    const steps = this.scanBatches(Number.POSITIVE_INFINITY, scopeId);
+    const steps = this.#scanSteps(Number.POSITIVE_INFINITY, scopeId, options.cached === true);
     for (;;) {
       const step = steps.next();
       if (step.done) return step.value;
@@ -1243,10 +1321,19 @@ export class FileMailboxStore implements MailboxStore {
    * (each listed or read), so the retention pass can give the event loop a turn and a scan over a
    * slow file system never blocks it for the whole store. `scan` is this generator drained, so the
    * read, validate and index logic is one implementation. The result is a snapshot, as for `scan`.
+   * Always reads each state fresh: the retention pass decides on what it reads.
    */
-  *scanBatches(
+  scanBatches(
     batchSize: number,
     scopeId?: string,
+  ): Generator<void, { entries: MailboxEntry[]; issues: MailboxIssue[] }, void> {
+    return this.#scanSteps(batchSize, scopeId, false);
+  }
+
+  *#scanSteps(
+    batchSize: number,
+    scopeId: string | undefined,
+    cached: boolean,
   ): Generator<void, { entries: MailboxEntry[]; issues: MailboxIssue[] }, void> {
     const entries: MailboxEntry[] = [];
     const issues: MailboxIssue[] = [];
@@ -1281,7 +1368,7 @@ export class FileMailboxStore implements MailboxStore {
       try {
         // A state that failed to read is not read again until its file changes; its report stands.
         if (broken?.signature === signature) throw broken.error;
-        const state = this.readState(path);
+        const state = this.readState(path, { cached });
         this.#broken.delete(name);
         if (state) this.#remember(name, state.scopeId, state.label);
         if (state && (scopeId === undefined || state.scopeId === scopeId))
@@ -1545,10 +1632,15 @@ function assertValid(schema: TSchema, value: unknown, what: string): void {
  * Unknown extra fields (#101) are accepted and stripped. The strict check is the fast path: only a
  * record that fails it pays for the tolerant check and the clean, which is far costlier per read.
  */
-function readValidated(file: string, schema: TSchema, limit: number): unknown | undefined {
+function readValidated(
+  file: string,
+  schema: TSchema,
+  limit: number,
+  known?: Stats,
+): unknown | undefined {
   let text: string;
   try {
-    const size = statSync(file).size;
+    const size = (known ?? statSync(file)).size;
     if (size > limit)
       throw unreadable(
         "RECORD_TOO_LARGE",

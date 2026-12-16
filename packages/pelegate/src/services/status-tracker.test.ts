@@ -860,6 +860,36 @@ test("spend (R9): turn ceiling interrupts through hc, alerts, never kills, inter
   assert.equal(w.hc.callsTo("terminal.interrupt").length, 1);
 });
 
+test("spend (R9): a cached view that still shows the over-ceiling request does not interrupt once the file moved on", async (t) => {
+  for (const change of ["settled", "other request", "other run"] as const) {
+    const { w, tracker } = setup(t, { delegation: { maxTurnsPerAssignment: 3 } });
+    const a = await launchAgent(w, { lifecycle: "accepted" });
+    w.hc.setStatus(a.term!.address, { state: "working" });
+    await started(tracker);
+    // The scan keeps returning what it saw before the file changed (an attribute cache on NFS).
+    const stale = w.store.scan(w.identity.scopeId);
+    const current = w.store.readState(a.mailbox)!;
+    const next = { ...current, updatedAt: w.clock.now() };
+    if (change === "settled") {
+      delete next.activeRequestId;
+      next.lifecycle = "settled";
+    } else if (change === "other request") next.activeRequestId = w.ids.uuid();
+    else next.runId = w.ids.uuid();
+    w.store.writeState(a.mailbox, next);
+    t.mock.method(w.store, "scan", () => stale);
+    for (let i = 0; i < 3; i++) w.hc.bumpTurn(a.term!.address);
+    await w.clock.advanceAsync(w.settings.health.staleScanMs);
+    await settle();
+    assert.equal(w.hc.callsTo("terminal.interrupt").length, 0, change);
+    assert.equal(
+      w.notifier.delivered.filter((n) => n.details?.reason === "spend-turns").length,
+      0,
+      change,
+    );
+    t.mock.restoreAll();
+  }
+});
+
 test("spend (R9): wall-clock ceiling interrupts and alerts", async (t) => {
   const { w, tracker } = setup(t, { delegation: { maxAssignmentWallClockMs: 120000 } });
   const a = await launchAgent(w);

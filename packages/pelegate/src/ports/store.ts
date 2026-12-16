@@ -83,6 +83,17 @@ export interface WatchAllOptions {
   content?: boolean;
 }
 
+/** What `MailboxStore.readState` and `MailboxStore.scan` accept. */
+export interface StateReadOptions {
+  /**
+   * Serve the state from the store's cache of parsed state files (`mailbox.stateCacheMaxMs`)
+   * instead of reading the file again. The cached state can be up to that long stale where `stat`
+   * hides another host's write (NFS), so only a caller that displays the state and never decides or
+   * writes on it opts in. Fresh (false) when omitted.
+   */
+  cached?: boolean;
+}
+
 /**
  * The durable file mailbox (design section 2.3). Kind-specific storage (directory, filename,
  * size limit) comes from the kind registry the store is constructed with, so adding a kind does
@@ -118,7 +129,7 @@ export interface MailboxStore {
   writeStartup(mailbox: MailboxId, outcome: StartupOutcome): void;
   readStartup(mailbox: MailboxId): StartupOutcome | undefined;
   writeState(mailbox: MailboxId, state: AgentState): void;
-  readState(mailbox: MailboxId): AgentState | undefined;
+  readState(mailbox: MailboxId, options?: StateReadOptions): AgentState | undefined;
 
   /**
    * Validate `record` against its kind's schema and size limit, assign the next sequence number of
@@ -202,7 +213,10 @@ export interface MailboxStore {
   contentSignature(mailbox: MailboxId): string;
 
   /** Every mailbox with a readable state, optionally only those of `scopeId`, plus problems found. */
-  scan(scopeId?: string): { entries: MailboxEntry[]; issues: MailboxIssue[] };
+  scan(
+    scopeId?: string,
+    options?: StateReadOptions,
+  ): { entries: MailboxEntry[]; issues: MailboxIssue[] };
   /**
    * `scan` in steps: the generator yields, holding nothing, after every `batchSize` mailboxes so
    * the caller can give the event loop a turn, and returns what `scan` returns. For the retention
