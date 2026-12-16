@@ -492,6 +492,91 @@ test("gc (A9): an orphan silent past orphanTtlMs is stopped through the shared t
   assert.equal(w.store.readState(mine.mailbox)?.lifecycle, "running");
 });
 
+test("gc (#204): a lease that fails still lets the session reclaim its orphans and reports the cause", async (t) => {
+  const { w, recovery } = setup(
+    t,
+    undefined,
+    {},
+    {
+      lease: {
+        runExclusiveSweep: async () => {
+          throw new Error("EEXIST: the locks path is a file");
+        },
+      },
+    },
+  );
+  const agent = await orphan(w, {
+    label: "orphan1",
+    state: {
+      updatedAt: w.clock.now() - w.settings.delegation.orphanTtlMs - 1,
+      lastActivityAt: w.clock.now() - w.settings.delegation.orphanTtlMs - 1,
+    },
+  });
+  const report = await drive(w, () => recovery.collectGarbage());
+  assert.deepEqual(report.reclaimedOrphans, ["orphan1"]);
+  assert.equal(w.hc.peek(agent.term!.address), undefined);
+  assert.ok(
+    report.issues.some((i) =>
+      /lease failed \(EEXIST.*Check that the data directory's locks folder is writable/.test(i),
+    ),
+    report.issues.join("\n"),
+  );
+});
+
+test("gc (#204): a session that does not hold the lease still reclaims its orphans, and skips the store-wide cleanup", async (t) => {
+  // A long interval, so the fake clock that `drive` advances while terminals stop never ages the stamp out.
+  const { w, recovery: first } = setup(t, { mailbox: { gcIntervalMs: 86_400_000 } });
+  const lease = w.store;
+  const holder = new RecoveryService({
+    ...w.deps,
+    hc: w.hc,
+    store: w.store,
+    evidence: w.evidence,
+    sessions: new FakeSessions(),
+    notifier: w.notifier,
+    lease,
+  });
+  const other = new RecoveryService({
+    ...w.deps,
+    hc: w.hc,
+    store: w.store,
+    evidence: w.evidence,
+    sessions: new FakeSessions(),
+    notifier: w.notifier,
+    lease,
+  });
+  void first;
+  const stale = async (label: string) => {
+    const agent = await orphan(w, {
+      label,
+      state: {
+        updatedAt: w.clock.now() - w.settings.delegation.orphanTtlMs - 1,
+        lastActivityAt: w.clock.now() - w.settings.delegation.orphanTtlMs - 1,
+      },
+    });
+    const file = join(agent.mailbox, ".state.json.aaa.tmp");
+    writeFileSync(file, "partial");
+    const old = (w.clock.now() - w.settings.mailbox.retentionMs - 1) / 1000;
+    utimesSync(file, old, old);
+    return { agent, file };
+  };
+  const one = await stale("orphan1");
+  const held = await drive(w, () => holder.collectGarbage());
+  assert.deepEqual(held.reclaimedOrphans, ["orphan1"]);
+  assert.equal(existsSync(one.file), false, "the lease holder ran the store-wide cleanup");
+  // Same interval: a second orphan and a second stale file appear; the other session holds no lease.
+  const two = await stale("orphan2");
+  const skipped = await drive(w, () => other.collectGarbage());
+  assert.deepEqual(skipped.reclaimedOrphans, ["orphan2"], "orphans are per-session safety work");
+  assert.equal(w.hc.peek(two.agent.term!.address), undefined);
+  assert.equal(existsSync(two.file), true, "store-wide cleanup waits for the next interval");
+  assert.ok(w.logger.at("info").some((l) => /store-wide cleanup skipped/.test(l.message)));
+  // Next interval: the stamp has aged out, so it runs again.
+  w.clock.advance(w.settings.mailbox.gcIntervalMs);
+  await drive(w, () => other.collectGarbage());
+  assert.equal(existsSync(two.file), false);
+});
+
 test("gc (A9 negative control): an orphan inside its TTL, or with the TTL disabled, is left running", async (t) => {
   const { w, recovery } = setup(t);
   const o = await orphan(w);

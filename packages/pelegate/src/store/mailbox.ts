@@ -39,6 +39,7 @@ import type {
   RecipientSide,
   RejectedRecord,
   Release,
+  SweepLeaseOutcome,
   WatchAllOptions,
 } from "../ports/store.ts";
 import type { Settings } from "../settings/schema.ts";
@@ -58,6 +59,7 @@ import {
   ProcessLockOccupiedError,
   ProcessLockUnverifiableError,
 } from "./lock.ts";
+import { FileSweepLease } from "./sweep-lease.ts";
 import {
   byteLength,
   isNotFound,
@@ -165,6 +167,7 @@ export class FileMailboxStore implements MailboxStore {
   readonly #o: FileMailboxStoreOptions;
   readonly #kinds = new Map<string, AnyKindDef>();
   readonly #directories: readonly string[];
+  readonly #lease: FileSweepLease;
   /** The roots as real paths, resolved once: locks are keyed on them and containment compares them. */
   readonly #mailboxRoot: string;
   readonly #peersRoot: string;
@@ -213,6 +216,15 @@ export class FileMailboxStore implements MailboxStore {
       prefixes.set(def.storage.prefix, def.name);
     }
     this.#directories = [...new Set(options.kinds.map((def) => def.storage.directory))];
+    this.#lease = new FileSweepLease({
+      locksDir: this.#locksDir,
+      clock: options.clock,
+      ...(options.logger ? { logger: options.logger } : {}),
+    });
+  }
+
+  runExclusiveSweep<T>(intervalMs: number, sweep: () => Promise<T>): Promise<SweepLeaseOutcome<T>> {
+    return this.#lease.run(intervalMs, sweep);
   }
 
   /** `clock.now() - mailbox.retentionMs`: the `olderThan` a periodic cleanup passes to `collect`. */

@@ -250,6 +250,7 @@ export class OwnerSide {
       sessions,
       notifier,
       status: this.status,
+      lease: store,
     });
     this.inspection = new AgentInspectionService({
       ...common,

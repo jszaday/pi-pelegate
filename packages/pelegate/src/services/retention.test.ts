@@ -7,6 +7,7 @@ import { FakeSessions, launchAgent, settle } from "../../test/support/status-wor
 import { agentState, settingsWith } from "../../test/support/store-fixtures.ts";
 import { RecoveryService } from "./recovery.ts";
 import type { GcReport } from "../ports/services.ts";
+import type { SweepLeaseOutcome } from "../ports/store.ts";
 import { RetentionLifecycle } from "./retention.ts";
 
 const empty = (patch: Partial<GcReport> = {}): GcReport => ({
@@ -145,6 +146,72 @@ test("retention: a failed sweep neither alerts nor forgets what was already repo
   fail = false;
   await w.clock.advanceAsync(w.settings.mailbox.gcIntervalMs);
   assert.equal(w.notifier.alerts.length, 1);
+});
+
+/** The retention lifecycle over a real recovery service whose lease is scripted. */
+function leased(t: test.TestContext, outcome: SweepLeaseOutcome<unknown>) {
+  const w = serviceWorld();
+  t.after(w.cleanup);
+  const recovery = new RecoveryService({
+    ...w.deps,
+    hc: w.hc,
+    store: w.store,
+    evidence: w.evidence,
+    sessions: new FakeSessions(),
+    notifier: w.notifier,
+    lease: {
+      runExclusiveSweep: async (_interval, sweep) =>
+        outcome.ran ? { ...outcome, value: await sweep() } : outcome,
+    },
+  });
+  const retention = new RetentionLifecycle({ ...w.deps, notifier: w.notifier, recovery });
+  t.after(() => retention.stop());
+  return { w, retention };
+}
+
+test("retention (#204): a skip for a stuck or unverifiable lease alerts the owner with the action, once", async (t) => {
+  const { w, retention } = leased(t, {
+    ran: false,
+    reason:
+      "the retention sweep lease cannot be verified, so this session skips its sweep; remove that directory by hand",
+    problem: true,
+  });
+  await retention.start();
+  await advance(w, retention, 0);
+  await advance(w, retention, w.settings.mailbox.gcIntervalMs);
+  assert.equal(w.notifier.alerts.length, 1, "alerted once across two sweeps");
+  assert.match(
+    w.notifier.alerts[0]!.text,
+    /store-wide cleanup was skipped.*remove that directory by hand/,
+  );
+  assert.equal(w.notifier.alerts[0]!.level, "warning");
+});
+
+test("retention (#204 negative control): the ordinary skip, another session swept recently, alerts nobody", async (t) => {
+  const { w, retention } = leased(t, {
+    ran: false,
+    reason: "another session swept this data root less than half an interval ago",
+    problem: false,
+  });
+  await retention.start();
+  await advance(w, retention, 0);
+  assert.deepEqual(w.notifier.alerts, []);
+});
+
+test("retention (#204): a sweep that ran but could not release its lease alerts with the cause, not as skipped", async (t) => {
+  const { w, retention } = leased(t, {
+    ran: true,
+    value: undefined,
+    releaseFailure: "ownership changed",
+  });
+  await retention.start();
+  await advance(w, retention, 0);
+  assert.equal(w.notifier.alerts.length, 1);
+  assert.match(
+    w.notifier.alerts[0]!.text,
+    /cleanup ran, but releasing its lease failed \(ownership changed\)/,
+  );
+  assert.doesNotMatch(w.notifier.alerts[0]!.text, /skipped/);
 });
 
 test("retention: a broken mailbox of another scope surfaces once per session across sweeps (#146)", async (t) => {
