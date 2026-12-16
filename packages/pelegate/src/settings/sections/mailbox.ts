@@ -115,7 +115,7 @@ export const mailboxSection = section({
     minimum: 1,
     maximum: 10000,
     description:
-      "Units of cleanup work (mailboxes or peer inboxes visited or read, or extra removals) the retention scans and the peer cleanup do before they give the event loop a turn, so a large cleanup never freezes the session for long. The mailbox cleanup's removals take a turn each.",
+      "Mailboxes the retention scans list or read before they give the event loop a turn, so a large store never freezes the session for long. Removals take a turn each, whatever this is, and so does each inbox of the peer cleanup.",
   }),
   retentionMs: ms({
     default: 604800000,

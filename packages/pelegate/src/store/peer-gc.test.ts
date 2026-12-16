@@ -49,6 +49,8 @@ function workspace(t: { after(fn: () => unknown): void }, peersRoot?: (data: str
   return { base, data, peers, store, collector };
 }
 
+const seq = (id: string): number => Number(id.slice(-12));
+
 const record = (n: number, to: string, createdAt: number): PeerMessageRecord => ({
   version: 1,
   id: `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`,
@@ -192,10 +194,10 @@ test("peer GC (#170): the dead-check sequence locks stay durable (they share the
   assert.deepEqual([...report.removedInboxes].sort(), ids);
 });
 
-test("peer GC (#170): collectBatches yields between batches and reports like collect", async (t) => {
+test("peer GC (#170): collectBatches yields before every inbox after the first and reports like collect", async (t) => {
   const ws = workspace(t);
   const ids = await deadInboxes(ws, 7);
-  const sweep = ws.collector.collectBatches(sweepAll, 3);
+  const sweep = ws.collector.collectBatches(sweepAll);
   let yields = 0;
   for (let step = sweep.next(); ; step = sweep.next()) {
     if (step.done) {
@@ -204,7 +206,38 @@ test("peer GC (#170): collectBatches yields between batches and reports like col
     }
     yields += 1;
   }
-  assert.equal(yields, 2, "7 removals in batches of 3 yield after the 3rd and the 6th");
+  assert.equal(yields, 6, "7 inboxes yield before each one after the first");
+});
+
+test("peer GC (#204): collectBatches yields between inboxes that need no removal", async (t) => {
+  const ws = workspace(t);
+  const live = Array.from(
+    { length: 7 },
+    (_, n) => `aaaaaaaa-0000-4000-8000-${String(n + 10).padStart(12, "0")}`,
+  );
+  for (const id of live)
+    await ws.store.append(ws.store.peerInbox(id), "peerMessage", record(seq(id), id, Date.now()));
+  const sweep = ws.collector.collectBatches({ ...sweepAll, liveSessionIds: new Set(live) });
+  let yields = 0;
+  for (let step = sweep.next(); ; step = sweep.next()) {
+    if (step.done) {
+      assert.deepEqual(step.value.removedInboxes, []);
+      assert.equal(step.value.removedMessages, 0);
+      break;
+    }
+    yields += 1;
+  }
+  assert.equal(yields, 6, "7 inboxes visited yield before each one after the first");
+  // Negative control: a single inbox does not yield.
+  const single = workspace(t);
+  const [only] = live;
+  await single.store.append(
+    single.store.peerInbox(only!),
+    "peerMessage",
+    record(seq(only!), only!, Date.now()),
+  );
+  const one = single.collector.collectBatches({ ...sweepAll, liveSessionIds: new Set([only!]) });
+  assert.equal(one.next().done, true);
 });
 
 test("peer GC (#170): an inbox written to during a yield is kept, and the others go", async (t) => {
@@ -217,16 +250,16 @@ test("peer GC (#170): an inbox written to during a yield is kept, and the others
       if (entry.isDirectory()) utimesSync(join(inbox, entry.name), aged, aged);
     utimesSync(inbox, aged, aged);
   }
-  const sweep = ws.collector.collectBatches({ ...sweepAll, deadBefore: Date.now() - 3_600_000 }, 1);
-  assert.equal(sweep.next().done, false, "yielded after the first removal");
+  const sweep = ws.collector.collectBatches({ ...sweepAll, deadBefore: Date.now() - 3_600_000 });
+  assert.equal(sweep.next().done, false, "yielded before the second inbox");
   const [racing] = ids.filter((id) => existsSync(ws.store.peerInbox(id)));
   await ws.store.append(
     ws.store.peerInbox(racing!),
     "peerMessage",
     record(99, racing!, Date.now()),
   );
-  const step = sweep.next();
-  assert.equal(step.done, true);
+  let step = sweep.next();
+  while (!step.done) step = sweep.next(); // every inbox gets a turn, so it yields again
   assert.equal(existsSync(ws.store.peerInbox(racing!)), true, "the written inbox survives");
   assert.deepEqual(
     [...step.value!.removedInboxes].sort(),

@@ -77,7 +77,7 @@ export class FilePeerInboxCollector {
   }
 
   collect(input: PeerGcInput): PeerGcReport {
-    const sweep = this.collectBatches(input, Number.POSITIVE_INFINITY);
+    const sweep = this.collectBatches(input);
     for (;;) {
       const step = sweep.next();
       if (step.done) return step.value;
@@ -85,11 +85,13 @@ export class FilePeerInboxCollector {
   }
 
   /**
-   * `collect` in steps: it yields between inboxes (nothing held) once `batchSize` removals, of
-   * messages or inboxes, were made since the last yield, so the caller can give the event loop a
-   * turn. The returned report is the same as `collect`'s.
+   * `collect` in steps: it yields before every inbox after the first, holding nothing, so the
+   * caller can give the event loop a turn between inboxes, whether or not one needed anything
+   * removed (checking it costs file calls too). One inbox is the unit, as one removal is in
+   * `MailboxStore.collectBatches`: a few inboxes together would block for longer than the bar.
+   * The returned report is the same as `collect`'s.
    */
-  *collectBatches(input: PeerGcInput, batchSize: number): Generator<void, PeerGcReport, void> {
+  *collectBatches(input: PeerGcInput): Generator<void, PeerGcReport, void> {
     const report: PeerGcReport = { removedInboxes: [], removedMessages: 0, issues: [] };
     const issueLimit = this.#o.settings().mailbox.issueLimit;
     const issue = (message: string) => {
@@ -106,14 +108,11 @@ export class FilePeerInboxCollector {
         issue(`Peer inbox root ${root} is unreadable (${describe(error)}); fix its permissions.`);
       return report;
     }
-    let removals = 0;
+    let first = true;
     for (const name of names) {
-      if (removals >= batchSize) {
-        removals = 0;
-        yield;
-      }
+      if (!first) yield; // every entry costs file calls, even one that is skipped
+      first = false;
       const path = join(root, name);
-      const before = report.removedMessages + report.removedInboxes.length;
       try {
         const info = lstatSync(path);
         if (info.isSymbolicLink()) {
@@ -138,7 +137,6 @@ export class FilePeerInboxCollector {
             `Cleaning peer inbox ${path} failed (${describe(error)}); fix or remove the inbox by hand.`,
           );
       }
-      removals += report.removedMessages + report.removedInboxes.length - before;
     }
     return report;
   }

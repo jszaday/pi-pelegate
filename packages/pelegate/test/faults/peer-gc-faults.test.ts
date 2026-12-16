@@ -25,6 +25,17 @@ import {
   type PeerWorld,
 } from "./support/peer-world.ts";
 
+/** Awaits `work` while giving the fake clock's turns (the sweep sleeps one between inboxes) a chance to run. */
+async function driveSweep<T>(p: PeerWorld, work: Promise<T>): Promise<T> {
+  let done = false;
+  const end = () => {
+    done = true;
+  };
+  work.then(end, end);
+  while (!done) await p.w.clock.advanceAsync(0);
+  return work;
+}
+
 const DAY = 86_400_000;
 const YEAR = 365 * DAY;
 const DEAD = "dddddddd-0000-4000-8000-000000000009";
@@ -79,7 +90,7 @@ test("clock jumps far ahead: a live peer keeps its undelivered messages and its 
   const [done, pending] = await fill(p, BOB, 1, 2, p.w.clock.now(), 1);
   await deadInbox(p, DEAD, 2 * DAY);
   p.clock.skew = 10 * YEAR;
-  const report = expectOk(await alice.svc.collectGarbage());
+  const report = expectOk(await driveSweep(p, alice.svc.collectGarbage()));
   assert.deepEqual(remaining(p, BOB), [pending], "the undelivered message survives");
   assert.ok(!remaining(p, BOB).includes(done!));
   assert.equal(existsSync(p.inbox(BOB)), true, "the live inbox itself survives");
@@ -101,14 +112,14 @@ test("clock jumps backwards: nothing is reclaimed, and the next sweep with the r
   await fill(p, BOB, 1, 2, p.w.clock.now() - 2 * YEAR); // processed and a year past retention
   await deadInbox(p, DEAD, 2 * DAY);
   p.clock.skew = -5 * YEAR;
-  const during = expectOk(await alice.svc.collectGarbage());
+  const during = expectOk(await driveSweep(p, alice.svc.collectGarbage()));
   assert.deepEqual(during.removedInboxes, []);
   assert.equal(during.removedMessages, 0);
   assert.equal(remaining(p, BOB).length, 2);
   assert.ok(existsSync(p.inbox(DEAD)));
   // Negative control and no wedge: with the clock corrected the same state is collected.
   p.clock.skew = 0;
-  const after = expectOk(await alice.svc.collectGarbage());
+  const after = expectOk(await driveSweep(p, alice.svc.collectGarbage()));
   assert.deepEqual(after.removedInboxes, [DEAD]);
   assert.equal(after.removedMessages, 2);
 });
@@ -141,18 +152,18 @@ test("a sender clock ahead of the receiver: its processed message waits until th
     (await fill(p, BOB, 1, 1, now - 2 * YEAR))[0]!,
     (await fill(p, BOB, 2, 1, now + DAY))[0]!,
   ];
-  expectOk(await alice.svc.collectGarbage());
+  expectOk(await driveSweep(p, alice.svc.collectGarbage()));
   assert.deepEqual(remaining(p, BOB), [ahead], "future-dated message kept, old one trimmed");
   assert.ok(!remaining(p, BOB).includes(old), "the old processed message was trimmed");
   p.clock.skew = DAY + p.settings.mailbox.retentionMs - 1000;
-  expectOk(await alice.svc.collectGarbage());
+  expectOk(await driveSweep(p, alice.svc.collectGarbage()));
   assert.deepEqual(
     remaining(p, BOB),
     [ahead],
     "still kept just before the receiver's clock passes it",
   );
   p.clock.skew = DAY + p.settings.mailbox.retentionMs + 1000;
-  expectOk(await alice.svc.collectGarbage());
+  expectOk(await driveSweep(p, alice.svc.collectGarbage()));
   assert.deepEqual(remaining(p, BOB), [], "reclaimed once the receiver's clock passes it");
   // Negative control: if the sweep trims nothing, the first assertion fails (checked in a
   // throwaway copy with trimLive made a no-op); the middle sweep is the control for the last one.
@@ -166,7 +177,7 @@ test("a processed message dated absurdly far in the future is eventually reclaim
   await alice.svc.start();
   await fill(p, ALICE, 1, 1, Number.MAX_SAFE_INTEGER);
   p.clock.skew = 50 * YEAR;
-  expectOk(await alice.svc.collectGarbage());
+  expectOk(await driveSweep(p, alice.svc.collectGarbage()));
   assert.deepEqual(remaining(p, ALICE), []);
 });
 
@@ -177,9 +188,11 @@ test("a dead inbox with an mtime slightly in the future is kept, then collected 
   await alice.svc.start();
   const inbox = await deadInbox(p, DEAD, 0);
   for (const path of [join(inbox, "inbox"), inbox]) setMtime(path, Date.now() + DAY);
-  assert.deepEqual(expectOk(await alice.svc.collectGarbage()).removedInboxes, []);
+  assert.deepEqual(expectOk(await driveSweep(p, alice.svc.collectGarbage())).removedInboxes, []);
   p.clock.skew = 2 * DAY + p.settings.peers.deadInboxGraceMs;
-  assert.deepEqual(expectOk(await alice.svc.collectGarbage()).removedInboxes, [DEAD]);
+  assert.deepEqual(expectOk(await driveSweep(p, alice.svc.collectGarbage())).removedInboxes, [
+    DEAD,
+  ]);
   // Negative control: the second sweep, with the clock past the mtime, removes it.
 });
 
@@ -190,7 +203,9 @@ test("a dead inbox with an mtime decades in the future is eventually reclaimed",
   const inbox = await deadInbox(p, DEAD, 0);
   for (const path of [join(inbox, "inbox"), inbox]) setMtime(path, Date.now() + 30 * YEAR);
   p.clock.skew = 2 * p.settings.peers.deadInboxGraceMs;
-  assert.deepEqual(expectOk(await alice.svc.collectGarbage()).removedInboxes, [DEAD]);
+  assert.deepEqual(expectOk(await driveSweep(p, alice.svc.collectGarbage())).removedInboxes, [
+    DEAD,
+  ]);
   // Negative control: the slightly-future test above keeps its inbox; and a far-future directory
   // mtime does not hide a genuinely recent write, which still protects the inbox.
 });
@@ -201,7 +216,7 @@ test("a dead inbox with a far-future directory mtime but a recent write is still
   await alice.svc.start();
   const inbox = await deadInbox(p, DEAD, 0);
   setMtime(inbox, Date.now() + 30 * YEAR);
-  assert.deepEqual(expectOk(await alice.svc.collectGarbage()).removedInboxes, []);
+  assert.deepEqual(expectOk(await driveSweep(p, alice.svc.collectGarbage())).removedInboxes, []);
   assert.ok(existsSync(inbox));
 });
 
@@ -214,11 +229,12 @@ test("hc listing fails while the clock is far ahead: the sweep fails closed and 
   const bob = await p.session(BOB, "bob");
   await alice.svc.start();
   await bob.svc.start();
+  await p.w.clock.advanceAsync(0); // the start-up sweeps finish before the scenario
   await fill(p, BOB, 1, 1, 1, 0);
   const dead = await deadInbox(p, DEAD, 2 * DAY);
   p.clock.skew = 10 * YEAR;
   p.w.hc.failOnce("terminal.list", { kind: "connect", message: "hc is not running" });
-  const outcome = await alice.svc.collectGarbage();
+  const outcome = await driveSweep(p, alice.svc.collectGarbage());
   assert.equal(outcome.ok, false);
   if (!outcome.ok) {
     assert.equal(outcome.error.code, "hc_unavailable");
@@ -227,7 +243,9 @@ test("hc listing fails while the clock is far ahead: the sweep fails closed and 
   assert.ok(existsSync(dead));
   assert.equal(remaining(p, BOB).length, 1);
   // Negative control: the next sweep, with hc back, collects the dead inbox.
-  assert.deepEqual(expectOk(await alice.svc.collectGarbage()).removedInboxes, [DEAD]);
+  assert.deepEqual(expectOk(await driveSweep(p, alice.svc.collectGarbage())).removedInboxes, [
+    DEAD,
+  ]);
 });
 
 test("the sweeping session never collects its own inbox even when its label could not be set", async (t) => {
@@ -239,12 +257,14 @@ test("the sweeping session never collects its own inbox even when its label coul
   const own = await deadInbox(p, ALICE, 5 * DAY);
   p.w.hc.clearFailures("terminal.label");
   p.clock.skew = 10 * YEAR;
-  const report = expectOk(await alice.svc.collectGarbage());
+  const report = expectOk(await driveSweep(p, alice.svc.collectGarbage()));
   assert.ok(existsSync(own), "own inbox kept");
   assert.deepEqual(report.removedInboxes, []);
   // Negative control: the same inbox under another id is removed.
   const other = await deadInbox(p, DEAD, 5 * DAY);
-  assert.deepEqual(expectOk(await alice.svc.collectGarbage()).removedInboxes, [DEAD]);
+  assert.deepEqual(expectOk(await driveSweep(p, alice.svc.collectGarbage())).removedInboxes, [
+    DEAD,
+  ]);
   assert.equal(existsSync(other), false);
 });
 
@@ -379,10 +399,10 @@ test("a collector that throws once does not stop the periodic sweep", async (t) 
       if (calls === 1) throw new Error("EIO: i/o error, scandir");
       return p.collector.collect(input);
     },
-    collectBatches: (input, batchSize) => {
+    collectBatches: (input) => {
       calls += 1;
       if (calls === 1) throw new Error("EIO: i/o error, scandir");
-      return p.collector.collectBatches(input, batchSize);
+      return p.collector.collectBatches(input);
     },
   };
   const svc = p.restart(alice, undefined, flaky);
@@ -410,7 +430,7 @@ test("GC collects a stopped peer's inbox and the same session re-registers: it g
   await bob.svc.stop();
   for (const path of [join(p.inbox(BOB), "inbox"), p.inbox(BOB)])
     setMtime(path, Date.now() - 2 * DAY);
-  assert.deepEqual(expectOk(await alice.svc.collectGarbage()).removedInboxes, [BOB]);
+  assert.deepEqual(expectOk(await driveSweep(p, alice.svc.collectGarbage())).removedInboxes, [BOB]);
 
   const resumed = p.restart(bob);
   await resumed.start();
@@ -420,7 +440,7 @@ test("GC collects a stopped peer's inbox and the same session re-registers: it g
   assert.match(bob.notifier.delivered[0]!.content, /welcome back/);
   assert.notEqual(bob.notifier.delivered[0]!.details?.recordId, id);
   // Negative control: an inbox whose peer re-registered before the sweep is not collected.
-  expectOk(await alice.svc.collectGarbage());
+  expectOk(await driveSweep(p, alice.svc.collectGarbage()));
   assert.equal(existsSync(p.inbox(BOB)), true);
 });
 
