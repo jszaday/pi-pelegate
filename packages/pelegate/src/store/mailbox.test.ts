@@ -919,19 +919,19 @@ test("collect leaves a mailbox whose startup claim is live", () => {
   assert.deepEqual(ws.store.collect(ws.clock.now()).removed, [mb]);
 });
 
-test("collect deletes while it still holds the claim, so a concurrent resume is refused", () => {
+test("collect retires while it still holds the claim, so a concurrent resume is refused", () => {
   const mb = box();
   ws.store.writeState(mb, agentState({ lifecycle: "settled", updatedAt: 1 }));
-  const remove = ws.store.remove.bind(ws.store);
+  const retire = ws.store.retire.bind(ws.store);
   let claimDuringRemove: string | undefined;
-  ws.store.remove = (target) => {
+  ws.store.retire = (target) => {
     try {
       ws.store.claim(target)();
       claimDuringRemove = "claimable";
     } catch (error) {
       claimDuringRemove = error instanceof MailboxError ? error.code : String(error);
     }
-    return remove(target);
+    return retire(target);
   };
   const report = ws.store.collect(ws.clock.now());
   assert.deepEqual(report.removed, [mb]);
@@ -1999,7 +1999,7 @@ test("claim (#170 negative control): a startup claim is still durable", (t) => {
   assert.ok(stop() > 0, "only the retention sweep skips the claim's fsync");
 });
 
-test("collectBatches (#170): yields between batches holding no claim, then reports like collect", () => {
+test("collectBatches (#220): yields before every removal, holding no claim, then reports like collect", () => {
   const boxes = expiredMailboxes(7);
   const sweep = ws.store.collectBatches(ws.clock.now(), 3);
   let yields = 0;
@@ -2013,7 +2013,7 @@ test("collectBatches (#170): yields between batches holding no claim, then repor
     for (const mb of boxes) if (existsSync(mb)) ws.store.claim(mb)();
   }
   // The scan yields too (7 mailboxes in batches of 3: twice listing, twice reading).
-  assert.equal(yields, 4 + 2, "7 removals in batches of 3 yield after the 3rd and the 6th");
+  assert.equal(yields, 4 + 7, "a turn before each of the 7 removals, whatever the batch size");
 });
 
 test("scanBatches (#204): yields every batchSize mailboxes, holds nothing, and returns what scan returns", () => {
@@ -2040,10 +2040,15 @@ test("scanBatches (#204): one batch is not interrupted, and a scoped scan stays 
   assert.deepEqual(scoped.done ? scoped.value.entries : undefined, []);
 });
 
-test("collectBatches (#170): no yield when everything fits one batch", () => {
-  expiredMailboxes(3);
-  const step = ws.store.collectBatches(ws.clock.now(), 3).next();
-  assert.equal(step.done, true);
+test("collectBatches (#220): the scan's last step does not share a turn with a removal", () => {
+  const boxes = expiredMailboxes(3);
+  const left = () => boxes.filter((mb) => existsSync(mb)).length;
+  const sweep = ws.store.collectBatches(ws.clock.now(), 3);
+  // Everything fits one scan batch, so the first turn is the one before the first removal.
+  assert.equal(sweep.next().done, false);
+  assert.equal(left(), 3, "nothing was removed before the first turn");
+  assert.equal(sweep.next().done, false);
+  assert.equal(left(), 2, "one removal per turn");
 });
 
 test("collectBatches (#170): a mailbox resumed during a yield is kept", () => {
@@ -2063,5 +2068,98 @@ test("collectBatches (#170): a mailbox resumed during a yield is kept", () => {
   assert.deepEqual(
     step.value!.removed,
     boxes.filter((mb) => mb !== resumed),
+  );
+});
+
+function tombstones(): string[] {
+  return readdirSync(ws.mailboxRoot).filter((name) => name.startsWith(".removed."));
+}
+
+test("collectBatches (#220): a removed mailbox is out of the store at once and its files go with sweepTemporaryFiles", async () => {
+  const [mb] = expiredMailboxes(1) as [string];
+  const sweep = ws.store.collectBatches(ws.clock.now(), 5);
+  let step = sweep.next();
+  while (!step.done) step = sweep.next();
+  assert.deepEqual(step.value.removed, [mb]);
+  assert.equal(existsSync(mb), false);
+  assert.equal(tombstones().length, 1, "the files wait under a tombstone name");
+  assert.deepEqual(ws.store.scan().entries, [], "no reader lists a tombstone as a mailbox");
+  assert.deepEqual(await ws.store.sweepTemporaryFiles(ws.clock.now()), []);
+  assert.deepEqual(tombstones(), []);
+});
+
+test("sweepTemporaryFiles (#220): a tombstone left by a crashed pass is deleted, and a new mailbox of that name is untouched", async () => {
+  const [mb] = expiredMailboxes(1) as [string];
+  const left = join(ws.mailboxRoot, `.removed.${basename(mb)}.crashed`);
+  mkdirSync(join(left, "requests"), { recursive: true });
+  writeFileSync(join(left, "state.json"), "{}");
+  assert.equal(ws.store.scan().entries.length, 1, "only the live mailbox is listed");
+  assert.deepEqual(ws.store.scan().issues, []);
+  assert.deepEqual(await ws.store.sweepTemporaryFiles(ws.clock.now()), []);
+  assert.equal(existsSync(left), false);
+  assert.equal(existsSync(mb), true, "the live mailbox stays");
+});
+
+test("collect (#220): the synchronous sweep leaves no tombstone, including one a crash left", () => {
+  const boxes = expiredMailboxes(2);
+  mkdirSync(join(ws.mailboxRoot, ".removed.old.crashed"));
+  assert.deepEqual([...ws.store.collect(ws.clock.now()).removed].sort(), [...boxes].sort());
+  assert.deepEqual(tombstones(), []);
+});
+
+test("collectBatches (#220): a mailbox that gets an unprocessed result during a yield is kept, with no tombstone", async () => {
+  const [mb] = expiredMailboxes(1) as [string];
+  const sweep = ws.store.collectBatches(ws.clock.now(), 5);
+  assert.equal(sweep.next().done, false, "the turn before the removal");
+  await ws.store.append(mb, "result", result(1, uuid(900)));
+  let step = sweep.next();
+  while (!step.done) step = sweep.next();
+  assert.deepEqual(step.value.removed, []);
+  assert.equal(existsSync(mb), true);
+  assert.deepEqual(tombstones(), []);
+});
+
+test("collectBatches (#220): a mailbox claimed during a yield is kept, with no tombstone", () => {
+  const [mb] = expiredMailboxes(1) as [string];
+  const sweep = ws.store.collectBatches(ws.clock.now(), 5);
+  assert.equal(sweep.next().done, false, "the turn before the removal");
+  const release = ws.store.claim(mb);
+  try {
+    const step = sweep.next();
+    assert.equal(step.done, true);
+    assert.deepEqual(step.value!.removed, []);
+    assert.equal(existsSync(mb), true);
+    assert.deepEqual(tombstones(), []);
+  } finally {
+    release();
+  }
+});
+
+test("a tombstone is no mailbox to the watch poll, and a retired mailbox's records are unreachable (pins the name filter)", async () => {
+  const live = scopedBox("scope-a", "live");
+  const dead = scopedBox("scope-a", "dead");
+  await ws.store.append(dead, "request", request(1, uuid(7)));
+  let calls = 0;
+  const stop = ws.store.watchAll(() => calls++, {
+    scopeId: "scope-a",
+    content: true,
+  });
+  ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
+  assert.equal(calls, 0);
+  ws.store.retire(dead);
+  ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
+  const afterRetire = calls;
+  assert.ok(afterRetire >= 1, "the poll noticed the mailbox leaving the root");
+  const [tomb] = tombstones() as [string];
+  writeFileSync(join(ws.mailboxRoot, tomb, "state.json"), "{ not json");
+  mkdirSync(join(ws.mailboxRoot, tomb, "requests"), { recursive: true });
+  ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
+  assert.equal(calls, afterRetire, "a change inside the tombstone is not watched");
+  stop();
+  assert.deepEqual(ws.store.recordNames(dead, ["request"]), [], "the retired id has no records");
+  assert.equal(ws.store.readState(dead), undefined);
+  assert.deepEqual(
+    ws.store.scan().entries.map((e) => e.mailbox),
+    [live],
   );
 });

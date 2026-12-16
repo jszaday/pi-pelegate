@@ -229,13 +229,17 @@ export interface MailboxStore {
   /** Remove settled or exited mailboxes whose state is older than `olderThan` (epoch ms). Temp-file debris is `sweepTemporaryFiles`. */
   collect(olderThan: number): MailboxGcReport;
   /**
-   * `collect` in steps: the generator yields, holding no claim or lock, after every `batchSize`
-   * removal attempts so the caller can give the event loop a turn, and returns the report.
+   * `collect` in steps: the generator yields, holding no claim or lock, before every removal (and
+   * between the scan's steps of `batchSize` mailboxes) so the caller can give the event loop a
+   * turn, and returns the report. It removes a mailbox by renaming it to a tombstone under its
+   * claim and leaves the tombstone's files for `sweepTemporaryFiles` to delete; `collect` deletes
+   * them inline.
    */
   collectBatches(olderThan: number, batchSize: number): Generator<void, MailboxGcReport, void>;
   /**
    * Delete crash debris (`.<name>.<uuid>.tmp` regular files last modified before `olderThan`) from
-   * every mailbox and peer inbox. Asynchronous and yielding: no synchronous whole-store walk. Never
+   * every mailbox and peer inbox, and the tombstones of mailboxes `collectBatches` removed (also
+   * those a crashed pass left behind). Asynchronous and yielding: no synchronous whole-store walk. Never
    * follows a symlink. Returns the problems found; `signal` ends it between directories.
    */
   sweepTemporaryFiles(olderThan: number, signal?: AbortSignal): Promise<MailboxIssue[]>;
