@@ -1588,6 +1588,67 @@ test("processedIds is a snapshot of the marked ids and fails like isProcessed on
   assertMailboxError(() => ws.store.isProcessed(box(), "owner", uuid(1)), "FILE_CORRUPT");
 });
 
+test("watchAll sees a state written into a mailbox claimed by another process, long before the backed-off poll", async (t) => {
+  const settings = settingsWith({
+    mailbox: { watchFallbackPollMs: 50, watchFallbackPollMaxMs: 60000 },
+  });
+  const options = {
+    mailboxRoot: ws.mailboxRoot,
+    peersRoot: ws.peersRoot,
+    locksDir: ws.locksDir,
+    kinds: KINDS,
+    settings: () => settings,
+    clock: createNodeClock(),
+  };
+  const watcher = new FileMailboxStore(options);
+  const writer = new FileMailboxStore(options);
+  mkdirSync(ws.mailboxRoot, { recursive: true });
+  const started = Date.now();
+  const seen: number[] = [];
+  const stop = watcher.watchAll(() => seen.push(Date.now() - started), { scopeId: "scope-a" });
+  // Raw watches, only to log which event drove the callback.
+  const events: string[] = [];
+  const mailbox = writer.locate("scope-a", "late");
+  const spy = (dir: string, name: string) => {
+    try {
+      return fs.watch(dir, { persistent: false }, (type, file) =>
+        events.push(`+${Date.now() - started}ms ${name} ${type} ${file}`),
+      );
+    } catch {
+      return undefined;
+    }
+  };
+  const rootSpy = spy(ws.mailboxRoot, "root");
+  let mailboxSpy: ReturnType<typeof spy>;
+  try {
+    // Let the poll back off: ticks at 50, 150, 350, 750 ms leave the next one at about 1550 ms.
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    assert.deepEqual(seen, [], "nothing changed yet");
+    const claimedAt = Date.now() - started;
+    const release = writer.claim(mailbox);
+    mailboxSpy = spy(mailbox, "mailbox");
+    // A claim is held while the child starts, long enough for the poll to back off again.
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    release();
+    const wroteAt = Date.now() - started;
+    writer.writeState(mailbox, agentState({ scopeId: "scope-a", label: "late" }));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    t.diagnostic(
+      `claimed at ${claimedAt} ms, state written at ${wroteAt} ms, callbacks at ${seen.join(", ")} ms; events: ${events.join("; ")}`,
+    );
+    const afterWrite = seen.filter((at) => at >= wroteAt);
+    assert.ok(afterWrite.length > 0, "the state write was reported");
+    assert.ok(
+      afterWrite[0]! < wroteAt + 250,
+      "reported well before the backed-off poll at 1550 ms",
+    );
+  } finally {
+    rootSpy?.close();
+    mailboxSpy?.close();
+    stop();
+  }
+});
+
 test("files written atomically leave no temp files behind", () => {
   ws.store.writeState(box(), agentState());
   ws.store.append(box(), "request", request(1));
