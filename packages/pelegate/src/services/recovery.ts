@@ -439,6 +439,10 @@ export class RecoveryService implements Recovery {
         // A warning is dropped by some hosts, so a problem also goes into the report the owner is alerted from.
         if (outcome.problem)
           report.issues.push(`The store-wide cleanup was skipped this round: ${outcome.reason}.`);
+        if (outcome.releaseFailure !== undefined)
+          report.issues.push(
+            `This session took the store-wide cleanup lease, found another session had just swept, and skipped, but releasing the lease failed (${outcome.releaseFailure}); other sessions may skip their cleanup until it is released. If no pelegate session is sweeping, remove the retention-sweep lock directory in the data directory's locks folder by hand.`,
+          );
         await orphans();
       }
     }
