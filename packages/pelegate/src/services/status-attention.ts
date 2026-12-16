@@ -37,7 +37,10 @@ function notice(
   };
 }
 
-const NEXT = (nextMs: number) => `Next reminder if unresolved: ~${formatDuration(nextMs)}`;
+const NEXT = (nextMs: number) =>
+  Number.isFinite(nextMs)
+    ? `Next reminder if unresolved: ~${formatDuration(nextMs)}`
+    : "This is the last reminder for this condition (health.attentionMaxAlerts); it is still unresolved. list_agents keeps showing this agent's current state.";
 
 export interface HealthNoticeInput {
   label: string;
