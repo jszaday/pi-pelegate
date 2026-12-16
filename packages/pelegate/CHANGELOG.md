@@ -7,6 +7,7 @@ All notable changes to this project are documented in this file. The format foll
 ### Fixed
 
 - `npm run version:sync` copies the root changelog into both packages. (#124)
+- The catalog neutrality test checks only the generalist definition's content, so a checkout path containing a project name no longer fails it. (#156)
 
 ## [0.3.0] - 2026-12-12
 
