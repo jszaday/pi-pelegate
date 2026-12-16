@@ -47,7 +47,7 @@ test("delegate_agent: thinking levels match the definitions list", () => {
 test("delegate_agent: metadata ports the guidance and asks for purpose and output", () => {
   const t = registerOne(delegateAgent);
   assert.equal(t.tool.name, "delegate_agent");
-  assert.ok(t.tool.promptGuidelines?.some((g) => /purpose and the expected output/.test(g)));
+  assert.match(JSON.stringify(t.schema), /purpose and the expected output/);
   assert.ok(t.tool.promptGuidelines?.some((g) => /`files`/.test(g)));
   assert.doesNotMatch(
     JSON.stringify([t.tool.description, t.tool.promptGuidelines]),

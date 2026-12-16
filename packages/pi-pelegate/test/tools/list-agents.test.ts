@@ -88,7 +88,7 @@ test("list_agents: promptGuidelines port the delegation, ownership, handoff and 
   assert.equal(guidelines.length, 4);
   const text = guidelines.join("\n");
   assert.match(text, /Delegate bounded execution work/);
-  assert.match(text, /execution ownership to the agent until it resolves/);
+  assert.match(text, /execution ownership of that assignment to the agent until it resolves/);
   assert.match(text, /prefer resume_agent/);
   assert.match(text, /inspect_agent/);
   assert.match(text, /read_agent_transcript/);
