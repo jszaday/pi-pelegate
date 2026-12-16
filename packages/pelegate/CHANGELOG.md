@@ -10,6 +10,7 @@ All notable changes to this project are documented in this file. The format foll
 - `npm run check` fails when a backtick-quoted path in the Markdown does not exist in the tree. (#131)
 - `npm run check` fails when the README, the design doc or the Unreleased changelog says pi X.Y.Z is tested but the lockfile pins another version. (#132)
 - CI lists the slowest test files, slowest first, in the log and the job summary of each `validate` run, so a file-level slowdown shows before it times out. (#120)
+- CI runs `npm run validate` at every earlier commit of a pull request (the `every-commit` job, up to 30 commits; a longer series is skipped with a warning), so a series bisects. (#136)
 
 ### Changed
 
