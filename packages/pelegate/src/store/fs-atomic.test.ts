@@ -233,6 +233,17 @@ test("makeDirectoryDurable syncs every ancestor up to the anchor, then only the 
   }
 });
 
+test("makeDirectoryDurable reports whether it created the directory", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pelegate-created-"));
+  try {
+    const leaf = join(dir, "a", "b");
+    assert.equal(makeDirectoryDurable(leaf, dir), true);
+    assert.equal(makeDirectoryDurable(leaf, dir), false, "already there");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("makeDirectoryDurable retries the sync after a failure even though the directories exist", (t) => {
   if (!posix) return t.skip("directories are not synced on Windows");
   const leaf = join(dir, "x", "y");

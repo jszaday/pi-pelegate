@@ -22,6 +22,8 @@ export function settingsWith(
   patch: { [S in keyof Settings]?: Partial<Settings[S]> } = {},
 ): Settings {
   const settings = structuredClone(DEFAULTS) as Record<string, Record<string, unknown>>;
+  // Tests drive the poll by advancing one base interval, so it must not back off while they idle.
+  settings.mailbox!.watchFallbackPollMaxMs = DEFAULTS.mailbox.watchFallbackPollMs;
   for (const [section, values] of Object.entries(patch)) Object.assign(settings[section]!, values);
   return settings as unknown as Settings;
 }

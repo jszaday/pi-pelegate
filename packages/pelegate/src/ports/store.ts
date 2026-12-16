@@ -58,6 +58,17 @@ export interface MailboxGcReport {
   issues: MailboxIssue[];
 }
 
+/** What `MailboxStore.watchAll` watches. */
+export interface WatchAllOptions {
+  /** Only the mailboxes of this scope; every scope when omitted. */
+  scopeId?: string;
+  /**
+   * Also report a change to a mailbox's records and processed marks, not only to its state and its
+   * existence. Costs a listing of each watched mailbox per poll tick.
+   */
+  content?: boolean;
+}
+
 /**
  * The durable file mailbox (design section 2.3). Kind-specific storage (directory, filename,
  * size limit) comes from the kind registry the store is constructed with, so adding a kind does
@@ -131,12 +142,17 @@ export interface MailboxStore {
   markProcessed(mailbox: MailboxId, side: RecipientSide, id: string): void;
 
   /**
-   * Call `onChange` after any file in the mailbox changes, using fs.watch with a
-   * `mailbox.watchFallbackPollMs` poll when watching is unavailable. Coalesces bursts.
+   * Call `onChange` after any file in the mailbox changes, using fs.watch plus a backstop poll
+   * (`mailbox.watchFallbackPollMs`, backing off to `mailbox.watchFallbackPollMaxMs` while idle).
+   * Coalesces bursts.
    */
   watch(mailbox: MailboxId, onChange: () => void): Unsubscribe;
-  /** Call `onChange` when a mailbox is created or its state changes, across all mailboxes. */
-  watchAll(onChange: () => void): Unsubscribe;
+  /**
+   * Call `onChange` when a mailbox is created or removed or its state changes. Another scope's
+   * mailboxes are not read or watched, and a wake-up in which nothing in scope changed is not
+   * reported.
+   */
+  watchAll(onChange: () => void, options?: WatchAllOptions): Unsubscribe;
 
   /** Every mailbox with a readable state, optionally only those of `scopeId`, plus problems found. */
   scan(scopeId?: string): { entries: MailboxEntry[]; issues: MailboxIssue[] };
