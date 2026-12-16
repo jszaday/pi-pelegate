@@ -17,7 +17,9 @@
 //   was aborted and not continued: a bare abort, or an interrupt whose continuation could not be
 //   sent). An interrupt record normally continues the same assignment with its text instead.
 // - `lastActivityAt` is refreshed while the pi session is not idle; ChildSession has no finer
-//   activity signal.
+//   activity signal. The pulse rewrites it only when the stored value is older than
+//   `health.inactivityMs / health.activityRefreshDivisor`; every settle,
+//   request and reply writes it with its own state change.
 
 import { kindIndex, planDelivery, type DeliveryState, type KindIndex } from "../core/delivery.ts";
 import { checkDepthConsistency } from "../core/depth.ts";
@@ -702,6 +704,14 @@ export class ChildRuntime implements ChildRuntimeService {
       // keeps resultError for the next start.
       // TODO(#168): the wait has no bound, so a write that never returns blocks stop().
       await this.#drainSettles();
+      // The pulse no longer refreshes lastActivityAt every tick, so a working child hands the
+      // newest value to the next instance. Best effort: a missing or foreign state is the
+      // owner's to report, and a failed write only leaves the older, still bounded, value.
+      try {
+        this.#pulse(true);
+      } catch {
+        // see above
+      }
       this.#guard.dispose();
       this.#retryTimer = undefined;
       this.#releaseClaim();
@@ -763,8 +773,20 @@ export class ChildRuntime implements ChildRuntimeService {
     };
   }
 
+  /**
+   * How stale a stored `lastActivityAt` may get before the pulse rewrites it. Its only reader is
+   * the inactivity check, which flags a child idle for `health.inactivityMs`; a stored value at
+   * most this old makes that alert early by at most this much, never for a child that was active
+   * within `inactivityMs` minus this. A fraction of the threshold, so a small
+   * `inactivityMs` keeps the error proportionate.
+   */
+  #activityRefreshMs(): number {
+    const { activityRefreshDivisor, inactivityMs } = this.#settings.health;
+    return Math.floor(inactivityMs / activityRefreshDivisor);
+  }
+
   /** P5: model, thinking and context percent, plus liveness while working; only writes on change. */
-  #pulse(): void {
+  #pulse(force = false): void {
     const state = this.#readState();
     if (!state || state.runId !== this.#deps.identity.child?.runId) return;
     const working = !this.#deps.session.isIdle();
@@ -779,7 +801,16 @@ export class ChildRuntime implements ChildRuntimeService {
             : state[k] !== meta[k],
       );
     const touch = working && state.activeRequestId !== undefined;
-    if (!changed && !touch) return;
+    // A write whose only news is a fresher `lastActivityAt` waits for the refresh interval; any
+    // other change (and the first sign of work, which moves accepted to running) is immediate.
+    const now = this.#deps.clock.now();
+    const refresh =
+      touch &&
+      (force ||
+        state.lifecycle === "accepted" ||
+        state.lastActivityAt === undefined ||
+        now - state.lastActivityAt >= this.#activityRefreshMs());
+    if (!changed && !refresh) return;
     this.#mutate((s) => ({
       ...s,
       ...meta,
@@ -787,7 +818,7 @@ export class ChildRuntime implements ChildRuntimeService {
       backgroundTasks: meta.backgroundTasks,
       ...(touch
         ? {
-            lastActivityAt: this.#deps.clock.now(),
+            lastActivityAt: now,
             ...(s.lifecycle === "accepted" ? { lifecycle: "running" as const } : {}),
           }
         : {}),
