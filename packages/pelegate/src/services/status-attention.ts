@@ -62,7 +62,8 @@ export function healthNotice(input: HealthNoticeInput): OwnerNotice {
     requestId: input.requestId,
     condition: input.condition,
     pendingMs: input.pendingMs,
-    nextReminderMs: input.nextMs,
+    // The last alert of an episode has no next reminder; Infinity would be stored as null.
+    ...(Number.isFinite(input.nextMs) ? { nextReminderMs: input.nextMs } : {}),
   };
   switch (input.condition) {
     case "interrupt":

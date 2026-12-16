@@ -21,3 +21,18 @@ test("attention notices name the next reminder, or say the last one is the last"
     assert.doesNotMatch(notice.content, /Next reminder/);
   }
 });
+
+test("the last health alert's details carry no nextReminderMs; earlier ones do", () => {
+  const input = {
+    label: "w",
+    runId: "run",
+    requestId: "req",
+    condition: "stale" as const,
+    pendingMs: 1,
+  };
+  const details = (nextMs: number) =>
+    healthNotice({ ...input, nextMs }).details as Record<string, unknown>;
+  assert.equal(details(60_000).nextReminderMs, 60_000);
+  assert.ok(!Object.hasOwn(details(Infinity), "nextReminderMs"));
+  assert.ok(!JSON.stringify(details(Infinity)).includes("nextReminderMs"));
+});
