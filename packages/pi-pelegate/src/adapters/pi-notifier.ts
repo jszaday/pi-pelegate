@@ -17,9 +17,16 @@
 // (their flush needs this notifier) and only then calls the returned function (or `dispose`).
 // The adapter deliberately does not dispose itself on pi's `session_shutdown`: that would run
 // before the coalescer's flush and lose buffered notices already marked processed.
-// Delivery receipt: `deliver(notice, onDelivered, onFailed)` calls `onDelivered` only once pi
-// accepted the message (`sendMessage` returned, or its promise resolved), so for a held notice that
-// is after the dialog closed. A rejection that comes after `deliver` returned (a promise that
+// Delivery receipt: `deliver(notice, onDelivered, onFailed)` calls `onDelivered` only once the
+// message is in the owner's session, so for a held notice that is after the dialog closed. A waking
+// notice sent while the session streams goes into pi's in-memory steering or follow-up queue, which
+// Escape empties (`clearQueue`), so its receipt waits for pi's `message_end` for that message
+// (matched by its `details` object, which pi passes through unchanged); pi persists the message to
+// the session there. One still unconfirmed when pi emits `agent_settled` was dropped (the run is
+// over and its queue was consumed or cleared): it gets `onFailed`, so the caller retries. Every
+// other send gets its receipt as soon as pi accepted it (`sendMessage` returned, or its promise
+// resolved): an idle send starts a run with it, and a non-waking send while streaming goes to a
+// list pi always flushes into the session when the turn or run ends, abort included. A rejection that comes after `deliver` returned (a promise that
 // rejects, or a held notice pi rejects on release) calls `onFailed` instead, exactly once, so the
 // caller can retry; a synchronous rejection of a direct send is thrown from `deliver` as before. A
 // notice still held when `dispose` runs gets neither: the owner watcher then leaves its record
@@ -67,6 +74,11 @@ export class PiNotifier implements Notifier {
     onFailed?: (error: unknown) => void;
   }[] = [];
   #deferTimer?: TimerHandle;
+  /** Queued in pi's steering or follow-up queue, waiting for `message_end`; keyed by `details`. */
+  #awaiting = new Map<
+    object,
+    { onDelivered?: () => void; onFailed?: (error: unknown) => void; kind: string }
+  >();
   #unsubscribe: Unsubscribe[] = [];
   #disposed = false;
 
@@ -85,7 +97,11 @@ export class PiNotifier implements Notifier {
       pi.on("before_agent_start", capture),
       pi.on("agent_start", capture),
       pi.on("agent_end", capture),
-      pi.on("agent_settled", capture),
+      pi.on("agent_settled", (event, ctx) => {
+        capture(event, ctx);
+        this.#failUnconfirmed();
+      }),
+      pi.on("message_end", (event) => this.#confirm(event.message)),
       pi.on("turn_start", capture),
       pi.on("turn_end", capture),
       pi.on("input", capture),
@@ -150,6 +166,8 @@ export class PiNotifier implements Notifier {
     this.#disposed = true;
     this.#deferTimer?.cancel();
     this.#deferTimer = undefined;
+    // No receipt and no failure: the caller leaves the records unprocessed (see the header).
+    this.#awaiting.clear();
     for (const off of this.#unsubscribe.splice(0)) {
       try {
         off();
@@ -188,36 +206,85 @@ export class PiNotifier implements Notifier {
   #send(notice: OwnerNotice, onDelivered?: () => void, onFailed?: (error: unknown) => void): void {
     const wake = notice.wake !== false;
     const streaming = this.#streaming();
-    const result: unknown = this.#deps.pi.sendMessage(
-      {
-        customType: `${CUSTOM_TYPE_PREFIX}${notice.kind}`,
-        content: notice.content,
-        display: true,
-        details: {
-          ...notice.details,
-          ...(notice.from !== undefined ? { from: notice.from } : {}),
+    const details = {
+      ...notice.details,
+      ...(notice.from !== undefined ? { from: notice.from } : {}),
+    };
+    // Queued in pi's memory until the running turn takes it: wait for message_end (header).
+    const queued = wake && streaming && (onDelivered !== undefined || onFailed !== undefined);
+    if (queued) {
+      this.#awaiting.set(details, {
+        ...(onDelivered ? { onDelivered } : {}),
+        ...(onFailed ? { onFailed } : {}),
+        kind: notice.kind,
+      });
+    }
+    let result: unknown;
+    try {
+      result = this.#deps.pi.sendMessage(
+        {
+          customType: `${CUSTOM_TYPE_PREFIX}${notice.kind}`,
+          content: notice.content,
+          display: true,
+          details,
         },
-      },
-      {
-        triggerTurn: wake,
-        ...(streaming ? { deliverAs: wake ? "steer" : "followUp" } : {}),
-      },
-    );
+        {
+          triggerTurn: wake,
+          ...(streaming ? { deliverAs: wake ? "steer" : "followUp" } : {}),
+        },
+      );
+    } catch (error) {
+      this.#awaiting.delete(details);
+      throw error;
+    }
     wakePiBg(this.#deps.pi.events, `notice:${notice.kind}`);
     // pi's sendMessage is synchronous, but a host may return a promise; never leave it unhandled.
     if (result instanceof Promise) {
       result.then(
-        () => this.#receipt(onDelivered),
+        () => {
+          if (!queued) this.#receipt(onDelivered);
+        },
         (error: unknown) => {
           this.#deps.logger.error("pi notifier: pi rejected a notice", {
             error: errorText(error),
           });
+          // A queued notice already confirmed or failed by an event is settled: never twice.
+          if (queued && !this.#awaiting.delete(details)) return;
           this.#failed(onFailed, error);
         },
       );
       return;
     }
-    this.#receipt(onDelivered);
+    if (!queued) this.#receipt(onDelivered);
+  }
+
+  /** pi's `message_end`: a queued notice entered the session, so its receipt is due. */
+  #confirm(message: unknown): void {
+    if (this.#awaiting.size === 0 || typeof message !== "object" || message === null) return;
+    const details = (message as { details?: unknown }).details;
+    if (typeof details !== "object" || details === null) return;
+    const entry = this.#awaiting.get(details);
+    if (!entry) return;
+    this.#awaiting.delete(details);
+    this.#receipt(entry.onDelivered);
+  }
+
+  /** pi's `agent_settled`: a queued notice not confirmed by now was dropped from pi's queue. */
+  #failUnconfirmed(): void {
+    if (this.#awaiting.size === 0) return;
+    const dropped = [...this.#awaiting.values()];
+    this.#awaiting.clear();
+    for (const { onFailed, kind } of dropped) {
+      this.#deps.logger.warn("pi notifier: a queued notice was dropped before the model saw it", {
+        kind,
+      });
+      this.#failed(
+        onFailed,
+        new Error(
+          `pi dropped the queued ${kind} notice before the model saw it (the turn was aborted and its queue cleared); pelegate sends it again.`,
+        ),
+      );
+    }
   }
 
   /** A failure handler that throws must not escape into pi's promise handling. */

@@ -21,9 +21,12 @@
 //   before the write (`peers.messageMaxBytes`), and the store enforces it again together with
 //   `peers.recordMaxBytes`.
 // - Delivery is at-least-once with dedupe by record id (amendments A9, R4): a record is marked
-//   processed (side `peer`) only after `Notifier.deliver` returned. A throw keeps it and every later
-//   record queued and retries after `mailbox.deliveryRetryMs`, up to `mailbox.deliveryMaxAttempts`
-//   timed retries, then alerts once; a later inbox change or a restart retries again. Processed ids
+//   processed (side `peer`) only on the notifier's delivery receipt, once the message is in this
+//   session (a notice held for a dialog, or queued in pi's memory for a running turn, is not yet).
+//   While it waits it is not sent again. A failure reported later (`onFailed`, such as a queued
+//   notice that Escape dropped) retries it the same way as a throw, without holding later records.
+//   A throw keeps it and every later record queued and retries after `mailbox.deliveryRetryMs`, up
+//   to `mailbox.deliveryMaxAttempts` timed retries, then alerts once; a later inbox change or a restart retries again. Processed ids
 //   persist in the inbox, so a restarted watcher does not deliver a record twice.
 // - Delivered text goes through the shared sender envelope as `peer:<name>` (amendment R14), with
 //   the not-user-approval notice. The name is the sender's own claim, carried in the record; the
@@ -105,6 +108,8 @@ class Run {
   attempts = new Map<string, number>();
   /** Records delivered whose processed mark could not be saved yet. */
   unmarked = new Set<string>();
+  /** Records handed to the notifier that wait for its receipt or failure; not sent again meanwhile. */
+  inflight = new Set<string>();
   problem?: string;
   retry?: TimerHandle;
   unwatch?: Unsubscribe;
@@ -350,7 +355,7 @@ export class PeerServiceImpl implements PeerService {
 
   #drain(run: Run): void {
     if (run.guard.disposed) return;
-    const { store, identity, notifier, logger, settings } = this.#d;
+    const { store, identity, notifier, logger } = this.#d;
     const inbox = store.peerInbox(identity.sessionId);
     for (const id of run.unmarked) this.#mark(run, inbox, id);
     let records: StoredRecord<"peerMessage">[];
@@ -372,7 +377,8 @@ export class PeerServiceImpl implements PeerService {
     run.problem = undefined;
     for (const { record } of records) {
       if (run.guard.disposed) return;
-      if (run.unmarked.has(record.id) || processed.has(record.id)) continue;
+      if (run.unmarked.has(record.id) || run.inflight.has(record.id) || processed.has(record.id))
+        continue;
       if (record.toSessionId !== identity.sessionId) {
         logger.warn("peers: dropped a message addressed to another session", {
           id: record.id,
@@ -382,28 +388,46 @@ export class PeerServiceImpl implements PeerService {
         continue;
       }
       const notice = formatPeerNotice(record, peerMessage.delivery.wake);
+      const id = record.id;
+      run.inflight.add(id);
       try {
-        notifier.deliver(notice);
+        notifier.deliver(
+          notice,
+          () => {
+            if (!run.inflight.delete(id) || run.guard.disposed) return;
+            run.attempts.delete(id);
+            this.#mark(run, inbox, id);
+          },
+          (error) => {
+            if (!run.inflight.delete(id) || run.guard.disposed) return;
+            this.#deliveryFailed(run, record, error);
+          },
+        );
       } catch (error) {
-        const attempts = (run.attempts.get(record.id) ?? 0) + 1;
-        run.attempts.set(record.id, attempts);
-        logger.warn("peers: notifier rejected a peer message", {
-          id: record.id,
-          attempts,
-          error: errorText(error),
-        });
-        const { deliveryMaxAttempts, deliveryRetryMs } = settings.mailbox;
-        if (attempts < deliveryMaxAttempts) this.#scheduleRetry(run, deliveryRetryMs);
-        else if (attempts === deliveryMaxAttempts)
-          notifier.alert(
-            `pelegate could not deliver a message from peer "${record.fromName}" after ${attempts} tries: ${errorText(error)} It stays in the inbox and is tried again on the next inbox change or when pi restarts.`,
-            "error",
-          );
+        run.inflight.delete(id);
+        this.#deliveryFailed(run, record, error);
         return;
       }
-      run.attempts.delete(record.id);
-      this.#mark(run, inbox, record.id);
     }
+  }
+
+  /** Counts one failed attempt; schedules the bounded retry, or alerts once when they are spent. */
+  #deliveryFailed(run: Run, record: PeerMessageRecord, error: unknown): void {
+    const { notifier, logger, settings } = this.#d;
+    const attempts = (run.attempts.get(record.id) ?? 0) + 1;
+    run.attempts.set(record.id, attempts);
+    logger.warn("peers: notifier rejected a peer message", {
+      id: record.id,
+      attempts,
+      error: errorText(error),
+    });
+    const { deliveryMaxAttempts, deliveryRetryMs } = settings.mailbox;
+    if (attempts < deliveryMaxAttempts) this.#scheduleRetry(run, deliveryRetryMs);
+    else if (attempts === deliveryMaxAttempts)
+      notifier.alert(
+        `pelegate could not deliver a message from peer "${record.fromName}" after ${attempts} tries: ${errorText(error)} It stays in the inbox and is tried again on the next inbox change or when pi restarts.`,
+        "error",
+      );
   }
 
   #mark(run: Run, inbox: MailboxId, id: string): void {

@@ -44,6 +44,13 @@ class FakePi {
     for (const handler of this.handlers.get(event) ?? []) handler({ type: event }, ctx);
   }
 
+  /** pi's message_end; pi passes a new message object that keeps the sent `details`. */
+  messageEnd(sent: Sent, ctx: ExtensionContext): void {
+    const message = { role: "custom", ...sent.message };
+    for (const handler of this.handlers.get("message_end") ?? [])
+      handler({ type: "message_end", message }, ctx);
+  }
+
   get listenerCount(): number {
     return [...this.handlers.values()].reduce((n, set) => n + set.size, 0);
   }
@@ -421,6 +428,103 @@ test("a delivered notice wakes pi-bg after pi accepted it; a throwing bus does n
   const bad = make(() => {
     throw new Error("bus down");
   });
+  pi.emit("session_start", ctx.asContext());
   bad.deliver(notice(), () => (delivered += 1));
   assert.equal(delivered, 1, "negative control: a bus failure still counts as delivered");
+});
+
+test("receipt: a waking notice queued while streaming waits for its message_end (FM-01)", (t) => {
+  const { pi, notifier, ctx } = build(t);
+  ctx.idle = false;
+  pi.emit("agent_start", ctx.asContext());
+  let receipts = 0;
+  const failures: unknown[] = [];
+  notifier.deliver(
+    notice(),
+    () => receipts++,
+    (error) => failures.push(error),
+  );
+  notifier.deliver(notice({ details: { ref: "result:worker#2" } }), () => receipts++);
+  assert.equal(receipts, 0, "queued in pi's memory only: no receipt yet");
+  pi.messageEnd(pi.sent[1]!, ctx.asContext());
+  assert.equal(receipts, 1, "the second notice entered the session");
+  pi.messageEnd(
+    {
+      ...pi.sent[0]!,
+      message: { ...pi.sent[0]!.message, details: { ref: "result:worker#1", from: "worker" } },
+    },
+    ctx.asContext(),
+  );
+  assert.equal(
+    receipts,
+    1,
+    "negative control: equal details in another object are another message",
+  );
+  pi.messageEnd(pi.sent[0]!, ctx.asContext());
+  pi.messageEnd(pi.sent[0]!, ctx.asContext());
+  assert.equal(receipts, 2, "one receipt per notice, however often message_end repeats");
+  ctx.idle = true;
+  pi.emit("agent_settled", ctx.asContext());
+  assert.deepEqual(failures, [], "a confirmed notice is not failed at agent_settled");
+});
+
+test("receipt: a queued notice still unconfirmed at agent_settled was dropped and fails once (FM-01)", (t) => {
+  const { pi, notifier, ctx, logger } = build(t);
+  ctx.idle = false;
+  pi.emit("agent_start", ctx.asContext());
+  let receipts = 0;
+  const failures: unknown[] = [];
+  notifier.deliver(
+    notice(),
+    () => receipts++,
+    (error) => failures.push(error),
+  );
+  ctx.idle = true;
+  pi.emit("agent_settled", ctx.asContext());
+  pi.emit("agent_settled", ctx.asContext());
+  assert.equal(failures.length, 1);
+  assert.match(String(failures[0]), /pi dropped the queued result notice.*sends it again/);
+  assert.ok(logger.at("warn").some((l) => /dropped before the model saw it/.test(l.message)));
+  pi.messageEnd(pi.sent[0]!, ctx.asContext());
+  assert.equal(receipts, 0, "a late message_end after the failure gives no second outcome");
+});
+
+test("receipt: non-waking and idle sends are not queued by pi, so their receipt is immediate (FM-01)", (t) => {
+  const { pi, notifier, ctx } = build(t);
+  ctx.idle = false;
+  pi.emit("agent_start", ctx.asContext());
+  let receipts = 0;
+  notifier.deliver(notice({ wake: false }), () => receipts++);
+  assert.equal(receipts, 1, "a non-waking notice goes to the list pi always flushes");
+  ctx.idle = true;
+  pi.emit("agent_end", ctx.asContext());
+  notifier.deliver(notice(), () => receipts++);
+  assert.equal(receipts, 2, "an idle send starts a run with the notice");
+});
+
+test("receipt: dispose with a queued notice unconfirmed gives neither outcome, so its record is redelivered (FM-01)", (t) => {
+  const { pi, notifier, ctx } = build(t);
+  ctx.idle = false;
+  pi.emit("agent_start", ctx.asContext());
+  let outcomes = 0;
+  notifier.deliver(
+    notice(),
+    () => outcomes++,
+    () => outcomes++,
+  );
+  notifier.dispose();
+  pi.emit("agent_settled", ctx.asContext());
+  pi.messageEnd(pi.sent[0]!, ctx.asContext());
+  assert.equal(outcomes, 0);
+});
+
+test("receipt: a queued notice pi rejects synchronously is not left waiting (FM-01)", (t) => {
+  const { pi, notifier, ctx } = build(t);
+  ctx.idle = false;
+  pi.emit("agent_start", ctx.asContext());
+  const failures: unknown[] = [];
+  pi.rejectWith = new Error("pi rejected the message");
+  assert.throws(() => notifier.deliver(notice(), undefined, (e) => failures.push(e)));
+  pi.emit("agent_settled", ctx.asContext());
+  assert.deepEqual(failures, [], "a throw from deliver is the failure; agent_settled adds none");
 });
