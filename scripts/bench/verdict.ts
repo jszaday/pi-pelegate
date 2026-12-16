@@ -8,6 +8,8 @@ export const FLOOR = 0.1;
 export interface ScenarioRun {
   units: number;
   counters: Record<string, number>;
+  /** Wall time of the measured steps, for scenarios that time themselves; shown, never judged (timing.ts confirms). */
+  wallMs?: number;
 }
 export interface Row {
   counter: string;

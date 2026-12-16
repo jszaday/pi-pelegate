@@ -127,6 +127,8 @@ async function main(): Promise<void> {
       if ("skipped" in r) note(`  n/a: ${r.skipped}`);
       else
         for (const [k, v] of Object.entries(perUnit(r)).sort()) note(`  ${k.padEnd(14)} ${fmt(v)}`);
+      if (!("skipped" in r) && r.wallMs !== undefined)
+        note(`  ${"wall ms".padEnd(14)} ${fmt(r.wallMs / r.units)} (shown, not judged)`);
       results.push({ scenario: name, unit, tree: treeArg, outcome: r });
       continue;
     }
@@ -151,6 +153,12 @@ async function main(): Promise<void> {
       const ratio = r.ratio === null ? (r.head === 0 ? "-" : "inf") : r.ratio.toFixed(2);
       note(
         `  ${r.counter.padEnd(14)} ${fmt(r.base).padStart(9)} ${fmt(r.head).padStart(9)} ${ratio.padStart(7)}  ${r.verdict}`,
+      );
+    }
+    if (base.wallMs !== undefined && head.wallMs !== undefined) {
+      const [b, h] = [base.wallMs / base.units, head.wallMs / head.units];
+      note(
+        `  ${"wall ms".padEnd(14)} ${fmt(b).padStart(9)} ${fmt(h).padStart(9)} ${(b === 0 ? "-" : (h / b).toFixed(2)).padStart(7)}  shown, not judged`,
       );
     }
     const bad = rows.filter((r) => r.verdict === "REGRESSION");
