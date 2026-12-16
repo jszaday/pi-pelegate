@@ -50,6 +50,7 @@ import {
 } from "./fs-atomic.ts";
 import {
   claimProcessLock,
+  claimProcessLockFair,
   ProcessLockOccupiedError,
   ProcessLockUnverifiableError,
 } from "./lock.ts";
@@ -628,32 +629,29 @@ export class FileMailboxStore implements MailboxStore {
       this.#locksDir,
       `mailbox-seq-${createHash("sha256").update(directory).digest("hex")}`,
     );
-    const { assignmentWaitMs, assignmentPollMs } = this.#o.settings().lock;
-    const deadline = performance.now() + assignmentWaitMs;
-    const pause = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
-    for (;;) {
-      let release: (() => void) | undefined;
-      try {
-        release = claimProcessLock(lockPath, {
+    const { assignmentWaitMs, assignmentPollMs, queueHeadPollMs } = this.#o.settings().lock;
+    let release: () => void;
+    try {
+      release = claimProcessLockFair(
+        lockPath,
+        {
           name: "mailbox sequence lock",
           occupiedMessage: "Mailbox sequence lock is busy",
-        });
-      } catch (error) {
-        if (!(error instanceof ProcessLockOccupiedError)) throw error;
-        if (performance.now() >= deadline)
-          throw new MailboxError(
-            "SEQ_LOCK_BUSY",
-            `could not take the sequence lock ${lockPath} within lock.assignmentWaitMs (${assignmentWaitMs} ms); another process is writing this mailbox, retry, or raise lock.assignmentWaitMs`,
-            { cause: error },
-          );
-        Atomics.wait(pause, 0, 0, assignmentPollMs);
-        continue;
-      }
-      try {
-        return fn();
-      } finally {
-        release();
-      }
+        },
+        { waitMs: assignmentWaitMs, pollMs: assignmentPollMs, headPollMs: queueHeadPollMs },
+      );
+    } catch (error) {
+      if (!(error instanceof ProcessLockOccupiedError)) throw error;
+      throw new MailboxError(
+        "SEQ_LOCK_BUSY",
+        `could not take the sequence lock ${lockPath} within lock.assignmentWaitMs (${assignmentWaitMs} ms); another process is writing this mailbox, retry, or raise lock.assignmentWaitMs`,
+        { cause: error },
+      );
+    }
+    try {
+      return fn();
+    } finally {
+      release();
     }
   }
 
