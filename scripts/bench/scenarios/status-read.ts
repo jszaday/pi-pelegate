@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { Counters } from "../counters.ts";
 import { importFrom } from "../load-tree.ts";
 
-/** Steers already processed by the child, then the reads timed over them. */
+/** Steers already processed by the child, then the reads timed over them (tiny under ctx.smoke). */
 export const STEERS = 200;
 export const READS = 10;
 
@@ -14,7 +14,7 @@ const SUPPORT = "packages/pelegate/test/support";
 export default {
   name: "status-read",
   unit: "status read",
-  async run(ctx: { tree: string; counters: Counters; tmpDir: string }) {
+  async run(ctx: { tree: string; counters: Counters; tmpDir: string; smoke?: boolean }) {
     let mods: any[];
     try {
       mods = await Promise.all([
@@ -50,15 +50,19 @@ export default {
       settings: () => settings,
       clock: new clockModule.FakeClock(1700000000000),
     });
+    const steers = ctx.smoke ? 5 : STEERS;
+    const reads = ctx.smoke ? 1 : READS;
     const mailboxId = store.locate("scope-session", "worker");
     const release = store.claim(mailboxId);
     try {
       const request = fixtures.request(1);
       const state = fixtures.agentState({ activeRequestId: request.id });
       store.writeState(mailboxId, state);
-      store.append(mailboxId, "request", request);
-      store.markProcessed(mailboxId, "child", request.id);
-      for (let n = 2; n <= STEERS; n++) {
+      // append and markProcessed return promises (since the async sequence lock); an unawaited
+      // write lands after the reads below, so the view would see a near-empty mailbox.
+      await store.append(mailboxId, "request", request);
+      await store.markProcessed(mailboxId, "child", request.id);
+      for (let n = 2; n <= steers; n++) {
         const steer = {
           ...request,
           id: fixtures.uuid(n),
@@ -66,28 +70,28 @@ export default {
           requestId: request.id,
           text: `steer ${n}`,
         };
-        store.append(mailboxId, "steer", steer);
-        store.markProcessed(mailboxId, "child", steer.id);
+        await store.append(mailboxId, "steer", steer);
+        await store.markProcessed(mailboxId, "child", steer.id);
       }
       // One steer the child has not processed ends the scan, so every earlier record is checked.
-      store.append(mailboxId, "steer", {
+      await store.append(mailboxId, "steer", {
         ...request,
-        id: fixtures.uuid(STEERS + 1),
+        id: fixtures.uuid(steers + 1),
         kind: "steer",
         requestId: request.id,
         text: "pending steer",
       });
       ctx.counters.reset();
       let view: any;
-      for (let i = 0; i < READS; i++)
+      for (let i = 0; i < reads; i++)
         view = facts.readMailboxView(store, settings, mailboxId, state);
       const counters = ctx.counters.snapshot();
-      if (view.facts.unacknowledged?.id !== fixtures.uuid(STEERS + 1)) {
+      if (view.facts.unacknowledged?.id !== fixtures.uuid(steers + 1)) {
         throw new Error(
           "status-read: the pending steer was not reported unacknowledged; the scenario no longer exercises every record",
         );
       }
-      return { units: READS, counters };
+      return { units: reads, counters };
     } finally {
       release();
     }

@@ -12,6 +12,8 @@ export const OWN_SCOPE = "bench-own";
 const SCOPES = 8; // the own scope and seven others
 const OWN_MAILBOXES = 12;
 const TOTAL_MAILBOXES = 500;
+/** The store size of a smoke run (ctx.smoke): every scope still holds a few mailboxes. */
+export const SMOKE_MAILBOXES = 40;
 const HOUR_MS = 3_600_000;
 const uuid = (n: number): string => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 
@@ -29,7 +31,12 @@ export function countDirents(counters: Counters): void {
   syncBuiltinESMExports();
 }
 
-export async function buildLargeStore(tree: string, tmpDir: string) {
+/** `totalMailboxes` shrinks the store for a smoke run; the own scope keeps its 12. */
+export async function buildLargeStore(
+  tree: string,
+  tmpDir: string,
+  totalMailboxes = TOTAL_MAILBOXES,
+) {
   const imp = (p: string) => importFrom(tree, `packages/pelegate/src/${p}`);
   const [store, kinds, schema, clock] = await Promise.all([
     imp("store/mailbox.ts"),
@@ -91,8 +98,8 @@ export async function buildLargeStore(tree: string, tmpDir: string) {
     const count =
       s === 0
         ? OWN_MAILBOXES
-        : Math.floor((TOTAL_MAILBOXES - OWN_MAILBOXES) / others) +
-          (s <= (TOTAL_MAILBOXES - OWN_MAILBOXES) % others ? 1 : 0);
+        : Math.floor((totalMailboxes - OWN_MAILBOXES) / others) +
+          (s <= (totalMailboxes - OWN_MAILBOXES) % others ? 1 : 0);
     for (let i = 0; i < count; i++, n++) {
       const label = `agent-${i}`;
       const box = setup.locate(scopeId, label);

@@ -26,7 +26,9 @@ export interface PreparedBurst {
 export async function prepareBurst(
   tree: string,
   counters?: Counters,
+  sizes = { retained: RETAINED, burst: BURST },
 ): Promise<PreparedBurst | { skipped: string }> {
+  const { retained, burst } = sizes;
   let mods: any[];
   try {
     mods = await Promise.all([
@@ -115,14 +117,14 @@ export async function prepareBurst(
       const out = await alice.svc.message({ peer: BOB, message: text });
       if (!out.ok) throw new Error(`peer-burst seed failed: ${out.error.message}`);
     };
-    for (let i = 0; i < RETAINED; i++) await send(`old ${i}`);
+    for (let i = 0; i < retained; i++) await send(`old ${i}`);
     poll();
-    if (bob.notifier.delivered.length !== RETAINED) {
+    if (bob.notifier.delivered.length !== retained) {
       throw new Error(
-        `peer-burst seeded ${RETAINED} messages but ${bob.notifier.delivered.length} were delivered`,
+        `peer-burst seeded ${retained} messages but ${bob.notifier.delivered.length} were delivered`,
       );
     }
-    for (let i = 0; i < BURST; i++) await send(`new ${i}`);
+    for (let i = 0; i < burst; i++) await send(`new ${i}`);
     bob.notifier.holdReceipts = true;
   } catch (error) {
     await stop();
@@ -133,7 +135,7 @@ export async function prepareBurst(
       pollOnce(world, settings);
       while (bob.notifier.heldReceipts.length) bob.notifier.heldReceipts.shift()!();
     },
-    delivered: () => bob.notifier.delivered.length - RETAINED,
+    delivered: () => bob.notifier.delivered.length - retained,
     cleanup: stop,
   };
 }
@@ -145,17 +147,18 @@ function pollOnce(world: any, settings: any): void {
 export default {
   name: "peer-burst",
   unit: "delivered message",
-  async run(ctx: { tree: string; counters: Counters; tmpDir: string }) {
-    const prepared = await prepareBurst(ctx.tree, ctx.counters);
+  async run(ctx: { tree: string; counters: Counters; tmpDir: string; smoke?: boolean }) {
+    const sizes = ctx.smoke ? { retained: 5, burst: 3 } : { retained: RETAINED, burst: BURST };
+    const prepared = await prepareBurst(ctx.tree, ctx.counters, sizes);
     if ("skipped" in prepared) return prepared;
     try {
       ctx.counters.reset();
       prepared.step();
       const counters = ctx.counters.snapshot();
-      if (prepared.delivered() !== BURST) {
-        throw new Error(`peer-burst delivered ${prepared.delivered()} of ${BURST} messages`);
+      if (prepared.delivered() !== sizes.burst) {
+        throw new Error(`peer-burst delivered ${prepared.delivered()} of ${sizes.burst} messages`);
       }
-      return { units: BURST, counters };
+      return { units: sizes.burst, counters };
     } finally {
       await prepared.cleanup();
     }

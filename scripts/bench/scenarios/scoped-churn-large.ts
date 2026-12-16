@@ -4,7 +4,7 @@
 // sessions or the size of the store: the scope index is read by each session that meets the new
 // directory and written, with fsyncs, by the one that learns it first (`fsyncSync`, `readFileSync`,
 // `renameSync`), where a store without it makes each session read the new state.json.
-import { buildLargeStore, countDirents, OWN_SCOPE } from "../scoped-store.ts";
+import { buildLargeStore, countDirents, OWN_SCOPE, SMOKE_MAILBOXES } from "../scoped-store.ts";
 import type { Counters } from "../counters.ts";
 
 const SESSIONS = 4; // owner sessions on the store, each with its own scope
@@ -14,11 +14,12 @@ const SPAWN_SCOPE = "bench-scope-5"; // not owned by any session below
 export default {
   name: "scoped-churn-large",
   unit: "spawn seen by 4 sessions",
-  async run(ctx: { tree: string; counters: Counters; tmpDir: string }) {
+  async run(ctx: { tree: string; counters: Counters; tmpDir: string; smoke?: boolean }) {
     const { tree, counters, tmpDir } = ctx;
+    const spawns = ctx.smoke ? 2 : SPAWNS;
     let big: Awaited<ReturnType<typeof buildLargeStore>>;
     try {
-      big = await buildLargeStore(tree, tmpDir);
+      big = await buildLargeStore(tree, tmpDir, ctx.smoke ? SMOKE_MAILBOXES : undefined);
     } catch (error) {
       return { skipped: `modules not loadable from this tree: ${String(error).split("\n")[0]}` };
     }
@@ -36,7 +37,7 @@ export default {
     });
     // Only the sessions' ticks count: creating the mailbox is the same work on every tree.
     const total: Record<string, number> = {};
-    for (let i = 0; i < SPAWNS; i++) {
+    for (let i = 0; i < spawns; i++) {
       big.addMailbox(SPAWN_SCOPE);
       const before = counters.snapshot();
       for (const s of sessions) s.tick();
@@ -46,6 +47,6 @@ export default {
     }
     for (const s of sessions) s.stop();
     const measured = Object.fromEntries(Object.entries(total).filter(([, v]) => v !== 0));
-    return { units: SPAWNS, counters: measured };
+    return { units: spawns, counters: measured };
   },
 };
