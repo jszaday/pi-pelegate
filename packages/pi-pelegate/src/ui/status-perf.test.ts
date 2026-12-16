@@ -244,3 +244,37 @@ for (const count of [8, 64]) {
     h.widget.dispose();
   });
 }
+
+test("a theme switch behind a theme object of the same identity shows after the component's invalidate", () => {
+  const clock = new FakeClock(1_000_000);
+  let color = "muted";
+  const theme: UiTheme = { fg: (_name, text) => `<${color}>${text}</>`, bold: (text) => text };
+  let component: Component | undefined;
+  const host: WidgetHost = {
+    setWidget: (_key, content) => {
+      component = content?.({ requestRender: () => {} }, theme);
+    },
+  };
+  const snap = snapshotOf(2);
+  const view = {
+    snapshot: () => snap,
+    localActivity: () => "idle",
+    onChange: () => () => {},
+  } as unknown as AgentView;
+  const widget = createOwnerStatusWidget({
+    host,
+    view,
+    clock,
+    settings: () => ({ ...DEFAULTS.ui, statusWidgetMaxRows: 200 }),
+  });
+  widget.start();
+  const before = component!.render(120).join("\n");
+  assert.ok(before.includes("<muted>"));
+  color = "dark";
+  // Negative control: without invalidate the cache is still valid and shows the old theme.
+  assert.equal(component!.render(120).join("\n"), before);
+  component!.invalidate();
+  const after = component!.render(120).join("\n");
+  assert.ok(after.includes("<dark>") && !after.includes("<muted>"));
+  widget.dispose();
+});

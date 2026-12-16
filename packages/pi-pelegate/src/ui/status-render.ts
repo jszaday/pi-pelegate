@@ -169,6 +169,8 @@ export function createStatusRenderer(): {
   render(input: StatusRenderInput): string[];
   /** Forget the cached layout; call when the status snapshot was re-read. */
   invalidate(): void;
+  /** Drop the cached lines (the widget is going away). */
+  dispose(): void;
 } {
   let generation = 0;
   let cached: CachedLines | undefined;
@@ -188,6 +190,10 @@ export function createStatusRenderer(): {
   return {
     invalidate() {
       generation++;
+    },
+    dispose() {
+      generation++;
+      cached = undefined;
     },
     render(input) {
       const { settings, snapshot } = input;
