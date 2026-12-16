@@ -75,6 +75,11 @@ export interface PeerInboxCollector {
     olderThan: number;
     deadBefore: number;
   }): PeerGcReport;
+  /** `collect` in steps: yields after every `batchSize` removals, holding nothing, then returns the report. */
+  collectBatches(
+    input: { liveSessionIds: ReadonlySet<string>; olderThan: number; deadBefore: number },
+    batchSize: number,
+  ): Generator<void, PeerGcReport, void>;
 }
 
 export interface PeerServiceDeps extends CommonDeps {
@@ -271,13 +276,19 @@ export class PeerServiceImpl implements PeerService {
       const live = new Set(peers.value.all.map((p) => p.sessionId));
       live.add(identity.sessionId);
       const now = clock.now();
-      return ok(
-        collector.collect({
+      const sweep = collector.collectBatches(
+        {
           liveSessionIds: live,
           olderThan: now - settings.mailbox.retentionMs,
           deadBefore: now - settings.peers.deadInboxGraceMs,
-        }),
+        },
+        settings.mailbox.gcBatchSize,
       );
+      // A turn for the event loop between batches; the sweep holds nothing while it waits.
+      for (let step = sweep.next(); ; step = sweep.next()) {
+        if (step.done) return ok(step.value);
+        await clock.sleep(0, signal);
+      }
     });
   }
 

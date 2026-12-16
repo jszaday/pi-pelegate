@@ -259,6 +259,11 @@ export class FileMailboxStore implements MailboxStore {
   claim(mailbox: MailboxId): Release {
     const path = this.#assertManaged(mailbox);
     this.#ensureDirectory(path);
+    return this.#claimLock(path);
+  }
+
+  /** The startup claim of a mailbox directory that already exists. */
+  #claimLock(path: string): Release {
     try {
       return claimProcessLock(join(path, CLAIM_FILE), {
         name: "mailbox startup claim",
@@ -289,6 +294,13 @@ export class FileMailboxStore implements MailboxStore {
     rmSync(join(path, REJECTED_DIR), { recursive: true, force: true });
   }
 
+  /**
+   * Deletes the mailbox directory. The deletes themselves are not synced: after an
+   * operating-system crash the worst outcome is a directory the next sweep removes again.
+   * `state.json` goes first, so a directory that lost only part of its files has no state and no
+   * reader treats it as a live mailbox. The sequence locks taken for `stillDead` are the same
+   * durable locks `append` and `markProcessed` take on those paths, so they stay durable.
+   */
   remove(mailbox: MailboxId, stillDead?: () => boolean): boolean {
     const path = this.#assertManaged(mailbox);
     this.#assertNotLink(path);
@@ -973,22 +985,59 @@ export class FileMailboxStore implements MailboxStore {
   }
 
   collect(olderThan: number): MailboxGcReport {
+    const sweep = this.collectBatches(olderThan, Number.POSITIVE_INFINITY);
+    for (;;) {
+      const step = sweep.next();
+      if (step.done) return step.value;
+    }
+  }
+
+  /**
+   * `collect` in steps: it yields (nothing held: no claim, no lock) before each removal attempt
+   * after the first `batchSize` since the last yield, so the caller can give the event loop a turn
+   * and a large sweep never blocks it for long. The returned report is the same as `collect`'s.
+   * The scan is a snapshot, so each candidate is checked again under its claim: a mailbox resumed
+   * during a yield is no longer settled or exited, or no longer past retention, and is kept.
+   */
+  *collectBatches(olderThan: number, batchSize: number): Generator<void, MailboxGcReport, void> {
     const report: MailboxGcReport = { removed: [], issues: [] };
     const { entries, issues } = this.scan();
     report.issues.push(...issues);
+    let attempts = 0;
     for (const { mailbox, state } of entries) {
       if (state.lifecycle !== "settled" && state.lifecycle !== "exited") continue;
       if (state.updatedAt >= olderThan) continue;
+      if (attempts > 0 && attempts % batchSize === 0) yield;
+      attempts += 1;
       try {
-        // A live startup claim means the mailbox is being resumed right now: leave it.
+        // A live startup claim means the mailbox is being resumed right now: leave it. The claim
+        // is the same durable lock a resume takes, since they share its path. Only the directory
+        // chain sync of `claim` is skipped: the directory already exists (if a concurrent delete
+        // lands before the lock, its mkdir recreates it empty and the state check below removes it)
+        // and the delete that follows would undo any entry that sync persisted.
+        const path = this.#assertManaged(mailbox);
+        // Not `claim`, which would create a missing directory: a vanished one is skipped, and a link is refused.
+        if (lstatSync(path, { throwIfNoEntry: false }) === undefined) continue;
+        this.#assertNotLink(path);
         let release: Release;
         try {
-          release = this.claim(mailbox);
+          release = this.#claimLock(path);
         } catch (error) {
           if (error instanceof MailboxError && error.code === "MAILBOX_CLAIM_OCCUPIED") continue;
           throw error;
         }
         try {
+          const current = this.readState(mailbox);
+          if (current === undefined) {
+            // Vanished or emptied since the scan; nothing but the claim is left to clean up.
+            this.remove(mailbox);
+            continue;
+          }
+          if (
+            (current.lifecycle !== "settled" && current.lifecycle !== "exited") ||
+            current.updatedAt >= olderThan
+          )
+            continue;
           // Checked while holding the claim, so a resume cannot slip in between check and delete.
           // Never delete a result the owner has not processed, however old: the owner may just be away.
           if (this.#hasUnprocessedResult(mailbox)) {
