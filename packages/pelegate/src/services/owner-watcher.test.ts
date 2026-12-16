@@ -20,7 +20,7 @@ import {
   writeOwnerMessage,
   writeResult,
 } from "../../test/support/messaging-world.ts";
-import { agentState, settingsWith, uuid } from "../../test/support/store-fixtures.ts";
+import { agentState, countReads, settingsWith, uuid } from "../../test/support/store-fixtures.ts";
 import { OwnerWatcher } from "./owner-watcher.ts";
 
 function build(w: ServiceWorld, kinds = KINDS) {
@@ -968,4 +968,30 @@ test("a settled agent that is still alive keeps its watch", async (t) => {
   await started(t, w);
   for (let tick = 0; tick < 3; tick++) pollWatchers(w);
   assert.deepEqual(open, [agent.mailbox], "only an exited agent is parked");
+});
+
+// -- one processed-set read per pass (#147) ---------------------------------------------------
+
+test("a pass over a few hundred processed records reads the processed file once, and delivers only the new one", async (t) => {
+  const w = world(t);
+  const agent = addAgent(w, "worker");
+  const RETAINED = 300;
+  for (let n = 0; n < RETAINED; n++) {
+    const stored = writeOwnerMessage(w, agent, { text: `old ${n}` });
+    w.store.markProcessed(agent.mailbox, "owner", stored.record.id);
+  }
+  writeOwnerMessage(w, agent, { text: "new" });
+  const counter = countReads(t, "processed-owner.json");
+  try {
+    await started(t, w);
+  } finally {
+    counter.stop();
+  }
+  assert.equal(w.notifier.delivered.length, 1, "no processed record is delivered again");
+  assert.match(w.notifier.delivered[0]!.content, /new/);
+  // One snapshot for the pass, one read inside the mark of the new record.
+  assert.ok(
+    counter.reads.length <= 3,
+    `${counter.reads.length} reads of the processed file for ${RETAINED + 1} records`,
+  );
 });

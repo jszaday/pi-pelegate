@@ -374,11 +374,7 @@ export class PeerServiceImpl implements PeerService {
     let processed: Set<string>;
     try {
       records = store.list(inbox, [peerMessage.name]);
-      processed = new Set(
-        records
-          .filter((r) => store.isProcessed(inbox, "peer", r.record.id))
-          .map((r) => r.record.id),
-      );
+      processed = new Set(store.processedIds(inbox, "peer"));
     } catch (error) {
       this.#problem(
         run,

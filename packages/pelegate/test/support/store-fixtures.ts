@@ -1,6 +1,8 @@
 // Shared builders for the store tests: settings overrides, valid records and a temp workspace.
 
-import { mkdtempSync, rmSync } from "node:fs";
+import fs, { mkdtempSync, rmSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import type { TestContext } from "node:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { KINDS } from "../../src/kinds/registry.ts";
@@ -139,5 +141,26 @@ export function storeWorkspace(settings: Settings = settingsWith()): StoreWorksp
     settings,
     store,
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
+/**
+ * Records the path of every `fs.readFileSync` call whose path ends with `suffix` (for example
+ * `processed-owner.json`), until `stop()`. For tests that count how often a file is read.
+ */
+export function countReads(t: TestContext, suffix: string): { reads: string[]; stop(): void } {
+  const reads: string[] = [];
+  const original = fs.readFileSync as (...args: unknown[]) => unknown;
+  t.mock.method(fs, "readFileSync", (...args: unknown[]) => {
+    if (String(args[0]).endsWith(suffix)) reads.push(String(args[0]));
+    return original(...args);
+  });
+  syncBuiltinESMExports();
+  return {
+    reads,
+    stop() {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    },
   };
 }

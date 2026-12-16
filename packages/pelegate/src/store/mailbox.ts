@@ -651,6 +651,10 @@ export class FileMailboxStore implements MailboxStore {
     return this.#readProcessed(mailbox, side).includes(id);
   }
 
+  processedIds(mailbox: MailboxId, side: RecipientSide): ReadonlySet<string> {
+    return new Set(this.#readProcessed(mailbox, side));
+  }
+
   markProcessed(mailbox: MailboxId, side: RecipientSide, id: string): void {
     const path = this.#assertManaged(mailbox);
     this.#ensureDirectory(path);
