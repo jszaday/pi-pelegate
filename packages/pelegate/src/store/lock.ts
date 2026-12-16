@@ -12,6 +12,10 @@ const GROUP_OTHER_WRITE_BITS = 0o022; // pelegate-protocol: POSIX group/other wr
 const STAT_AFTER_COMM_SKIP = 2; // pelegate-protocol: length of ") " closing the comm field in /proc/<pid>/stat
 const STAT_START_TICKS_INDEX = 19; // pelegate-protocol: starttime offset after comm in /proc/<pid>/stat (proc(5))
 const STAT_MIN_FIELDS = 20; // pelegate-protocol: fields needed to reach starttime in /proc/<pid>/stat
+const TICKET_TIME_DIGITS = 15; // pelegate-protocol: zero-padded epoch-ms width of a queue ticket name, so names sort in arrival order
+const TICKET_NAME = /^(\d{15})-([1-9]\d*)-([0-9a-f-]{36})$/; // pelegate-protocol: queue ticket name <time>-<pid>-<uuid>
+const JOIN_RETRIES = 3; // pelegate-protocol: retries of a ticket write that lost a race with removal of the empty queue directory
+const QUEUE_SUFFIX = ".queue"; // pelegate-protocol: waiter queue directory beside a lock directory
 
 export class ProcessLockOccupiedError extends Error {
   readonly code = "PROCESS_LOCK_OCCUPIED";
@@ -131,8 +135,13 @@ function assertProcessLockIntegrity(path: string, directory: boolean): void {
     );
 }
 
-function readProcessLockOwner(path: string, owner: string, verifyIntegrity: boolean): LockOwner {
-  const ownerPath = join(path, owner);
+function readProcessLockOwner(
+  path: string,
+  owner: string,
+  verifyIntegrity: boolean,
+  fileName = owner,
+): LockOwner {
+  const ownerPath = join(path, fileName);
   if (verifyIntegrity) {
     assertProcessLockIntegrity(path, true);
     assertProcessLockIntegrity(ownerPath, false);
@@ -515,6 +524,137 @@ function publishAfterRecovery(
 
 export function claimProcessLock(path: string, options: ProcessLockOptions = {}): () => void {
   return acquireProcessLock(path, options).release;
+}
+
+/**
+ * Wait bounds for a fair claim: `lock.assignmentWaitMs`, `lock.assignmentPollMs` (a claimant behind
+ * others) and `lock.queueHeadPollMs` (the oldest ticket, which takes the lock next).
+ */
+export type FairClaimWait = { waitMs: number; pollMs: number; headPollMs: number };
+
+/**
+ * Claim a lock in arrival order, waiting synchronously while it is busy. A claim that finds the
+ * lock busy takes a ticket in the queue directory beside the lock; while any live ticket is older
+ * than its own, a claimant (a new arrival or a releaser coming straight back) queues behind it
+ * instead of taking the lock, so a waiter cannot starve behind a releaser that re-grabs. Without
+ * a queue the cost is one stat. The queue is files, so it holds across processes. A ticket is
+ * skipped only when its recorded owner is proven dead (PID plus start time) or it is older than
+ * the wait bound, which no live waiter outlasts; one that cannot be verified still counts.
+ * Throws ProcessLockOccupiedError once `wait.waitMs` has passed.
+ * Precedent: ticket (bakery) ordering; proper-lockfile retries without ordering, which is the
+ * starvation this removes.
+ */
+export function claimProcessLockFair(
+  path: string,
+  options: ProcessLockOptions,
+  wait: FairClaimWait,
+): () => void {
+  const queue = `${path}${QUEUE_SUFFIX}`;
+  const deadline = performance.now() + wait.waitMs;
+  let ticket: string | undefined;
+  try {
+    for (;;) {
+      const head = queueHead(queue, ticket, wait.waitMs);
+      if (head === undefined || head === ticket) {
+        try {
+          return claimProcessLock(path, options);
+        } catch (error) {
+          if (!(error instanceof ProcessLockOccupiedError)) throw error;
+        }
+      }
+      const remaining = deadline - performance.now();
+      if (remaining <= 0)
+        throw new ProcessLockOccupiedError(
+          options.occupiedMessage ?? `${options.name ?? "process lock"} is in progress`,
+        );
+      ticket ??= joinQueue(queue);
+      sleepSync(Math.min(head === ticket ? wait.headPollMs : wait.pollMs, remaining));
+    }
+  } finally {
+    if (ticket) {
+      leaveQueue(queue, ticket);
+      try {
+        fs.rmdirSync(queue);
+      } catch {}
+    }
+  }
+}
+
+const pause = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+
+function sleepSync(ms: number): void {
+  Atomics.wait(pause, 0, 0, ms);
+}
+
+function currentOwner(claim: ProcessLockClaim): LockOwner {
+  return process.platform === "linux"
+    ? { ...claim, linuxBirth: readLinuxBirth(process.pid)! }
+    : claim;
+}
+
+function joinQueue(queue: string): string {
+  const claim: ProcessLockClaim = { pid: process.pid, id: randomUUID() };
+  const name = `${String(Date.now()).padStart(TICKET_TIME_DIGITS, "0")}-${claim.pid}-${claim.id}`;
+  const payload = JSON.stringify(currentOwner(claim));
+  for (let attempt = 0; ; attempt++) {
+    fs.mkdirSync(queue, { recursive: true, mode: PRIVATE_DIR_MODE });
+    try {
+      fs.writeFileSync(join(queue, name), payload, { flag: "wx", mode: PRIVATE_FILE_MODE });
+      return name;
+    } catch (error) {
+      // A claimant that found the queue empty removed the directory between mkdir and the write.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || attempt >= JOIN_RETRIES)
+        throw error;
+    }
+  }
+}
+
+function leaveQueue(queue: string, ticket: string): void {
+  try {
+    fs.unlinkSync(join(queue, ticket));
+  } catch {}
+}
+
+/**
+ * The oldest ticket that still counts, or undefined if none. Tickets passed on the way are
+ * unlinked: one whose owner is proven dead, and one older than the wait bound (no live waiter
+ * outlasts it, and a waiter that did would only fail its own unlink). An empty queue directory is
+ * removed, best effort, so an idle lock leaves nothing behind and the uncontended path is one stat.
+ */
+function queueHead(queue: string, own: string | undefined, waitMs: number): string | undefined {
+  if (!fs.statSync(queue, { throwIfNoEntry: false })) return undefined;
+  let names: string[];
+  try {
+    names = fs.readdirSync(queue).sort();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  const now = Date.now();
+  for (const name of names) {
+    const match = TICKET_NAME.exec(name);
+    if (!match) continue;
+    if (name === own) return name;
+    const [, time, pid, uuid] = match;
+    if (now - Number(time) > waitMs || ticketOwnerDead(queue, name, `${pid}-${uuid}`)) {
+      leaveQueue(queue, name);
+      continue;
+    }
+    return name;
+  }
+  try {
+    fs.rmdirSync(queue);
+  } catch {}
+  return undefined;
+}
+
+/** True only on proof: a readable record whose PID and start time no process matches. */
+function ticketOwnerDead(queue: string, name: string, owner: string): boolean {
+  try {
+    return !processOwnerExists(readProcessLockOwner(queue, owner, false, name));
+  } catch {
+    return false;
+  }
 }
 
 function releaseProcessLock(

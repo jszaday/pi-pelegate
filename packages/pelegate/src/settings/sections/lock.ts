@@ -13,4 +13,11 @@ export const lockSection = section({
     maximum: 5000,
     description: "Delay between attempts to claim a busy managed-assignment lock.",
   }),
+  queueHeadPollMs: ms({
+    default: 1,
+    minimum: 1,
+    maximum: 5000,
+    description:
+      "Delay between attempts of the writer next in line for a busy mailbox sequence lock. Writers behind it wait `lock.assignmentPollMs`; the shorter delay keeps the hand-over from one writer to the next fast.",
+  }),
 });
