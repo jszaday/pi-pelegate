@@ -222,8 +222,16 @@ function compactModelToken(model: string | undefined): string {
   return model?.split("/").at(-1) ?? "";
 }
 
-function activityIndicator(state: PresentationState, frame: number, animate = true): string {
-  return animate && animates(state) ? SPINNER[frame % SPINNER_LENGTH]! : lifecycleMarker(state);
+/** The spinner glyph for a frame; every glyph is one cell wide, so a layout does not depend on the frame. */
+export const spinnerGlyph = (frame: number): string => SPINNER[frame % SPINNER_LENGTH]!;
+
+function activityIndicator(
+  state: PresentationState,
+  frame: number,
+  animate = true,
+  glyph?: string,
+): string {
+  return animate && animates(state) ? (glyph ?? spinnerGlyph(frame)) : lifecycleMarker(state);
 }
 
 function padVisible(text: string, width: number): string {
@@ -258,6 +266,8 @@ export function buildStatusRows(
   options: {
     now?: number;
     frame?: number;
+    /** Drawn in place of the spinner glyph of an animating row (a layout cache fills in the frame). */
+    glyph?: string;
     animate?: boolean;
     taskMaxChars: number;
     usageDisplay?: UsageDisplay;
@@ -273,7 +283,7 @@ export function buildStatusRows(
       ...(agent.terminalId ? { terminalId: agent.terminalId } : {}),
       ...(agent.sessionId ? { sessionId: agent.sessionId } : {}),
       tree,
-      indicator: activityIndicator(agent.state, options.frame ?? 0, options.animate),
+      indicator: activityIndicator(agent.state, options.frame ?? 0, options.animate, options.glyph),
       definition: agent.definition || "?",
       agentLabel: agent.label,
       state: lifecycleLabel(agent.state),
@@ -457,6 +467,7 @@ export function renderStatusRows(
   options: RowLayoutSettings & {
     now?: number;
     frame?: number;
+    glyph?: string;
     animate?: boolean;
     width?: number;
     theme?: UiTheme;

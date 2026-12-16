@@ -46,8 +46,23 @@ function* pieces(text: string): Generator<{ text: string; width: number }> {
   yield* flush(text.length);
 }
 
+/**
+ * Code units that take exactly one cell, join no neighbour and start no escape sequence: printable
+ * ASCII, Latin-1 without the soft hyphen, general punctuation up to the line separator, arrows, box
+ * drawing, geometric shapes below the emoji-presentation squares, and braille (the spinner).
+ * A test checks every one against the grapheme path.
+ */
+const ONE_CELL_TEXT =
+  /^[ -~\u00a0-\u00ac\u00ae-\u00ff\u2010-\u2027\u2190-\u21ff\u2500-\u257f\u25a0-\u25fc\u2800-\u28ff]*$/;
+
 /** Terminal columns the text occupies; escape sequences count as zero. */
 export function visibleWidth(text: string): number {
+  // Almost every string the widgets measure is plain text: its width is its length, with no segmenter.
+  return ONE_CELL_TEXT.test(text) ? text.length : graphemeWidth(text);
+}
+
+/** The general path: walks every grapheme cluster, `visibleWidth`'s reference for the fast path. */
+export function graphemeWidth(text: string): number {
   let width = 0;
   for (const piece of pieces(text)) width += piece.width;
   return width;
