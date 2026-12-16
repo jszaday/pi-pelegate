@@ -6,7 +6,7 @@ import {
   type ServiceWorld,
 } from "../../test/support/service-harness.ts";
 import { FakeSessions, launchAgent, settle } from "../../test/support/status-world.ts";
-import { request, settingsWith } from "../../test/support/store-fixtures.ts";
+import { countReads, request, settingsWith } from "../../test/support/store-fixtures.ts";
 import { agentLabels } from "./shared/hc-labels.ts";
 import { StatusTrackerService } from "./status-tracker.ts";
 
@@ -194,10 +194,12 @@ test("status (#46): a mailbox that stays unreadable warns once, and again after 
   await launchAgent(w);
   await started(tracker);
   const list = w.store.list.bind(w.store);
+  const recordNames = w.store.recordNames.bind(w.store);
   const warnings = () =>
     w.logger.at("warn").filter((l) => /could not read an agent's mailbox/.test(l.message)).length;
+  // An unreadable mailbox fails its listing; an unchanged readable one is served from the cache (#210).
   const breakList = (message: string) => {
-    w.store.list = () => {
+    w.store.list = w.store.recordNames = () => {
       throw new Error(message);
     };
   };
@@ -208,6 +210,7 @@ test("status (#46): a mailbox that stays unreadable warns once, and again after 
   await tracker.refresh();
   assert.equal(warnings(), 2, "a different cause logs again");
   w.store.list = list;
+  w.store.recordNames = recordNames;
   await tracker.refresh();
   breakList("disk gone");
   await tracker.refresh();
@@ -270,6 +273,29 @@ test("status (#141): noteMailboxChange settles a row on a processed mark that no
   await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
   assert.deepEqual(tracker.snapshot().agents, [], "the mark settled the row");
   assert.equal(tracker.snapshot().hiddenFinished, 1);
+});
+
+test("status (#210): a reload re-reads only the records an unfinished agent gained", async (t) => {
+  const { w, tracker } = setup(t);
+  const a = await launchAgent(w);
+  await started(tracker);
+  const recordReads = (reads: string[]) =>
+    reads.filter((f) => /\/\d+-[a-z-]+-[0-9a-f-]+\.json$/.test(f)).length;
+  const counter = countReads(t, ".json");
+  t.after(() => counter.stop());
+  tracker.noteMailboxChange();
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  assert.equal(recordReads(counter.reads), 0, "an unchanged mailbox is not parsed again");
+  await w.store.append(a.mailbox, "steer", {
+    ...request(2),
+    kind: "steer",
+    requestId: a.requestId!,
+    text: "look at this too",
+  });
+  tracker.noteMailboxChange();
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  assert.equal(recordReads(counter.reads), 1, "only the new steer is parsed");
+  assert.equal(tracker.status("worker")?.task, "do the thing for worker");
 });
 
 test("status (R5): duplicate finished events and a restarted tracker append the result once", async (t) => {
@@ -1150,9 +1176,15 @@ test("status: a finished agent's view is reused while its mailbox is unchanged, 
   await started(tracker);
   assert.ok(notifyChange);
   await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  // A read lists the mailbox: `recordNames` for an unfinished agent (its parsed records are
+  // cached, #210), `list` for a finished one whose signature changed.
   const reads = (mailbox: string) =>
-    list.mock.calls.filter((c) => c.arguments[0] === mailbox).length;
+    [list, names].reduce(
+      (n, spy) => n + spy.mock.calls.filter((c) => c.arguments[0] === mailbox).length,
+      0,
+    );
   const list = t.mock.method(w.store, "list");
+  const names = t.mock.method(w.store, "recordNames");
   const reload = async () => {
     notifyChange!();
     await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);

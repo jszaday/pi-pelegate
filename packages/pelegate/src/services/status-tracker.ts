@@ -80,6 +80,7 @@ import {
 } from "./status-attention.ts";
 import { type DeadFacts, settleDeadAgent } from "./status-exit.ts";
 import { type MailboxView, readMailboxView } from "./status-facts.ts";
+import { MailboxRecordCache } from "./status-records.ts";
 
 /** hc finish reasons that mean the holder (or the whole core) went away, not the program. */
 const HOLDER_LOSS_REASONS: readonly string[] = [
@@ -133,6 +134,8 @@ export class StatusTrackerService implements StatusTracker {
   #views = new Map<string, MailboxView>();
   /** The `contentSignature` each finished agent's view in `#views` was read at. */
   readonly #viewSignatures = new Map<string, string>();
+  /** The parsed records of each unfinished agent's mailbox, by label (rule: status-records.ts). */
+  readonly #recordCaches = new Map<string, MailboxRecordCache>();
   #agents = new Map<string, Agent>();
   #terms = new Map<TerminalId, HcTerminal>();
   /** Deeper descendants (display and usage only), by label; see the header. */
@@ -227,6 +230,7 @@ export class StatusTrackerService implements StatusTracker {
     this.#scanning = false;
     this.#loadKey = undefined;
     this.#viewSignatures.clear();
+    this.#recordCaches.clear();
     this.#snapshotSeq = undefined;
     this.#termSeq.clear();
     this.#load();
@@ -685,6 +689,8 @@ export class StatusTrackerService implements StatusTracker {
     this.#views = next;
     for (const label of this.#viewSignatures.keys())
       if (!next.has(label)) this.#viewSignatures.delete(label);
+    for (const label of this.#recordCaches.keys())
+      if (!next.has(label)) this.#recordCaches.delete(label);
     const runs = new Set([...next.values()].map((v) => v.state.runId));
     for (const map of [this.#lastProgress, this.#blockedSince]) {
       for (const run of map.keys()) if (!runs.has(run)) map.delete(run);
@@ -723,7 +729,15 @@ export class StatusTrackerService implements StatusTracker {
       const { waitingForChildren: _w, ...facts } = previous.facts;
       return { ...previous, state, facts: { ...facts, state } };
     }
-    const view = readMailboxView(store, settings, mailbox, state);
+    // An unfinished agent keeps its parsed records between reads; a finished one is cached whole
+    // by signature above, so its record cache is dropped.
+    let cache: MailboxRecordCache | undefined;
+    if (finished) this.#recordCaches.delete(state.label);
+    else {
+      cache = this.#recordCaches.get(state.label) ?? new MailboxRecordCache();
+      this.#recordCaches.set(state.label, cache);
+    }
+    const view = readMailboxView(store, settings, mailbox, state, cache);
     if (signature !== undefined) this.#viewSignatures.set(state.label, signature);
     else this.#viewSignatures.delete(state.label);
     return view;

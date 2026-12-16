@@ -37,6 +37,7 @@ import type {
   MailboxIssue,
   MailboxStore,
   RecipientSide,
+  RecordName,
   RejectedRecord,
   Release,
   SweepLeaseOutcome,
@@ -620,16 +621,7 @@ export class FileMailboxStore implements MailboxStore {
       const def = this.#def(kind);
       wanted.set(def.storage.prefix, def);
     }
-    const afterSeq = options.afterSeq ?? 0;
-    const found: { seq: number; file: string; def: AnyKindDef }[] = [];
-    for (const directory of new Set([...wanted.values()].map((def) => def.storage.directory)))
-      for (const name of listNames(join(path, directory))) {
-        const parsed = parseRecordFileName(name);
-        const def = parsed && wanted.get(parsed.prefix);
-        if (parsed && def && def.storage.directory === directory && parsed.seq > afterSeq)
-          found.push({ seq: parsed.seq, file: join(path, directory, name), def });
-      }
-    found.sort((a, b) => a.seq - b.seq || a.file.localeCompare(b.file));
+    const found = this.#recordFiles(path, wanted, options.afterSeq ?? 0);
     const out: StoredRecord<K>[] = [];
     for (const { seq, file, def } of found) {
       let record: RecordKindMap[KindName] | undefined;
@@ -652,6 +644,45 @@ export class FileMailboxStore implements MailboxStore {
       if (record) out.push({ seq, record } as StoredRecord<K>);
     }
     return out;
+  }
+
+  recordNames<K extends KindName>(mailbox: MailboxId, kinds: readonly K[]): RecordName<K>[] {
+    const path = this.#assertManaged(mailbox);
+    const wanted = new Map<string, AnyKindDef>();
+    for (const kind of kinds) {
+      const def = this.#def(kind);
+      wanted.set(def.storage.prefix, def);
+    }
+    return this.#recordFiles(path, wanted, 0).map(({ seq, file, def }) => {
+      const read = (): StoredRecord<K> | undefined => {
+        const record = this.#readRecord(file, def);
+        return record ? ({ seq, record } as StoredRecord<K>) : undefined;
+      };
+      return {
+        kind: def.name,
+        seq,
+        id: parseRecordFileName(basename(file))!.id,
+        read,
+      } as RecordName<K>;
+    });
+  }
+
+  /** The record files of the wanted kinds above `afterSeq`, by sequence number, from listings only. */
+  #recordFiles(
+    path: string,
+    wanted: ReadonlyMap<string, AnyKindDef>,
+    afterSeq: number,
+  ): { seq: number; file: string; def: AnyKindDef }[] {
+    const found: { seq: number; file: string; def: AnyKindDef }[] = [];
+    for (const directory of new Set([...wanted.values()].map((def) => def.storage.directory)))
+      for (const name of listNames(join(path, directory))) {
+        const parsed = parseRecordFileName(name);
+        const def = parsed && wanted.get(parsed.prefix);
+        if (parsed && def && def.storage.directory === directory && parsed.seq > afterSeq)
+          found.push({ seq: parsed.seq, file: join(path, directory, name), def });
+      }
+    found.sort((a, b) => a.seq - b.seq || a.file.localeCompare(b.file));
+    return found;
   }
 
   /** Moves a record file into `<mailbox>/rejected/` by rename; undefined when it vanished meanwhile. */
