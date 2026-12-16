@@ -105,9 +105,11 @@ function createController(variant: Variant, deps: StatusWidgetDeps): StatusWidge
                 frame,
                 theme,
               }),
-        invalidate: () => {},
+        // pi calls this when the theme changes, and the theme object it handed us keeps its identity.
+        invalidate: () => renderer.invalidate(),
         dispose: () => {
           requestRender = undefined;
+          renderer.dispose();
         },
       };
     });
@@ -197,6 +199,7 @@ function createController(variant: Variant, deps: StatusWidgetDeps): StatusWidge
       timer?.cancel();
       timer = undefined;
       stopAnimation();
+      renderer.dispose();
       unsubscribe?.();
       unsubscribe = undefined;
       subtree?.unsubscribe();
