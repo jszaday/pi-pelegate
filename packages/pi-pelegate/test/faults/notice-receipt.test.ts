@@ -22,10 +22,20 @@ class FakePi {
   /** Calls (0-based, over the whole run) that pi rejects: at once, or after accepting the call. */
   readonly reject = new Map<number, "sync" | "async">();
   #calls = 0;
-  sendMessage = (message: { content: unknown }): unknown => {
+  sendMessage = (
+    message: { content: unknown },
+    options?: { triggerTurn?: boolean; deliverAs?: string },
+  ): unknown => {
     const mode = this.reject.get(this.#calls++);
     if (mode === "sync") throw new Error("pi rejected the message");
     this.sent.push(String(message.content));
+    // The context is always idle here, so a waking send starts a run; this fake emits its
+    // message_end inside the call, where pi emits it a moment later.
+    if (mode !== "async" && options?.triggerTurn !== false && options?.deliverAs === undefined) {
+      const appended = { role: "custom", ...message };
+      for (const handler of this.handlers.get("message_end") ?? [])
+        handler({ type: "message_end", message: appended }, this.#ctx());
+    }
     return mode === "async" ? Promise.reject(new Error("pi rejected the message late")) : undefined;
   };
   on = (event: string, handler: Handler): (() => void) => {
@@ -34,11 +44,14 @@ class FakePi {
     set.add(handler);
     return () => set.delete(handler);
   };
-  emit(event: string): void {
-    const ctx = {
+  #ctx(): ExtensionContext {
+    return {
       isIdle: () => true,
       ui: { notify: () => undefined },
     } as unknown as ExtensionContext;
+  }
+  emit(event: string): void {
+    const ctx = this.#ctx();
     for (const handler of this.handlers.get(event) ?? []) handler({ type: event }, ctx);
   }
 }

@@ -21,12 +21,14 @@ interface AppMessage {
  * Models pi 1.10's AgentSession.sendCustomMessage: a waking message to a streaming session waits in
  * memory (agent.steer/followUp) and reaches the session, with message_end, only when a turn takes
  * it; Escape calls clearQueue, which drops it. pi builds a new message object but keeps `details`.
- * An idle waking send starts a run with the message (message_end at once).
+ * An idle waking send starts a run with the message (message_end follows in the same tick here; pi emits it after preparing the run).
  */
 class QueueingPi {
   readonly queue: AppMessage[] = [];
   readonly consumed: AppMessage[] = [];
   streaming = true;
+  /** An idle waking send is accepted but pi's run fails to start: no event follows (#157). */
+  failStart = false;
   readonly handlers = new Map<string, Set<Handler>>();
   sendMessage = (
     m: { content: unknown; details?: unknown },
@@ -34,6 +36,7 @@ class QueueingPi {
   ): void => {
     const app: AppMessage = { role: "custom", content: m.content, details: m.details };
     if (this.streaming && options?.triggerTurn !== false) this.queue.push(app);
+    else if (this.failStart && options?.triggerTurn !== false) return;
     else this.#enter(app);
   };
   #enter(app: AppMessage): void {
@@ -144,6 +147,33 @@ test("FM-01: a queued result dropped by Escape is sent again in the same session
   assert.equal(w.store.isProcessed(agent.mailbox, "owner", stored.record.id), false);
   await w.clock.advanceAsync(w.deps.settings.mailbox.deliveryRetryMs);
   assert.equal(pi.consumed.length, 1, "the retry delivers it to the now idle owner");
+  assert.equal(w.store.isProcessed(agent.mailbox, "owner", stored.record.id), true);
+});
+
+test("#157: an idle send whose run fails to start is not marked processed and is sent again", async (t) => {
+  const { w, pi, make } = rig(t);
+  pi.streaming = false;
+  pi.failStart = true;
+  const agent = addAgent(w, "worker");
+  const stored = writeResult(w, agent, { text: "the findings" });
+  const { watcher } = make();
+  await watcher.start();
+  t.after(() => watcher.stop());
+  assert.equal(pi.consumed.length, 0, "pi accepted the call but never started the run");
+  assert.equal(
+    w.store.isProcessed(agent.mailbox, "owner", stored.record.id),
+    false,
+    "sendMessage returning is not a receipt",
+  );
+  await w.clock.advanceAsync(w.deps.settings.mailbox.runStartConfirmMs);
+  assert.equal(
+    w.store.isProcessed(agent.mailbox, "owner", stored.record.id),
+    false,
+    "reported as a failure, so still unprocessed",
+  );
+  pi.failStart = false; // the cause cleared
+  await w.clock.advanceAsync(w.deps.settings.mailbox.deliveryRetryMs);
+  assert.equal(pi.consumed.length, 1, "the retry reaches the model");
   assert.equal(w.store.isProcessed(agent.mailbox, "owner", stored.record.id), true);
 });
 

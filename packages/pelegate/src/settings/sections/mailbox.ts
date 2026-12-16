@@ -123,6 +123,13 @@ export const mailboxSection = section({
     description:
       "Longest the pi notifier holds owner notices back while a pi dialog is open, so a notice never answers or hides a pending question. After this the notices are delivered anyway, in case the dialog-closed event was lost.",
   }),
+  runStartConfirmMs: ms({
+    default: 60000,
+    minimum: 1000,
+    maximum: 3600000,
+    description:
+      "Longest the pi notifier waits for pi to start the run that a notice sent to an idle owner triggers, only while the session is idle: a busy session is checked again after each wait. If pi has not started it by then (for example a model or session error at turn start), the notice counts as failed and is sent again instead of being marked processed.",
+  }),
   childRetryMs: ms({
     default: 250,
     minimum: 50,
