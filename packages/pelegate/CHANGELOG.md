@@ -7,6 +7,7 @@ All notable changes to this project are documented in this file. The format foll
 ### Added
 
 - `npm run check` fails when a backtick-quoted path in the Markdown does not exist in the tree. (#131)
+- `npm run check` fails when the README, the design doc or the Unreleased changelog says pi X.Y.Z is tested but the lockfile pins another version. (#132)
 
 ### Fixed
 
