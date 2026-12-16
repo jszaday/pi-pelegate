@@ -1261,7 +1261,10 @@ export class StatusTrackerService implements StatusTracker {
     );
     // A failed delivery is retried at the next scan: the reminder is only recorded on success.
     if (sent)
-      this.#reminders.set(key, recordAttention(now, assessment.episode, assessment.intervalMs));
+      this.#reminders.set(
+        key,
+        recordAttention(now, assessment.episode, assessment.intervalMs, this.#reminders.get(key)),
+      );
   }
 
   async #attendBlocked(view: MailboxView, { status }: Agent, now: number): Promise<void> {
@@ -1319,7 +1322,7 @@ export class StatusTrackerService implements StatusTracker {
         ...(excerpt !== undefined ? { excerpt, excerptTruncated: truncated } : {}),
       }),
     );
-    if (sent) this.#reminders.set(key, recordAttention(now, episode, intervalMs));
+    if (sent) this.#reminders.set(key, recordAttention(now, episode, intervalMs, reminder));
   }
 
   async #attendSpend(view: MailboxView, { status }: Agent, now: number): Promise<void> {
@@ -1374,7 +1377,7 @@ export class StatusTrackerService implements StatusTracker {
           nextMs: intervalMs,
         }),
       );
-      if (sent) this.#reminders.set(key, recordAttention(now, episode, intervalMs));
+      if (sent) this.#reminders.set(key, recordAttention(now, episode, intervalMs, reminder));
     }
   }
 

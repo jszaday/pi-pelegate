@@ -48,6 +48,13 @@ export const healthSection = section({
     description:
       "Each repeat of an unresolved attention alert comes after the previous interval divided by this, but never sooner than attentionRepeatMinMs. 1 keeps the interval constant.",
   }),
+  attentionMaxAlerts: count({
+    default: 5,
+    minimum: 0,
+    maximum: 1000,
+    description:
+      "Most alerts, the first included, for one unresolved attention episode (stale, handoff, interrupt, blocked or spend). The last one says so and points to list_agents; the condition itself stays visible there. 0 repeats without limit.",
+  }),
   holderLossBurstMs: ms({
     default: 2000,
     minimum: 100,
