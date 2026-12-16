@@ -42,7 +42,7 @@ For Claude Code, load the plugin from the installed package: `claude --plugin-di
 
 ## Switch off pi-herdsman
 
-pelegate replaces pi-herdsman, and both register delegation tools, so run only one. Remove herdsman (`pi remove npm:pi-herdsman`, or the source shown by `pi list`), or turn it off without removing it in `pi config` (Tab switches scope). Existing definitions in `<agentDir>/agents` keep working; see "Migrating from pi-herdsman" in `packages/pi-pelegate/README.md` for the other differences.
+pelegate replaces pi-herdsman, and both register delegation tools, so run only one. Remove herdsman (`pi remove npm:pi-herdsman`, or the source shown by `pi list`), or turn it off without removing it in `pi config` (Tab switches scope). Existing definitions in `<agentDir>/agents` keep working; see "Migrating from pi-herdsman" in `docs/usage.md` for the other differences.
 
 ## What herdr-core needs
 
