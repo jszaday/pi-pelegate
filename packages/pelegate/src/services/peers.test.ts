@@ -15,7 +15,7 @@ import {
   serviceWorld,
   type ServiceWorld,
 } from "../../test/support/service-harness.ts";
-import { settingsWith } from "../../test/support/store-fixtures.ts";
+import { countReads, settingsWith } from "../../test/support/store-fixtures.ts";
 import {
   LABEL_PEER,
   LABEL_PEER_CWD,
@@ -413,6 +413,48 @@ test("a restarted watcher does not deliver a processed message again", async (t)
   p.poll();
   assert.equal(again.notifier.delivered.length, 1);
   assert.match(again.notifier.delivered[0]!.content, /second/);
+});
+
+test("a restart over a few hundred processed messages reads the processed file once", async (t) => {
+  const p = peersWorld(t);
+  const alice = await p.session(ALICE, "alice");
+  const bob = await p.session(BOB, "bob");
+  await bob.svc.start();
+  const RETAINED = 200;
+  for (let n = 0; n < RETAINED; n++)
+    expectOk(await alice.svc.message({ peer: BOB, message: `old ${n}` }));
+  p.poll();
+  assert.equal(bob.notifier.delivered.length, RETAINED);
+  await bob.svc.stop();
+
+  const again = new RecordingNotifier();
+  const restarted = new PeerServiceImpl({
+    ...p.w.deps,
+    identity: ownerIdentity({
+      sessionId: BOB,
+      scopeId: BOB,
+      cwd: "/work/bob",
+      agentDir: p.w.dir,
+      terminalId: bob.terminal!,
+    }),
+    hc: p.w.hc,
+    store: p.store,
+    notifier: again,
+    collector: p.collector,
+    sessionName: () => "bob",
+  });
+  t.after(() => restarted.stop());
+  const counter = countReads(t, "processed-peer.json");
+  try {
+    await restarted.start();
+  } finally {
+    counter.stop();
+  }
+  assert.equal(again.delivered.length, 0, "nothing processed is delivered again");
+  assert.ok(counter.reads.length <= 2, `${counter.reads.length} reads for ${RETAINED} messages`);
+  expectOk(await alice.svc.message({ peer: BOB, message: "new" }));
+  p.poll();
+  assert.equal(again.delivered.length, 1, "a new message is still delivered, once");
 });
 
 test("negative control: a message whose delivery failed is delivered after a restart", async (t) => {

@@ -1563,6 +1563,31 @@ test("a poll ceiling below the base interval leaves the base interval", () => {
   }
 });
 
+test("processedIds is a snapshot of the marked ids and fails like isProcessed on a damaged file", () => {
+  assert.deepEqual([...ws.store.processedIds(box(), "owner")], [], "no file reads as empty");
+  ws.store.markProcessed(box(), "owner", uuid(1));
+  ws.store.markProcessed(box(), "owner", uuid(2));
+  ws.store.markProcessed(box(), "child", uuid(3));
+  const owner = ws.store.processedIds(box(), "owner");
+  assert.deepEqual([...owner].sort(), [uuid(1), uuid(2)], "one side's ids only");
+  assert.equal(owner.has(uuid(3)), false);
+  ws.store.markProcessed(box(), "owner", uuid(4));
+  assert.equal(owner.has(uuid(4)), false, "a mark made after the snapshot is not in it");
+  assert.equal(
+    ws.store.processedIds(box(), "owner").has(uuid(4)),
+    true,
+    "the next snapshot has it",
+  );
+  for (const id of [uuid(1), uuid(2), uuid(3), uuid(4)])
+    assert.equal(
+      ws.store.isProcessed(box(), "owner", id),
+      ws.store.processedIds(box(), "owner").has(id),
+    );
+  writeFileSync(join(box(), "processed-owner.json"), "{not json");
+  assertMailboxError(() => ws.store.processedIds(box(), "owner"), "FILE_CORRUPT");
+  assertMailboxError(() => ws.store.isProcessed(box(), "owner", uuid(1)), "FILE_CORRUPT");
+});
+
 test("files written atomically leave no temp files behind", () => {
   ws.store.writeState(box(), agentState());
   ws.store.append(box(), "request", request(1));

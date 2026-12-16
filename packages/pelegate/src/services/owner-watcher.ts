@@ -363,11 +363,8 @@ export class OwnerWatcher implements Lifecycle {
   #deliverRecords(run: Run, mailbox: MailboxId, label: string, records: StoredRecord[]): void {
     const { store, settings } = this.#deps;
     const index = kindIndex(this.#kinds);
-    const processed = new Set(
-      records
-        .filter((r) => store.isProcessed(mailbox, "owner", r.record.id))
-        .map((r) => r.record.id),
-    );
+    // One read of the processed file for the pass, taken after the delivery lock.
+    const processed = new Set(store.processedIds(mailbox, "owner"));
     for (const pending of run.queues.get(mailbox) ?? [])
       if (!pending.failed) processed.add(pending.id);
     const plan = planDelivery(

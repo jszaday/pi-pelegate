@@ -138,6 +138,14 @@ export interface MailboxStore {
 
   /** Whether `side` already processed record `id` (at-least-once dedupe). */
   isProcessed(mailbox: MailboxId, side: RecipientSide, id: string): boolean;
+  /**
+   * The ids `side` has processed, read once. A pass over many records takes this snapshot at its
+   * start and looks each record up in it, instead of re-reading the file per record with
+   * `isProcessed`. It is a copy: a mark written after it is taken is not in it, so a caller that
+   * must not act on a record twice holds its own delivery lock, or its own in-flight set, across
+   * the pass. Throws exactly as `isProcessed` does when the file is damaged.
+   */
+  processedIds(mailbox: MailboxId, side: RecipientSide): ReadonlySet<string>;
   /** Record that `side` processed `id`. Durable before it returns. */
   markProcessed(mailbox: MailboxId, side: RecipientSide, id: string): void;
 

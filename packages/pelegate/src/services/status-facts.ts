@@ -17,12 +17,22 @@ export interface MailboxView {
 }
 
 export function readMailboxView(
-  store: Pick<MailboxStore, "list" | "isProcessed">,
+  store: Pick<MailboxStore, "list" | "processedIds">,
   settings: Pick<Settings, "inspect">,
   mailbox: MailboxId,
   state: AgentState,
 ): MailboxView {
   const records = store.list(mailbox, ["request", "steer", "interrupt", "reply", "result"]);
+  // Each side's processed file is read once, and only if a record needs it.
+  const snapshots = new Map<"owner" | "child", ReadonlySet<string>>();
+  const isProcessed = (side: "owner" | "child", id: string): boolean => {
+    let snapshot = snapshots.get(side);
+    if (snapshot === undefined) {
+      snapshot = store.processedIds(mailbox, side);
+      snapshots.set(side, snapshot);
+    }
+    return snapshot.has(id);
+  };
   const requests = records.flatMap((s) => (s.record.kind === "request" ? [s.record] : []));
   const answered = new Set(
     records.flatMap((s) => (s.record.kind === "result" ? [s.record.requestId] : [])),
@@ -35,7 +45,7 @@ export function readMailboxView(
       s.record.kind === "result" &&
       (s.record.requestId === state.activeRequestId ||
         s.record.requestId === state.completedRequestId) &&
-      !store.isProcessed(mailbox, "owner", s.record.id),
+      !isProcessed("owner", s.record.id),
   );
 
   let unacknowledged: UnacknowledgedFact | undefined;
@@ -44,7 +54,7 @@ export function readMailboxView(
     const requestId = record.kind === "request" ? record.id : record.requestId;
     if (answered.has(requestId)) continue; // the assignment already ended; the record is moot
     if (state.lastAck?.recordId === record.id) continue; // acknowledged, even if refused
-    if (store.isProcessed(mailbox, "child", record.id)) continue;
+    if (isProcessed("child", record.id)) continue;
     unacknowledged = {
       id: record.id,
       kind: record.kind,
