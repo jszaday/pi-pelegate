@@ -7,6 +7,7 @@ import {
   formatAmbientStatusCounts,
   formatElapsed,
   headerActivity,
+  spinnerGlyph,
   renderBreadcrumb,
   renderStatusRows,
   renderToolMetadata,
@@ -25,6 +26,8 @@ export interface StatusRenderInput {
   width: number;
   /** Spinner frame; advances once per redraw. */
   frame?: number;
+  /** Drawn in place of the spinner glyph on every animating row; `createStatusRenderer` fills in the frame. */
+  glyph?: string;
   theme?: UiTheme;
 }
 
@@ -120,6 +123,7 @@ export function renderStatusWidget(input: StatusRenderInput): string[] {
   const rowOptions = {
     now: observedNow,
     frame: input.frame ?? 0,
+    ...(input.glyph !== undefined ? { glyph: input.glyph } : {}),
     animate: !s.stale && !s.unavailable,
     width: availableWidth,
     theme,
@@ -141,4 +145,77 @@ export function renderStatusWidget(input: StatusRenderInput): string[] {
   const kept = new Set(bounded.flatMap((row) => (row.label !== undefined ? [row.label] : [])));
   const redrawn = renderStatusRows(s.agents, { ...rowOptions, keep: kept });
   return [header, ...redrawn.map(({ text }) => text), bounded.at(-1)!.text];
+}
+
+// A private-use character no real text carries; it stands for the spinner glyph in a cached layout.
+const GLYPH_SLOT = String.fromCodePoint(0xe000); // pelegate-protocol: private-use code point, a placeholder that never leaves this file
+
+interface CachedLines {
+  generation: number;
+  snapshot: AgentViewSnapshot;
+  key: string;
+  theme: UiTheme | undefined;
+  lines: string[];
+}
+
+/**
+ * `renderStatusWidget` for a widget that redraws on a spinner tick. A tick changes the output in
+ * two ways only, the spinner glyph (one cell wide in every frame, so no layout depends on it) and the
+ * elapsed times, so the lines are laid out once per status snapshot, width, settings and set of
+ * elapsed texts, with a slot where the glyph goes. A tick that changes neither fills the slot and
+ * measures nothing. The output is byte-identical to `renderStatusWidget`'s for the same input.
+ */
+export function createStatusRenderer(): {
+  render(input: StatusRenderInput): string[];
+  /** Forget the cached layout; call when the status snapshot was re-read. */
+  invalidate(): void;
+} {
+  let generation = 0;
+  let cached: CachedLines | undefined;
+  const elapsedKey = (snapshot: AgentViewSnapshot, now: number): string => {
+    const at = snapshot.stale ? snapshot.refreshedAt : now;
+    if (at === undefined) return "";
+    return [snapshot.runStartedAt, ...snapshot.agents.map((agent) => agent.startedAt)]
+      .map((startedAt) => formatElapsed(startedAt, at) ?? "")
+      .join("\x00");
+  };
+  const fill = (lines: string[], frame: number) => {
+    const glyph = spinnerGlyph(frame);
+    return lines.map((line) =>
+      line.includes(GLYPH_SLOT) ? line.replaceAll(GLYPH_SLOT, glyph) : line,
+    );
+  };
+  return {
+    invalidate() {
+      generation++;
+    },
+    render(input) {
+      const { settings, snapshot } = input;
+      if (settings.statusWidgetMaxRows <= 0) return [];
+      const key = [
+        input.local,
+        input.width,
+        settings.statusWidgetMaxRows,
+        settings.taskMaxChars,
+        settings.minTaskCols,
+        settings.usageDisplay,
+        elapsedKey(snapshot, input.now),
+      ].join("\x01");
+      if (
+        cached?.generation === generation &&
+        cached.snapshot === snapshot &&
+        cached.key === key &&
+        cached.theme === input.theme
+      )
+        return fill(cached.lines, input.frame ?? 0);
+      // Text containing the slot character would be rewritten with the glyph: draw it uncached.
+      if (JSON.stringify(snapshot).includes(GLYPH_SLOT)) {
+        cached = undefined;
+        return renderStatusWidget(input);
+      }
+      const lines = renderStatusWidget({ ...input, glyph: GLYPH_SLOT });
+      cached = { generation, snapshot, key, theme: input.theme, lines };
+      return fill(lines, input.frame ?? 0);
+    },
+  };
 }

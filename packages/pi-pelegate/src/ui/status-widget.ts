@@ -5,7 +5,7 @@ import type { Clock, TimerHandle } from "@jszaday/pelegate/ports/runtime";
 import type { AgentView, AgentViewSnapshot } from "@jszaday/pelegate/ports/services";
 import type { Settings } from "@jszaday/pelegate/settings/schema";
 import { animates, type UiTheme } from "./herdsman-presentation.ts";
-import { renderStatusWidget } from "./status-render.ts";
+import { createStatusRenderer } from "./status-render.ts";
 
 /** The key under which the widgets register with pi (herdsman: "pi-herdsman"). */
 export const WIDGET_KEY = "pelegate";
@@ -87,6 +87,7 @@ function createController(variant: Variant, deps: StatusWidgetDeps): StatusWidge
     subtree = next === undefined ? undefined : { view: next, unsubscribe: next.onChange(refresh) };
   };
   let snapshot = read();
+  const renderer = createStatusRenderer();
 
   const install = () => {
     host.setWidget(WIDGET_KEY, (tui, theme) => {
@@ -95,7 +96,7 @@ function createController(variant: Variant, deps: StatusWidgetDeps): StatusWidge
         render: (width: number) =>
           disposed
             ? []
-            : renderStatusWidget({
+            : renderer.render({
                 snapshot,
                 local: view.localActivity(),
                 settings: deps.settings(),
@@ -155,6 +156,7 @@ function createController(variant: Variant, deps: StatusWidgetDeps): StatusWidge
     if (disposed) return;
     lastDrawAt = clock.now();
     snapshot = read();
+    renderer.invalidate();
     if (deps.settings().statusWidgetMaxRows <= 0) {
       uninstall();
       stopAnimation();
