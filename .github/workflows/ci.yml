@@ -77,6 +77,11 @@ jobs:
           cd "$RUNNER_TEMP/install"
           ./node_modules/.bin/pelegate --help
           ./node_modules/.bin/pelegate --version
+      - name: A global install of the tarball puts pelegate on PATH
+        run: |
+          prefix="$RUNNER_TEMP/global"
+          npm install --global --prefix "$prefix" --no-audit --no-fund "$RUNNER_TEMP"/tarballs/jszaday-pelegate-*.tgz
+          PATH="$prefix/bin:$PATH" pelegate --version
 
   # The deeper packaging checks (dist exports, the experimental subpath, hidden test helpers, and the
   # installed pi-pelegate resolving the installed pelegate) in one script, also runnable locally.

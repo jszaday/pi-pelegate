@@ -30,7 +30,7 @@ const ASSET_DIRS = ["definitions/agents"];
 
 type Exports = Record<string, string | Record<string, string>>;
 interface Manifest {
-  bin?: Record<string, string>;
+  bin?: string | Record<string, string>;
   exports?: Exports;
   files?: string[];
   [key: string]: unknown;
@@ -38,16 +38,27 @@ interface Manifest {
 
 const toDist = (path: string): string => path.replace(/^\.\/src\//, `./${DIST}/`);
 
-/** The manifest as it must be packed: `bin` and `exports` point at compiled files, test-only exports are dropped. */
+/** `bin` as name and path pairs; npm reads a string `bin` as one command named after the unscoped package. */
+function binEntries(manifest: Manifest): [string, string][] {
+  if (typeof manifest.bin === "string")
+    return [[String(manifest.name ?? "").replace(/^@[^/]+\//, ""), manifest.bin]];
+  return Object.entries(manifest.bin ?? {});
+}
+
+/**
+ * The manifest as it must be packed: `exports` point at compiled files, test-only exports are dropped.
+ * `bin` is kept as it is and must already name a file outside `src/`, because `npm publish` uploads
+ * the source manifest, not this one, and a registry install links commands from the upload (#217).
+ */
 export function packedManifest(source: Manifest): Manifest {
   const packed: Manifest = { ...source };
-  if (source.bin)
-    packed.bin = Object.fromEntries(
-      Object.entries(source.bin).map(([name, file]) => [
-        name,
-        toDist(file).replace(/\.ts$/, ".js"),
-      ]),
-    );
+  for (const [name, file] of binEntries(source)) {
+    const path = file.replace(/^\.\//, "");
+    if (path.startsWith("src/") || path.endsWith(".ts"))
+      throw new Error(
+        `bin["${name}"] is ${JSON.stringify(file)}, which is TypeScript source that the tarball does not ship; npm publish uploads the source manifest, so a registry install would link no \`${name}\` command. Action: point it at a JavaScript launcher outside src/ that is listed in "files", such as ./bin/${name}.js.`,
+      );
+  }
   if (source.exports) {
     const exportsOut: Exports = {};
     for (const [key, target] of Object.entries(source.exports)) {
@@ -70,6 +81,27 @@ export function packedManifest(source: Manifest): Manifest {
     ...(source.files ?? []).filter((f) => f !== "src" && !f.startsWith("!src")),
   ];
   return packed;
+}
+
+/**
+ * The `bin` and `exports` targets of `manifest` that match no file in `files` (paths relative to the
+ * package root, as a tarball lists them under `package/`). A `*` in an exports target matches one or
+ * more characters, as node resolves it.
+ */
+export function missingTargets(manifest: Manifest, files: readonly string[]): string[] {
+  const targets = [
+    ...binEntries(manifest).map(([, file]) => file),
+    ...Object.values(manifest.exports ?? {}).flatMap((t) =>
+      typeof t === "string" ? [t] : Object.values(t),
+    ),
+  ];
+  const escape = (s: string) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&");
+  return targets.filter((target) => {
+    const pattern = new RegExp(
+      `^${target.replace(/^\.\//, "").split("*").map(escape).join(".+")}$`,
+    );
+    return !files.some((file) => pattern.test(file));
+  });
 }
 
 /** Package directories under `root` with a backup left by an interrupted pack. */
