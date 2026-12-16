@@ -7,6 +7,7 @@ All notable changes to this project are documented in this file. The format foll
 ### Fixed
 
 - `npm run version:sync` copies the root changelog into both packages. (#124)
+- Reading evidence whose snapshot was removed by cleanup now says the `evidence.totalMaxBytes` cap (or `mailbox.retentionMs`) removed it and what to do, instead of "it may have been collected or never existed". (#52)
 - The catalog neutrality test checks only the generalist definition's content, so a checkout path containing a project name no longer fails it. (#156)
 
 ## [0.3.0] - 2026-12-12

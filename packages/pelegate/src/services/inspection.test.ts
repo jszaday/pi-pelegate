@@ -499,6 +499,28 @@ test("readEvidence: each failure class names cause and action", async (t) => {
   );
 });
 
+test("readEvidence: a snapshot removed by the evidence cap names evidence.totalMaxBytes and the action", async (t) => {
+  const { w, inspection, evidence } = setup(t);
+  const item = await evidence.putText("big.txt", "payload");
+  await attach(w, item);
+  assert.ok((await inspection.readEvidence({ ref: item.id })).ok);
+  const trimmed = await evidence.trim(0, {
+    protected: new Set(),
+    settledAt: new Map(),
+    keepNewerThan: Infinity, // nothing counts as in flight
+  });
+  assert.deepEqual(trimmed.removed, [item.id]);
+  const out = failure(await inspection.readEvidence({ ref: item.id }));
+  assert.equal(out.code, "not_found");
+  assert.match(out.message, /evidence\.totalMaxBytes/);
+  assert.match(out.action, /attach the file again.*raise evidence\.totalMaxBytes/);
+  // Negative control: a never-attached id keeps the scope message and does not blame the cap.
+  const stray = failure(
+    await inspection.readEvidence({ ref: "00000000-0000-4000-8000-0000000000ff" }),
+  );
+  assert.doesNotMatch(stray.message, /totalMaxBytes/);
+});
+
 test("inspection: every operation is traced (FM-69)", async (t) => {
   const { w, tracker, inspection } = setup(t);
   await launchAgent(w);
