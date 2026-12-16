@@ -63,6 +63,38 @@ export function writeFileAtomically(path: string, content: string, mode = PRIVAT
   if (cleanupFailed) throw cleanupError;
 }
 
+/**
+ * The first half of `writeFileAtomically`: write `content` to a new temp file `.<name>.<uuid>.tmp` in
+ * `directory`, fsync it and return its path, leaving the rename (and the directory sync that makes it
+ * durable) to the caller. The caller owns the file: it renames it into place or unlinks it. Splitting
+ * the two lets the content fsync run outside a lock that only the rename needs to be under.
+ */
+export function stageFileDurably(
+  directory: string,
+  name: string,
+  content: string,
+  mode = PRIVATE_FILE_MODE,
+): string {
+  const temporaryPath = join(directory, `.${name}.${randomUUID()}.tmp`);
+  const descriptor = openSync(temporaryPath, "wx", PRIVATE_FILE_MODE);
+  try {
+    writeFileSync(descriptor, content, "utf8");
+    fsyncSync(descriptor);
+  } catch (error) {
+    closeSync(descriptor);
+    unlinkSync(temporaryPath);
+    throw error;
+  }
+  closeSync(descriptor);
+  try {
+    chmodSync(temporaryPath, mode);
+  } catch (error) {
+    unlinkSync(temporaryPath);
+    throw error;
+  }
+  return temporaryPath;
+}
+
 /** Make a rename inside `directory` durable. A no-op on Windows, where directories cannot be opened for fsync. */
 export function fsyncDirectory(directory: string): void {
   if (process.platform === "win32") return;

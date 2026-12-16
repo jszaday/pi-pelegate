@@ -42,9 +42,11 @@ import type {
 } from "../ports/store.ts";
 import type { Settings } from "../settings/schema.ts";
 import {
+  fsyncDirectory,
   makeDirectoryDurable,
   PRIVATE_DIR_MODE,
   realpathAllowingMissing,
+  stageFileDurably,
   sweepStaleTemporaryFiles,
   writeFileAtomically,
 } from "./fs-atomic.ts";
@@ -515,27 +517,45 @@ export class FileMailboxStore implements MailboxStore {
     const directory = join(path, def.storage.directory);
     this.#ensureDirectory(directory);
     const id = (record as { id: string }).id;
-    return await this.#withSequenceLock(directory, () => {
-      let highest = this.#readCounter(directory);
-      for (const name of listNames(directory)) {
-        const parsed = parseRecordFileName(name);
-        if (!parsed) continue;
-        // Re-appending the same id (a retry after a crash) returns the stored record, not the retry's.
-        if (parsed.prefix === def.storage.prefix && parsed.id === id)
-          return {
-            seq: parsed.seq,
-            record:
-              (this.#readRecord(join(directory, name), def) as typeof record | undefined) ?? record,
-          };
-        highest = Math.max(highest, parsed.seq);
-      }
-      const seq = highest + 1;
-      const name = recordFileName(def.storage.prefix, seq, id);
-      // The counter is written first: a crash between the two skips a number, never reuses one.
-      writeFileAtomically(join(directory, SEQ_FILE), String(seq));
-      writeFileAtomically(join(directory, name), text);
-      return { seq, record };
-    });
+    // The record is written and fsynced under a temp name before the lock is taken, so its content
+    // fsync is not part of the lock's hold time. Readers ignore the temp (parseRecordFileName only
+    // accepts `<seq>-<prefix>-<id>.json`); it is renamed into place, or unlinked, below.
+    const staged = stageFileDurably(directory, `${def.storage.prefix}-${id}.json`, text);
+    try {
+      return await this.#withSequenceLock(directory, () => {
+        let highest = this.#readCounter(directory);
+        for (const name of listNames(directory)) {
+          const parsed = parseRecordFileName(name);
+          if (!parsed) continue;
+          // Re-appending the same id (a retry after a crash) returns the stored record, not the retry's.
+          if (parsed.prefix === def.storage.prefix && parsed.id === id)
+            return {
+              seq: parsed.seq,
+              record:
+                (this.#readRecord(join(directory, name), def) as typeof record | undefined) ??
+                record,
+            };
+          highest = Math.max(highest, parsed.seq);
+        }
+        const seq = highest + 1;
+        const name = recordFileName(def.storage.prefix, seq, id);
+        // Three fsyncs under the lock, in this order (docs/design.md, "Append and its crashes"):
+        // 1. the counter, durable (content, rename, directory) before the record can exist, so a crash
+        //    skips a number and never reuses one: a reused number could sit below a watcher's cursor
+        //    and be skipped for good;
+        // 2. the record becomes visible by rename of the already durable temp, then
+        // 3. the directory is synced before the lock is released, so the next writer's record (N+1)
+        //    can never be durable while this one (N) is not: a reader, or an incremental listing
+        //    that remembers the highest number it saw, never misses N behind N+1.
+        writeFileAtomically(join(directory, SEQ_FILE), String(seq));
+        renameSync(staged, join(directory, name));
+        fsyncDirectory(directory);
+        return { seq, record };
+      });
+    } finally {
+      // Gone after the rename; still there when this was a duplicate id or a step failed.
+      unlinkIfPresent(staged);
+    }
   }
 
   list<K extends KindName>(
