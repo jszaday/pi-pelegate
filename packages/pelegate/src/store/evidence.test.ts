@@ -395,6 +395,52 @@ test("collect sweeps stale temp files from kept snapshots but not fresh ones", a
   assert.equal(existsSync(join(directory, "content")), true);
 });
 
+/** Counts event-loop turns until `stop`; a walk made only of synchronous calls lets none through. */
+function countTurns() {
+  let turns = 0;
+  let running = true;
+  const spin = () => {
+    if (!running) return;
+    turns++;
+    setImmediate(spin);
+  };
+  setImmediate(spin);
+  return {
+    stop: () => {
+      running = false;
+      return turns;
+    },
+  };
+}
+
+test("collect and trim return to the event loop between snapshots and stop on abort", async () => {
+  const store = evidence();
+  for (let n = 0; n < 10; n++) await store.putText(`f${n}.txt`, `content ${n}`);
+  const collecting = countTurns();
+  let collectTurns: number;
+  try {
+    await store.collect(0, new Set());
+  } finally {
+    collectTurns = collecting.stop();
+  }
+  const trimming = countTurns();
+  let trimTurns: number;
+  try {
+    await store.trim(Number.MAX_SAFE_INTEGER, plan());
+  } finally {
+    trimTurns = trimming.stop();
+  }
+  assert.ok(
+    collectTurns >= 10,
+    `collect let the event loop run ${collectTurns} times over 10 snapshots`,
+  );
+  assert.ok(trimTurns >= 10, `trim let the event loop run ${trimTurns} times over 10 snapshots`);
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(store.collect(0, new Set(), controller.signal), { name: "AbortError" });
+  await assert.rejects(store.trim(0, plan(), controller.signal), { name: "AbortError" });
+});
+
 // `keepNewerThan` defaults to an infinite cutoff, so nothing counts as young and tests of the removal order see every snapshot.
 const plan = (
   keep: string[] = [],

@@ -17,6 +17,22 @@ const empty = (patch: Partial<GcReport> = {}): GcReport => ({
   ...patch,
 });
 
+/** Advances the fake clock one sweep interval at a time, waiting for the sweep each tick starts: the store's file calls are real and asynchronous, which the clock's flush does not wait for. */
+async function advance(
+  w: ReturnType<typeof serviceWorld>,
+  retention: RetentionLifecycle,
+  ms: number,
+): Promise<void> {
+  const step = w.settings.mailbox.gcIntervalMs;
+  let left = ms;
+  do {
+    const d = Math.min(step, left);
+    await w.clock.advanceAsync(d);
+    await retention.whenIdle();
+    left -= d;
+  } while (left > 0);
+}
+
 function setup(t: test.TestContext, impl: (signal?: AbortSignal) => Promise<GcReport>) {
   const w = serviceWorld();
   t.after(w.cleanup);
@@ -153,10 +169,9 @@ test("retention: a broken mailbox of another scope surfaces once per session acr
   writeFileSync(join(other, "state.json"), "{ not json");
   const interval = w.settings.mailbox.gcIntervalMs;
   await retention.start();
-  await w.clock.advanceAsync(0);
-  await settle();
-  await w.clock.advanceAsync(interval);
-  await w.clock.advanceAsync(interval);
+  await advance(w, retention, 0);
+  await advance(w, retention, interval);
+  await advance(w, retention, interval);
   // The unreadable mailbox, plus the evidence-cleanup skip it causes: two issues, once each.
   assert.equal(w.notifier.alerts.length, 2, "reported once, not once per sweep");
   assert.match(w.notifier.alerts[0]!.text, /state\.json is not valid JSON/);
@@ -164,9 +179,9 @@ test("retention: a broken mailbox of another scope surfaces once per session acr
     join(other, "state.json"),
     JSON.stringify(agentState({ label: "stranger", scopeId: "another-scope" })),
   );
-  await w.clock.advanceAsync(interval);
+  await advance(w, retention, interval);
   writeFileSync(join(other, "state.json"), "{ not json");
-  await w.clock.advanceAsync(interval);
+  await advance(w, retention, interval);
   assert.equal(w.notifier.alerts.length, 4, "recurred after it had cleared: reported again");
 });
 
@@ -252,21 +267,21 @@ async function capWorld(t: test.TestContext) {
   };
   const sweep = async () => {
     await retention.start();
-    await w.clock.advanceAsync(0);
+    await advance(w, retention, 0);
     await settle();
   };
-  return { w, put, sweep };
+  return { w, put, sweep, retention };
 }
 
 test("retention: over the evidence cap, a snapshot no record names yet is kept until it is older than the retention window", async (t) => {
-  const { w, put, sweep } = await capWorld(t);
+  const { w, put, sweep, retention } = await capWorld(t);
   const [a, b, c] = [await put("a"), await put("b"), await put("c")];
   await sweep();
   for (const item of [a, b, c])
     assert.ok(await w.evidence.get(item.id), "young and unnamed: its record may be about to land");
   assert.equal(w.notifier.alerts.length, 1, "still over the cap, so it is reported");
   // Past the retention window the ordinary collection removes them, cap or no cap.
-  await w.clock.advanceAsync(w.settings.mailbox.retentionMs + w.settings.mailbox.gcIntervalMs);
+  await advance(w, retention, w.settings.mailbox.retentionMs + w.settings.mailbox.gcIntervalMs);
   assert.equal(await w.evidence.get(a.id), undefined);
 });
 
@@ -282,19 +297,19 @@ test("retention: a sweep over the cap does not delete a snapshot whose record is
 });
 
 test("retention: the over-cap alert is raised once until the total fits again", async (t) => {
-  const { w, put, sweep } = await capWorld(t);
+  const { w, put, sweep, retention } = await capWorld(t);
   await put("a");
   await put("b");
   await sweep();
   assert.equal(w.notifier.alerts.length, 1);
-  await w.clock.advanceAsync(w.settings.mailbox.gcIntervalMs);
+  await advance(w, retention, w.settings.mailbox.gcIntervalMs);
   assert.equal(w.notifier.alerts.length, 1, "the same condition is not alerted again");
   // Age the snapshots out so the total fits, then exceed the cap again: a new condition.
-  await w.clock.advanceAsync(w.settings.mailbox.retentionMs);
+  await advance(w, retention, w.settings.mailbox.retentionMs);
   assert.equal(w.notifier.alerts.length, 1);
   await put("c");
   await put("d");
-  await w.clock.advanceAsync(w.settings.mailbox.gcIntervalMs);
+  await advance(w, retention, w.settings.mailbox.gcIntervalMs);
   assert.equal(w.notifier.alerts.length, 2, "alerted again after the total had fit");
 });
 

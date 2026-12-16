@@ -19,6 +19,8 @@ export class RetentionLifecycle implements Lifecycle {
   readonly #d: RetentionDeps;
   #guard: LifecycleGuard | undefined;
   #running = false;
+  /** The newest sweep, so a caller can wait for it (`whenIdle`). It never rejects. */
+  #current: Promise<void> | undefined;
   /**
    * The issues reported by the last completed sweep, keyed by their message (which names the
    * mailbox and cause, so it is stable while the same mailbox stays broken). An issue alerts when
@@ -45,10 +47,20 @@ export class RetentionLifecycle implements Lifecycle {
     this.#guard?.dispose();
   }
 
-  async #sweep(): Promise<void> {
+  /** Resolves when the newest sweep has ended (at once when none ran). Nothing in production needs it; tests drive a real store, whose file calls the fake clock cannot flush. */
+  async whenIdle(): Promise<void> {
+    await this.#current;
+  }
+
+  #sweep(): Promise<void> {
     const guard = this.#guard;
-    if (guard === undefined || guard.disposed || this.#running) return;
+    if (guard === undefined || guard.disposed || this.#running) return Promise.resolve();
     this.#running = true;
+    this.#current = this.#run(guard);
+    return this.#current;
+  }
+
+  async #run(guard: LifecycleGuard): Promise<void> {
     try {
       const report = await traced(this.#d, "retention", "sweep", () =>
         this.#d.recovery.collectGarbage(guard.signal),

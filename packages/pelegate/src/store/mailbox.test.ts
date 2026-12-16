@@ -20,7 +20,7 @@ import {
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import { Type } from "typebox";
 import type { AnyKindDef } from "../kinds/contract.ts";
@@ -1265,7 +1265,7 @@ test("a mailbox reached through a symlinked root is the same mailbox as through 
   assert.equal((await viaLink.append(join(link, basename(box())), "request", request(2))).seq, 2);
 });
 
-test("collect sweeps stale temp files but never a fresh one, a link or a real record", async () => {
+test("sweepTemporaryFiles removes stale temp files but never a fresh one, a link or a real record", async () => {
   const mb = box();
   ws.store.writeState(mb, agentState({ lifecycle: "running", updatedAt: ws.clock.now() }));
   await ws.store.append(mb, "request", request(1));
@@ -1284,14 +1284,14 @@ test("collect sweeps stale temp files but never a fresh one, a link or a real re
     requests,
     readdirSync(requests).find((name) => !name.endsWith(".tmp"))!,
   );
-  ws.store.collect(ws.clock.now() - 1);
+  assert.deepEqual(await ws.store.sweepTemporaryFiles(ws.clock.now() - 1), []);
   for (const file of stale) assert.equal(existsSync(file), false, file);
   assert.equal(existsSync(fresh), true, "fresh temp file is kept");
   assert.equal(readdirSync(mb).includes(basename(link)), true, "link is kept");
   assert.equal(existsSync(record), true);
 });
 
-test("collect never sweeps a symlinked direction directory into an outside directory", async () => {
+test("sweepTemporaryFiles never sweeps a symlinked direction directory into an outside directory", async () => {
   const mb = box();
   ws.store.writeState(mb, agentState({ lifecycle: "running", updatedAt: ws.clock.now() }));
   await ws.store.append(mb, "request", request(1));
@@ -1303,11 +1303,67 @@ test("collect never sweeps a symlinked direction directory into an outside direc
     utimesSync(victim, new Date(1000), new Date(1000));
     rmSync(requests, { recursive: true, force: true });
     symlinkSync(outside, requests);
-    ws.store.collect(ws.clock.now() - 1);
+    await ws.store.sweepTemporaryFiles(ws.clock.now() - 1);
     assert.equal(existsSync(victim), true, "a file outside the data root is never deleted");
   } finally {
     rmSync(outside, { recursive: true, force: true });
   }
+});
+
+test("sweepTemporaryFiles also sweeps peer inboxes, and collect leaves temp files alone", async () => {
+  const inbox = ws.store.peerInbox("sess-1");
+  mkdirSync(inbox, { recursive: true });
+  const stale = join(inbox, ".peer.json.aaa.tmp");
+  writeFileSync(stale, "partial");
+  utimesSync(stale, new Date(1000), new Date(1000));
+  ws.store.collect(ws.clock.now() - 1);
+  assert.equal(
+    existsSync(stale),
+    true,
+    "collect no longer walks temp files: that is the async sweep's job",
+  );
+  assert.deepEqual(await ws.store.sweepTemporaryFiles(ws.clock.now() - 1), []);
+  assert.equal(existsSync(stale), false);
+});
+
+test("sweepTemporaryFiles never follows a symlinked mailbox directory", async () => {
+  const outside = mkdtempSync(join(tmpdir(), "pelegate-outside-"));
+  try {
+    const victim = join(outside, ".x.json.aaa.tmp");
+    writeFileSync(victim, "outside the data root");
+    utimesSync(victim, new Date(1000), new Date(1000));
+    mkdirSync(dirname(box()), { recursive: true });
+    symlinkSync(outside, join(dirname(box()), "linked"));
+    assert.deepEqual(await ws.store.sweepTemporaryFiles(ws.clock.now() - 1), []);
+    assert.equal(existsSync(victim), true, "a file outside the data root is never deleted");
+  } finally {
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("sweepTemporaryFiles returns to the event loop while it walks, and stops on abort", async () => {
+  for (let n = 0; n < 12; n++)
+    mkdirSync(ws.store.locate("scope-session", `w${n}`), { recursive: true });
+  let turns = 0;
+  let running = true;
+  const spin = () => {
+    if (!running) return;
+    turns++;
+    setImmediate(spin);
+  };
+  setImmediate(spin);
+  try {
+    await ws.store.sweepTemporaryFiles(ws.clock.now());
+  } finally {
+    running = false;
+  }
+  // A synchronous walk would finish before the first turn; every awaited call here is one.
+  assert.ok(turns >= 12, `the sweep let the event loop run only ${turns} times over 12 mailboxes`);
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(ws.store.sweepTemporaryFiles(ws.clock.now(), controller.signal), {
+    name: "AbortError",
+  });
 });
 
 // -- watching -------------------------------------------------------------------------------

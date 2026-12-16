@@ -14,6 +14,7 @@ import {
   watch,
   type FSWatcher,
 } from "node:fs";
+import { lstat as lstatAsync, readdir as readdirAsync } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import type { TSchema } from "typebox";
 import { tolerant } from "./tolerant.ts";
@@ -47,7 +48,7 @@ import {
   PRIVATE_DIR_MODE,
   realpathAllowingMissing,
   stageFileDurably,
-  sweepStaleTemporaryFiles,
+  sweepStaleTemporaryFilesAsync,
   writeFileAtomically,
 } from "./fs-atomic.ts";
 import {
@@ -1080,6 +1081,7 @@ export class FileMailboxStore implements MailboxStore {
    */
   *collectBatches(olderThan: number, batchSize: number): Generator<void, MailboxGcReport, void> {
     const report: MailboxGcReport = { removed: [], issues: [] };
+    // TODO(#204): one synchronous pass over every mailbox state before the first yield.
     const { entries, issues } = this.scan();
     report.issues.push(...issues);
     let attempts = 0;
@@ -1135,7 +1137,6 @@ export class FileMailboxStore implements MailboxStore {
         report.issues.push({ mailbox, message: describe(mailbox, error) });
       }
     }
-    this.#sweepTemporaryFiles(olderThan, report);
     return report;
   }
 
@@ -1186,24 +1187,44 @@ export class FileMailboxStore implements MailboxStore {
     return false;
   }
 
-  /** Deletes `.<name>.<uuid>.tmp` debris older than `olderThan` from every surviving mailbox and peer inbox. */
-  #sweepTemporaryFiles(olderThan: number, report: MailboxGcReport): void {
+  /**
+   * Deletes `.<name>.<uuid>.tmp` debris older than `olderThan` from every surviving mailbox and peer
+   * inbox. Asynchronous (`node:fs/promises`, one directory at a time): each awaited call returns to the
+   * event loop, so a store with thousands of directories never blocks the session, and `signal` ends
+   * it between directories. Returns the problems found, bounded by `mailbox.issueLimit`.
+   */
+  async sweepTemporaryFiles(olderThan: number, signal?: AbortSignal): Promise<MailboxIssue[]> {
     const issueLimit = this.#o.settings().mailbox.issueLimit;
-    const inboxes = [this.#mailboxRoot, this.#peersRoot].flatMap((root) =>
-      listNames(root).map((name) => join(root, name)),
-    );
-    for (const inbox of inboxes) {
-      try {
-        // Never follow a link out of the root: a sweep deletes files.
-        const info = lstatSync(inbox);
-        if (!info.isDirectory()) continue;
-        sweepStaleTemporaryFiles(inbox, olderThan);
-        for (const directory of this.#directories)
-          sweepStaleTemporaryFiles(join(inbox, directory), olderThan);
-      } catch (error) {
-        if (!isNotFound(error))
-          pushIssue(report.issues, issueLimit, { mailbox: inbox, message: describe(inbox, error) });
+    const issues: MailboxIssue[] = [];
+    for (const root of [this.#mailboxRoot, this.#peersRoot]) {
+      for (const inbox of await this.#listInboxDirectories(root)) {
+        signal?.throwIfAborted();
+        try {
+          // Never follow a link out of the root: a sweep deletes files.
+          if (!(await lstatAsync(inbox)).isDirectory()) continue;
+          await sweepStaleTemporaryFilesAsync(inbox, olderThan, signal);
+          for (const directory of this.#directories)
+            await sweepStaleTemporaryFilesAsync(join(inbox, directory), olderThan, signal);
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          if (!isNotFound(error))
+            pushIssue(issues, issueLimit, { mailbox: inbox, message: describe(inbox, error) });
+        }
       }
+    }
+    return issues;
+  }
+
+  /**
+   * The one place that enumerates the directories under an inbox root (the mailbox root or the peers
+   * root), so a change of the on-disk layout touches this method and no caller. A missing root is empty.
+   */
+  async #listInboxDirectories(root: string): Promise<string[]> {
+    try {
+      return (await readdirAsync(root)).map((name) => join(root, name));
+    } catch (error) {
+      if (isNotFound(error)) return [];
+      throw error;
     }
   }
 }

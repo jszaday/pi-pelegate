@@ -179,13 +179,19 @@ export interface MailboxStore {
 
   /** Every mailbox with a readable state, optionally only those of `scopeId`, plus problems found. */
   scan(scopeId?: string): { entries: MailboxEntry[]; issues: MailboxIssue[] };
-  /** Remove settled or exited mailboxes whose state is older than `olderThan` (epoch ms). */
+  /** Remove settled or exited mailboxes whose state is older than `olderThan` (epoch ms). Temp-file debris is `sweepTemporaryFiles`. */
   collect(olderThan: number): MailboxGcReport;
   /**
    * `collect` in steps: the generator yields, holding no claim or lock, after every `batchSize`
    * removal attempts so the caller can give the event loop a turn, and returns the report.
    */
   collectBatches(olderThan: number, batchSize: number): Generator<void, MailboxGcReport, void>;
+  /**
+   * Delete crash debris (`.<name>.<uuid>.tmp` regular files last modified before `olderThan`) from
+   * every mailbox and peer inbox. Asynchronous and yielding: no synchronous whole-store walk. Never
+   * follows a symlink. Returns the problems found; `signal` ends it between directories.
+   */
+  sweepTemporaryFiles(olderThan: number, signal?: AbortSignal): Promise<MailboxIssue[]>;
 }
 
 /** A stored evidence snapshot. */
@@ -225,8 +231,15 @@ export interface EvidenceStore {
   putText(name: string, content: string): Promise<EvidenceItem>;
   get(id: string): Promise<EvidenceItem | undefined>;
   readPage(id: string, request: EvidencePageRequest, signal?: AbortSignal): Promise<EvidencePage>;
-  /** Remove snapshots created before `olderThan` (epoch ms) that no live mailbox references. */
-  collect(olderThan: number, referenced: ReadonlySet<string>): Promise<{ removed: string[] }>;
+  /**
+   * Remove snapshots created before `olderThan` (epoch ms) that no live mailbox references. Walks
+   * with `node:fs/promises` (every call returns to the event loop); `signal` ends it between snapshots.
+   */
+  collect(
+    olderThan: number,
+    referenced: ReadonlySet<string>,
+    signal?: AbortSignal,
+  ): Promise<{ removed: string[] }>;
   /**
    * Enforce a total size cap: while the snapshots on disk add up to more than `maxBytes`, remove
    * eligible snapshots, never one in `plan.protected`. Order: snapshots without a `plan.settledAt`
@@ -243,6 +256,7 @@ export interface EvidenceStore {
       /** Epoch ms cutoff, see above. */
       keepNewerThan: number;
     },
+    signal?: AbortSignal,
   ): Promise<{ removed: string[]; bytes: number }>;
 }
 
