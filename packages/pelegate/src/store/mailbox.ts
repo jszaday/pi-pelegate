@@ -68,6 +68,12 @@ import {
   numericSetting,
 } from "./paths.ts";
 import {
+  readScopeIndex,
+  sweepScopeIndexTemporaries,
+  writeScopeIndex,
+  type ScopeIndexEntry,
+} from "./scope-index.ts";
+import {
   AgentStateSchema,
   BootstrapSchema,
   ProcessedSchema,
@@ -160,7 +166,22 @@ export interface FileMailboxStoreOptions {
   settings: () => Settings;
   clock: Clock;
   logger?: Logger;
+  /**
+   * File holding the scope index, a cache of which scope each mailbox directory belongs to
+   * (`<dataRoot>/mailbox-scope-index.json`). Absent: no index is read or written.
+   */
+  scopeIndexPath?: string;
 }
+
+/**
+ * The coarsest timestamp granularity of a file system the store runs on (FAT: 2 s). A root listing
+ * is reused only if the root's mtime was older than this when it was listed, so any later change
+ * carries a different mtime.
+ */
+const ROOT_MTIME_GRANULARITY_MS = 2000; // pelegate-protocol: coarsest supported file system timestamp granularity (FAT, 2 s)
+
+/** Scope index problems already logged by this process, so one cause is reported once. */
+const reportedIndexProblems = new Set<string>();
 
 /** The file-backed MailboxStore. */
 export class FileMailboxStore implements MailboxStore {
@@ -189,6 +210,18 @@ export class FileMailboxStore implements MailboxStore {
    * scope's directories without opening them. Entries go when their directory disappears.
    */
   readonly #scopes = new Map<string, string>();
+  /** The label of each directory in #scopes, kept so the scope index can verify what it writes. */
+  readonly #labels = new Map<string, string>();
+  /**
+   * The filtered name list of the last root listing, with the root's mtime and inode and the clock
+   * time of the listing. Reused by the watch poll while all three allow it (#listRoot).
+   */
+  #rootListing: { names: string[]; mtimeMs: number; ino: number; at: number } | undefined;
+  /** Scopes learned since the scope index was last written. */
+  #indexDirty = false;
+  #indexWriteFailed = false;
+  /** The index as the last relisting read it, for the save of the same pass to merge into. */
+  #indexRead: ReturnType<typeof readScopeIndex> | undefined;
   /** Mailboxes whose state.json could not be read, with its signature then: re-read only if it changes. */
   readonly #broken = new Map<string, { signature: string; error: unknown }>();
 
@@ -267,6 +300,7 @@ export class FileMailboxStore implements MailboxStore {
   #ensureDirectory(path: string): void {
     const root = path.startsWith(`${this.#peersRoot}${sep}`) ? this.#peersRoot : this.#mailboxRoot;
     const created = makeDirectoryDurable(path, dirname(root), PRIVATE_DIR_MODE);
+    if (created) this.#rootListing = undefined;
     // The mode is set when the directory is created (the umask may have narrowed it) and checked
     // once per store instance for one that already existed. A chmod on every write would be an
     // attribute change that inotify reports to the watch on the parent, waking every watcher of
@@ -373,6 +407,7 @@ export class FileMailboxStore implements MailboxStore {
     unlinkIfPresent(join(path, STATE_FILE));
     rmSync(path, { recursive: true, force: true });
     this.#modeVerified.delete(path);
+    this.#rootListing = undefined;
   }
 
   // -- bootstrap, startup, state -------------------------------------------------------------
@@ -427,7 +462,7 @@ export class FileMailboxStore implements MailboxStore {
     );
     const name = basename(this.#assertManaged(mailbox));
     if (MAILBOX_DIR_PATTERN.test(name)) {
-      this.#scopes.set(name, state.scopeId);
+      this.#remember(name, state.scopeId, state.label);
       this.#broken.delete(name);
     }
   }
@@ -830,8 +865,7 @@ export class FileMailboxStore implements MailboxStore {
    */
   #watchedNames(scopeId: string | undefined): string[] {
     try {
-      return listNames(this.#mailboxRoot).filter((name) => {
-        if (!MAILBOX_DIR_PATTERN.test(name)) return false;
+      return this.#listRoot(false).filter((name) => {
         const scope = this.#scopes.get(name);
         return scopeId === undefined || scope === undefined || scope === scopeId;
       });
@@ -848,8 +882,7 @@ export class FileMailboxStore implements MailboxStore {
    */
   #scopedSignature(scopeId: string | undefined, content: boolean): string {
     const root = this.#mailboxRoot;
-    const names = listNames(root).filter((name) => MAILBOX_DIR_PATTERN.test(name));
-    this.#forget(names);
+    const names = this.#listRoot(false);
     const parts: string[] = [];
     for (const name of names) {
       const known = this.#scopes.get(name);
@@ -867,6 +900,7 @@ export class FileMailboxStore implements MailboxStore {
           : `${name}:${signature}`,
       );
     }
+    this.#saveIndex();
     return parts.join("|");
   }
 
@@ -876,17 +910,151 @@ export class FileMailboxStore implements MailboxStore {
     try {
       const state = this.readState(join(this.#mailboxRoot, name));
       this.#broken.delete(name);
-      if (state) this.#scopes.set(name, state.scopeId);
+      if (state) this.#remember(name, state.scopeId, state.label);
     } catch (error) {
       this.#broken.set(name, { signature, error });
     }
   }
 
+  /** Remembers a directory's scope in memory and marks the scope index for writing if it is news. */
+  #remember(name: string, scopeId: string, label: string): void {
+    if (this.#scopes.get(name) === scopeId && this.#labels.get(name) === label) return;
+    this.#scopes.set(name, scopeId);
+    // The label is kept only for an entry that is verified (its hash is the name): the scope index
+    // writes from #labels alone, so an unverified scope never reaches the file.
+    if (mailboxDirName(scopeId, label) === name) {
+      this.#labels.set(name, label);
+      this.#indexDirty = true;
+    } else this.#labels.delete(name);
+  }
+
+  /**
+   * The mailbox directory names in the root. The watch poll (`force` false) reuses the last
+   * listing while the root's mtime and inode are unchanged, the mtime was older than the timestamp
+   * granularity when it was listed (so a later change cannot share it), and the listing is younger
+   * than `mailbox.rootRelistMaxMs`. That last bound is the worst case for a change a file system
+   * or an attribute cache hides from stat (NFS). This process invalidates the listing itself when
+   * it creates or removes a mailbox. Scans pass `force`: they act on what they find. A relisting
+   * takes the scope of names it has not met from the scope index, so only a name no session has
+   * indexed costs a read of its state.json.
+   */
+  #listRoot(force: boolean): string[] {
+    const maxAge = this.#o.settings().mailbox.rootRelistMaxMs;
+    const cached = this.#rootListing;
+    let info: { mtimeMs: number; ino: number } | undefined;
+    try {
+      info = statSync(this.#mailboxRoot);
+    } catch {
+      // Missing or unreadable: the listing below reports it.
+    }
+    const now = this.#o.clock.now();
+    if (
+      !force &&
+      cached &&
+      info &&
+      info.mtimeMs === cached.mtimeMs &&
+      info.ino === cached.ino &&
+      // The listing's clock time is this host's, the mtime is the file system's (an NFS server's):
+      // a server clock behind this one can make a fresh mtime look old enough to trust, and one
+      // ahead of it delays trusting a listing. A change is then still seen at rootRelistMaxMs.
+      cached.at - cached.mtimeMs > ROOT_MTIME_GRANULARITY_MS &&
+      now - cached.at >= 0 &&
+      now - cached.at < maxAge
+    )
+      return cached.names;
+    const names = listNames(this.#mailboxRoot).filter((name) => MAILBOX_DIR_PATTERN.test(name));
+    this.#forget(names);
+    this.#indexRead = undefined;
+    this.#rootListing = info ? { names, mtimeMs: info.mtimeMs, ino: info.ino, at: now } : undefined;
+    this.#learnFromIndex(names);
+    return names;
+  }
+
+  /** Fills in the scope of listed names nobody here has read yet from the scope index file. */
+  #learnFromIndex(names: readonly string[]): void {
+    const path = this.#o.scopeIndexPath;
+    if (!path || !names.some((n) => !this.#scopes.has(n) && !this.#broken.has(n))) return;
+    const unknown = new Set(names.filter((n) => !this.#scopes.has(n) && !this.#broken.has(n)));
+    const read = readScopeIndex(path, this.#o.settings().mailbox.scopeIndexLimitBytes, unknown);
+    const { entries, ignored } = read;
+    // The save that may follow in this pass merges into this read instead of parsing the file again.
+    this.#indexRead = read;
+    if (ignored !== undefined && !reportedIndexProblems.has(`${path}|${ignored}`)) {
+      reportedIndexProblems.add(`${path}|${ignored}`);
+      this.#o.logger?.warn(
+        `mailbox scope index ${path} ignored: ${ignored}; it is a cache and is rebuilt from the mailboxes' state files, so no action is needed unless this repeats`,
+      );
+    }
+    for (const name of names) {
+      const entry = entries.get(name);
+      if (entry !== undefined && !this.#scopes.has(name) && !this.#broken.has(name)) {
+        this.#scopes.set(name, entry.scopeId);
+        this.#labels.set(name, entry.label);
+      }
+    }
+  }
+
+  /**
+   * Writes the scope index if scopes were learned since it was last written: the entries this
+   * instance knows for the names just listed, merged with the file's entries for those names, so
+   * a session that learned less does not drop what another wrote. A lost update only costs a
+   * later read of a state.json. A failed write is logged once and not retried until the next learn.
+   */
+  #saveIndex(): void {
+    const path = this.#o.scopeIndexPath;
+    if (!path || !this.#indexDirty) return;
+    const names = this.#rootListing?.names;
+    if (!names) return;
+    this.#indexDirty = false;
+    try {
+      const limit = this.#o.settings().mailbox.scopeIndexLimitBytes;
+      // Only entries whose scope and label hash to the directory's name are written: those this
+      // instance verified (#labels), and the file's entries for the other names after verifying
+      // them here. An unverified scope is never persisted.
+      const read = this.#indexRead ?? readScopeIndex(path, limit, new Set());
+      this.#indexRead = undefined;
+      const onDisk = read.asStored;
+      const merged = new Map<string, ScopeIndexEntry>();
+      for (const name of names) {
+        const scopeId = this.#scopes.get(name);
+        const label = this.#labels.get(name);
+        const stored = onDisk.get(name);
+        if (scopeId !== undefined && label !== undefined) merged.set(name, { scopeId, label });
+        else if (stored && mailboxDirName(stored.scopeId, stored.label) === name)
+          merged.set(name, stored);
+      }
+      const same = ([n, e]: [string, ScopeIndexEntry]) =>
+        onDisk.get(n)?.scopeId === e.scopeId && onDisk.get(n)?.label === e.label;
+      if (merged.size === onDisk.size && [...merged].every(same)) return;
+      writeScopeIndex(path, merged, limit);
+      this.#indexWriteFailed = false;
+    } catch (error) {
+      if (!this.#indexWriteFailed)
+        this.#o.logger?.warn(
+          `mailbox scope index ${path} could not be written (${String(error)}); sessions will read every mailbox's state.json at start until it can. Check the permissions of its directory`,
+        );
+      this.#indexWriteFailed = true;
+      return;
+    }
+    // The index is written; a leftover temp that cannot be removed is a separate, lesser problem.
+    try {
+      sweepScopeIndexTemporaries(path, this.retentionCutoff());
+    } catch (error) {
+      const key = `${path}|sweep|${String(error)}`;
+      if (!reportedIndexProblems.has(key)) {
+        reportedIndexProblems.add(key);
+        this.#o.logger?.warn(
+          `mailbox scope index ${path} was written, but a stale temporary file beside it could not be removed (${String(error)}); delete the .mailbox-scope-index.json.*.tmp files in its directory by hand`,
+        );
+      }
+    }
+  }
+
   /** Drops what was learned about directories that are gone. */
   #forget(names: readonly string[]): void {
-    if (this.#scopes.size + this.#broken.size === 0) return;
+    if (this.#scopes.size + this.#labels.size + this.#broken.size === 0) return;
     const present = new Set(names);
-    for (const map of [this.#scopes, this.#broken])
+    for (const map of [this.#scopes, this.#labels, this.#broken])
       for (const name of map.keys()) if (!present.has(name)) map.delete(name);
   }
 
@@ -1035,8 +1203,7 @@ export class FileMailboxStore implements MailboxStore {
     const issues: MailboxIssue[] = [];
     const issueLimit = this.#o.settings().mailbox.issueLimit;
     const found: { path: string; mtimeMs: number }[] = [];
-    const names = listNames(this.#mailboxRoot).filter((name) => MAILBOX_DIR_PATTERN.test(name));
-    this.#forget(names);
+    const names = this.#listRoot(true);
     for (const name of names) {
       const known = this.#scopes.get(name);
       // TODO(#146): a mailbox known to belong to another scope is not opened, so a state that later turns corrupt is no longer reported to this scope's scans; the all-scope retention pass still reports it.
@@ -1061,7 +1228,7 @@ export class FileMailboxStore implements MailboxStore {
         if (broken?.signature === signature) throw broken.error;
         const state = this.readState(path);
         this.#broken.delete(name);
-        if (state) this.#scopes.set(name, state.scopeId);
+        if (state) this.#remember(name, state.scopeId, state.label);
         if (state && (scopeId === undefined || state.scopeId === scopeId))
           entries.push({ mailbox: path, state });
       } catch (error) {
@@ -1073,6 +1240,7 @@ export class FileMailboxStore implements MailboxStore {
         });
       }
     }
+    this.#saveIndex();
     return { entries, issues };
   }
 

@@ -220,6 +220,7 @@ async function run(
     mailboxRoot: join(dataRoot, "mailboxes"),
     peersRoot: join(dataRoot, "peers"),
     locksDir: join(dataRoot, "locks"),
+    scopeIndexPath: join(dataRoot, "mailbox-scope-index.json"),
     kinds: KINDS,
     settings: () => settings,
     clock,
