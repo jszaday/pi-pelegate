@@ -4,10 +4,16 @@ import { createProcessSignaler, type ProcessSignalHost } from "./process-signal.
 
 const RUN = "11111111-1111-4111-8111-111111111111";
 
+/** A `/proc/<pid>/stat` line whose starttime (the 20th field after comm) is `startTicks`. */
+function statLine(pid: number, startTicks: string): string {
+  return `${pid} (pi) S ${Array.from({ length: 18 }, () => "0").join(" ")} ${startTicks} 1 2\n`;
+}
+
 function host(patch: Partial<ProcessSignalHost> = {}) {
   const killed: Array<[number, string]> = [];
   const h: ProcessSignalHost = {
     platform: "linux",
+    readStat: (pid) => statLine(pid, "777"),
     readEnviron: () => `HOME=/x\0PELEGATE_RUN_ID=${RUN}\0PATH=/bin\0`,
     kill: (pid, signal) => void killed.push([pid, signal]),
     ...patch,
@@ -45,6 +51,17 @@ test("signaler: a different run id, an unreadable environment, pid 1, pid 0 and 
       4242,
       /could not be read[\s\S]*EACCES[\s\S]*pid namespace/,
     ],
+    [
+      "unreadable stat",
+      {
+        readStat: () => {
+          throw new Error("ENOENT");
+        },
+      },
+      4242,
+      /start time could not be read[\s\S]*ENOENT/,
+    ],
+    ["malformed stat", { readStat: () => "garbage" }, 4242, /Invalid Linux process stat/],
     ["pid 1", {}, 1, /not a process that can be/],
     ["pid 0", {}, 0, /not a process that can be/],
     ["non-Linux", { platform: "darwin" }, 4242, /only verified on Linux/],
@@ -67,4 +84,27 @@ test("signaler: a failing kill (the process just exited) is reported, not thrown
   const out = createProcessSignaler(h)(4242, "SIGTERM", RUN);
   assert.equal(out.sent, false);
   assert.match((out as { reason: string }).reason, /ESRCH/);
+});
+
+test("signaler: a start time that changes around the environ read (pid reuse) is refused and never signalled", () => {
+  const ticks = ["777", "888"];
+  const { h, killed } = host({ readStat: (pid) => statLine(pid, ticks.shift()!) });
+  const out = createProcessSignaler(h)(4242, "SIGTERM", RUN);
+  assert.equal(out.sent, false);
+  assert.match((out as { reason: string }).reason, /changed start time \(777 to 888\)/);
+  assert.deepEqual(killed, []);
+});
+
+test("signaler: a stat that becomes unreadable after the environ read is refused", () => {
+  let reads = 0;
+  const { h, killed } = host({
+    readStat: (pid) => {
+      if (++reads > 1) throw new Error("ENOENT");
+      return statLine(pid, "777");
+    },
+  });
+  const out = createProcessSignaler(h)(4242, "SIGTERM", RUN);
+  assert.equal(out.sent, false);
+  assert.match((out as { reason: string }).reason, /re-read[\s\S]*ENOENT/);
+  assert.deepEqual(killed, []);
 });
