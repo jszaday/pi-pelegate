@@ -5,6 +5,8 @@ import assert from "node:assert/strict";
 import {
   existsSync,
   mkdirSync,
+  readdirSync,
+  readFileSync,
   statSync,
   mkdtempSync,
   rmSync,
@@ -12,6 +14,9 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import fsp from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
@@ -530,4 +535,167 @@ test("trim removes unreferenced snapshots older than the cutoff first, then refe
     "settled earliest goes before the older-created one",
   );
   assert.ok(await store.get(oldSettled.id));
+});
+
+// -- size index (#205) ------------------------------------------------------------------------
+
+const indexFile = () => join(dir, "evidence", ".size-index.json");
+const onDisk = (id: string) =>
+  readdirSync(join(dir, "evidence", id)).reduce(
+    (sum, name) => sum + statSync(join(dir, "evidence", id, name)).size,
+    0,
+  );
+const truth = (ids: string[]) => ids.reduce((sum, id) => sum + onDisk(id), 0);
+const roomy = Number.MAX_SAFE_INTEGER;
+
+/** Counts calls of the promise-based fs functions the sweep uses, by name and path. */
+function spyOnFs() {
+  const calls: { fn: string; path: string }[] = [];
+  const originals = new Map<string, unknown>();
+  for (const fn of ["readFile", "readdir", "lstat"] as const) {
+    const original = fsp[fn] as (...args: unknown[]) => unknown;
+    originals.set(fn, original);
+    (fsp as unknown as Record<string, unknown>)[fn] = (path: unknown, ...rest: unknown[]) => {
+      calls.push({ fn, path: String(path) });
+      return original(path, ...rest);
+    };
+  }
+  syncBuiltinESMExports();
+  return {
+    calls,
+    restore() {
+      for (const [fn, original] of originals)
+        (fsp as unknown as Record<string, unknown>)[fn] = original;
+      syncBuiltinESMExports();
+    },
+  };
+}
+
+test("trim keeps sizes in an index: the next pass reads no meta and lists no snapshot directory", async () => {
+  const store = evidence();
+  const ids = [];
+  for (let n = 0; n < 5; n++) ids.push((await store.putText(`f${n}.txt`, `content ${n}`)).id);
+  const first = await store.trim(roomy, plan());
+  assert.equal(first.bytes, truth(ids));
+  assert.equal(existsSync(indexFile()), true, "the pass wrote the index");
+  const spy = spyOnFs();
+  try {
+    const second = await store.trim(roomy, plan());
+    assert.equal(second.bytes, first.bytes);
+  } finally {
+    spy.restore();
+  }
+  const root = join(dir, "evidence");
+  const inside = spy.calls.filter((c) => c.path.startsWith(root + "/") && c.path !== indexFile());
+  assert.deepEqual(
+    inside.filter((c) => c.fn !== "lstat"),
+    [],
+    "no meta read and no snapshot listing: only one lstat per snapshot",
+  );
+  assert.equal(inside.filter((c) => c.fn === "lstat").length, ids.length);
+});
+
+test("trim after a crash: a missing, garbled or lying index never changes the result", async () => {
+  const store = evidence();
+  const ids = [];
+  for (let n = 0; n < 4; n++)
+    ids.push((await store.putText(`f${n}.txt`, `content ${n}`.repeat(n + 1))).id);
+  const expected = truth(ids);
+  await store.trim(roomy, plan());
+  const good = readFileSync(indexFile(), "utf8");
+  const versions: [string, string | undefined][] = [
+    ["missing", undefined],
+    ["empty file", ""],
+    ["not JSON", "{ half a wri"],
+    ["JSON of the wrong shape", "[1, 2, 3]"],
+    ["another version", JSON.stringify({ v: 99, entries: {} })],
+    [
+      "malformed entries",
+      JSON.stringify({
+        v: 1,
+        entries: Object.fromEntries(
+          ids.map((id, n) => [
+            id,
+            [
+              [
+                [-1, 5, 5],
+                ["x", 5, 5],
+                [1, null, 5],
+                [1, 5],
+              ][n],
+            ],
+          ]),
+        ),
+      }),
+    ],
+    [
+      "sizes that no longer match their directories",
+      JSON.stringify({
+        v: 1,
+        entries: Object.fromEntries(ids.map((id) => [id, [1, 999_999, 5]])),
+      }),
+    ],
+  ];
+  for (const [label, content] of versions) {
+    if (content === undefined) rmSync(indexFile());
+    else writeFileSync(indexFile(), content);
+    assert.equal((await store.trim(roomy, plan())).bytes, expected, label);
+    assert.equal(readFileSync(indexFile(), "utf8"), good, `${label}: rebuilt`);
+  }
+});
+
+test("a snapshot changed behind the index's back is measured again (its directory mtime moved)", async () => {
+  const store = evidence();
+  const item = await store.putText("a.txt", "a");
+  const before = (await store.trim(roomy, plan())).bytes;
+  writeFileSync(join(dir, "evidence", item.id, "extra"), "x".repeat(500));
+  const later = new Date(Date.now() + 5000);
+  utimesSync(join(dir, "evidence", item.id), later, later);
+  assert.equal((await store.trim(roomy, plan())).bytes, before + 500);
+});
+
+test("a snapshot deleted behind the index's back is dropped from the total and from the index", async () => {
+  const store = evidence();
+  const [a, b] = [await store.putText("a.txt", "aaa"), await store.putText("b.txt", "bbb")];
+  await store.trim(roomy, plan());
+  rmSync(join(dir, "evidence", a.id), { recursive: true });
+  assert.equal((await store.trim(roomy, plan())).bytes, truth([b.id]));
+  const entries = JSON.parse(readFileSync(indexFile(), "utf8")).entries;
+  assert.deepEqual(Object.keys(entries), [b.id]);
+});
+
+test("an unfinished snapshot is not cached: its meta, once written, decides its age", async () => {
+  const store = evidence();
+  const id = uuid(900);
+  const directory = join(dir, "evidence", id);
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(join(directory, "content"), "partial");
+  // Young by its mtime, so a trim that keeps newer snapshots leaves it alone.
+  const keep = plan([], [], 1000);
+  assert.deepEqual((await store.trim(0, { ...keep, keepNewerThan: 1000 })).removed, []);
+  assert.equal(
+    existsSync(indexFile()) && id in JSON.parse(readFileSync(indexFile(), "utf8")).entries,
+    false,
+  );
+  writeFileSync(
+    join(directory, "meta.json"),
+    JSON.stringify({ id, name: "a.txt", sha256: "0".repeat(64), bytes: 7, createdAt: 1 }),
+  );
+  assert.deepEqual(
+    (await store.trim(0, keep)).removed,
+    [id],
+    "created at 1, older than the cutoff",
+  );
+});
+
+test("collect sweeps the index's own stale temp file and keeps the index", async () => {
+  const store = evidence();
+  const item = await store.putText("a.txt", "a");
+  await store.trim(roomy, plan());
+  const debris = join(dir, "evidence", `.size-index.json.${randomUUID()}.tmp`);
+  writeFileSync(debris, "half");
+  utimesSync(debris, new Date(1000), new Date(1000));
+  await store.collect(Date.now(), new Set([item.id]));
+  assert.equal(existsSync(debris), false);
+  assert.equal(existsSync(indexFile()), true);
 });

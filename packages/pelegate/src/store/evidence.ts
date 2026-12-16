@@ -1,8 +1,8 @@
 // Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: evidence is a flat immutable snapshot store keyed by id (no project assignments or semantic evidence reservations), limits come from evidence.* settings, and `result:<label>#<n>` refs resolve through an injected source.
 
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
-import { lstat, readdir, readFile, realpath, rm } from "node:fs/promises";
+import { lstat, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
@@ -20,6 +20,7 @@ import type { Settings } from "../settings/schema.ts";
 import {
   makeDirectoryDurable,
   PRIVATE_DIR_MODE,
+  PRIVATE_FILE_MODE,
   readBoundedRegularFile,
   realpathAllowingMissing,
   sweepStaleTemporaryFilesAsync,
@@ -35,6 +36,39 @@ const UTF8_CONTINUATION_MASK = 0xc0; // pelegate-protocol: UTF-8 continuation-by
 const UTF8_CONTINUATION = 0x80; // pelegate-protocol: UTF-8 continuation-byte prefix 10xxxxxx
 /** Longest evidence name kept; longer names are cut (the id keeps snapshots distinct). */
 const NAME_MAX_CHARS = 100; // pelegate-protocol: display-name length, stored in meta.json
+
+/** The size index, beside the snapshot directories; its name never matches a snapshot id. */
+const INDEX_FILE = ".size-index.json"; // pelegate-protocol: evidence size cache file name under the evidence root
+const INDEX_VERSION = 1; // pelegate-protocol: format version of the evidence size cache
+const INDEX_ENTRY_FIELDS = 3; // pelegate-protocol: [directory mtimeMs, bytes, createdAt] per snapshot in the size cache
+
+/** What the index remembers about one complete snapshot. */
+interface IndexEntry {
+  mtimeMs: number;
+  bytes: number;
+  createdAt: number;
+}
+
+/** One snapshot found by `#inventory`; `cached` when its entry came from the index unchanged. */
+interface Inventoried {
+  name: string;
+  directory: string;
+  createdAt: number;
+  bytes: number;
+  cached: boolean;
+}
+
+const sameEntries = (a: ReadonlyMap<string, IndexEntry>, b: ReadonlyMap<string, IndexEntry>) =>
+  a.size === b.size &&
+  [...b].every(([name, e]) => {
+    const o = a.get(name);
+    return (
+      o !== undefined &&
+      o.mtimeMs === e.mtimeMs &&
+      o.bytes === e.bytes &&
+      o.createdAt === e.createdAt
+    );
+  });
 
 const MetaSchema = Type.Object(
   {
@@ -164,24 +198,21 @@ export class FileEvidenceStore implements EvidenceStore {
     signal?: AbortSignal,
   ): Promise<{ removed: string[] }> {
     const removed: string[] = [];
-    const names = await this.#listSnapshotNames();
-    if (names === undefined) return { removed };
-    for (const name of names) {
+    const snapshots = await this.#inventory(signal);
+    if (snapshots === undefined) return { removed };
+    // Debris of the size index's own atomic write; the snapshots' debris is swept below.
+    await sweepStaleTemporaryFilesAsync(this.#root, olderThan, signal);
+    for (const snapshot of snapshots) {
       signal?.throwIfAborted();
-      const directory = join(this.#root, name);
-      if (!(await this.#isPlainSnapshotDirectory(directory))) continue;
-      if (referenced.has(name)) {
-        await sweepStaleTemporaryFilesAsync(directory, olderThan, signal);
+      // A snapshot unchanged since the index saw it holds no new temp file: creating one would have
+      // moved the directory's mtime.
+      if (referenced.has(snapshot.name) || snapshot.createdAt >= olderThan) {
+        if (!snapshot.cached)
+          await sweepStaleTemporaryFilesAsync(snapshot.directory, olderThan, signal);
         continue;
       }
-      const age = await this.#createdAt(name, directory);
-      if (age === undefined) continue;
-      if (age >= olderThan) {
-        await sweepStaleTemporaryFilesAsync(directory, olderThan, signal);
-        continue;
-      }
-      await rm(directory, { recursive: true, force: true });
-      removed.push(name);
+      await rm(snapshot.directory, { recursive: true, force: true });
+      removed.push(snapshot.name);
     }
     return { removed };
   }
@@ -192,23 +223,11 @@ export class FileEvidenceStore implements EvidenceStore {
     signal?: AbortSignal,
   ): Promise<{ removed: string[]; bytes: number }> {
     const removed: string[] = [];
-    const names = await this.#listSnapshotNames();
-    if (names === undefined) return { removed, bytes: 0 };
+    const inventory = await this.#inventory(signal);
+    if (inventory === undefined) return { removed, bytes: 0 };
     const snapshots: { name: string; bytes: number; createdAt: number }[] = [];
     let total = 0;
-    for (const name of names) {
-      signal?.throwIfAborted();
-      const directory = join(this.#root, name);
-      if (!(await this.#isPlainSnapshotDirectory(directory))) continue;
-      const createdAt = await this.#createdAt(name, directory);
-      if (createdAt === undefined) continue;
-      let bytes: number;
-      try {
-        bytes = await directoryBytes(directory);
-      } catch (error) {
-        if (isNotFound(error)) continue;
-        throw error;
-      }
+    for (const { name, bytes, createdAt } of inventory) {
       total += bytes;
       // An unreferenced snapshot younger than `keepNewerThan` may be about to be named by a record
       // its writer has not yet saved (a child writes the snapshot, then the record), so it stays.
@@ -233,48 +252,146 @@ export class FileEvidenceStore implements EvidenceStore {
     return { removed, bytes: total };
   }
 
-  /** The snapshot-id entries of the root, or undefined when the root does not exist. */
-  async #listSnapshotNames(): Promise<string[] | undefined> {
-    try {
-      return (await readdir(this.#root)).filter((name) => ID.test(name));
-    } catch (error) {
-      if (isNotFound(error)) return undefined;
-      throw error;
-    }
-  }
-
   /**
-   * When a snapshot was created: its meta's `createdAt`, else (no readable meta: an unfinished or
-   * corrupt snapshot) the directory's mtime. Undefined when the snapshot vanished meanwhile.
+   * Every plain snapshot directory with its creation time and size, or undefined when the root does
+   * not exist. The size is the sum of the regular files directly inside the directory.
+   *
+   * A snapshot is immutable once its meta is written (content first, meta last), so the sizes live
+   * in an index file that is a cache, never a record: one entry per complete snapshot, valid while
+   * the directory's mtime equals the one recorded (adding, removing or replacing a file moves it). A
+   * pass costs one directory listing and one `lstat` per snapshot instead of reading every meta and
+   * listing every directory. An entry that is missing, stale (mtime moved), malformed or for a
+   * snapshot that is gone is recomputed from disk or dropped; an index that is absent or unreadable
+   * is rebuilt in full. A snapshot without readable meta (unfinished or corrupt) is never cached.
+   * The index is rewritten atomically only when it changed, and a failed write is only a warning:
+   * the next pass recomputes.
    */
-  async #createdAt(name: string, directory: string): Promise<number | undefined> {
+  async #inventory(signal?: AbortSignal): Promise<Inventoried[] | undefined> {
+    let names: string[];
     try {
-      const meta = await this.#readMetaAsync(name);
-      if (meta) return meta.createdAt;
-    } catch (error) {
-      if (isNotFound(error)) return undefined;
-    }
-    try {
-      return (await lstat(directory)).mtimeMs;
+      names = (await readdir(this.#root)).filter((name) => ID.test(name));
     } catch (error) {
       if (isNotFound(error)) return undefined;
       throw error;
     }
+    // The root was resolved at construction; one check per pass that it still is that real path.
+    if ((await realpath(this.#root)) !== this.#root) {
+      this.#o.logger?.warn(
+        `evidence collection skipped ${this.#root}: it now resolves elsewhere; check the evidence directory and restart the session`,
+      );
+      return undefined;
+    }
+    const index = await this.#readIndex();
+    const next = new Map<string, IndexEntry>();
+    const found: Inventoried[] = [];
+    for (const name of names) {
+      signal?.throwIfAborted();
+      const directory = join(this.#root, name);
+      let info;
+      try {
+        info = await lstat(directory);
+      } catch (error) {
+        if (isNotFound(error)) continue;
+        throw error;
+      }
+      if (!info.isDirectory()) {
+        this.#o.logger?.warn(
+          `evidence collection skipped ${directory}: it is a symbolic link or resolves outside the evidence root ${this.#root}; remove it by hand after checking where it points`,
+        );
+        continue;
+      }
+      const known = index.get(name);
+      if (known !== undefined && known.mtimeMs === info.mtimeMs) {
+        next.set(name, known);
+        found.push({
+          name,
+          directory,
+          createdAt: known.createdAt,
+          bytes: known.bytes,
+          cached: true,
+        });
+        continue;
+      }
+      let bytes: number;
+      try {
+        bytes = await directoryBytes(directory);
+      } catch (error) {
+        if (isNotFound(error)) continue;
+        throw error;
+      }
+      let meta: EvidenceItem | undefined;
+      try {
+        meta = await this.#readMetaAsync(name);
+      } catch (error) {
+        if (isNotFound(error)) continue;
+        // Unreadable or malformed meta: aged by mtime, as before, and not cached.
+      }
+      const createdAt = meta ? meta.createdAt : info.mtimeMs;
+      // `info` was taken before the contents were read, so a change in between leaves the entry
+      // looking stale and the next pass recomputes it.
+      if (meta) next.set(name, { mtimeMs: info.mtimeMs, bytes, createdAt });
+      found.push({ name, directory, createdAt, bytes, cached: false });
+    }
+    if (!sameEntries(index, next)) await this.#writeIndex(next);
+    return found;
   }
 
-  /** False, with a warning, for a symlink or anything whose real path is not directly under the root. */
-  async #isPlainSnapshotDirectory(directory: string): Promise<boolean> {
+  /** The index entries that are well formed; anything else (absent file, damage) is an empty index. */
+  async #readIndex(): Promise<Map<string, IndexEntry>> {
+    const entries = new Map<string, IndexEntry>();
+    let value: unknown;
     try {
-      if ((await lstat(directory)).isDirectory() && (await realpath(directory)) === directory)
-        return true;
+      value = JSON.parse(await readFile(join(this.#root, INDEX_FILE), "utf8"));
     } catch (error) {
-      if (isNotFound(error)) return false;
-      throw error;
+      if (!isNotFound(error))
+        this.#o.logger?.warn(
+          `the evidence size index ${join(this.#root, INDEX_FILE)} is unreadable (${(error as Error).message}); it is rebuilt from the snapshots`,
+        );
+      return entries;
     }
-    this.#o.logger?.warn(
-      `evidence collection skipped ${directory}: it is a symbolic link or resolves outside the evidence root ${this.#root}; remove it by hand after checking where it points`,
-    );
-    return false;
+    const stored = (value as { v?: unknown; entries?: unknown } | null)?.entries;
+    if (
+      (value as { v?: unknown } | null)?.v !== INDEX_VERSION ||
+      typeof stored !== "object" ||
+      stored === null
+    )
+      return entries;
+    for (const [name, entry] of Object.entries(stored)) {
+      if (!ID.test(name) || !Array.isArray(entry) || entry.length !== INDEX_ENTRY_FIELDS) continue;
+      const [mtimeMs, bytes, createdAt] = entry as unknown[];
+      if (
+        [mtimeMs, bytes, createdAt].every(
+          (n) => typeof n === "number" && Number.isFinite(n) && n >= 0,
+        )
+      )
+        entries.set(name, {
+          mtimeMs: mtimeMs as number,
+          bytes: bytes as number,
+          createdAt: createdAt as number,
+        });
+    }
+    return entries;
+  }
+
+  /** Atomic (temp file, rename); no fsync, since the index is rebuilt when it is lost. */
+  async #writeIndex(entries: ReadonlyMap<string, IndexEntry>): Promise<void> {
+    const path = join(this.#root, INDEX_FILE);
+    const temporary = join(this.#root, `${INDEX_FILE}.${randomUUID()}.tmp`);
+    const body = JSON.stringify({
+      v: INDEX_VERSION,
+      entries: Object.fromEntries(
+        [...entries].map(([name, e]) => [name, [e.mtimeMs, e.bytes, e.createdAt]]),
+      ),
+    });
+    try {
+      await writeFile(temporary, body, { mode: PRIVATE_FILE_MODE, flag: "wx" });
+      await rename(temporary, path);
+    } catch (error) {
+      await rm(temporary, { force: true }).catch(() => undefined);
+      this.#o.logger?.warn(
+        `could not write the evidence size index ${path} (${(error as Error).message}); sizes are recomputed on the next sweep, which is slower but correct. Check the evidence directory is writable`,
+      );
+    }
   }
 
   /** `#readMeta` on `node:fs/promises`, with the same results and errors. */
