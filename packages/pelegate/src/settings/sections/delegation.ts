@@ -48,7 +48,8 @@ export const delegationSection = section({
   }),
   contextRetirement: bool({
     default: true,
-    description: "Refuse to resume agents whose session context is retired.",
+    description:
+      "Refuse to resume agents whose session context is retired, and refuse delegate_agent and resume_agent in a child whose own context is retired.",
     po: true,
   }),
   childrenOutliveOwner: bool({
