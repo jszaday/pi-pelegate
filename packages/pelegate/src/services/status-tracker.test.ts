@@ -557,6 +557,53 @@ test("attention: stale agent raises one notice, repeats on schedule, and clears 
   assert.equal(w.notifier.delivered.length, 2);
 });
 
+test("attention: a notifier that rejects notices is logged once, and once when it recovers", async (t) => {
+  const { w, tracker } = setup(t);
+  const a = await launchAgent(w);
+  w.hc.setStatus(a.term!.address, { state: "working" });
+  w.notifier.failDeliveryWith = new Error("pi rejected the message");
+  await started(tracker);
+  const { staleScanMs, inactivityMs } = w.settings.health;
+  await w.clock.advanceAsync(inactivityMs + staleScanMs * 2);
+  await w.clock.advanceAsync(staleScanMs * 5);
+  const rejected = () =>
+    w.logger.at("warn").filter((l) => /owner notice was rejected/.test(l.message));
+  assert.equal(rejected().length, 1, "once, not once per scan");
+  assert.equal(w.notifier.delivered.length, 0);
+  // Negative control: a different cause is a new failure.
+  w.notifier.failDeliveryWith = new Error("pi is shutting down");
+  await w.clock.advanceAsync(staleScanMs * 2);
+  assert.equal(rejected().length, 2);
+  w.notifier.failDeliveryWith = undefined;
+  await w.clock.advanceAsync(staleScanMs * 3);
+  assert.equal(w.notifier.delivered.length, 1, "delivered once it recovers");
+  assert.equal(
+    w.logger.at("info").filter((l) => /owner notices are accepted again/.test(l.message)).length,
+    1,
+  );
+});
+
+test("status: a mailbox scan that fails is logged once, and once when it works again", async (t) => {
+  const { w, tracker } = setup(t);
+  await launchAgent(w);
+  await started(tracker);
+  const failing = t.mock.method(w.store, "scan", () => {
+    throw new Error("EACCES: permission denied, scandir");
+  });
+  const { staleScanMs } = w.settings.health;
+  await w.clock.advanceAsync(staleScanMs * 4);
+  const warns = () => w.logger.at("warn").filter((l) => /could not scan mailboxes/.test(l.message));
+  assert.equal(warns().length, 1, "once, not once per scan");
+  assert.match(warns()[0]!.message, /EACCES/);
+  assert.match(warns()[0]!.message, /retries on the next change or periodic scan/);
+  failing.mock.restore();
+  await w.clock.advanceAsync(staleScanMs * 2);
+  const again = () => w.logger.at("info").filter((l) => /scan works again/.test(l.message));
+  assert.equal(again().length, 1);
+  await w.clock.advanceAsync(staleScanMs * 2);
+  assert.equal(again().length, 1, "once");
+});
+
 test("attention: an agent with a pending await_owner question is not reported stale", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w, {

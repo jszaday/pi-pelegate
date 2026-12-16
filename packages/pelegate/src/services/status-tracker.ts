@@ -151,6 +151,10 @@ export class StatusTrackerService implements StatusTracker {
   #partial = false;
   /** Last logged read failure per `kind:label`, so a mailbox that stays unreadable warns once. */
   #unreadable = new Map<string, string>();
+  /** The cause of the mailbox scan failure being logged, so a failure that persists logs once. */
+  #scanFailure: string | undefined;
+  /** The cause of the notifier rejection being logged, likewise. */
+  #rejection: string | undefined;
   #unavailable = false;
   #stale = false;
   #coreId: string | undefined;
@@ -203,6 +207,8 @@ export class StatusTrackerService implements StatusTracker {
     this.#own = undefined;
     this.#goneRuns.clear();
     this.#unreadable.clear();
+    this.#scanFailure = undefined;
+    this.#rejection = undefined;
     this.#listed = false;
     this.#partial = false;
     this.#unavailable = false;
@@ -619,8 +625,20 @@ export class StatusTrackerService implements StatusTracker {
       scope = store.scan(identity.scopeId).entries;
     } catch (error) {
       this.#stale = true;
-      logger.warn("could not scan mailboxes", { error: describe(error) });
+      // Once when it starts failing (and again if the cause changes), not on every reload.
+      const cause = describe(error);
+      if (this.#scanFailure !== cause) {
+        this.#scanFailure = cause;
+        logger.warn(
+          `could not scan mailboxes (${cause}); the agent list keeps its last state and the scan retries on the next change or periodic scan`,
+          { error: cause },
+        );
+      }
       return true;
+    }
+    if (this.#scanFailure !== undefined) {
+      this.#scanFailure = undefined;
+      logger.info("mailbox scan works again");
     }
     const entries = scope.filter((e) => e.state.ownerSessionId === identity.sessionId);
     this.#usage = indexUsage(
@@ -1447,11 +1465,20 @@ export class StatusTrackerService implements StatusTracker {
     if (isFenced(this.#d.store, this.#d.identity)) return false;
     try {
       this.#d.notifier.deliver(notice);
+      if (this.#rejection !== undefined) {
+        this.#rejection = undefined;
+        this.#d.logger.info("owner notices are accepted again");
+      }
       return true;
     } catch (error) {
-      this.#d.logger.warn("owner notice was rejected; it is retried at the next scan", {
-        error: describe(error),
-      });
+      // Once when rejections start (and again if the cause changes), not on every scan.
+      const cause = describe(error);
+      if (this.#rejection !== cause) {
+        this.#rejection = cause;
+        this.#d.logger.warn("owner notice was rejected; it is retried at the next scan", {
+          error: cause,
+        });
+      }
       return false;
     }
   }
