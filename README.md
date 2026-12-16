@@ -89,6 +89,7 @@ Counts of file system work (calls and directory entries), not timings, so they d
 - [Install](docs/install.md), [tools](docs/tools.md), [settings](docs/settings.md), [CLI](docs/cli.md), [Claude Code plugin](docs/claude-plugin.md)
 - [Design](docs/design.md) and [prior art](docs/prior-art.md)
 - [Changelog](CHANGELOG.md) and [contributing](CONTRIBUTING.md)
+- [Code of conduct](CODE_OF_CONDUCT.md) and [community contributors](CONTRIBUTORS.md)
 
 ## Status
 
