@@ -1,0 +1,207 @@
+// Counter-first performance regression check between two checkouts of the repository.
+//   npm run bench -- --base TREE_A --head TREE_B [--out FILE] [--scenario NAME] [--no-timing]
+//   npm run bench -- --tree TREE            (single tree: print counters per unit of work)
+// Each scenario runs once per tree in a fresh child process (scenarios/NAME.ts via child.ts), so fs
+// counters and module caches never mix. Work counters are the verdict; timing (timing.ts, when
+// present) only confirms. Exit 0 when nothing regressed, 1 when a regression is flagged, 2 on a
+// usage error or any failure to run (a crash never reads as a regression).
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { compare, FLOOR, perUnit, type ScenarioRun, TOLERANCE } from "./verdict.ts";
+
+const CHILD_TIMEOUT_MS = 120_000;
+
+type Outcome = ScenarioRun | { skipped: string };
+interface TimingRow {
+  name: string;
+  baseMs: number;
+  headMs: number;
+  ratio: number;
+  flagged: boolean;
+  reps: number;
+}
+
+const here = import.meta.dirname;
+const args = process.argv.slice(2);
+const flag = (name: string): string | undefined => {
+  const i = args.indexOf(`--${name}`);
+  return i < 0 ? undefined : args[i + 1];
+};
+const fail = (message: string): never => {
+  console.error(message);
+  process.exit(2);
+};
+// Temp directories of the running children; removed when a child ends and, as a backstop, on exit.
+const tempDirs = new Set<string>();
+const removeTempDirs = (): void => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+  tempDirs.clear();
+};
+process.on("exit", removeTempDirs);
+process.on("SIGINT", () => process.exit(130));
+process.on("SIGTERM", () => process.exit(143));
+
+const treeArg = flag("tree");
+const baseArg = flag("base");
+const headArg = flag("head");
+if (treeArg === undefined && (baseArg === undefined || headArg === undefined)) {
+  fail(
+    "usage: npm run bench -- --base TREE_A --head TREE_B [--out FILE] [--scenario NAME] [--scenarios DIR] [--no-timing]\n   or: npm run bench -- --tree TREE\nEach TREE is a path to a checkout of any commit; fix the arguments and rerun.",
+  );
+}
+const trees = [treeArg, baseArg, headArg]
+  .filter((t): t is string => t !== undefined)
+  .map((t) => resolve(t));
+for (const tree of trees) {
+  if (!existsSync(join(tree, "packages/pelegate/src")))
+    fail(
+      `${tree} is not a pelegate checkout (no packages/pelegate/src); pass the repository root of a checkout.`,
+    );
+}
+
+const only = flag("scenario");
+const scenariosDir = resolve(flag("scenarios") ?? join(here, "scenarios"));
+const names = readdirSync(scenariosDir)
+  .filter((f) => f.endsWith(".ts"))
+  .map((f) => f.slice(0, -3))
+  .filter((n) => only === undefined || n === only)
+  .sort();
+if (names.length === 0)
+  fail(`no scenario matches ${only ?? "(any)"}; list ${scenariosDir} for the names.`);
+
+function runChild(scenario: string, tree: string): Outcome {
+  const tmp = mkdtempSync(join(tmpdir(), "pelegate-bench-"));
+  tempDirs.add(tmp);
+  const out = spawnSync(
+    process.execPath,
+    [
+      join(here, "child.ts"),
+      "--scenario",
+      scenario,
+      "--tree",
+      tree,
+      "--scenarios",
+      scenariosDir,
+      "--tmp",
+      tmp,
+    ],
+    {
+      encoding: "utf8",
+      timeout: CHILD_TIMEOUT_MS,
+      maxBuffer: 64 * 1024 * 1024,
+    },
+  );
+  rmSync(tmp, { recursive: true, force: true });
+  tempDirs.delete(tmp);
+  const line = out.stdout.split("\n").find((l) => l.startsWith("BENCH_RESULT "));
+  if (line === undefined) {
+    return fail(
+      `scenario ${scenario} produced no result on ${tree} (exit ${String(out.status)}, signal ${String(out.signal)}${out.error === undefined ? "" : `, ${out.error.message}`}):\n${out.stderr.slice(-2000)}\nRun node scripts/bench/child.ts --scenario ${scenario} --tree ${tree} to see the failure; a timeout means the scenario hung.`,
+    );
+  }
+  const parsed = JSON.parse(line.slice("BENCH_RESULT ".length));
+  if (!parsed.ok) return fail(`scenario ${scenario} threw on ${tree}:\n${parsed.error}`);
+  return parsed.result as Outcome;
+}
+
+const fmt = (n: number): string => (Number.isInteger(n) ? String(n) : n.toFixed(2));
+
+async function main(): Promise<void> {
+  const started = Date.now();
+  const results: Record<string, unknown>[] = [];
+  let flagged = false;
+  const note = (text: string): void => console.log(text);
+  note(
+    `node ${process.version}; counters are per unit of work; regression = head above base by more than max(${TOLERANCE * 100}% of base, ${FLOOR})\n`,
+  );
+
+  for (const name of names) {
+    const unit = (await import(pathToFileURL(join(scenariosDir, `${name}.ts`)).href)).default
+      .unit as string;
+    if (treeArg !== undefined) {
+      const r = runChild(name, trees[0]!);
+      note(`== ${name} (per ${unit})`);
+      if ("skipped" in r) note(`  n/a: ${r.skipped}`);
+      else
+        for (const [k, v] of Object.entries(perUnit(r)).sort()) note(`  ${k.padEnd(14)} ${fmt(v)}`);
+      results.push({ scenario: name, unit, tree: treeArg, outcome: r });
+      continue;
+    }
+    const base = runChild(name, trees[0]!);
+    const head = runChild(name, trees[1]!);
+    note(`== ${name} (per ${unit})`);
+    if ("skipped" in base || "skipped" in head) {
+      const why =
+        "skipped" in base
+          ? `base: ${base.skipped}`
+          : `head: ${(head as { skipped: string }).skipped}`;
+      note(`  n/a: ${why}`);
+      results.push({ scenario: name, unit, rows: [], skipped: why });
+      continue;
+    }
+    const rows = compare(base, head);
+    note(
+      `  ${"counter".padEnd(14)} ${"base".padStart(9)} ${"head".padStart(9)} ${"ratio".padStart(7)}  verdict`,
+    );
+    for (const r of rows) {
+      if (r.base === 0 && r.head === 0) continue;
+      const ratio = r.ratio === null ? (r.head === 0 ? "-" : "inf") : r.ratio.toFixed(2);
+      note(
+        `  ${r.counter.padEnd(14)} ${fmt(r.base).padStart(9)} ${fmt(r.head).padStart(9)} ${ratio.padStart(7)}  ${r.verdict}`,
+      );
+    }
+    const bad = rows.filter((r) => r.verdict === "REGRESSION");
+    if (bad.length > 0) flagged = true;
+    results.push({ scenario: name, unit, rows, flagged: bad.map((r) => r.counter) });
+  }
+
+  let timing: TimingRow[] | undefined;
+  const timingFile = join(here, "timing.ts");
+  if (treeArg === undefined && !args.includes("--no-timing") && existsSync(timingFile)) {
+    const mod = await import(pathToFileURL(timingFile).href);
+    timing = (await mod.default({ baseTree: trees[0]!, headTree: trees[1]! })) as TimingRow[];
+    note("\n== timing (confirmatory; base and head interleaved in this process tree)");
+    for (const t of timing) {
+      note(
+        `  ${t.name.padEnd(24)} base ${fmt(t.baseMs)} ms  head ${fmt(t.headMs)} ms  ratio ${t.ratio.toFixed(2)}  reps ${t.reps}  ${t.flagged ? "REGRESSION" : "ok"}`,
+      );
+      if (t.flagged) flagged = true;
+    }
+  }
+
+  const wallMs = Date.now() - started;
+  note(
+    `\n${flagged ? "REGRESSION flagged" : "no regression flagged"} (wall ${(wallMs / 1000).toFixed(1)} s)`,
+  );
+  const outFile = flag("out");
+  if (outFile !== undefined) {
+    writeFileSync(
+      outFile,
+      JSON.stringify(
+        {
+          node: process.version,
+          base: baseArg,
+          head: headArg,
+          tolerance: TOLERANCE,
+          floor: FLOOR,
+          wallMs,
+          flagged,
+          scenarios: results,
+          timing,
+        },
+        null,
+        2,
+      ),
+    );
+  }
+  process.exit(flagged ? 1 : 0);
+}
+
+await main().catch((error: unknown) => {
+  fail(
+    `bench failed before it could give a verdict: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}\nThis is a failure to run, not a regression; fix the cause and rerun.`,
+  );
+});

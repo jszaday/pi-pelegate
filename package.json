@@ -27,6 +27,7 @@
     "hc:schema": "node scripts/refresh-hc-schema.ts",
     "pack:smoke": "node scripts/pack-smoke.ts",
     "check": "node scripts/check.mjs",
+    "bench": "node scripts/bench/run.ts",
     "smoke": "npm run smoke -w @jszaday/pi-pelegate",
     "smoke:pi-bg": "npm run smoke:pi-bg -w @jszaday/pi-pelegate",
     "version:sync": "node scripts/version-sync.ts",
