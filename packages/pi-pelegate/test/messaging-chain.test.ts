@@ -63,9 +63,9 @@ function chain(t: { after(fn: () => unknown): void }) {
 test("FM-32: a child's result wakes an idle owner through the whole chain", async (t) => {
   const { w, sent, watcher, emit } = chain(t);
   emit("session_start");
-  const agent = addAgent(w, "worker");
+  const agent = await addAgent(w, "worker");
   await watcher.start();
-  writeResult(w, agent, { text: "finished" });
+  await writeResult(w, agent, { text: "finished" });
   w.clock.advance(w.settings.mailbox.watchFallbackPollMs);
   assert.equal(sent.length, 0, "held for the coalescing window");
   w.clock.advance(w.settings.mailbox.noticeCoalesceMs);
@@ -78,10 +78,10 @@ test("FM-32: a child's result wakes an idle owner through the whole chain", asyn
 test("FM-09: several children settling together cost one injected message that still wakes", async (t) => {
   const { w, sent, watcher, emit } = chain(t);
   emit("session_start");
-  const agents = ["a", "b", "c"].map((label) => addAgent(w, label));
+  const agents = await Promise.all(["a", "b", "c"].map((label) => addAgent(w, label)));
   await watcher.start();
-  for (const agent of agents) writeResult(w, agent, { text: `${agent.label} is done` });
-  writeOwnerMessage(w, agents[0]!, { text: "fyi" });
+  for (const agent of agents) await writeResult(w, agent, { text: `${agent.label} is done` });
+  await writeOwnerMessage(w, agents[0]!, { text: "fyi" });
   w.clock.advance(w.settings.mailbox.watchFallbackPollMs);
   w.clock.advance(w.settings.mailbox.noticeCoalesceMs);
   assert.equal(sent.length, 1);
@@ -94,9 +94,9 @@ test("a streaming owner gets deliverAs, and an open dialog holds the notice (F3,
   setIdle(false);
   emit("agent_start");
   emit("ui_prompt_start");
-  const agent = addAgent(w, "worker");
+  const agent = await addAgent(w, "worker");
   await watcher.start();
-  writeResult(w, agent);
+  await writeResult(w, agent);
   w.clock.advance(w.settings.mailbox.watchFallbackPollMs);
   w.clock.advance(w.settings.mailbox.noticeCoalesceMs);
   assert.equal(sent.length, 0, "not injected into a pending question");

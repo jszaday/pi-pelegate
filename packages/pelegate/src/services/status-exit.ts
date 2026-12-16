@@ -200,7 +200,7 @@ export async function settleDeadAgent(
       error: { code: "execution_error", message: `${describeExit(facts)}.` },
       completedAt: now,
     };
-    deps.store.append(mailbox, "result", record);
+    await deps.store.append(mailbox, "result", record);
     syntheticRecordId = record.id;
   }
   if (state.lifecycle === "exited") {

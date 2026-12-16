@@ -249,7 +249,7 @@ export class MessagingServiceImpl implements MessagingService {
       kind === "reply" ? { ...base, kind, askId: askId! } : { ...base, kind }
     ) as Written["record"];
     try {
-      store.append(entry.mailbox, kind, record as never);
+      await store.append(entry.mailbox, kind, record as never);
     } catch (error) {
       return writeFailure(kind, state.label, error);
     }

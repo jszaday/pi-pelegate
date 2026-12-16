@@ -977,7 +977,7 @@ export class Delegation implements DelegationService {
       signal.throwIfAborted();
       store.writeState(mailbox, state);
       signal.throwIfAborted();
-      store.append(mailbox, "request", record);
+      await store.append(mailbox, "request", record);
       signal.throwIfAborted();
       return ok(reserved);
     } catch (error) {

@@ -35,8 +35,8 @@ test("identical payloads with different ids are both delivered; a repeated id is
     piSessionId: delegated.sessionId,
     text: "retried write",
   };
-  world.w.store.append(child.mailbox, "ownerMessage", record);
-  world.w.store.append(child.mailbox, "ownerMessage", record);
+  await world.w.store.append(child.mailbox, "ownerMessage", record);
+  await world.w.store.append(child.mailbox, "ownerMessage", record);
   await world.flush(8);
   assert.equal(
     world.seenOf("ownerMessage").filter((n) => n.content.includes("retried write")).length,
@@ -66,13 +66,13 @@ test("records are delivered in sequence order whatever their timestamps say", as
     piSessionId: delegated.sessionId,
   };
   const now = world.w.clock.now();
-  world.w.store.append(child.mailbox, "ownerMessage", {
+  await world.w.store.append(child.mailbox, "ownerMessage", {
     ...base,
     id: world.w.ids.uuid(),
     createdAt: now + 5000,
     text: "first written",
   });
-  world.w.store.append(child.mailbox, "ownerMessage", {
+  await world.w.store.append(child.mailbox, "ownerMessage", {
     ...base,
     id: world.w.ids.uuid(),
     createdAt: now - 5000,

@@ -8,6 +8,7 @@ import { KINDS } from "@jszaday/pelegate/kinds/registry";
 import { serviceWorld } from "@jszaday/pelegate/testing/service-harness";
 import { addAgent, writeResult } from "@jszaday/pelegate/testing/messaging-world";
 import { PiNotifier, type PiNotifierHost } from "./pi-notifier.ts";
+import { settle } from "@jszaday/pelegate/testing/status-world";
 
 type Handler = (event: unknown, ctx: ExtensionContext) => void;
 
@@ -92,8 +93,8 @@ function rig(t: { after(fn: () => unknown): void }) {
 
 test("FM-01: a result queued in pi's steering queue is not marked processed until pi consumed it", async (t) => {
   const { w, pi, make } = rig(t);
-  const agent = addAgent(w, "worker");
-  const stored = writeResult(w, agent, { text: "the findings" });
+  const agent = await addAgent(w, "worker");
+  const stored = await writeResult(w, agent, { text: "the findings" });
   const { watcher } = make();
   await watcher.start();
   assert.equal(
@@ -117,13 +118,14 @@ test("FM-01: a result queued in pi's steering queue is not marked processed unti
 
 test("FM-01: a queued result is marked processed once the running turn takes it, and is not sent twice", async (t) => {
   const { w, pi, make } = rig(t);
-  const agent = addAgent(w, "worker");
-  const stored = writeResult(w, agent, { text: "the findings" });
+  const agent = await addAgent(w, "worker");
+  const stored = await writeResult(w, agent, { text: "the findings" });
   const { watcher } = make();
   await watcher.start();
   t.after(() => watcher.stop());
   assert.equal(w.store.isProcessed(agent.mailbox, "owner", stored.record.id), false);
   pi.turnBoundary();
+  await settle();
   assert.equal(
     w.store.isProcessed(agent.mailbox, "owner", stored.record.id),
     true,
@@ -136,8 +138,8 @@ test("FM-01: a queued result is marked processed once the running turn takes it,
 
 test("FM-01: a queued result dropped by Escape is sent again in the same session once the run settles", async (t) => {
   const { w, pi, make } = rig(t);
-  const agent = addAgent(w, "worker");
-  const stored = writeResult(w, agent, { text: "the findings" });
+  const agent = await addAgent(w, "worker");
+  const stored = await writeResult(w, agent, { text: "the findings" });
   const { watcher } = make();
   await watcher.start();
   t.after(() => watcher.stop());
@@ -154,8 +156,8 @@ test("#157: an idle send whose run fails to start is not marked processed and is
   const { w, pi, make } = rig(t);
   pi.streaming = false;
   pi.failStart = true;
-  const agent = addAgent(w, "worker");
-  const stored = writeResult(w, agent, { text: "the findings" });
+  const agent = await addAgent(w, "worker");
+  const stored = await writeResult(w, agent, { text: "the findings" });
   const { watcher } = make();
   await watcher.start();
   t.after(() => watcher.stop());
@@ -180,10 +182,11 @@ test("#157: an idle send whose run fails to start is not marked processed and is
 test("FM-24: a notice held behind a dialog when /reload disposes the notifier is redelivered once", async (t) => {
   const { w, pi, make } = rig(t);
   pi.streaming = false;
-  const agent = addAgent(w, "worker");
-  const stored = writeResult(w, agent, { text: "held" });
+  const agent = await addAgent(w, "worker");
+  const stored = await writeResult(w, agent, { text: "held" });
   const first = make();
   pi.emit("ui_prompt_start", ctxFor(pi));
+  await settle();
   await first.watcher.start();
   assert.equal(pi.consumed.length, 0, "held behind the dialog");
   await first.watcher.stop();
@@ -204,12 +207,12 @@ test("FM-24: a notice held behind a dialog when /reload disposes the notifier is
 test("FM-24: a result written between watcher stop and the next start is delivered exactly once", async (t) => {
   const { w, pi, make } = rig(t);
   pi.streaming = false;
-  const agent = addAgent(w, "worker");
+  const agent = await addAgent(w, "worker");
   const first = make();
   await first.watcher.start();
   await first.watcher.stop();
   first.notifier.dispose();
-  writeResult(w, agent, { text: "written during reload" });
+  await writeResult(w, agent, { text: "written during reload" });
   const second = make();
   await second.watcher.start();
   t.after(() => second.watcher.stop());

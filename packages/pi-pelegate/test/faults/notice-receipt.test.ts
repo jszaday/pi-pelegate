@@ -11,6 +11,7 @@ import { CoalescingNotifier } from "@jszaday/pelegate/services/owner-notices";
 import { OwnerWatcher } from "@jszaday/pelegate/services/owner-watcher";
 import { addAgent, pollWatchers, writeResult } from "@jszaday/pelegate/testing/messaging-world";
 import { serviceWorld, type ServiceWorld } from "@jszaday/pelegate/testing/service-harness";
+import { settle, settleUntil } from "@jszaday/pelegate/testing/status-world";
 
 type After = { after(fn: () => unknown): void };
 type Handler = (event: unknown, ctx: ExtensionContext) => void;
@@ -77,6 +78,7 @@ async function ownerProcess(
   const detach = piNotifier.attach();
   t.after(detach);
   pi.emit("session_start");
+  await settle();
   const coalescer = new CoalescingNotifier({
     inner: piNotifier,
     clock: w.clock,
@@ -90,6 +92,7 @@ async function ownerProcess(
     notifier: coalescer,
   });
   await watcher.start();
+  await settle();
   t.after(() => watcher.stop());
   return { pi, piNotifier, coalescer, watcher };
 }
@@ -102,16 +105,18 @@ const world = (t: After): ServiceWorld => {
 
 test("pi exits while a notice is held for a dialog: the record stays unprocessed and a fresh watcher redelivers it", async (t) => {
   const w = world(t);
-  const agent = addAgent(w, "worker");
-  const stored = writeResult(w, agent, { text: "held behind a dialog" });
+  const agent = await addAgent(w, "worker");
+  const stored = await writeResult(w, agent, { text: "held behind a dialog" });
   const dying = await ownerProcess(t, w, false);
   dying.pi.emit("ui_prompt_start");
+  await settle();
   // The dialog opened after the watcher's first pass, so deliver again through a new record.
-  const second = writeResult(w, agent, {
+  const second = await writeResult(w, agent, {
     text: "arrives during the dialog",
     requestId: w.ids.uuid(),
   });
   pollWatchers(w);
+  await settle();
   assert.equal(dying.pi.sent.length, 1, "the first notice reached pi before the dialog opened");
   assert.equal(w.store.isProcessed(agent.mailbox, "owner", stored.record.id), true);
   assert.equal(
@@ -132,23 +137,26 @@ test("pi exits while a notice is held for a dialog: the record stays unprocessed
 
 test("a dialog that closes marks the held record once pi has it", async (t) => {
   const w = world(t);
-  const agent = addAgent(w, "worker");
+  const agent = await addAgent(w, "worker");
   const proc = await ownerProcess(t, w, false);
   proc.pi.emit("ui_prompt_start");
-  const stored = writeResult(w, agent, { text: "during the dialog" });
+  await settle();
+  const stored = await writeResult(w, agent, { text: "during the dialog" });
   pollWatchers(w);
+  await settle();
   assert.equal(proc.pi.sent.length, 0);
   assert.equal(w.store.isProcessed(agent.mailbox, "owner", stored.record.id), false);
   proc.pi.emit("ui_prompt_end");
+  await settle();
   assert.equal(proc.pi.sent.length, 1);
   assert.equal(w.store.isProcessed(agent.mailbox, "owner", stored.record.id), true);
 });
 
 test("a crash inside the coalescing window leaves the records unprocessed and a fresh watcher redelivers them", async (t) => {
   const w = world(t);
-  const agent = addAgent(w, "worker");
-  const one = writeResult(w, agent, { text: "first", requestId: w.ids.uuid() });
-  const two = writeResult(w, agent, { text: "second", requestId: w.ids.uuid() });
+  const agent = await addAgent(w, "worker");
+  const one = await writeResult(w, agent, { text: "first", requestId: w.ids.uuid() });
+  const two = await writeResult(w, agent, { text: "second", requestId: w.ids.uuid() });
   const dying = await ownerProcess(t, w, true);
   assert.equal(dying.pi.sent.length, 0, "buffered in the window");
   assert.equal(dying.coalescer.pending(), 2);
@@ -159,6 +167,9 @@ test("a crash inside the coalescing window leaves the records unprocessed and a 
 
   const fresh = await ownerProcess(t, w, true);
   w.clock.advance(w.settings.mailbox.noticeCoalesceMs);
+  // The crashed process's coalescer fires on the same clock and marks too, so the two writers
+  // can queue behind each other for the mailbox lock.
+  await settleUntil(() => w.store.isProcessed(agent.mailbox, "owner", two.record.id));
   assert.equal(fresh.pi.sent.length, 1, "one merged message with both records");
   assert.match(fresh.pi.sent[0]!, /first/);
   assert.match(fresh.pi.sent[0]!, /second/);
@@ -168,8 +179,8 @@ test("a crash inside the coalescing window leaves the records unprocessed and a 
 
 test("disposing the pi notifier inside the window leaves the records unprocessed", async (t) => {
   const w = world(t);
-  const agent = addAgent(w, "worker");
-  const stored = writeResult(w, agent, { text: "buffered" });
+  const agent = await addAgent(w, "worker");
+  const stored = await writeResult(w, agent, { text: "buffered" });
   const proc = await ownerProcess(t, w, true);
   proc.piNotifier.dispose(); // out of the documented order: the coalescer's flush now throws
   await proc.coalescer.stop();
@@ -179,21 +190,23 @@ test("disposing the pi notifier inside the window leaves the records unprocessed
 
 test("the happy path marks after the window closes and pi accepted the merged message", async (t) => {
   const w = world(t);
-  const agent = addAgent(w, "worker");
-  const stored = writeResult(w, agent, { text: "normal" });
+  const agent = await addAgent(w, "worker");
+  const stored = await writeResult(w, agent, { text: "normal" });
   const proc = await ownerProcess(t, w, true);
   assert.equal(w.store.isProcessed(agent.mailbox, "owner", stored.record.id), false);
   w.clock.advance(w.settings.mailbox.noticeCoalesceMs);
+  await settle();
   assert.equal(proc.pi.sent.length, 1);
   assert.equal(w.store.isProcessed(agent.mailbox, "owner", stored.record.id), true);
   pollWatchers(w);
+  await settle();
   assert.equal(proc.pi.sent.length, 1, "delivered once");
 });
 
 test("a clean shutdown (watcher stop, coalescer stop, then dispose) still marks the buffered records", async (t) => {
   const w = world(t);
-  const agent = addAgent(w, "worker");
-  const stored = writeResult(w, agent, { text: "buffered at shutdown" });
+  const agent = await addAgent(w, "worker");
+  const stored = await writeResult(w, agent, { text: "buffered at shutdown" });
   const proc = await ownerProcess(t, w, true);
   await proc.watcher.stop();
   await proc.coalescer.stop();
@@ -204,12 +217,12 @@ test("a clean shutdown (watcher stop, coalescer stop, then dispose) still marks 
 
 test("pi accepts a notice and rejects it later: the record is delivered again and the later ones are marked after it", async (t) => {
   const w = world(t);
-  const agent = addAgent(w, "worker");
-  const first = writeResult(w, agent, {
+  const agent = await addAgent(w, "worker");
+  const first = await writeResult(w, agent, {
     text: "rejected late",
     requestId: w.ids.uuid(),
   });
-  const second = writeResult(w, agent, {
+  const second = await writeResult(w, agent, {
     text: "accepted",
     requestId: w.ids.uuid(),
   });
@@ -223,34 +236,40 @@ test("pi accepts a notice and rejects it later: the record is delivered again an
     "received, but waits behind the rejected record (sequence order)",
   );
   w.clock.advance(w.settings.mailbox.deliveryRetryMs);
+  await settle();
   assert.equal(proc.pi.sent.length, 3, "only the rejected record is redelivered");
   assert.match(proc.pi.sent[2]!, /rejected late/);
   assert.equal(w.store.isProcessed(agent.mailbox, "owner", first.record.id), true);
   assert.equal(w.store.isProcessed(agent.mailbox, "owner", second.record.id), true);
   w.clock.advance(w.settings.mailbox.deliveryRetryMs * 3);
+  await settle();
   assert.equal(proc.pi.sent.length, 3, "nothing more is delivered");
 });
 
 test("a held notice that pi rejects on release is delivered again and the later records are marked after it", async (t) => {
   const w = world(t);
-  const agent = addAgent(w, "worker");
+  const agent = await addAgent(w, "worker");
   const proc = await ownerProcess(t, w, false, (pi) => pi.reject.set(0, "sync"));
   proc.pi.emit("ui_prompt_start");
-  const first = writeResult(w, agent, {
+  await settle();
+  const first = await writeResult(w, agent, {
     text: "held, rejected on release",
     requestId: w.ids.uuid(),
   });
-  const second = writeResult(w, agent, {
+  const second = await writeResult(w, agent, {
     text: "held, accepted",
     requestId: w.ids.uuid(),
   });
   pollWatchers(w);
+  await settle();
   assert.equal(proc.pi.sent.length, 0, "both are held for the dialog");
   proc.pi.emit("ui_prompt_end");
+  await settle();
   assert.equal(proc.pi.sent.length, 1, "the second was accepted; the first was rejected");
   assert.equal(w.store.isProcessed(agent.mailbox, "owner", first.record.id), false);
   assert.equal(w.store.isProcessed(agent.mailbox, "owner", second.record.id), false);
   w.clock.advance(w.settings.mailbox.deliveryRetryMs);
+  await settle();
   assert.equal(proc.pi.sent.length, 2);
   assert.match(proc.pi.sent[1]!, /held, rejected on release/);
   assert.equal(w.store.isProcessed(agent.mailbox, "owner", first.record.id), true);

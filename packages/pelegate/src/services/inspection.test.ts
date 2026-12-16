@@ -99,7 +99,7 @@ async function attach(
   patch: Parameters<typeof launchAgent>[1] = {},
 ) {
   const a = await launchAgent(w, patch);
-  w.store.append(a.mailbox, "steer", {
+  await w.store.append(a.mailbox, "steer", {
     version: 1,
     id: w.ids.uuid(),
     runId: a.runId,
@@ -451,7 +451,7 @@ test("readEvidence: an evidence id pages with offset, limit and byteOffset", asy
 test("readEvidence: result:<label>#<n> reads the stored result text", async (t) => {
   const { w, inspection } = setup(t);
   const a = await launchAgent(w);
-  const stored = w.store.append(a.mailbox, "result", {
+  const stored = await w.store.append(a.mailbox, "result", {
     version: 1,
     id: w.ids.uuid(),
     runId: a.runId,

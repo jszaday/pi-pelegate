@@ -91,8 +91,11 @@ export interface MailboxStore {
    *
    * With `stillDead`, the store first takes the mailbox's sequence locks (the ones `append` and
    * `markProcessed` take), calls `stillDead()` under them and removes only when it returns true,
-   * so a record appended after the caller's own check cannot be lost. Returns false when
-   * `stillDead` vetoed the removal and nothing was touched; true otherwise.
+   * so a record appended after the caller's own check cannot be lost. Each lock is taken with one
+   * non-waiting attempt: a held lock, or a writer queued for it, means a writer is active, so the
+   * removal is vetoed too and the caller tries again on its next sweep. Returns false when
+   * `stillDead` or a busy lock vetoed the removal and nothing was touched; true otherwise. This
+   * stays synchronous because it never waits.
    */
   remove(mailbox: MailboxId, stillDead?: () => boolean): boolean;
 
@@ -105,13 +108,16 @@ export interface MailboxStore {
 
   /**
    * Validate `record` against its kind's schema and size limit, assign the next sequence number of
-   * its direction, and write it atomically. Throws when invalid or too large.
+   * its direction, and write it atomically. Throws when invalid or too large, or with
+   * `MailboxError` code `SEQ_LOCK_BUSY` when the sequence lock stays busy for `lock.assignmentWaitMs`.
+   * A busy lock is waited for without blocking the event loop (other timers and I/O keep running),
+   * in arrival order across processes; the write itself runs synchronously under the lock.
    */
   append<K extends KindName>(
     mailbox: MailboxId,
     kind: K,
     record: RecordKindMap[K],
-  ): StoredRecord<K>;
+  ): Promise<StoredRecord<K>>;
   /**
    * Records of the given kinds in sequence order, optionally only those after `afterSeq`.
    *
@@ -146,8 +152,11 @@ export interface MailboxStore {
    * the pass. Throws exactly as `isProcessed` does when the file is damaged.
    */
   processedIds(mailbox: MailboxId, side: RecipientSide): ReadonlySet<string>;
-  /** Record that `side` processed `id`. Durable before it returns. */
-  markProcessed(mailbox: MailboxId, side: RecipientSide, id: string): void;
+  /**
+   * Record that `side` processed `id`. Durable before the promise resolves. Waits for the
+   * sequence lock like `append`, with the same `SEQ_LOCK_BUSY` failure.
+   */
+  markProcessed(mailbox: MailboxId, side: RecipientSide, id: string): Promise<void>;
 
   /**
    * Call `onChange` after any file in the mailbox changes, using fs.watch plus a backstop poll

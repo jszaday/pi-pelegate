@@ -46,7 +46,7 @@ test("a child's result, ask and message are neutralized inside the owner's envel
   expectOk(await asker.runtime.awaitOwner({ text: HOSTILE }));
   await child.finish(HOSTILE);
   // A hostile label claim never reaches the formatter: the store refuses the record.
-  assert.throws(
+  await assert.rejects(
     () =>
       world.w.store.append(child.mailbox, "ownerMessage", {
         version: 1,

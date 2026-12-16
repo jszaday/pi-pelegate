@@ -66,8 +66,8 @@ test("a file over the inline limit is a snapshot reference under either option",
 
 test("results option: scope accepts another session's agent, session refuses it as invalid_request", async (t) => {
   const { w, run } = build(t);
-  const foreign = addAgent(w, "theirs", { state: { ownerSessionId: "other-owner" } });
-  const stored = writeResult(w, foreign, { text: "secret" });
+  const foreign = await addAgent(w, "theirs", { state: { ownerSessionId: "other-owner" } });
+  const stored = await writeResult(w, foreign, { text: "secret" });
   const ref = `result:theirs#${stored.seq}`;
   const scoped = value(await run(OWNER, [ref]));
   const attachment = scoped.attachments[0]!;
@@ -81,8 +81,8 @@ test("results option: scope accepts another session's agent, session refuses it 
 
 test("results option: this session's own result attaches under `session`; unknown refs differ by code", async (t) => {
   const { w, run } = build(t);
-  const mine = addAgent(w, "mine");
-  const stored = writeResult(w, mine, { text: "answer" });
+  const mine = await addAgent(w, "mine");
+  const stored = await writeResult(w, mine, { text: "answer" });
   const out = value(await run(REQUEST, [`result:mine#${stored.seq}`]));
   assert.equal(out.attachments[0]!.type, "result");
   assert.match(out.text, /answer/);
@@ -110,8 +110,8 @@ test("blank entries are skipped, a repeated file is attached once with a warning
   const { w, run } = build(t);
   const file = join(w.dir, "a.txt");
   writeFileSync(file, "a");
-  const mine = addAgent(w, "mine");
-  const stored = writeResult(w, mine, { text: "answer" });
+  const mine = await addAgent(w, "mine");
+  const stored = await writeResult(w, mine, { text: "answer" });
   const ref = `result:mine#${stored.seq}`;
   const out = value(await run(OWNER, ["  ", file, file, ref, ref]));
   assert.equal(out.attachments.length, 2);

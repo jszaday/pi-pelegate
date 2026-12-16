@@ -3,7 +3,6 @@
 
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,8 +11,8 @@ import { fileURLToPath } from "node:url";
 import { createNodeClock } from "../adapters/node-clock.ts";
 import { KINDS } from "../kinds/registry.ts";
 import { DEFAULTS } from "../settings/schema.ts";
-import { claimProcessLock } from "./lock.ts";
-import { FileMailboxStore } from "./mailbox.ts";
+import { claimProcessLock, lockQueuePath } from "./lock.ts";
+import { FileMailboxStore, mailboxSequenceLockPath } from "./mailbox.ts";
 import { request } from "../../test/support/store-fixtures.ts";
 
 const WORKER = fileURLToPath(
@@ -90,11 +89,11 @@ test("queued writers are served in arrival order, ahead of a releaser coming str
       mailbox,
       KINDS.find((def) => def.name === "request")!.storage.directory,
     );
-    const lockPath = join(
-      roots.locksDir,
-      `mailbox-seq-${createHash("sha256").update(requestDir).digest("hex")}`,
-    );
-    store.append(mailbox, "request", { ...request(0), id: "00000000-0000-4000-8000-000000000000" });
+    const lockPath = mailboxSequenceLockPath(roots.locksDir, requestDir);
+    await store.append(mailbox, "request", {
+      ...request(0),
+      id: "00000000-0000-4000-8000-000000000000",
+    });
     const holder = claimProcessLock(lockPath, { name: "test holder" });
     const writers: Promise<Op[]>[] = [];
     const children: ChildProcess[] = [];
@@ -117,7 +116,7 @@ test("queued writers are served in arrival order, ahead of a releaser coming str
         );
         writer.catch((error: Error) => failures.push(error));
         writers.push(writer);
-        await waitForTickets(`${lockPath}.queue`, i, failures);
+        await waitForTickets(lockQueuePath(lockPath), i, failures);
       }
     } catch (error) {
       // Stop the workers by PID so none outlives the test and writes into the removed directory.
@@ -128,14 +127,16 @@ test("queued writers are served in arrival order, ahead of a releaser coming str
       holder();
     }
     // The releaser comes straight back, as an append loop does, while the writers are queued.
-    const releaser = Array.from(
-      { length: RELEASER_APPENDS },
-      (_, i) =>
-        store.append(mailbox, "request", {
-          ...request(100 + i),
-          id: `ffffffff-0000-4000-8000-${String(i).padStart(12, "0")}`,
-        }).seq,
-    );
+    const releaser: number[] = [];
+    for (let i = 0; i < RELEASER_APPENDS; i++)
+      releaser.push(
+        (
+          await store.append(mailbox, "request", {
+            ...request(100 + i),
+            id: `ffffffff-0000-4000-8000-${String(i).padStart(12, "0")}`,
+          })
+        ).seq,
+      );
     const served = (await Promise.all(writers)).map((ops) => ops[0]!.seq);
     // Seq 1 was the setup append; the queued writers take the next numbers in arrival order.
     assertServedInOrder("queued writers", served, [2, 3, 4]);

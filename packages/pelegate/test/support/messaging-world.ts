@@ -30,7 +30,11 @@ export interface AddAgentOptions {
 }
 
 /** Claims a mailbox, writes the agent's state and (by default) its request record. */
-export function addAgent(w: ServiceWorld, label: string, options: AddAgentOptions = {}): TestAgent {
+export async function addAgent(
+  w: ServiceWorld,
+  label: string,
+  options: AddAgentOptions = {},
+): Promise<TestAgent> {
   const mailbox = w.store.locate(w.identity.scopeId, label);
   w.store.claim(mailbox)();
   const requestId = w.ids.uuid();
@@ -57,7 +61,7 @@ export function addAgent(w: ServiceWorld, label: string, options: AddAgentOption
       kind: "request",
       text: `task for ${label}`,
     };
-    w.store.append(mailbox, "request", request);
+    await w.store.append(mailbox, "request", request);
   }
   return { label, mailbox, requestId: state.activeRequestId ?? requestId, runId: state.runId };
 }
@@ -74,11 +78,11 @@ function envelope(w: ServiceWorld, agent: TestAgent) {
   };
 }
 
-export function writeResult(
+export async function writeResult(
   w: ServiceWorld,
   agent: TestAgent,
   patch: Partial<ResultRecord> = {},
-): StoredRecord<"result"> {
+): Promise<StoredRecord<"result">> {
   const record: ResultRecord = {
     ...envelope(w, agent),
     kind: "result",
@@ -89,14 +93,14 @@ export function writeResult(
     completedAt: w.clock.now(),
     ...patch,
   };
-  return w.store.append(agent.mailbox, "result", record);
+  return await w.store.append(agent.mailbox, "result", record);
 }
 
-export function writeAsk(
+export async function writeAsk(
   w: ServiceWorld,
   agent: TestAgent,
   patch: Partial<AskRecord> = {},
-): StoredRecord<"ask"> {
+): Promise<StoredRecord<"ask">> {
   const record: AskRecord = {
     ...envelope(w, agent),
     kind: "ask",
@@ -105,14 +109,14 @@ export function writeAsk(
     question: `question from ${agent.label}`,
     ...patch,
   };
-  return w.store.append(agent.mailbox, "ask", record);
+  return await w.store.append(agent.mailbox, "ask", record);
 }
 
-export function writeOwnerMessage(
+export async function writeOwnerMessage(
   w: ServiceWorld,
   agent: TestAgent,
   patch: Partial<OwnerMessageRecord> = {},
-): StoredRecord<"ownerMessage"> {
+): Promise<StoredRecord<"ownerMessage">> {
   const record: OwnerMessageRecord = {
     ...envelope(w, agent),
     kind: "ownerMessage",
@@ -121,7 +125,7 @@ export function writeOwnerMessage(
     text: `note from ${agent.label}`,
     ...patch,
   };
-  return w.store.append(agent.mailbox, "ownerMessage", record);
+  return await w.store.append(agent.mailbox, "ownerMessage", record);
 }
 
 /** Moves the fake clock past the store's polling interval, so every watcher notices a change. */

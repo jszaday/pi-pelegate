@@ -18,14 +18,14 @@ beforeEach(() => {
 });
 afterEach(() => ws.cleanup());
 
-test("a view over a few hundred processed records reads the processed file once", (t) => {
+test("a view over a few hundred processed records reads the processed file once", async (t) => {
   const mailbox = ws.store.locate("scope-session", "worker");
   const state = agentState({ activeRequestId: uuid(1000) });
   ws.store.writeState(mailbox, state);
   const RETAINED = 300;
   for (let n = 1; n <= RETAINED; n++) {
-    ws.store.append(mailbox, "request", request(n));
-    ws.store.markProcessed(mailbox, "child", request(n).id);
+    await ws.store.append(mailbox, "request", request(n));
+    await ws.store.markProcessed(mailbox, "child", request(n).id);
   }
   const counter = countReads(t, "processed-child.json");
   try {
@@ -37,13 +37,13 @@ test("a view over a few hundred processed records reads the processed file once"
   }
 });
 
-test("a record the child has not processed is still reported as unacknowledged", () => {
+test("a record the child has not processed is still reported as unacknowledged", async () => {
   const mailbox = ws.store.locate("scope-session", "worker");
   const state = agentState({ activeRequestId: uuid(1000) });
   ws.store.writeState(mailbox, state);
-  ws.store.append(mailbox, "request", request(1));
-  ws.store.append(mailbox, "request", request(2));
-  ws.store.markProcessed(mailbox, "child", request(1).id);
+  await ws.store.append(mailbox, "request", request(1));
+  await ws.store.append(mailbox, "request", request(2));
+  await ws.store.markProcessed(mailbox, "child", request(1).id);
   const view = readMailboxView(ws.store, ws.settings, mailbox, state);
   assert.equal(view.facts.unacknowledged?.id, request(2).id);
 });

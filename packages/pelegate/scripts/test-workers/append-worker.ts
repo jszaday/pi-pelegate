@@ -29,6 +29,6 @@ const seqs: number[] = [];
 for (let i = 1; i <= Number(count); i++) {
   // Ids are unique per worker: the tag is the first uuid group.
   const id = `${tag.padStart(8, "0")}-0000-4000-8000-${String(i).padStart(12, "0")}`;
-  seqs.push(store.append(mailbox, "request", { ...request(i), id }).seq);
+  seqs.push((await store.append(mailbox, "request", { ...request(i), id })).seq);
 }
 process.stdout.write(JSON.stringify(seqs));

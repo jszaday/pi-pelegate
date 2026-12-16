@@ -530,31 +530,46 @@ export function claimProcessLock(path: string, options: ProcessLockOptions = {})
  * Wait bounds for a fair claim: `lock.assignmentWaitMs`, `lock.assignmentPollMs` (a claimant behind
  * others) and `lock.queueHeadPollMs` (the oldest ticket, which takes the lock next).
  */
+/** The queue directory of waiters beside `lockPath` (one definition, for the lock and for tests). */
+export function lockQueuePath(lockPath: string): string {
+  return `${lockPath}${QUEUE_SUFFIX}`;
+}
+
 export type FairClaimWait = { waitMs: number; pollMs: number; headPollMs: number };
 
 /**
- * Claim a lock in arrival order, waiting synchronously while it is busy. A claim that finds the
+ * Claim a lock in arrival order, waiting while it is busy. The wait is a timer, so the event loop
+ * keeps running; the claim itself is synchronous, so a caller that runs its critical section in
+ * the same tick as the returned promise resolves (no await between them) holds the lock for the
+ * section alone, not for event-loop latency. A claim that finds the
  * lock busy takes a ticket in the queue directory beside the lock; while any live ticket is older
  * than its own, a claimant (a new arrival or a releaser coming straight back) queues behind it
  * instead of taking the lock, so a waiter cannot starve behind a releaser that re-grabs. Without
- * a queue the cost is one stat. The queue is files, so it holds across processes. A ticket is
- * skipped only when its recorded owner is proven dead (PID plus start time) or it is older than
- * the wait bound, which no live waiter outlasts; one that cannot be verified still counts.
- * Throws ProcessLockOccupiedError once `wait.waitMs` has passed.
+ * a queue the cost is one stat and no timer. The queue is files, so it holds across processes. A
+ * ticket is skipped only when its recorded owner is proven dead (PID plus start time) or it is
+ * older than the wait bound, which no live waiter outlasts; one that cannot be verified still
+ * counts. A waiter whose own ticket vanished (expired by a claimant whose wall clock stepped
+ * forward, or removed by hand) takes a new ticket and queues again from the back rather than
+ * waiting without a place. Waiters poll without jitter: the ticket order already decides who
+ * claims next, so there is no stampede for jitter to spread.
+ * Rejects with ProcessLockOccupiedError once `wait.waitMs` has passed.
  * Precedent: ticket (bakery) ordering; proper-lockfile retries without ordering, which is the
  * starvation this removes.
  */
-export function claimProcessLockFair(
+export async function claimProcessLockFair(
   path: string,
   options: ProcessLockOptions,
   wait: FairClaimWait,
-): () => void {
-  const queue = `${path}${QUEUE_SUFFIX}`;
+): Promise<() => void> {
+  const queue = lockQueuePath(path);
   const deadline = performance.now() + wait.waitMs;
   let ticket: string | undefined;
   try {
     for (;;) {
-      const head = queueHead(queue, ticket, wait.waitMs);
+      const view = queueView(queue, ticket, wait.waitMs);
+      // Own ticket set but missing from the listing: it was removed under us. Re-join below.
+      if (ticket !== undefined && !view.ownListed) ticket = undefined;
+      const head = view.head;
       if (head === undefined || head === ticket) {
         try {
           return claimProcessLock(path, options);
@@ -568,7 +583,7 @@ export function claimProcessLockFair(
           options.occupiedMessage ?? `${options.name ?? "process lock"} is in progress`,
         );
       ticket ??= joinQueue(queue);
-      sleepSync(Math.min(head === ticket ? wait.headPollMs : wait.pollMs, remaining));
+      await delay(Math.min(head === ticket ? wait.headPollMs : wait.pollMs, remaining));
     }
   } finally {
     if (ticket) {
@@ -580,10 +595,23 @@ export function claimProcessLockFair(
   }
 }
 
-const pause = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
-
-function sleepSync(ms: number): void {
-  Atomics.wait(pause, 0, 0, ms);
+/**
+ * One non-waiting claim in the same order: undefined when the lock is busy or a live ticket is
+ * queued for it (a writer is waiting, so it is not this caller's turn), the release otherwise.
+ * Never takes a ticket and never sleeps. `waitMs` is the wait bound that expires stale tickets.
+ */
+export function tryClaimProcessLockFair(
+  path: string,
+  options: ProcessLockOptions,
+  waitMs: number,
+): (() => void) | undefined {
+  if (queueView(lockQueuePath(path), undefined, waitMs).head !== undefined) return undefined;
+  try {
+    return claimProcessLock(path, options);
+  } catch (error) {
+    if (error instanceof ProcessLockOccupiedError) return undefined;
+    throw error;
+  }
 }
 
 function currentOwner(claim: ProcessLockClaim): LockOwner {
@@ -615,37 +643,47 @@ function leaveQueue(queue: string, ticket: string): void {
   } catch {}
 }
 
+/** The queue as one claimant sees it: the oldest ticket that counts, and whether its own is listed. */
+type QueueView = { head: string | undefined; ownListed: boolean };
+const EMPTY_QUEUE: QueueView = { head: undefined, ownListed: false };
+
 /**
  * The oldest ticket that still counts, or undefined if none. Tickets passed on the way are
  * unlinked: one whose owner is proven dead, and one older than the wait bound (no live waiter
  * outlasts it, and a waiter that did would only fail its own unlink). An empty queue directory is
  * removed, best effort, so an idle lock leaves nothing behind and the uncontended path is one stat.
+ * `ownListed` is false when `own` is not in the listing.
  */
-function queueHead(queue: string, own: string | undefined, waitMs: number): string | undefined {
-  if (!fs.statSync(queue, { throwIfNoEntry: false })) return undefined;
+function queueView(queue: string, own: string | undefined, waitMs: number): QueueView {
+  if (!fs.statSync(queue, { throwIfNoEntry: false })) return EMPTY_QUEUE;
   let names: string[];
   try {
     names = fs.readdirSync(queue).sort();
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return EMPTY_QUEUE;
     throw error;
   }
   const now = Date.now();
+  let head: string | undefined;
   for (const name of names) {
     const match = TICKET_NAME.exec(name);
     if (!match) continue;
-    if (name === own) return name;
+    if (name === own) return { head: head ?? name, ownListed: true };
+    if (head !== undefined) continue; // keep scanning only to find our own ticket
     const [, time, pid, uuid] = match;
     if (now - Number(time) > waitMs || ticketOwnerDead(queue, name, `${pid}-${uuid}`)) {
       leaveQueue(queue, name);
       continue;
     }
-    return name;
+    head = name;
+    if (own === undefined) break;
   }
-  try {
-    fs.rmdirSync(queue);
-  } catch {}
-  return undefined;
+  if (head === undefined) {
+    try {
+      fs.rmdirSync(queue);
+    } catch {}
+  }
+  return { head, ownListed: false };
 }
 
 /** True only on proof: a readable record whose PID and start time no process matches. */

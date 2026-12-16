@@ -40,7 +40,7 @@ async function settledAgent(
   if (patch.open) delete settled.activeRequestId;
   world.w.store.writeState(mailbox, settled);
   const resultId = world.w.ids.uuid();
-  world.w.store.append(mailbox, "result", {
+  await world.w.store.append(mailbox, "result", {
     version: 1,
     kind: "result",
     id: resultId,
@@ -57,7 +57,7 @@ async function settledAgent(
   });
   if (patch.open) {
     // Finished and consumed, but inside closeOnResultDelayMs: the terminal is still open.
-    world.w.store.markProcessed(mailbox, "owner", resultId);
+    await world.w.store.markProcessed(mailbox, "owner", resultId);
   } else world.w.hc.exit(out.terminalId);
   return { out, mailbox, info };
 }
@@ -314,10 +314,10 @@ test("a failed resume also deletes a result written for its rolled-back request"
   });
   const first = await settledAgent(world, "worker");
   world.child = "silent";
-  world.onRun = () => {
+  world.onRun = async () => {
     // What the status tracker writes when the rollback's kill reports `finished`.
     const request = world.w.store.list(first.mailbox, ["request"]).at(-1)!.record;
-    world.w.store.append(first.mailbox, "result", {
+    await world.w.store.append(first.mailbox, "result", {
       version: 1,
       kind: "result",
       id: world.w.ids.uuid(),

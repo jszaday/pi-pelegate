@@ -57,7 +57,8 @@ try {
     report("won", undefined, true);
   } else {
     const s = store(job.dir!);
-    for (let i = 0; i < job.count!; i++) s.append(job.mailbox!, "request", request(job.from! + i));
+    for (let i = 0; i < job.count!; i++)
+      await s.append(job.mailbox!, "request", request(job.from! + i));
     report("appended");
   }
 } catch (error) {

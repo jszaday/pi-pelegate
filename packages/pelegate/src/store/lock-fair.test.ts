@@ -9,12 +9,19 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { after, test } from "node:test";
-import { claimProcessLock, claimProcessLockFair, ProcessLockOccupiedError } from "./lock.ts";
+import {
+  claimProcessLock,
+  claimProcessLockFair,
+  ProcessLockOccupiedError,
+  tryClaimProcessLockFair,
+} from "./lock.ts";
 
 const roots: string[] = [];
 after(() => {
@@ -77,10 +84,24 @@ function ticketsLeft(path: string): string[] {
   return existsSync(`${path}.queue`) ? readdirSync(`${path}.queue`) : [];
 }
 
-function timed(fn: () => void): number {
+async function timed(fn: () => Promise<void>): Promise<number> {
   const start = performance.now();
-  fn();
+  await fn();
   return performance.now() - start;
+}
+
+/** Claim and release at once. */
+async function claimAndRelease(path: string): Promise<void> {
+  (await claimProcessLockFair(path, OPTIONS, WAIT))();
+}
+
+/** Polls until `predicate` holds, with a bound; a bounded poll, not a sleep the test depends on. */
+async function until(predicate: () => boolean, what: string, boundMs = 2000): Promise<void> {
+  const deadline = performance.now() + boundMs;
+  while (!predicate()) {
+    if (performance.now() > deadline) assert.fail(`timed out waiting for ${what}`);
+    await delay(1);
+  }
 }
 
 function deadPid(): number {
@@ -89,18 +110,18 @@ function deadPid(): number {
   return child.pid;
 }
 
-test("an uncontended claim takes the lock at once and leaves no ticket", () => {
+test("an uncontended claim takes the lock at once and leaves no ticket", async () => {
   const path = lockPath();
-  const release = claimProcessLockFair(path, OPTIONS, WAIT);
+  const release = await claimProcessLockFair(path, OPTIONS, WAIT);
   assert.throws(() => claimProcessLock(path, OPTIONS), ProcessLockOccupiedError);
   release();
   assert.ok(!existsSync(`${path}.queue`), "no ticket or queue was created");
 });
 
-test("a free lock is not taken past a live earlier ticket until that ticket expires", () => {
+test("a free lock is not taken past a live earlier ticket until that ticket expires", async () => {
   const path = lockPath();
   plantTicket(path, process.pid, { ageMs: 1 });
-  const elapsed = timed(() => claimProcessLockFair(path, OPTIONS, WAIT)());
+  const elapsed = await timed(() => claimAndRelease(path));
   assert.ok(
     elapsed >= WAIT.waitMs * 0.8,
     `claimed after ${elapsed} ms, past a live earlier ticket`,
@@ -108,21 +129,18 @@ test("a free lock is not taken past a live earlier ticket until that ticket expi
   assert.deepEqual(ticketsLeft(path), [], "the expired ticket and the queue directory are removed");
 });
 
-test("negative control: the same claim succeeds once no ticket is ahead", () => {
+test("negative control: the same claim succeeds once no ticket is ahead", async () => {
   const path = lockPath();
-  claimProcessLockFair(path, OPTIONS, WAIT)();
+  await claimAndRelease(path);
 });
 
-test("a ticket whose owner process is dead is skipped and retired", () => {
+test("a ticket whose owner process is dead is skipped and retired", async () => {
   const path = lockPath();
   const name = plantTicket(path, deadPid(), {
     ageMs: 1,
     birth: { bootId: randomUUID(), startTicks: "1" },
   });
-  assert.ok(
-    timed(() => claimProcessLockFair(path, OPTIONS, WAIT)()) < FAST_MS,
-    "dead ticket skipped at once",
-  );
+  assert.ok((await timed(() => claimAndRelease(path))) < FAST_MS, "dead ticket skipped at once");
   assert.ok(!ticketsLeft(path).includes(name), "dead ticket removed");
   assert.ok(!existsSync(`${path}.queue`), "the empty queue directory is removed");
 });
@@ -130,21 +148,24 @@ test("a ticket whose owner process is dead is skipped and retired", () => {
 test(
   "a ticket whose PID now belongs to a younger process is dead by start time",
   { skip: process.platform !== "linux" },
-  () => {
+  async () => {
     const path = lockPath();
     const name = plantTicket(path, process.pid, {
       ageMs: 1,
       birth: liveBirth(process.pid, "1"),
     });
-    claimProcessLockFair(path, OPTIONS, WAIT)();
+    await claimAndRelease(path);
     assert.ok(!ticketsLeft(path).includes(name));
   },
 );
 
-test("a ticket that cannot be verified holds claimants back like a live one until it expires", () => {
+test("a ticket that cannot be verified holds claimants back like a live one until it expires", async () => {
   const path = lockPath();
-  const name = plantTicket(path, process.pid, { ageMs: 1, content: "{not json" });
-  const elapsed = timed(() => claimProcessLockFair(path, OPTIONS, WAIT)());
+  const name = plantTicket(path, process.pid, {
+    ageMs: 1,
+    content: "{not json",
+  });
+  const elapsed = await timed(() => claimAndRelease(path));
   assert.ok(
     elapsed >= WAIT.waitMs * 0.8,
     `claimed after ${elapsed} ms, past an unverifiable ticket`,
@@ -155,23 +176,118 @@ test("a ticket that cannot be verified holds claimants back like a live one unti
   );
 });
 
-test("a ticket older than the wait bound no longer holds claimants back", () => {
+test("a ticket older than the wait bound no longer holds claimants back", async () => {
   const path = lockPath();
   const name = plantTicket(path, process.pid, {
     ageMs: WAIT.waitMs + 1000,
     content: "{not json",
   });
-  claimProcessLockFair(path, OPTIONS, WAIT)();
+  await claimAndRelease(path);
   assert.ok(!ticketsLeft(path).includes(name), "an expired ticket is removed");
 });
 
-test("a busy lock times out with the occupied error and takes its own ticket back", () => {
+test("a busy lock times out with the occupied error and takes its own ticket back", async () => {
   const path = lockPath();
   const release = claimProcessLock(path, OPTIONS);
   try {
-    assert.throws(() => claimProcessLockFair(path, OPTIONS, WAIT), /busy/);
+    await assert.rejects(() => claimProcessLockFair(path, OPTIONS, WAIT), /busy/);
     assert.deepEqual(ticketsLeft(path), []);
   } finally {
     release();
   }
+});
+
+test("a contended claim waits on a timer: the event loop keeps running until the lock is released", async () => {
+  const path = lockPath();
+  const held = claimProcessLock(path, OPTIONS);
+  let timerFired = false;
+  setTimeout(() => {
+    timerFired = true;
+    held();
+  }, 20);
+  // A synchronous wait would block that timer and throw "busy" after the bound; this one resolves
+  // only once the timer has run and released the lock.
+  const release = await claimProcessLockFair(path, OPTIONS, WAIT);
+  assert.equal(timerFired, true, "the claim resolved before the loop ran its timer");
+  release();
+});
+
+test("a waiter whose own ticket vanishes joins the queue again instead of waiting without a place (#192)", async () => {
+  const path = lockPath();
+  const held = claimProcessLock(path, OPTIONS);
+  const ahead = plantTicket(path, process.pid, { ageMs: 1 });
+  const wait = { waitMs: 5000, pollMs: 2, headPollMs: 1 };
+  const claim = claimProcessLockFair(path, OPTIONS, wait);
+  const own = () => ticketsLeft(path).filter((name) => name !== ahead);
+  await until(() => own().length === 1, "the waiter to take a ticket");
+  const first = own()[0]!;
+  // Another claimant expired the ticket (a wall-clock step) or it was removed by hand.
+  unlinkSync(join(`${path}.queue`, first));
+  await until(() => own().length === 1 && own()[0] !== first, "the waiter to take a new ticket");
+  // Ordering still holds: it is behind the live ticket ahead of it, so it does not take the lock.
+  unlinkSync(join(`${path}.queue`, ahead));
+  held();
+  const release = await claim;
+  release();
+  assert.deepEqual(
+    ticketsLeft(path),
+    [],
+    "the waiter's ticket and the queue directory are removed",
+  );
+});
+
+test("negative control: a waiter whose ticket is intact keeps the same ticket while it waits", async () => {
+  const path = lockPath();
+  const held = claimProcessLock(path, OPTIONS);
+  const wait = { waitMs: 5000, pollMs: 2, headPollMs: 1 };
+  const claim = claimProcessLockFair(path, OPTIONS, wait);
+  await until(() => ticketsLeft(path).length === 1, "the waiter to take a ticket");
+  const first = ticketsLeft(path)[0]!;
+  await delay(30); // many poll rounds at pollMs 2
+  assert.deepEqual(ticketsLeft(path), [first], "the ticket was kept, not replaced");
+  held();
+  (await claim)();
+});
+
+test("tryClaimProcessLockFair takes a free lock without a ticket and releases it", () => {
+  const path = lockPath();
+  const release = tryClaimProcessLockFair(path, OPTIONS, WAIT.waitMs);
+  assert.ok(release, "a free lock is claimed");
+  assert.throws(() => claimProcessLock(path, OPTIONS), ProcessLockOccupiedError);
+  release();
+  assert.ok(!existsSync(`${path}.queue`), "no ticket or queue was created");
+  claimProcessLock(path, OPTIONS)(); // released: retakeable
+});
+
+test("tryClaimProcessLockFair does not wait: a busy lock gives undefined at once and leaves it untouched", () => {
+  const path = lockPath();
+  const held = claimProcessLock(path, OPTIONS);
+  try {
+    const elapsed = performance.now();
+    assert.equal(tryClaimProcessLockFair(path, OPTIONS, WAIT.waitMs), undefined);
+    assert.ok(performance.now() - elapsed < FAST_MS, "no waiting");
+    assert.deepEqual(ticketsLeft(path), [], "no ticket was taken");
+  } finally {
+    held();
+  }
+});
+
+test("tryClaimProcessLockFair stands back for a live queued ticket, but not for a dead or expired one", () => {
+  const path = lockPath();
+  const live = plantTicket(path, process.pid, { ageMs: 1 });
+  assert.equal(tryClaimProcessLockFair(path, OPTIONS, WAIT.waitMs), undefined, "live ticket ahead");
+  assert.deepEqual(ticketsLeft(path), [live], "the live ticket is left alone");
+  unlinkSync(join(`${path}.queue`, live));
+  plantTicket(path, deadPid(), {
+    ageMs: 1,
+    birth: { bootId: randomUUID(), startTicks: "1" },
+  });
+  plantTicket(path, process.pid, {
+    ageMs: WAIT.waitMs + 1000,
+    content: "{not json",
+  });
+  const release = tryClaimProcessLockFair(path, OPTIONS, WAIT.waitMs);
+  assert.ok(release, "dead and expired tickets do not count");
+  release();
+  assert.deepEqual(ticketsLeft(path), [], "they are retired");
 });

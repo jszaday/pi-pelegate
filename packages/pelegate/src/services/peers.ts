@@ -114,8 +114,12 @@ class Run {
   labelProblem?: string;
   gcRunning = false;
   attempts = new Map<string, number>();
-  /** Records delivered whose processed mark could not be saved yet. */
+  /** Records delivered whose processed mark is being saved or could not be saved yet. */
   unmarked = new Set<string>();
+  /** Marks being saved right now, so the retry pass does not start a second save for one id. */
+  marking = new Set<string>();
+  /** The saves queued so far, one at a time (a mailbox lock is not contended with itself); stop() waits for it. */
+  saveChain: Promise<void> = Promise.resolve();
   /** Records handed to the notifier that wait for its receipt or failure; not sent again meanwhile. */
   inflight = new Set<string>();
   /** Unprocessed records from the last listing, oldest first; a receipt advances it without listing again. */
@@ -169,6 +173,7 @@ export class PeerServiceImpl implements PeerService {
     if (!run) return;
     this.#run = undefined;
     run.guard.dispose();
+    await run.saveChain;
     if (!run.labelled) return;
     run.labelled = false;
     await this.#unlabel();
@@ -246,7 +251,7 @@ export class PeerServiceImpl implements PeerService {
       let inbox: MailboxId;
       try {
         inbox = store.peerInbox(peer.sessionId);
-        store.append(inbox, peerMessage.name, record);
+        await store.append(inbox, peerMessage.name, record);
       } catch (error) {
         const code = (error as { code?: unknown }).code;
         if (code === "RECORD_TOO_LARGE")
@@ -391,7 +396,7 @@ export class PeerServiceImpl implements PeerService {
   #drainInOrder(run: Run): void {
     const { store, identity, notifier, logger } = this.#d;
     const inbox = store.peerInbox(identity.sessionId);
-    for (const id of run.unmarked) this.#mark(run, inbox, id);
+    for (const id of run.unmarked) void this.#mark(run, inbox, id);
     let processed: ReadonlySet<string> | undefined;
     try {
       // A listing only when the watch fired or the cached queue ran out: a receipt, a retry or
@@ -441,7 +446,7 @@ export class PeerServiceImpl implements PeerService {
           id: record.id,
           to: record.toSessionId,
         });
-        this.#mark(run, inbox, record.id);
+        void this.#mark(run, inbox, record.id);
         continue;
       }
       processed = undefined;
@@ -456,7 +461,7 @@ export class PeerServiceImpl implements PeerService {
             if (!run.inflight.delete(id) || run.guard.disposed) return;
             delivered = true;
             run.attempts.delete(id);
-            this.#mark(run, inbox, id);
+            void this.#mark(run, inbox, id);
             // A receipt that arrives after deliver returned sends the records queued behind it.
             this.#drain(run);
           },
@@ -494,17 +499,37 @@ export class PeerServiceImpl implements PeerService {
       );
   }
 
-  #mark(run: Run, inbox: MailboxId, id: string): void {
+  /**
+   * The id is in `unmarked` while the save is pending, so a drain that runs meanwhile does not
+   * send the record again. Never rejects: a failed save is logged and retried on the timer.
+   */
+  async #mark(run: Run, inbox: MailboxId, id: string): Promise<void> {
+    if (run.marking.has(id)) return;
+    run.marking.add(id);
+    run.unmarked.add(id);
+    const save = run.saveChain.then(() => this.#save(run, inbox, id));
+    run.saveChain = save;
+    await save;
+  }
+
+  async #save(run: Run, inbox: MailboxId, id: string): Promise<void> {
     try {
-      this.#d.store.markProcessed(inbox, "peer", id);
+      await this.#d.store.markProcessed(inbox, "peer", id);
       run.unmarked.delete(id);
     } catch (error) {
-      run.unmarked.add(id);
-      this.#d.logger.error("peers: could not save the processed mark", {
-        id,
-        error: errorText(error),
-      });
-      this.#scheduleRetry(run, this.#d.settings.mailbox.deliveryRetryMs);
+      // The id stays in `unmarked`, so the retry re-marks it. A throwing logger or timer must not
+      // reject this save: that would end the chain for every later id and leak a rejection.
+      try {
+        this.#d.logger.error("peers: could not save the processed mark", {
+          id,
+          error: errorText(error),
+        });
+      } catch {}
+      try {
+        this.#scheduleRetry(run, this.#d.settings.mailbox.deliveryRetryMs);
+      } catch {}
+    } finally {
+      run.marking.delete(id);
     }
   }
 

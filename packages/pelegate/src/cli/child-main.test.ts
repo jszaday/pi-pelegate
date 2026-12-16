@@ -103,7 +103,7 @@ async function fixture(t: TestContext, options: { request?: boolean } = {}) {
   let requestId = "";
   if (options.request !== false) {
     const r = { ...base(), kind: "request" as const, text: "do the thing" };
-    store.append(mailbox, "request", r);
+    await store.append(mailbox, "request", r);
     requestId = r.id;
   }
   const env: Env = {
@@ -279,13 +279,13 @@ test("a steer arriving as the child stops continues the turn, and the next stop 
   const child = f.open();
   await child.started;
   f.queues.injections.clear(); // hook rewake delivered the first request
-  f.store.append(f.mailbox, "steer", {
+  await f.store.append(f.mailbox, "steer", {
     ...f.base(),
     kind: "steer",
     requestId: f.requestId,
     text: "also add a test",
   });
-  child.runtime.poll(); // the steer is queued after the model finished but before Stop ran
+  await child.runtime.poll(); // the steer is queued after the model finished but before Stop ran
   const out: string[] = [];
   childStop({ ctx: f.ctx, input: stopPayload(), err: () => {}, out: (x) => out.push(x) });
   assert.match(JSON.parse(out[0]!).reason, /also add a test/);
@@ -314,13 +314,13 @@ test("an interrupted child finishes as interrupted and nothing is queued for its
   const child = f.open();
   await child.started;
   f.queues.injections.clear(); // hook rewake delivered the first request
-  f.store.append(f.mailbox, "interrupt", {
+  await f.store.append(f.mailbox, "interrupt", {
     ...f.base(),
     kind: "interrupt",
     requestId: f.requestId,
     text: "do this instead",
   });
-  child.runtime.poll();
+  await child.runtime.poll();
   await f.w.clock.advanceAsync(10_000);
   await child.runtime.whenIdle();
   assert.equal(f.queues.injections.list().length, 0, "no hook can wake the idle prompt");
@@ -458,13 +458,13 @@ test("a steer record reaches the injection queue as a steer", async (t) => {
   const child = f.open();
   await child.started;
   f.queues.injections.clear();
-  f.store.append(f.mailbox, "steer", {
+  await f.store.append(f.mailbox, "steer", {
     ...f.base(),
     kind: "steer",
     requestId: f.requestId,
     text: "use tabs",
   });
-  child.runtime.poll();
+  await child.runtime.poll();
   const queued = f.queues.injections.list();
   assert.equal(queued.length, 1);
   assert.equal(queued[0]!.value.mode, "steer");
@@ -485,14 +485,14 @@ test("a reply record reaches the queue as a prompt after await_owner", async (t)
   await child.runtime.whenIdle();
   assert.equal(f.store.readState(f.mailbox)!.lifecycle, "awaiting-owner");
   f.queues.injections.clear();
-  f.store.append(f.mailbox, "reply", {
+  await f.store.append(f.mailbox, "reply", {
     ...f.base(),
     kind: "reply",
     requestId: f.requestId,
     askId: ask.id,
     text: "postgres",
   });
-  child.runtime.poll();
+  await child.runtime.poll();
   const queued = f.queues.injections.list();
   assert.equal(queued.length, 1);
   assert.match(queued[0]!.value.text, /postgres/);
