@@ -699,3 +699,52 @@ test("collect sweeps the index's own stale temp file and keeps the index", async
   assert.equal(existsSync(debris), false);
   assert.equal(existsSync(indexFile()), true);
 });
+
+// -- references re-read before removal (#204) -------------------------------------------------
+
+test("collect asks again before removing and spares what a record has named since; no answer removes nothing", async () => {
+  const store = evidence();
+  const [a, b] = [await store.putText("a.txt", "a"), await store.putText("b.txt", "b")];
+  const none = new Set<string>();
+  const fresh =
+    (...ids: string[]) =>
+    async () => ({ referenced: new Set(ids), protected: new Set(ids) });
+  assert.deepEqual(
+    (await store.collect(Number.MAX_SAFE_INTEGER, none, undefined, fresh(a.id))).removed,
+    [b.id],
+    "a was named after the first read",
+  );
+  assert.deepEqual(
+    (await store.collect(Number.MAX_SAFE_INTEGER, none, undefined, async () => undefined)).removed,
+    [],
+    "unreadable mailboxes: fail closed",
+  );
+  assert.deepEqual(
+    (await store.collect(Number.MAX_SAFE_INTEGER, none, undefined, fresh())).removed,
+    [a.id],
+    "control: nothing newly named, so it goes",
+  );
+});
+
+test("trim asks again before removing: newly protected or newly named snapshots stay, and the total says so", async () => {
+  const store = evidence();
+  const [a, b, c] = [
+    await store.putText("a.txt", "aaaa"),
+    await store.putText("b.txt", "bbbb"),
+    await store.putText("c.txt", "cccc"),
+  ];
+  const before = (await store.trim(roomy, plan())).bytes;
+  const fresh = (referenced: string[], prot: string[]) => async () => ({
+    referenced: new Set(referenced),
+    protected: new Set(prot),
+  });
+  const sizeOfC = onDisk(c.id);
+  const trimmed = await store.trim(0, plan(), undefined, fresh([a.id], [b.id]));
+  assert.deepEqual(
+    trimmed.removed,
+    [c.id],
+    "a is newly named and unreferenced before; b is newly protected",
+  );
+  assert.equal(trimmed.bytes, before - sizeOfC, "the total counts what was kept");
+  assert.deepEqual((await store.trim(0, plan(), undefined, async () => undefined)).removed, []);
+});
