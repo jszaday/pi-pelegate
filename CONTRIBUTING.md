@@ -2,6 +2,12 @@
 
 Read [AGENTS.md](AGENTS.md) first: it holds the rules specific to this repository, and `docs/design.md` is the source of truth where the two overlap. Open pull requests against the template in [.github/pull_request_template.md](.github/pull_request_template.md): one logical change, docs updated in the same change, and the checks you ran.
 
+- **Don't edit `CHANGELOG.md`.** Describe the user-visible change in the PR description and a maintainer adds the entry when merging. This keeps open PRs from conflicting with each other.
+
+## Merging external PRs (maintainers)
+
+Add the changelog entry from the PR description in a follow-up commit on `main`, or as a maintainer edit on the PR branch before merging. Keep the three `CHANGELOG.md` copies identical: edit the root file, then run `npm run version:sync -- <version>` with the current version to copy it into each package (`npm run check` fails when they differ). The maintainer's own PRs update `CHANGELOG.md` in the same change.
+
 ## Development
 
 ```sh
