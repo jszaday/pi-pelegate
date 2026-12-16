@@ -32,7 +32,7 @@ export type ServiceErrorCode =
   | "no_pending_ask"
   /** await_owner while another question is pending. */
   | "ask_pending"
-  /** delegation.contextRetirement refuses to resume this session. */
+  /** delegation.contextRetirement refuses to resume this session, or a retired child to start one. */
   | "retired"
   /** A model or cwd override was requested but is not allowed. */
   | "not_allowed"

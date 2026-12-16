@@ -47,6 +47,7 @@ import type {
   AskReceipt,
   ChildRuntimeService,
   ChildStartup,
+  DelegationService,
   HandoffRequest,
   HandoffSelection,
   LocalActivity,
@@ -54,7 +55,7 @@ import type {
   Outcome,
   OwnerMessageRequest,
 } from "../ports/services.ts";
-import type { EvidenceStore, MailboxId, MailboxStore } from "../ports/store.ts";
+import type { EvidenceStore, MailboxId, MailboxStore, SessionReader } from "../ports/store.ts";
 import { settingsFromSnapshot } from "../settings/resolve.ts";
 import type { Settings } from "../settings/schema.ts";
 import { isAbortError } from "./shared/abort.ts";
@@ -135,6 +136,8 @@ const OWNER_TO_CHILD: readonly KindName[] = ["request", "steer", "interrupt", "r
  * - `backgroundTasks`: what still runs in this process (pi-bg). A turn that ends with tasks running
  *   gets one nudge per request; a result handed back with tasks running carries them. Absent means
  *   none.
+ * - `sessions`: reads this child's own pi session file, so a retirement recorded before a /reload
+ *   still refuses delegation (#51); absent, only a retirement this instance saw counts.
  * - `onSettings`: called with the effective settings once the bootstrap snapshot is applied.
  * - `kinds`: the kind registry (default `KINDS`).
  */
@@ -149,6 +152,7 @@ export interface ChildRuntimeDeps extends CommonDeps {
   ownTools?: () => string[];
   shouldDeferSettle?: () => boolean;
   backgroundTasks?: BackgroundTasks;
+  sessions?: Pick<SessionReader, "locate">;
   onSettings?: (settings: Settings) => void;
   kinds?: readonly AnyKindDef[];
 }
@@ -805,7 +809,6 @@ export class ChildRuntime implements ChildRuntimeService {
    * assembled when the message arrives. A throw here is not wrapped by the lifecycle guard: pi's
    * ExtensionRunner.emit catches it and reports an extension error, and pi then compacts as usual.
    */
-  // TODO(#51): herdsman blocks delegate_agent and resume_agent in a retired child; pelegate does not.
   #onBeforeCompact(
     host: RetirementHost,
     reason: "threshold" | "overflow",
@@ -842,6 +845,62 @@ export class ChildRuntime implements ChildRuntimeService {
         guided ? CONTEXT_RETIREMENT_REMINDER : CONTEXT_RETIREMENT_INSTRUCTION,
       );
     return undefined;
+  }
+
+  /**
+   * `delegation` with `delegate` and `resume` refused while this child's context is retired and its
+   * assignment is active (#51, herdsman's tool_call block), so a retired child hands off instead of
+   * starting new work. `stop` passes through: ending agents it already started is still allowed.
+   */
+  gateDelegation(delegation: DelegationService): DelegationService {
+    return {
+      delegate: async (request, signal) =>
+        (await this.#retiredRefusal("delegate_agent", signal)) ??
+        delegation.delegate(request, signal),
+      resume: async (request, signal) =>
+        (await this.#retiredRefusal("resume_agent", signal)) ?? delegation.resume(request, signal),
+      stop: (label, signal) => delegation.stop(label, signal),
+    };
+  }
+
+  async #retiredRefusal(tool: string, signal?: AbortSignal): Promise<Outcome<never> | undefined> {
+    if (this.#guard.disposed || !this.#retirementApplies()) return undefined;
+    const sessionId = this.#deps.session.sessionId();
+    try {
+      if (!(await this.#sessionRetired(sessionId, signal))) return undefined;
+    } catch (error) {
+      if (isAbortError(error)) return this.#abortedFailure();
+      throw error;
+    }
+    return fail(
+      "retired",
+      `${tool} was refused: this agent's session ${sessionId} was retired after context pressure (delegation.contextRetirement is on), so it may not start new agents.`,
+      "Finish the current work without new agents and end with a self-contained handoff as your final message; your owner can start a fresh agent from it.",
+      { sessionId },
+    );
+  }
+
+  /**
+   * Retired in this instance, or by the marker in the session file (a /reload forgets the former).
+   * A session file that cannot be read counts as not retired, with a warning: pi may not have
+   * written it yet, and refusing every delegation on a read error would block a healthy child.
+   */
+  async #sessionRetired(sessionId: string, signal?: AbortSignal): Promise<boolean> {
+    if (this.#retired.has(sessionId)) return true;
+    const path = this.#deps.session.sessionFile();
+    if (!this.#deps.sessions || path === undefined) return false;
+    try {
+      const info = await this.#deps.sessions.locate({ path }, signal);
+      if (!info?.retired || info.sessionId !== sessionId) return false;
+    } catch (error) {
+      if (isAbortError(error)) throw error;
+      this.#deps.logger.warn("child-runtime: the session file could not be read for retirement", {
+        error: errorText(error),
+      });
+      return false;
+    }
+    this.#retired.add(sessionId);
+    return true;
   }
 
   #onCompactFailed(reason: "threshold" | "overflow"): void {

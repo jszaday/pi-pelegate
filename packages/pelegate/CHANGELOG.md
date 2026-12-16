@@ -26,6 +26,7 @@ All notable changes to this project are documented in this file. The format foll
 - Signalling a child's pi now reads the process start time before and after the `PELEGATE_RUN_ID` proof and refuses the signal, falling back to `hc kill`, when it changed or cannot be read, so a reused pid is never signalled. (#151)
 - A child that restarts after writing its result but before recording the settle in its state now finishes the settle at startup, instead of leaving the request active so a later turn could hand back a second result. (#112)
 - A `/reload` right after a child's turn ended no longer loses that turn's result: stopping the child runtime now lets a settle it has already seen finish writing first. (#32)
+- A child whose context was retired after context pressure now refuses `delegate_agent` and `resume_agent` with `retired` while its assignment is active, telling the model to hand off instead, as pi-herdsman did. The retirement is also read from the child's session file, so it holds across a `/reload`. (#51)
 
 ## [0.3.0] - 2026-12-12
 

@@ -1656,6 +1656,101 @@ test("M2 negative control: contextRetirement off leaves pi's compaction alone", 
   assert.deepEqual(host.sent, []);
 });
 
+/** A delegation service that records calls and answers each with a fixed success. */
+function recordingDelegation() {
+  const calls: string[] = [];
+  const done = async () => ({ ok: true as const, value: {} as never });
+  return {
+    calls,
+    service: {
+      delegate: async () => (calls.push("delegate"), done()),
+      resume: async () => (calls.push("resume"), done()),
+      stop: async () => (calls.push("stop"), done()),
+    },
+  };
+}
+
+const DELEGATE = { definition: "scout", task: "more work" };
+const RESUME = { session: "result:helper#1", task: "more work" };
+
+test("#51: a retired child refuses delegate_agent and resume_agent with cause and action; stop passes", async (t) => {
+  const { host, fx } = await retirementFixture(t);
+  const rec = recordingDelegation();
+  const gated = fx.rt.gateDelegation(rec.service);
+  host.compact("threshold");
+  for (const [tool, outcome] of [
+    ["delegate_agent", await gated.delegate(DELEGATE)],
+    ["resume_agent", await gated.resume(RESUME)],
+  ] as const) {
+    assert.ok(!outcome.ok);
+    assert.equal(outcome.error.code, "retired");
+    assert.match(
+      outcome.error.message,
+      new RegExp(`^${tool} was refused: .*session child-session was retired`),
+    );
+    assert.match(outcome.error.action, /without new agents.*handoff/);
+  }
+  assert.ok((await gated.stop("helper")).ok);
+  assert.deepEqual(rec.calls, ["stop"], "nothing was started");
+});
+
+test("#51 negative controls: not retired, retirement off, or no active assignment all pass through", async (t) => {
+  const live = await retirementFixture(t);
+  const a = recordingDelegation();
+  assert.ok((await live.fx.rt.gateDelegation(a.service).delegate(DELEGATE)).ok, "not retired");
+  const off = await retirementFixture(
+    t,
+    settingsWith({ delegation: { contextRetirement: false } }),
+  );
+  off.host.compact("threshold");
+  const b = recordingDelegation();
+  assert.ok((await off.fx.rt.gateDelegation(b.service).resume(RESUME)).ok, "retirement off");
+  const done = await retirementFixture(t);
+  done.host.compact("threshold");
+  await done.fx.settle();
+  const c = recordingDelegation();
+  assert.ok((await done.fx.rt.gateDelegation(c.service).delegate(DELEGATE)).ok, "no assignment");
+  assert.deepEqual([a.calls, b.calls, c.calls], [["delegate"], ["resume"], ["delegate"]]);
+});
+
+test("#51: after a /reload the session file's retirement marker still refuses delegation", async (t) => {
+  const located: { path: string }[] = [];
+  let retired = true;
+  let fault: Error | undefined;
+  const sessions = {
+    locate: async (ref: { path: string } | { sessionId: string }) => {
+      located.push(ref as { path: string });
+      if (fault) throw fault;
+      return { path: "/sessions/child.jsonl", sessionId: "child-session", cwd: "/work", retired };
+    },
+  };
+  const session = new ScriptedChildSession("child-session", "/sessions/child.jsonl");
+  const fx = await fixture(t, {
+    session,
+    deps: { retirement: new FakeRetirementHost(), sessions },
+  });
+  ready(fx.startup);
+  const rec = recordingDelegation();
+  const refused = await fx.rt.gateDelegation(rec.service).delegate(DELEGATE);
+  assert.ok(!refused.ok && refused.error.code === "retired");
+  assert.deepEqual(located, [{ path: "/sessions/child.jsonl" }]);
+
+  // Negative controls on a fresh instance (the first one now remembers the retirement).
+  await fx.rt.stop();
+  retired = false;
+  const next = new ChildRuntime({ ...fx.deps });
+  t.after(() => next.stop());
+  ready(await next.start());
+  assert.ok((await next.gateDelegation(rec.service).delegate(DELEGATE)).ok, "no marker");
+  fault = new Error("EACCES: permission denied");
+  assert.ok((await next.gateDelegation(rec.service).resume(RESUME)).ok, "unreadable file");
+  assert.ok(
+    fx.w.logger.at("warn").some((l) => /could not be read for retirement/.test(l.message)),
+    "the read failure is logged",
+  );
+  assert.deepEqual(rec.calls, ["delegate", "resume"]);
+});
+
 // ---- view -------------------------------------------------------------------------------------
 
 test("view: identity-only snapshot with an honest breadcrumb, own tools and local activity", async (t) => {
