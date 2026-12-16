@@ -1,10 +1,11 @@
 // Runs the architecture checks against every package's src/, the deferred-work tag check (issue-numbered tags, no TODO.md) and the
-// workspace consistency check (lockstep versions, license files) and the doc path check (backtick-quoted paths in Markdown resolve) against the repository; exits 1 on any finding.
+// workspace consistency check (lockstep versions, license files) and the doc path check (backtick-quoted paths in Markdown resolve) and the tested-pi-version check (Markdown claims match the lockfile) against the repository; exits 1 on any finding.
 import { readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkDocPaths } from "./check-doc-paths.ts";
 import { checkLayers } from "./check-layers.ts";
+import { checkPiVersionClaims } from "./check-pi-version.ts";
 import { checkLiterals } from "./check-literals.ts";
 import { checkTodos } from "./check-todos.ts";
 import { formatFinding } from "./check-util.ts";
@@ -36,10 +37,13 @@ const findings = [
   ...checkTodos(root).map((f) => ({ check: "todos", f })),
   ...checkWorkspace(root).map((f) => ({ check: "workspace", f })),
   ...checkDocPaths(root).map((f) => ({ check: "doc-paths", f })),
+  ...checkPiVersionClaims(root).map((f) => ({ check: "pi-version", f })),
 ];
 for (const { check, f } of findings) console.error(`[${check}] ${formatFinding(f, root)}`);
 if (findings.length > 0) {
   console.error(`check failed: ${findings.length} finding(s)`);
   process.exit(1);
 }
-console.log("check ok: literals, layers, TODO tags, workspace consistency and doc paths clean");
+console.log(
+  "check ok: literals, layers, TODO tags, workspace consistency, doc paths and pi version claims clean",
+);
