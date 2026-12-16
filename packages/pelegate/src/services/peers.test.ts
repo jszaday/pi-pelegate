@@ -477,6 +477,50 @@ test("a peer message is marked processed only on the receipt; a later failure re
   assert.equal(p.store.isProcessed(inbox, "peer", stored!.record.id), true);
 });
 
+test("peer messages stay in order when an earlier one fails after a later one was confirmed", async (t) => {
+  const p = peersWorld(t);
+  const alice = await p.session(ALICE, "alice");
+  const bob = await p.session(BOB, "bob");
+  await bob.svc.start();
+  bob.notifier.holdReceipts = true;
+  expectOk(await alice.svc.message({ peer: BOB, message: "one" }));
+  expectOk(await alice.svc.message({ peer: BOB, message: "two" }));
+  p.poll();
+  const text = (n: { content: string }) => /\n(one|two)\n<\/pelegate>$/.exec(n.content)?.[1];
+  // Script the receipts: record 1's fails, any later one is confirmed.
+  const receipts = bob.notifier.heldReceipts.splice(0);
+  const failures = bob.notifier.heldFailures.splice(0);
+  failures[0]!(new Error("pi dropped the queued notice"));
+  for (const receipt of receipts.slice(1)) receipt();
+  bob.notifier.holdReceipts = false;
+  p.w.clock.advance(p.settings.mailbox.deliveryRetryMs);
+  p.poll();
+  const order = bob.notifier.delivered.map(text);
+  assert.equal(order.filter((m) => m === "two").length, 1, order.join(","));
+  assert.ok(order.lastIndexOf("one") < order.indexOf("two"), `delivery order ${order.join(",")}`);
+  const inbox = p.store.peerInbox(BOB);
+  for (const { record } of p.store.list(inbox, [peerMessage.name]))
+    assert.equal(p.store.isProcessed(inbox, "peer", record.id), true);
+});
+
+test("a later peer message waits for the earlier one's receipt, then follows it", async (t) => {
+  const p = peersWorld(t);
+  const alice = await p.session(ALICE, "alice");
+  const bob = await p.session(BOB, "bob");
+  await bob.svc.start();
+  bob.notifier.holdReceipts = true;
+  expectOk(await alice.svc.message({ peer: BOB, message: "one" }));
+  expectOk(await alice.svc.message({ peer: BOB, message: "two" }));
+  p.poll();
+  assert.equal(bob.notifier.delivered.length, 1, "two waits for one's receipt");
+  bob.notifier.holdReceipts = false;
+  bob.notifier.releaseReceipts();
+  assert.deepEqual(
+    bob.notifier.delivered.map((n) => /\n(one|two)\n<\/pelegate>$/.exec(n.content)?.[1]),
+    ["one", "two"],
+  );
+});
+
 test("stop removes the labels, is idempotent and ends delivery (R1)", async (t) => {
   const p = peersWorld(t);
   const alice = await p.session(ALICE, "alice");
