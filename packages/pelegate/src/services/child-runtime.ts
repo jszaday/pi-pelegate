@@ -425,6 +425,13 @@ export class ChildRuntime implements ChildRuntimeService {
       }
       const model = this.#deps.session.model();
       const sessionFile = this.#deps.session.sessionFile();
+      // A restart after the result append but before the state write landed (#112): the log already
+      // answers the active request, so the settle is finished here instead of left pending, where a
+      // later settle would append a second result.
+      const answered =
+        existing.activeRequestId !== undefined && this.#resultLogged(existing.activeRequestId)
+          ? existing.activeRequestId
+          : undefined;
       this.#mutate((s) => {
         let next: AgentState = {
           ...s,
@@ -437,8 +444,22 @@ export class ChildRuntime implements ChildRuntimeService {
           ...(model ? { model: model.id } : {}),
           ...(model?.thinking ? { thinking: model.thinking } : {}),
         };
+        if (answered !== undefined && next.activeRequestId === answered)
+          next = {
+            ...without(
+              next,
+              "activeRequestId",
+              "pendingAskId",
+              "pendingInterrupt",
+              "lastActivityAt",
+              "resultError",
+              "backgroundTasks",
+            ),
+            completedRequestId: answered,
+            lifecycle: "settled",
+          };
         // A restart after the retry budget ran out: the request cannot be completed any more.
-        if (next.resultError && next.activeRequestId)
+        else if (next.resultError && next.activeRequestId)
           next = {
             ...without(next, "activeRequestId", "pendingAskId", "pendingInterrupt"),
             lifecycle: "settled",
@@ -449,6 +470,10 @@ export class ChildRuntime implements ChildRuntimeService {
         return next;
       });
       this.#askPending = this.#readState()?.pendingAskId !== undefined;
+      if (answered !== undefined)
+        this.#deps.logger.info("child-runtime: settle finished from the logged result", {
+          requestId: answered,
+        });
 
       // 5. Observers, then the first delivery.
       stage = "request_observer";
@@ -537,6 +562,13 @@ export class ChildRuntime implements ChildRuntimeService {
   #refuse(message: string, action: string): ChildStartup {
     this.#deps.logger.warn("child-runtime: startup refused", { message, action });
     return { status: "failed", message, action };
+  }
+
+  /** Whether the mailbox already holds a result for `requestId`. Read at startup only. */
+  #resultLogged(requestId: string): boolean {
+    return this.#deps.store
+      .list(this.#mailbox, ["result"])
+      .some((stored) => (stored.record as ResultRecord).requestId === requestId);
   }
 
   #claim(): () => void {
