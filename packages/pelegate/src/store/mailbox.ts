@@ -1293,6 +1293,7 @@ export class FileMailboxStore implements MailboxStore {
     for (const { mailbox, state } of entries) {
       if (state.lifecycle !== "settled" && state.lifecycle !== "exited") continue;
       if (state.updatedAt >= olderThan) continue;
+      // TODO(#220): each step runs batchSize removals back to back, about 65 sync file calls per removed mailbox, so one step blocks for that many calls (680 ms at 2 ms per call).
       if (attempts > 0 && attempts % batchSize === 0) yield;
       attempts += 1;
       try {
