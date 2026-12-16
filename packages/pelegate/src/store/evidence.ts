@@ -14,6 +14,7 @@ import type {
   EvidenceItem,
   EvidencePage,
   EvidencePageRequest,
+  EvidenceRecheck,
   EvidenceStore,
 } from "../ports/store.ts";
 import type { Settings } from "../settings/schema.ts";
@@ -196,12 +197,14 @@ export class FileEvidenceStore implements EvidenceStore {
     olderThan: number,
     referenced: ReadonlySet<string>,
     signal?: AbortSignal,
+    recheck?: EvidenceRecheck,
   ): Promise<{ removed: string[] }> {
     const removed: string[] = [];
     const snapshots = await this.#inventory(signal);
     if (snapshots === undefined) return { removed };
     // Debris of the size index's own atomic write; the snapshots' debris is swept below.
     await sweepStaleTemporaryFilesAsync(this.#root, olderThan, signal);
+    const doomed: Inventoried[] = [];
     for (const snapshot of snapshots) {
       signal?.throwIfAborted();
       // A snapshot unchanged since the index saw it holds no new temp file: creating one would have
@@ -211,6 +214,15 @@ export class FileEvidenceStore implements EvidenceStore {
           await sweepStaleTemporaryFilesAsync(snapshot.directory, olderThan, signal);
         continue;
       }
+      doomed.push(snapshot);
+    }
+    // `referenced` was read before this walk, and the walk yields: a record written meanwhile may now
+    // name a snapshot it showed as unreferenced. Ask again, once, just before the removals.
+    const fresh = doomed.length > 0 && recheck ? await recheck() : undefined;
+    if (doomed.length > 0 && recheck && fresh === undefined) return { removed };
+    for (const snapshot of doomed) {
+      signal?.throwIfAborted();
+      if (fresh?.referenced.has(snapshot.name)) continue;
       await rm(snapshot.directory, { recursive: true, force: true });
       removed.push(snapshot.name);
     }
@@ -221,6 +233,7 @@ export class FileEvidenceStore implements EvidenceStore {
     maxBytes: number,
     plan: Parameters<EvidenceStore["trim"]>[1],
     signal?: AbortSignal,
+    recheck?: EvidenceRecheck,
   ): Promise<{ removed: string[]; bytes: number }> {
     const removed: string[] = [];
     const inventory = await this.#inventory(signal);
@@ -242,9 +255,25 @@ export class FileEvidenceStore implements EvidenceStore {
         a.createdAt - b.createdAt ||
         a.name.localeCompare(b.name),
     );
+    const chosen: typeof snapshots = [];
+    let remaining = total;
     for (const snapshot of snapshots) {
-      if (total <= maxBytes) break;
+      if (remaining <= maxBytes) break;
+      chosen.push(snapshot);
+      remaining -= snapshot.bytes;
+    }
+    // The plan was read before this walk, and the walk yields: ask again, once, just before the
+    // removals, and keep what a record has since named (see `collect`).
+    const fresh = chosen.length > 0 && recheck ? await recheck() : undefined;
+    if (chosen.length > 0 && recheck && fresh === undefined) return { removed, bytes: total };
+    for (const snapshot of chosen) {
       signal?.throwIfAborted();
+      if (
+        fresh &&
+        (fresh.protected.has(snapshot.name) ||
+          (fresh.referenced.has(snapshot.name) && !plan.settledAt.has(snapshot.name)))
+      )
+        continue;
       await rm(join(this.#root, snapshot.name), { recursive: true, force: true });
       removed.push(snapshot.name);
       total -= snapshot.bytes;

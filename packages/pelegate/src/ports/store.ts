@@ -247,6 +247,15 @@ export interface EvidencePage {
   truncated: boolean;
 }
 
+/**
+ * Reads the references to evidence again. A cleanup that yields holds the sets it was given across
+ * awaits, so it calls this once, just before its first removal, and spares what a record has named
+ * since. Resolves undefined when a mailbox cannot be read, which means: remove nothing.
+ */
+export type EvidenceRecheck = () => Promise<
+  { referenced: ReadonlySet<string>; protected: ReadonlySet<string> } | undefined
+>;
+
 /** Immutable snapshots of files handed between agents. */
 export interface EvidenceStore {
   /** Copy a regular file (capped by `evidence.snapshotMaxBytes`) and hash it. */
@@ -263,6 +272,7 @@ export interface EvidenceStore {
     olderThan: number,
     referenced: ReadonlySet<string>,
     signal?: AbortSignal,
+    recheck?: EvidenceRecheck,
   ): Promise<{ removed: string[] }>;
   /**
    * Enforce a total size cap: while the snapshots on disk add up to more than `maxBytes`, remove
@@ -281,6 +291,7 @@ export interface EvidenceStore {
       keepNewerThan: number;
     },
     signal?: AbortSignal,
+    recheck?: EvidenceRecheck,
   ): Promise<{ removed: string[]; bytes: number }>;
 }
 

@@ -577,6 +577,50 @@ test("gc (#204): a session that does not hold the lease still reclaims its orpha
   assert.equal(existsSync(two.file), false);
 });
 
+test("gc (#204): a record written during the sweep that names an old unreferenced snapshot keeps it", async (t) => {
+  const { w, recovery } = setup(t);
+  const agent = await launchAgent(w, { label: "late" });
+  const item = await w.evidence.putText("late.txt", "named late");
+  w.clock.advance(w.settings.mailbox.retentionMs + 1);
+  // The sweep has read the references (none name the snapshot) when the record lands, before the removal.
+  const real = w.evidence.collect.bind(w.evidence);
+  w.evidence.collect = async (...args) => {
+    await w.store.append(agent.mailbox, "steer", {
+      version: 1,
+      id: w.ids.uuid(),
+      runId: agent.runId,
+      ownerSessionId: w.identity.sessionId,
+      scopeId: w.identity.scopeId,
+      label: "late",
+      createdAt: w.clock.now(),
+      kind: "steer",
+      requestId: agent.requestId ?? w.ids.uuid(),
+      text: "see file",
+      attachments: [
+        {
+          type: "file",
+          evidenceId: item.id,
+          name: item.name,
+          sha256: item.sha256,
+          bytes: item.bytes,
+        },
+      ],
+    });
+    return real(...args);
+  };
+  const report = await recovery.collectGarbage();
+  assert.equal(report.removedEvidence, 0);
+  assert.ok(await w.evidence.get(item.id), "the record that names it landed first, so it stays");
+});
+
+test("gc (#204 negative control): an old unreferenced snapshot nobody names is removed", async (t) => {
+  const { w, recovery } = setup(t);
+  const item = await w.evidence.putText("old.txt", "nobody wants it");
+  w.clock.advance(w.settings.mailbox.retentionMs + 1);
+  assert.equal((await recovery.collectGarbage()).removedEvidence, 1);
+  assert.equal(await w.evidence.get(item.id), undefined);
+});
+
 test("gc (A9 negative control): an orphan inside its TTL, or with the TTL disabled, is left running", async (t) => {
   const { w, recovery } = setup(t);
   const o = await orphan(w);

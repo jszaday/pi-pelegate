@@ -379,18 +379,24 @@ export class RecoveryService implements Recovery {
       try {
         const usage = await this.#evidenceUsage(signal);
         const referenced = usage?.referenced;
+        const recheck = () => this.#evidenceUsage(signal);
         if (usage === undefined || referenced === undefined) {
           report.issues.push(
             "Evidence cleanup was skipped because a mailbox could not be read, so its attachments might still be needed. Fix or remove the unreadable mailbox (see the other issues) and run again.",
           );
         } else {
-          const removed = await evidence.collect(cutoff, referenced, signal);
+          const removed = await evidence.collect(cutoff, referenced, signal, recheck);
           report.removedEvidence = removed.removed.length;
           // The cap never removes a snapshot a record still awaiting its recipient names, nor one of a
           // mailbox that is not settled or exited (`usage.protected`), nor an unnamed one younger than
           // the retention cutoff (its record may be about to be written).
           const cap = settings.evidence.totalMaxBytes;
-          const trimmed = await evidence.trim(cap, { ...usage, keepNewerThan: cutoff }, signal);
+          const trimmed = await evidence.trim(
+            cap,
+            { ...usage, keepNewerThan: cutoff },
+            signal,
+            recheck,
+          );
           report.removedEvidence += trimmed.removed.length;
           // Reported once per condition: again only after the total has fit.
           if (trimmed.bytes > cap) {
