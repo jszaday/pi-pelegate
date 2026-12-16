@@ -25,11 +25,20 @@ class FakePi {
   readonly handlers = new Map<string, Set<Handler>>();
   rejectWith?: Error;
   asyncReject?: Error;
+  /**
+   * An idle waking send (no deliverAs) starts a run with the message, so pi emits its message_end
+   * inside sendMessage (pi emits agent_start and then message_end a moment later; the notifier
+   * does not depend on the order). Off: pi accepts the call but the run never starts (#157).
+   */
+  startsIdleRuns = true;
 
   sendMessage = (message: Sent["message"], options?: Sent["options"]): unknown => {
     if (this.rejectWith) throw this.rejectWith;
-    this.sent.push({ message, options });
+    const sent = { message, options };
+    this.sent.push(sent);
     if (this.asyncReject) return Promise.reject(this.asyncReject);
+    if (this.startsIdleRuns && options?.triggerTurn !== false && options?.deliverAs === undefined)
+      this.messageEnd(sent, undefined as unknown as ExtensionContext);
     return undefined;
   };
 
@@ -294,7 +303,7 @@ test("receipt: an asynchronous pi acceptance fires it late, an asynchronous reje
   assert.deepEqual(failures, [pi.asyncReject], "onFailed gets pi's error, once");
   let accept = (): void => undefined;
   pi.sendMessage = () => new Promise<void>((resolve) => (accept = resolve));
-  notifier.deliver(notice(), () => receipts++);
+  notifier.deliver(notice({ wake: false }), () => receipts++);
   assert.equal(receipts, 0, "pi has not accepted it yet");
   accept();
   await new Promise((resolve) => setImmediate(resolve));
@@ -489,7 +498,7 @@ test("receipt: a queued notice still unconfirmed at agent_settled was dropped an
   assert.equal(receipts, 0, "a late message_end after the failure gives no second outcome");
 });
 
-test("receipt: non-waking and idle sends are not queued by pi, so their receipt is immediate (FM-01)", (t) => {
+test("receipt: a non-waking send is not queued by pi, so its receipt is immediate (FM-01)", (t) => {
   const { pi, notifier, ctx } = build(t);
   ctx.idle = false;
   pi.emit("agent_start", ctx.asContext());
@@ -498,8 +507,118 @@ test("receipt: non-waking and idle sends are not queued by pi, so their receipt 
   assert.equal(receipts, 1, "a non-waking notice goes to the list pi always flushes");
   ctx.idle = true;
   pi.emit("agent_end", ctx.asContext());
-  notifier.deliver(notice(), () => receipts++);
-  assert.equal(receipts, 2, "an idle send starts a run with the notice");
+  notifier.deliver(notice({ wake: false }), () => receipts++);
+  assert.equal(receipts, 2, "pi appends a non-waking notice to an idle session at once");
+});
+
+test("receipt: an idle waking send is confirmed by message_end of the run it starts, not by sendMessage returning (#157)", (t) => {
+  const { pi, notifier, ctx } = build(t);
+  pi.emit("session_start", ctx.asContext());
+  pi.startsIdleRuns = false;
+  let receipts = 0;
+  const failures: unknown[] = [];
+  notifier.deliver(
+    notice(),
+    () => receipts++,
+    (error) => failures.push(error),
+  );
+  assert.equal(pi.sent.length, 1);
+  assert.deepEqual(pi.sent[0]!.options, { triggerTurn: true }, "an idle send, no deliverAs");
+  assert.equal(receipts, 0, "pi accepted the call but no run has started: no receipt yet");
+  pi.emit("agent_start", ctx.asContext());
+  pi.messageEnd(pi.sent[0]!, ctx.asContext());
+  assert.equal(receipts, 1, "message_end of the started run is the receipt");
+  assert.deepEqual(failures, []);
+});
+
+test("receipt: an idle waking send whose run never starts fails after runStartConfirmMs, once (#157)", (t) => {
+  const { pi, notifier, ctx, clock, settings, logger } = build(t);
+  pi.emit("session_start", ctx.asContext());
+  pi.startsIdleRuns = false;
+  let receipts = 0;
+  const failures: unknown[] = [];
+  notifier.deliver(
+    notice(),
+    () => receipts++,
+    (error) => failures.push(error),
+  );
+  clock.advance(settings.mailbox.runStartConfirmMs - 1);
+  assert.deepEqual(failures, [], "not before the wait is over");
+  clock.advance(1);
+  assert.equal(failures.length, 1);
+  assert.match(
+    String(failures[0]),
+    /pi did not start a run for the result notice.*sends it again.*pi's log/,
+  );
+  assert.ok(logger.at("warn").some((l) => /did not start a run/.test(l.message)));
+  clock.advance(settings.mailbox.runStartConfirmMs);
+  pi.emit("agent_settled", ctx.asContext());
+  pi.messageEnd(pi.sent[0]!, ctx.asContext());
+  assert.equal(receipts, 0, "a late message_end after the failure gives no second outcome");
+  assert.equal(failures.length, 1, "exactly one failure");
+});
+
+test("receipt: an idle send whose run starts is not failed by the start wait (#157 negative controls)", (t) => {
+  const { pi, notifier, ctx, clock, settings } = build(t);
+  pi.emit("session_start", ctx.asContext());
+  pi.startsIdleRuns = false;
+  let receipts = 0;
+  const failures: unknown[] = [];
+  const fail = (error: unknown) => failures.push(error);
+  // agent_start: the run began, the message follows; agent_settled backstops it from here.
+  notifier.deliver(notice(), () => receipts++, fail);
+  pi.emit("agent_start", ctx.asContext());
+  clock.advance(settings.mailbox.runStartConfirmMs * 2);
+  assert.deepEqual(failures, [], "a started run ends the start wait");
+  pi.messageEnd(pi.sent[0]!, ctx.asContext());
+  assert.equal(receipts, 1);
+  // The session got busy with something else before the wait ended: no verdict from the timer.
+  notifier.deliver(notice({ details: { ref: "result:worker#2" } }), () => receipts++, fail);
+  ctx.idle = false;
+  clock.advance(settings.mailbox.runStartConfirmMs);
+  assert.deepEqual(
+    failures,
+    [],
+    "a busy session leaves the verdict to message_end or agent_settled",
+  );
+  ctx.idle = true;
+  pi.emit("agent_settled", ctx.asContext());
+  assert.equal(failures.length, 1, "agent_settled fails the one still unconfirmed");
+});
+
+test("receipt: a start that is busy at the wait's end and then fails with no event still fails (#157)", (t) => {
+  const { pi, notifier, ctx, clock, settings } = build(t);
+  pi.emit("session_start", ctx.asContext());
+  pi.startsIdleRuns = false;
+  const failures: unknown[] = [];
+  notifier.deliver(
+    notice(),
+    () => undefined,
+    (error) => failures.push(error),
+  );
+  // pi marks the session busy as soon as it starts preparing the run (compaction, hooks).
+  ctx.idle = false;
+  clock.advance(settings.mailbox.runStartConfirmMs);
+  assert.deepEqual(failures, [], "busy at the wait's end: no verdict yet");
+  // The start fails: pi logs it, goes idle and emits no agent_settled.
+  ctx.idle = true;
+  clock.advance(settings.mailbox.runStartConfirmMs);
+  assert.equal(failures.length, 1, "failed within one more wait, so the record is retried");
+});
+
+test("receipt: dispose cancels the start wait and gives neither outcome (#157)", (t) => {
+  const { pi, notifier, ctx, clock, settings } = build(t);
+  pi.emit("session_start", ctx.asContext());
+  pi.startsIdleRuns = false;
+  let outcomes = 0;
+  notifier.deliver(
+    notice(),
+    () => outcomes++,
+    () => outcomes++,
+  );
+  notifier.dispose();
+  clock.advance(settings.mailbox.runStartConfirmMs * 2);
+  assert.equal(outcomes, 0);
 });
 
 test("receipt: dispose with a queued notice unconfirmed gives neither outcome, so its record is redelivered (FM-01)", (t) => {

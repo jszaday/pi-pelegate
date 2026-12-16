@@ -63,6 +63,11 @@ export class FakePiHost implements PiRootHost {
   /** Called after every sendMessage, as a real pi would start a turn on `triggerTurn`. */
   onMessage?: (message: SentMessage) => void;
   idle = true;
+  /**
+   * An idle waking send starts a run with the message: pi emits agent_start and then message_end
+   * after the run is prepared, not inside sendMessage (#157).
+   */
+  startsIdleRuns = true;
   readonly ctx: ExtensionContext;
   readonly sessionManager: object;
 
@@ -170,6 +175,22 @@ export class FakePiHost implements PiRootHost {
   ): void {
     const sent: SentMessage = { ...message, ...(options ? { options } : {}) };
     this.messages.push(sent);
+    if (
+      this.startsIdleRuns &&
+      this.idle &&
+      options?.triggerTurn !== false &&
+      options?.deliverAs === undefined
+    ) {
+      // pi keeps `details` on the message it appends, which is how the notifier matches it.
+      const appended = { role: "custom", ...message };
+      setImmediate(() => {
+        for (const type of ["agent_start", "message_end"]) {
+          const payload = type === "message_end" ? { message: appended } : {};
+          for (const handler of Array.from(this.handlers.get(type) ?? []))
+            void handler({ type, ...payload }, this.ctx);
+        }
+      });
+    }
     this.onMessage?.(sent);
   }
 

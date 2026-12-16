@@ -23,10 +23,16 @@
 // Escape empties (`clearQueue`), so its receipt waits for pi's `message_end` for that message
 // (matched by its `details` object, which pi passes through unchanged); pi persists the message to
 // the session there. One still unconfirmed when pi emits `agent_settled` was dropped (the run is
-// over and its queue was consumed or cleared): it gets `onFailed`, so the caller retries. Every
-// other send gets its receipt as soon as pi accepted it (`sendMessage` returned, or its promise
-// resolved): an idle send starts a run with it, and a non-waking send while streaming goes to a
-// list pi always flushes into the session when the turn or run ends, abort included. A rejection that comes after `deliver` returned (a promise that
+// over and its queue was consumed or cleared): it gets `onFailed`, so the caller retries. A waking
+// send to an idle owner starts a run with the message, and pi reports a run that fails to start
+// (compaction or a loadout error before the turn) to no one but its own error log: `sendMessage`
+// has already returned and no event follows. So it waits for `message_end` too, and `agent_start`
+// (the run began, the message follows at once) ends the wait for the start; if neither comes within
+// `mailbox.runStartConfirmMs` and the session is idle, it gets `onFailed` (#157); a busy session is
+// checked again after each wait, since a slow start (compaction) is busy and a failed one ends idle. A non-waking
+// send goes to a list pi always flushes into the session when the turn or run ends, abort
+// included, or appends at once when idle, so it gets its receipt as soon as pi accepted it
+// (`sendMessage` returned, or its promise resolved). A rejection that comes after `deliver` returned (a promise that
 // rejects, or a held notice pi rejects on release) calls `onFailed` instead, exactly once, so the
 // caller can retry; a synchronous rejection of a direct send is thrown from `deliver` as before. A
 // notice still held when `dispose` runs gets neither: the owner watcher then leaves its record
@@ -77,7 +83,13 @@ export class PiNotifier implements Notifier {
   /** Queued in pi's steering or follow-up queue, waiting for `message_end`; keyed by `details`. */
   #awaiting = new Map<
     object,
-    { onDelivered?: () => void; onFailed?: (error: unknown) => void; kind: string }
+    {
+      onDelivered?: () => void;
+      onFailed?: (error: unknown) => void;
+      kind: string;
+      /** Idle sends only: fails the notice if pi never starts the run (see the header). */
+      startTimer?: TimerHandle;
+    }
   >();
   #unsubscribe: Unsubscribe[] = [];
   #disposed = false;
@@ -95,7 +107,11 @@ export class PiNotifier implements Notifier {
     this.#unsubscribe.push(
       pi.on("session_start", capture),
       pi.on("before_agent_start", capture),
-      pi.on("agent_start", capture),
+      pi.on("agent_start", (event, ctx) => {
+        capture(event, ctx);
+        // A run began: the message follows at once, and `agent_settled` backstops it.
+        for (const entry of this.#awaiting.values()) this.#cancelStartTimer(entry);
+      }),
       pi.on("agent_end", capture),
       pi.on("agent_settled", (event, ctx) => {
         capture(event, ctx);
@@ -167,6 +183,7 @@ export class PiNotifier implements Notifier {
     this.#deferTimer?.cancel();
     this.#deferTimer = undefined;
     // No receipt and no failure: the caller leaves the records unprocessed (see the header).
+    for (const entry of this.#awaiting.values()) this.#cancelStartTimer(entry);
     this.#awaiting.clear();
     for (const off of this.#unsubscribe.splice(0)) {
       try {
@@ -210,8 +227,9 @@ export class PiNotifier implements Notifier {
       ...notice.details,
       ...(notice.from !== undefined ? { from: notice.from } : {}),
     };
-    // Queued in pi's memory until the running turn takes it: wait for message_end (header).
-    const queued = wake && streaming && (onDelivered !== undefined || onFailed !== undefined);
+    // Queued in pi's memory until the running turn takes it, or starting the run that takes it:
+    // wait for message_end (header).
+    const queued = wake && (onDelivered !== undefined || onFailed !== undefined);
     if (queued) {
       this.#awaiting.set(details, {
         ...(onDelivered ? { onDelivered } : {}),
@@ -234,9 +252,12 @@ export class PiNotifier implements Notifier {
         },
       );
     } catch (error) {
+      const entry = this.#awaiting.get(details);
+      if (entry) this.#cancelStartTimer(entry);
       this.#awaiting.delete(details);
       throw error;
     }
+    if (queued && !streaming) this.#armStartTimer(details, notice.kind);
     wakePiBg(this.#deps.pi.events, `notice:${notice.kind}`);
     // pi's sendMessage is synchronous, but a host may return a promise; never leave it unhandled.
     if (result instanceof Promise) {
@@ -249,6 +270,8 @@ export class PiNotifier implements Notifier {
             error: errorText(error),
           });
           // A queued notice already confirmed or failed by an event is settled: never twice.
+          const entry = this.#awaiting.get(details);
+          if (entry) this.#cancelStartTimer(entry);
           if (queued && !this.#awaiting.delete(details)) return;
           this.#failed(onFailed, error);
         },
@@ -266,13 +289,55 @@ export class PiNotifier implements Notifier {
     const entry = this.#awaiting.get(details);
     if (!entry) return;
     this.#awaiting.delete(details);
+    this.#cancelStartTimer(entry);
     this.#receipt(entry.onDelivered);
+  }
+
+  /**
+   * An idle waking send whose `message_end` has not come yet (it comes inside `sendMessage` for a
+   * host that starts the run synchronously, so a settled entry is not armed): fail it if pi starts
+   * no run. A session that is busy when the wait ends may be starting this very run (compaction,
+   * `before_agent_start`), so it is checked again after another wait: a start that then fails
+   * ends in an idle session with no event, and that is the case this timer exists for.
+   */
+  #armStartTimer(details: object, kind: string): void {
+    const entry = this.#awaiting.get(details);
+    if (!entry) return;
+    const waitMs = this.#deps.settings().mailbox.runStartConfirmMs;
+    entry.startTimer = this.#deps.clock.setTimeout(() => {
+      entry.startTimer = undefined;
+      if (this.#disposed || this.#awaiting.get(details) !== entry) return;
+      if (this.#streaming()) {
+        this.#armStartTimer(details, kind);
+        return;
+      }
+      this.#awaiting.delete(details);
+      this.#deps.logger.warn(
+        "pi notifier: pi did not start a run for a notice sent to an idle owner",
+        {
+          kind,
+          waitMs,
+        },
+      );
+      this.#failed(
+        entry.onFailed,
+        new Error(
+          `pi did not start a run for the ${kind} notice within ${waitMs} ms (a model or session error at turn start, which pi reports only in its own log); pelegate sends it again. If this repeats, check pi's log and run list_agents.`,
+        ),
+      );
+    }, waitMs);
+  }
+
+  #cancelStartTimer(entry: { startTimer?: TimerHandle }): void {
+    entry.startTimer?.cancel();
+    entry.startTimer = undefined;
   }
 
   /** pi's `agent_settled`: a queued notice not confirmed by now was dropped from pi's queue. */
   #failUnconfirmed(): void {
     if (this.#awaiting.size === 0) return;
     const dropped = [...this.#awaiting.values()];
+    for (const entry of dropped) this.#cancelStartTimer(entry);
     this.#awaiting.clear();
     for (const { onFailed, kind } of dropped) {
       this.#deps.logger.warn("pi notifier: a queued notice was dropped before the model saw it", {
