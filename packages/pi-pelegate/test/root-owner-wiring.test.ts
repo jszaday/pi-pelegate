@@ -50,3 +50,24 @@ test("owner root: a host whose realpath agrees with the child lets startup pass 
   assert.equal(out.isError, false, out.text);
   await world.shutdownAll();
 });
+
+test("owner root: a tool another source takes over later is reported once at the next agent run", async (t) => {
+  const world = rootWorld(t);
+  const owner = await world.startOwner();
+  await owner.pi.emit("agent_start");
+  assert.equal(owner.pi.notifications.length, 0, "negative control: nothing taken over, no notice");
+  owner.pi.toolSources.set("list_agents", "npm:late-ext (/ext/late/index.ts)");
+  await owner.pi.emit("agent_start");
+  const notes = owner.pi.notifications.filter((n) => n.text.includes('"list_agents"'));
+  assert.equal(notes.length, 1);
+  assert.equal(notes[0]!.level, "warning");
+  assert.match(notes[0]!.text, /npm:late-ext/);
+  assert.match(notes[0]!.text, /tools\.namePrefix/);
+  await owner.pi.emit("agent_start");
+  assert.equal(
+    owner.pi.notifications.filter((n) => n.text.includes('"list_agents"')).length,
+    1,
+    "the same takeover is not repeated",
+  );
+  await world.shutdownAll();
+});

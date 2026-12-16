@@ -75,6 +75,7 @@ import {
   PEER_TOOL_NAMES,
   peersForChildren,
   registerCommandSet,
+  alertTakeovers,
   registerToolSet,
   releaseRuntime,
   requiredToolsFor,
@@ -208,6 +209,12 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
   const slot = new NotifierSlot(pi, deps);
   let state: ChildSessionState | undefined;
   let stopping: Promise<void> | undefined;
+
+  // #155: another source may have taken one of pelegate's tool names since the tools were registered.
+  pi.on("agent_start", () => {
+    const notifier = state?.parts.base?.notifier;
+    if (state && notifier) alertTakeovers(state.tools, notifier);
+  });
 
   pi.on("session_start", async (_event, ctx) => {
     if (stopping) await stopping;

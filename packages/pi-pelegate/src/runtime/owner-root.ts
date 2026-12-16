@@ -403,6 +403,14 @@ export function registerToolSet<C extends ToolContext>(
   return registration;
 }
 
+/**
+ * Warns about pelegate tool names another source took over since registration (#155). Roots call
+ * it from their install-time `agent_start` handler, so nothing outlives `session_shutdown`.
+ */
+export function alertTakeovers(tools: ToolRegistration | undefined, notifier: Notifier): void {
+  for (const takeover of tools?.recheck() ?? []) notifier.alert(takeover.message, "warning");
+}
+
 export function registerCommandSet(
   pi: PiRootHost,
   makeCtx: () => CommandContext,
@@ -479,6 +487,7 @@ interface OwnerSession {
   logger: Logger;
   parts: OwnerParts;
   side: OwnerSide;
+  tools: ToolRegistration;
 }
 
 /**
@@ -503,7 +512,12 @@ export function installOwnerRoot(pi: PiRootHost, deps: RootDeps): void {
     latestCtx = ctx;
     session.side.status.localActivityChanged();
   };
-  pi.on("agent_start", activityChanged);
+  pi.on("agent_start", (event, ctx) => {
+    activityChanged(event, ctx);
+    // #155: another source may have taken one of pelegate's tool names since session_start.
+    const notifier = session?.parts.base?.notifier;
+    if (session && notifier) alertTakeovers(session.tools, notifier);
+  });
   pi.on("agent_end", activityChanged);
 
   const view = (): AgentView => {
@@ -639,7 +653,7 @@ export function installOwnerRoot(pi: PiRootHost, deps: RootDeps): void {
             "error",
           );
       });
-      session = { key, logger, parts, side };
+      session = { key, logger, parts, side, tools };
     } catch (error) {
       latestCtx = undefined;
       startFailed(ctx, logger, error);
