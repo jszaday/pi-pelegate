@@ -24,6 +24,7 @@ import {
   readBoundedRegularFile,
   realpathAllowingMissing,
   sweepStaleTemporaryFiles,
+  sweepStaleTemporaryFilesAsync,
   writeFileAtomically,
 } from "./fs-atomic.ts";
 
@@ -131,6 +132,51 @@ test("sweepStaleTemporaryFiles removes only old regular temp files", () => {
   assert.deepEqual(sweepStaleTemporaryFiles(dir, 2000), [".a.json.1111.tmp"]);
   assert.deepEqual(readdirSync(dir).sort(), [basename(fresh), basename(link), "a.json"].sort());
   assert.deepEqual(sweepStaleTemporaryFiles(join(dir, "missing"), 2000), []);
+});
+
+test("sweepStaleTemporaryFilesAsync removes only old regular temp files, like the synchronous sweep", async () => {
+  const old = new Date(1000);
+  const stale = join(dir, ".a.json.1111.tmp");
+  const fresh = join(dir, ".a.json.2222.tmp");
+  const notTemp = join(dir, "a.json");
+  const link = join(dir, ".a.json.3333.tmp.link.tmp");
+  for (const file of [stale, fresh, notTemp]) writeFileSync(file, "x");
+  utimesSync(stale, old, old);
+  utimesSync(notTemp, old, old);
+  symlinkSync(notTemp, link);
+  assert.deepEqual(await sweepStaleTemporaryFilesAsync(dir, 2000), [".a.json.1111.tmp"]);
+  assert.deepEqual(readdirSync(dir).sort(), [basename(fresh), basename(link), "a.json"].sort());
+  assert.deepEqual(await sweepStaleTemporaryFilesAsync(join(dir, "missing"), 2000), []);
+});
+
+test("sweepStaleTemporaryFilesAsync skips a symlinked directory and stops on abort", async () => {
+  const outside = mkdtempSync(join(tmpdir(), "pelegate-outside-"));
+  try {
+    const victim = join(outside, ".x.tmp");
+    writeFileSync(victim, "x");
+    utimesSync(victim, new Date(1000), new Date(1000));
+    const linked = join(dir, "linked");
+    symlinkSync(outside, linked);
+    assert.deepEqual(await sweepStaleTemporaryFilesAsync(linked, 2000), []);
+    assert.deepEqual(readdirSync(outside), [".x.tmp"], "a file outside the directory is kept");
+    const real = join(dir, "real");
+    mkdirSync(real);
+    const stale = join(real, ".x.tmp");
+    writeFileSync(stale, "x");
+    utimesSync(stale, new Date(1000), new Date(1000));
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(sweepStaleTemporaryFilesAsync(real, 2000, controller.signal), {
+      name: "AbortError",
+    });
+    assert.deepEqual(
+      await sweepStaleTemporaryFilesAsync(real, 2000),
+      [".x.tmp"],
+      "control: it sweeps",
+    );
+  } finally {
+    rmSync(outside, { recursive: true, force: true });
+  }
 });
 
 test("sweepStaleTemporaryFiles skips a directory argument that is a symlink, and sweeps a real one", () => {

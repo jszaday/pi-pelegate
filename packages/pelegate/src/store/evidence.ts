@@ -1,7 +1,8 @@
 // Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: evidence is a flat immutable snapshot store keyed by id (no project assignments or semantic evidence reservations), limits come from evidence.* settings, and `result:<label>#<n>` refs resolve through an injected source.
 
 import { createHash } from "node:crypto";
-import { lstatSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
+import { lstat, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
@@ -21,7 +22,7 @@ import {
   PRIVATE_DIR_MODE,
   readBoundedRegularFile,
   realpathAllowingMissing,
-  sweepStaleTemporaryFiles,
+  sweepStaleTemporaryFilesAsync,
   writeFileAtomically,
 } from "./fs-atomic.ts";
 import { isNotFound } from "./paths.ts";
@@ -160,37 +161,26 @@ export class FileEvidenceStore implements EvidenceStore {
   async collect(
     olderThan: number,
     referenced: ReadonlySet<string>,
+    signal?: AbortSignal,
   ): Promise<{ removed: string[] }> {
     const removed: string[] = [];
-    let names: string[];
-    try {
-      names = readdirSync(this.#root);
-    } catch (error) {
-      if (isNotFound(error)) return { removed };
-      throw error;
-    }
+    const names = await this.#listSnapshotNames();
+    if (names === undefined) return { removed };
     for (const name of names) {
-      if (!ID.test(name)) continue;
+      signal?.throwIfAborted();
       const directory = join(this.#root, name);
-      if (!this.#isPlainSnapshotDirectory(directory)) continue;
+      if (!(await this.#isPlainSnapshotDirectory(directory))) continue;
       if (referenced.has(name)) {
-        sweepStaleTemporaryFiles(directory, olderThan);
+        await sweepStaleTemporaryFilesAsync(directory, olderThan, signal);
         continue;
       }
-      let createdAt: number;
-      try {
-        const meta = this.#readMeta(name);
-        // A directory without readable meta is an unfinished or corrupt snapshot: age by mtime.
-        createdAt = meta ? meta.createdAt : statSync(directory).mtimeMs;
-      } catch (error) {
-        if (isNotFound(error)) continue;
-        createdAt = statSync(directory).mtimeMs;
-      }
-      if (createdAt >= olderThan) {
-        sweepStaleTemporaryFiles(directory, olderThan);
+      const age = await this.#createdAt(name, directory);
+      if (age === undefined) continue;
+      if (age >= olderThan) {
+        await sweepStaleTemporaryFilesAsync(directory, olderThan, signal);
         continue;
       }
-      rmSync(directory, { recursive: true, force: true });
+      await rm(directory, { recursive: true, force: true });
       removed.push(name);
     }
     return { removed };
@@ -199,32 +189,25 @@ export class FileEvidenceStore implements EvidenceStore {
   async trim(
     maxBytes: number,
     plan: Parameters<EvidenceStore["trim"]>[1],
+    signal?: AbortSignal,
   ): Promise<{ removed: string[]; bytes: number }> {
     const removed: string[] = [];
-    let names: string[];
-    try {
-      names = readdirSync(this.#root);
-    } catch (error) {
-      if (isNotFound(error)) return { removed, bytes: 0 };
-      throw error;
-    }
+    const names = await this.#listSnapshotNames();
+    if (names === undefined) return { removed, bytes: 0 };
     const snapshots: { name: string; bytes: number; createdAt: number }[] = [];
     let total = 0;
     for (const name of names) {
-      if (!ID.test(name)) continue;
+      signal?.throwIfAborted();
       const directory = join(this.#root, name);
-      if (!this.#isPlainSnapshotDirectory(directory)) continue;
-      let createdAt: number;
+      if (!(await this.#isPlainSnapshotDirectory(directory))) continue;
+      const createdAt = await this.#createdAt(name, directory);
+      if (createdAt === undefined) continue;
       let bytes: number;
       try {
-        const meta = this.#readMeta(name);
-        createdAt = meta ? meta.createdAt : statSync(directory).mtimeMs;
-        bytes = directoryBytes(directory);
+        bytes = await directoryBytes(directory);
       } catch (error) {
         if (isNotFound(error)) continue;
-        // Unreadable meta: age by mtime, as `collect` does.
-        createdAt = statSync(directory).mtimeMs;
-        bytes = directoryBytes(directory);
+        throw error;
       }
       total += bytes;
       // An unreferenced snapshot younger than `keepNewerThan` may be about to be named by a record
@@ -242,17 +225,48 @@ export class FileEvidenceStore implements EvidenceStore {
     );
     for (const snapshot of snapshots) {
       if (total <= maxBytes) break;
-      rmSync(join(this.#root, snapshot.name), { recursive: true, force: true });
+      signal?.throwIfAborted();
+      await rm(join(this.#root, snapshot.name), { recursive: true, force: true });
       removed.push(snapshot.name);
       total -= snapshot.bytes;
     }
     return { removed, bytes: total };
   }
 
-  /** False, with a warning, for a symlink or anything whose real path is not directly under the root. */
-  #isPlainSnapshotDirectory(directory: string): boolean {
+  /** The snapshot-id entries of the root, or undefined when the root does not exist. */
+  async #listSnapshotNames(): Promise<string[] | undefined> {
     try {
-      if (lstatSync(directory).isDirectory() && realpathSync(directory) === directory) return true;
+      return (await readdir(this.#root)).filter((name) => ID.test(name));
+    } catch (error) {
+      if (isNotFound(error)) return undefined;
+      throw error;
+    }
+  }
+
+  /**
+   * When a snapshot was created: its meta's `createdAt`, else (no readable meta: an unfinished or
+   * corrupt snapshot) the directory's mtime. Undefined when the snapshot vanished meanwhile.
+   */
+  async #createdAt(name: string, directory: string): Promise<number | undefined> {
+    try {
+      const meta = await this.#readMetaAsync(name);
+      if (meta) return meta.createdAt;
+    } catch (error) {
+      if (isNotFound(error)) return undefined;
+    }
+    try {
+      return (await lstat(directory)).mtimeMs;
+    } catch (error) {
+      if (isNotFound(error)) return undefined;
+      throw error;
+    }
+  }
+
+  /** False, with a warning, for a symlink or anything whose real path is not directly under the root. */
+  async #isPlainSnapshotDirectory(directory: string): Promise<boolean> {
+    try {
+      if ((await lstat(directory)).isDirectory() && (await realpath(directory)) === directory)
+        return true;
     } catch (error) {
       if (isNotFound(error)) return false;
       throw error;
@@ -263,18 +277,46 @@ export class FileEvidenceStore implements EvidenceStore {
     return false;
   }
 
+  /** `#readMeta` on `node:fs/promises`, with the same results and errors. */
+  async #readMetaAsync(id: string): Promise<EvidenceItem | undefined> {
+    if (!ID.test(id)) return undefined;
+    const file = join(this.#root, id, META_FILE);
+    let text: string;
+    try {
+      text = await readFile(file, "utf8");
+    } catch (error) {
+      if (isNotFound(error)) return undefined;
+      throw this.#unreadableMeta(id, file, error);
+    }
+    return this.#parseMeta(id, file, text);
+  }
+
   #readMeta(id: string): EvidenceItem | undefined {
     if (!ID.test(id)) return undefined;
     const file = join(this.#root, id, META_FILE);
-    let value: unknown;
+    let text: string;
     try {
-      value = JSON.parse(readFileSync(file, "utf8"));
+      text = readFileSync(file, "utf8");
     } catch (error) {
       if (isNotFound(error)) return undefined;
-      throw new Error(
-        `Evidence metadata ${file} is unreadable (${(error as Error).message}); remove the directory ${join(this.#root, id)} and attach the file again`,
-        { cause: error },
-      );
+      throw this.#unreadableMeta(id, file, error);
+    }
+    return this.#parseMeta(id, file, text);
+  }
+
+  #unreadableMeta(id: string, file: string, error: unknown): Error {
+    return new Error(
+      `Evidence metadata ${file} is unreadable (${(error as Error).message}); remove the directory ${join(this.#root, id)} and attach the file again`,
+      { cause: error },
+    );
+  }
+
+  #parseMeta(id: string, file: string, text: string): EvidenceItem {
+    let value: unknown;
+    try {
+      value = JSON.parse(text);
+    } catch (error) {
+      throw this.#unreadableMeta(id, file, error);
     }
     if (!Value.Check(tolerant(MetaSchema), value) || (value as { id?: unknown }).id !== id)
       throw new Error(
@@ -302,11 +344,11 @@ export class FileEvidenceStore implements EvidenceStore {
 }
 
 /** Sum of the sizes of the regular files directly inside a snapshot directory. */
-function directoryBytes(directory: string): number {
+async function directoryBytes(directory: string): Promise<number> {
   let total = 0;
-  for (const name of readdirSync(directory)) {
+  for (const name of await readdir(directory)) {
     try {
-      const info = lstatSync(join(directory, name));
+      const info = await lstat(join(directory, name));
       if (info.isFile()) total += info.size;
     } catch (error) {
       if (!isNotFound(error)) throw error;

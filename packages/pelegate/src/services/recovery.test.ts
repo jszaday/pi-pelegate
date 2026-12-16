@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { serviceWorld, type ServiceWorld } from "../../test/support/service-harness.ts";
@@ -331,6 +331,22 @@ test("recover: traced, and a rejecting Notifier does not fail it", async (t) => 
 });
 
 // -- collectGarbage ----------------------------------------------------------------------------
+
+test("gc: stale temp files in every mailbox are swept, fresh ones stay", async (t) => {
+  const { w, recovery } = setup(t);
+  const agent = await launchAgent(w, { label: "debris" });
+  const stale = join(agent.mailbox, ".state.json.aaa.tmp");
+  const fresh = join(agent.mailbox, ".state.json.bbb.tmp");
+  writeFileSync(stale, "partial");
+  writeFileSync(fresh, "being written");
+  const old = (w.clock.now() - w.settings.mailbox.retentionMs - 1) / 1000;
+  utimesSync(stale, old, old);
+  utimesSync(fresh, w.clock.now() / 1000, w.clock.now() / 1000);
+  const report = await recovery.collectGarbage();
+  assert.deepEqual(report.issues, []);
+  assert.equal(existsSync(stale), false);
+  assert.equal(existsSync(fresh), true);
+});
 
 test("gc: settled and exited mailboxes past retention are removed; fresh and running ones stay", async (t) => {
   const { w, recovery } = setup(t);

@@ -333,6 +333,15 @@ export class RecoveryService implements Recovery {
         `Mailbox cleanup failed (${describe(error)}); nothing more was removed from the mailbox store. Check the data directory and run again.`,
       );
     }
+    try {
+      for (const issue of await store.sweepTemporaryFiles(cutoff, signal))
+        report.issues.push(issue.message);
+    } catch (error) {
+      if (isAbortError(error) || signal?.aborted) throw error;
+      report.issues.push(
+        `Temporary-file cleanup failed (${describe(error)}); leftover temp files were not removed this round. Check the data directory and run again.`,
+      );
+    }
 
     try {
       report.reclaimedOrphans.push(...(await this.#sweepOrphans(signal)));
@@ -352,20 +361,20 @@ export class RecoveryService implements Recovery {
     }
 
     try {
-      const usage = this.#evidenceUsage();
+      const usage = await this.#evidenceUsage(signal);
       const referenced = usage?.referenced;
       if (usage === undefined || referenced === undefined) {
         report.issues.push(
           "Evidence cleanup was skipped because a mailbox could not be read, so its attachments might still be needed. Fix or remove the unreadable mailbox (see the other issues) and run again.",
         );
       } else {
-        const removed = await evidence.collect(cutoff, referenced);
+        const removed = await evidence.collect(cutoff, referenced, signal);
         report.removedEvidence = removed.removed.length;
         // The cap never removes a snapshot a record still awaiting its recipient names, nor one of a
         // mailbox that is not settled or exited (`usage.protected`), nor an unnamed one younger than
         // the retention cutoff (its record may be about to be written).
         const cap = settings.evidence.totalMaxBytes;
-        const trimmed = await evidence.trim(cap, { ...usage, keepNewerThan: cutoff });
+        const trimmed = await evidence.trim(cap, { ...usage, keepNewerThan: cutoff }, signal);
         report.removedEvidence += trimmed.removed.length;
         // Reported once per condition: again only after the total has fit.
         if (trimmed.bytes > cap) {
@@ -398,20 +407,25 @@ export class RecoveryService implements Recovery {
    * `settledAt`: per referenced id, the newest `updatedAt` (the mailbox's settle or exit time; the
    * state has no separate settle timestamp) among the mailboxes naming it.
    */
-  #evidenceUsage():
+  async #evidenceUsage(signal?: AbortSignal): Promise<
     | {
         referenced: Set<string>;
         protected: Set<string>;
         settledAt: Map<string, number>;
       }
-    | undefined {
-    const { store } = this.#d;
+    | undefined
+  > {
+    const { store, clock, settings } = this.#d;
+    // TODO(#204): the scan is one synchronous pass over every mailbox state; only the record reads below yield.
     const { entries, issues } = store.scan();
     if (issues.length > 0) return undefined;
     const referenced = new Set<string>();
     const protectedIds = new Set<string>();
     const settledAt = new Map<string, number>();
+    let read = 0;
     for (const { mailbox, state } of entries) {
+      // A turn for the event loop every `mailbox.gcBatchSize` mailboxes; nothing is held meanwhile.
+      if (read++ > 0 && read % settings.mailbox.gcBatchSize === 0) await clock.sleep(0, signal);
       const done = state.lifecycle === "settled" || state.lifecycle === "exited";
       for (const { record } of store.list(mailbox, ATTACHMENT_KINDS)) {
         const side = RECIPIENT_OF.get(record.kind);
@@ -435,6 +449,7 @@ export class RecoveryService implements Recovery {
     // One core id per sweep; an agent from another core, or one with no recorded core, is left alone
     // because its terminal's absence from this core's list proves nothing (R17).
     const coreId = (await hc.serverStatus(signal)).core.id;
+    // TODO(#204): a synchronous unscoped scan; it needs the same yielding scan as the mailbox sweep's.
     const { entries } = store.scan();
     const byPiSession = new Map(entries.map((e) => [e.state.piSessionId, e]));
     const rootOwner = (entry: MailboxEntry): string => {

@@ -17,6 +17,7 @@ import {
   writeFileSync,
   type Dirent,
 } from "node:fs";
+import { lstat, readdir, unlink } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 
 export const PRIVATE_FILE_MODE = 0o600; // pelegate-protocol: owner-only read/write permission bits for private files
@@ -214,6 +215,43 @@ export function sweepStaleTemporaryFiles(directory: string, olderThan: number): 
       const info = lstatSync(path);
       if (!info.isFile() || info.mtimeMs >= olderThan) continue;
       unlinkSync(path);
+      removed.push(name);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+  return removed;
+}
+
+/**
+ * `sweepStaleTemporaryFiles` on `node:fs/promises`: every call returns to the event loop, so a long
+ * sweep never holds the main thread. Same rules: only regular `.<name>.<uuid>.tmp` files last modified
+ * before `olderThan`, nothing through a symlink (lstat, never stat), and a `directory` that is a
+ * link or not a directory is skipped. A directory swapped to a link between the check and an unlink
+ * is the accepted race of #48, no wider than in the synchronous version. `signal` ends the sweep early.
+ */
+export async function sweepStaleTemporaryFilesAsync(
+  directory: string,
+  olderThan: number,
+  signal?: AbortSignal,
+): Promise<string[]> {
+  let names: string[];
+  try {
+    if (!(await lstat(directory)).isDirectory()) return [];
+    names = await readdir(directory);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+  const removed: string[] = [];
+  for (const name of names) {
+    if (!TEMPORARY_FILE.test(name)) continue;
+    signal?.throwIfAborted();
+    const path = join(directory, name);
+    try {
+      const info = await lstat(path);
+      if (!info.isFile() || info.mtimeMs >= olderThan) continue;
+      await unlink(path);
       removed.push(name);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
