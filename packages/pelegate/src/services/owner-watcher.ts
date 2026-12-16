@@ -4,9 +4,10 @@
 // Decisions:
 // - Delivery is at-least-once with dedupe by record id (amendments A9, R4). A record is marked
 //   processed (side "owner") only on the notifier's delivery receipt (`deliver(notice, onDelivered)`),
-//   i.e. once pi has the message, not when `deliver` returns: a notice held for a dialog or a
-//   coalescing window is still only in memory then. A crash, or a notifier that is shut down
-//   while holding it, leaves the record unprocessed and it is delivered again after a restart.
+//   i.e. once the message is in the owner's session, not when `deliver` returns: a notice held for
+//   a dialog or a coalescing window, or queued in pi's memory for a running turn, is not yet. A
+//   crash, or a notifier that is shut down while holding it, leaves the record unprocessed and it
+//   is delivered again after a restart.
 //   A notifier passed here must call the receipt or the failure callback, or its records are never
 //   marked. A throw from `deliver`, or a failure the notifier reports afterwards (`onFailed`: pi
 //   accepted the call and later rejected the message), leaves the record unprocessed, holds every

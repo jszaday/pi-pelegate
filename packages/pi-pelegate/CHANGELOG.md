@@ -11,6 +11,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 
+- A child's result or notice delivered to an owner that was mid-turn was marked processed as soon as pi queued it, so pressing Escape (which clears pi's queue) lost it for good. Such a notice now counts as delivered only when the running turn takes it (pi's `message_end`); one dropped by an abort is sent again once the run settles. Peer messages now wait for the same receipt. A duplicate is possible when a run is aborted without clearing the queue (precedent: pi-herdsman issue 926).
 - `npm run version:sync` copies the root changelog into both packages. (#124)
 - Reading evidence whose snapshot was removed by cleanup now says the `evidence.totalMaxBytes` cap (or `mailbox.retentionMs`) removed it and what to do, instead of "it may have been collected or never existed". (#52)
 - The catalog neutrality test checks only the generalist definition's content, so a checkout path containing a project name no longer fails it. (#156)

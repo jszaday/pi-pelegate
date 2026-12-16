@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { peerMessage } from "../kinds/peer-message.ts";
 import { KINDS } from "../kinds/registry.ts";
 import type { Outcome, ServiceErrorCode } from "../ports/services.ts";
 import type { Settings } from "../settings/schema.ts";
@@ -448,6 +449,32 @@ test("a rejected delivery is retried after mailbox.deliveryRetryMs, in order", a
     bob.notifier.delivered.map((n) => /\n(one|two)\n<\/pelegate>$/.exec(n.content)?.[1]),
     ["one", "two"],
   );
+});
+
+test("a peer message is marked processed only on the receipt; a later failure retries it (FM-01)", async (t) => {
+  const p = peersWorld(t);
+  const alice = await p.session(ALICE, "alice");
+  const bob = await p.session(BOB, "bob");
+  await bob.svc.start();
+  bob.notifier.holdReceipts = true;
+  expectOk(await alice.svc.message({ peer: BOB, message: "queued" }));
+  p.poll();
+  const inbox = p.store.peerInbox(BOB);
+  const [stored] = p.store.list(inbox, [peerMessage.name]);
+  assert.equal(bob.notifier.delivered.length, 1);
+  assert.equal(
+    p.store.isProcessed(inbox, "peer", stored!.record.id),
+    false,
+    "handed to pi but not yet in the session: not processed",
+  );
+  p.poll();
+  assert.equal(bob.notifier.delivered.length, 1, "not sent again while it waits for the receipt");
+
+  bob.notifier.failHeld(new Error("pi dropped the queued notice"));
+  bob.notifier.holdReceipts = false;
+  p.w.clock.advance(p.settings.mailbox.deliveryRetryMs);
+  assert.equal(bob.notifier.delivered.length, 2, "the dropped message is sent again");
+  assert.equal(p.store.isProcessed(inbox, "peer", stored!.record.id), true);
 });
 
 test("stop removes the labels, is idempotent and ends delivery (R1)", async (t) => {

@@ -168,10 +168,12 @@ export interface Notifier {
   /**
    * Inject `notice` into the conversation. Throws only if pi rejects the message.
    *
-   * `onDelivered` is the delivery receipt: called at most once, only after pi has accepted the
-   * message, which may be before `deliver` returns or much later (a notice held for an open dialog
-   * or a coalescing window). It is never called for a notice that is dropped or still held when the
-   * notifier shuts down. A caller that must not lose the notice (the owner watcher marking a
+   * `onDelivered` is the delivery receipt: called at most once, only once the message is in the
+   * owner's session, which may be before `deliver` returns or much later (a notice held for an open
+   * dialog or a coalescing window, or queued by the host for a running turn). A message the host
+   * only queued in memory, where the user can clear it, is not delivered yet; if the host drops it,
+   * that is reported through `onFailed`. It is never called for a notice that is dropped or still
+   * held when the notifier shuts down. A caller that must not lose the notice (the owner watcher marking a
    * mailbox record processed) waits for it; an implementer that has no later stage may call it
    * before returning, and callers that pass no receipt are unaffected.
    *
