@@ -5,14 +5,14 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { packedManifest, pendingBackups } from "../scripts/pack-rewrite.ts";
+import { missingTargets, packedManifest, pendingBackups } from "../scripts/pack-rewrite.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const SCRIPT = join(here, "..", "scripts", "pack-rewrite.ts");
 
 const source = {
   name: "demo",
-  bin: { demo: "./src/cli/main.ts" },
+  bin: { demo: "./bin/demo.js" },
   exports: {
     "./core/*": "./src/core/*.ts",
     "./experimental/claude": "./src/experimental/claude.ts",
@@ -22,9 +22,9 @@ const source = {
   files: ["src", "!src/**/*.test.ts", "claude-plugin", "NOTICE"],
 };
 
-test("packedManifest points bin and exports at dist, drops test-only exports and src from files", () => {
+test("packedManifest points exports at dist, keeps bin, drops test-only exports and src from files", () => {
   const packed = packedManifest(source);
-  assert.deepEqual(packed.bin, { demo: "./dist/cli/main.js" });
+  assert.deepEqual(packed.bin, { demo: "./bin/demo.js" });
   assert.deepEqual(packed.exports, {
     "./core/*": { types: "./dist/core/*.d.ts", default: "./dist/core/*.js" },
     "./experimental/claude": {
@@ -34,7 +34,62 @@ test("packedManifest points bin and exports at dist, drops test-only exports and
     "./package.json": "./package.json",
   });
   assert.deepEqual(packed.files, ["dist", "claude-plugin", "NOTICE"]);
-  assert.equal(source.bin.demo, "./src/cli/main.ts", "the source manifest is not mutated");
+  assert.equal(source.exports["./core/*"], "./src/core/*.ts", "the source manifest is not mutated");
+});
+
+// npm publish uploads the source manifest, so a bin the rewrite would have to move links nothing
+// after a registry install (#217); the pack must fail instead.
+test("packedManifest refuses a bin that only the rewritten manifest could reach", () => {
+  for (const file of ["./src/cli/main.ts", "./src/cli/main.js", "src/cli/main.js", "./bin/demo.ts"])
+    assert.throws(
+      () => packedManifest({ ...source, bin: { demo: file } }),
+      /npm publish uploads the source manifest.*Action: point it at a JavaScript launcher outside src\//,
+      file,
+    );
+  assert.throws(
+    () => packedManifest({ ...source, name: "@scope/demo", bin: "./src/cli/main.ts" }),
+    /bin\["demo"\] is "\.\/src\/cli\/main\.ts"/,
+    "a string bin is one command named after the unscoped package",
+  );
+});
+
+test("packedManifest accepts a JavaScript bin outside src/, with or without a leading ./", () => {
+  for (const bin of [{ demo: "./bin/demo.js" }, { demo: "bin/demo.js" }, "bin/demo.js"])
+    assert.deepEqual(packedManifest({ ...source, bin }).bin, bin);
+});
+
+test("missingTargets lists bin and exports targets the tarball does not contain", () => {
+  const files = ["bin/demo.js", "dist/core/a.js", "dist/core/a.d.ts", "package.json"];
+  const packed = packedManifest(source);
+  assert.deepEqual(missingTargets(packed, files), [
+    "./dist/experimental/claude.d.ts",
+    "./dist/experimental/claude.js",
+  ]);
+  assert.deepEqual(
+    missingTargets(packed, [
+      ...files,
+      "dist/experimental/claude.js",
+      "dist/experimental/claude.d.ts",
+    ]),
+    [],
+  );
+  // The 0.3.0 upload: bin and exports at the TypeScript source that the tarball does not ship.
+  assert.deepEqual(
+    missingTargets(
+      { bin: { demo: "./src/cli/main.ts" }, exports: { "./core/*": "./src/core/*.ts" } },
+      files,
+    ),
+    ["./src/cli/main.ts", "./src/core/*.ts"],
+  );
+  assert.deepEqual(missingTargets({ name: "demo", bin: "./bin/other.js" }, files), [
+    "./bin/other.js",
+  ]);
+  assert.deepEqual(missingTargets({ name: "demo", bin: "bin/demo.js" }, files), []);
+  // A wildcard needs at least one character, as node's subpath patterns do.
+  assert.deepEqual(
+    missingTargets({ exports: { "./core/*": "./dist/core/*.js" } }, ["dist/core/.js"]),
+    ["./dist/core/*.js"],
+  );
 });
 
 test("packedManifest refuses an exports map that is already in object form", () => {
@@ -92,7 +147,7 @@ test("a successful prepack rewrites the manifest and postpack restores it byte f
   const pre = run(dir, "prepack");
   assert.equal(pre.status, 0, pre.stderr);
   const packed = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as { bin: object };
-  assert.deepEqual(packed.bin, { demo: "./dist/cli/main.js" });
+  assert.deepEqual(packed.bin, { demo: "./bin/demo.js" });
   assert.ok(existsSync(join(dir, "dist", "core", "a.js")));
   assert.ok(existsSync(join(dir, "dist", "definitions", "agents", "x.md")), "assets are copied");
   // Interrupted here: a second prepack must refuse instead of backing up the rewritten file.

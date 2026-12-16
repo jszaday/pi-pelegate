@@ -1,9 +1,13 @@
 // Packs both workspace packages, installs the tarballs into an empty temp directory and checks what
 // a user gets: `pelegate --help` and `--version` run from the installed copy (built `dist/`, no type
 // stripping), pelegate's subpaths import, the experimental subpath imports, the test helpers are not
-// exported, and the installed pi-pelegate resolves `pelegate` to the same installed copy.
+// exported, and the installed pi-pelegate resolves `pelegate` to the same installed copy. It also
+// checks that every `bin` and `exports` target of the packed manifest is in the tarball, and
+// publishes pelegate to a throwaway loopback registry (`scripts/registry-stub.ts`, never the real
+// one) and installs it globally from there, since npm links commands from the manifest it uploaded,
+// not from the tarball (#217).
 //   node scripts/pack-smoke.ts        (also `npm run pack:smoke`)
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -17,16 +21,22 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { missingTargets } from "./pack-rewrite.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const work = mkdtempSync(join(tmpdir(), "pelegate-pack-smoke-"));
 
-function run(command: string, args: string[], cwd: string): string {
+function run(
+  command: string,
+  args: string[],
+  cwd: string,
+  env: Record<string, string> = {},
+): string {
   const result = spawnSync(command, args, {
     cwd,
     encoding: "utf8",
     // A user's npm config (tokens, registries) must not leak into or change this run.
-    env: { ...process.env, NPM_CONFIG_USERCONFIG: "/dev/null" },
+    env: { ...process.env, NPM_CONFIG_USERCONFIG: "/dev/null", ...env },
   });
   if (result.status !== 0)
     throw new Error(
@@ -38,6 +48,83 @@ function run(command: string, args: string[], cwd: string): string {
 function expect(condition: boolean, message: string): void {
   if (!condition) throw new Error(`pack smoke failed: ${message}`);
   console.log(`ok: ${message}`);
+}
+
+/**
+ * Publishes pelegate (and the typebox peer it needs to run) to a loopback stub registry and installs
+ * it globally into a temp prefix, as `npm install --global @jszaday/pelegate` does for a user. The npm
+ * config is a temp file naming only the stub, so neither a user's registry nor a token is involved.
+ */
+async function registryInstall(version: string): Promise<void> {
+  const stub = spawn(process.execPath, [join(root, "scripts", "registry-stub.ts")], {
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  try {
+    const url = await new Promise<string>((resolve, reject) => {
+      // A test-script bound, not a user setting: the stub listens in well under a second.
+      const timer = setTimeout(
+        () => reject(new Error("registry stub did not print its listening line within 10 s")),
+        10_000,
+      );
+      stub.once("close", () => clearTimeout(timer));
+      stub.stdout.once("data", () => clearTimeout(timer));
+      stub.once("error", reject);
+      stub.once("exit", (code) =>
+        reject(new Error(`registry stub exited ${code} before listening`)),
+      );
+      stub.stdout.once("data", (chunk: Buffer) => {
+        const match = /^listening (http:\/\/127\.0\.0\.1:\d+\/)/.exec(chunk.toString("utf8"));
+        if (match) resolve(match[1]!);
+        else reject(new Error(`unexpected registry stub output: ${chunk.toString("utf8")}`));
+      });
+    });
+    const npmrc = join(work, "stub.npmrc");
+    writeFileSync(
+      npmrc,
+      `registry=${url}\n@jszaday:registry=${url}\n${url.slice("http:".length)}:_authToken=loopback-stub\n`,
+    );
+    const env = {
+      NPM_CONFIG_USERCONFIG: npmrc,
+      NPM_CONFIG_GLOBALCONFIG: "/dev/null",
+      npm_config_registry: url,
+      npm_config_cache: join(work, "stub-cache"),
+    };
+    const peer = join(work, "peer");
+    mkdirSync(peer);
+    run(
+      "npm",
+      ["pack", join(root, "node_modules", "typebox"), "--pack-destination", peer],
+      root,
+      env,
+    );
+    run("npm", ["publish", join(peer, readdirSync(peer)[0]!), "--registry", url], root, env);
+    run("npm", ["publish", "-w", "@jszaday/pelegate", "--registry", url], root, env);
+    const prefix = join(work, "global");
+    run(
+      "npm",
+      [
+        "install",
+        "--global",
+        "--prefix",
+        prefix,
+        "--no-audit",
+        "--no-fund",
+        "@jszaday/pelegate",
+        "--registry",
+        url,
+      ],
+      work,
+      env,
+    );
+    const command = join(prefix, "bin", "pelegate");
+    expect(existsSync(command), "a global install from a registry links the pelegate command");
+    expect(
+      run(command, ["--version"], work).trim() === `pelegate ${version}`,
+      "the globally installed pelegate command runs",
+    );
+  } finally {
+    stub.kill();
+  }
 }
 
 try {
@@ -63,6 +150,28 @@ try {
   );
   const files = readdirSync(tarballs).sort();
   expect(files.length === 2, `two tarballs: ${files.join(", ")}`);
+  const pelegateTarball = join(
+    tarballs,
+    files.find((f) => f.startsWith("jszaday-pelegate-"))!,
+  );
+  const packedFiles = run("tar", ["-tzf", pelegateTarball], work)
+    .split("\n")
+    .filter((line) => line.startsWith("package/"))
+    .map((line) => line.slice("package/".length));
+  const packedManifest = JSON.parse(
+    run("tar", ["-xOzf", pelegateTarball, "package/package.json"], work),
+  ) as { bin: Record<string, string>; exports: Record<string, string | Record<string, string>> };
+  const missing = missingTargets(packedManifest, packedFiles);
+  expect(
+    missing.length === 0,
+    `every bin and exports target of the packed manifest is in the tarball (missing: ${missing.join(", ") || "none"})`,
+  );
+  // npm publish uploads the source manifest, so its bin must already be the packed one (#217).
+  const sourceBin = (JSON.parse(before) as { bin: Record<string, string> }).bin;
+  expect(
+    JSON.stringify(sourceBin) === JSON.stringify(packedManifest.bin),
+    `the source bin ${JSON.stringify(sourceBin)} is the packed bin ${JSON.stringify(packedManifest.bin)}`,
+  );
 
   const install = join(work, "install");
   mkdirSync(install);
@@ -109,7 +218,7 @@ try {
   const manifest = JSON.parse(
     readFileSync(join(install, "node_modules", "@jszaday", "pelegate", "package.json"), "utf8"),
   ) as { bin: Record<string, string>; exports: Record<string, unknown> };
-  expect(manifest.bin.pelegate === "./dist/cli/main.js", "the installed bin points at dist");
+  expect(manifest.bin.pelegate === "./bin/pelegate.js", "the installed bin is the launcher");
   expect(
     !JSON.stringify(manifest.exports).includes("/src/") && !("./testing/*" in manifest.exports),
     "the installed exports point at dist and omit the test helpers",
@@ -148,19 +257,7 @@ try {
   const alone = join(work, "alone");
   mkdirSync(alone);
   writeFileSync(join(alone, "package.json"), '{ "name": "alone", "private": true }\n');
-  run(
-    "npm",
-    [
-      "install",
-      "--no-audit",
-      "--no-fund",
-      join(
-        tarballs,
-        files.find((f) => f.startsWith("jszaday-pelegate-"))!,
-      ),
-    ],
-    alone,
-  );
+  run("npm", ["install", "--no-audit", "--no-fund", pelegateTarball], alone);
   expect(
     existsSync(join(alone, "node_modules", "typebox")),
     "a standalone install of pelegate also installs the typebox peer",
@@ -188,6 +285,7 @@ try {
     readFileSync(join(piDir, "src", "index.ts"), "utf8").includes('from "@jszaday/pelegate/'),
     "pi-pelegate ships its TypeScript entry and imports pelegate by name",
   );
+  await registryInstall(version);
   console.log("pack smoke passed");
 } finally {
   rmSync(work, { recursive: true, force: true });

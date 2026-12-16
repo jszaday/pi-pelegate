@@ -20,9 +20,10 @@
     "directory": "packages/pelegate"
   },
   "bin": {
-    "pelegate": "./src/cli/main.ts"
+    "pelegate": "./bin/pelegate.js"
   },
   "files": [
+    "bin",
     "src",
     "!src/**/*.test.ts",
     "claude-plugin",
