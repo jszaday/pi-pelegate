@@ -15,7 +15,7 @@ import {
   type FSWatcher,
   type Stats,
 } from "node:fs";
-import { lstat as lstatAsync, readdir as readdirAsync } from "node:fs/promises";
+import { lstat as lstatAsync, readdir as readdirAsync, rm as rmAsync } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import type { TSchema } from "typebox";
 import { tolerant } from "./tolerant.ts";
@@ -87,6 +87,8 @@ const STATE_FILE = "state.json";
 const STARTUP_FILE = "startup.json";
 const BOOTSTRAP_FILE = "bootstrap.json";
 const CLAIM_FILE = ".starting";
+/** A removed mailbox's directory is renamed to `<prefix><name>.<uuid>` until its files are deleted; no mailbox directory name starts with a dot. */
+const TOMBSTONE_PREFIX = ".removed.";
 /** Quarantine directory for record files `list` could not read; ignored by every listing and signature. */
 const REJECTED_DIR = "rejected";
 const SEQ_FILE = ".seq";
@@ -1390,15 +1392,25 @@ export class FileMailboxStore implements MailboxStore {
     const sweep = this.collectBatches(olderThan, Number.POSITIVE_INFINITY);
     for (;;) {
       const step = sweep.next();
-      if (step.done) return step.value;
+      if (!step.done) continue;
+      // One pass has no event loop to spare, so the tombstones it left are deleted here, with
+      // any a crashed pass left behind.
+      for (const name of listNames(this.#mailboxRoot))
+        if (name.startsWith(TOMBSTONE_PREFIX))
+          rmSync(join(this.#mailboxRoot, name), { recursive: true, force: true });
+      return step.value;
     }
   }
 
   /**
    * `collect` in steps: it yields (nothing held: no claim, no lock) before each removal attempt
-   * after the first `batchSize` since the last yield, so the caller can give the event loop a turn
-   * and a large sweep never blocks it for long (its scan yields every `batchSize` mailboxes too).
+   * after the first, so the caller can give the event loop a turn and a large sweep never blocks it
+   * for long (its scan yields every `batchSize` mailboxes).
    * The returned report is the same as `collect`'s.
+   * A removed mailbox is renamed to a tombstone (`TOMBSTONE_PREFIX`) under its claim and its files
+   * are left there, so a step costs the claim and the checks, not a recursive delete. The tombstone
+   * is not a mailbox to any reader (its name is not a mailbox directory name); `sweepTemporaryFiles`
+   * deletes it asynchronously, and a tombstone a crash left is deleted by the next sweep.
    * The scan is a snapshot, so each candidate is checked again under its claim: a mailbox resumed
    * during a yield is no longer settled or exited, or no longer past retention, and is kept.
    */
@@ -1407,13 +1419,11 @@ export class FileMailboxStore implements MailboxStore {
     // The scan yields too (every `batchSize` mailboxes), so no part of the sweep holds the thread for the whole store.
     const { entries, issues } = yield* this.scanBatches(batchSize);
     report.issues.push(...issues);
-    let attempts = 0;
     for (const { mailbox, state } of entries) {
       if (state.lifecycle !== "settled" && state.lifecycle !== "exited") continue;
       if (state.updatedAt >= olderThan) continue;
-      // TODO(#220): each step runs batchSize removals back to back, about 65 sync file calls per removed mailbox, so one step blocks for that many calls (680 ms at 2 ms per call).
-      if (attempts > 0 && attempts % batchSize === 0) yield;
-      attempts += 1;
+      // A turn before every removal, the first included (the last scan step must not share one), not every `batchSize`: a removal's claim and checks are about 28 file calls (56 ms at 2 ms per call), so five together would block for 0.3 s.
+      yield;
       try {
         // A live startup claim means the mailbox is being resumed right now: leave it. The claim
         // is the same durable lock a resume takes, since they share its path. Only the directory
@@ -1435,7 +1445,7 @@ export class FileMailboxStore implements MailboxStore {
           const current = this.readState(mailbox);
           if (current === undefined) {
             // Vanished or emptied since the scan; nothing but the claim is left to clean up.
-            this.remove(mailbox);
+            this.retire(mailbox);
             continue;
           }
           if (
@@ -1450,9 +1460,9 @@ export class FileMailboxStore implements MailboxStore {
             continue;
           }
           this.#kept.delete(mailbox);
-          // Delete while still holding the claim, so a resume cannot start writing into a
+          // Retire while still holding the claim, so a resume cannot start writing into a
           // mailbox that is about to disappear. Releasing a claim whose directory is gone is a no-op.
-          this.remove(mailbox);
+          this.retire(mailbox);
         } finally {
           release();
         }
@@ -1462,6 +1472,28 @@ export class FileMailboxStore implements MailboxStore {
       }
     }
     return report;
+  }
+
+  /**
+   * Public so a test can observe that the claim is held at that point, like `remove`; not part of the `MailboxStore` port.
+   * Takes a mailbox out of the store with one rename, which is the logical removal (atomic, like
+   * the `state.json` unlink `remove` starts with). Its files stay under a tombstone name until
+   * `sweepTemporaryFiles` deletes them. The caller holds the claim; the claim lives in the renamed
+   * directory and goes with it, and releasing it finds its directory gone.
+   */
+  retire(mailbox: MailboxId): void {
+    const path = this.#assertManaged(mailbox);
+    // Like `remove`: nothing may serve this state after the rename. A cached read stats first and
+    // would miss anyway, but the entry must not outlive the mailbox. The scope and label maps are
+    // left to #forget, as `remove` leaves them: the root relisting this resets prunes them.
+    this.#stateCache.delete(join(path, STATE_FILE));
+    try {
+      renameSync(path, join(dirname(path), `${TOMBSTONE_PREFIX}${basename(path)}.${randomUUID()}`));
+    } catch (error) {
+      if (!isNotFound(error)) throw error;
+    }
+    this.#modeVerified.delete(path);
+    this.#rootListing = undefined;
   }
 
   /** Reports a mailbox kept for an unprocessed result once per store instance, not on every sweep. */
@@ -1515,7 +1547,8 @@ export class FileMailboxStore implements MailboxStore {
    * Deletes `.<name>.<uuid>.tmp` debris older than `olderThan` from every surviving mailbox and peer
    * inbox. Asynchronous (`node:fs/promises`, one directory at a time): each awaited call returns to the
    * event loop, so a store with thousands of directories never blocks the session, and `signal` ends
-   * it between directories. Returns the problems found, bounded by `mailbox.issueLimit`.
+   * it between directories. It also deletes the tombstones of mailboxes `collectBatches` removed
+   * (mailbox root only). Returns the problems found, bounded by `mailbox.issueLimit`.
    */
   async sweepTemporaryFiles(olderThan: number, signal?: AbortSignal): Promise<MailboxIssue[]> {
     const issueLimit = this.#o.settings().mailbox.issueLimit;
@@ -1526,6 +1559,11 @@ export class FileMailboxStore implements MailboxStore {
         try {
           // Never follow a link out of the root: a sweep deletes files.
           if (!(await lstatAsync(inbox)).isDirectory()) continue;
+          if (root === this.#mailboxRoot && basename(inbox).startsWith(TOMBSTONE_PREFIX)) {
+            // Already logically removed (by a sweep here, or by one that crashed before deleting it).
+            await rmAsync(inbox, { recursive: true, force: true });
+            continue;
+          }
           await sweepStaleTemporaryFilesAsync(inbox, olderThan, signal);
           for (const directory of this.#directories)
             await sweepStaleTemporaryFilesAsync(join(inbox, directory), olderThan, signal);

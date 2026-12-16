@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import fs, {
   mkdtempSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -240,4 +241,58 @@ test("scanBatches always reads fresh", (t) => {
     while (!steps.next().done);
     assert.equal(reads(), run);
   }
+});
+
+/** The one tombstone directory `retire` left in the mailbox root. */
+function tombstone(): string {
+  const names = readdirSync(root()).filter((name) => name.startsWith(".removed."));
+  assert.equal(names.length, 1);
+  return join(root(), names[0]!);
+}
+
+test("retire drops the cached state: the mailbox put back under its name is parsed again", (t) => {
+  const { store, box } = seeded();
+  assert.equal(store.readState(box, CACHED)?.cwd, "/work");
+  const reads = countReads(t);
+  store.retire(box);
+  // No read in between: a cached read of the missing file would itself drop the entry. Put the very
+  // same files back (same inode, mtime and ctime) to see whether one survived the retire.
+  renameSync(tombstone(), box);
+  assert.equal(store.readState(box, CACHED)?.cwd, "/work");
+  assert.equal(reads(), 1, "the entry was dropped, so the restored file was parsed again");
+});
+
+test("control: a rename away and back that is not a retire leaves the cache entry usable", (t) => {
+  const { store, box } = seeded();
+  assert.equal(store.readState(box, CACHED)?.cwd, "/work");
+  const reads = countReads(t);
+  renameSync(box, join(root(), ".moved"));
+  renameSync(join(root(), ".moved"), box);
+  assert.equal(store.readState(box, CACHED)?.cwd, "/work");
+  assert.equal(reads(), 0, "the probe can see a surviving entry");
+});
+
+test("a tombstone is no mailbox: cached and default scans and scanBatches skip it, reading nothing of it", (t) => {
+  const { store, box } = seeded();
+  const live = store.locate(OWN, "other");
+  store.writeState(live, agentState({ scopeId: OWN, label: "other", cwd: "/live" }));
+  age(join(live, "state.json"));
+  store.scan(undefined, CACHED);
+  store.retire(box);
+  assert.ok(tombstone());
+  const reads = countReads(t);
+  const live1 = (entries: readonly { mailbox: string }[]) => entries.map((e) => e.mailbox);
+  for (const scan of [
+    store.scan(undefined, CACHED),
+    store.scan(undefined),
+    store.scan(OWN, CACHED),
+  ]) {
+    assert.deepEqual(live1(scan.entries), [live]);
+    assert.deepEqual(scan.issues, []);
+  }
+  const steps = store.scanBatches(1);
+  let step = steps.next();
+  while (!step.done) step = steps.next();
+  assert.deepEqual(live1(step.value.entries), [live]);
+  assert.equal(reads(), 2, "only the live mailbox was parsed, by the default scan and scanBatches");
 });

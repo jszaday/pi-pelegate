@@ -453,7 +453,8 @@ test("gc (R18): symlinks in the mailbox and evidence roots are refused; files ou
   mkdirSync(join(w.dir, "evidence"), { recursive: true });
   symlinkSync(outside, join(w.dir, "evidence", w.ids.uuid()));
   w.clock.advance(w.settings.mailbox.retentionMs + 1);
-  const report = await recovery.collectGarbage();
+  // Driven: the fake clock's turn before the removal attempt never elapses on its own.
+  const report = await drive(w, () => recovery.collectGarbage());
   assert.ok(existsSync(decoy), "nothing outside the data root was deleted");
   assert.ok(existsSync(join(outside, "state.json")));
   assert.equal(report.removedMailboxes, 0);
@@ -929,10 +930,10 @@ test("gc (#170): a large sweep gives the event loop a turn between batches, and 
   assert.deepEqual(
     sleeps.slice(0, 4),
     [0, 0, 0, 0],
-    "the sweep yields every 5 mailboxes while it scans and every 5 removals",
+    "the sweep yields every 5 mailboxes while it scans, then before each removal",
   );
-  // Four turns while the scan lists 23 mailboxes, four while it reads them, four between the 23 removals.
-  assert.equal(sleeps.filter((ms) => ms === 0).length, 12);
+  // Four turns while the scan lists 23 mailboxes, four while it reads them, one before each of the 23 removals (#220).
+  assert.equal(sleeps.filter((ms) => ms === 0).length, 4 + 4 + 23);
 });
 
 test("gc (#170): a timer interleaves with a large sweep, which a single synchronous pass would starve", async (t) => {
