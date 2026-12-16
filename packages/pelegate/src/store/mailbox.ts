@@ -707,17 +707,34 @@ export class FileMailboxStore implements MailboxStore {
     return this.#observe(
       () => [
         root,
-        ...[...this.#scopes]
-          .filter(([, scope]) => scopeId === undefined || scope === scopeId)
-          .flatMap(([name]) => {
-            const path = join(root, name);
-            return content ? [path, ...this.#directories.map((d) => join(path, d))] : [path];
-          }),
+        ...this.#watchedNames(scopeId).flatMap((name) => {
+          const path = join(root, name);
+          return content ? [path, ...this.#directories.map((d) => join(path, d))] : [path];
+        }),
       ],
       () => this.#scopedSignature(scopeId, content),
       onChange,
       { skipUnchanged: true },
     );
+  }
+
+  /**
+   * The mailbox directories `watchAll` keeps a watch on: those of `scopeId` (all when undefined)
+   * and those whose scope is not known yet (claimed but no state written, or unreadable). A
+   * directory in the second group is watched so that the state written into it later is seen by
+   * an event; once its scope is learned as another one, it drops out here.
+   */
+  #watchedNames(scopeId: string | undefined): string[] {
+    try {
+      return listNames(this.#mailboxRoot).filter((name) => {
+        if (!MAILBOX_DIR_PATTERN.test(name)) return false;
+        const scope = this.#scopes.get(name);
+        return scopeId === undefined || scope === undefined || scope === scopeId;
+      });
+    } catch {
+      // The root cannot be listed: the signature read reports it, and the poll retries.
+      return [];
+    }
   }
 
   /**
