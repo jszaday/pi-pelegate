@@ -16,7 +16,8 @@
 // tool-registered event), so that case cannot be detected. An earlier-loaded extension that
 // registers the name after pelegate did (for example from a command or event handler) does win,
 // and `ToolInfo.sourceInfo` of `getAllTools` then names it: `recheck` compares it with the source
-// seen right after pelegate registered.
+// seen right after pelegate registered. Reopen #155 when pi exposes shadowed registrations or a
+// registration event, which would make the load-after case detectable too.
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { TSchema } from "typebox";
