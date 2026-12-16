@@ -1,0 +1,224 @@
+// Idle owner watching a store of a few hundred mailboxes in many scopes while foreign-scope children
+// write their state, as ChildRuntime heartbeats do. Unit of work: one foreign state write. Catches a
+// write that wakes every watcher (a chmod of the mailbox directory on each write, issue 142): each
+// wake-up costs a full store scan.
+import { join } from "node:path";
+import type { Counters } from "../counters.ts";
+import { importFrom } from "../load-tree.ts";
+
+const OWNER = "bench-owner";
+const FOREIGN_SCOPES = 40;
+const MAILBOXES_PER_SCOPE = 7; // 280 foreign mailboxes, plus the owner's 5
+const WRITERS = 12; // distinct foreign mailboxes that heartbeat
+const ROUNDS = 2; // measured writes = WRITERS * ROUNDS
+const SETTLE_MS = 150; // time for inotify events and the watcher's zero-delay coalescing to drain
+// The fallback poll is pushed out of the window so only fs events cause wake-ups: counts then do
+// not depend on how long the window took.
+const FALLBACK_POLL_MS = 3_600_000;
+const uuid = (n: number): string => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+export default {
+  name: "idle-watch",
+  unit: "foreign state write",
+  async run(ctx: { tree: string; counters: Counters; tmpDir: string }) {
+    const { tree, counters, tmpDir } = ctx;
+    const imp = (p: string) => importFrom(tree, `packages/pelegate/src/${p}`);
+    let mods: any;
+    try {
+      const [store, kinds, schema, clock, status, messaging, ownerSide, fakeHc] = await Promise.all(
+        [
+          imp("store/mailbox.ts"),
+          imp("kinds/registry.ts"),
+          imp("settings/schema.ts"),
+          imp("adapters/node-clock.ts"),
+          imp("services/status-tracker.ts"),
+          imp("services/messaging.ts"),
+          imp("runtime/owner-side.ts"),
+          importFrom(tree, "packages/pelegate/test/support/fake-hc.ts"),
+        ],
+      );
+      mods = { store, kinds, schema, clock, status, messaging, ownerSide, fakeHc };
+    } catch (error) {
+      return { skipped: `modules not loadable from this tree: ${String(error).split("\n")[0]}` };
+    }
+    const { FileMailboxStore } = mods.store;
+    const settings = {
+      ...mods.schema.DEFAULTS,
+      mailbox: { ...mods.schema.DEFAULTS.mailbox, watchFallbackPollMs: FALLBACK_POLL_MS },
+    };
+    const clock = mods.clock.createNodeClock();
+    const makeStore = () =>
+      new FileMailboxStore({
+        mailboxRoot: join(tmpDir, "mailboxes"),
+        peersRoot: join(tmpDir, "peers"),
+        locksDir: join(tmpDir, "locks"),
+        kinds: mods.kinds.KINDS,
+        settings: () => settings,
+        clock,
+      });
+
+    // Population, built through the store API like a real session would.
+    const setupStore = makeStore();
+    const T0 = Date.now();
+    let counter = 0;
+    const make = (scopeId: string, owner: string, label: string, working: boolean) => {
+      const runId = uuid(100000 + counter);
+      const requestId = uuid(200000 + counter);
+      counter++;
+      const mailbox = setupStore.locate(scopeId, label);
+      const base = { version: 1, runId, ownerSessionId: owner, scopeId, label };
+      const state = {
+        ...base,
+        piSessionId: `pi-${label}-${counter}`,
+        definition: "scout",
+        cwd: "/work",
+        depth: 1,
+        updatedAt: T0,
+      };
+      setupStore.append(mailbox, "request", {
+        ...base,
+        id: requestId,
+        createdAt: T0,
+        kind: "request",
+        text: `bench task ${label}`,
+      });
+      if (working) {
+        setupStore.writeState(mailbox, {
+          ...state,
+          lifecycle: "running",
+          activeRequestId: requestId,
+          lastActivityAt: T0,
+        });
+        setupStore.markProcessed(mailbox, "child", requestId);
+      } else {
+        const resultId = uuid(300000 + counter);
+        setupStore.writeState(mailbox, {
+          ...state,
+          lifecycle: "settled",
+          completedRequestId: requestId,
+        });
+        setupStore.append(mailbox, "result", {
+          ...base,
+          id: resultId,
+          createdAt: T0 + 1,
+          kind: "result",
+          requestId,
+          piSessionId: state.piSessionId,
+          outcome: "completed",
+          text: `done ${label}`,
+          completedAt: T0 + 1,
+        });
+        setupStore.markProcessed(mailbox, "owner", resultId);
+      }
+      return { mailbox, runId, requestId, scopeId, owner, label, state };
+    };
+    const own = [
+      make(OWNER, OWNER, "own-done-1", false),
+      make(OWNER, OWNER, "own-done-2", false),
+      make(OWNER, OWNER, "own-done-3", false),
+      make(OWNER, OWNER, "own-hb", true),
+      make(OWNER, OWNER, "own-msg", true),
+    ];
+    const foreign: ReturnType<typeof make>[] = [];
+    for (let s = 0; s < FOREIGN_SCOPES; s++) {
+      const scopeId = `scope-${String(s).padStart(3, "0")}`;
+      for (let j = 0; j < MAILBOXES_PER_SCOPE; j++)
+        foreign.push(make(scopeId, `${scopeId}-owner`, `w${j}`, j === 0));
+    }
+    const writers = foreign.filter((f) => f.label === "w0").slice(0, WRITERS);
+
+    // The owner session, wired like the owner root (default settings but the poll).
+    let ids = 0;
+    const common = {
+      clock,
+      ids: { uuid: () => uuid(++ids + 900000) },
+      logger: { debug() {}, info() {}, warn() {}, error() {} },
+      trace: { emit() {} },
+      settings,
+      identity: {
+        role: "owner",
+        sessionId: OWNER,
+        scopeId: OWNER,
+        cwd: "/work",
+        agentDir: join(tmpDir, "agent"),
+        dataRoot: tmpDir,
+        depth: 0,
+      },
+      pelegateVersion: "bench",
+    };
+    const notifier = { deliver: (_n: unknown, done?: () => void) => done?.(), alert() {} };
+    const stores = mods.ownerSide.buildStores({
+      dataRoot: tmpDir,
+      agentDir: common.identity.agentDir,
+      scopeId: OWNER,
+      settings: () => settings,
+      clock,
+      ids: common.ids,
+      logger: common.logger,
+    });
+    const hc = new mods.fakeHc.FakeHc({ coreId: "bench-core" });
+    for (const c of [own[3]!, own[4]!]) {
+      await hc.run({
+        argv: ["pi"],
+        cwd: "/work",
+        env: {},
+        outlive_parent: true,
+        no_notify: true,
+        labels: {
+          "pelegate.run": c.runId,
+          "pelegate.owner": c.owner,
+          "pelegate.scope": c.scopeId,
+          "pelegate.label": c.label,
+        },
+      });
+    }
+    const status = new mods.status.StatusTrackerService({
+      ...common,
+      hc,
+      store: stores.store,
+      notifier,
+      sessions: {
+        locate: async () => undefined,
+        read: async () => {
+          throw new Error("no sessions in the bench");
+        },
+      },
+    });
+    const messaging = new mods.messaging.MessagingServiceImpl({
+      ...common,
+      store: stores.store,
+      evidence: stores.evidence,
+      hc,
+      notifier,
+      claimDelivery: mods.ownerSide.deliveryClaimer(join(tmpDir, "locks")),
+    });
+    const ac = new AbortController();
+    await status.start(ac.signal);
+    await messaging.start(ac.signal);
+
+    // A foreign child process: its own store instance, the ChildRuntime pulse (read, read, write).
+    const writer = makeStore();
+    counters.wrapMethod(FileMailboxStore.prototype, "scan", "scans");
+    counters.wrapMethod(FileMailboxStore.prototype, "writeState", "stateWrites");
+    const pulse = (h: (typeof writers)[number]): void => {
+      writer.readState(h.mailbox);
+      const s = writer.readState(h.mailbox);
+      const now = Date.now();
+      writer.writeState(h.mailbox, { ...s, lastActivityAt: now, updatedAt: now });
+    };
+    for (const h of writers) pulse(h); // warm-up: first write per mailbox may verify or fix its mode
+    await sleep(SETTLE_MS * 2);
+    counters.reset();
+    for (let r = 0; r < ROUNDS; r++) {
+      for (const h of writers) {
+        pulse(h);
+        await sleep(SETTLE_MS);
+      }
+    }
+    const measured = counters.snapshot();
+    ac.abort();
+    await Promise.allSettled([messaging.stop(), status.stop()]);
+    return { units: WRITERS * ROUNDS, counters: measured };
+  },
+};
