@@ -1129,6 +1129,53 @@ test("settle #33 negative control: healthy writes append one result and no notic
   assert.equal(fx.owner().length, 0);
 });
 
+test("start #112: a restart after the result append but before the state write finishes the settle", async (t) => {
+  const fx = await fixture(t, {
+    settings: settingsWith({ mailbox: { resultWriteMaxAttempts: 5 } }),
+  });
+  ready(fx.startup);
+  fx.faults.writeState = 100;
+  await fx.settle({ aborted: false, finalText: "the answer" });
+  assert.equal(fx.results().length, 1, "the result landed");
+  assert.equal(fx.state().activeRequestId, fx.firstRequest, "the state write did not");
+  await fx.rt.stop();
+  fx.faults.writeState = 0;
+  const next = new ChildRuntime({ ...fx.deps });
+  t.after(() => next.stop());
+  assert.equal(ready(await next.start()), fx.firstRequest);
+  const s = fx.state();
+  assert.equal(s.activeRequestId, undefined);
+  assert.equal(s.completedRequestId, fx.firstRequest);
+  assert.equal(s.lifecycle, "settled");
+  assert.equal(s.resultError, undefined);
+  // A later turn (a steer, a pi-bg wake) is not a second result for the closed request.
+  fx.session.settle({ aborted: false, finalText: "a later turn" });
+  await next.whenIdle();
+  assert.equal(fx.results().length, 1, "exactly one result");
+  assert.equal(fx.owner().length, 1, "the later turn reaches the owner as a message");
+});
+
+test("start #112 negative control: a result for another request leaves the active request running", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  await fx.settle({ aborted: false, finalText: "first" });
+  const second = fx.send.request("second job");
+  fx.rt.poll();
+  assert.equal(fx.state().activeRequestId, second);
+  await fx.rt.stop();
+  const next = new ChildRuntime({ ...fx.deps });
+  t.after(() => next.stop());
+  ready(await next.start());
+  assert.equal(fx.state().activeRequestId, second, "only a result for this request settles it");
+  assert.notEqual(fx.state().lifecycle, "settled");
+  fx.session.settle({ aborted: false, finalText: "second done" });
+  await next.whenIdle();
+  assert.deepEqual(
+    fx.results().map((r) => (r as ResultRecord).requestId),
+    [fx.firstRequest, second],
+  );
+});
+
 test("settle: exhausting the retry budget settles the agent with resultError and holds new requests", async (t) => {
   const fx = await fixture(t, {
     settings: settingsWith({ mailbox: { resultWriteMaxAttempts: 2 } }),

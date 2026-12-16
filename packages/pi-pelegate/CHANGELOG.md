@@ -24,6 +24,7 @@ All notable changes to this project are documented in this file. The format foll
 - A process lock whose recorded owner had died, with its PID since reused by another user's process, was reported as "Unable to verify" forever, because `kill(pid, 0)` answers EPERM for such a process. On Linux the recorded boot id and start time now decide whether that process is the owner, so a stale lock is recovered; without that record (other platforms, older claims) the lock stays unverifiable as before.
 - Owner attention for one unresolved condition (stale, unacknowledged handoff, overdue interrupt, blocked prompt, spend ceiling) repeated without limit, about 1,400 wake-ups a day at the defaults. The new setting `health.attentionMaxAlerts` (default 5, the first alert included; 0 repeats without limit) bounds it; the last alert says it is the last and that `list_agents` still shows the agent's state. The count lives in memory, so an owner restart or `/reload` starts it again (#41). Narrows #107.
 - Signalling a child's pi now reads the process start time before and after the `PELEGATE_RUN_ID` proof and refuses the signal, falling back to `hc kill`, when it changed or cannot be read, so a reused pid is never signalled. (#151)
+- A child that restarts after writing its result but before recording the settle in its state now finishes the settle at startup, instead of leaving the request active so a later turn could hand back a second result. (#112)
 
 ## [0.3.0] - 2026-12-12
 
