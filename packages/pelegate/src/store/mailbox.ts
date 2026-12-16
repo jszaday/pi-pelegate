@@ -38,6 +38,7 @@ import type {
   RecipientSide,
   RejectedRecord,
   Release,
+  WatchAllOptions,
 } from "../ports/store.ts";
 import type { Settings } from "../settings/schema.ts";
 import {
@@ -75,6 +76,7 @@ const REJECTED_DIR = "rejected";
 const SEQ_FILE = ".seq";
 const processedFile = (side: RecipientSide) => `processed-${side}.json`;
 /** Generous width of one JSON-quoted id plus its separator, bounding the processed-id file. */
+const MODE_BITS = 0o777; // pelegate-protocol: the permission bits of a mode, not a tunable
 const PROCESSED_ID_BYTES = 64; // pelegate-protocol: file-size bound per remembered id, not a tunable limit
 const SIDES: readonly RecipientSide[] = ["child", "owner", "peer"];
 /** A peer inbox is one directory named by session id; ids with separators are refused. */
@@ -151,6 +153,16 @@ export class FileMailboxStore implements MailboxStore {
   readonly #locksDir: string;
   /** Mailboxes already reported as kept for an unprocessed result, so a sweep does not repeat the notice. */
   readonly #kept = new Set<MailboxId>();
+  /** Directories whose mode this instance has set or checked; see #ensureDirectory. */
+  readonly #modeVerified = new Set<string>();
+  /**
+   * Scope of each mailbox directory whose state was read, by directory name. A directory's scope
+   * never changes (its name is a hash of scope and label), so a scoped scan or watch skips another
+   * scope's directories without opening them. Entries go when their directory disappears.
+   */
+  readonly #scopes = new Map<string, string>();
+  /** Mailboxes whose state.json could not be read, with its signature then: re-read only if it changes. */
+  readonly #broken = new Map<string, { signature: string; error: unknown }>();
 
   constructor(options: FileMailboxStoreOptions) {
     this.#o = options;
@@ -217,8 +229,15 @@ export class FileMailboxStore implements MailboxStore {
    */
   #ensureDirectory(path: string): void {
     const root = path.startsWith(`${this.#peersRoot}${sep}`) ? this.#peersRoot : this.#mailboxRoot;
-    makeDirectoryDurable(path, dirname(root), PRIVATE_DIR_MODE);
-    chmodSync(path, PRIVATE_DIR_MODE);
+    const created = makeDirectoryDurable(path, dirname(root), PRIVATE_DIR_MODE);
+    // The mode is set when the directory is created (the umask may have narrowed it) and checked
+    // once per store instance for one that already existed. A chmod on every write would be an
+    // attribute change that inotify reports to the watch on the parent, waking every watcher of
+    // the mailbox root for every state write of every session.
+    if (!created && this.#modeVerified.has(path)) return;
+    if (created || (statSync(path).mode & MODE_BITS) !== PRIVATE_DIR_MODE)
+      chmodSync(path, PRIVATE_DIR_MODE);
+    this.#modeVerified.add(path);
   }
 
   /** Refuses a mailbox that is a symlink: removing through it would act on its target. */
@@ -294,6 +313,7 @@ export class FileMailboxStore implements MailboxStore {
     // state.json goes first: its absence is the logical removal, the rest is cleanup.
     unlinkIfPresent(join(path, STATE_FILE));
     rmSync(path, { recursive: true, force: true });
+    this.#modeVerified.delete(path);
   }
 
   // -- bootstrap, startup, state -------------------------------------------------------------
@@ -346,6 +366,11 @@ export class FileMailboxStore implements MailboxStore {
       "mailbox.stateLimitBytes",
       this.#unknownStateFields(mailbox),
     );
+    const name = basename(this.#assertManaged(mailbox));
+    if (MAILBOX_DIR_PATTERN.test(name)) {
+      this.#scopes.set(name, state.scopeId);
+      this.#broken.delete(name);
+    }
   }
   readState(mailbox: MailboxId): AgentState | undefined {
     return this.#readJson(
@@ -662,24 +687,96 @@ export class FileMailboxStore implements MailboxStore {
     );
   }
 
-  watchAll(onChange: () => void): Unsubscribe {
+  watchAll(onChange: () => void, options: WatchAllOptions = {}): Unsubscribe {
     const root = this.#mailboxRoot;
+    const { scopeId, content = false } = options;
+    // The root reports a mailbox created or removed. A state write does not reach it (the
+    // directory's mode is no longer re-set on every write), so each mailbox in scope gets watches
+    // of its own, attached as it is discovered.
     return this.#observe(
-      () => [root],
-      () =>
-        listNames(root)
-          .filter((name) => MAILBOX_DIR_PATTERN.test(name))
-          .map((name) => `${name}:${fileSignature(join(root, name, STATE_FILE))}`)
-          .join("|"),
+      () => [
+        root,
+        ...[...this.#scopes]
+          .filter(([, scope]) => scopeId === undefined || scope === scopeId)
+          .flatMap(([name]) => {
+            const path = join(root, name);
+            return content ? [path, ...this.#directories.map((d) => join(path, d))] : [path];
+          }),
+      ],
+      () => this.#scopedSignature(scopeId, content),
       onChange,
+      { skipUnchanged: true },
     );
   }
 
-  #observe(dirs: () => string[], signature: () => string, onChange: () => void): Unsubscribe {
+  /**
+   * One part per mailbox of `scopeId` (all when undefined): its state file's signature, or with
+   * `content` the signature of everything in it. Learns the scope of a directory it has not seen
+   * by reading its state once; another scope's known directories are not touched.
+   */
+  #scopedSignature(scopeId: string | undefined, content: boolean): string {
+    const root = this.#mailboxRoot;
+    const names = listNames(root).filter((name) => MAILBOX_DIR_PATTERN.test(name));
+    this.#forget(names);
+    const parts: string[] = [];
+    for (const name of names) {
+      const known = this.#scopes.get(name);
+      if (scopeId !== undefined && known !== undefined && known !== scopeId) continue;
+      const path = join(root, name);
+      const signature = fileSignature(join(path, STATE_FILE));
+      if (known === undefined) {
+        this.#learn(name, signature);
+        const learned = this.#scopes.get(name);
+        if (scopeId !== undefined && learned !== undefined && learned !== scopeId) continue;
+      }
+      parts.push(
+        content
+          ? `${name}:${[path, ...this.#directories.map((d) => join(path, d))].map((dir) => directorySignature(dir)).join("|")}`
+          : `${name}:${signature}`,
+      );
+    }
+    return parts.join("|");
+  }
+
+  /** Remembers the scope of a mailbox whose state is readable, or that it is not (until it changes). */
+  #learn(name: string, signature: string): void {
+    if (this.#broken.get(name)?.signature === signature) return;
+    try {
+      const state = this.readState(join(this.#mailboxRoot, name));
+      this.#broken.delete(name);
+      if (state) this.#scopes.set(name, state.scopeId);
+    } catch (error) {
+      this.#broken.set(name, { signature, error });
+    }
+  }
+
+  /** Drops what was learned about directories that are gone. */
+  #forget(names: readonly string[]): void {
+    if (this.#scopes.size + this.#broken.size === 0) return;
+    const present = new Set(names);
+    for (const map of [this.#scopes, this.#broken])
+      for (const name of map.keys()) if (!present.has(name)) map.delete(name);
+  }
+
+  #observe(
+    dirs: () => string[],
+    signature: () => string,
+    onChange: () => void,
+    options: { skipUnchanged?: boolean } = {},
+  ): Unsubscribe {
     const clock = this.#o.clock;
+    const logger = this.#o.logger;
+    const { watchFallbackPollMs, watchFallbackPollMaxMs } = this.#o.settings().mailbox;
+    // The interval doubles while nothing changes, up to the ceiling, and returns to the base on a change.
+    const ceiling = Math.max(watchFallbackPollMs, watchFallbackPollMaxMs);
     const watchers = new Map<string, FSWatcher>();
     let stopped = false;
     let pending: TimerHandle | undefined;
+    let pollTimer: TimerHandle | undefined;
+    let delay = watchFallbackPollMs;
+    // Watching failed for a reason other than a missing directory: the poll is then the only
+    // detector, so it keeps its base interval.
+    let degraded = false;
     let last = signature();
     // Logged once when reading starts failing and once when it recovers, not on every poll tick.
     let unreadable = false;
@@ -704,17 +801,32 @@ export class FileMailboxStore implements MailboxStore {
         return undefined;
       }
     };
-
-    const fire = () => {
-      if (stopped) return;
-      const next = read();
-      if (next === undefined) return;
+    /** Reads the signature; if that added a watch, reads once more so a write before it is seen. */
+    const check = (): string | undefined => {
+      const first = read();
+      if (first === undefined) return undefined;
+      return attach() > 0 ? (read() ?? first) : first;
+    };
+    const deliver = (next: string) => {
       last = next;
+      // Back to the base interval; a poll already running at it keeps its schedule.
+      if (delay !== watchFallbackPollMs) {
+        delay = watchFallbackPollMs;
+        armPoll();
+      }
       try {
         onChange();
       } catch (error) {
         this.#o.logger?.warn("mailbox watcher callback threw", { error: String(error) });
       }
+    };
+
+    const fire = () => {
+      if (stopped) return;
+      const next = check();
+      if (next === undefined) return;
+      if (options.skipUnchanged && next === last) return;
+      deliver(next);
     };
     const schedule = () => {
       if (stopped || pending) return;
@@ -724,39 +836,60 @@ export class FileMailboxStore implements MailboxStore {
         fire();
       }, 0);
     };
-    const attach = () => {
-      for (const dir of dirs()) {
+    /** Watches every directory not yet watched, drops the watch of one no longer wanted; returns how many were added. */
+    function attach(): number {
+      const wanted = new Set(dirs());
+      for (const [dir, watcher] of watchers) {
+        if (wanted.has(dir)) continue;
+        watcher.close();
+        watchers.delete(dir);
+      }
+      let added = 0;
+      for (const dir of wanted) {
         if (watchers.has(dir)) continue;
         try {
           const watcher = watch(dir, { persistent: false }, schedule);
           watcher.on("error", () => {
             watcher.close();
             watchers.delete(dir);
+            degraded = true;
           });
           watchers.set(dir, watcher);
+          added += 1;
         } catch (error) {
           // Not there yet (ENOENT) or watching unsupported: the poll below covers it.
-          if (!isNotFound(error))
-            this.#o.logger?.warn("fs.watch unavailable; relying on polling", {
+          if (!isNotFound(error)) {
+            degraded = true;
+            logger?.warn("fs.watch unavailable; relying on polling", {
               dir,
               error: String(error),
             });
+          }
         }
       }
+      return added;
+    }
+    const tick = () => {
+      pollTimer = undefined;
+      if (stopped) return;
+      // An unreadable directory (EACCES) must not escape the timer callback: `check` logs it once and the next tick retries.
+      const next = check();
+      if (next !== undefined && next !== last) deliver(next);
+      else if (next !== undefined && !degraded) delay = Math.min(ceiling, delay * 2); // pelegate-protocol: the backoff doubles per quiet tick
+      if (pollTimer === undefined) armPoll();
     };
+    function armPoll() {
+      if (stopped) return;
+      pollTimer?.cancel();
+      pollTimer = clock.setTimeout(tick, delay);
+    }
 
     attach();
-    const poll = clock.setInterval(() => {
-      if (stopped) return;
-      attach();
-      // An unreadable directory (EACCES) must not escape the timer callback: `read` logs it once and the next tick retries.
-      const next = read();
-      if (next !== undefined && next !== last) fire();
-    }, this.#o.settings().mailbox.watchFallbackPollMs);
+    armPoll();
 
     return () => {
       stopped = true;
-      poll.cancel();
+      pollTimer?.cancel();
       pending?.cancel();
       for (const watcher of watchers.values()) watcher.close();
       watchers.clear();
@@ -770,8 +903,12 @@ export class FileMailboxStore implements MailboxStore {
     const issues: MailboxIssue[] = [];
     const issueLimit = this.#o.settings().mailbox.issueLimit;
     const found: { path: string; mtimeMs: number }[] = [];
-    for (const name of listNames(this.#mailboxRoot)) {
-      if (!MAILBOX_DIR_PATTERN.test(name)) continue;
+    const names = listNames(this.#mailboxRoot).filter((name) => MAILBOX_DIR_PATTERN.test(name));
+    this.#forget(names);
+    for (const name of names) {
+      const known = this.#scopes.get(name);
+      // TODO(#146): a mailbox known to belong to another scope is not opened, so a state that later turns corrupt is no longer reported to this scope's scans; the all-scope retention pass still reports it.
+      if (scopeId !== undefined && known !== undefined && known !== scopeId) continue;
       const path = join(this.#mailboxRoot, name);
       try {
         const info = statSync(path);
@@ -784,11 +921,19 @@ export class FileMailboxStore implements MailboxStore {
     // Recently touched mailboxes first, so the bounded issue list reports current failures.
     found.sort((a, b) => b.mtimeMs - a.mtimeMs);
     for (const { path } of found) {
+      const name = basename(path);
+      const signature = fileSignature(join(path, STATE_FILE));
+      const broken = this.#broken.get(name);
       try {
+        // A state that failed to read is not read again until its file changes; its report stands.
+        if (broken?.signature === signature) throw broken.error;
         const state = this.readState(path);
+        this.#broken.delete(name);
+        if (state) this.#scopes.set(name, state.scopeId);
         if (state && (scopeId === undefined || state.scopeId === scopeId))
           entries.push({ mailbox: path, state });
       } catch (error) {
+        if (broken?.signature !== signature) this.#broken.set(name, { signature, error });
         pushIssue(issues, issueLimit, {
           mailbox: path,
           file: error instanceof MailboxError ? undefined : join(path, STATE_FILE),
@@ -955,7 +1100,8 @@ function rejectionCause(error: MailboxError, def: AnyKindDef): string {
 function fileSignature(path: string): string {
   try {
     const info = statSync(path);
-    return `${info.mtimeMs}/${info.size}`;
+    // The inode distinguishes two atomic rewrites that share a coarse mtime and a size.
+    return `${info.mtimeMs}/${info.size}/${info.ino}`;
   } catch {
     return "-";
   }

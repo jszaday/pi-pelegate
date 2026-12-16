@@ -998,7 +998,7 @@ async function untilWatched(w: ServiceWorld, done: () => boolean): Promise<numbe
 }
 
 // Guards the footer's latency: the store's watchAll must report a state write before its fallback
-// poll. It held before the coalescing change too; it fails if writes stop reaching the root watch.
+// poll, through the watch it keeps on each mailbox of the scope (a write no longer reaches the root).
 test("status: a shown agent's state write reaches the view before the fallback poll", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w, { state: { contextPercent: 10 } });
@@ -1037,6 +1037,32 @@ test("status: a burst of mailbox writes is read once, after statusReloadCoalesce
   await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
   assert.equal(changes, 1, "one read for the burst");
   assert.equal(tracker.snapshot().agents[0]?.contextPercent, 30);
+});
+
+test("status: a wake-up that finds no change reads the mailboxes but does not redraw", async (t) => {
+  const { w, tracker } = setup(t);
+  const a = await launchAgent(w, { state: { contextPercent: 10 } });
+  let notifyChange: (() => void) | undefined;
+  t.mock.method(w.store, "watchAll", (onChange: () => void) => {
+    notifyChange = onChange;
+    return () => {
+      notifyChange = undefined;
+    };
+  });
+  await started(tracker);
+  assert.ok(notifyChange);
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  let changes = 0;
+  tracker.onChange(() => (changes += 1));
+  notifyChange();
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  assert.equal(changes, 0, "nothing changed, nothing drawn");
+  // Negative control: the same wake-up after a write does redraw.
+  w.store.writeState(a.mailbox, { ...a.state, contextPercent: 40, updatedAt: w.clock.now() });
+  notifyChange();
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  assert.equal(changes, 1);
+  assert.equal(tracker.snapshot().agents[0]?.contextPercent, 40);
 });
 
 test("status: a terminal of a run with no row yet reads the launch's state at once", async (t) => {

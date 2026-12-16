@@ -23,9 +23,10 @@
 //   scan (core/usage.ts). A hidden row's descendants that are still shown attach to its nearest
 //   shown ancestor, or become top-level rows.
 // - Freshness: hc events apply at once; a mailbox change re-reads the mailboxes after
-//   `ui.statusReloadCoalesceMs`, so a burst of writes costs one read. `watchAll` sees every
-//   mailbox write at once (each write re-modes its mailbox directory, an event on the root), with
-//   its poll as the fallback; descendants' mailboxes share that root. An hc terminal of a run with
+//   `ui.statusReloadCoalesceMs`, so a burst of writes costs one read. `watchAll` (scoped to
+//   this session's tree, with the content of each mailbox) sees every write at once through a
+//   watch of its own on each mailbox, a new or removed mailbox through the root, and polls as the
+//   fallback; descendants share this scope. A reload that finds nothing changed redraws nothing. An hc terminal of a run with
 //   no row yet also triggers a read, for a first launch before the root existed. A finished row
 //   that lingers is hidden by a timer at its linger end. The periodic scan stays as the last
 //   fallback. With no agent shown, neither timer exists.
@@ -174,6 +175,8 @@ export class StatusTrackerService implements StatusTracker {
   /** Closes in flight; `stop` waits for them, so none writes after it returns. */
   readonly #closing = new Set<Promise<void>>();
   #reloadTimer: TimerHandle | undefined;
+  /** What the last `#load` read, to tell a reload that found nothing new. */
+  #loadKey: string | undefined;
   #lingerTimer: { at: number; handle: TimerHandle } | undefined;
   /** Seq of the last hc snapshot; events at or below it are already in it. */
   #snapshotSeq: number | undefined;
@@ -211,11 +214,17 @@ export class StatusTrackerService implements StatusTracker {
     this.#blockedSince.clear();
     this.#settling.clear();
     this.#scanning = false;
+    this.#loadKey = undefined;
     this.#snapshotSeq = undefined;
     this.#termSeq.clear();
     this.#load();
     this.#project();
-    guard.own(store.watchAll(guard.callback(() => this.#onStoreChange())));
+    guard.own(
+      store.watchAll(
+        guard.callback(() => this.#onStoreChange()),
+        { scopeId: identity.scopeId, content: true },
+      ),
+    );
     const subscription = hc.subscribe(
       { labels: { [LABEL_SCOPE]: identity.scopeId } },
       guard.callback((item: HcStreamItem) => this.#onItem(item)),
@@ -573,8 +582,8 @@ export class StatusTrackerService implements StatusTracker {
     if (guard === undefined || guard.disposed || this.#reloadTimer !== undefined) return;
     this.#reloadTimer = guard.setTimeout(() => {
       this.#reloadTimer = undefined;
-      this.#load();
-      this.#project();
+      // A wake-up that found the same mailboxes redraws nothing.
+      if (this.#load()) this.#project();
     }, this.#d.settings.ui.statusReloadCoalesceMs);
   }
 
@@ -599,7 +608,8 @@ export class StatusTrackerService implements StatusTracker {
     this.#lingerTimer = { at, handle };
   }
 
-  #load(): void {
+  /** Re-reads the scope's mailboxes; false when what was read is exactly what the last read found. */
+  #load(): boolean {
     const { store, identity, settings, logger } = this.#d;
     let scope;
     try {
@@ -607,7 +617,7 @@ export class StatusTrackerService implements StatusTracker {
     } catch (error) {
       this.#stale = true;
       logger.warn("could not scan mailboxes", { error: describe(error) });
-      return;
+      return true;
     }
     const entries = scope.filter((e) => e.state.ownerSessionId === identity.sessionId);
     this.#usage = indexUsage(
@@ -648,6 +658,10 @@ export class StatusTrackerService implements StatusTracker {
     for (const key of this.#reminders.keys()) {
       if (!runs.has(key.slice(0, key.indexOf(":")))) this.#reminders.delete(key);
     }
+    const key = JSON.stringify([scope.map((e) => e.state), [...next], [...this.#descViews]]);
+    const changed = key !== this.#loadKey;
+    this.#loadKey = key;
+    return changed;
   }
 
   /** Warns when a mailbox's read failure is new or changed; silent while the same cause persists. */

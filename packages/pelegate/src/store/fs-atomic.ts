@@ -86,20 +86,22 @@ const durableDirectories = new Set<string>();
  * from the directory's parent up to `anchor` (default: the parent of the topmost directory this call created).
  * Pass the anchor for a store's own root so a chain left unsynced by an earlier crash is healed too. A failed
  * sync throws without recording the directory, so a retry syncs again even though the directories now exist.
+ * Returns whether this call created `directory`.
  */
 export function makeDirectoryDurable(
   directory: string,
   anchor?: string,
   mode = PRIVATE_DIR_MODE,
-): void {
+): boolean {
   const created = mkdirSync(directory, { recursive: true, mode });
-  if (created === undefined && durableDirectories.has(directory)) return;
+  if (created === undefined && durableDirectories.has(directory)) return false;
   const stop = anchor ?? dirname(created ?? directory);
   for (let current = dirname(directory); ; current = dirname(current)) {
     fsyncDirectory(current);
     if (current === stop || dirname(current) === current) break;
   }
   durableDirectories.add(directory);
+  return created !== undefined;
 }
 
 /**

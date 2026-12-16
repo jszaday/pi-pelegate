@@ -66,7 +66,15 @@ export const mailboxSection = section({
     default: 1000,
     minimum: 50,
     maximum: 60000,
-    description: "Polling interval used when filesystem watching is unavailable.",
+    description:
+      "Base interval of the backstop poll that runs alongside filesystem watching and is the only detector where watching is unavailable. While nothing changes the interval doubles up to mailbox.watchFallbackPollMaxMs, and a change returns it to this value.",
+  }),
+  watchFallbackPollMaxMs: ms({
+    default: 10000,
+    minimum: 50,
+    maximum: 60000,
+    description:
+      "Longest interval the backstop poll backs off to while nothing changes (raised to mailbox.watchFallbackPollMs if lower). The poll keeps its base interval when filesystem watching is unavailable.",
   }),
   noticeCoalesceMs: ms({
     default: 500,

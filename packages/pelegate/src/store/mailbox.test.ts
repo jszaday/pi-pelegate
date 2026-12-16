@@ -38,6 +38,7 @@ import {
   type StoreWorkspace,
 } from "../../test/support/store-fixtures.ts";
 import type { RejectedRecord } from "../ports/store.ts";
+import { DEFAULTS } from "../settings/schema.ts";
 import { FileMailboxStore, MailboxError } from "./mailbox.ts";
 import { CapturingLogger } from "../../test/support/service-harness.ts";
 import { MAILBOX_DIR_LENGTH } from "./paths.ts";
@@ -1290,6 +1291,276 @@ test("watchAll reports a new mailbox and a changed state across mailboxes", () =
   ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
   assert.ok(calls > afterCreate);
   stop();
+});
+
+// -- scoped watching and scanning (#142) ---------------------------------------------------
+
+/** A mailbox of `scope` with a state, as a session of that scope would create it. */
+function scopedBox(scope: string, label: string, patch = {}) {
+  const mailbox = ws.store.locate(scope, label);
+  ws.store.writeState(mailbox, agentState({ scopeId: scope, label, ...patch }));
+  return mailbox;
+}
+
+test("writing a state does not re-mode an existing mailbox: chmod runs when it is created", (t) => {
+  const chmodded: string[] = [];
+  const original = fs.chmodSync;
+  t.mock.method(fs, "chmodSync", (...args: Parameters<typeof fs.chmodSync>) => {
+    chmodded.push(String(args[0]));
+    return original(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    for (let n = 0; n < 3; n++)
+      ws.store.writeState(box(), agentState({ updatedAt: 1700000000000 + n }));
+    assert.equal(chmodded.filter((path) => path === box()).length, 1, "once, at creation");
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  assert.equal(statSync(box()).mode & 0o777, 0o700);
+});
+
+test("a mailbox that exists with a wrong mode is corrected once, then left alone", (t) => {
+  mkdirSync(box(), { recursive: true, mode: 0o755 });
+  chmodSync(box(), 0o755);
+  ws.store.writeState(box(), agentState());
+  assert.equal(statSync(box()).mode & 0o777, 0o700, "tightened on first use");
+  const chmodded: string[] = [];
+  const original = fs.chmodSync;
+  t.mock.method(fs, "chmodSync", (...args: Parameters<typeof fs.chmodSync>) => {
+    chmodded.push(String(args[0]));
+    return original(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    ws.store.writeState(box(), agentState({ updatedAt: 1700000000001 }));
+    assert.equal(chmodded.filter((path) => path === box()).length, 0, "verified once per store");
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
+test("watchAll(scope) reports its own mailboxes' state, not another scope's", () => {
+  const mine = scopedBox("scope-a", "one");
+  const theirs = scopedBox("scope-b", "two");
+  let calls = 0;
+  const stop = ws.store.watchAll(() => calls++, { scopeId: "scope-a" });
+  try {
+    ws.store.writeState(theirs, agentState({ scopeId: "scope-b", label: "two", cwd: "/x" }));
+    ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
+    assert.equal(calls, 0, "another scope's write is not a change here");
+    ws.store.writeState(mine, agentState({ scopeId: "scope-a", label: "one", cwd: "/y" }));
+    ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
+    assert.equal(calls, 1, "its own write is");
+    scopedBox("scope-b", "three");
+    ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
+    assert.equal(calls, 1, "a new mailbox of another scope is not");
+    scopedBox("scope-a", "four");
+    ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
+    assert.equal(calls, 2, "a new mailbox of its own is");
+  } finally {
+    stop();
+  }
+});
+
+test("watchAll does not call back when a wake-up changed nothing in scope", async () => {
+  const store = new FileMailboxStore({
+    mailboxRoot: ws.mailboxRoot,
+    peersRoot: ws.peersRoot,
+    locksDir: ws.locksDir,
+    kinds: KINDS,
+    settings: () => ws.settings,
+    clock: createNodeClock(),
+  });
+  const mine = scopedBox("scope-a", "one");
+  let calls = 0;
+  const stop = store.watchAll(() => calls++, { scopeId: "scope-a" });
+  try {
+    // The directory event is real, the signature is unchanged: no callback.
+    chmodSync(mine, 0o700);
+    utimesSync(mine, new Date(), new Date());
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(calls, 0, "an event with no change in scope is not reported");
+    store.writeState(mine, agentState({ scopeId: "scope-a", label: "one", cwd: "/z" }));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(calls, 1, "a real change is, through the mailbox's own watch");
+  } finally {
+    stop();
+  }
+});
+
+test("watchAll with content reports a record or a processed mark that no state write accompanies", () => {
+  const mine = scopedBox("scope-a", "one");
+  let calls = 0;
+  const stop = ws.store.watchAll(() => calls++, { scopeId: "scope-a", content: true });
+  try {
+    ws.store.append(mine, "request", request(1));
+    ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
+    assert.equal(calls, 1, "a record");
+    ws.store.markProcessed(mine, "owner", uuid(1));
+    ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
+    assert.equal(calls, 2, "a processed mark");
+  } finally {
+    stop();
+  }
+  let stateOnly = 0;
+  const stopState = ws.store.watchAll(() => stateOnly++, { scopeId: "scope-a" });
+  try {
+    ws.store.append(mine, "request", request(2));
+    ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
+    assert.equal(stateOnly, 0, "without content only state and existence count");
+  } finally {
+    stopState();
+  }
+});
+
+test("a scoped scan does not open a mailbox it already knows belongs to another scope", (t) => {
+  const mine = scopedBox("scope-a", "one");
+  const theirs = scopedBox("scope-b", "two");
+  assert.equal(ws.store.scan().entries.length, 2, "an all-scope scan learns both");
+  const read = t.mock.method(ws.store, "readState");
+  const scoped = ws.store.scan("scope-a");
+  assert.deepEqual(
+    scoped.entries.map((e) => e.mailbox),
+    [mine],
+  );
+  assert.deepEqual(
+    read.mock.calls.map((call) => call.arguments[0]),
+    [mine],
+    "only the mailbox in scope was read",
+  );
+  // Negative control: the other scope's breakage is still found by an all-scope scan.
+  writeFileSync(join(theirs, "state.json"), "{not json");
+  assert.deepEqual(ws.store.scan("scope-a").issues, [], "its breakage is not this scope's report");
+  assert.equal(ws.store.scan().issues.length, 1, "but an all-scope pass still reports it");
+});
+
+test("a scoped scan learns an unseen mailbox's scope by reading it once", (t) => {
+  scopedBox("scope-a", "one");
+  const theirs = scopedBox("scope-b", "two");
+  const fresh = new FileMailboxStore({
+    mailboxRoot: ws.mailboxRoot,
+    peersRoot: ws.peersRoot,
+    locksDir: ws.locksDir,
+    kinds: KINDS,
+    settings: () => ws.settings,
+    clock: ws.clock,
+  });
+  const read = t.mock.method(fresh, "readState");
+  fresh.scan("scope-a");
+  assert.equal(read.mock.calls.length, 2, "both read the first time");
+  fresh.scan("scope-a");
+  assert.equal(read.mock.calls.length, 3, "then only the one in scope");
+  rmSync(theirs, { recursive: true });
+  fresh.scan("scope-a");
+  assert.equal(read.mock.calls.length, 4, "a removed directory is forgotten, not an error");
+});
+
+test("a mailbox whose state cannot be read is not read again until its file changes", (t) => {
+  const broken = ws.store.locate("scope-a", "broken");
+  mkdirSync(broken, { recursive: true });
+  writeFileSync(join(broken, "state.json"), "{not json");
+  const read = t.mock.method(ws.store, "readState");
+  for (let pass = 0; pass < 3; pass++) {
+    const { issues } = ws.store.scan("scope-a");
+    assert.equal(issues.length, 1, "still reported on every pass");
+    assert.equal(issues[0]!.mailbox, broken);
+  }
+  assert.equal(read.mock.calls.length, 1, "read once");
+  // Negative control: a rewrite is read, and a good one clears the issue.
+  ws.store.writeState(broken, agentState({ scopeId: "scope-a", label: "broken" }));
+  const fixed = ws.store.scan("scope-a");
+  assert.deepEqual(fixed.issues, []);
+  assert.equal(fixed.entries.length, 1);
+});
+
+test("the poll backs off while nothing changes and returns to its base on a change", () => {
+  const base = 1000;
+  const settings = settingsWith({
+    mailbox: { watchFallbackPollMs: base, watchFallbackPollMaxMs: 4000 },
+  });
+  const store = new FileMailboxStore({
+    mailboxRoot: ws.mailboxRoot,
+    peersRoot: ws.peersRoot,
+    locksDir: ws.locksDir,
+    kinds: KINDS,
+    settings: () => settings,
+    clock: ws.clock,
+  });
+  mkdirSync(box(), { recursive: true });
+  let calls = 0;
+  const stop = store.watch(box(), () => calls++);
+  try {
+    // Quiet ticks at 1000, 3000 and 7000 double the delay up to the ceiling of 4000.
+    ws.clock.advance(7000);
+    store.append(box(), "request", request(1));
+    ws.clock.advance(3999);
+    assert.equal(calls, 0, "the next tick is a full ceiling away, not one base interval");
+    ws.clock.advance(1);
+    assert.equal(calls, 1, "found at the backed-off interval");
+    store.append(box(), "request", request(2));
+    ws.clock.advance(base);
+    assert.equal(calls, 2, "the interval is back at its base after a change");
+  } finally {
+    stop();
+  }
+});
+
+test("on the default settings the poll backs off to ten seconds and a change resets it", () => {
+  assert.equal(DEFAULTS.mailbox.watchFallbackPollMs, 1000);
+  assert.equal(DEFAULTS.mailbox.watchFallbackPollMaxMs, 10000);
+  const store = new FileMailboxStore({
+    mailboxRoot: ws.mailboxRoot,
+    peersRoot: ws.peersRoot,
+    locksDir: ws.locksDir,
+    kinds: KINDS,
+    settings: () => DEFAULTS,
+    clock: ws.clock,
+  });
+  mkdirSync(box(), { recursive: true });
+  let calls = 0;
+  const stop = store.watch(box(), () => calls++);
+  try {
+    // Quiet ticks at 1, 3, 7 and 15 seconds leave the interval at its ten-second ceiling.
+    ws.clock.advance(15000);
+    store.append(box(), "request", request(1));
+    ws.clock.advance(9999);
+    assert.equal(calls, 0);
+    ws.clock.advance(1);
+    assert.equal(calls, 1, "found by the poll at the ceiling");
+    store.append(box(), "request", request(2));
+    ws.clock.advance(DEFAULTS.mailbox.watchFallbackPollMs);
+    assert.equal(calls, 2, "one base interval after a change");
+  } finally {
+    stop();
+  }
+});
+
+test("a poll ceiling below the base interval leaves the base interval", () => {
+  const settings = settingsWith({
+    mailbox: { watchFallbackPollMs: 1000, watchFallbackPollMaxMs: 50 },
+  });
+  const store = new FileMailboxStore({
+    mailboxRoot: ws.mailboxRoot,
+    peersRoot: ws.peersRoot,
+    locksDir: ws.locksDir,
+    kinds: KINDS,
+    settings: () => settings,
+    clock: ws.clock,
+  });
+  mkdirSync(box(), { recursive: true });
+  let calls = 0;
+  const stop = store.watch(box(), () => calls++);
+  try {
+    ws.clock.advance(5000);
+    store.append(box(), "request", request(1));
+    ws.clock.advance(1000);
+    assert.equal(calls, 1);
+  } finally {
+    stop();
+  }
 });
 
 test("files written atomically leave no temp files behind", () => {

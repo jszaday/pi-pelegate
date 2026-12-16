@@ -141,7 +141,12 @@ export class OwnerWatcher implements Lifecycle {
     const { clock, logger, store } = this.#deps;
     const run = new Run(new LifecycleGuard("owner-watcher", clock, logger));
     this.#run = run;
-    run.guard.own(store.watchAll(run.guard.callback(() => this.#sync(run))));
+    run.guard.own(
+      store.watchAll(
+        run.guard.callback(() => this.#sync(run)),
+        { scopeId: this.#deps.identity.scopeId },
+      ),
+    );
     run.guard.own(() => {
       for (const unsubscribe of run.subscriptions.values()) unsubscribe();
       run.subscriptions.clear();
