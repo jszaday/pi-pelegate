@@ -1,7 +1,8 @@
 // One unfinished child with a few hundred records: the cost of one owner reload. Unit of work: one
-// reload (a state write by the child, reported through noteMailboxChange, then the coalesce window
-// passes). A tree that keeps parsed records of unfinished agents (#210) parses none of them again,
-// one that does not parses every record each time, so the cost grows with the child's age.
+// reload (the child gains one record and writes its state, reported through noteMailboxChange, then
+// the coalesce window passes). A tree that keeps parsed records of unfinished agents (#210) parses
+// only the new one, one that does not parses every record each time, so the cost grows with the
+// child's age.
 import type { Counters } from "../counters.ts";
 import { countReadKinds } from "../read-kinds.ts";
 import { loadStatusWorld, Meter } from "../status-world.ts";
@@ -26,19 +27,20 @@ export default {
       const child = await world.launchAgent(w, { label: "long", lifecycle: "running" });
       const requestId = child.requestId as string;
       // Records the child already handled: one request (from launchAgent) plus steers it processed.
+      const steerOf = (n: number) => ({
+        version: 1,
+        id: fixtures.uuid(n),
+        runId: child.state.runId,
+        ownerSessionId: child.state.ownerSessionId,
+        scopeId: child.state.scopeId,
+        label: "long",
+        createdAt: w.clock.now() + n,
+        kind: "steer",
+        requestId,
+        text: `steer ${n}`,
+      });
       for (let n = 1; n < records; n++) {
-        const steer = {
-          version: 1,
-          id: fixtures.uuid(n),
-          runId: child.state.runId,
-          ownerSessionId: child.state.ownerSessionId,
-          scopeId: child.state.scopeId,
-          label: "long",
-          createdAt: w.clock.now() + n,
-          kind: "steer",
-          requestId,
-          text: `steer ${n}`,
-        };
+        const steer = steerOf(n);
         await w.store.append(child.mailbox, "steer", steer);
         await w.store.markProcessed(child.mailbox, "child", steer.id);
       }
@@ -48,6 +50,10 @@ export default {
       const meter = new Meter(ctx.counters);
       for (let i = 1; i <= reloads; i++) {
         w.clock.advance(1);
+        // A busy child gains one record per reload: a tree that caches records parses just that one.
+        const added = steerOf(records + i);
+        await w.store.append(child.mailbox, "steer", added);
+        await w.store.markProcessed(child.mailbox, "child", added.id);
         w.store.writeState(child.mailbox, { ...child.state, updatedAt: w.clock.now() });
         await meter.step(async () => {
           tracker.noteMailboxChange();

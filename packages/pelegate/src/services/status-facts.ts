@@ -7,6 +7,7 @@ import type { AgentState } from "../ports/records.ts";
 import type { MailboxId, MailboxStore } from "../ports/store.ts";
 import type { Settings } from "../settings/schema.ts";
 import { summarizeTask } from "./screen-excerpt.ts";
+import type { MailboxRecordCache } from "./status-records.ts";
 
 export interface MailboxView {
   mailbox: MailboxId;
@@ -16,13 +17,20 @@ export interface MailboxView {
   requestCreatedAt?: number;
 }
 
+const VIEW_KINDS = ["request", "steer", "interrupt", "reply", "result"] as const;
+
+/** With `cache`, only records not seen by an earlier call are read; the view is the same. */
 export function readMailboxView(
-  store: Pick<MailboxStore, "list" | "processedIds">,
+  store: Pick<MailboxStore, "list" | "processedIds" | "recordNames">,
   settings: Pick<Settings, "inspect">,
   mailbox: MailboxId,
   state: AgentState,
+  cache?: MailboxRecordCache,
 ): MailboxView {
-  const records = store.list(mailbox, ["request", "steer", "interrupt", "reply", "result"]);
+  const records =
+    cache !== undefined
+      ? cache.read(store, mailbox, state.runId, VIEW_KINDS)
+      : store.list(mailbox, VIEW_KINDS);
   // Each side's processed file is read once, and only if a record needs it.
   const snapshots = new Map<"owner" | "child", ReadonlySet<string>>();
   const isProcessed = (side: "owner" | "child", id: string): boolean => {

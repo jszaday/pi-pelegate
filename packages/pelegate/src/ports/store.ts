@@ -29,6 +29,20 @@ export interface MailboxEntry {
   state: AgentState;
 }
 
+/** The name of a stored record, without its content (`MailboxStore.recordNames`). */
+export interface RecordName<K extends KindName = KindName> {
+  kind: K;
+  /** Sequence number of its direction; the counter is per kind directory, not per mailbox. */
+  seq: number;
+  id: string;
+  /**
+   * Reads and validates this one record exactly as `list` does, from the file the listing found:
+   * no second listing and no second path resolution. Throws as `list` does without `onInvalid`;
+   * undefined when the file vanished since the listing.
+   */
+  read(): StoredRecord<K> | undefined;
+}
+
 /**
  * A record file `list` moved out of the way because it could not be read or validated. The file
  * is in `<mailbox>/rejected/`; it is never listed again.
@@ -138,6 +152,16 @@ export interface MailboxStore {
       onInvalid?: (rejected: RejectedRecord) => void;
     },
   ): StoredRecord<K>[];
+  /**
+   * The names of the records `list` would return for `kinds`, in the same order, from one
+   * directory listing per kind directory: no record file is opened, read or validated, so a
+   * damaged or over-limit record is named here and only fails when `list` reads it. A caller that
+   * keeps parsed records (the status tracker) diffs this against what it holds and reads only the
+   * names it has not seen. A name never denotes two different records within one mailbox
+   * incarnation (sequence numbers are never reused), but a removed and recreated mailbox restarts
+   * at 1, so such a cache is keyed by the run as well.
+   */
+  recordNames<K extends KindName>(mailbox: MailboxId, kinds: readonly K[]): RecordName<K>[];
   read<K extends KindName>(mailbox: MailboxId, kind: K, id: string): StoredRecord<K> | undefined;
   /** Delete one record. Missing is not an error. */
   delete(mailbox: MailboxId, kind: KindName, id: string): void;

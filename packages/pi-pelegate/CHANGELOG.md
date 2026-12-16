@@ -7,6 +7,7 @@ All notable changes to this project are documented in this file. The format foll
 ### Changed
 
 - The `idle-watch` bench scenario checks that its setup population (every mailbox's request, state and processed marker, and each settled mailbox's result) is on disk before the measured window opens, and fails naming the mailbox and the action when it is not, so a missing setup write can no longer skew the numbers silently. (#215)
+- A status reload no longer lists and parses every record of each unfinished agent (#210): the status tracker keeps the parsed records of each unfinished agent between reloads and, on each reload, lists the record names (a directory listing, no file is opened) and reads only the names it has not seen. For one child with 300 records a reload fell from about 3.6 ms to the cost of the listing, and an unchanged mailbox parses no record. Processed marks and state are still read on every reload, and a record that disappears (a rolled-back launch, a reset) leaves the view at the next reload. **Breaking for implementers of `MailboxStore`:** add `recordNames(mailbox, kinds)`. No new setting.
 
 ### Fixed
 
