@@ -271,9 +271,27 @@ export interface ServiceWorldOptions {
   startTime?: number;
 }
 
-/** Builds the world. The caller registers `world.cleanup` (for example `t.after(world.cleanup)`). */
+/** Directories of every world built, removed again when the process exits (see `serviceWorld`). */
+const liveDirs = new Set<string>();
+let exitHooked = false;
+
+function removeLiveDirs(): void {
+  for (const dir of liveDirs) rmSync(dir, { recursive: true, force: true });
+  liveDirs.clear();
+}
+
+/**
+ * Builds the world. The caller registers `world.cleanup` (for example `t.after(world.cleanup)`). A
+ * world whose cleanup is never called is removed when the process exits, so a test run leaves no
+ * `pelegate-service-*` directory in the system temp dir (#225); a killed process cannot run that.
+ */
 export function serviceWorld(options: ServiceWorldOptions = {}): ServiceWorld {
   const dir = mkdtempSync(join(tmpdir(), "pelegate-service-"));
+  liveDirs.add(dir);
+  if (!exitHooked) {
+    exitHooked = true;
+    process.once("exit", removeLiveDirs);
+  }
   const clock = new FakeClock(options.startTime ?? 1700000000000);
   const ids = new FakeIds();
   const logger = new CapturingLogger();
@@ -310,6 +328,8 @@ export function serviceWorld(options: ServiceWorldOptions = {}): ServiceWorld {
     evidence,
     deps: { clock, ids, logger, trace, settings, identity, pelegateVersion: TEST_VERSION },
     childSession: (id, file) => new ScriptedChildSession(id, file),
+    // The directory stays in liveDirs: a write still in flight when the test ends can recreate it
+    // after this runs, and the exit sweep removes that too.
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
   };
 }

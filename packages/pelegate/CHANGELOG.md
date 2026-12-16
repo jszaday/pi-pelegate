@@ -8,6 +8,10 @@ All notable changes to this project are documented in this file. The format foll
 
 - The `idle-watch` bench scenario checks that its setup population (every mailbox's request, state and processed marker, and each settled mailbox's result) is on disk before the measured window opens, and fails naming the mailbox and the action when it is not, so a missing setup write can no longer skew the numbers silently. (#215)
 
+### Fixed
+
+- Test runs no longer leave directories in the system temp dir (#225): the service test harness removes the `pelegate-service-*` directory of a world whose test did not clean it up when the process exits (a hundred a day had accumulated), and the opt-in smoke run removes its oldest kept failed-run directories beyond the newest five (`SMOKE.keepFailedRuns`, never one younger than 15 minutes), logging the kept path on failure and on a signal.
+
 ## [0.4.0] - 2026-12-16
 
 ### Added

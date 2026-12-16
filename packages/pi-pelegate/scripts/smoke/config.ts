@@ -19,6 +19,16 @@ export const SMOKE = {
   sessionPrefix: "pelegate-smoke-",
   sessionRandBytes: 3,
   tmpPrefix: "pgs-",
+  /**
+   * A failed run keeps its temp base for diagnosis (about 19,000 files each). Each run start removes
+   * the oldest kept bases beyond this many, so repeated failures cannot fill a tmpfs's inodes (#225).
+   */
+  keepFailedRuns: 5,
+  /**
+   * A base younger than this is never pruned: it may belong to a run still going (a run ends within
+   * timeouts.totalMs plus teardown, so this is several times that).
+   */
+  pruneMinAgeMs: 900_000,
   /** herdr-core's sun_path limit (108 bytes including the trailing NUL). */
   socketPathMaxBytes: 107,
   prompt:

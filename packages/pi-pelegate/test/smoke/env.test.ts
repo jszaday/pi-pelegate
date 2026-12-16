@@ -2,9 +2,20 @@
 // process, it only checks that a leaked socket or variable is refused.
 
 import assert from "node:assert/strict";
-import { rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
-import { assertIsolated, isolatedEnv, socketFor } from "../../scripts/smoke/env.ts";
+import { SMOKE } from "../../scripts/smoke/config.ts";
+import { assertIsolated, isolatedEnv, pruneKeptRuns, socketFor } from "../../scripts/smoke/env.ts";
 
 const parent = {
   HC_TERMINAL_SOCKET: "/run/user/1000/herdr-core/default.sock",
@@ -80,4 +91,57 @@ test("assertIsolated refuses each leak with a cause and an action", (t) => {
     () => assertIsolated({ ...iso.env, XDG_RUNTIME_DIR: long }, iso.dirs.base, parent, 1000),
     /over herdr-core's 107-byte limit/,
   );
+});
+
+// #225: a failed run keeps its (very large) temp base, so repeated failures filled a tmpfs.
+test("pruneKeptRuns keeps the newest bases, spares young and foreign entries, and names what it removed", (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), "pelegate-prune-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const now = Date.now();
+  const hour = 3_600_000;
+  const base = (name: string, ageMs: number): string => {
+    const path = join(tmp, name);
+    mkdirSync(path);
+    writeFileSync(join(path, "file"), "x");
+    utimesSync(path, (now - ageMs) / 1000, (now - ageMs) / 1000);
+    return path;
+  };
+  const p = SMOKE.tmpPrefix;
+  const old = [
+    base(`${p}aaaaaa`, 5 * hour),
+    base(`${p}bbbbbb`, 4 * hour),
+    base(`${p}cccccc`, 3 * hour),
+  ];
+  const newest = base(`${p}dddddd`, 2 * hour);
+  const young = base(`${p}eeeeee`, 1000);
+  const lookalike = base(`${p}notabase-longer`, 9 * hour);
+  const other = base("other-dir", 9 * hour);
+  writeFileSync(join(tmp, `${p}ffffff`), "a file, not a directory");
+  symlinkSync(other, join(tmp, `${p}gggggg`));
+  const uid = process.getuid?.() ?? 0;
+
+  // Negative control: nothing is removed while the count is within the keep limit.
+  assert.deepEqual(pruneKeptRuns(tmp, 4, hour / 2, now, uid), []);
+  for (const path of [...old, newest, young]) assert.ok(existsSync(path), path);
+
+  const removed = pruneKeptRuns(tmp, 2, hour / 2, now, uid);
+  assert.deepEqual(removed.sort(), [old[0]!, old[1]!].sort(), "the two oldest beyond the newest 2");
+  assert.equal(existsSync(old[0]!) || existsSync(old[1]!), false);
+  for (const path of [
+    old[2]!,
+    newest,
+    young,
+    lookalike,
+    other,
+    join(tmp, `${p}ffffff`),
+    join(tmp, `${p}gggggg`),
+  ])
+    assert.ok(existsSync(path), `${path} is left alone`);
+  // Another user's directory is never removed.
+  assert.deepEqual(pruneKeptRuns(tmp, 0, hour / 2, now, uid + 1), []);
+});
+
+test("the smoke keeps a bounded number of failed runs, and a young base is older than a run lasts", () => {
+  assert.ok(SMOKE.keepFailedRuns >= 1);
+  assert.ok(SMOKE.pruneMinAgeMs > SMOKE.timeouts.totalMs, "a run in progress is never pruned");
 });

@@ -13,7 +13,7 @@
 //   outside os.tmpdir() in the root and, through launch.envPassthrough, in every child.
 
 import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, isAbsolute } from "node:path";
 import { SMOKE } from "./config.ts";
@@ -124,6 +124,33 @@ export function assertIsolated(
       `smoke refused: socket path ${longest} is ${Buffer.byteLength(longest)} bytes, over herdr-core's ${SMOKE.socketPathMaxBytes}-byte limit; set TMPDIR to a shorter directory`,
     );
   return socket;
+}
+
+/**
+ * Removes the oldest kept smoke bases under `tmp` (directories named `<tmpPrefix><6 random characters>`,
+ * owned by `uid`, not symlinks) beyond the newest `keep`, and returns their paths. A base modified
+ * less than `minAgeMs` before `now` is never removed and does not count against `keep`, because it
+ * may belong to a run in progress. Anything else in `tmp` is left alone.
+ */
+export function pruneKeptRuns(
+  tmp: string,
+  keep: number,
+  minAgeMs: number,
+  now: number,
+  uid = process.getuid?.() ?? 0,
+): string[] {
+  const pattern = new RegExp(`^${SMOKE.tmpPrefix}[A-Za-z0-9]{6}$`);
+  const kept = readdirSync(tmp)
+    .filter((name) => pattern.test(name))
+    .map((name) => ({
+      path: join(tmp, name),
+      stat: lstatSync(join(tmp, name), { throwIfNoEntry: false }),
+    }))
+    .filter((e) => e.stat?.isDirectory() && e.stat.uid === uid && now - e.stat.mtimeMs >= minAgeMs)
+    .sort((a, b) => b.stat!.mtimeMs - a.stat!.mtimeMs);
+  const removed = kept.slice(keep).map((e) => e.path);
+  for (const path of removed) rmSync(path, { recursive: true, force: true });
+  return removed;
 }
 
 /** Creates the temp dirs and the isolated env, and checks it. */
