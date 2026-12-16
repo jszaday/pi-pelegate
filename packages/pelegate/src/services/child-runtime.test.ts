@@ -61,6 +61,9 @@ interface Faults {
   resultAppends: number;
   /** Fail the next N `writeStartup` calls. */
   writeStartup: number;
+  /** When set, `putText` waits for it, and `putTextEntered` resolves once one is waiting. */
+  putTextGate?: Promise<void>;
+  putTextEntered?: () => void;
 }
 
 interface Options {
@@ -175,6 +178,10 @@ async function fixture(t: TestContext, options: Options = {}) {
       if (typeof value !== "function") return value;
       if (prop === "putText")
         return async (name: string, content: string) => {
+          if (faults.putTextGate) {
+            faults.putTextEntered?.();
+            await faults.putTextGate;
+          }
           if (faults.putText > 0) {
             faults.putText -= 1;
             throw new Error("evidence store is full");
@@ -1698,6 +1705,48 @@ test("R1: stop releases the claim; stale callbacks after stop do nothing", async
   fx.w.clock.advance(60_000);
   assert.equal(fx.session.injections.length, 1);
   fx.w.store.claim(fx.mailbox)();
+});
+
+test("R1 #32: a settle queued when /reload stops the runtime is written before it stops", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  fx.session.settle({ aborted: false, finalText: "done just before the reload" });
+  await fx.rt.stop();
+  assert.equal(fx.results().length, 1, "the settle pi already reported is not lost");
+  assert.equal(fx.results()[0]!.text, "done just before the reload");
+  assert.equal(fx.state().activeRequestId, undefined);
+  assert.equal(fx.state().lifecycle, "settled");
+  const next = new ChildRuntime({ ...fx.deps });
+  t.after(() => next.stop());
+  ready(await next.start());
+  assert.equal(fx.state().completedRequestId, fx.firstRequest);
+  assert.equal(fx.session.injections.length, 1, "nothing is injected again");
+});
+
+test("R1 #32: a settle whose result is still being built when /reload stops the runtime is written", async (t) => {
+  const fx = await fixture(t, {
+    settings: settingsWith({ mailbox: { resultInlineMaxBytes: 1024 } }),
+  });
+  ready(fx.startup);
+  let release!: () => void;
+  fx.faults.putTextGate = new Promise<void>((resolve) => (release = resolve));
+  const entered = new Promise<void>((resolve) => (fx.faults.putTextEntered = resolve));
+  fx.session.settle({ aborted: false, finalText: `${"x".repeat(4096)}END` });
+  await entered;
+  const stopped = fx.rt.stop();
+  release();
+  await stopped;
+  assert.equal(fx.results().length, 1, "the result in flight is written before the stop ends");
+  assert.equal(fx.state().lifecycle, "settled");
+  fx.w.store.claim(fx.mailbox)(); // the claim was released after the write
+});
+
+test("R1 #32 negative control: a stop with no settle pending writes nothing", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  await fx.rt.stop();
+  assert.equal(fx.results().length, 0);
+  assert.equal(fx.state().activeRequestId, fx.firstRequest);
 });
 
 test("R1: /reload mid-delivery, the old instance's retry never fires and the new one delivers once", async (t) => {
