@@ -214,6 +214,22 @@ test("retention (#204): a sweep that ran but could not release its lease alerts 
   assert.doesNotMatch(w.notifier.alerts[0]!.text, /skipped/);
 });
 
+test("retention (#204): a skip after the second stamp check that could not release its lease alerts with the cause", async (t) => {
+  const { w, retention } = leased(t, {
+    ran: false,
+    reason: "another session swept this data root less than half an interval ago",
+    problem: false,
+    releaseFailure: "ownership changed",
+  });
+  await retention.start();
+  await advance(w, retention, 0);
+  assert.equal(w.notifier.alerts.length, 1);
+  assert.match(
+    w.notifier.alerts[0]!.text,
+    /skipped, but releasing the lease failed \(ownership changed\).*by hand/,
+  );
+});
+
 test("retention: a broken mailbox of another scope surfaces once per session across sweeps (#146)", async (t) => {
   const w = serviceWorld();
   t.after(w.cleanup);

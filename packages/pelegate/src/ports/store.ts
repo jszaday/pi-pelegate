@@ -216,6 +216,8 @@ export type SweepLeaseOutcome<T> =
       reason: string;
       /** True when an operator should look (an unverifiable lease, a stuck live holder), false for the ordinary skip. */
       problem: boolean;
+      /** Set when this session took the lease, found a recent sweep and skipped, but could not release the lease: why. */
+      releaseFailure?: string;
     };
 
 /** A stored evidence snapshot. */

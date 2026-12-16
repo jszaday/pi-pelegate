@@ -95,7 +95,7 @@ export class FileSweepLease {
       throw error;
     }
     const releaseFailure = this.#release(lease);
-    return releaseFailure !== undefined && outcome.ran ? { ...outcome, releaseFailure } : outcome;
+    return releaseFailure !== undefined ? { ...outcome, releaseFailure } : outcome;
   }
 
   /** Releases the lease; the failure's cause when it could not be (ownership changed or unverifiable), else undefined. */

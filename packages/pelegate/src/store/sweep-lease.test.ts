@@ -86,6 +86,35 @@ test("a lease that cannot be released after a finished sweep still reports the s
   assert.equal(existsSync(stampPath()), true, "the stamp of the finished sweep stands");
 });
 
+test("a skip after the second stamp check that cannot release the lease reports the cause", async () => {
+  // The stamp lands after the first check and before the claim; the intruder makes the release fail.
+  let ticks = 0;
+  const racing = Object.create(clock) as FakeClock;
+  Object.assign(racing, {
+    now: () => {
+      if (++ticks === 1) {
+        writeFileSync(
+          stampPath(),
+          JSON.stringify({
+            startedAt: clock.now(),
+            completedAt: clock.now(),
+            pid: 1,
+            runId: "peer",
+          }),
+        );
+      }
+      if (ticks === 2) writeFileSync(join(dir, "retention-sweep", "intruder"), "x");
+      return clock.now();
+    },
+  });
+  const outcome = await new FileSweepLease({ locksDir: dir, clock: racing }).run(
+    INTERVAL,
+    async () => "never",
+  );
+  assert.equal(outcome.ran, false);
+  assert.match((outcome as { releaseFailure?: string }).releaseFailure ?? "", /\S/);
+});
+
 test("a sweep that throws is reported as thrown even when the lease cannot be released either", async () => {
   await assert.rejects(
     lease().run(INTERVAL, async () => {
