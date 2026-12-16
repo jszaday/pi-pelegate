@@ -24,7 +24,9 @@
 //   processed (side `peer`) only on the notifier's delivery receipt, once the message is in this
 //   session (a notice held for a dialog, or queued in pi's memory for a running turn, is not yet).
 //   While it waits it is not sent again, and neither is any later record: peer messages arrive in
-//   inbox order, one in flight at a time, and the receipt sends the next. A failure, whether a throw
+//   inbox order, one in flight at a time, and the receipt sends the next from the queue the last
+//   listing built, without listing the inbox again; only an inbox change, or a queue that ran out,
+//   lists for records after the last one seen (#188). A failure, whether a throw
 //   or one reported later (`onFailed`, such as a queued notice that Escape dropped), keeps it and
 //   every later record queued and retries after `mailbox.deliveryRetryMs`, up to
 //   `mailbox.deliveryMaxAttempts` timed retries, then alerts once; a later inbox change or a restart retries again. Processed ids
@@ -116,6 +118,12 @@ class Run {
   unmarked = new Set<string>();
   /** Records handed to the notifier that wait for its receipt or failure; not sent again meanwhile. */
   inflight = new Set<string>();
+  /** Unprocessed records from the last listing, oldest first; a receipt advances it without listing again. */
+  pending: StoredRecord<"peerMessage">[] = [];
+  /** The newest record of the last listing; a later listing parses only records after it while it exists. */
+  last?: { id: string; seq: number };
+  /** Set by the inbox watch and when a listing failed: the next drain lists for new records. */
+  rescan = true;
   /** True while #drain runs, so a receipt fired inside `deliver` does not start a nested drain. */
   draining = false;
   problem?: string;
@@ -144,7 +152,10 @@ export class PeerServiceImpl implements PeerService {
     const inbox = store.peerInbox(identity.sessionId);
     run.unwatch = store.watch(
       inbox,
-      run.guard.callback(() => this.#drain(run)),
+      run.guard.callback(() => {
+        run.rescan = true;
+        this.#drain(run);
+      }),
     );
     run.guard.own(() => run.unwatch?.());
     run.guard.setInterval(() => this.#sweep(run), settings.mailbox.gcIntervalMs);
@@ -381,25 +392,51 @@ export class PeerServiceImpl implements PeerService {
     const { store, identity, notifier, logger } = this.#d;
     const inbox = store.peerInbox(identity.sessionId);
     for (const id of run.unmarked) this.#mark(run, inbox, id);
-    let records: StoredRecord<"peerMessage">[];
-    let processed: Set<string>;
+    let processed: ReadonlySet<string> | undefined;
     try {
-      records = store.list(inbox, [peerMessage.name]);
-      processed = new Set(store.processedIds(inbox, "peer"));
+      // A listing only when the watch fired or the cached queue ran out: a receipt, a retry or
+      // the next record of a burst advances the queue without one (#188). Sequence numbers grow
+      // while the inbox lives, so a record appended meanwhile is after everything queued and
+      // `afterSeq` parses only those. A removed and recreated inbox restarts at 1, so the listing
+      // is complete unless the newest record seen is still there.
+      if (run.rescan || run.pending.length === 0) {
+        const { last } = run;
+        const intact =
+          last !== undefined && store.read(inbox, peerMessage.name, last.id) !== undefined;
+        const fresh = store.list(inbox, [peerMessage.name], intact ? { afterSeq: last.seq } : {});
+        if (intact) for (const record of fresh) run.pending.push(record);
+        else run.pending = fresh;
+        const newest = fresh[fresh.length - 1];
+        if (newest) run.last = { id: newest.record.id, seq: newest.seq };
+        else if (!intact) run.last = undefined;
+        run.rescan = false;
+      }
+      processed = store.processedIds(inbox, "peer");
     } catch (error) {
-      this.#problem(
-        run,
-        `pelegate cannot read this session's peer inbox ${inbox}: ${withoutAgentAdvice(errorText(error))} Delete the file it names; delivery resumes on the next inbox change.`,
-      );
+      this.#unreadable(run, inbox, error);
       return;
     }
     run.problem = undefined;
-    for (const { record } of records) {
+    for (let head = run.pending[0]; head; head = run.pending[0]) {
+      const record = head.record;
       if (run.guard.disposed) return;
       // An earlier record still waiting for its receipt holds every later one back (order).
       if (run.inflight.has(record.id)) return;
-      if (run.unmarked.has(record.id) || processed.has(record.id)) continue;
+      if (!processed) {
+        // The head is checked again just before it is sent: another path may have processed it.
+        try {
+          processed = store.processedIds(inbox, "peer");
+        } catch (error) {
+          this.#unreadable(run, inbox, error);
+          return;
+        }
+      }
+      if (run.unmarked.has(record.id) || processed.has(record.id)) {
+        run.pending.shift();
+        continue;
+      }
       if (record.toSessionId !== identity.sessionId) {
+        run.pending.shift();
         logger.warn("peers: dropped a message addressed to another session", {
           id: record.id,
           to: record.toSessionId,
@@ -407,6 +444,7 @@ export class PeerServiceImpl implements PeerService {
         this.#mark(run, inbox, record.id);
         continue;
       }
+      processed = undefined;
       const notice = formatPeerNotice(record, peerMessage.delivery.wake);
       const id = record.id;
       run.inflight.add(id);
@@ -476,6 +514,15 @@ export class PeerServiceImpl implements PeerService {
       run.retry = undefined;
       this.#drain(run);
     }, delayMs);
+  }
+
+  /** The inbox could not be read: reports it once and makes the next drain list again. */
+  #unreadable(run: Run, inbox: MailboxId, error: unknown): void {
+    run.rescan = true;
+    this.#problem(
+      run,
+      `pelegate cannot read this session's peer inbox ${inbox}: ${withoutAgentAdvice(errorText(error))} Delete the file it names; delivery resumes on the next inbox change.`,
+    );
   }
 
   #problem(run: Run, message: string): void {

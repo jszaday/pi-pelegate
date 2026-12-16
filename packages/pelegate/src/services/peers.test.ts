@@ -545,6 +545,183 @@ test("peer messages stay in order when an earlier one fails after a later one wa
     assert.equal(p.store.isProcessed(inbox, "peer", record.id), true);
 });
 
+/** Wraps the store to count inbox listings and the records they return (each one a parse). */
+function countingStore(store: FileMailboxStore) {
+  const counts = { lists: 0, parsed: 0, reads: 0, processedReads: 0 };
+  const wrapped = new Proxy(store, {
+    get(target, key) {
+      const value = Reflect.get(target, key, target);
+      if (typeof value !== "function") return value;
+      if (key === "list")
+        return (...args: unknown[]) => {
+          const out = (value as (...a: unknown[]) => unknown[]).apply(target, args);
+          counts.lists++;
+          counts.parsed += out.length;
+          return out;
+        };
+      if (key === "read")
+        return (...args: unknown[]) => {
+          counts.reads++;
+          return (value as (...a: unknown[]) => unknown).apply(target, args);
+        };
+      if (key === "processedIds")
+        return (...args: unknown[]) => {
+          counts.processedReads++;
+          return (value as (...a: unknown[]) => unknown).apply(target, args);
+        };
+      return (value as (...a: unknown[]) => unknown).bind(target);
+    },
+  });
+  return { store: wrapped as FileMailboxStore, counts };
+}
+
+async function countedBob(
+  p: PeersWorld,
+  patch?: Partial<ConstructorParameters<typeof PeerServiceImpl>[0]>,
+) {
+  const bob = await p.session(BOB, "bob");
+  const counted = countingStore(p.store);
+  const svc = new PeerServiceImpl({
+    ...p.w.deps,
+    settings: p.settings,
+    identity: bob.identity,
+    hc: p.w.hc,
+    store: counted.store,
+    notifier: bob.notifier,
+    collector: p.collector,
+    sessionName: () => "bob",
+    ...patch,
+  });
+  return { svc, notifier: bob.notifier, counts: counted.counts };
+}
+
+const textOf = (n: { content: string }) => /\n([\w ]+)\n<\/pelegate>$/.exec(n.content)?.[1];
+
+test("a burst lists the inbox once, not once per receipt (#188)", async (t) => {
+  const RETAINED = 60;
+  const BURST = 20;
+  const p = peersWorld(t);
+  const alice = await p.session(ALICE, "alice");
+  const bob = await countedBob(p);
+  t.after(() => bob.svc.stop());
+  await bob.svc.start();
+  for (let i = 0; i < RETAINED; i++)
+    expectOk(await alice.svc.message({ peer: BOB, message: `old ${i}` }));
+  p.poll();
+  assert.equal(bob.notifier.delivered.length, RETAINED);
+  for (let i = 0; i < BURST; i++)
+    expectOk(await alice.svc.message({ peer: BOB, message: `new ${i}` }));
+  bob.notifier.holdReceipts = true;
+  Object.assign(bob.counts, { lists: 0, parsed: 0, reads: 0, processedReads: 0 });
+  p.poll();
+  while (bob.notifier.heldReceipts.length > 0) bob.notifier.heldReceipts.shift()!();
+  // Receipts that arrive after `deliver` returned each send the next record from the queue.
+  assert.equal(bob.notifier.delivered.length, RETAINED + BURST);
+  assert.deepEqual(
+    bob.notifier.delivered.slice(RETAINED).map(textOf),
+    Array.from({ length: BURST }, (_, i) => `new ${i}`),
+  );
+  // One listing parsed the burst; the queue running out lists once more and finds nothing.
+  assert.equal(bob.counts.parsed, BURST, "each new record is parsed once, retained ones never");
+  assert.ok(bob.counts.reads <= 3, `${bob.counts.reads} single-record reads`);
+  assert.ok(bob.counts.lists <= 3, `${bob.counts.lists} listings for ${BURST} receipts`);
+});
+
+test("a record appended while the queue drains is delivered after the queued ones, once", async (t) => {
+  const p = peersWorld(t);
+  const alice = await p.session(ALICE, "alice");
+  const bob = await countedBob(p);
+  t.after(() => bob.svc.stop());
+  await bob.svc.start();
+  bob.notifier.holdReceipts = true;
+  for (const m of ["one", "two"]) expectOk(await alice.svc.message({ peer: BOB, message: m }));
+  p.poll();
+  assert.deepEqual(bob.notifier.delivered.map(textOf), ["one"]);
+  expectOk(await alice.svc.message({ peer: BOB, message: "three" }));
+  p.poll(); // the watch fires: three is listed, but one is still in flight
+  assert.deepEqual(bob.notifier.delivered.map(textOf), ["one"]);
+  bob.notifier.holdReceipts = false;
+  bob.notifier.releaseReceipts();
+  p.poll();
+  assert.deepEqual(bob.notifier.delivered.map(textOf), ["one", "two", "three"]);
+});
+
+test("a receipt failure keeps the queue and retries the head without a new listing (#188)", async (t) => {
+  const p = peersWorld(t);
+  const alice = await p.session(ALICE, "alice");
+  const bob = await countedBob(p);
+  t.after(() => bob.svc.stop());
+  await bob.svc.start();
+  bob.notifier.holdReceipts = true;
+  for (const m of ["one", "two"]) expectOk(await alice.svc.message({ peer: BOB, message: m }));
+  p.poll();
+  bob.counts.lists = 0;
+  bob.notifier.failHeld(new Error("pi dropped the queued notice"));
+  bob.notifier.holdReceipts = false;
+  p.w.clock.advance(p.settings.mailbox.deliveryRetryMs);
+  assert.deepEqual(bob.notifier.delivered.map(textOf), ["one", "one", "two"]);
+  assert.ok(bob.counts.lists <= 1, `${bob.counts.lists} listings for one retry`);
+});
+
+test("an inbox recreated mid-queue is listed in full: its restarted sequence is not missed (#188)", async (t) => {
+  const p = peersWorld(t);
+  const alice = await p.session(ALICE, "alice");
+  const bob = await countedBob(p);
+  t.after(() => bob.svc.stop());
+  await bob.svc.start();
+  bob.notifier.holdReceipts = true;
+  for (const m of ["one", "two"]) expectOk(await alice.svc.message({ peer: BOB, message: m }));
+  p.poll();
+  assert.deepEqual(bob.notifier.delivered.map(textOf), ["one"]);
+  // The inbox vanishes with "two" in it; a new record starts again at sequence 1.
+  rmSync(p.store.peerInbox(BOB), { recursive: true, force: true });
+  expectOk(await alice.svc.message({ peer: BOB, message: "three" }));
+  p.poll();
+  bob.notifier.holdReceipts = false;
+  bob.notifier.releaseReceipts();
+  p.poll();
+  assert.deepEqual(bob.notifier.delivered.map(textOf), ["one", "three"]);
+});
+
+test("a record appended while others wait is listed at once, not when the queue runs dry (#188)", async (t) => {
+  const p = peersWorld(t);
+  const alice = await p.session(ALICE, "alice");
+  const bob = await countedBob(p);
+  t.after(() => bob.svc.stop());
+  await bob.svc.start();
+  bob.notifier.holdReceipts = true;
+  for (const m of ["one", "two"]) expectOk(await alice.svc.message({ peer: BOB, message: m }));
+  p.poll();
+  const parsed = bob.counts.parsed;
+  expectOk(await alice.svc.message({ peer: BOB, message: "three" }));
+  p.poll(); // the watch fires while "one" is in flight and "two" waits
+  assert.equal(bob.counts.parsed, parsed + 1, "the watch listed the new record");
+  bob.notifier.holdReceipts = false;
+  bob.notifier.releaseReceipts();
+  assert.deepEqual(bob.notifier.delivered.map(textOf), ["one", "two", "three"]);
+  assert.equal(bob.counts.parsed, parsed + 1, "no record is parsed twice");
+});
+
+test("a record another path processed is skipped, and the next one is still delivered", async (t) => {
+  const p = peersWorld(t);
+  const alice = await p.session(ALICE, "alice");
+  const bob = await countedBob(p);
+  t.after(() => bob.svc.stop());
+  await bob.svc.start();
+  bob.notifier.holdReceipts = true;
+  for (const m of ["one", "two", "three"])
+    expectOk(await alice.svc.message({ peer: BOB, message: m }));
+  p.poll();
+  assert.deepEqual(bob.notifier.delivered.map(textOf), ["one"]);
+  // Another path (a second watcher in the same inbox) processes "two" while "one" waits.
+  const inbox = p.store.peerInbox(BOB);
+  const two = p.store.list(inbox, [peerMessage.name])[1]!.record.id;
+  p.store.markProcessed(inbox, "peer", two);
+  bob.notifier.holdReceipts = false;
+  bob.notifier.releaseReceipts();
+  assert.deepEqual(bob.notifier.delivered.map(textOf), ["one", "three"]);
+});
+
 test("a later peer message waits for the earlier one's receipt, then follows it", async (t) => {
   const p = peersWorld(t);
   const alice = await p.session(ALICE, "alice");
