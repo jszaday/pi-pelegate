@@ -709,8 +709,10 @@ export class ChildRuntime implements ChildRuntimeService {
       // owner's to report, and a failed write only leaves the older, still bounded, value.
       try {
         this.#pulse(true);
-      } catch {
-        // see above
+      } catch (error) {
+        this.#deps.logger.debug("child-runtime: the final activity refresh at stop failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
       this.#guard.dispose();
       this.#retryTimer = undefined;
@@ -774,10 +776,12 @@ export class ChildRuntime implements ChildRuntimeService {
   }
 
   /**
-   * How stale a stored `lastActivityAt` may get before the pulse rewrites it. Its only reader is
-   * the inactivity check, which flags a child idle for `health.inactivityMs`; a stored value at
-   * most this old makes that alert early by at most this much, never for a child that was active
-   * within `inactivityMs` minus this. A fraction of the threshold, so a small
+   * How stale a stored `lastActivityAt` may get before the pulse rewrites it. It is read by the
+   * inactivity check (flags a child idle for `health.inactivityMs`), the orphan-TTL check in
+   * recovery (24 h, so insensitive) and the status tracker's max-merge into AgentStatus. The refresh
+   * is checked once per pulse, so a stored value is at most this interval plus one pulse period old
+   * (62 s at the defaults): the inactivity alert may fire that much early, and never for a child
+   * active within `inactivityMs` minus that. A fraction of the threshold, so a small
    * `inactivityMs` keeps the error proportionate.
    */
   #activityRefreshMs(): number {
