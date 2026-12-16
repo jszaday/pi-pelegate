@@ -50,6 +50,7 @@ import { LABEL_LABEL, LABEL_OWNER, LABEL_RUN } from "./shared/hc-labels.ts";
 import { listOwnedAgents } from "./shared/owned-agents.ts";
 import {
   readScopeWorld,
+  readScopeWorldStepped,
   reapDepsOf,
   reapSubtree,
   targetOf,
@@ -339,7 +340,7 @@ export class RecoveryService implements Recovery {
       orphansRan = true;
       let scanned: ScanResult | undefined;
       try {
-        report.reclaimedOrphans.push(...(await this.#sweepOrphans(signal)));
+        report.reclaimedOrphans.push(...(await this.#sweepOrphans(signal, true)));
       } catch (error) {
         if (isAbortError(error) || signal?.aborted) throw error;
         report.issues.push(
@@ -671,13 +672,20 @@ export class RecoveryService implements Recovery {
 
   /**
    * Fences and reaps every orphaned subtree of this scope (see the header) and tells the user once.
-   * Returns the labels of the agents it closed.
+   * Returns the labels of the agents it closed. `stepped` scans the scope in yielding steps (the
+   * retention pass); owner start keeps the one-pass read.
    */
-  async #sweepOrphans(signal?: AbortSignal): Promise<string[]> {
+  async #sweepOrphans(signal?: AbortSignal, stepped = false): Promise<string[]> {
     const { hc, logger, identity, notifier } = this.#d;
     const sig = signal ?? new AbortController().signal;
     const deps = reapDepsOf(this.#d, identity.scopeId);
-    const world = await readScopeWorld(deps, sig);
+    const world = stepped
+      ? await readScopeWorldStepped(
+          { ...deps, store: this.#d.store },
+          sig,
+          this.#d.settings.mailbox.gcBatchSize,
+        )
+      : await readScopeWorld(deps, sig);
     const live = world.terminals.filter((t) => t.state === "live");
     const liveRuns = new Set(
       live.flatMap((t) => (t.labels[LABEL_RUN] ? [t.labels[LABEL_RUN]] : [])),

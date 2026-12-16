@@ -97,10 +97,39 @@ export interface ReapReport {
 }
 
 export async function readScopeWorld(deps: ReapDeps, signal: AbortSignal): Promise<ScopeWorld> {
+  return readWorld(deps, signal, () => deps.store.scan(deps.scopeId));
+}
+
+/**
+ * `readScopeWorld` for the retention pass: the scope's mailboxes are scanned in steps of
+ * `batchSize`, with a turn for the event loop (`clock.sleep(0)`) between steps, so a scan over a
+ * slow file system does not hold the main thread. Stop and delegation paths keep the one-pass read.
+ */
+export async function readScopeWorldStepped(
+  deps: ReapDeps & { store: Pick<MailboxStore, "scanBatches"> },
+  signal: AbortSignal,
+  batchSize: number,
+): Promise<ScopeWorld> {
+  return readWorld(deps, signal, async () => {
+    const steps = deps.store.scanBatches(batchSize, deps.scopeId);
+    for (;;) {
+      signal.throwIfAborted();
+      const step = steps.next();
+      if (step.done) return step.value;
+      await deps.clock.sleep(0, signal);
+    }
+  });
+}
+
+async function readWorld(
+  deps: ReapDeps,
+  signal: AbortSignal,
+  scanScope: () => ReturnType<MailboxStore["scan"]> | Promise<ReturnType<MailboxStore["scan"]>>,
+): Promise<ScopeWorld> {
   const hello = await deps.hc.hello(signal);
   const listed = await deps.hc.list({ all: true, labels: { [LABEL_SCOPE]: deps.scopeId } }, signal);
   signal.throwIfAborted();
-  const scan = deps.store.scan(deps.scopeId);
+  const scan = await scanScope();
   for (const issue of scan.issues) deps.logger.warn(issue.message, { mailbox: issue.mailbox });
   return { coreId: hello.core.id, terminals: listed.terminals, scope: scan.entries };
 }

@@ -20,6 +20,7 @@ export function createNodeClock(): Clock {
       t.unref();
       return { cancel: () => clearInterval(t) };
     },
+    // TODO(#221): sleep(0) is a setTimeout clamped to about 1 ms, so each turn the retention pass takes costs about 1 ms (about 1.2 s per pass at zero latency).
     sleep(delayMs, signal) {
       return new Promise<void>((resolve, reject) => {
         if (signal?.aborted) {

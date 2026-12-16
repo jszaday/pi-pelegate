@@ -1167,3 +1167,38 @@ test("gc (#204): a mailbox created after the shared scan, naming an old snapshot
   assert.equal(report.removedEvidence, 0);
   assert.ok(await w.evidence.get(item.id), "the recheck scanned afresh and found the new mailbox");
 });
+
+test("gc (#204): the orphan sweep's scan of the session's own scope gives the event loop a turn every gcBatchSize mailboxes", async (t) => {
+  const { w, recovery } = setup(t, { mailbox: { gcBatchSize: 3 } });
+  for (let i = 0; i < 12; i++) await launchAgent(w, { label: `own${i}`, withTerminal: false });
+  let reads = 0;
+  let longest = 0;
+  const readState = w.store.readState.bind(w.store);
+  t.mock.method(w.store, "readState", (...args: Parameters<typeof readState>) => {
+    reads += 1;
+    return readState(...args);
+  });
+  const sleep = w.clock.sleep.bind(w.clock);
+  t.mock.method(w.clock, "sleep", (ms: number, signal?: AbortSignal) => {
+    longest = Math.max(longest, reads);
+    reads = 0;
+    return sleep(ms, signal);
+  });
+  const report = await drive(w, () => recovery.collectGarbage());
+  longest = Math.max(longest, reads);
+  assert.deepEqual(report.issues, []);
+  assert.ok(longest <= 3, `most mailbox states read without a turn: ${longest}`);
+});
+
+test("recover (#204 negative control): the owner-start orphan sweep keeps its one-pass scope read", async (t) => {
+  const { w, recovery } = setup(t, { mailbox: { gcBatchSize: 3 } });
+  for (let i = 0; i < 12; i++) await launchAgent(w, { label: `own${i}`, withTerminal: false });
+  const sleeps: number[] = [];
+  const sleep = w.clock.sleep.bind(w.clock);
+  t.mock.method(w.clock, "sleep", (ms: number, signal?: AbortSignal) => {
+    sleeps.push(ms);
+    return sleep(ms, signal);
+  });
+  await drive(w, () => recovery.recover());
+  assert.equal(sleeps.filter((ms) => ms === 0).length, 0, "no turns taken by the scope scans");
+});
