@@ -21,8 +21,13 @@ const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms
 export default {
   name: "idle-watch",
   unit: "foreign state write",
-  async run(ctx: { tree: string; counters: Counters; tmpDir: string }) {
+  async run(ctx: { tree: string; counters: Counters; tmpDir: string; smoke?: boolean }) {
     const { tree, counters, tmpDir } = ctx;
+    // ctx.smoke: a tiny population and window, enough to run every step once.
+    const foreignScopes = ctx.smoke ? 2 : FOREIGN_SCOPES;
+    const writerCount = ctx.smoke ? 2 : WRITERS;
+    const rounds = ctx.smoke ? 1 : ROUNDS;
+    const settleMs = ctx.smoke ? 20 : SETTLE_MS;
     const imp = (p: string) => importFrom(tree, `packages/pelegate/src/${p}`);
     let mods: any;
     try {
@@ -62,7 +67,9 @@ export default {
     const setupStore = makeStore();
     const T0 = Date.now();
     let counter = 0;
-    const make = (scopeId: string, owner: string, label: string, working: boolean) => {
+    // append and markProcessed return promises (since the async sequence lock); each is awaited so
+    // the whole population is on disk before the measured window opens.
+    const make = async (scopeId: string, owner: string, label: string, working: boolean) => {
       const runId = uuid(100000 + counter);
       const requestId = uuid(200000 + counter);
       counter++;
@@ -76,7 +83,7 @@ export default {
         depth: 1,
         updatedAt: T0,
       };
-      setupStore.append(mailbox, "request", {
+      await setupStore.append(mailbox, "request", {
         ...base,
         id: requestId,
         createdAt: T0,
@@ -90,7 +97,7 @@ export default {
           activeRequestId: requestId,
           lastActivityAt: T0,
         });
-        setupStore.markProcessed(mailbox, "child", requestId);
+        await setupStore.markProcessed(mailbox, "child", requestId);
       } else {
         const resultId = uuid(300000 + counter);
         setupStore.writeState(mailbox, {
@@ -98,7 +105,7 @@ export default {
           lifecycle: "settled",
           completedRequestId: requestId,
         });
-        setupStore.append(mailbox, "result", {
+        await setupStore.append(mailbox, "result", {
           ...base,
           id: resultId,
           createdAt: T0 + 1,
@@ -109,24 +116,24 @@ export default {
           text: `done ${label}`,
           completedAt: T0 + 1,
         });
-        setupStore.markProcessed(mailbox, "owner", resultId);
+        await setupStore.markProcessed(mailbox, "owner", resultId);
       }
       return { mailbox, runId, requestId, scopeId, owner, label, state };
     };
     const own = [
-      make(OWNER, OWNER, "own-done-1", false),
-      make(OWNER, OWNER, "own-done-2", false),
-      make(OWNER, OWNER, "own-done-3", false),
-      make(OWNER, OWNER, "own-hb", true),
-      make(OWNER, OWNER, "own-msg", true),
+      await make(OWNER, OWNER, "own-done-1", false),
+      await make(OWNER, OWNER, "own-done-2", false),
+      await make(OWNER, OWNER, "own-done-3", false),
+      await make(OWNER, OWNER, "own-hb", true),
+      await make(OWNER, OWNER, "own-msg", true),
     ];
-    const foreign: ReturnType<typeof make>[] = [];
-    for (let s = 0; s < FOREIGN_SCOPES; s++) {
+    const foreign: Awaited<ReturnType<typeof make>>[] = [];
+    for (let s = 0; s < foreignScopes; s++) {
       const scopeId = `scope-${String(s).padStart(3, "0")}`;
       for (let j = 0; j < MAILBOXES_PER_SCOPE; j++)
-        foreign.push(make(scopeId, `${scopeId}-owner`, `w${j}`, j === 0));
+        foreign.push(await make(scopeId, `${scopeId}-owner`, `w${j}`, j === 0));
     }
-    const writers = foreign.filter((f) => f.label === "w0").slice(0, WRITERS);
+    const writers = foreign.filter((f) => f.label === "w0").slice(0, writerCount);
 
     // The owner session, wired like the owner root (default settings but the poll).
     let ids = 0;
@@ -208,17 +215,17 @@ export default {
       writer.writeState(h.mailbox, { ...s, lastActivityAt: now, updatedAt: now });
     };
     for (const h of writers) pulse(h); // warm-up: first write per mailbox may verify or fix its mode
-    await sleep(SETTLE_MS * 2);
+    await sleep(settleMs * 2);
     counters.reset();
-    for (let r = 0; r < ROUNDS; r++) {
+    for (let r = 0; r < rounds; r++) {
       for (const h of writers) {
         pulse(h);
-        await sleep(SETTLE_MS);
+        await sleep(settleMs);
       }
     }
     const measured = counters.snapshot();
     ac.abort();
     await Promise.allSettled([messaging.stop(), status.stop()]);
-    return { units: WRITERS * ROUNDS, counters: measured };
+    return { units: writers.length * rounds, counters: measured };
   },
 };

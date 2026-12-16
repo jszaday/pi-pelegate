@@ -24,7 +24,7 @@ type Fn = (...args: any[]) => any;
 export default {
   name: "large-store",
   unit: "retention pass",
-  async run(ctx: { tree: string; counters: Counters; tmpDir: string }) {
+  async run(ctx: { tree: string; counters: Counters; tmpDir: string; smoke?: boolean }) {
     let mods: any[];
     try {
       mods = await Promise.all([
@@ -44,6 +44,9 @@ export default {
       throw error;
     }
     const [fixtures, mailbox, evidenceModule, registry, clockModule, idsModule] = mods;
+    const mailboxes = ctx.smoke ? 16 : MAILBOXES;
+    const scopes = ctx.smoke ? 4 : SCOPES;
+    const snapshots = ctx.smoke ? 40 : SNAPSHOTS;
     const dir = join(ctx.tmpDir, "large-store");
     const settings = fixtures.settingsWith();
     const clock = new clockModule.FakeClock(NOW);
@@ -65,8 +68,8 @@ export default {
 
     // Mailboxes: running (so none is collected), one stale temp file in every tenth.
     const old = new Date(((NOW - 30 * DAY) / 1000) * 1000);
-    for (let n = 0; n < MAILBOXES; n++) {
-      const scopeId = `scope-${n % SCOPES}`;
+    for (let n = 0; n < mailboxes; n++) {
+      const scopeId = `scope-${n % scopes}`;
       const id = store.locate(scopeId, `agent-${n}`);
       store.claim(id)();
       store.writeState(id, fixtures.agentState({ scopeId, label: `agent-${n}`, updatedAt: NOW }));
@@ -79,7 +82,7 @@ export default {
     // Snapshots written directly in the on-disk layout (content, then meta), without the fsyncs of putText.
     const referenced = new Set<string>();
     mkdirSync(evidenceRoot, { recursive: true });
-    for (let n = 0; n < SNAPSHOTS; n++) {
+    for (let n = 0; n < snapshots; n++) {
       const id = randomUUID();
       const snapshot = join(evidenceRoot, id);
       mkdirSync(snapshot, { mode: 0o700 });

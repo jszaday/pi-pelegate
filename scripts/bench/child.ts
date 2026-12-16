@@ -1,6 +1,8 @@
 // One scenario on one tree, in its own process: node child.ts --scenario NAME --tree DIR
-// [--scenarios DIR] [--tmp DIR]. Prints one line, "BENCH_RESULT " + JSON. Given --tmp, the caller
-// owns that directory and removes it; without it the child makes one and removes it before exiting.
+// [--scenarios DIR] [--tmp DIR] [--smoke]. Prints one line, "BENCH_RESULT " + JSON. Given --tmp, the
+// caller owns that directory and removes it; without it the child makes one and removes it before
+// exiting. --smoke runs each scenario at a tiny size: its counters mean nothing, but its own sanity
+// checks still run, which is what test/bench.test.ts relies on to catch a scenario that broke.
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -30,7 +32,12 @@ let failure: string | undefined;
 try {
   const scenario = (await import(pathToFileURL(join(scenariosDir, `${arg("scenario")}.ts`)).href))
     .default;
-  result = await scenario.run({ tree: arg("tree"), counters, tmpDir });
+  result = await scenario.run({
+    tree: arg("tree"),
+    counters,
+    tmpDir,
+    smoke: process.argv.includes("--smoke"),
+  });
 } catch (error) {
   failure = error instanceof Error ? (error.stack ?? error.message) : String(error);
 } finally {
