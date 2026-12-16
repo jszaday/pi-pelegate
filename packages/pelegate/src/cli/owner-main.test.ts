@@ -285,7 +285,7 @@ test("after /clear the hook, under a new session id, reads the notice the server
 const MAIN = fileURLToPath(new URL("./main.ts", import.meta.url));
 
 /** Runs the real `hook rewake` as Claude Code would after /clear: a fresh session id on stdin. */
-function runRewakeHook(dir: string, terminalId: string, sessionId: string) {
+function runRewakeHook(dir: string, terminalId: string, sessionId: string, timeoutMs = 3000) {
   const socket = join(dir, "hc.sock");
   const env = {
     PATH: process.env.PATH ?? "",
@@ -296,9 +296,13 @@ function runRewakeHook(dir: string, terminalId: string, sessionId: string) {
     HC_TERMINAL_ID: terminalId,
   };
   return new Promise<{ code: number | null; stderr: string }>((resolve, reject) => {
-    const child = spawn(process.execPath, [MAIN, "hook", "rewake", "--timeout-ms", "3000"], {
-      env,
-    });
+    const child = spawn(
+      process.execPath,
+      [MAIN, "hook", "rewake", "--timeout-ms", String(timeoutMs)],
+      {
+        env,
+      },
+    );
     let stderr = "";
     child.stderr.on("data", (d: Buffer) => (stderr += d.toString()));
     child.on("error", reject);
@@ -332,7 +336,9 @@ test("the real hook rewake in another terminal does not read the notice; negativ
     ownerWakeKey({ sessionId: SESSION, terminalId: "t1", hcEndpoint: join(dir, "hc.sock") }),
   );
   queue.append({ text: "kid finished: after clear", wake: true, kind: "result", at: 1 });
-  const other = await runRewakeHook(dir, "t2", "new-session-after-clear");
+  // A hook in the wrong terminal finds nothing and waits out its whole timeout, so the timeout is
+  // short: a hook that wrongly read the queue would exit 2 on its first look, not after the wait.
+  const other = await runRewakeHook(dir, "t2", "new-session-after-clear", 200);
   assert.notEqual(other.code, 2, other.stderr);
   assert.doesNotMatch(other.stderr, /kid finished/);
   assert.equal(queue.list().length, 1);
