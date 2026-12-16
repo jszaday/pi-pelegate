@@ -23,10 +23,11 @@
 // - Delivery is at-least-once with dedupe by record id (amendments A9, R4): a record is marked
 //   processed (side `peer`) only on the notifier's delivery receipt, once the message is in this
 //   session (a notice held for a dialog, or queued in pi's memory for a running turn, is not yet).
-//   While it waits it is not sent again. A failure reported later (`onFailed`, such as a queued
-//   notice that Escape dropped) retries it the same way as a throw, without holding later records.
-//   A throw keeps it and every later record queued and retries after `mailbox.deliveryRetryMs`, up
-//   to `mailbox.deliveryMaxAttempts` timed retries, then alerts once; a later inbox change or a restart retries again. Processed ids
+//   While it waits it is not sent again, and neither is any later record: peer messages arrive in
+//   inbox order, one in flight at a time, and the receipt sends the next. A failure, whether a throw
+//   or one reported later (`onFailed`, such as a queued notice that Escape dropped), keeps it and
+//   every later record queued and retries after `mailbox.deliveryRetryMs`, up to
+//   `mailbox.deliveryMaxAttempts` timed retries, then alerts once; a later inbox change or a restart retries again. Processed ids
 //   persist in the inbox, so a restarted watcher does not deliver a record twice.
 // - Delivered text goes through the shared sender envelope as `peer:<name>` (amendment R14), with
 //   the not-user-approval notice. The name is the sender's own claim, carried in the record; the
@@ -110,6 +111,8 @@ class Run {
   unmarked = new Set<string>();
   /** Records handed to the notifier that wait for its receipt or failure; not sent again meanwhile. */
   inflight = new Set<string>();
+  /** True while #drain runs, so a receipt fired inside `deliver` does not start a nested drain. */
+  draining = false;
   problem?: string;
   retry?: TimerHandle;
   unwatch?: Unsubscribe;
@@ -354,7 +357,16 @@ export class PeerServiceImpl implements PeerService {
   // -- delivery ------------------------------------------------------------------------------
 
   #drain(run: Run): void {
-    if (run.guard.disposed) return;
+    if (run.guard.disposed || run.draining) return;
+    run.draining = true;
+    try {
+      this.#drainInOrder(run);
+    } finally {
+      run.draining = false;
+    }
+  }
+
+  #drainInOrder(run: Run): void {
     const { store, identity, notifier, logger } = this.#d;
     const inbox = store.peerInbox(identity.sessionId);
     for (const id of run.unmarked) this.#mark(run, inbox, id);
@@ -377,8 +389,9 @@ export class PeerServiceImpl implements PeerService {
     run.problem = undefined;
     for (const { record } of records) {
       if (run.guard.disposed) return;
-      if (run.unmarked.has(record.id) || run.inflight.has(record.id) || processed.has(record.id))
-        continue;
+      // An earlier record still waiting for its receipt holds every later one back (order).
+      if (run.inflight.has(record.id)) return;
+      if (run.unmarked.has(record.id) || processed.has(record.id)) continue;
       if (record.toSessionId !== identity.sessionId) {
         logger.warn("peers: dropped a message addressed to another session", {
           id: record.id,
@@ -390,13 +403,17 @@ export class PeerServiceImpl implements PeerService {
       const notice = formatPeerNotice(record, peerMessage.delivery.wake);
       const id = record.id;
       run.inflight.add(id);
+      let delivered = false;
       try {
         notifier.deliver(
           notice,
           () => {
             if (!run.inflight.delete(id) || run.guard.disposed) return;
+            delivered = true;
             run.attempts.delete(id);
             this.#mark(run, inbox, id);
+            // A receipt that arrives after deliver returned sends the records queued behind it.
+            this.#drain(run);
           },
           (error) => {
             if (!run.inflight.delete(id) || run.guard.disposed) return;
@@ -408,6 +425,8 @@ export class PeerServiceImpl implements PeerService {
         this.#deliveryFailed(run, record, error);
         return;
       }
+      // Not yet in the session (receipt pending) or already failed: later records wait for it.
+      if (!delivered) return;
     }
   }
 
