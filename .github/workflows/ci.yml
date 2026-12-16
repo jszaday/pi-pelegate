@@ -55,6 +55,36 @@ jobs:
             echo "No duration table: the test step did not reach the reporter."
           fi
 
+  # The gate at every earlier commit of a pull request, so each commit on main (fast-forwarded) builds and
+  # passes and the series bisects. The tip is the validate job's. One Node version, since the commits
+  # differ, not the platform. Cost: one gate run (`npm run validate`, about ten seconds today) per commit,
+  # bounded by EVERY_COMMIT_MAX; a longer series is reported with a warning and skipped, not failed.
+  every-commit:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      EVERY_COMMIT_MAX: "30"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The head commit, not the merge commit the event would check out, and all history for the range.
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      # Run from a copy: checking out an older commit replaces the files of this one mid-run.
+      - name: Run the gate at each earlier commit
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          cp scripts/ci-every-commit.sh "$RUNNER_TEMP/ci-every-commit.sh"
+          bash "$RUNNER_TEMP/ci-every-commit.sh"
+
   # What a user installs: pack both workspace packages, install the tarballs into an empty directory
   # and run the CLI from the installed copy. The packed `pelegate` points at compiled `dist/`.
   pack-install:

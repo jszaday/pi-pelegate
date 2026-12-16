@@ -1,0 +1,92 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+// scripts/ci-every-commit.sh against scratch git repositories, with a fake gate.
+const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
+const git = (cwd: string, ...args: string[]) => {
+  const out = spawnSync("git", args, { cwd, encoding: "utf8" });
+  assert.equal(out.status, 0, out.stderr);
+  return out.stdout.trim();
+};
+
+/** A scratch repository whose commits each write `gate.txt` with the given content (the fake gate reads it). */
+function seriesOf(t: { after(fn: () => void): void }, contents: string[]) {
+  const root = mkdtempSync(join(tmpdir(), "pelegate-every-commit-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  git(root, "init", "-q", "-b", "main");
+  git(root, "config", "user.email", "t@example.invalid");
+  git(root, "config", "user.name", "t");
+  git(root, "config", "commit.gpgsign", "false");
+  const shas: string[] = [];
+  for (const [i, content] of contents.entries()) {
+    writeFileSync(join(root, "gate.txt"), content);
+    writeFileSync(join(root, "n.txt"), String(i)); // so that equal gate contents still make a commit
+    git(root, "add", "gate.txt", "n.txt");
+    git(root, "commit", "-q", "-m", `commit ${i}`);
+    shas.push(git(root, "rev-parse", "HEAD"));
+  }
+  return { root, shas };
+}
+
+function everyCommit(root: string, base: string, head: string, env: Record<string, string> = {}) {
+  const out = spawnSync("bash", [join(repo, "scripts", "ci-every-commit.sh")], {
+    cwd: root,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      BASE_SHA: base,
+      HEAD_SHA: head,
+      GATE_CMD: "grep -qx ok gate.txt",
+      INSTALL_CMD: "true",
+      GITHUB_STEP_SUMMARY: "",
+      ...env,
+    },
+  });
+  return { status: out.status, text: out.stdout + out.stderr };
+}
+
+test("every-commit gate: a failing middle commit fails the job and is named", (t) => {
+  const { root, shas } = seriesOf(t, ["ok", "ok", "broken", "ok", "ok"]);
+  const run = everyCommit(root, shas[0], shas[4]);
+  assert.equal(run.status, 1, run.text);
+  assert.ok(run.text.includes(shas[2]), run.text);
+  assert.ok(!run.text.includes(`Gate fails at an earlier commit::${shas[1]}`), run.text);
+});
+
+test("every-commit gate: a series that passes at every commit passes", (t) => {
+  const { root, shas } = seriesOf(t, ["ok", "ok", "ok", "ok"]);
+  const run = everyCommit(root, shas[0], shas[3]);
+  assert.equal(run.status, 0, run.text);
+  assert.match(run.text, /all 2 earlier commits pass/);
+});
+
+test("every-commit gate: the tip is left to the validate job and a single commit is skipped", (t) => {
+  const { root, shas } = seriesOf(t, ["ok", "ok", "broken"]);
+  assert.equal(everyCommit(root, shas[0], shas[2]).status, 0, "a broken tip is not this job's");
+  const single = everyCommit(root, shas[0], shas[1]);
+  assert.equal(single.status, 0);
+  assert.match(single.text, /1 commit in the pull request/);
+});
+
+test("every-commit gate: a series over the cap is reported and skipped, not failed", (t) => {
+  const { root, shas } = seriesOf(t, ["ok", "broken", "ok", "ok"]);
+  const run = everyCommit(root, shas[0], shas[3], { EVERY_COMMIT_MAX: "2" });
+  assert.equal(run.status, 0, run.text);
+  assert.match(run.text, /3 commits exceed the cap of 2/);
+});
+
+test("every-commit gate: a missing base names the variable to set", (t) => {
+  const { root } = seriesOf(t, ["ok"]);
+  const out = spawnSync("bash", [join(repo, "scripts", "ci-every-commit.sh")], {
+    cwd: root,
+    encoding: "utf8",
+    env: { PATH: process.env.PATH ?? "" },
+  });
+  assert.equal(out.status === 0, false);
+  assert.match(out.stderr, /BASE_SHA is not set/);
+});
