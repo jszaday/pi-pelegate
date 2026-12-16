@@ -239,6 +239,7 @@ export class OwnerSide {
       hc,
       notifier,
       claimDelivery: deliveryClaimer(join(stores.dataRoot, "locks")),
+      onMarked: () => this.status.noteMailboxChange(),
     });
     this.recovery = new RecoveryService({
       ...common,

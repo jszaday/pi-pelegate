@@ -29,7 +29,10 @@
 //   fallback; descendants share this scope. A reload that finds nothing changed redraws nothing. An hc terminal of a run with
 //   no row yet also triggers a read, for a first launch before the root existed. A finished row
 //   that lingers is hidden by a timer at its linger end. The periodic scan stays as the last
-//   fallback. With no agent shown, neither timer exists.
+//   fallback. With no agent shown, neither timer exists. The owner watcher's processed marks do
+//   not wait for any of these: it calls `noteMailboxChange` after saving one (#141), through the
+//   same coalesced read, so a row settling on that mark is not left to a file-system
+//   notification.
 // - hc events carry a sequence number. An event at or below the last snapshot's, or at or below
 //   the last event applied for its terminal, is already reflected and is dropped: replayed after a
 //   reconnect, a stale `finished` would otherwise settle a live agent.
@@ -584,6 +587,14 @@ export class StatusTrackerService implements StatusTracker {
   }
 
   // -- mailbox input --------------------------------------------------------------------------
+
+  /**
+   * The owner wrote a mailbox change this tracker shows (a processed mark): re-read through the
+   * same coalesced path as a store watch, without depending on a file-system notification.
+   */
+  noteMailboxChange(): void {
+    this.#onStoreChange();
+  }
 
   /** A mailbox changed: re-read once the burst is over (`ui.statusReloadCoalesceMs`). */
   #onStoreChange(): void {
