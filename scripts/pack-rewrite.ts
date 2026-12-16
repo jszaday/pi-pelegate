@@ -4,12 +4,18 @@
 //
 //   node ../../scripts/pack-rewrite.ts prepack    run from the package directory by npm
 //   node ../../scripts/pack-rewrite.ts postpack
+//   node ../../scripts/pack-rewrite.ts refuse-publish    the `prepublishOnly` guard (below)
 //
 // prepack builds `dist/` with `tsc -p tsconfig.build.json`, copies the non-code assets, saves
 // `package.json` to `package.json.pre-pack` and rewrites `bin` and `exports` to `dist/`. postpack
 // restores the saved file and removes `dist/`. If a pack was interrupted between the two, the backup
 // is still there: prepack then refuses to run, so the rewritten manifest can never be mistaken for
 // the source one or backed up over the original.
+//
+// `npm publish` of a directory uploads the source `package.json` (read again after postpack), so the
+// registry would list `exports` at `src/**/*.ts`, files the tarball does not ship, to CDNs and other
+// tools that read registry metadata (#219). Publishing the packed tarball uploads the tarball's own
+// manifest, so `prepublishOnly` (run for a directory only, never for a tarball) refuses the directory.
 import { spawnSync } from "node:child_process";
 import {
   cpSync,
@@ -76,6 +82,12 @@ export function packedManifest(source: Manifest): Manifest {
     }
     packed.exports = exportsOut;
   }
+  // The guard belongs to the source manifest: a tarball is published without lifecycle scripts, and a
+  // copy of it in the registry manifest would point at a script that is not in the package.
+  if (source.scripts && typeof source.scripts === "object") {
+    const { prepublishOnly: _guard, ...scripts } = source.scripts as Record<string, string>;
+    packed.scripts = scripts;
+  }
   packed.files = [
     DIST,
     ...(source.files ?? []).filter((f) => f !== "src" && !f.startsWith("!src")),
@@ -102,6 +114,12 @@ export function missingTargets(manifest: Manifest, files: readonly string[]): st
     );
     return !files.some((file) => pattern.test(file));
   });
+}
+
+/** The `prepublishOnly` refusal: cause, then the action that publishes the tarball instead. */
+export function publishDirectoryRefusal(name: string, version: string): string {
+  const tarball = `${name.replace(/^@/, "").replace("/", "-")}-${version}.tgz`;
+  return `Refusing to publish the package directory: npm publish uploads the source package.json, whose exports name src/**/*.ts files the tarball does not ship, so the registry metadata would disagree with the package (#219). Action: publish the packed tarball, whose manifest is the rewritten one: \`npm pack -w ${name} --pack-destination <dir>\`, then \`npm publish <dir>/${tarball}\`.`;
 }
 
 /** Package directories under `root` with a backup left by an interrupted pack. */
@@ -163,9 +181,15 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   try {
     if (step === "prepack") prepack(dir);
     else if (step === "postpack") postpack(dir);
-    else
+    else if (step === "refuse-publish") {
+      const { name, version } = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as {
+        name: string;
+        version: string;
+      };
+      throw new Error(publishDirectoryRefusal(name, version));
+    } else
       throw new Error(
-        `unknown step ${JSON.stringify(step)}. Action: run with prepack or postpack.`,
+        `unknown step ${JSON.stringify(step)}. Action: run with prepack, postpack or refuse-publish.`,
       );
   } catch (error) {
     console.error(`pack-rewrite: ${(error as Error).message}`);

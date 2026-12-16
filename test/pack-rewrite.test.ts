@@ -5,7 +5,12 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { missingTargets, packedManifest, pendingBackups } from "../scripts/pack-rewrite.ts";
+import {
+  missingTargets,
+  packedManifest,
+  pendingBackups,
+  publishDirectoryRefusal,
+} from "../scripts/pack-rewrite.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const SCRIPT = join(here, "..", "scripts", "pack-rewrite.ts");
@@ -51,6 +56,35 @@ test("packedManifest refuses a bin that only the rewritten manifest could reach"
     /bin\["demo"\] is "\.\/src\/cli\/main\.ts"/,
     "a string bin is one command named after the unscoped package",
   );
+});
+
+// #219: the guard script belongs to the source manifest; the tarball's copy would name a script it
+// does not ship, and it is the tarball that is published.
+test("packedManifest drops prepublishOnly and keeps the other scripts", () => {
+  const scripts = {
+    prepublishOnly: "node guard.ts",
+    prepack: "node pack.ts",
+    postpack: "node pack.ts",
+  };
+  assert.deepEqual(packedManifest({ ...source, scripts }).scripts, {
+    prepack: "node pack.ts",
+    postpack: "node pack.ts",
+  });
+  assert.equal(packedManifest(source).scripts, undefined, "no scripts in, none out");
+  assert.deepEqual(scripts.prepublishOnly, "node guard.ts", "the source manifest is not mutated");
+});
+
+test("refuse-publish exits 1 with the cause and the action that publishes the tarball", (t) => {
+  const dir = packageDir(t, { name: "@scope/demo", version: "1.2.3" });
+  const result = run(dir, "refuse-publish");
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Refusing to publish the package directory.*source package\.json/);
+  assert.match(
+    result.stderr,
+    /Action: .*npm pack -w @scope\/demo.*npm publish <dir>\/scope-demo-1\.2\.3\.tgz/,
+  );
+  assert.equal(result.stderr.trim().split("\n").length, 1, "one line, for the operator to act on");
+  assert.match(publishDirectoryRefusal("demo", "0.0.1"), /<dir>\/demo-0\.0\.1\.tgz/);
 });
 
 test("packedManifest accepts a JavaScript bin outside src/, with or without a leading ./", () => {

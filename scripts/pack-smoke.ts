@@ -5,7 +5,8 @@
 // checks that every `bin` and `exports` target of the packed manifest is in the tarball, and
 // publishes pelegate to a throwaway loopback registry (`scripts/registry-stub.ts`, never the real
 // one) and installs it globally from there, since npm links commands from the manifest it uploaded,
-// not from the tarball (#217).
+// not from the tarball (#217). It publishes the packed tarball, as a release does, and checks that the
+// registry's manifest lists `exports` at `dist/` (#219) and that publishing the directory is refused.
 //   node scripts/pack-smoke.ts        (also `npm run pack:smoke`)
 import { spawn, spawnSync } from "node:child_process";
 import {
@@ -55,7 +56,7 @@ function expect(condition: boolean, message: string): void {
  * it globally into a temp prefix, as `npm install --global @jszaday/pelegate` does for a user. The npm
  * config is a temp file naming only the stub, so neither a user's registry nor a token is involved.
  */
-async function registryInstall(version: string): Promise<void> {
+async function registryInstall(version: string, pelegateTarball: string): Promise<void> {
   const stub = spawn(process.execPath, [join(root, "scripts", "registry-stub.ts")], {
     stdio: ["ignore", "pipe", "inherit"],
   });
@@ -98,7 +99,30 @@ async function registryInstall(version: string): Promise<void> {
       env,
     );
     run("npm", ["publish", join(peer, readdirSync(peer)[0]!), "--registry", url], root, env);
-    run("npm", ["publish", "-w", "@jszaday/pelegate", "--registry", url], root, env);
+    // Publishing the directory would upload the source manifest (exports at src/); the prepublishOnly
+    // guard must refuse it, and the packed tarball, whose manifest is the rewritten one, must go through (#219).
+    const refused = spawnSync("npm", ["publish", "-w", "@jszaday/pelegate", "--registry", url], {
+      cwd: root,
+      encoding: "utf8",
+      env: { ...process.env, ...env },
+    });
+    expect(
+      refused.status !== 0 && /Refusing to publish the package directory/.test(refused.stderr),
+      "publishing the package directory is refused, so the source manifest never reaches the registry",
+    );
+    run("npm", ["publish", pelegateTarball, "--registry", url], root, env);
+    const listed = JSON.parse(
+      run(
+        "npm",
+        ["view", `@jszaday/pelegate@${version}`, "exports", "--json", "--registry", url],
+        work,
+        env,
+      ),
+    ) as Record<string, unknown>;
+    expect(
+      Object.keys(listed).length > 0 && !JSON.stringify(listed).includes("/src/"),
+      "the registry's manifest lists exports at dist/, not at the src/ files the tarball does not ship",
+    );
     const prefix = join(work, "global");
     run(
       "npm",
@@ -285,7 +309,7 @@ try {
     readFileSync(join(piDir, "src", "index.ts"), "utf8").includes('from "@jszaday/pelegate/'),
     "pi-pelegate ships its TypeScript entry and imports pelegate by name",
   );
-  await registryInstall(version);
+  await registryInstall(version, pelegateTarball);
   console.log("pack smoke passed");
 } finally {
   rmSync(work, { recursive: true, force: true });
