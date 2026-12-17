@@ -2870,10 +2870,13 @@ test("approval: args over approval.argsMaxBytes are denied at once with the caus
   const fx = await fixture(t);
   ready(fx.startup);
   const { argsMaxBytes } = fx.rt.effectiveSettings().approval;
-  const verdict = await fx.rt.hold({
-    toolName: "bash",
-    input: { command: "x".repeat(argsMaxBytes) },
-  });
+  const pending = fx.rt.hold({ toolName: "bash", input: { command: "x".repeat(argsMaxBytes) } });
+  await settle();
+  // Bounded: with the cap gone the call would wait for an owner forever, so fail instead of hanging.
+  const held = fx.state().pendingApproval !== undefined;
+  if (held) await fx.rt.stop();
+  assert.equal(held, false, "an oversized call must be denied at once, not held");
+  const verdict = await pending;
   assert.equal(verdict.allow, false);
   assert.match(verdict.allow ? "" : verdict.reason, /over the \d+-byte limit/);
   assert.deepEqual(requests(fx), []);

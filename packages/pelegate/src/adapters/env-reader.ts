@@ -50,6 +50,7 @@ export function hasChildContract(env: Env): boolean {
  * Absent or empty: none, and the child behaves as without the feature. Read in the extension
  * factory, before the session starts, so the gate is armed before any tool can be called.
  */
+// Pinned to services/launch.ts by the parity test in services/launch.test.ts ("approval tools: the contract env ...").
 export const APPROVAL_TOOLS_ENV = "PELEGATE_APPROVAL_TOOLS";
 
 export function approvalToolsFromEnv(env: Env): string[] {

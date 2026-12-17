@@ -122,6 +122,7 @@ export function matchesEnvPattern(pattern: string, name: string): boolean {
 }
 
 /** The variable that tells a child which tools are approval-gated; adapters/env-reader.ts reads it. */
+// Pinned to adapters/env-reader.ts by the parity test in launch.test.ts ("approval tools: the contract env ...").
 export const APPROVAL_TOOLS_ENV = "PELEGATE_APPROVAL_TOOLS";
 
 export function contractEnv(

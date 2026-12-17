@@ -91,7 +91,7 @@ Purpose: decide a tool call that a direct agent holds for the owner's approval (
 Parameters:
 
 - `agent` (string, required): label of a live agent the caller owns.
-- `decision` (`approve` | `deny` | `revoke`, required): approve runs the real tool with exactly the arguments the owner was shown; deny blocks it with the reason; revoke withdraws a run-scoped grant.
+- `decision` (`approve` | `deny` | `revoke`, required): approve runs the real tool with the arguments the owner was shown (a change made to them during the hold blocks the call); deny blocks it with the reason; revoke withdraws a run-scoped grant.
 - `approvalId` (string): the approval id from the notice, `list_agents` or `inspect_agent`. Required for approve and deny; refused with revoke.
 - `tool` (string): the tool whose grant to withdraw. Required for revoke only.
 - `reason` (string, optional): why; shown to the agent with a denial.

@@ -31,7 +31,7 @@ Probe evidence (faux provider in a real pi agent loop, no hc): a handler held 35
 
 **Fail closed (R3).** The child root reads `PELEGATE_APPROVAL_TOOLS` from its environment record when the extension factory runs (a composition root may read it) and registers the `tool_call` handler only when the list is not empty. Until the runtime is ready, and after it stopped or when no approval service exists, the handler blocks every gated call with a cause. It never lets a gated name through because something is missing.
 
-**Snapshot (R8).** The handler snapshots the call's input before holding. After an approval it compares the live input with the snapshot, and blocks with the cause when another handler changed it, so the owner's approval always covers exactly what runs. The owner sees the arguments in full (they are capped by `approval.argsMaxBytes`, so nothing is truncated below what is approved).
+**Snapshot (R8).** The handler snapshots the call's input before holding. After an approval it compares the live input with the snapshot, and blocks with the cause when another handler changed it, so a change made during the hold is caught. Residual: a `tool_call` handler registered after ours runs later and could still change the input, and pi exposes no later point to compare again. The owner sees the arguments in full (they are capped by `approval.argsMaxBytes`, so nothing is truncated below what is approved).
 
 ## Records and lifecycle
 
@@ -67,7 +67,7 @@ The expiry notice is an `ownerMessage` record written by the child, not a notice
 
 ## Who may approve
 
-An owner's answer is the owner agent's decision, never the user's approval (FM-04, R14). The direct owner may answer; every answer records `decidedBy` (the answering agent's id), and the text the child sees says "approved by owner agent <id>" or "denied by owner agent <id>", never a bare "approved". An owner that is itself a child and is unsure escalates with mechanisms it already has: it asks its own owner (`await_owner`) and answers once told; the child's wait is bounded meanwhile. A user answering directly through a `/pelegate` command is deferred: TODO(#237). A per-tool authority that forces escalation to the root session is deferred until requested.
+Approval-gated tools are only as strong as the child's other grants: a child with an ungated write tool or shell can write records into its own mailbox, and the child runtime does not authenticate the answer's sender, the same as for the existing kinds. An owner's answer is the owner agent's decision, never the user's approval (FM-04, R14). The direct owner may answer; every answer records `decidedBy` (the answering agent's id), and the text the child sees says "approved by owner agent <id>" or "denied by owner agent <id>", never a bare "approved". An owner that is itself a child and is unsure escalates with mechanisms it already has: it asks its own owner (`await_owner`) and answers once told; the child's wait is bounded meanwhile. A user answering directly through a `/pelegate` command is deferred: TODO(#237). A per-tool authority that forces escalation to the root session is deferred until requested.
 
 ## Claude Code children (follow-up)
 

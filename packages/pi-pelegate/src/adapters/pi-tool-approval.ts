@@ -8,7 +8,7 @@
 //   there (not started yet, stopped, never built). The names come from the launch contract and are
 //   known when the extension factory runs, so no gated call can slip in before the session starts.
 // - The input is snapshotted before the hold. If it changed when the owner's approval arrives
-//   (another handler mutated it), the call is blocked: the owner approved exactly what it saw.
+//   (another handler mutated it), the call is blocked. This catches a change made during the hold; a tool_call handler registered after ours runs later and could still change the input (residual, pi exposes no later point).
 // - With no gated names the handler is not registered at all.
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
