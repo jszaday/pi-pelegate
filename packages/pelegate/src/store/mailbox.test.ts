@@ -11,6 +11,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -1413,8 +1414,9 @@ function pollOnFakeClock(fake: FakeClock) {
 /**
  * Repeats `action` (if any) every few real ms until `done()` holds, and fails after five real
  * seconds. FSEvents (macOS) starts a watch on a thread of its own, so a change made within a few
- * ms of `fs.watch` returning can go unreported (the store's fallback poll covers that gap; these
- * tests keep the poll off). Each repeat is a fresh change, so the first one the live watch sees
+ * ms of `fs.watch` returning can go unreported (the store's fallback poll covers that gap, within
+ * one poll interval, which backs off to mailbox.watchFallbackPollMaxMs while idle; these tests keep
+ * the poll off). Each repeat is a fresh change, so the first one the live watch sees
  * ends the wait. Never use it where a repeat could satisfy `done` without an event.
  */
 async function eventually(
@@ -1883,6 +1885,62 @@ test("watchAll sees a state written into a mailbox claimed by another process, l
   }
 });
 
+test("watchAll finds a mailbox claimed after the watch started through the root's fs event, then sees its state write", async () => {
+  const settings = settingsWith({
+    mailbox: { watchFallbackPollMs: 50, watchFallbackPollMaxMs: 60000 },
+  });
+  // The poll runs on the fake clock and the test never advances it past a tick after the watch
+  // starts, so discovery and the write can only be reported through fs.watch.
+  const { clock, debounces } = pollOnFakeClock(ws.clock);
+  const options = {
+    mailboxRoot: ws.mailboxRoot,
+    peersRoot: ws.peersRoot,
+    locksDir: ws.locksDir,
+    kinds: KINDS,
+    settings: () => settings,
+    clock,
+  };
+  const watcher = new FileMailboxStore(options);
+  const writer = new FileMailboxStore(options);
+  mkdirSync(ws.mailboxRoot, { recursive: true });
+  let seen = 0;
+  const stop = watcher.watchAll(() => seen++, { scopeId: "scope-a" });
+  try {
+    // Let the poll back off: ticks at 50, 150, 350 and 750 ms leave the next one at about 1550 ms.
+    ws.clock.advance(900);
+    assert.equal(seen, 0, "nothing changed yet");
+    // Claimed until the root's watch reports one: a directory created within moments of the watch
+    // starting can go unreported by FSEvents (macOS), so each repeat claims a fresh mailbox.
+    const before = debounces();
+    let mailbox = "";
+    let label = "";
+    let n = 0;
+    await eventually(
+      "a mailbox claimed after the watch started",
+      () => debounces() > before,
+      () => {
+        label = `late${n++}`;
+        mailbox = writer.locate("scope-a", label);
+        writer.claim(mailbox)();
+      },
+    );
+    const seenBeforeWrite = seen;
+    // The root event made watchAll watch the new mailbox; written until that watch reports one.
+    let m = 0;
+    await eventually(
+      "the state write",
+      () => seen > seenBeforeWrite,
+      () => writer.writeState(mailbox, agentState({ scopeId: "scope-a", label, cwd: `/w${m++}` })),
+    );
+    assert.ok(
+      seen > seenBeforeWrite,
+      "the state write was reported by fs.watch, with no poll tick",
+    );
+  } finally {
+    stop();
+  }
+});
+
 test("watchAll polls at the base interval once it has found a new mailbox, however far the poll had backed off", () => {
   const settings = settingsWith({
     mailbox: { watchFallbackPollMs: 50, watchFallbackPollMaxMs: 60000 },
@@ -2229,4 +2287,39 @@ test("a tombstone is no mailbox to the watch poll, and a retired mailbox's recor
     ws.store.scan().entries.map((e) => e.mailbox),
     [live],
   );
+});
+
+test("a store whose roots sit under a symlinked directory (macOS /tmp) works on its real path end to end", async () => {
+  // The test environment resolves TMPDIR to its real path (#239), so this test is the one place a
+  // symlinked root is still exercised: the store canonicalizes its roots, so every path it hands out
+  // is the real one, and a claim, a state, a record and a scan all round-trip through the link.
+  const real = mkdtempSync(join(tmpdir(), "pelegate-link-target-"));
+  const holder = mkdtempSync(join(tmpdir(), "pelegate-link-"));
+  const link = join(holder, "root");
+  symlinkSync(real, link);
+  try {
+    const store = new FileMailboxStore({
+      mailboxRoot: join(link, "mailboxes"),
+      peersRoot: join(link, "peers"),
+      locksDir: join(link, "locks"),
+      kinds: KINDS,
+      settings: () => ws.settings,
+      clock: ws.clock,
+    });
+    const mailbox = store.locate("scope-link", "worker");
+    assert.equal(dirname(dirname(mailbox)), realpathSync(real), "located under the real path");
+    const release = store.claim(mailbox);
+    store.writeState(mailbox, agentState({ scopeId: "scope-link", label: "worker" }));
+    await store.append(mailbox, "request", request(1));
+    release();
+    assert.equal(store.readState(mailbox)?.label, "worker");
+    assert.equal(store.list(mailbox, ["request"]).length, 1);
+    assert.deepEqual(
+      store.scan("scope-link").entries.map((e) => e.mailbox),
+      [mailbox],
+    );
+  } finally {
+    rmSync(holder, { recursive: true, force: true });
+    rmSync(real, { recursive: true, force: true });
+  }
 });
