@@ -1738,10 +1738,10 @@ test("the poll backs off while nothing changes and returns to its base on a chan
 });
 
 /** Replaces fs.watch with one returning fake watchers, which `watchers` collects; `failing` makes it throw. */
-function fakeWatch(t: import("node:test").TestContext, failing: () => boolean) {
+function fakeWatch(t: import("node:test").TestContext, failing: (dir: string) => boolean) {
   const watchers: EventEmitter[] = [];
-  t.mock.method(fs, "watch", () => {
-    if (failing()) throw new Error("EMFILE: too many open files, watch");
+  t.mock.method(fs, "watch", (dir: string) => {
+    if (failing(String(dir))) throw new Error("EMFILE: too many open files, watch");
     const watcher = Object.assign(new EventEmitter(), { close: () => {} });
     watchers.push(watcher);
     return watcher;
@@ -1804,6 +1804,35 @@ test("the poll stays at its base interval while the watch keeps failing (#183 ne
     restoreFs(t);
   }
 });
+
+for (const removed of [true, false]) {
+  test(`a degraded directory that ${removed ? "is removed" : "stays"} ${removed ? "stops pinning" : "keeps pinning"} the poll at its base interval (#183)`, (t) => {
+    const store = backoffStore();
+    const mine = scopedBox("scope-a", "one");
+    store.writeState(mine, agentState({ scopeId: "scope-a", label: "one" }));
+    const watchers = fakeWatch(t, (dir) => dir === mine);
+    let calls = 0;
+    const stop = store.watchAll(() => calls++, { scopeId: "scope-a" });
+    try {
+      assert.ok(watchers.length > 0, "the root is watched; only the mailbox's watch throws");
+      if (removed) rmSync(mine, { recursive: true, force: true });
+      ws.clock.advance(1000); // the poll notices the change and returns to the base interval
+      calls = 0;
+      for (const wait of [1000, 2000]) ws.clock.advance(wait);
+      mkdirSync(ws.mailboxRoot, { recursive: true });
+      scopedBox("scope-a", "two");
+      ws.clock.advance(1000);
+      assert.equal(
+        calls,
+        removed ? 0 : 1,
+        removed ? "backed off: the next tick is not one base interval away" : "pinned at the base",
+      );
+    } finally {
+      stop();
+      restoreFs(t);
+    }
+  });
+}
 
 test("on the default settings the poll backs off to ten seconds and a change resets it", async () => {
   assert.equal(DEFAULTS.mailbox.watchFallbackPollMs, 1000);

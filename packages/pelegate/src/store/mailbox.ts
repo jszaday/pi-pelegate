@@ -1252,8 +1252,9 @@ export class FileMailboxStore implements MailboxStore {
         if (wanted.has(dir)) continue;
         watcher.close();
         watchers.delete(dir);
-        degradedDirs.delete(dir);
       }
+      // A degraded directory has no watcher to find above, so drop its entry here once unwanted.
+      for (const dir of degradedDirs) if (!wanted.has(dir)) degradedDirs.delete(dir);
       let added = 0;
       for (const dir of wanted) {
         if (watchers.has(dir)) continue;
