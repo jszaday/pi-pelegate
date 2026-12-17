@@ -23,10 +23,7 @@ On macOS, run `TMPDIR=/private/tmp npm run validate` to give the tests a short, 
 
 ### Test standards
 
-- Keep shared fixtures portable. Exercise lock policy with injected process identity, and reserve real `/proc` reads for explicitly Linux-only integration tests.
-- Reproduce the fault the assertion names. For `ECONNREFUSED`, use a Unix socket with no listener, assert the exact error code, and verify that reconnect succeeds.
-- Drive coalescing and lifecycle policy with explicit notifications and fake clocks. Test native watcher delivery and polling fallback separately, with an assertion for each path.
-- Use short, canonical temp roots for Unix socket fixtures. Check the full path, including any holder suffix, against the socket limit during setup.
+Write tests to the standards in [`docs/design.md`](docs/design.md) §7 (portable fixtures, the fault the assertion names, fake clocks, short temp roots for sockets). CI also runs `npm run validate` on macOS as an advisory job: if it fails where Linux passes, fix the test's portability rather than ignoring it.
 
 ### Publishing a release (maintainers)
 

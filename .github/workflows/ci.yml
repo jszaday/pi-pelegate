@@ -56,7 +56,7 @@ jobs:
         timeout-minutes: 5
       - run: npm run validate
         env:
-          # A short real path: /tmp is a symlink here, and Unix socket paths have a length limit.
+          # The runner's default TMPDIR is a long /var/folders path, and a Unix socket path on macOS is limited to 104 bytes (NUL included).
           TMPDIR: /private/tmp
         timeout-minutes: 10
 
