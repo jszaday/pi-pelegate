@@ -1157,6 +1157,7 @@ export class Delegation implements DelegationService {
           depth: target.depth,
           definition: target.definition.name,
           allowedDefinitions: target.definition.frontmatter.agents ?? [],
+          ...(r.plan.approvalTools === undefined ? {} : { approvalTools: r.plan.approvalTools }),
         },
         agentDir: identity.agentDir,
         dataRoot: identity.dataRoot,

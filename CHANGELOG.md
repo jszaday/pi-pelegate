@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Added
+
+- Approval-gated tools (#235): a definition can list tools in the new `approvalTools` frontmatter field, which composes with `+name`/`-name` and is an error when the name is also granted or excluded. A delegated pi child can call such a tool, but pelegate holds each call in pi's `tool_call` hook and sends the owner an approval request (tool and full arguments) through the mailbox. The owner decides with the new `answer_tool_call` tool: approve runs the real tool with the original arguments, deny blocks it with the reason as the tool error, and scope `run` keeps the grant for the rest of the assignment until revoked. A waiting child shows as awaiting-approval in `list_agents` and `inspect_agent`, which also shows the arguments and the grants. Unanswered calls are denied after `approval.waitMs` with an attention message to the owner (nothing is killed); interrupt and stop withdraw a held call; arguments over `approval.argsMaxBytes` are denied at once with the cause. The gate fails closed while the approval service is not running. Without `approvalTools`, launch arguments, records and behavior are unchanged. Claude Code children (#236), answers by the user (#237) and argument patterns (#238) are not supported yet. New settings `approval.waitMs` and `approval.argsMaxBytes`; new record kinds `approvalRequest` and `approvalAnswer`.
+
 ### Changed
 
 - `delegation.allowedAgentModels` entries are now patterns: an entry without `*` is an exact id as before, and `*` matches any run of characters including `/` (`anthropic/*`, `*haiku*`); case-sensitive, and an empty list still allows any model once `delegation.allowAgentModelOverrides` is on. The gate (`delegation.allowAgentModelOverrides`) stays off by default, an empty allowlist allows any model once it is on, and neither setting is project-overridable. (#234)

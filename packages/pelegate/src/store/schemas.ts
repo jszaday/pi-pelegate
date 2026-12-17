@@ -118,6 +118,27 @@ export const AgentStateSchema = Type.Object(
       ),
     ),
     stoppingAt: Type.Optional(Timestamp()),
+    pendingApproval: Type.Optional(
+      Type.Object({ id: Uuid(), tool: NonEmpty(), expiresAt: Timestamp() }, Strict),
+    ),
+    approvalGrants: Type.Optional(Type.Array(NonEmpty())),
+    lastApproval: Type.Optional(
+      Type.Object(
+        {
+          id: Uuid(),
+          tool: NonEmpty(),
+          outcome: Type.Union([
+            Type.Literal("approved"),
+            Type.Literal("denied"),
+            Type.Literal("expired"),
+            Type.Literal("withdrawn"),
+          ]),
+          at: Timestamp(),
+          decidedBy: Type.Optional(NonEmpty()),
+        },
+        Strict,
+      ),
+    ),
     updatedAt: Timestamp(),
   },
   Strict,

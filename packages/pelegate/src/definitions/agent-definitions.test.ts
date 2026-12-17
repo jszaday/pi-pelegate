@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { AgentDefinition, DefinitionFrontmatter } from "../ports/definitions.ts";
 import {
+  approvalToolNames,
   asLeaf,
   checkAgentReferences,
   composeFrontmatter,
@@ -330,4 +331,37 @@ test("harness accepts pi and claude and is a known field", () => {
     validateFrontmatter({ name: "x", harness }, "/x.md");
   validateFrontmatter({ name: "x" }, "/x.md");
   assert.deepEqual(unknownFrontmatterFields({ name: "x", harness: "claude" }), []);
+});
+
+test("approvalTools: exact names compose with +name and -name like tools", () => {
+  const base = { approvalTools: ["bash", "write"] } as DefinitionFrontmatter;
+  assert.deepEqual(approvalToolNames(base), ["bash", "write"]);
+  const merged = merge(base, { approvalTools: ["+edit", "-write"] });
+  assert.deepEqual(approvalToolNames(merged), ["bash", "edit"]);
+  assert.deepEqual(approvalToolNames({} as DefinitionFrontmatter), []);
+});
+
+test("approvalTools: a pattern, comma list or space is refused with the field and the action", () => {
+  for (const bad of ["ba*", "bash,write", "two words"])
+    assert.throws(
+      () => validateFrontmatter({ name: "x", approvalTools: [bad] }, "/x.md"),
+      /field approvalTools:.*exact tool name.*without wildcards, commas or spaces/,
+      bad,
+    );
+  assert.doesNotThrow(() => validateFrontmatter({ name: "x", approvalTools: ["bash"] }, "/x.md"));
+});
+
+test("approvalTools: a name also granted or excluded fails validation naming both fields", () => {
+  assert.throws(
+    () => validateFrontmatter({ name: "x", tools: ["bash"], approvalTools: ["bash"] }, "/x.md"),
+    /approvalTools.*"bash".*tools field/,
+  );
+  assert.throws(
+    () =>
+      validateFrontmatter({ name: "x", excludeTools: ["bash"], approvalTools: ["bash"] }, "/x.md"),
+    /approvalTools.*"bash".*excludeTools/,
+  );
+  assert.doesNotThrow(() =>
+    validateFrontmatter({ name: "x", tools: ["read"], approvalTools: ["bash"] }, "/x.md"),
+  );
 });

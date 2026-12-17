@@ -157,6 +157,17 @@ test("presentationState: an ask makes the agent blocked, unless hc has not repor
   assert.equal(presentation(asking, hc({ activity: "unknown" })), "unknown");
 });
 
+test("presentationState: a held tool call makes the agent blocked, working or idle, never stale (R1)", () => {
+  const held = mailbox(
+    {},
+    { pendingApproval: { id: "appr", tool: "bash", expiresAt: 99 }, lifecycle: "running" },
+  );
+  for (const activity of ["working", "idle"] as const)
+    assert.equal(presentation(held, hc({ activity })), "blocked", activity);
+  const free = mailbox({}, { lifecycle: "running" });
+  assert.equal(presentation(free, hc({ activity: "working" })), "working", "negative control");
+});
+
 test("presentationState: a settled, delivered agent is done; an unacknowledged handoff settles", () => {
   // Replaces herdsman's "no assignment, idle agent settles", which left a finished child
   // showing "settling" forever and counted it as active in the header.

@@ -16,6 +16,7 @@
 import type { HcBackend, HcInterruptResult } from "../ports/hc.ts";
 import type {
   AgentState,
+  ApprovalAnswerRecord,
   Attachment,
   InterruptRecord,
   ReplyRecord,
@@ -24,6 +25,8 @@ import type {
 import type { Notifier } from "../ports/runtime.ts";
 import type {
   AgentMessageRequest,
+  AnswerToolCallRequest,
+  ApprovalReceipt,
   InterruptReceipt,
   MessageReceipt,
   MessagingService,
@@ -154,6 +157,199 @@ export class MessagingServiceImpl implements MessagingService {
       },
       { label: request.agent },
     );
+  }
+
+  answerToolCall(
+    request: AnswerToolCallRequest,
+    signal?: AbortSignal,
+  ): Promise<Outcome<ApprovalReceipt>> {
+    return traced(
+      this.#deps,
+      "messaging",
+      "answerToolCall",
+      async () => this.#answerToolCall(request, signal),
+      { label: request.agent },
+    );
+  }
+
+  /**
+   * The decision on a held tool call, or the withdrawal of a run-scoped grant (#235). Every refusal
+   * says why the call is not pending: first settle wins, and the child refuses a late record too.
+   */
+  async #answerToolCall(
+    request: AnswerToolCallRequest,
+    signal: AbortSignal | undefined,
+  ): Promise<Outcome<ApprovalReceipt>> {
+    const { store, identity, ids, clock } = this.#deps;
+    const found = findOwnedAgent(store, identity, request.agent);
+    if (!found.ok) return found;
+    const entry = found.value;
+    const state = entry.state;
+    const label = state.label;
+    if (!LIVE_STATES.includes(state.lifecycle) || state.activeRequestId === undefined)
+      return fail(
+        "not_live",
+        `Agent "${label}" is ${state.lifecycle} with no active request, so it holds no tool call for approval and keeps no grants.`,
+        state.lifecycle === "exited"
+          ? "Continue its work with resume_agent, or start a new agent with delegate_agent."
+          : "It finished its request; nothing is waiting for an answer.",
+        { label, lifecycle: state.lifecycle },
+      );
+    const requestId = state.activeRequestId;
+    const { decision } = request;
+    let tool: string;
+    let approvalId: string | undefined;
+    if (decision === "revoke") {
+      if (request.approvalId !== undefined || request.scope !== undefined)
+        return fail(
+          "invalid_request",
+          "revoke names a tool, not an approval id, and takes no scope.",
+          "Call answer_tool_call with decision revoke and tool, and without approvalId and scope.",
+          { label },
+        );
+      if (request.tool === undefined || request.tool.trim() === "")
+        return fail(
+          "invalid_request",
+          "revoke needs the name of the tool whose run-scoped grant to withdraw.",
+          "Pass tool; inspect_agent lists the agent's grants.",
+          { label },
+        );
+      tool = request.tool.trim();
+      const grants = state.approvalGrants ?? [];
+      if (!grants.includes(tool))
+        return fail(
+          "no_pending_approval",
+          `Agent "${label}" has no run-scoped grant for ${tool} (grants: ${grants.length > 0 ? grants.join(", ") : "none"}), so there is nothing to revoke.`,
+          "Check inspect_agent for the agent's grants.",
+          { label, tool },
+        );
+    } else {
+      if (request.approvalId === undefined || request.approvalId.trim() === "")
+        return fail(
+          "invalid_request",
+          `${decision} needs the approval id from the approval notice.`,
+          "Pass approvalId; list_agents and inspect_agent show the one that is waiting.",
+          { label },
+        );
+      if (request.tool !== undefined)
+        return fail(
+          "invalid_request",
+          `${decision} names a call by approvalId; tool is only for revoke.`,
+          "Call it again without tool.",
+          { label },
+        );
+      if (decision === "deny" && request.scope !== undefined)
+        return fail(
+          "invalid_request",
+          "scope applies to approve only: a denial covers this call alone.",
+          "Call it again without scope.",
+          { label },
+        );
+      approvalId = request.approvalId.trim();
+      const refusal = this.#notPending(entry, approvalId, clock.now());
+      if (refusal) return refusal;
+      const asked = store
+        .list(entry.mailbox, ["approvalRequest"])
+        .find((stored) => stored.record.id === approvalId);
+      tool = asked!.record.toolName;
+    }
+    if (signal?.aborted)
+      return fail(
+        "aborted",
+        `Answering the tool call of "${label}" was aborted before anything was written.`,
+        "Retry the call.",
+      );
+    const decidedBy = identity.sessionId;
+    const record: ApprovalAnswerRecord = {
+      version: 1,
+      id: ids.uuid(),
+      runId: state.runId,
+      ownerSessionId: state.ownerSessionId,
+      scopeId: state.scopeId,
+      label,
+      ...(state.terminalId !== undefined ? { terminalId: state.terminalId } : {}),
+      createdAt: clock.now(),
+      kind: "approvalAnswer",
+      requestId,
+      decision,
+      ...(approvalId !== undefined ? { approvalId } : { toolName: tool }),
+      ...(request.reason !== undefined && request.reason.trim() !== ""
+        ? { reason: request.reason.trim() }
+        : {}),
+      ...(decision === "approve" ? { scope: request.scope ?? "once" } : {}),
+      decidedBy,
+    };
+    try {
+      await store.append(entry.mailbox, "approvalAnswer", record);
+    } catch (error) {
+      return writeFailure("answer", label, error);
+    }
+    return ok({
+      label,
+      recordId: record.id,
+      requestId,
+      decision,
+      tool,
+      ...(approvalId !== undefined ? { approvalId } : {}),
+      ...(record.scope !== undefined ? { scope: record.scope } : {}),
+      decidedBy,
+    });
+  }
+
+  /** The refusal naming why `approvalId` is not waiting for an answer, or undefined when it is. */
+  #notPending(entry: MailboxEntry, approvalId: string, now: number): Outcome<never> | undefined {
+    const { store } = this.#deps;
+    const { state } = entry;
+    const label = state.label;
+    const refuse = (message: string, action: string) =>
+      fail("no_pending_approval", message, action, { label, approvalId });
+    let asked;
+    let answers;
+    try {
+      asked = store
+        .list(entry.mailbox, ["approvalRequest"])
+        .find((stored) => stored.record.id === approvalId);
+      answers = store.list(entry.mailbox, ["approvalAnswer"]);
+    } catch (error) {
+      return fail(
+        "io",
+        `Agent "${label}"'s approval records could not be read: ${errorText(error)}`,
+        "Fix or remove the mailbox file named above, then retry.",
+        { label },
+      );
+    }
+    if (!asked)
+      return refuse(
+        `Agent "${label}" has no approval request ${approvalId}.`,
+        "Use the approval id from its notice; list_agents shows the one waiting now.",
+      );
+    const answered = answers.find((stored) => stored.record.approvalId === approvalId);
+    if (answered) {
+      const by = answered.record.decidedBy;
+      return refuse(
+        `Approval ${approvalId} of agent "${label}" was already answered (${answered.record.decision} by owner agent ${by}); a call settles once, and the first answer wins.`,
+        "Nothing more to do; inspect_agent shows what the agent holds now.",
+      );
+    }
+    if (state.pendingApproval?.id !== approvalId) {
+      const last = state.lastApproval;
+      const how =
+        last !== undefined && last.id === approvalId
+          ? `it already ended: ${last.outcome}`
+          : "it is not the call the agent holds now";
+      return refuse(
+        `Approval ${approvalId} of agent "${label}" is no longer pending (${how}), so the answer was not sent.`,
+        state.pendingApproval !== undefined
+          ? `The agent waits on approval ${state.pendingApproval.id} (${state.pendingApproval.tool}); answer that one.`
+          : "If the agent still needs the tool it will call it again and ask anew.",
+      );
+    }
+    if (now >= state.pendingApproval.expiresAt)
+      return refuse(
+        `Approval ${approvalId} of agent "${label}" expired at its deadline, so the agent is denying the call, and the answer was not sent.`,
+        "If you still want the call, tell the agent to retry it; it will ask anew.",
+      );
+    return undefined;
   }
 
   async #write(
@@ -325,7 +521,11 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function writeFailure(kind: OwnerToChildKind, label: string, error: unknown): Outcome<never> {
+function writeFailure(
+  kind: OwnerToChildKind | "answer",
+  label: string,
+  error: unknown,
+): Outcome<never> {
   const code = (error as { code?: unknown } | undefined)?.code;
   const text = errorText(error);
   if (code === "RECORD_TOO_LARGE") {

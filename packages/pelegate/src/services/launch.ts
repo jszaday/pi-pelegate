@@ -66,6 +66,11 @@ export interface LaunchContract {
   depth: number;
   definition: string;
   allowedDefinitions: readonly string[];
+  /**
+   * Tools gated for the owner's approval (#235), as the definition lists them. Absent or empty: no
+   * variable is set and the child behaves exactly as without the feature.
+   */
+  approvalTools?: readonly string[];
 }
 
 export interface LaunchInput {
@@ -116,7 +121,12 @@ export function matchesEnvPattern(pattern: string, name: string): boolean {
   return new RegExp(`^${source}$`).test(name);
 }
 
-export function contractEnv(contract: LaunchContract): Record<PelegateEnvName, string> {
+/** The variable that tells a child which tools are approval-gated; adapters/env-reader.ts reads it. */
+export const APPROVAL_TOOLS_ENV = "PELEGATE_APPROVAL_TOOLS";
+
+export function contractEnv(
+  contract: LaunchContract,
+): Record<PelegateEnvName, string> & { [APPROVAL_TOOLS_ENV]?: string } {
   return {
     PELEGATE_CHILD: "1",
     PELEGATE_MAILBOX: contract.mailbox,
@@ -127,6 +137,9 @@ export function contractEnv(contract: LaunchContract): Record<PelegateEnvName, s
     PELEGATE_DEPTH: String(contract.depth),
     PELEGATE_DEFINITION: contract.definition,
     PELEGATE_ALLOWED_DEFINITIONS: contract.allowedDefinitions.join(","),
+    ...((contract.approvalTools?.length ?? 0) > 0
+      ? { [APPROVAL_TOOLS_ENV]: contract.approvalTools!.join(",") }
+      : {}),
   };
 }
 

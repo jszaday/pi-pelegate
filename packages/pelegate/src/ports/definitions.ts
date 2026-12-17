@@ -12,6 +12,11 @@ export interface DefinitionFrontmatter {
   thinking?: string | false;
   tools?: string[];
   excludeTools?: string[];
+  /**
+   * Tools gated for the owner's approval (#235): the model can call them, and each call is held
+   * until the owner decides. Exact names; composes with `+name`/`-name` like `tools`.
+   */
+  approvalTools?: string[];
   noTools?: boolean;
   noBuiltinTools?: boolean;
   skills?: string[];
@@ -71,6 +76,11 @@ export interface LaunchPlanOptions {
  */
 export interface LaunchPlan {
   args: string[];
+  /**
+   * The tools gated for the owner's approval (#235), after `+name`/`-name` edits: the same list
+   * that `args` adds to the child's tools, which the child is told so it gates exactly them.
+   */
+  approvalTools?: string[];
   dispose(): Promise<void>;
 }
 

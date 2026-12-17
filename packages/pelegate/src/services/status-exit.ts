@@ -116,6 +116,7 @@ function clearExitedLeftovers(deps: SettleDeps, mailbox: MailboxId, runId: strin
   if (
     state.activeRequestId === undefined &&
     state.pendingAskId === undefined &&
+    state.pendingApproval === undefined &&
     state.pendingInterrupt === undefined
   )
     return;
@@ -123,6 +124,7 @@ function clearExitedLeftovers(deps: SettleDeps, mailbox: MailboxId, runId: strin
   if (state.activeRequestId !== undefined) next.completedRequestId = state.activeRequestId;
   delete next.activeRequestId;
   delete next.pendingAskId;
+  delete next.pendingApproval;
   delete next.pendingInterrupt;
   deps.store.writeState(mailbox, next);
 }
@@ -215,6 +217,7 @@ export async function settleDeadAgent(
   if (requestId !== undefined) next.completedRequestId = requestId;
   delete next.activeRequestId;
   delete next.pendingAskId;
+  delete next.pendingApproval;
   delete next.pendingInterrupt;
   deps.store.writeState(mailbox, next);
   deps.logger.info("agent marked exited", {

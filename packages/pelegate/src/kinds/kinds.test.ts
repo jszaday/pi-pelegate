@@ -23,6 +23,24 @@ const envelope = (id: string) => ({
 
 /** One valid record per core kind, with every optional field exercised somewhere. */
 const VALID: Record<Exclude<KindName, "peerMessage">, AnyRecord> = {
+  approvalRequest: {
+    ...envelope("99999999-9999-4999-8999-999999999999"),
+    kind: "approvalRequest",
+    requestId: REQ,
+    toolName: "bash",
+    args: { command: "echo hi" },
+    expiresAt: 1700000600000,
+  },
+  approvalAnswer: {
+    ...envelope("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
+    kind: "approvalAnswer",
+    requestId: REQ,
+    decision: "approve",
+    approvalId: "99999999-9999-4999-8999-999999999999",
+    reason: "looks fine",
+    scope: "run",
+    decidedBy: "owner-session",
+  },
   request: {
     ...envelope(REQ),
     kind: "request",
@@ -156,6 +174,35 @@ test("kind-specific negative controls", () => {
     completedAt: number;
   };
   assert.equal(check("result", resultWithoutCompletedAt), false, "result without completedAt");
+});
+
+test("approval kinds: negative controls", () => {
+  const check = (name: KindName, value: unknown) => Value.Check(kindDef(name).schema, value);
+  const request = VALID.approvalRequest as unknown as Record<string, unknown>;
+  const answer = VALID.approvalAnswer as unknown as Record<string, unknown>;
+  assert.equal(check("approvalRequest", { ...request, toolName: "" }), false, "empty tool name");
+  assert.equal(
+    check("approvalRequest", { ...request, args: "ls" }),
+    false,
+    "args must be an object",
+  );
+  const { expiresAt: _e, ...withoutExpiry } = request;
+  assert.equal(check("approvalRequest", withoutExpiry), false, "request without a deadline");
+  assert.equal(
+    check("approvalAnswer", { ...answer, decision: "maybe" }),
+    false,
+    "unknown decision",
+  );
+  assert.equal(check("approvalAnswer", { ...answer, scope: "forever" }), false, "unknown scope");
+  assert.equal(check("approvalAnswer", { ...answer, approvalId: "not-a-uuid" }), false, "bad id");
+  const { decidedBy: _d, ...anonymous } = answer;
+  assert.equal(check("approvalAnswer", anonymous), false, "an answer names who decided");
+  const { approvalId: _a, scope: _s, reason: _r, ...revoke } = answer;
+  assert.equal(
+    check("approvalAnswer", { ...revoke, decision: "revoke", toolName: "bash" }),
+    true,
+    "revoke names a tool",
+  );
 });
 
 test("registry: names and prefixes are unique and include the peer kind", () => {

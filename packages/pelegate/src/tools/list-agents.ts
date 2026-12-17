@@ -5,6 +5,7 @@ import type { BackgroundTaskSummary } from "../ports/records.ts";
 import type { AgentListing } from "../ports/services.ts";
 import type { ToolDef, ToolResult } from "../ports/tool.ts";
 import { fromOutcome } from "../presentation/format.ts";
+import { approvalClause } from "../presentation/approval.ts";
 import { formatTaskIds } from "../presentation/background-tasks.ts";
 import { usageClause } from "../presentation/usage.ts";
 
@@ -57,7 +58,7 @@ export const listAgents: ToolDef<typeof listParameters> = {
     const includeFinished = params.include_finished === true;
     return fromOutcome(
       await ctx.services.inspection.listAgents(signal, includeFinished ? { includeFinished } : {}),
-      formatListing,
+      (r) => formatListing(r, ctx.clock.now()),
     );
   },
 };
@@ -71,7 +72,7 @@ function tasksClause(agent: { backgroundTasks?: BackgroundTaskSummary }): string
 
 // The outcome rule (completed, failed, interrupted, exited) applies only when a result surfaces an
 // outcome. AgentStatus has no outcome field, so nothing is rendered here.
-function formatListing(r: AgentListing): ToolResult {
+function formatListing(r: AgentListing, now: number): ToolResult {
   const lines: string[] = [];
   const hidden = r.hiddenFinished ?? 0;
   if (r.agents.length === 0)
@@ -84,7 +85,7 @@ function formatListing(r: AgentListing): ToolResult {
     lines.push(`Agents you own (${r.agents.length}):`);
     for (const a of r.agents)
       lines.push(
-        `- ${a.label}: definition ${a.definition}, lifecycle ${a.lifecycle}, liveness ${a.liveness}, activity ${a.activity}, terminal ${a.terminalId ?? "none"}${usageClause(a)}${tasksClause(a)}.`,
+        `- ${a.label}: definition ${a.definition}, lifecycle ${a.lifecycle}, liveness ${a.liveness}, activity ${a.activity}, terminal ${a.terminalId ?? "none"}${approvalClause(a, now)}${usageClause(a)}${tasksClause(a)}.`,
       );
   }
   if (hidden > 0)
@@ -125,6 +126,7 @@ function formatListing(r: AgentListing): ToolResult {
         ...(a.usage !== undefined ? { usage: a.usage } : {}),
         ...(a.treeUsage !== undefined ? { treeUsage: a.treeUsage } : {}),
         ...(a.backgroundTasks !== undefined ? { backgroundTasks: a.backgroundTasks } : {}),
+        ...(a.pendingApproval !== undefined ? { pendingApproval: a.pendingApproval } : {}),
       })),
       definitions: r.definitions.map((d) => ({ name: d.name, harness: d.harness })),
       hiddenFinished: hidden,

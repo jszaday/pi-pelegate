@@ -7,6 +7,7 @@
 import { renderMessageFile, summarizeAttachment } from "../core/message-prep.ts";
 import { formatResultRef } from "../core/correlation.ts";
 import type {
+  ApprovalRequestRecord,
   AskRecord,
   Attachment,
   OwnerMessageRecord,
@@ -138,6 +139,24 @@ function formatAsk(stored: StoredRecord<"ask">, ctx: FormatContext): OwnerNotice
   });
 }
 
+function formatApproval(stored: StoredRecord<"approvalRequest">, ctx: FormatContext): OwnerNotice {
+  const record: ApprovalRequestRecord = stored.record;
+  const body =
+    `Agent "${ctx.label}" holds a call to ${record.toolName} and waits for your decision (approval ${record.id}). Arguments, in full:\n` +
+    `${JSON.stringify(record.args)}\n` +
+    `It denies the call itself if you do not answer by ${new Date(record.expiresAt).toISOString()}. ` +
+    `Decide it with answer_tool_call (agent "${ctx.label}", approvalId ${record.id}): approve, or deny with a reason. ` +
+    `Your answer is your decision as an agent; the user has not approved this call. Read the arguments before approving.`;
+  return notice("approval", ctx, body, {
+    recordId: record.id,
+    requestId: record.requestId,
+    seq: stored.seq,
+    approvalId: record.id,
+    tool: record.toolName,
+    expiresAt: record.expiresAt,
+  });
+}
+
 function formatOwnerMessage(stored: StoredRecord<"ownerMessage">, ctx: FormatContext): OwnerNotice {
   const record: OwnerMessageRecord = stored.record;
   const body = `Message from agent "${ctx.label}" (no reply needed):\n${record.text}${attachmentLines(record.attachments)}`;
@@ -149,7 +168,7 @@ function formatOwnerMessage(stored: StoredRecord<"ownerMessage">, ctx: FormatCon
 }
 
 function notice(
-  kind: "result" | "ask" | "ownerMessage",
+  kind: "result" | "ask" | "approval" | "ownerMessage",
   ctx: FormatContext,
   body: string,
   details: Record<string, unknown>,
@@ -172,6 +191,8 @@ export function formatOwnerRecord(
       return formatResult(stored as StoredRecord<"result">, ctx);
     case "ask":
       return formatAsk(stored as StoredRecord<"ask">, ctx);
+    case "approvalRequest":
+      return formatApproval(stored as StoredRecord<"approvalRequest">, ctx);
     case "ownerMessage":
       return formatOwnerMessage(stored as StoredRecord<"ownerMessage">, ctx);
     default:

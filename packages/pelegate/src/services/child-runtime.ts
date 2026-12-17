@@ -30,6 +30,7 @@ import type { AnyKindDef } from "../kinds/contract.ts";
 import type {
   AckCode,
   AgentState,
+  ApprovalAnswerRecord,
   AskRecord,
   Attachment,
   KindName,
@@ -41,6 +42,7 @@ import type {
   StartupStage,
   StoredRecord,
 } from "../ports/records.ts";
+import type { ApprovalVerdict, ToolApprovalGate, ToolCallToApprove } from "../ports/approval.ts";
 import type { HcBackend } from "../ports/hc.ts";
 import type { BackgroundTasks, ChildSession, Unsubscribe } from "../ports/runtime.ts";
 import type {
@@ -68,6 +70,7 @@ import { traced } from "./shared/trace.ts";
 import type { CommonDeps } from "./shared/deps.ts";
 import { sameSummary, summarizeTasks } from "../kinds/background-tasks.ts";
 import { backgroundNudge, noteRunningTasks } from "./child-background.ts";
+import { ToolApprovals } from "./child-approval.ts";
 import { buildResult, failedTooLarge, type ResultDraft } from "./child-result.ts";
 import {
   boundText,
@@ -113,7 +116,13 @@ export interface RetirementHost {
 /** The mailbox record version this build reads and writes (ports/records.ts `RecordVersion`). */
 const RECORD_VERSION = 1;
 
-const OWNER_TO_CHILD: readonly KindName[] = ["request", "steer", "interrupt", "reply"];
+const OWNER_TO_CHILD: readonly KindName[] = [
+  "request",
+  "steer",
+  "interrupt",
+  "reply",
+  "approvalAnswer",
+];
 
 /**
  * What the composition root passes. Beyond `CommonDeps`:
@@ -220,8 +229,9 @@ interface LiveInterrupt {
 const LATE_TURN_PREFIX =
   "The agent took another turn after its result was handed back (for example when a background task it left running ended). Its outcome:\n";
 
-export class ChildRuntime implements ChildRuntimeService {
+export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
   readonly view: AgentView;
+  readonly #approvals: ToolApprovals;
   readonly #deps: ChildRuntimeDeps;
   readonly #guard: LifecycleGuard;
   readonly #kinds: KindIndex;
@@ -259,6 +269,7 @@ export class ChildRuntime implements ChildRuntimeService {
     this.#kinds = kindIndex(deps.kinds ?? KINDS);
     this.#settings = deps.settings;
     this.#mailbox = deps.identity.child?.mailbox ?? "";
+    this.#approvals = new ToolApprovals(this.#approvalHost());
     this.view = {
       snapshot: () => this.#snapshot(),
       localActivity: () => this.#localActivity(),
@@ -282,6 +293,86 @@ export class ChildRuntime implements ChildRuntimeService {
   /** Resolves when no settle is being processed. For tests and orderly shutdown. */
   async whenIdle(): Promise<void> {
     await this.#chain;
+  }
+
+  // -- tool approval (#235) -----------------------------------------------------------------
+
+  /** Holds a gated tool call for the owner's decision (services/child-approval.ts). Never rejects. */
+  hold(call: ToolCallToApprove, signal?: AbortSignal): Promise<ApprovalVerdict> {
+    return this.#approvals.hold(call, signal);
+  }
+
+  /** What the approval service may do through this runtime, the single writer of state.json. */
+  #approvalHost(): ConstructorParameters<typeof ToolApprovals>[0] {
+    const deps = () => this.#deps;
+    return {
+      ready: () => this.#ready && !this.#guard.disposed,
+      assignment: () => {
+        const assignment = this.#assignment("approval");
+        return assignment.ok ? assignment.value.activeRequestId : undefined;
+      },
+      grants: () => this.#readState()?.approvalGrants ?? [],
+      settings: () => this.#settings,
+      newId: () => deps().ids.uuid(),
+      now: () => deps().clock.now(),
+      setTimeout: (fn, delayMs) => this.#guard.setTimeout(fn, delayMs),
+      appendRequest: async (request) => {
+        await deps().store.append(this.#mailbox, "approvalRequest", {
+          ...this.#envelope(request.id),
+          kind: "approvalRequest",
+          requestId: request.requestId,
+          toolName: request.toolName,
+          args: request.args,
+          expiresAt: request.expiresAt,
+        });
+      },
+      discardRequest: (id) => deps().store.delete(this.#mailbox, "approvalRequest", id),
+      begin: (pending, requestId) => {
+        this.#mutate((s) => {
+          if (s.activeRequestId !== requestId)
+            throw new Error("the assignment changed while the approval request was being written");
+          return { ...s, pendingApproval: pending, lastActivityAt: deps().clock.now() };
+        });
+      },
+      settle: (end) => {
+        const now = deps().clock.now();
+        this.#mutate((s) => {
+          const next: AgentState = {
+            ...(s.pendingApproval?.id === end.id ? without(s, "pendingApproval") : s),
+            lastActivityAt: now,
+            lastApproval: {
+              id: end.id,
+              tool: end.tool,
+              outcome: end.outcome,
+              at: now,
+              ...(end.decidedBy !== undefined ? { decidedBy: end.decidedBy } : {}),
+            },
+          };
+          if (end.grant !== undefined && !(s.approvalGrants ?? []).includes(end.grant))
+            next.approvalGrants = [...(s.approvalGrants ?? []), end.grant];
+          return next;
+        });
+      },
+      revoke: (tool) => {
+        this.#mutate((s) => {
+          const grants = (s.approvalGrants ?? []).filter((granted) => granted !== tool);
+          return grants.length > 0
+            ? { ...s, approvalGrants: grants }
+            : without(s, "approvalGrants");
+        });
+      },
+      notifyOwner: async (text, requestId) => {
+        await deps().store.append(this.#mailbox, "ownerMessage", {
+          ...this.#envelope(deps().ids.uuid()),
+          kind: "ownerMessage",
+          requestId,
+          piSessionId: deps().session.sessionId(),
+          text: boundText(text, this.#settings.mailbox.payloadLimitBytes),
+        });
+      },
+      changed: () => this.#changed(),
+      warn: (message, fields) => deps().logger.warn(message, fields),
+    };
   }
 
   // -- start --------------------------------------------------------------------------------
@@ -470,6 +561,17 @@ export class ChildRuntime implements ChildRuntimeService {
         else if (next.pendingInterrupt)
           // A restored marker is not authority to replace the run (herdsman); the owner may resend.
           next = without(next, "pendingInterrupt");
+        // A call an earlier process held is gone with it: withdrawn, so a late answer is stale.
+        if (next.pendingApproval)
+          next = {
+            ...without(next, "pendingApproval"),
+            lastApproval: {
+              id: next.pendingApproval.id,
+              tool: next.pendingApproval.tool,
+              outcome: "withdrawn",
+              at: clock.now(),
+            },
+          };
         return next;
       });
       this.#askPending = this.#readState()?.pendingAskId !== undefined;
@@ -692,6 +794,8 @@ export class ChildRuntime implements ChildRuntimeService {
 
   stop(): Promise<void> {
     return traced(this.#deps, "child-runtime", "stop", async () => {
+      // A call held for the owner ends first (withdrawn, state cleared): nothing will answer it.
+      this.#approvals.withdraw();
       this.#ready = false;
       // A settle already observed (pi reported it, the result is not yet written) finishes before
       // the guard goes, so a /reload right after a turn ends does not lose it (#32). In pi 1.10,
@@ -1067,6 +1171,9 @@ export class ChildRuntime implements ChildRuntimeService {
         ? { activeRequestId: state.activeRequestId }
         : {}),
       ...(state.pendingAskId !== undefined ? { pendingAskId: state.pendingAskId } : {}),
+      ...(state.pendingApproval !== undefined
+        ? { pendingApprovalId: state.pendingApproval.id }
+        : {}),
     };
     const plan = planDelivery(live, "child", this.#kinds, delivery, new Set());
     for (const { stored, reason } of plan.dropped) {
@@ -1077,7 +1184,7 @@ export class ChildRuntime implements ChildRuntimeService {
       // A mark may wait on the store's lock; a stop that lands meanwhile ends the pass.
       if (this.#guard.disposed) return;
       try {
-        await this.#deliver(stored.record as OwnerToChildRecord);
+        await this.#deliver(stored.record as OwnerToChildRecord | ApprovalAnswerRecord);
         this.#failures.delete(stored.record.id);
       } catch (error) {
         await this.#deliveryFailed(stored, error);
@@ -1143,9 +1250,12 @@ export class ChildRuntime implements ChildRuntimeService {
   async #refuseRecord(stored: StoredRecord, state: AgentState): Promise<void> {
     const id = stored.record.id;
     const idle = state.activeRequestId === undefined;
-    const message = idle
-      ? `The ${stored.record.kind} record arrived when ${this.#deps.identity.child!.label} had no active request, so it was not delivered. Start a new request with delegate_agent or resume_agent.`
-      : `The ${stored.record.kind} record refers to a request or question that is no longer current, so it was not delivered.`;
+    const message =
+      stored.record.kind === "approvalAnswer"
+        ? this.#staleAnswerText(stored.record, state)
+        : idle
+          ? `The ${stored.record.kind} record arrived when ${this.#deps.identity.child!.label} had no active request, so it was not delivered. Start a new request with delegate_agent or resume_agent.`
+          : `The ${stored.record.kind} record refers to a request or question that is no longer current, so it was not delivered.`;
     this.#mutate((s) => ({
       ...s,
       lastAck: this.#ack(id, false, idle ? "idle" : "invalid", message),
@@ -1154,19 +1264,42 @@ export class ChildRuntime implements ChildRuntimeService {
     this.#deps.logger.info("child-runtime: stale record refused", { id, kind: stored.record.kind });
   }
 
+  /** Why an approval answer was not applied: the call it names is not held any more. */
+  #staleAnswerText(record: ApprovalAnswerRecord, state: AgentState): string {
+    if (record.decision === "revoke")
+      return `The revoke for tool ${record.toolName ?? "(none)"} arrived for an assignment that is no longer current, so it was not applied.`;
+    const last = state.lastApproval;
+    const cause =
+      last !== undefined && last.id === record.approvalId
+        ? `that call already ended (${last.outcome}${last.decidedBy !== undefined ? ` by owner agent ${last.decidedBy}` : ""})`
+        : "no call with that approval id is waiting";
+    return `The ${record.decision} for approval ${record.approvalId ?? "(none)"} was not applied: ${cause}. A call settles once: the first answer, an expiry or an interrupt wins.`;
+  }
+
   #inject(record: OwnerToChildRecord, mode: "prompt" | "steer"): void {
     if (this.#injected.has(record.id)) return;
     this.#deps.session.sendUserMessage(injectedText(record, this.#deps.identity.depth), mode);
     this.#injected.add(record.id);
   }
 
-  async #deliver(record: OwnerToChildRecord): Promise<void> {
+  async #deliver(record: OwnerToChildRecord | ApprovalAnswerRecord): Promise<void> {
     const now = this.#deps.clock.now();
     switch (record.kind) {
+      case "approvalAnswer": {
+        // Resolves the held call in this process; nothing is injected into the session (R2).
+        const state = this.#readState();
+        if (this.#approvals.answer(record) === "stale") {
+          if (state) await this.#refuseRecord({ seq: 0, record }, state);
+          this.#changed();
+          return;
+        }
+        this.#mutate((s) => ({ ...s, lastActivityAt: now, lastAck: this.#ack(record.id, true) }));
+        break;
+      }
       case "request": {
         this.#inject(record, "prompt");
         this.#mutate((s) => ({
-          ...without(s, "pendingAskId", "pendingInterrupt", "resultError"),
+          ...without(s, "pendingAskId", "pendingInterrupt", "resultError", "approvalGrants"),
           activeRequestId: record.id,
           lifecycle: "accepted",
           lastActivityAt: now,
@@ -1226,6 +1359,9 @@ export class ChildRuntime implements ChildRuntimeService {
       this.#continueInterrupt();
       return;
     }
+    // A call held for the owner ends with the interrupt: pi's abort reaches the hook too, and this
+    // covers a host whose abort does not.
+    this.#approvals.withdraw();
     try {
       this.#deps.session.abort();
     } catch (error) {
@@ -1586,6 +1722,8 @@ export class ChildRuntime implements ChildRuntimeService {
           "activeRequestId",
           "pendingInterrupt",
           "pendingAskId",
+          "pendingApproval",
+          "approvalGrants",
           "lastActivityAt",
           "resultError",
           "backgroundTasks",
@@ -1915,7 +2053,7 @@ export class ChildRuntime implements ChildRuntimeService {
 
   #localActivity(): LocalActivity {
     if (!this.#ready) return "unknown";
-    if (this.#askPending) return "blocked";
+    if (this.#askPending || this.#approvals.pending() !== undefined) return "blocked";
     return this.#deps.session.isIdle() ? "idle" : "working";
   }
 

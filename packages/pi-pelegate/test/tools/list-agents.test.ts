@@ -288,3 +288,28 @@ test("list_agents: details.definitions carry each definition's harness, not only
   // The default origin is omitted; a non-default origin is shown.
   assert.match(run.text, /^- scout \(builtin, harness pi\)$/m);
 });
+
+test("list_agents: an agent holding a tool call reads awaiting-approval with tool, id and time left", async () => {
+  const h = makeToolContext();
+  const now = h.ctx.clock.now();
+  h.stubs.inspection.setResult("listAgents", {
+    ok: true,
+    value: listing({
+      agents: [
+        status({ pendingApproval: { id: "appr-1", tool: "bash", expiresAt: now + 185_000 } }),
+        status({ label: "other" }),
+      ],
+    }),
+  });
+  const run = await registerOne(listAgents, { ctx: h.ctx }).run({});
+  assert.match(run.text, /awaiting-approval: bash \(approval appr-1, 3m 05s left\)/);
+  assert.equal((run.text.match(/awaiting-approval/g) ?? []).length, 1, "only the holder");
+  assert.deepEqual(
+    (run.details as { agents: { pendingApproval?: unknown }[] }).agents[0]!.pendingApproval,
+    {
+      id: "appr-1",
+      tool: "bash",
+      expiresAt: now + 185_000,
+    },
+  );
+});

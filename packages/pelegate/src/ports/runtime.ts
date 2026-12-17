@@ -142,7 +142,13 @@ export interface SelfIdentity {
 }
 
 /** Category of an owner-side notice; the pi adapter maps it to a `pelegate-<kind>` customType. */
-export type NoticeKind = "result" | "ask" | "ownerMessage" | "peerMessage" | "attention";
+export type NoticeKind =
+  | "result"
+  | "ask"
+  | "approval"
+  | "ownerMessage"
+  | "peerMessage"
+  | "attention";
 
 /**
  * A message delivered into the owner's own pi context. Content is model-visible text already

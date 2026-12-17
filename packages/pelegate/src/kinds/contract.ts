@@ -38,8 +38,10 @@ export interface KindStorage {
  * - `steer`: into the running turn (deliverAs `steer`), or a new turn when idle.
  * - `interrupt`: abort the current operation if any, then `prompt`.
  * - `notify`: through Notifier into the owner's context, waking it (`triggerTurn`).
+ * - `answer`: resolves a wait inside the recipient process (a held tool call); never injected into
+ *   the session and never held behind an earlier held record.
  */
-export type Injection = "prompt" | "steer" | "interrupt" | "notify";
+export type Injection = "prompt" | "steer" | "interrupt" | "notify" | "answer";
 
 /**
  * When the record file may be deleted.

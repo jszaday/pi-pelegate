@@ -45,6 +45,20 @@ export function hasChildContract(env: Env): boolean {
   return CHILD_ENV_NAMES.some((name) => env[name] !== undefined);
 }
 
+/**
+ * The tools the owner gated for approval (#235), from `PELEGATE_APPROVAL_TOOLS` (comma-separated).
+ * Absent or empty: none, and the child behaves as without the feature. Read in the extension
+ * factory, before the session starts, so the gate is armed before any tool can be called.
+ */
+export const APPROVAL_TOOLS_ENV = "PELEGATE_APPROVAL_TOOLS";
+
+export function approvalToolsFromEnv(env: Env): string[] {
+  return (env[APPROVAL_TOOLS_ENV] ?? "")
+    .split(",")
+    .map((name) => name.trim())
+    .filter((name) => name !== "");
+}
+
 /** The override for the root of pelegate's state (mailboxes, peers, evidence, locks). */
 export const DATA_DIR_ENV = "PELEGATE_DATA_DIR";
 

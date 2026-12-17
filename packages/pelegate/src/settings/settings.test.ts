@@ -7,7 +7,14 @@ import { fileURLToPath } from "node:url";
 import { renderSettingsDoc } from "./doc.ts";
 import { formatSettings } from "./format.ts";
 import { resolveSettings, serializeSettings, settingsFromSnapshot } from "./resolve.ts";
-import { CONSTRAINTS, DEFAULTS, FIELDS, FIELD_BY_KEY, SettingsSchema } from "./schema.ts";
+import {
+  APPROVAL_RECORD_RESERVE_BYTES,
+  CONSTRAINTS,
+  DEFAULTS,
+  FIELDS,
+  FIELD_BY_KEY,
+  SettingsSchema,
+} from "./schema.ts";
 import { fileReaders, loadSettings, piSettingsPaths } from "./sources.ts";
 
 const asRaw = (key: string, value: unknown) => {
@@ -43,7 +50,8 @@ test("every default satisfies its own schema and bounds, and all constraints", (
       FIELD_BY_KEY.has(c.lesser) && FIELD_BY_KEY.has(c.greater),
       `${c.lesser}/${c.greater} exist`,
     );
-    assert.ok(c.strict ? get(c.lesser) < get(c.greater) : get(c.lesser) <= get(c.greater));
+    const need = get(c.lesser) + (c.reserve ?? 0);
+    assert.ok(c.strict ? need < get(c.greater) : need <= get(c.greater));
   }
   for (const schema of [SettingsSchema, ...Object.values(SettingsSchema.properties)]) {
     assert.equal((schema as { additionalProperties?: unknown }).additionalProperties, false);
@@ -387,4 +395,58 @@ test("launch.claudeCommand defaults to claude, is global-overridable and never p
     msgs(project),
     /"launch\.claudeCommand" ignored because it is not project-overridable/,
   );
+});
+
+test("approval: defaults fit the mailbox with the reserve, and a user who tuned the payload down is untouched", () => {
+  assert.ok(
+    DEFAULTS.approval.argsMaxBytes + APPROVAL_RECORD_RESERVE_BYTES <=
+      DEFAULTS.mailbox.payloadLimitBytes,
+  );
+  // Feature-off parity: a payload limit below the default args cap resets nothing and warns of nothing.
+  const tuned = resolveSettings(
+    { mailbox: { payloadLimitBytes: 4096, resultInlineMaxBytes: 1024 } },
+    undefined,
+    false,
+  );
+  assert.deepEqual(tuned.issues, []);
+  assert.equal(tuned.settings.mailbox.payloadLimitBytes, 4096);
+  assert.equal(tuned.settings.approval.argsMaxBytes, DEFAULTS.approval.argsMaxBytes);
+  const snapshot = settingsFromSnapshot(serializeSettings(tuned.settings));
+  assert.deepEqual(snapshot.issues, [], "a child accepts the owner's snapshot too");
+});
+
+test("approval: a configured argsMaxBytes that cannot fit the payload is reset with the cause, the payload kept", () => {
+  const raw = {
+    mailbox: { payloadLimitBytes: 8192, resultInlineMaxBytes: 1024 },
+    approval: { argsMaxBytes: 8000 }, // 8000 + the reserve is over 8192
+  };
+  const r = resolveSettings(raw, undefined, false);
+  assert.equal(r.settings.mailbox.payloadLimitBytes, 8192, "the greater key is never dropped");
+  assert.equal(r.settings.approval.argsMaxBytes, DEFAULTS.approval.argsMaxBytes);
+  assert.match(
+    msgs(r),
+    /"approval\.argsMaxBytes" = 8000 \(plus \d+ reserved\) must be at most "mailbox\.payloadLimitBytes" = 8192/,
+  );
+  const fits = resolveSettings(
+    {
+      mailbox: { payloadLimitBytes: 8192, resultInlineMaxBytes: 1024 },
+      approval: { argsMaxBytes: 4096 },
+    },
+    undefined,
+    false,
+  );
+  assert.deepEqual(fits.issues, [], "negative control: a value that fits is kept");
+  assert.equal(fits.settings.approval.argsMaxBytes, 4096);
+});
+
+test("approval: waitMs and argsMaxBytes reject values outside their bounds with the key and bound", () => {
+  for (const [key, bad] of [
+    ["waitMs", 10],
+    ["waitMs", 99_999_999],
+    ["argsMaxBytes", 1],
+  ] as const) {
+    const r = resolveSettings({ approval: { [key]: bad } }, undefined, false);
+    assert.equal(r.settings.approval[key], DEFAULTS.approval[key], `${key}=${bad}`);
+    assert.match(msgs(r), new RegExp(`approval\\.${key}`));
+  }
 });

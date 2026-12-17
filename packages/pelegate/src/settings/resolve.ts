@@ -217,8 +217,12 @@ function enforceConstraints(
     for (;;) {
       const lo = values.get(c.lesser) as number;
       const hi = values.get(c.greater) as number;
-      if (c.strict ? lo < hi : lo <= hi) break;
-      const pair = [c.lesser, c.greater];
+      const need = lo + (c.reserve ?? 0);
+      if (c.strict ? need < hi : need <= hi) break;
+      // A lesser-only pair guards a value the user set. The default stays: a user who tuned the
+      // greater key down keeps it, and the runtime clamps the lesser (argsLimitBytes).
+      if (c.lesserOnly && lo === FIELD_BY_KEY.get(c.lesser)!.default) break;
+      const pair = c.lesserOnly ? [c.lesser] : [c.lesser, c.greater];
       const top = pair.some((k) => sources.get(k) === "project") ? "project" : "global";
       const dropped = pair.filter((k) => sources.get(k) === top);
       if (dropped.length === 0) break;
@@ -240,7 +244,7 @@ function enforceConstraints(
       issues.push({
         key: c.lesser,
         layer: top,
-        message: `"${c.lesser}" = ${lo} must be ${c.strict ? "less than" : "at most"} "${c.greater}" = ${hi}: ${parts.join("; ")}.${allDefault ? " The keys were reset to their defaults;" : ""} Change a value in ${labelOf(top)} so the pair is consistent.`,
+        message: `"${c.lesser}" = ${lo}${c.reserve ? ` (plus ${c.reserve} reserved)` : ""} must be ${c.strict ? "less than" : "at most"} "${c.greater}" = ${hi}: ${parts.join("; ")}.${allDefault ? " The keys were reset to their defaults;" : ""} Change a value in ${labelOf(top)} so the pair is consistent.`,
       });
     }
   }

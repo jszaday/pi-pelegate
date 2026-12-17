@@ -441,3 +441,193 @@ test("start and stop drive the owner watcher: a result is delivered, and stop en
   assert.equal(w.clock.pending, 0);
   await service.stop();
 });
+
+// -- answer_tool_call (#235) -----------------------------------------------------------------------
+
+async function holdApproval(
+  w: ServiceWorld,
+  agent: Awaited<ReturnType<typeof addAgent>>,
+  patch: { tool?: string; expiresInMs?: number } = {},
+) {
+  const id = w.ids.uuid();
+  const expiresAt = w.clock.now() + (patch.expiresInMs ?? 60_000);
+  const tool = patch.tool ?? "bash";
+  await w.store.append(agent.mailbox, "approvalRequest", {
+    version: 1,
+    id,
+    runId: agent.runId,
+    ownerSessionId: OWNER_SESSION_ID,
+    scopeId: w.identity.scopeId,
+    label: agent.label,
+    createdAt: w.clock.now(),
+    kind: "approvalRequest",
+    requestId: agent.requestId,
+    toolName: tool,
+    args: { command: "ls" },
+    expiresAt,
+  });
+  const state = w.store.readState(agent.mailbox)!;
+  w.store.writeState(agent.mailbox, { ...state, pendingApproval: { id, tool, expiresAt } });
+  return id;
+}
+
+const answers = (w: ServiceWorld, mailbox: Parameters<typeof toChild>[1]) =>
+  w.store.list(mailbox, ["approvalAnswer"]).map((s) => s.record);
+
+test("answer_tool_call: approve writes one answer record with scope and decidedBy", async (t) => {
+  const { w, service } = build(t);
+  const agent = await addAgent(w, "ops");
+  const approvalId = await holdApproval(w, agent);
+  const out = await service.answerToolCall({
+    agent: "ops",
+    decision: "approve",
+    approvalId,
+    scope: "run",
+  });
+  assert.ok(out.ok, JSON.stringify(out));
+  const [record] = answers(w, agent.mailbox);
+  assert.equal(record?.decision, "approve");
+  assert.equal(record?.approvalId, approvalId);
+  assert.equal(record?.scope, "run");
+  assert.equal(record?.requestId, agent.requestId);
+  assert.equal(record?.decidedBy, w.identity.sessionId);
+  assert.equal(out.value.tool, "bash");
+  assert.equal(out.value.decidedBy, w.identity.sessionId);
+});
+
+test("answer_tool_call: scope defaults to once, a denial carries the reason and takes no scope", async (t) => {
+  const { w, service } = build(t);
+  const agent = await addAgent(w, "ops");
+  const approvalId = await holdApproval(w, agent);
+  const bad = await service.answerToolCall({
+    agent: "ops",
+    decision: "deny",
+    approvalId,
+    scope: "run",
+  });
+  assert.ok(!bad.ok && bad.error.code === "invalid_request");
+  assert.deepEqual(answers(w, agent.mailbox), []);
+  const ok = await service.answerToolCall({
+    agent: "ops",
+    decision: "deny",
+    approvalId,
+    reason: "unsafe",
+  });
+  assert.ok(ok.ok);
+  assert.equal(answers(w, agent.mailbox)[0]?.reason, "unsafe");
+  assert.equal(answers(w, agent.mailbox)[0]?.scope, undefined);
+  const agent2 = await addAgent(w, "ops2");
+  const id2 = await holdApproval(w, agent2);
+  await service.answerToolCall({ agent: "ops2", decision: "approve", approvalId: id2 });
+  assert.equal(answers(w, agent2.mailbox)[0]?.scope, "once");
+});
+
+test("answer_tool_call: first settle wins, a second answer is refused with the cause and writes nothing", async (t) => {
+  const { w, service } = build(t);
+  const agent = await addAgent(w, "ops");
+  const approvalId = await holdApproval(w, agent);
+  assert.ok((await service.answerToolCall({ agent: "ops", decision: "deny", approvalId })).ok);
+  const second = await service.answerToolCall({ agent: "ops", decision: "approve", approvalId });
+  assert.ok(!second.ok);
+  assert.equal(second.error.code, "no_pending_approval");
+  assert.match(second.error.message, /already answered \(deny by owner agent/);
+  assert.equal(answers(w, agent.mailbox).length, 1);
+});
+
+test("answer_tool_call: refuses an id that is unknown, expired, withdrawn or not the held one", async (t) => {
+  const { w, service } = build(t);
+  const agent = await addAgent(w, "ops");
+  const held = await holdApproval(w, agent);
+  const unknown = await service.answerToolCall({
+    agent: "ops",
+    decision: "approve",
+    approvalId: w.ids.uuid(),
+  });
+  assert.ok(!unknown.ok && unknown.error.code === "no_pending_approval");
+  assert.match(unknown.error.message, /no approval request/);
+
+  const state = w.store.readState(agent.mailbox)!;
+  w.store.writeState(agent.mailbox, {
+    ...state,
+    pendingApproval: undefined,
+    lastApproval: { id: held, tool: "bash", outcome: "expired", at: w.clock.now() },
+  });
+  const expired = await service.answerToolCall({
+    agent: "ops",
+    decision: "approve",
+    approvalId: held,
+  });
+  assert.ok(!expired.ok);
+  assert.match(expired.error.message, /no longer pending \(it already ended: expired\)/);
+
+  w.store.writeState(agent.mailbox, {
+    ...state,
+    pendingApproval: undefined,
+    lastApproval: { id: held, tool: "bash", outcome: "withdrawn", at: w.clock.now() },
+  });
+  const withdrawn = await service.answerToolCall({
+    agent: "ops",
+    decision: "approve",
+    approvalId: held,
+  });
+  assert.ok(!withdrawn.ok);
+  assert.match(withdrawn.error.message, /withdrawn/);
+
+  const other = await holdApproval(w, agent, { tool: "write" });
+  const wrong = await service.answerToolCall({
+    agent: "ops",
+    decision: "approve",
+    approvalId: held,
+  });
+  assert.ok(!wrong.ok);
+  assert.match(wrong.error.action, new RegExp(other), "the action names the call that is waiting");
+  assert.deepEqual(answers(w, agent.mailbox), []);
+});
+
+test("answer_tool_call: a deadline that passed refuses, because the child is already denying", async (t) => {
+  const { w, service } = build(t);
+  const agent = await addAgent(w, "ops");
+  const approvalId = await holdApproval(w, agent, { expiresInMs: 1000 });
+  await w.clock.advanceAsync(1000);
+  const out = await service.answerToolCall({ agent: "ops", decision: "approve", approvalId });
+  assert.ok(!out.ok);
+  assert.match(out.error.message, /expired at its deadline/);
+  assert.deepEqual(answers(w, agent.mailbox), []);
+});
+
+test("answer_tool_call: revoke needs a granted tool; a settled or unknown agent is refused", async (t) => {
+  const { w, service } = build(t);
+  const agent = await addAgent(w, "ops", { state: { approvalGrants: ["bash"] } });
+  const none = await service.answerToolCall({ agent: "ops", decision: "revoke", tool: "write" });
+  assert.ok(!none.ok && none.error.code === "no_pending_approval");
+  assert.match(none.error.message, /no run-scoped grant for write \(grants: bash\)/);
+  const noTool = await service.answerToolCall({ agent: "ops", decision: "revoke" });
+  assert.ok(!noTool.ok && noTool.error.code === "invalid_request");
+  const mixed = await service.answerToolCall({
+    agent: "ops",
+    decision: "revoke",
+    tool: "bash",
+    approvalId: "x",
+  });
+  assert.ok(!mixed.ok && mixed.error.code === "invalid_request");
+  const ok = await service.answerToolCall({ agent: "ops", decision: "revoke", tool: "bash" });
+  assert.ok(ok.ok);
+  const [record] = answers(w, agent.mailbox);
+  assert.equal(record?.decision, "revoke");
+  assert.equal(record?.toolName, "bash");
+  assert.equal(record?.approvalId, undefined);
+
+  await addAgent(w, "done", { lifecycle: "settled", state: { activeRequestId: undefined } });
+  const settled = await service.answerToolCall({
+    agent: "done",
+    decision: "approve",
+    approvalId: "x",
+  });
+  assert.ok(!settled.ok && settled.error.code === "not_live");
+  const missing = await service.answerToolCall({
+    agent: "ghost",
+    decision: "approve",
+    approvalId: "x",
+  });
+  assert.ok(!missing.ok && missing.error.code === "not_found");
+});

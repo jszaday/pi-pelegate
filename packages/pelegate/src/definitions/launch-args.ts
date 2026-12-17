@@ -2,6 +2,8 @@
 
 import type { AgentDefinition, ContextFileRef } from "../ports/definitions.ts";
 import {
+  approvalConflict,
+  approvalToolNames,
   configuredModel,
   configuredThinking,
   configuredToolPolicy,
@@ -43,6 +45,12 @@ export function definitionLaunchArgs(
     // like the inline --settings JSON. TODO(#68): tool policy, context
     // inheritance and thinking level are not mapped yet; skills and extensions are pi concepts and
     // rejected.
+    // TODO(#236): P2. A Claude child has no PreToolUse hook mapped to the approval records yet, so
+    // approvalTools is refused (running the tool ungated would be the silent alternative).
+    if (approvalToolNames(frontmatter).length > 0)
+      throw new Error(
+        `agent ${definition.name} field approvalTools: not supported with harness claude, which has no hook that holds a call for the owner yet. Remove approvalTools from the definition or set harness: pi.`,
+      );
     for (const field of ["skills", "extensions"] as const)
       if ((frontmatter[field]?.length ?? 0) > 0)
         throw new Error(
@@ -71,6 +79,9 @@ export function definitionLaunchArgs(
   }
 
   const requiredTools = [...new Set(input.requiredTools ?? [])];
+  const conflict = approvalConflict(frontmatter, requiredTools);
+  if (conflict) throw new Error(`agent ${definition.name} field approvalTools: ${conflict}`);
+  const gated = approvalToolNames(frontmatter);
   const policy = configuredToolPolicy(definition, requiredTools);
   const noTools =
     frontmatter.noTools === true ||
@@ -82,21 +93,29 @@ export function definitionLaunchArgs(
     const operations = [...normalizedToolNames(frontmatter.tools)];
     for (const tool of requiredTools)
       if (!operations.includes(`+${tool}`)) operations.push(`+${tool}`);
+    // Decided from the granted tools only: a gated mcp__ name must not lift the MCP exclusion.
     if (noTools && !operations.some((operation) => operation.startsWith("+mcp__"))) {
       operations.push("+mcp__");
       if (!excluded.includes("mcp__")) excluded.push("mcp__");
     }
+    for (const tool of gated) if (!operations.includes(`+${tool}`)) operations.push(`+${tool}`);
     if (operations.length) args.push("--tools", operations.join(","));
   } else if (noTools || policy.mode === "explicit") {
     const selected = [...new Set([...policy.tools, ...requiredTools])];
+    // Granted MCP tools decide the exclusion; gated names join the allowlist after it is decided.
+    const grantsMcp = selected.some((tool) => tool.startsWith("mcp__"));
+    for (const tool of gated) if (!selected.includes(tool)) selected.push(tool);
     if (selected.length) {
       // Keeps pi from treating a closed allowlist as "no allowlist" while still excluding MCP tools.
-      if (!selected.some((tool) => tool.startsWith("mcp__"))) {
+      if (!grantsMcp) {
         selected.push("mcp__");
         if (!excluded.includes("mcp__")) excluded.push("mcp__");
       }
       args.push("--tools", selected.join(","));
     }
+  } else if (gated.length) {
+    // The default tool set stays (no `tools` field): the gated names are added relative to it.
+    args.push("--tools", gated.map((tool) => `+${tool}`).join(","));
   }
   if (excluded.length) args.push("--exclude-tools", excluded.join(","));
 

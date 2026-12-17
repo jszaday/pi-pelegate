@@ -269,3 +269,89 @@ test("harness claude passes the body inline as --append-system-prompt, even in r
     false,
   );
 });
+
+// -- approvalTools (#235) -------------------------------------------------------------------------
+
+const required = { requiredTools: ["child_tool"] };
+
+test("feature off: without approvalTools the arguments are exactly what they were", () => {
+  for (const frontmatter of [
+    {},
+    { tools: ["read"] },
+    { tools: ["+read", "-bash"] },
+    { noTools: true },
+    { noBuiltinTools: true },
+    { approvalTools: [] },
+  ] as DefinitionFrontmatter[]) {
+    const plain = definitionLaunchArgs(def({ ...frontmatter, approvalTools: undefined }), required);
+    assert.deepEqual(definitionLaunchArgs(def(frontmatter), required), plain);
+  }
+  assert.deepEqual(definitionLaunchArgs(def({}), required), ["--no-context-files", "--no-skills"]);
+  assert.deepEqual(definitionLaunchArgs(def({ tools: ["read"] }), required), [
+    "--no-context-files",
+    "--tools",
+    "read,child_tool,mcp__",
+    "--exclude-tools",
+    "mcp__",
+    "--no-skills",
+  ]);
+});
+
+test("gated names join the child's tools in each tool mode", () => {
+  assert.deepEqual(definitionLaunchArgs(def({ approvalTools: ["bash"] }), required), [
+    "--no-context-files",
+    "--tools",
+    "+bash",
+    "--no-skills",
+  ]);
+  const explicit = definitionLaunchArgs(
+    def({ tools: ["read"], approvalTools: ["bash"] }),
+    required,
+  );
+  assert.equal(explicit[explicit.indexOf("--tools") + 1], "read,child_tool,bash,mcp__");
+  const relative = definitionLaunchArgs(
+    def({ tools: ["+read"], approvalTools: ["bash"] }),
+    required,
+  );
+  assert.equal(relative[relative.indexOf("--tools") + 1], "+read,+child_tool,+bash");
+});
+
+test("a gated mcp__ name does not change the MCP exclusion computed from granted tools", () => {
+  const without = (frontmatter: DefinitionFrontmatter) =>
+    definitionLaunchArgs(def(frontmatter), required);
+  const gatedMcp = "mcp__srv__tool";
+  for (const base of [{ noTools: true }, { tools: ["read"] }] as DefinitionFrontmatter[]) {
+    const plain = without(base);
+    const gated = without({ ...base, approvalTools: [gatedMcp] });
+    assert.deepEqual(
+      gated.filter((arg) => arg === "--exclude-tools" || arg === "mcp__"),
+      plain.filter((arg) => arg === "--exclude-tools" || arg === "mcp__"),
+      JSON.stringify(base),
+    );
+    assert.ok(gated[gated.indexOf("--tools") + 1]!.split(",").includes(gatedMcp));
+    assert.ok(gated.includes("--exclude-tools"), "the exclusion is still there");
+  }
+  const noBuiltin = without({ noBuiltinTools: true, approvalTools: [gatedMcp] });
+  assert.ok(!noBuiltin.includes("--exclude-tools"), "no exclusion appears for a relative gate");
+  assert.equal(noBuiltin[noBuiltin.indexOf("--tools") + 1], "+" + gatedMcp);
+});
+
+test("a name that is gated and also granted, excluded or required is a definition error naming both", () => {
+  const cases: [DefinitionFrontmatter, RegExp][] = [
+    [{ tools: ["bash"], approvalTools: ["bash"] }, /approvalTools.*"bash".*tools field/],
+    [{ tools: ["+bash"], approvalTools: ["bash"] }, /"bash".*tools field/],
+    [{ excludeTools: ["bash"], approvalTools: ["bash"] }, /"bash".*excluded.*excludeTools/],
+    [{ tools: ["-bash"], approvalTools: ["bash"] }, /"bash".*excluded/],
+    [{ approvalTools: ["child_tool"] }, /"child_tool".*required pelegate tool/],
+  ];
+  for (const [frontmatter, message] of cases)
+    assert.throws(() => definitionLaunchArgs(def(frontmatter), required), message);
+});
+
+test("approvalTools with harness claude is refused with the cause and the action", () => {
+  assert.throws(
+    () => definitionLaunchArgs(def({ harness: "claude", approvalTools: ["bash"] }), {}),
+    /approvalTools: not supported with harness claude.*set harness: pi/,
+  );
+  assert.doesNotThrow(() => definitionLaunchArgs(def({ harness: "claude" }), {}));
+});
