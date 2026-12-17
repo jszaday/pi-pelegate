@@ -4,6 +4,7 @@
 
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
 import {
   chmodSync,
   existsSync,
@@ -1733,6 +1734,74 @@ test("the poll backs off while nothing changes and returns to its base on a chan
     assert.equal(calls, 2, "the interval is back at its base after a change");
   } finally {
     stop();
+  }
+});
+
+/** Replaces fs.watch with one returning fake watchers, which `watchers` collects; `failing` makes it throw. */
+function fakeWatch(t: import("node:test").TestContext, failing: () => boolean) {
+  const watchers: EventEmitter[] = [];
+  t.mock.method(fs, "watch", () => {
+    if (failing()) throw new Error("EMFILE: too many open files, watch");
+    const watcher = Object.assign(new EventEmitter(), { close: () => {} });
+    watchers.push(watcher);
+    return watcher;
+  });
+  syncBuiltinESMExports();
+  return watchers;
+}
+
+function backoffStore(): FileMailboxStore {
+  const settings = settingsWith({
+    mailbox: { watchFallbackPollMs: 1000, watchFallbackPollMaxMs: 4000 },
+  });
+  return new FileMailboxStore({
+    mailboxRoot: ws.mailboxRoot,
+    peersRoot: ws.peersRoot,
+    locksDir: ws.locksDir,
+    kinds: KINDS,
+    settings: () => settings,
+    clock: ws.clock,
+  });
+}
+
+test("the poll backs off again once a watch that errored is re-established (#183)", (t) => {
+  const watchers = fakeWatch(t, () => false);
+  const store = backoffStore();
+  mkdirSync(box(), { recursive: true });
+  let calls = 0;
+  const stop = store.watch(box(), () => calls++);
+  try {
+    const before = watchers.length;
+    watchers[0]?.emit("error", new Error("EIO: transient watch error"));
+    // The tick at 1000 re-watches the directory and finds it quiet, so the next is 2000 away.
+    ws.clock.advance(1000);
+    assert.equal(watchers.length, before + 1, "the poll re-established the lost watch");
+    store.append(box(), "request", request(1));
+    ws.clock.advance(1999);
+    assert.equal(calls, 0, "the next tick is two base intervals away, not one");
+    ws.clock.advance(1);
+    assert.equal(calls, 1, "found at the backed-off interval");
+  } finally {
+    stop();
+    restoreFs(t);
+  }
+});
+
+test("the poll stays at its base interval while the watch keeps failing (#183 negative control)", (t) => {
+  const store = backoffStore();
+  mkdirSync(box(), { recursive: true });
+  const watchers = fakeWatch(t, () => true);
+  let calls = 0;
+  const stop = store.watch(box(), () => calls++);
+  try {
+    assert.equal(watchers.length, 0, "every watch attempt throws");
+    for (let tick = 0; tick < 4; tick++) ws.clock.advance(1000);
+    store.append(box(), "request", request(1));
+    ws.clock.advance(1000);
+    assert.equal(calls, 1, "still polling at the base interval after several quiet ticks");
+  } finally {
+    stop();
+    restoreFs(t);
   }
 });
 

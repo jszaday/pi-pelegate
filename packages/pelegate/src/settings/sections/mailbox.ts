@@ -74,7 +74,7 @@ export const mailboxSection = section({
     minimum: 50,
     maximum: 60000,
     description:
-      "Longest interval the backstop poll backs off to while nothing changes (raised to mailbox.watchFallbackPollMs if lower). The poll keeps its base interval when filesystem watching is unavailable.",
+      "Longest interval the backstop poll backs off to while nothing changes (raised to mailbox.watchFallbackPollMs if lower). The poll keeps its base interval while filesystem watching is unavailable or has failed, and backs off again once a poll tick watches the directory again.",
   }),
   rootRelistMaxMs: ms({
     default: 60000,

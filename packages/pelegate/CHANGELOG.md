@@ -16,6 +16,10 @@ All notable changes to this project are documented in this file. The format foll
 - `resume_agent` keeps a model that was chosen as an override, with its thinking level, without re-checking the override gate; any other model follows the definition as edited since (pi restores the session's own model otherwise). A stored thinking level that is no longer valid, or a blank stored model, is skipped with a warning instead of blocking the resume. The resume result now has the same `model:` line and details as `delegate_agent`. (#234)
 - A per-call `model` reaches a Claude Code child as `--model`, and a per-call `thinking` for one is refused before launch with the cause (#68) and the action. Refusals of a model override name the setting to change and say it belongs in the global, not project, settings. `list_agents` shows the allowed model patterns (or any model), and says model overrides are off and how to turn them on when they are. The `delegate_agent` result states the model the agent was launched with and its source (`override`, `owner` for the owner's own model inherited at launch, `definition` or `host default` when none was named); the source is stored in the run record (`modelSource` in `state.json`, optional). `DelegateResult` gains `model` and a required `modelSource`, which **breaks implementers of `DelegationService`**. (#234)
 
+### Fixed
+
+- The mailbox fallback poll backs off again after a transient watch error: a directory whose watch failed is watched again at the next poll tick, and the poll returns to its base interval only while a watch is failing, not for the rest of the session. (#183)
+
 ## [0.4.0] - 2026-12-16
 
 ### Added

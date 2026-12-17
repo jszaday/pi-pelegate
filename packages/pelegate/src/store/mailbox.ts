@@ -1182,9 +1182,10 @@ export class FileMailboxStore implements MailboxStore {
     let pending: TimerHandle | undefined;
     let pollTimer: TimerHandle | undefined;
     let delay = watchFallbackPollMs;
-    // Watching failed for a reason other than a missing directory: the poll is then the only
-    // detector, so it keeps its base interval.
-    let degraded = false;
+    // Directories whose watch failed for a reason other than a missing directory: the poll is then
+    // the only detector for them, so it keeps its base interval. A directory leaves the set when
+    // attach watches it again, so one transient error does not pin the base interval for good.
+    const degradedDirs = new Set<string>();
     let last = signature();
     // Logged once when reading starts failing and once when it recovers, not on every poll tick.
     let unreadable = false;
@@ -1251,6 +1252,7 @@ export class FileMailboxStore implements MailboxStore {
         if (wanted.has(dir)) continue;
         watcher.close();
         watchers.delete(dir);
+        degradedDirs.delete(dir);
       }
       let added = 0;
       for (const dir of wanted) {
@@ -1260,14 +1262,21 @@ export class FileMailboxStore implements MailboxStore {
           watcher.on("error", () => {
             watcher.close();
             watchers.delete(dir);
-            degraded = true;
+            degradedDirs.add(dir);
+            // The poll is the only detector now: back to the base interval at once.
+            if (delay !== watchFallbackPollMs) {
+              delay = watchFallbackPollMs;
+              armPoll();
+            }
           });
           watchers.set(dir, watcher);
+          degradedDirs.delete(dir);
           added += 1;
         } catch (error) {
           // Not there yet (ENOENT) or watching unsupported: the poll below covers it.
-          if (!isNotFound(error)) {
-            degraded = true;
+          if (isNotFound(error)) degradedDirs.delete(dir);
+          else {
+            degradedDirs.add(dir);
             logger?.warn("fs.watch unavailable; relying on polling", {
               dir,
               error: String(error),
@@ -1283,7 +1292,7 @@ export class FileMailboxStore implements MailboxStore {
       // An unreadable directory (EACCES) must not escape the timer callback: `check` logs it once and the next tick retries.
       const next = check();
       if (next !== undefined && next !== last) deliver(next);
-      else if (next !== undefined && !degraded) delay = Math.min(ceiling, delay * 2); // pelegate-protocol: the backoff doubles per quiet tick
+      else if (next !== undefined && degradedDirs.size === 0) delay = Math.min(ceiling, delay * 2); // pelegate-protocol: the backoff doubles per quiet tick
       if (pollTimer === undefined) armPoll();
     };
     function armPoll() {
