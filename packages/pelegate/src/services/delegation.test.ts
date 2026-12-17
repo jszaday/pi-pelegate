@@ -110,6 +110,28 @@ test("the owner model is not added to a resume's plan, and an explicit model ove
   assert.ok(run.argv.includes("other/model"));
 });
 
+test("the result reports the effective model and its source: override, definition, host default", async (t) => {
+  const world = await newWorld(t, {
+    settings: settingsWith({ delegation: { allowAgentModelOverrides: true } }),
+  });
+  const override = expectOk(await delegate(world, { label: "o", model: "other/model" }));
+  assert.equal(override.modelSource, "override");
+  assert.equal(override.model, "other/model");
+  // A definition model: the plan's argv carries it, and no request model is given.
+  world.catalog.defs.set("pinned", definition("pinned", { model: "def/model" }));
+  world.catalog.planArgs = ["--model", "def/model"];
+  const pinned = expectOk(await delegate(world, { definition: "pinned", label: "d" }));
+  assert.equal(pinned.modelSource, "definition");
+  assert.equal(pinned.model, "def/model");
+  // Neither: the host default, named only because the owner's model is injected into the argv.
+  world.catalog.planArgs = [];
+  const host = expectOk(await delegate(world, { label: "h" }));
+  assert.equal(host.modelSource, "host default");
+  assert.equal(host.model, "owner/model");
+  // Negative control: a definition model is not reported as an override.
+  assert.notEqual(pinned.modelSource, "override");
+});
+
 test("files are snapshotted, small ones embedded, and the paths are attached to the request", async (t) => {
   const world = await newWorld(t);
   const file = join(world.w.dir, "notes.txt");

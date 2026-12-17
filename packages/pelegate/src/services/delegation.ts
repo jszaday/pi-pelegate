@@ -50,6 +50,7 @@ import type { Env, SignalProcess } from "../ports/runtime.ts";
 import type {
   DelegateRequest,
   DelegateResult,
+  ModelSource,
   DelegationService,
   Liveness,
   Outcome,
@@ -1105,6 +1106,28 @@ export class Delegation implements DelegationService {
 
   // ---- run, wait, roll back -------------------------------------------------------------------
 
+  /**
+   * The model of a launch and where it came from. A resume's stored model counts as an override
+   * when it differs from the definition's, since the owner or the definition chose it earlier.
+   */
+  #modelFacts(r: Reserved): { model?: string; modelSource: ModelSource } {
+    const { target } = r;
+    const fromDefinition =
+      typeof target.definition.frontmatter.model === "string" &&
+      target.definition.frontmatter.model.trim()
+        ? target.definition.frontmatter.model
+        : undefined;
+    const requested = target.model ?? target.keepModel;
+    const modelSource: ModelSource =
+      requested !== undefined && requested !== fromDefinition
+        ? "override"
+        : fromDefinition !== undefined
+          ? "definition"
+          : "host default";
+    const model = r.launchedModel ?? requested ?? fromDefinition;
+    return { ...(model === undefined ? {} : { model }), modelSource };
+  }
+
   async #runAndWait(
     r: Reserved,
     piPath: string,
@@ -1188,6 +1211,7 @@ export class Delegation implements DelegationService {
         cwd: target.cwd,
         sessionId: r.sessionId,
         attachCommand: `hc attach ${address}`,
+        ...this.#modelFacts(r),
         warnings,
       });
     }

@@ -144,12 +144,15 @@ function notAllowed(field: string, message: string, action: string) {
 function formatDelegated(r: DelegateResult) {
   const lines = [
     `Delegated to ${r.definition} agent "${r.label}". Its result and questions arrive as messages; do not poll.`,
+    r.model === undefined ? `model: ${r.modelSource}` : `model: ${r.model} (${r.modelSource})`,
     ...r.warnings.map((w) => `Warning: ${w}`),
   ];
   return {
     text: lines.join("\n"),
     details: {
       label: r.label,
+      model: r.model,
+      modelSource: r.modelSource,
       runId: r.runId,
       requestId: r.requestId,
       terminalId: r.terminalId,

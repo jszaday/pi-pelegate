@@ -163,6 +163,18 @@ test("resume keeps a stored model that the gate would now refuse, since a resume
   );
 });
 
+test("resume reports the stored model as the launched one, an override when it differs from the definition's", async (t) => {
+  const world = await newWorld(t);
+  const first = await settledAgent(world, "worker");
+  world.w.store.writeState(first.mailbox, {
+    ...world.w.store.readState(first.mailbox)!,
+    model: "other/model",
+  });
+  const out = expectOk(await resume(world, "result:worker#1"));
+  assert.equal(out.model, "other/model");
+  assert.equal(out.modelSource, "override");
+});
+
 test("resume adds no model or thinking when the agent reported none", async (t) => {
   const world = await newWorld(t);
   await settledAgent(world, "worker");

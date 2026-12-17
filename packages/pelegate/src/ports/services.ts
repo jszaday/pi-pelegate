@@ -94,6 +94,9 @@ export interface ResumeRequest {
   files?: string[];
 }
 
+/** Where a launched agent's model came from: the call, the definition, or the host's own default. */
+export type ModelSource = "override" | "definition" | "host default";
+
 export interface DelegateResult {
   label: string;
   runId: string;
@@ -104,6 +107,10 @@ export interface DelegateResult {
   sessionId: string;
   /** For the user: `hc attach <terminal>`. */
   attachCommand: string;
+  /** The model the agent was launched with when known (absent for a host default the argv does not name). */
+  model?: string;
+  /** Where the model came from. Thinking levels are not covered. */
+  modelSource: ModelSource;
   /** Non-fatal notes, such as a skipped attachment. */
   warnings: string[];
 }
