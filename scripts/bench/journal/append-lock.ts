@@ -35,11 +35,14 @@ class FileLock {
   private seen: { run: string; since: number } | undefined;
   steals = 0;
   waitedMs = 0;
-  constructor(
-    private io: Io,
-    private path: string,
-    private run: string,
-  ) {}
+  private io: Io;
+  private path: string;
+  private run: string;
+  constructor(io: Io, path: string, run: string) {
+    this.io = io;
+    this.path = path;
+    this.run = run;
+  }
   private readRun(): string | undefined {
     try {
       const fd = this.io.openSync(this.path, "r");
@@ -90,11 +93,14 @@ class FileLock {
 
 /** mkdir lock: the directory cannot carry the run id, so an owner file goes inside (the extra calls are the cost). */
 class DirLock {
-  constructor(
-    private io: Io,
-    private path: string,
-    private run: string,
-  ) {}
+  private io: Io;
+  private path: string;
+  private run: string;
+  constructor(io: Io, path: string, run: string) {
+    this.io = io;
+    this.path = path;
+    this.run = run;
+  }
   acquire(): void {
     for (;;) {
       try {
