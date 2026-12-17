@@ -1,4 +1,4 @@
-import fs, { mkdtempSync, rmSync } from "node:fs";
+import fs, { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +15,10 @@ for (const name of [
 ]) {
   delete process.env[name];
 }
+
+// Resolve a symlinked temp root (macOS /tmp -> /private/tmp) once, so os.tmpdir() and every path derived
+// from it are real paths: product code compares realpaths, and tests compare them to what they created.
+process.env.TMPDIR = realpathSync(tmpdir());
 
 const agentDir = mkdtempSync(join(tmpdir(), "pelegate-test-"));
 const socketDir = mkdtempSync(join(tmpdir(), "pelegate-test-hc-"));
