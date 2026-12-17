@@ -89,7 +89,19 @@ export class SeriesWriter {
     const w = new SeriesWriter(o);
     w.#fs.mkdir(o.dir);
     w.#pending = w.#link(1);
-    w.#finishRotation();
+    try {
+      w.#finishRotation();
+    } catch (error) {
+      // Nothing was appended, so remove the half-made first segment: a retry would otherwise meet
+      // its own file and report another writer.
+      w.#removeTemp(w.#pending.final);
+      w.#pending = undefined;
+      throw new JournalError(
+        "rotation-incomplete",
+        `The first journal segment in ${o.dir} was created but could not be opened (${error instanceof Error ? (error.cause instanceof Error ? error.cause.message : error.message) : String(error)}); it was removed. Free file descriptors or check the permissions of the data root, then open the writer again.`,
+        error,
+      );
+    }
     return w;
   }
 
@@ -200,6 +212,7 @@ export class SeriesWriter {
     try {
       this.#fs.link(temp, final);
     } catch (error) {
+      this.#removeTemp(temp);
       if ((error as { code?: unknown } | null)?.code === "EEXIST") {
         throw new JournalError(
           "segment-exists",
@@ -207,9 +220,9 @@ export class SeriesWriter {
         );
       }
       throw error;
-    } finally {
-      this.#unlinkQuietly(temp);
     }
+    // The segment is published now: whatever happens to the temporary name, the writer must adopt it.
+    this.#removeTemp(temp);
     return { n, final, headerBytes: header.length };
   }
 
@@ -256,6 +269,15 @@ export class SeriesWriter {
       .filter((s): s is { name: string; n: number } => s.n !== undefined && s.n <= oldest)
       .sort((a, b) => a.n - b.n);
     for (const s of old) this.#unlinkQuietly(join(this.#o.dir, s.name));
+  }
+
+  /** Best-effort removal: a leftover temporary name is harmless (the next build truncates it). */
+  #removeTemp(path: string): void {
+    try {
+      this.#fs.unlink(path);
+    } catch {
+      // ignored on purpose
+    }
   }
 
   #unlinkQuietly(path: string): void {

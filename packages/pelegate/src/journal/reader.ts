@@ -4,7 +4,7 @@
 // rotation. A gap means "discard the cursor and run the reconcile scan"; the reader reports gaps
 // and never repairs them. Nothing calls this yet (slice 7 wires it).
 import { join } from "node:path";
-import { isNotFound, nodeJournalFs, type JournalFs } from "./fs.ts";
+import { isFileSystemError, isNotFound, nodeJournalFs, type JournalFs } from "./fs.ts";
 import {
   FRAME_PREFIX_BYTES,
   decodeFrame,
@@ -141,6 +141,9 @@ export class SeriesReader {
     try {
       this.#pass(out);
     } catch (error) {
+      // Only file-system errors (EMFILE, EIO, ...) are retried as a gap; anything else is a bug
+      // that must surface, not repeat as a gap on every pass.
+      if (!isFileSystemError(error)) throw error;
       // Frames already in `out` were consumed and the cursor sits just past them (it is only
       // advanced after a drain decoded cleanly), so return them with the error instead of dropping them.
       const reason = error instanceof Error ? error.message : String(error);
@@ -278,13 +281,19 @@ export class SeriesReader {
           message: `The reader's offset ${cur.offset} is past the end (${size} bytes) of journal segment ${segmentName(cur.segment)}: the file was replaced or truncated. Run the reconcile scan and resume from the recorded end.`,
         });
       }
+      if (cur.offset > 0 && size > cur.offset) {
+        head = Buffer.alloc(Math.min(size, FRAME_PREFIX_BYTES + frameMaxBytes));
+        head = head.subarray(0, this.#readAt(fd, head, 0));
+        const first = decodeFrame(head, 0, frameMaxBytes);
+        if (first.kind === "frame" && cur.offset < first.next) {
+          // A cursor inside the header frame is not a frame boundary: start the segment over.
+          cur = { segment: cur.segment, offset: 0 };
+          head = undefined;
+        }
+      }
       buf = Buffer.alloc(size - cur.offset);
       const got = this.#readAt(fd, buf, cur.offset);
       buf = buf.subarray(0, got);
-      if (cur.offset > 0 && got > 0) {
-        head = Buffer.alloc(Math.min(cur.offset, FRAME_PREFIX_BYTES + frameMaxBytes));
-        head = head.subarray(0, this.#readAt(fd, head, 0));
-      }
       size = cur.offset + got;
     } finally {
       this.#fs.close(fd);

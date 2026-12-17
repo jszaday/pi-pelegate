@@ -64,6 +64,12 @@ export const nodeJournalFs: JournalFs = {
   unlink: (path) => unlinkSync(path),
 };
 
+/** A Node file-system error: its code is a POSIX name such as EMFILE, not an ERR_* internal code. */
+export function isFileSystemError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && /^E[A-Z0-9]+$/.test(code);
+}
+
 export function isNotFound(error: unknown): boolean {
   const code = (error as { code?: unknown } | null)?.code;
   return code === "ENOENT" || code === "ESTALE";

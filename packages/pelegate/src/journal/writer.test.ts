@@ -364,3 +364,51 @@ test("rotation happens only when the frame does not fit: a segment filled to exa
   assert.equal(w.size, limits.segmentMaxBytes);
   assert.equal(w.append(notice).segment, 2, "one frame more rotates");
 });
+
+test("a temp-name cleanup that fails after the link published the successor does not strand the writer", (t) => {
+  const dir = seriesDir(t);
+  let failTemp = false;
+  const fs = wrapFs({
+    unlink: (path) => {
+      if (failTemp && path.endsWith(".tmp"))
+        throw Object.assign(new Error("input/output error"), { code: "EIO" });
+      nodeJournalFs.unlink(path);
+    },
+  });
+  const w = open(dir, { fs });
+  failTemp = true;
+  const r = new SeriesReader({ dir, ...ID, limits: READ_LIMITS });
+  const seen: unknown[] = [];
+  for (let n = 1; n <= 14; n++) {
+    w.append({ n, p: "x".repeat(900) }); // none may throw
+    seen.push(...r.poll().frames.map((f) => f.body.n));
+  }
+  assert.deepEqual(
+    seen,
+    Array.from({ length: 14 }, (_, i) => i + 1),
+  );
+  assert.ok(w.segment >= 3);
+});
+
+test("a first open that fails after its link is retryable: the retry opens a new writer, not a segment-exists error", (t) => {
+  const dir = seriesDir(t);
+  let fail = true;
+  const fs = wrapFs({
+    openAppend: (path) => {
+      if (fail) {
+        fail = false;
+        throw Object.assign(new Error("too many open files"), { code: "EMFILE" });
+      }
+      return nodeJournalFs.openAppend(path);
+    },
+  });
+  assert.throws(
+    () => open(dir, { fs }),
+    (e) =>
+      e instanceof JournalError &&
+      e.code === "rotation-incomplete" &&
+      /too many open files/.test(e.message),
+  );
+  const w = open(dir, { fs });
+  assert.equal(w.append({ n: 1 }).segment, 1);
+});

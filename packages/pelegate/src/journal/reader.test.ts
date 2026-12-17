@@ -380,3 +380,23 @@ test("resynchronisation starts at the byte after the failed magic: a frame right
   assert.deepEqual(reasons(out), ["corrupt"]);
   assert.equal(out.gaps[0]!.skippedBytes, 1);
 });
+
+test("poll rethrows an error that is not a file-system error instead of repeating it as an io gap", (t) => {
+  const dir = seriesDir(t);
+  writer(dir);
+  const bug = wrapFs({
+    size: () => {
+      throw new TypeError("a bug, not an I/O failure");
+    },
+  });
+  assert.throws(() => reader(dir, { fs: bug }).poll(), TypeError);
+});
+
+test("a cursor inside the header frame restarts the segment instead of reporting a damaged header", (t) => {
+  const dir = seriesDir(t);
+  const w = writer(dir);
+  w.append({ n: 1 });
+  const out = reader(dir, { cursor: { segment: 1, offset: 5 } }).poll();
+  assert.deepEqual(out.gaps, []);
+  assert.deepEqual(ns(out), [1]);
+});
