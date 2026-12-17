@@ -46,6 +46,11 @@ test("stop inside a running stop (second stop starts while the first is killing)
 
 test("steer+stop in one tick: the steer is written once, never duplicated, and the agent ends exited", async (t) => {
   const l = await launchedScout(t);
+  // fastStop removes the grace between interrupt and kill, the window in which a real child's
+  // watcher sees the steer. Give the child one backstop poll before the kill, so delivery does not
+  // depend on how fast the platform reports the write: inotify answers within the drive's settle,
+  // FSEvents on macOS often only after the stop has finished (#239).
+  beforeHc(l.world.w.hc, "kill", () => l.world.flush(1));
   const [steer, stop] = await l.world.drive(
     Promise.all([
       l.world.owner.messaging.steer({ agent: "scout", message: "late direction" }),
