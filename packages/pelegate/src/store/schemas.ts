@@ -40,6 +40,14 @@ export const AgentStateSchema = Type.Object(
     coreId: Type.Optional(NonEmpty()),
     piSessionId: NonEmpty(),
     piSessionFile: Type.Optional(NonEmpty()),
+    modelSource: Type.Optional(
+      Type.Union([
+        Type.Literal("override"),
+        Type.Literal("owner"),
+        Type.Literal("definition"),
+        Type.Literal("host default"),
+      ]),
+    ),
     definition: NonEmpty(),
     cwd: NonEmpty(),
     depth: Type.Integer({ minimum: 0 }),

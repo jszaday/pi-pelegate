@@ -89,3 +89,13 @@ for (const pair of PAIRS) {
     );
   });
 }
+
+test("state.json round-trips each modelSource and the writer rejects an unknown one", () => {
+  for (const modelSource of ["override", "owner", "definition", "host default"] as const) {
+    ws.store.writeState(box(), { ...agentState(), modelSource });
+    assert.equal(ws.store.readState(box())?.modelSource, modelSource);
+  }
+  assert.throws(() =>
+    ws.store.writeState(box(), { ...agentState(), modelSource: "bogus" } as never),
+  );
+});

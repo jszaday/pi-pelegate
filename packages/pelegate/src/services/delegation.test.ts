@@ -110,6 +110,34 @@ test("the owner model is not added to a resume's plan, and an explicit model ove
   assert.ok(run.argv.includes("other/model"));
 });
 
+test("the result reports the effective model and its source: override, definition, host default", async (t) => {
+  const world = await newWorld(t, {
+    settings: settingsWith({ delegation: { allowAgentModelOverrides: true } }),
+  });
+  const override = expectOk(await delegate(world, { label: "o", model: "other/model" }));
+  assert.equal(override.modelSource, "override");
+  assert.equal(override.model, "other/model");
+  // A definition model: the plan's argv carries it, and no request model is given.
+  world.catalog.defs.set("pinned", definition("pinned", { model: "def/model" }));
+  world.catalog.planArgs = ["--model", "def/model"];
+  const pinned = expectOk(await delegate(world, { definition: "pinned", label: "d" }));
+  assert.equal(pinned.modelSource, "definition");
+  assert.equal(pinned.model, "def/model");
+  // Neither: the owner's model is injected into the argv, so it is named and labelled owner.
+  world.catalog.planArgs = [];
+  const owner = expectOk(await delegate(world, { label: "h" }));
+  assert.equal(owner.modelSource, "owner");
+  assert.equal(owner.model, "owner/model");
+  assert.equal(world.w.store.readState(world.w.store.locate(SCOPE_ID, "h"))!.modelSource, "owner");
+  // No owner model either: nothing is named at launch, so the host's default applies.
+  world.svc = new Delegation({ ...world.deps, ownerModel: () => undefined });
+  const host = expectOk(await delegate(world, { label: "x" }));
+  assert.equal(host.modelSource, "host default");
+  assert.equal(host.model, undefined);
+  // Negative control: a definition model is not reported as an override.
+  assert.notEqual(pinned.modelSource, "override");
+});
+
 test("files are snapshotted, small ones embedded, and the paths are attached to the request", async (t) => {
   const world = await newWorld(t);
   const file = join(world.w.dir, "notes.txt");
@@ -895,8 +923,11 @@ test("the diagnostic screen read happens once after launch.startDiagnosticTimeou
 // ---- Claude Code children ------------------------------------------------------------------------
 
 const CLAUDE_PATH = "/opt/claude/bin/claude";
-async function claudeWorld(t: Parameters<typeof newWorld>[0]) {
-  const world = await newWorld(t);
+async function claudeWorld(
+  t: Parameters<typeof newWorld>[0],
+  options: Parameters<typeof newWorld>[1] = {},
+) {
+  const world = await newWorld(t, options);
   world.catalog.defs.set("claudey", definition("claudey", { harness: "claude" }));
   world.commands.set("claude", CLAUDE_PATH);
   world.svc = new Delegation({
@@ -920,6 +951,44 @@ test("harness claude launches the resolved claude executable with no pi flags", 
   // Negative control: a pi definition in the same world still launches pi.
   expectOk(await delegate(world, { label: "pi" }));
   assert.equal(world.runs[1]!.argv[3], PI_PATH);
+});
+
+test("harness claude: a per-call model is passed with --model, a per-call thinking is refused before launch (#68)", async (t) => {
+  const world = await claudeWorld(t, {
+    settings: settingsWith({ delegation: { allowAgentModelOverrides: true } }),
+  });
+  world.child = "ready";
+  expectOk(await delegate(world, { definition: "claudey", label: "cl", model: "claude-haiku" }));
+  const argv = world.runs[0]!.argv;
+  assert.equal(argv[argv.indexOf("--model") + 1], "claude-haiku");
+  const err = expectFailure(
+    await delegate(world, { definition: "claudey", label: "cl2", thinking: "high" }),
+    "invalid_request",
+  );
+  assert.match(err.message, /Claude Code.*thinking level.*#68/s);
+  assert.match(err.action, /Omit `thinking`/);
+  assert.equal(world.runs.length, 1, "the refused call launched nothing");
+  // Negative control: a pi definition takes the same thinking level.
+  expectOk(await delegate(world, { label: "pi", thinking: "high" }));
+});
+
+test("a model override names cause and action when the gate is off or the pattern list excludes it", async (t) => {
+  const off = await newWorld(t);
+  const gate = expectFailure(await delegate(off, { model: "p/m" }), "not_allowed");
+  assert.match(gate.message, /delegation\.allowAgentModelOverrides is false/);
+  assert.match(gate.action, /to true in their global \(not project\) pelegate settings/);
+  const on = await newWorld(t, {
+    settings: settingsWith({
+      delegation: { allowAgentModelOverrides: true, allowedAgentModels: ["anthropic/*"] },
+    }),
+  });
+  on.catalog.allowedModels = [];
+  const listed = expectFailure(await delegate(on, { model: "p/m" }), "not_allowed");
+  assert.match(listed.message, /"p\/m".*not in delegation\.allowedAgentModels/s);
+  assert.match(
+    listed.action,
+    /Add a matching pattern to delegation\.allowedAgentModels.*omit `model`/,
+  );
 });
 
 test("harness claude: a missing claude executable names launch.claudeCommand", async (t) => {

@@ -40,11 +40,13 @@ export const delegationSection = section({
   }),
   allowAgentModelOverrides: bool({
     default: false,
-    description: "Let delegate_agent choose a model. Never project-overridable.",
+    description:
+      "Let delegate_agent choose a model and thinking level for one assignment; omitting them keeps the definition's model, then the host default. Never project-overridable.",
   }),
   allowedAgentModels: strList({
     default: [],
-    description: "Model ids delegate_agent may request. Never project-overridable.",
+    description:
+      "Models delegate_agent may request, as exact provider/model ids or patterns where `*` matches any run of characters including `/` (`anthropic/*`, `*haiku*`); case-sensitive. Empty allows any model once allowAgentModelOverrides is on. Never project-overridable.",
   }),
   contextRetirement: bool({
     default: true,

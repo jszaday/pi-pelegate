@@ -41,7 +41,7 @@ Each unresolved unit of work has one executor. After a successful delegation, st
 
 - Put the purpose and the expected output in `task`, and everything the agent needs: it does not see your conversation.
 - Pass relevant artifacts through `files` (local paths or result refs) instead of describing them. Do not attach instruction files such as `AGENTS.md` merely because they exist; the child discovers them itself.
-- `model`, `thinking` and `cwd` appear on `delegate_agent` only when the user has enabled `delegation.allowAgentModelOverrides` or `delegation.allowAgentCwdOverride`. Do not try to pass them otherwise.
+- `model`, `thinking` and `cwd` appear on `delegate_agent` only when the user has enabled `delegation.allowAgentModelOverrides` or `delegation.allowAgentCwdOverride`. Do not try to pass them otherwise. When they are present, omit them to keep the definition's model, and pass a `model` only when the task needs a different tier; it must match a pattern `list_agents` shows, or any model is allowed when it says so. A Claude Code definition takes `model` but not `thinking`.
 - Skills reach a child through its definition or pi's own skill loading, not through a tool. There is no `load_skill`.
 
 ## Control and recovery

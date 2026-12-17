@@ -15,10 +15,36 @@ export interface ModelRef {
 export const modelToken = (model: ModelRef): string => `${model.provider}/${model.id}`;
 
 /**
+ * Whether `model` matches an `allowedAgentModels` pattern. `*` matches any run of characters,
+ * `/` included (`anthropic/*`, `*haiku*`); every other character is literal and the match is
+ * case-sensitive, so an entry without `*` is an exact id.
+ */
+export function matchesModelPattern(pattern: string, model: string): boolean {
+  const parts = pattern.split("*");
+  if (parts.length === 1) return pattern === model;
+  const first = parts[0]!;
+  const last = parts[parts.length - 1]!;
+  if (model.length < first.length + last.length) return false;
+  if (!model.startsWith(first) || !model.endsWith(last)) return false;
+  let at = first.length;
+  const end = model.length - last.length;
+  for (const part of parts.slice(1, -1)) {
+    const found = model.indexOf(part, at);
+    if (found < 0 || found + part.length > end) return false;
+    at = found + part.length;
+  }
+  return true;
+}
+
+/** Whether the allowlist admits `model`: any model when it is empty, else one pattern must match. */
+const listAllows = (patterns: readonly string[], model: string): boolean =>
+  patterns.length === 0 || patterns.some((pattern) => matchesModelPattern(pattern, model));
+
+/**
  * Models an assignment may request. Empty when overrides are off. Tokens that collide
  * case-insensitively are dropped (pi compares model references case-insensitively, so a public
- * token could not pick one). With `allowedAgentModels` set, only listed tokens remain; otherwise the
- * pi-scoped models (`scoped`, empty means no scope) bound the choice.
+ * token could not pick one). With `allowedAgentModels` set, only tokens matching one of its
+ * patterns remain; otherwise the pi-scoped models (`scoped`, empty means no scope) bound the choice.
  */
 export function allowedOverrideModels(
   available: readonly ModelRef[],
@@ -26,7 +52,7 @@ export function allowedOverrideModels(
   settings: ModelOverrideSettings,
 ): ModelRef[] {
   if (!settings.allowAgentModelOverrides) return [];
-  const configured = new Set(settings.allowedAgentModels);
+  const configured = settings.allowedAgentModels;
   const tokenCounts = new Map<string, number>();
   for (const model of available) {
     const token = modelToken(model).toLowerCase();
@@ -35,8 +61,8 @@ export function allowedOverrideModels(
   return available.filter((model) => {
     const token = modelToken(model);
     if (tokenCounts.get(token.toLowerCase()) !== 1) return false;
-    return configured.size > 0
-      ? configured.has(token)
+    return configured.length > 0
+      ? listAllows(configured, token)
       : scoped.length === 0 ||
           scoped.some(({ provider, id }) => provider === model.provider && id === model.id);
   });
@@ -44,17 +70,16 @@ export function allowedOverrideModels(
 
 /**
  * Throws unless an assignment may request `model` under `settings`. This checks the settings gate
- * and the `allowedAgentModels` list; whether the model exists in the catalog is pi's concern at
+ * and the `allowedAgentModels` patterns; whether the model exists in the catalog is pi's concern at
  * child start.
  */
 export function assertModelOverrideAllowed(model: string, settings: ModelOverrideSettings): void {
   if (!settings.allowAgentModelOverrides)
     throw new Error(
-      `Model override ${JSON.stringify(model)} refused: delegation.allowAgentModelOverrides is false. Omit the model to use the definition's model, or set delegation.allowAgentModelOverrides to true in your global pelegate settings.`,
+      `Model override ${JSON.stringify(model)} refused: delegation.allowAgentModelOverrides is false. Omit the model to use the definition's model, or ask the user to set delegation.allowAgentModelOverrides to true in their global (not project) pelegate settings.`,
     );
-  const allowed = settings.allowedAgentModels;
-  if (allowed.length > 0 && !allowed.includes(model))
+  if (!listAllows(settings.allowedAgentModels, model))
     throw new Error(
-      `Model override ${JSON.stringify(model)} refused: it is not in delegation.allowedAgentModels (${allowed.join(", ")}). Pick one of those, or add it to delegation.allowedAgentModels in your global pelegate settings.`,
+      `Model override ${JSON.stringify(model)} refused: it is not in delegation.allowedAgentModels, which has the patterns ${settings.allowedAgentModels.join(", ")} (* matches any run of characters). Add a matching pattern to delegation.allowedAgentModels in the global (not project) pelegate settings, or omit the model to use the default.`,
     );
 }

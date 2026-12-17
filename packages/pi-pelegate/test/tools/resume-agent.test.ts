@@ -41,6 +41,24 @@ test("resume_agent: success passes the request to the service and reports the ag
   });
 });
 
+test("resume_agent: the result states the model and its source, like delegate_agent", async () => {
+  const h = makeToolContext();
+  const t = registerOne(resumeAgent, { ctx: h.ctx });
+  h.stubs.delegation.setResult("resume", {
+    ok: true,
+    value: delegateResult({ model: "p/m", modelSource: "override" }),
+  });
+  const named = await t.run({ session: "result:scout#1", task: "More." });
+  assert.match(named.text, /^model: p\/m \(override\)$/m);
+  assert.equal(named.details["model"], "p/m");
+  assert.equal(named.details["modelSource"], "override");
+  h.stubs.delegation.setResult("resume", { ok: true, value: delegateResult() });
+  assert.match(
+    (await t.run({ session: "result:scout#1", task: "More." })).text,
+    /^model: host default$/m,
+  );
+});
+
 test("resume_agent: a ServiceError is formatted with cause, action and code", async () => {
   const h = makeToolContext();
   h.stubs.delegation.fail(

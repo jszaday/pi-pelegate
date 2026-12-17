@@ -93,6 +93,30 @@ test("delegate_agent: success passes the request to the service and reports the 
   });
 });
 
+test("delegate_agent: the result states the effective model and its source, or says host default", async () => {
+  const h = makeToolContext();
+  const t = registerOne(delegateAgent, { ctx: h.ctx });
+  h.stubs.delegation.setResult("delegate", {
+    ok: true,
+    value: delegateResult({ model: "p/m", modelSource: "override" }),
+  });
+  const named = await t.run({ definition: "d", task: "t" });
+  assert.match(named.text, /^model: p\/m \(override\)$/m);
+  assert.equal(named.details["modelSource"], "override");
+  h.stubs.delegation.setResult("delegate", {
+    ok: true,
+    value: delegateResult({ model: "o/m", modelSource: "owner" }),
+  });
+  assert.match((await t.run({ definition: "d", task: "t" })).text, /^model: o\/m \(owner\)$/m);
+  h.stubs.delegation.setResult("delegate", {
+    ok: true,
+    value: delegateResult({ modelSource: "host default" }),
+  });
+  const unknown = await t.run({ definition: "d", task: "t" });
+  assert.match(unknown.text, /^model: host default$/m);
+  assert.doesNotMatch(unknown.text, /\(/);
+});
+
 test("delegate_agent: gated fields reach the service when their gates are on", async () => {
   const settings = settingsWith((s) => {
     s.delegation.allowAgentModelOverrides = true;
@@ -117,6 +141,7 @@ test("delegate_agent: model, thinking and cwd are refused at runtime when their 
   assert.equal(model.isError, true);
   assert.match(model.text, /`model` is not allowed/);
   assert.match(model.text, /delegation\.allowAgentModelOverrides/);
+  assert.match(model.text, /to true in their global \(not project\) pelegate settings/);
   assert.match(model.text, /\(code: not_allowed\)/);
   const thinking = await t.run({ definition: "d", task: "t", thinking: "high" });
   assert.match(thinking.text, /`thinking` is not allowed/);

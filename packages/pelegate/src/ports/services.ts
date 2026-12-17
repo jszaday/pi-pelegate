@@ -12,9 +12,17 @@
 
 import type { DefinitionSummary } from "./definitions.ts";
 import type { HcInterruptResult, HcStatusState, TerminalId } from "./hc.ts";
-import type { AgentLifecycle, Attachment, BackgroundTaskSummary, UsageTotals } from "./records.ts";
+import type {
+  AgentLifecycle,
+  Attachment,
+  BackgroundTaskSummary,
+  ModelSource,
+  UsageTotals,
+} from "./records.ts";
 import type { EvidencePage, EvidencePageRequest, TranscriptEntry } from "./store.ts";
 import type { Unsubscribe } from "./runtime.ts";
+
+export type { ModelSource };
 
 export type ServiceErrorCode =
   /** Parameters failed a check the schema cannot express. */
@@ -104,6 +112,10 @@ export interface DelegateResult {
   sessionId: string;
   /** For the user: `hc attach <terminal>`. */
   attachCommand: string;
+  /** The model the agent was launched with when known (absent for a host default the argv does not name). */
+  model?: string;
+  /** Where the model came from. Thinking levels are not covered. */
+  modelSource: ModelSource;
   /** Non-fatal notes, such as a skipped attachment. */
   warnings: string[];
 }

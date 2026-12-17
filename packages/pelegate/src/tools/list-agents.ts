@@ -105,7 +105,11 @@ function formatListing(r: AgentListing): ToolResult {
   }
   if (r.models !== undefined)
     lines.push(
-      `Models you may pass as \`model\`: ${r.models.length > 0 ? r.models.join(", ") : "none"}.`,
+      `Models you may pass as \`model\`: ${r.models.length > 0 ? `patterns ${r.models.join(", ")} (\`*\` matches any run of characters)` : "any model"}.`,
+    );
+  else
+    lines.push(
+      "Model overrides are off: `model` and `thinking` cannot be passed. The user turns them on by setting delegation.allowAgentModelOverrides to true in their global (not project) pelegate settings.",
     );
   for (const w of r.warnings) lines.push(`Warning: ${w}`);
   return {

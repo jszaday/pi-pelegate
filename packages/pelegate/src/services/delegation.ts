@@ -50,6 +50,7 @@ import type { Env, SignalProcess } from "../ports/runtime.ts";
 import type {
   DelegateRequest,
   DelegateResult,
+  ModelSource,
   DelegationService,
   Liveness,
   Outcome,
@@ -145,6 +146,18 @@ interface LaunchTarget {
   task: PreparedMessage;
   model?: string;
   thinking?: string;
+  /**
+   * Resume: the model and thinking level the agent last reported. They relaunch it as it ran,
+   * without the override gate, because a resume is not a new choice.
+   */
+  keepModel?: string;
+  keepThinking?: string;
+  /** Resume: the model the agent last reported, used only to name what pi restores from the session. */
+  reportedModel?: string;
+  /** Resume: where the run record says the model came from (absent in older records). */
+  storedSource?: ModelSource;
+  /** Warnings the launch adds to its result (resume: stored values that were ignored). */
+  notes?: string[];
   /** The child's depth. */
   depth: number;
   coreId: string;
@@ -163,6 +176,10 @@ interface Reserved {
   requestId: string;
   sessionId: string;
   plan: LaunchPlan;
+  /** The owner's model, injected as `--model` into a fresh launch whose plan names none. */
+  ownerModel?: string;
+  /** Where the model came from; persisted in the run record. */
+  modelSource: ModelSource;
   /** The model the launch argv fixes (owner model, definition args, `launch.extraArgs`; last wins). */
   launchedModel?: string;
   /** The startup echo disagreed with the request; the failure's action is completed after rollback. */
@@ -499,7 +516,7 @@ export class Delegation implements DelegationService {
       return fail(
         "not_allowed",
         `Model override ${JSON.stringify(request.model)} was refused: delegation.allowAgentModelOverrides is false.`,
-        "Omit `model` to use the definition's model, or ask the user to enable delegation.allowAgentModelOverrides in their global pelegate settings.",
+        "Omit `model` to use the definition's model, or ask the user to set delegation.allowAgentModelOverrides to true in their global (not project) pelegate settings.",
         { model: request.model },
       );
     if (
@@ -535,6 +552,13 @@ export class Delegation implements DelegationService {
     if (badCwd) return badCwd;
     const definition = await this.#definition(request.definition, cwd, depth.value, signal);
     if (!definition.ok) return definition;
+    if (request.thinking !== undefined && definition.value.frontmatter.harness === "claude")
+      return fail(
+        "invalid_request",
+        `Thinking level ${JSON.stringify(request.thinking)} was refused: agent ${definition.value.name} runs on Claude Code, which does not take a thinking level from pelegate yet (issue #68).`,
+        "Omit `thinking`; a `model` is still passed through.",
+        { thinking: request.thinking, definition: definition.value.name },
+      );
     const files = await prepareAttachments(
       this.#d,
       REQUEST_ATTACHMENTS,
@@ -643,6 +667,7 @@ export class Delegation implements DelegationService {
         coreId: hello.core.id,
         session: info,
         entry,
+        ...resumeChoice(entry.state),
       },
       signal,
     );
@@ -724,11 +749,28 @@ export class Delegation implements DelegationService {
       );
     let plan: LaunchPlan;
     try {
-      plan = await catalog.plan(target.definition, {
-        cwd: target.cwd,
-        ...(target.model === undefined ? {} : { model: target.model }),
-        ...(target.thinking === undefined ? {} : { thinking: target.thinking }),
-      });
+      const planWith = (thinking: string | undefined) =>
+        catalog.plan(target.definition, {
+          cwd: target.cwd,
+          ...(target.model === undefined ? {} : { model: target.model }),
+          ...(thinking === undefined ? {} : { thinking }),
+        });
+      try {
+        plan = await planWith(target.thinking ?? target.keepThinking);
+      } catch (error) {
+        // A stored thinking value pi no longer accepts must not block the resume: the catalog's
+        // own level check rejects it, so retry without it and say so.
+        if (
+          target.thinking !== undefined ||
+          target.keepThinking === undefined ||
+          !errorText(error).startsWith(THINKING_REFUSAL_PREFIX)
+        )
+          throw error;
+        (target.notes ??= []).push(
+          `The stored thinking level ${JSON.stringify(target.keepThinking)} is not valid, so it was ignored and the agent resumes with its default thinking level.`,
+        );
+        plan = await planWith(undefined);
+      }
     } catch (error) {
       if (isAbortError(error) || signal.aborted) throw error;
       const message = errorText(error);
@@ -736,7 +778,7 @@ export class Delegation implements DelegationService {
         ? fail(
             "not_allowed",
             message,
-            "Pick a model from delegation.allowedAgentModels, or omit `model`.",
+            "Add a matching pattern to delegation.allowedAgentModels in the global (not project) pelegate settings, or omit `model` to use the default.",
             { model: target.model },
           )
         : fail(
@@ -746,6 +788,11 @@ export class Delegation implements DelegationService {
             { definition: target.definition.name },
           );
     }
+    // The plan gates only a requested model, so a stored override is appended here: the last
+    // --model wins in pi and outranks the definition's own. Other stored models are not pinned:
+    // pi restores a session's model when it reopens the file, so a definition edit takes effect.
+    if (target.keepModel !== undefined)
+      plan = { ...plan, args: [...plan.args, "--model", target.keepModel] };
     let reservation: Outcome<Reserved>;
     try {
       signal.throwIfAborted();
@@ -879,6 +926,7 @@ export class Delegation implements DelegationService {
     const runId = ids.uuid();
     const requestId = ids.uuid();
     const sessionId = target.mode === "fresh" ? ids.uuid() : target.session!.sessionId;
+    const ownerModel = target.mode === "fresh" ? this.#d.ownerModel?.() : undefined;
     const reserved: Reserved = {
       target,
       mailbox,
@@ -888,6 +936,8 @@ export class Delegation implements DelegationService {
       requestId,
       sessionId,
       plan,
+      ...(ownerModel === undefined ? {} : { ownerModel }),
+      modelSource: sourceOf(target, plan, ownerModel),
     };
     this.#inFlight.add(runId);
     try {
@@ -951,6 +1001,7 @@ export class Delegation implements DelegationService {
         cwd: target.cwd,
         depth: target.depth,
         lifecycle: "starting",
+        modelSource: reserved.modelSource,
         activeRequestId: requestId,
         lastActivityAt: now,
         updatedAt: now,
@@ -1061,6 +1112,13 @@ export class Delegation implements DelegationService {
 
   // ---- run, wait, roll back -------------------------------------------------------------------
 
+  /** The model of a launch (named when known) and where it came from. */
+  #modelFacts(r: Reserved): { model?: string; modelSource: ModelSource } {
+    const { target } = r;
+    const model = r.launchedModel ?? target.model ?? target.reportedModel;
+    return { ...(model === undefined ? {} : { model }), modelSource: r.modelSource };
+  }
+
   async #runAndWait(
     r: Reserved,
     piPath: string,
@@ -1075,7 +1133,7 @@ export class Delegation implements DelegationService {
     let warnings: string[] = [];
     let uncertain = false;
     try {
-      const ownerModel = target.mode === "fresh" ? this.#d.ownerModel?.() : undefined;
+      const { ownerModel } = r;
       const built = buildLaunch({
         settings,
         piPath,
@@ -1108,7 +1166,7 @@ export class Delegation implements DelegationService {
       });
       const launched = launchModel(built.params.argv);
       if (launched !== undefined) r.launchedModel = launched;
-      warnings = [...target.task.warnings, ...built.warnings];
+      warnings = [...target.task.warnings, ...(target.notes ?? []), ...built.warnings];
       // The child claims the mailbox as its first act (child-runtime), so the owner's startup
       // claim must be gone before the terminal exists. The state and request are already written,
       // so another owner process sees the label as taken; #inFlight covers this process.
@@ -1144,6 +1202,7 @@ export class Delegation implements DelegationService {
         cwd: target.cwd,
         sessionId: r.sessionId,
         attachCommand: `hc attach ${address}`,
+        ...this.#modelFacts(r),
         warnings,
       });
     }
@@ -1546,4 +1605,48 @@ export class Delegation implements DelegationService {
       );
     return undefined;
   }
+}
+
+/** Start of the catalog's message for an unknown thinking level; definitions/catalog-thinking.test.ts pins it. */
+const THINKING_REFUSAL_PREFIX = "Thinking level";
+
+/**
+ * Where a launch's model comes from, by what decides the final argv: a per-call model, then a
+ * model in the plan (the definition's), then the owner's injected model, else the host's default.
+ * A resume keeps the source its run record stored; a record without one is labelled by the
+ * definition alone and never claims an override.
+ */
+function sourceOf(
+  target: LaunchTarget,
+  plan: LaunchPlan,
+  ownerModel: string | undefined,
+): ModelSource {
+  if (target.model !== undefined) return "override";
+  if (target.mode === "resume") {
+    if (target.keepModel !== undefined) return "override";
+    if (target.storedSource !== undefined) return target.storedSource;
+  }
+  if (plan.args.includes("--model")) return "definition";
+  return ownerModel !== undefined ? "owner" : "host default";
+}
+
+/**
+ * What a resume carries over from the run record. Only a model chosen as an override is pinned
+ * (with the thinking level that came with it): pi restores the session's own model when it
+ * reopens the file, so any other model follows the definition as edited since. A blank pinned
+ * model is skipped with a warning.
+ */
+function resumeChoice(state: AgentState): Partial<LaunchTarget> {
+  const out: Partial<LaunchTarget> = {};
+  const reported = state.model?.trim();
+  if (reported) out.reportedModel = reported;
+  if (state.modelSource !== undefined) out.storedSource = state.modelSource;
+  if (state.modelSource !== "override") return out;
+  if (reported) out.keepModel = reported;
+  else if (state.model !== undefined)
+    out.notes = [
+      `The stored model ${JSON.stringify(state.model)} is blank, so it was ignored and the agent resumes with its default model.`,
+    ];
+  if (state.thinking !== undefined) out.keepThinking = state.thinking;
+  return out;
 }

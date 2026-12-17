@@ -85,6 +85,7 @@ export const delegateResult = (patch: Partial<DelegateResult> = {}): DelegateRes
   cwd: "/work/project",
   sessionId: "33333333-3333-4333-8333-333333333333",
   attachCommand: "hc attach t-1",
+  modelSource: "host default",
   warnings: [],
   ...patch,
 });

@@ -210,6 +210,12 @@ export interface UsageTotals {
 }
 
 /**
+ * Where a launched agent's model came from: the call (`override`, kept across resume), the
+ * definition, the owner's own model inherited at launch, or the host's default when none was named.
+ */
+export type ModelSource = "override" | "owner" | "definition" | "host default";
+
+/**
  * Agent state (`state.json`), ported from herdsman's ManagedAgentState.
  *
  * Decision, single writer per phase: the owner writes the initial state (`starting`) before
@@ -229,6 +235,8 @@ export interface AgentState {
   coreId?: string;
   piSessionId: string;
   piSessionFile?: string;
+  /** Where the launch's model came from, written by the owner at launch; resume reports it. */
+  modelSource?: ModelSource;
   definition: string;
   cwd: string;
   depth: number;
