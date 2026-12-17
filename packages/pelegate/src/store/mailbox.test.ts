@@ -1883,6 +1883,47 @@ test("watchAll sees a state written into a mailbox claimed by another process, l
   }
 });
 
+test("watchAll polls at the base interval once it has found a new mailbox, however far the poll had backed off", () => {
+  const settings = settingsWith({
+    mailbox: { watchFallbackPollMs: 50, watchFallbackPollMaxMs: 60000 },
+  });
+  // fs events are dropped (a zero-delay debounce never runs), as when a watch that has just started
+  // misses a change (FSEvents on macOS): only the poll, on the fake clock, can report anything.
+  const clock: Clock = {
+    now: () => ws.clock.now(),
+    setTimeout: (fn, delayMs) =>
+      delayMs > 0 ? ws.clock.setTimeout(fn, delayMs) : { cancel: () => {} },
+    setInterval: (fn, intervalMs) => ws.clock.setInterval(fn, intervalMs),
+    sleep: (delayMs, signal) => ws.clock.sleep(delayMs, signal),
+  };
+  const store = new FileMailboxStore({
+    mailboxRoot: ws.mailboxRoot,
+    peersRoot: ws.peersRoot,
+    locksDir: ws.locksDir,
+    kinds: KINDS,
+    settings: () => settings,
+    clock,
+  });
+  mkdirSync(ws.mailboxRoot, { recursive: true });
+  let seen = 0;
+  const stop = store.watchAll(() => seen++, { scopeId: "scope-a" });
+  try {
+    // Ticks at 50, 150, 350 and 750 ms leave the next one at about 1550 ms.
+    ws.clock.advance(900);
+    assert.equal(seen, 0, "nothing changed yet");
+    const mailbox = store.locate("scope-a", "late");
+    store.claim(mailbox)();
+    ws.clock.advance(650);
+    assert.equal(seen, 1, "the backed-off poll found the mailbox");
+    // Its watch was added by that poll: a write it misses is found one base interval later.
+    store.writeState(mailbox, agentState({ scopeId: "scope-a", label: "late" }));
+    ws.clock.advance(settings.mailbox.watchFallbackPollMs);
+    assert.equal(seen, 2, "the state write, one base interval after the mailbox was found");
+  } finally {
+    stop();
+  }
+});
+
 test("files written atomically leave no temp files behind", async () => {
   ws.store.writeState(box(), agentState());
   await ws.store.append(box(), "request", request(1));
