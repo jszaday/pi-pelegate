@@ -1,0 +1,222 @@
+// The change-journal wire format (docs/design-mailbox-journal.md section 5.1): pure functions over
+// byte buffers, no file system. A segment is a header frame followed by notice frames. A frame is
+// two magic bytes, a four-byte little-endian body length, a four-byte CRC-32 of the body and the
+// body, which is compact UTF-8 JSON. Every constant here is part of the format and is annotated
+// as a protocol constant; everything tunable is in the `journal` settings section.
+import { crc32 } from "node:zlib";
+import { JournalError } from "./errors.ts";
+
+const MAGIC_0 = 0xd3; // pelegate-protocol: first magic byte of a frame
+const MAGIC_1 = 0x4a; // pelegate-protocol: second magic byte of a frame
+const LENGTH_OFFSET = 2; // pelegate-protocol: the length field follows the two magic bytes
+const CRC_OFFSET = 6; // pelegate-protocol: the CRC field follows the four-byte length
+/** Bytes before a frame's body: magic (2), length (4), CRC-32 (4). */
+export const FRAME_PREFIX_BYTES = 10; // pelegate-protocol: size of the frame prefix
+/** Format version. A reader of major M refuses a segment of another major; minors add fields. */
+export const FORMAT_MAJOR = 1; // pelegate-protocol: incompatible format changes bump this
+export const FORMAT_MINOR = 0; // pelegate-protocol: compatible additions bump this
+/** Longest host, series or epoch identifier: they are directory names, so the file name limit. */
+export const IDENTIFIER_MAX_CHARS = 255; // pelegate-protocol: NAME_MAX of common file systems
+const SEGMENT_DIGITS = 12; // pelegate-protocol: zero-padded width of a segment number in its file name
+const SEGMENT_SUFFIX = ".seg"; // pelegate-protocol: segment file name suffix
+const SEGMENT_NAME = new RegExp(`^(\\d{${SEGMENT_DIGITS}})${SEGMENT_SUFFIX.replace(".", "\\.")}$`);
+
+export type BadFrameReason = "magic" | "length" | "crc";
+
+export type FrameDecode =
+  /** A complete, checksummed frame; `next` is the offset just past it. */
+  | { kind: "frame"; body: Uint8Array; next: number }
+  /** Valid so far but cut short: a write in progress or a partial copy. */
+  | { kind: "incomplete" }
+  | { kind: "bad"; reason: BadFrameReason };
+
+/**
+ * Encodes one frame. A body over `frameMaxBytes` is an error here, so the writer never produces a
+ * frame its readers would reject as oversized.
+ */
+export function encodeFrame(body: Uint8Array, frameMaxBytes: number): Uint8Array {
+  if (body.length === 0) {
+    throw new JournalError(
+      "empty-frame",
+      "A journal frame needs a non-empty body (a JSON object). Pass the notice object to append.",
+    );
+  }
+  if (body.length > frameMaxBytes) {
+    throw new JournalError(
+      "frame-too-large",
+      `A journal frame body of ${body.length} bytes is over journal.frameMaxBytes (${frameMaxBytes}), the largest body a reader accepts. Shorten the notice or raise journal.frameMaxBytes in the global pelegate settings.`,
+    );
+  }
+  const out = Buffer.alloc(FRAME_PREFIX_BYTES + body.length);
+  out[0] = MAGIC_0;
+  out[1] = MAGIC_1;
+  out.writeUInt32LE(body.length, LENGTH_OFFSET);
+  out.writeUInt32LE(crc32(body), CRC_OFFSET);
+  out.set(body, FRAME_PREFIX_BYTES);
+  return out;
+}
+
+/**
+ * Decodes the frame at `offset`. A claimed length over `frameMaxBytes` (or zero) is a bad frame,
+ * never a request to read that much: a corrupt length costs at most one frame of bytes before its
+ * checksum rejects it.
+ */
+export function decodeFrame(buf: Uint8Array, offset: number, frameMaxBytes: number): FrameDecode {
+  const have = buf.length - offset;
+  if (have <= 0) return { kind: "incomplete" };
+  if (buf[offset] !== MAGIC_0) return { kind: "bad", reason: "magic" };
+  if (have > 1 && buf[offset + 1] !== MAGIC_1) return { kind: "bad", reason: "magic" };
+  if (have < FRAME_PREFIX_BYTES) return { kind: "incomplete" };
+  const view = Buffer.from(buf.buffer, buf.byteOffset, buf.length);
+  const length = view.readUInt32LE(offset + LENGTH_OFFSET);
+  if (length === 0 || length > frameMaxBytes) return { kind: "bad", reason: "length" };
+  if (have < FRAME_PREFIX_BYTES + length) return { kind: "incomplete" };
+  const start = offset + FRAME_PREFIX_BYTES;
+  const body = buf.subarray(start, start + length);
+  if (crc32(body) !== view.readUInt32LE(offset + CRC_OFFSET)) return { kind: "bad", reason: "crc" };
+  return { kind: "frame", body, next: start + length };
+}
+
+/**
+ * Resynchronisation: the offset of the first frame at or after `from` whose magic, length and
+ * checksum all validate, or undefined. A caller that failed a frame at `p` scans from `p + 1`
+ * (the byte after the failed frame's magic), never from its claimed length.
+ */
+export function findNextFrame(
+  buf: Uint8Array,
+  from: number,
+  frameMaxBytes: number,
+): number | undefined {
+  let at = from;
+  while (at < buf.length) {
+    const hit = buf.indexOf(MAGIC_0, at);
+    if (hit < 0) return undefined;
+    if (decodeFrame(buf, hit, frameMaxBytes).kind === "frame") return hit;
+    at = hit + 1;
+  }
+  return undefined;
+}
+
+export interface SegmentHeader {
+  major: number;
+  minor: number;
+  epoch: string;
+  host: string;
+  series: string;
+  /** 1 for the first segment of a series. */
+  segment: number;
+  /** File name of the previous segment, or null for the first. */
+  previous: string | null;
+}
+
+export function isIdentifier(v: unknown): v is string {
+  return (
+    typeof v === "string" &&
+    v.length > 0 &&
+    v.length <= IDENTIFIER_MAX_CHARS &&
+    v !== "." &&
+    v !== ".." &&
+    !/[/\\\0]/.test(v)
+  );
+}
+
+export function segmentName(n: number): string {
+  return `${String(n).padStart(SEGMENT_DIGITS, "0")}${SEGMENT_SUFFIX}`;
+}
+
+/** The number in a segment file name, or undefined for anything else (temporary files included). */
+export function parseSegmentName(name: string): number | undefined {
+  const m = SEGMENT_NAME.exec(name);
+  if (!m) return undefined;
+  const n = Number(m[1]);
+  return n >= 1 ? n : undefined;
+}
+
+export function makeHeader(
+  id: { epoch: string; host: string; series: string },
+  segment: number,
+): SegmentHeader {
+  for (const [field, value] of Object.entries(id)) {
+    if (!isIdentifier(value)) {
+      throw new JournalError(
+        "bad-identity",
+        `The journal ${field} ${JSON.stringify(value)} is not a usable directory name (1 to ${IDENTIFIER_MAX_CHARS} characters, no path separator or NUL). Use the host, series and epoch identifiers the journal layer generates.`,
+      );
+    }
+  }
+  return {
+    major: FORMAT_MAJOR,
+    minor: FORMAT_MINOR,
+    ...id,
+    segment,
+    previous: segment > 1 ? segmentName(segment - 1) : null,
+  };
+}
+
+export function encodeHeaderBody(h: SegmentHeader): Uint8Array {
+  return Buffer.from(JSON.stringify(h), "utf8");
+}
+
+export type HeaderParse =
+  | { ok: true; header: SegmentHeader }
+  | { ok: false; reason: "version" | "malformed"; message: string };
+
+/** Validates a header frame body. Unknown fields are ignored: that is how a minor version adds information. */
+export function parseHeader(body: Uint8Array): HeaderParse {
+  const v = parseJsonObject(body);
+  const bad = (message: string): HeaderParse => ({ ok: false, reason: "malformed", message });
+  if (!v) return bad("the header frame is not a JSON object");
+  const { major, minor, epoch, host, series, segment, previous } = v;
+  if (!Number.isInteger(major) || !Number.isInteger(minor)) {
+    return bad("the header has no integer major and minor");
+  }
+  if ((major as number) !== FORMAT_MAJOR) {
+    return {
+      ok: false,
+      reason: "version",
+      message: `the segment is format major ${String(major)} and this build reads major ${FORMAT_MAJOR}; upgrade pelegate to read it`,
+    };
+  }
+  if ((minor as number) < 0) return bad("the header minor is negative");
+  if (!isIdentifier(epoch) || !isIdentifier(host) || !isIdentifier(series)) {
+    return bad("the header epoch, host or series is not a usable identifier");
+  }
+  if (!Number.isInteger(segment) || (segment as number) < 1) {
+    return bad("the header segment number is not a positive integer");
+  }
+  if (
+    previous !== null &&
+    (typeof previous !== "string" || parseSegmentName(previous) === undefined)
+  ) {
+    return bad("the header's previous segment is neither null nor a segment file name");
+  }
+  return {
+    ok: true,
+    header: {
+      major: major as number,
+      minor: minor as number,
+      epoch,
+      host,
+      series,
+      segment: segment as number,
+      previous,
+    },
+  };
+}
+
+/** Compact UTF-8 JSON of an object, ready for `encodeFrame`. */
+export function encodeJsonBody(value: Record<string, unknown>): Uint8Array {
+  return Buffer.from(JSON.stringify(value), "utf8");
+}
+
+/** The body as a JSON object, or undefined when it is not valid UTF-8 JSON of an object. */
+export function parseJsonObject(body: Uint8Array): Record<string, unknown> | undefined {
+  try {
+    const v: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
+    return typeof v === "object" && v !== null && !Array.isArray(v)
+      ? (v as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}

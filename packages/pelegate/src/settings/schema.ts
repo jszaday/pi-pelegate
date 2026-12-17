@@ -5,6 +5,7 @@ import { evidenceSection } from "./sections/evidence.ts";
 import { hcSection } from "./sections/hc.ts";
 import { healthSection } from "./sections/health.ts";
 import { inspectSection } from "./sections/inspect.ts";
+import { journalSection } from "./sections/journal.ts";
 import { launchSection } from "./sections/launch.ts";
 import { lockSection } from "./sections/lock.ts";
 import { mailboxSection } from "./sections/mailbox.ts";
@@ -26,6 +27,7 @@ export const SettingsSchema = Type.Object(
     approval: approvalSection,
     health: healthSection,
     mailbox: mailboxSection,
+    journal: journalSection,
     evidence: evidenceSection,
     inspect: inspectSection,
     transcript: transcriptSection,
@@ -103,6 +105,14 @@ export interface Constraint {
    * code that uses `lesser` clamps to what `greater` allows.
    */
   lesserOnly?: true;
+  /** The lesser value counts this many times: `lesser * factor + reserve <= greater`. Default 1. */
+  factor?: number;
+  /**
+   * Resolve a broken pair by moving one side to the nearest value that satisfies it (raise the
+   * greater or lower the lesser) instead of dropping values to a lower layer. The moved key's bounds
+   * must admit the result at the other key's own bounds, which a test checks.
+   */
+  adjust?: "lesser" | "greater";
 }
 
 /**
@@ -111,6 +121,14 @@ export interface Constraint {
  * argument bytes; the cross-check below keeps that under the mailbox limits (design-tool-approval.md).
  */
 export const APPROVAL_RECORD_RESERVE_BYTES = 2048;
+
+/**
+ * Bytes of frame prefix (magic, length, CRC-32) a journal segment spends on each of its two
+ * smallest frames: `journal.segmentMaxBytes` must hold a header and one full notice, so twice
+ * `journal.frameMaxBytes` plus this reserve. The journal layer's `FRAME_PREFIX_BYTES` times two
+ * must equal it; a journal test pins that, since `settings/` cannot import the journal layer.
+ */
+export const JOURNAL_FRAME_PREFIX_RESERVE_BYTES = 20;
 
 export const CONSTRAINTS: readonly Constraint[] = [
   { lesser: "mailbox.payloadLimitBytes", greater: "mailbox.protocolLimitBytes" },
@@ -127,5 +145,32 @@ export const CONSTRAINTS: readonly Constraint[] = [
     greater: "mailbox.payloadLimitBytes",
     reserve: APPROVAL_RECORD_RESERVE_BYTES,
     lesserOnly: true,
+  },
+  // Journal rules (docs/design-mailbox-journal.md section 10): each moves the dependent side.
+  {
+    lesser: "journal.reconcileMs",
+    greater: "journal.segmentRetentionMs",
+    factor: 2,
+    adjust: "greater",
+  },
+  {
+    lesser: "journal.frameMaxBytes",
+    greater: "journal.segmentMaxBytes",
+    factor: 2,
+    reserve: JOURNAL_FRAME_PREFIX_RESERVE_BYTES,
+    adjust: "lesser",
+  },
+  { lesser: "journal.noticeGraceMs", greater: "journal.reconcileMs", factor: 2, adjust: "lesser" },
+  {
+    lesser: "mailbox.gcIntervalMs",
+    greater: "journal.quietWindowMs",
+    factor: 2,
+    adjust: "greater",
+  },
+  {
+    lesser: "journal.registryRefreshMs",
+    greater: "journal.registryStaleMs",
+    factor: 2,
+    adjust: "greater",
   },
 ];
