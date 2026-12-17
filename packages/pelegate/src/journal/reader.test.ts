@@ -306,3 +306,77 @@ test("non-segment files in the directory (temporary names) are ignored", (t) => 
   writeFileSync(join(dir, "notes.txt"), "garbage");
   assert.deepEqual(ns(reader(dir).poll()), [1]);
 });
+
+test("a file error mid-pass returns the frames already read with an io gap, and the next pass retries without loss", (t) => {
+  const dir = seriesDir(t);
+  const w = writer(dir);
+  const big = (n: number) => ({ n, p: "x".repeat(900) });
+  let n = 1;
+  while (w.segment === 1) w.append(big(n++)); // fills segment 1 and rotates
+  w.append(big(n++));
+  const total = n - 1;
+  let opens = 0;
+  let failAt = 2; // the second open of segment 1 (the re-drain after N + 1 appeared)
+  const fs = wrapFs({
+    openRead: (path) => {
+      if (path.endsWith(segmentName(1)) && ++opens === failAt) {
+        throw Object.assign(new Error("too many open files"), { code: "EMFILE" });
+      }
+      return nodeJournalFs.openRead(path);
+    },
+  });
+  const r = reader(dir, { fs });
+  const first = r.poll();
+  assert.deepEqual(reasons(first), ["io"]);
+  assert.match(first.gaps[0]!.message, /too many open files/);
+  assert.equal(first.discarded, false);
+  assert.ok(first.frames.length > 0, "the frames of the first drain are returned, not dropped");
+  failAt = 0;
+  const rest = r.poll();
+  const all = [...first.frames, ...rest.frames].map((f) => f.body.n);
+  assert.deepEqual(
+    all,
+    Array.from({ length: total }, (_, i) => i + 1),
+    "every notice exactly once",
+  );
+  assert.deepEqual(rest.gaps, []);
+});
+
+test("a segment entered mid-way is still checked against the epoch: a file replaced in place by another epoch's is a gap", (t) => {
+  const dir = seriesDir(t);
+  handSegment(dir, 1, [{ n: 1 }]);
+  const r = reader(dir);
+  assert.deepEqual(ns(r.poll()), [1]);
+  // replaced in place with a longer foreign-epoch file: the offset is still inside it
+  handSegment(dir, 1, [{ n: 7 }, { n: 8 }, { n: 9 }], { epoch: "e2" });
+  const out = r.poll();
+  assert.deepEqual(reasons(out), ["epoch"]);
+  assert.deepEqual(out.frames, [], "nothing from the other epoch is delivered");
+  assert.equal(out.discarded, true);
+  // a resumed cursor mid-segment is checked too
+  const headerEnd = (d: string) => reader(d).recordedEnd()!.offset;
+  const dir2 = seriesDir(t);
+  handSegment(dir2, 1, [], { epoch: "e2" });
+  const at = headerEnd(dir2);
+  handSegment(dir2, 1, [{ n: 1 }, { n: 2 }], { epoch: "e2" });
+  const resumed = reader(dir2, { cursor: { segment: 1, offset: at } }).poll();
+  assert.deepEqual(reasons(resumed), ["epoch"]);
+  assert.deepEqual(resumed.frames, []);
+  // negative control: the same resume in the right epoch reads on
+  const ok = seriesDir(t);
+  handSegment(ok, 1, [{ n: 1 }, { n: 2 }]);
+  assert.deepEqual(ns(reader(ok, { cursor: { segment: 1, offset: at } }).poll()), [1, 2]);
+});
+
+test("resynchronisation starts at the byte after the failed magic: a frame right behind one stray byte is found", (t) => {
+  const dir = seriesDir(t);
+  writer(dir);
+  const path = join(dir, segmentName(1));
+  appendFileSync(path, Buffer.from([0x00]));
+  appendFileSync(path, frameOf(1));
+  appendFileSync(path, frameOf(2));
+  const out = reader(dir).poll();
+  assert.deepEqual(ns(out), [1, 2]);
+  assert.deepEqual(reasons(out), ["corrupt"]);
+  assert.equal(out.gaps[0]!.skippedBytes, 1);
+});

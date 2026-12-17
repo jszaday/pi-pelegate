@@ -4,7 +4,7 @@ import { JournalError } from "./errors.ts";
 import {
   FORMAT_MAJOR,
   FRAME_PREFIX_BYTES,
-  IDENTIFIER_MAX_CHARS,
+  IDENTIFIER_MAX_BYTES,
   decodeFrame,
   encodeFrame,
   encodeHeaderBody,
@@ -99,8 +99,14 @@ test("the frame cap: a body of exactly frameMaxBytes round trips and one byte mo
   );
 });
 
+test("a header of identifiers that would escape in JSON cannot exist, so the largest one stays under the smallest cap", () => {
+  for (const hostile of ['a"b', "a\\b", "a\nb", "é".repeat(100)]) {
+    assert.throws(() => makeHeader({ epoch: "e", host: hostile, series: "s" }, 1), JournalError);
+  }
+});
+
 test("the largest header (maximal identifiers) fits the smallest frameMaxBytes the settings allow", () => {
-  const long = "h".repeat(IDENTIFIER_MAX_CHARS);
+  const long = "h".repeat(IDENTIFIER_MAX_BYTES);
   const header = makeHeader({ epoch: long, host: long, series: long }, 999999999999);
   const smallest = 1024; // journal.frameMaxBytes minimum, pinned against the settings in journal-settings.test.ts
   const size = encodeHeaderBody(header).length;
@@ -183,15 +189,18 @@ test("headers: round trip, unknown fields ignored, a newer minor accepted, anoth
 });
 
 test("identifiers are directory names: bounded, no separators, no dot names", () => {
-  assert.ok(isIdentifier("a".repeat(IDENTIFIER_MAX_CHARS)));
+  assert.ok(isIdentifier("a".repeat(IDENTIFIER_MAX_BYTES)));
   for (const bad of [
     "",
-    "a".repeat(IDENTIFIER_MAX_CHARS + 1),
+    "a".repeat(IDENTIFIER_MAX_BYTES + 1),
     "a/b",
     "a\\b",
     ".",
     "..",
     "a\0b",
+    "é".repeat(Math.floor(IDENTIFIER_MAX_BYTES / 2)), // within 255 bytes, but not ASCII
+    'a"b',
+    "a\nb",
     5,
     null,
   ]) {

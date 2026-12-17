@@ -15,8 +15,12 @@ export const FRAME_PREFIX_BYTES = 10; // pelegate-protocol: size of the frame pr
 /** Format version. A reader of major M refuses a segment of another major; minors add fields. */
 export const FORMAT_MAJOR = 1; // pelegate-protocol: incompatible format changes bump this
 export const FORMAT_MINOR = 0; // pelegate-protocol: compatible additions bump this
-/** Longest host, series or epoch identifier: they are directory names, so the file name limit. */
-export const IDENTIFIER_MAX_CHARS = 255; // pelegate-protocol: NAME_MAX of common file systems
+/**
+ * Longest host, series or epoch identifier in bytes: they are directory names, and NAME_MAX of
+ * common file systems counts bytes. Identifiers are ASCII (see `isIdentifier`), so a header of
+ * three of them stays under the smallest frame cap with no JSON escaping.
+ */
+export const IDENTIFIER_MAX_BYTES = 255; // pelegate-protocol: NAME_MAX of common file systems
 const SEGMENT_DIGITS = 12; // pelegate-protocol: zero-padded width of a segment number in its file name
 const SEGMENT_SUFFIX = ".seg"; // pelegate-protocol: segment file name suffix
 const SEGMENT_NAME = new RegExp(`^(\\d{${SEGMENT_DIGITS}})${SEGMENT_SUFFIX.replace(".", "\\.")}$`);
@@ -113,10 +117,10 @@ export function isIdentifier(v: unknown): v is string {
   return (
     typeof v === "string" &&
     v.length > 0 &&
-    v.length <= IDENTIFIER_MAX_CHARS &&
+    v.length <= IDENTIFIER_MAX_BYTES &&
     v !== "." &&
     v !== ".." &&
-    !/[/\\\0]/.test(v)
+    /^[A-Za-z0-9._-]+$/.test(v)
   );
 }
 
@@ -140,7 +144,7 @@ export function makeHeader(
     if (!isIdentifier(value)) {
       throw new JournalError(
         "bad-identity",
-        `The journal ${field} ${JSON.stringify(value)} is not a usable directory name (1 to ${IDENTIFIER_MAX_CHARS} characters, no path separator or NUL). Use the host, series and epoch identifiers the journal layer generates.`,
+        `The journal ${field} ${JSON.stringify(value)} is not a usable directory name (1 to ${IDENTIFIER_MAX_BYTES} ASCII letters, digits, dots, hyphens or underscores). Use the host, series and epoch identifiers the journal layer generates.`,
       );
     }
   }

@@ -15,7 +15,9 @@ import {
 } from "./format.ts";
 
 /** The header and one full notice must fit a new segment, so rotation always makes room. */
-const SEGMENT_MIN_FRAMES = 2; // pelegate-protocol: a segment holds at least its header and one notice
+const SEGMENT_HEADER_AND_NOTICE = 2; // pelegate-protocol: a segment holds at least its header frame and one notice frame
+/** A reader drains segment N again after N + 1 appears, so N must still exist: keep two. */
+const MIN_RETAINED_SEGMENTS = 2; // pelegate-protocol: drain-then-switch reads the old segment after the next is visible
 const TEMP_SUFFIX = ".tmp"; // pelegate-protocol: a segment is built under this name, then linked
 
 export interface WriterLimits {
@@ -61,6 +63,8 @@ export class SeriesWriter {
   #size = 0;
   #headerBytes = 0;
   #rotationFailing = false;
+  /** A segment that is published (a reader can see it) but not yet opened by this writer. */
+  #pending: { n: number; final: string; headerBytes: number } | undefined;
 
   private constructor(o: WriterOptions) {
     this.#o = o;
@@ -70,21 +74,22 @@ export class SeriesWriter {
   /** Creates the series directory and its first segment. */
   static open(o: WriterOptions): SeriesWriter {
     const { frameMaxBytes, segmentMaxBytes, retainedSegments, appendAttempts } = o.limits;
-    if (segmentMaxBytes < SEGMENT_MIN_FRAMES * (FRAME_PREFIX_BYTES + frameMaxBytes)) {
+    if (segmentMaxBytes < SEGMENT_HEADER_AND_NOTICE * (FRAME_PREFIX_BYTES + frameMaxBytes)) {
       throw new JournalError(
         "bad-limits",
         `journal.segmentMaxBytes (${segmentMaxBytes}) cannot hold a header and one full notice of journal.frameMaxBytes (${frameMaxBytes}). Raise journal.segmentMaxBytes or lower journal.frameMaxBytes in the global pelegate settings.`,
       );
     }
-    if (retainedSegments < SEGMENT_MIN_FRAMES || appendAttempts < 1) {
+    if (retainedSegments < MIN_RETAINED_SEGMENTS || appendAttempts < 1) {
       throw new JournalError(
         "bad-limits",
-        `journal.retainedSegments (${retainedSegments}) must be at least ${SEGMENT_MIN_FRAMES} (a reader drains the old segment after the next appears) and the append attempts (${appendAttempts}) at least 1. Fix the writer's limits.`,
+        `journal.retainedSegments (${retainedSegments}) must be at least ${MIN_RETAINED_SEGMENTS} (a reader drains the old segment after the next appears) and the append attempts (${appendAttempts}) at least 1. Fix the writer's limits.`,
       );
     }
     const w = new SeriesWriter(o);
     w.#fs.mkdir(o.dir);
-    w.#publish(1);
+    w.#pending = w.#link(1);
+    w.#finishRotation();
     return w;
   }
 
@@ -103,8 +108,17 @@ export class SeriesWriter {
    * whole frame is appended again; readers skip the torn bytes by resynchronisation.
    */
   append(notice: Record<string, unknown>): Appended {
+    if (this.#fd < 0 && !this.#pending) {
+      throw new JournalError(
+        "closed",
+        "The journal writer is closed, so the notice was not written. Open a new series writer to append.",
+      );
+    }
     const frame = encodeFrame(encodeJsonBody(notice), this.#o.limits.frameMaxBytes);
-    if (
+    // A published successor must be adopted before anything else is written: the old segment is
+    // already drained by readers that switched.
+    if (this.#pending) this.#finishRotation();
+    else if (
       this.#size + frame.length > this.#o.limits.segmentMaxBytes &&
       this.#size > this.#headerBytes
     ) {
@@ -112,7 +126,16 @@ export class SeriesWriter {
     }
     const attempts = this.#o.limits.appendAttempts;
     for (let i = 0; i < attempts; i++) {
-      const written = this.#fs.write(this.#fd, frame);
+      let written: number;
+      try {
+        written = this.#fs.write(this.#fd, frame);
+      } catch (error) {
+        throw new JournalError(
+          "io",
+          `Appending a ${frame.length}-byte frame to journal segment ${segmentName(this.#segment)} failed (${error instanceof Error ? error.message : String(error)}). Free disk space or check the permissions of the data root. The journal is advisory, so mailbox records are unaffected.`,
+          error,
+        );
+      }
       if (written === frame.length) {
         const offset = this.#size;
         this.#size += written;
@@ -126,16 +149,17 @@ export class SeriesWriter {
     );
   }
 
+  /** Releases the descriptor. The field is cleared first: a close that throws still frees the fd number. */
   close(): void {
-    if (this.#fd >= 0) this.#fs.close(this.#fd);
+    this.#pending = undefined;
+    const fd = this.#fd;
     this.#fd = -1;
+    if (fd >= 0) this.#fs.close(fd);
   }
 
   #tryRotate(): void {
     try {
-      this.#publish(this.#segment + 1);
-      this.#rotationFailing = false;
-      this.#compact();
+      this.#pending = this.#link(this.#segment + 1);
     } catch (error) {
       if (this.#rotationFailing) return;
       this.#rotationFailing = true;
@@ -143,15 +167,27 @@ export class SeriesWriter {
       this.#o.onIssue?.(
         `The journal could not start segment ${segmentName(this.#segment + 1)} (${reason}); notices keep going to ${segmentName(this.#segment)}, which grows past journal.segmentMaxBytes until rotation works. Free disk space or check the data root.`,
       );
+      return;
+    }
+    // From here the successor is visible to readers: either adopt it or fail loudly, never fall back.
+    this.#rotationFailing = false;
+    this.#finishRotation();
+    try {
+      this.#compact();
+    } catch (error) {
+      this.#o.onIssue?.(
+        `The journal could not remove old segments of this series (${error instanceof Error ? error.message : String(error)}); they stay until the next rotation. Check the permissions of the data root.`,
+      );
     }
   }
 
   /**
    * Builds segment `n` under a temporary name with its fsynced header, publishes it with an
-   * exclusive link, removes the temporary name, then switches to it. A reader that sees `n`
-   * therefore finds a complete header, and every notice of `n - 1` was written before it.
+   * exclusive link and removes the temporary name. A reader that sees `n` therefore finds a
+   * complete header, and every notice of `n - 1` was written before it. The writer switches to it
+   * in `#finishRotation`, retried until it succeeds.
    */
-  #publish(n: number): void {
+  #link(n: number): { n: number; final: string; headerBytes: number } {
     const { dir, epoch, host, series, limits } = this.#o;
     const name = segmentName(n);
     const final = join(dir, name);
@@ -174,12 +210,35 @@ export class SeriesWriter {
     } finally {
       this.#unlinkQuietly(temp);
     }
-    const fd = this.#fs.openAppend(final);
-    if (this.#fd >= 0) this.#fs.close(this.#fd);
+    return { n, final, headerBytes: header.length };
+  }
+
+  /** Opens the published segment and switches to it; the old descriptor is released, its errors ignored. */
+  #finishRotation(): void {
+    const p = this.#pending!;
+    let fd: number;
+    try {
+      fd = this.#fs.openAppend(p.final);
+    } catch (error) {
+      throw new JournalError(
+        "rotation-incomplete",
+        `Journal segment ${segmentName(p.n)} is published but this writer could not open it (${error instanceof Error ? error.message : String(error)}), so the notice was not written; the next append retries. Free file descriptors or check the permissions of the data root.`,
+        error,
+      );
+    }
+    const old = this.#fd;
     this.#fd = fd;
-    this.#segment = n;
-    this.#size = header.length;
-    this.#headerBytes = header.length;
+    this.#segment = p.n;
+    this.#size = p.headerBytes;
+    this.#headerBytes = p.headerBytes;
+    this.#pending = undefined;
+    if (old >= 0) {
+      try {
+        this.#fs.close(old);
+      } catch {
+        // the descriptor is released even when close reports an error; nothing to retry
+      }
+    }
   }
 
   /** One unlink per segment beyond `retainedSegments`, oldest first, of this series only. */

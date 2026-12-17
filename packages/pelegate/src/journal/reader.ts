@@ -6,6 +6,7 @@
 import { join } from "node:path";
 import { isNotFound, nodeJournalFs, type JournalFs } from "./fs.ts";
 import {
+  FRAME_PREFIX_BYTES,
   decodeFrame,
   findNextFrame,
   parseHeader,
@@ -34,7 +35,9 @@ export type GapReason =
   /** The header is missing, unreadable or malformed. */
   | "header"
   /** The header's format major is not the one this build reads. */
-  | "version";
+  | "version"
+  /** A file-system error (EMFILE, EIO) interrupted the pass. The cursor is consistent: it sits just past the last frame delivered, so the next pass retries. */
+  | "io";
 
 export interface Gap {
   reason: GapReason;
@@ -55,7 +58,7 @@ export interface ReadFrame {
 export interface PollResult {
   frames: ReadFrame[];
   gaps: Gap[];
-  /** The cursor was discarded (every gap except `corrupt` and `torn-tail`): call `resume` after the reconcile scan. */
+  /** The cursor was discarded (every gap except `corrupt`, `torn-tail` and `io`): call `resume` after the reconcile scan. */
   discarded: boolean;
 }
 
@@ -135,9 +138,27 @@ export class SeriesReader {
   poll(): PollResult {
     const out: PollResult = { frames: [], gaps: [], discarded: this.#discarded };
     if (this.#discarded) return out;
+    try {
+      this.#pass(out);
+    } catch (error) {
+      // Frames already in `out` were consumed and the cursor sits just past them (it is only
+      // advanced after a drain decoded cleanly), so return them with the error instead of dropping them.
+      const reason = error instanceof Error ? error.message : String(error);
+      out.gaps.push({
+        reason: "io",
+        segment: this.#cursor?.segment ?? 0,
+        offset: this.#cursor?.offset ?? 0,
+        message: `The journal read of ${this.#o.dir} failed (${reason}); ${out.frames.length} frames read before it are returned and the next pass retries from there. Free file descriptors or check the data root; run the reconcile scan if it persists.`,
+      });
+    }
+    out.discarded = this.#discarded;
+    return out;
+  }
+
+  #pass(out: PollResult): void {
     if (this.#cursor === undefined) {
       const first = this.#segments()[0];
-      if (first === undefined) return out;
+      if (first === undefined) return;
       this.#cursor = { segment: first, offset: 0 };
     }
     for (;;) {
@@ -157,8 +178,6 @@ export class SeriesReader {
       this.#torn = undefined;
       this.#cursor = { segment: segment + 1, offset: 0 };
     }
-    out.discarded = this.#discarded;
-    return out;
   }
 
   #path(n: number): string {
@@ -246,6 +265,9 @@ export class SeriesReader {
     }
     let buf: Buffer;
     let size: number;
+    // A segment entered mid-way (a resumed cursor, or a file replaced in place) still has to name
+    // this reader's epoch and series, so its header is read whenever there is anything new.
+    let head: Buffer | undefined;
     try {
       size = this.#fs.size(fd);
       if (cur.offset > size) {
@@ -257,16 +279,29 @@ export class SeriesReader {
         });
       }
       buf = Buffer.alloc(size - cur.offset);
-      let got = 0;
-      while (got < buf.length) {
-        const n = this.#fs.read(fd, buf.subarray(got), cur.offset + got);
-        if (n <= 0) break;
-        got += n;
-      }
+      const got = this.#readAt(fd, buf, cur.offset);
       buf = buf.subarray(0, got);
+      if (cur.offset > 0 && got > 0) {
+        head = Buffer.alloc(Math.min(cur.offset, FRAME_PREFIX_BYTES + frameMaxBytes));
+        head = head.subarray(0, this.#readAt(fd, head, 0));
+      }
       size = cur.offset + got;
     } finally {
       this.#fs.close(fd);
+    }
+
+    if (head) {
+      const first = decodeFrame(head, 0, frameMaxBytes);
+      if (first.kind !== "frame") {
+        return this.#fatal(out, {
+          reason: "header",
+          segment: cur.segment,
+          offset: 0,
+          message: `Journal segment ${segmentName(cur.segment)} no longer starts with a readable header (it was replaced or damaged under the reader). Run the reconcile scan and resume from the recorded end.`,
+        });
+      }
+      const bad = this.#checkHeader(cur.segment, first.body, out);
+      if (bad) return bad;
     }
 
     let pos = 0;
@@ -310,6 +345,17 @@ export class SeriesReader {
     }
     this.#cursor = { segment: cur.segment, offset: cur.offset + pos };
     return { kind: "end" };
+  }
+
+  /** Reads until `into` is full or the file ends; returns the bytes read. */
+  #readAt(fd: number, into: Buffer, position: number): number {
+    let got = 0;
+    while (got < into.length) {
+      const n = this.#fs.read(fd, into.subarray(got), position + got);
+      if (n <= 0) break;
+      got += n;
+    }
+    return got;
   }
 
   #checkHeader(segment: number, body: Uint8Array, out: PollResult): Drain | undefined {

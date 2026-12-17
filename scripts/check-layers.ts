@@ -101,7 +101,6 @@ function isEnvProperty(p: any): boolean {
   return key === "env";
 }
 
-/** Scan `srcDir` (the src/ root of package `options.pkg`). Test files are exempt. */
 /** The layers whose rule allows node:* imports, from the config, for the error message. */
 function nodeLayers(config: LayersConfig): string {
   return Object.entries(config.LAYER_RULES)
@@ -110,6 +109,7 @@ function nodeLayers(config: LayersConfig): string {
     .join(", ");
 }
 
+/** Scan `srcDir` (the src/ root of package `options.pkg`). Test files are exempt. */
 export function checkLayers(
   srcDir: string,
   config: LayersConfig = defaultConfig,

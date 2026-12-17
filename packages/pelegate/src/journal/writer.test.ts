@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { ID, LIMITS, seriesDir, wrapFs } from "../../test/support/journal-fixtures.ts";
+import { ID, LIMITS, READ_LIMITS, seriesDir, wrapFs } from "../../test/support/journal-fixtures.ts";
 import { JournalError } from "./errors.ts";
 import {
   FRAME_PREFIX_BYTES,
@@ -14,6 +14,7 @@ import {
   segmentName,
 } from "./format.ts";
 import { nodeJournalFs } from "./fs.ts";
+import { SeriesReader } from "./reader.ts";
 import { SeriesWriter } from "./writer.ts";
 
 const open = (dir: string, extra: Partial<Parameters<typeof SeriesWriter.open>[0]> = {}) =>
@@ -227,4 +228,139 @@ test("limits that cannot hold a header and a full notice are refused (sums again
     () => open(seriesDir(t), { host: "a/b" }),
     (e) => e instanceof JournalError && e.code === "bad-identity",
   );
+});
+
+test("a rotation that fails after its link publishes the successor: the writer adopts it on the next append and loses no notice a caller was told succeeded", (t) => {
+  const dir = seriesDir(t);
+  let failOpen = 0;
+  const fs = wrapFs({
+    openAppend: (path) => {
+      if (failOpen > 0 && path.endsWith(segmentName(2))) {
+        failOpen--;
+        throw Object.assign(new Error("too many open files"), { code: "EMFILE" });
+      }
+      return nodeJournalFs.openAppend(path);
+    },
+  });
+  const w = open(dir, { fs });
+  failOpen = 1;
+  const big = (n: number) => ({ n, p: "x".repeat(900) });
+  const accepted: number[] = [];
+  const errors: JournalError[] = [];
+  const r = new SeriesReader({ dir, ...ID, limits: READ_LIMITS });
+  const seen: unknown[] = [];
+  let gaps = 0;
+  for (let n = 1; n <= 12; n++) {
+    try {
+      w.append(big(n));
+      accepted.push(n);
+    } catch (e) {
+      assert.ok(e instanceof JournalError);
+      errors.push(e);
+    }
+    const got = r.poll(); // a live reader, so compaction of old segments cannot hide a loss
+    seen.push(...got.frames.map((f) => f.body.n));
+    gaps += got.gaps.length;
+  }
+  assert.equal(errors.length, 1, "one append reports the failed adoption");
+  assert.equal(errors[0]!.code, "rotation-incomplete");
+  assert.match(errors[0]!.message, /next append retries/);
+  assert.equal(accepted.length, 11);
+  assert.deepEqual(
+    seen,
+    accepted,
+    "every notice a caller was told succeeded is read, once, in order",
+  );
+  assert.equal(gaps, 0);
+});
+
+test("a rotation whose adoption keeps failing never writes to the old segment", (t) => {
+  const dir = seriesDir(t);
+  let broken = false;
+  const fs = wrapFs({
+    openAppend: (path) => {
+      if (broken && path.endsWith(segmentName(2)))
+        throw Object.assign(new Error("EMFILE"), { code: "EMFILE" });
+      return nodeJournalFs.openAppend(path);
+    },
+  });
+  const w = open(dir, { fs });
+  broken = true;
+  const big = { p: "x".repeat(900) };
+  let lastOk = 0;
+  for (let i = 0; i < 6; i++) {
+    try {
+      w.append({ ...big, i });
+      lastOk = i;
+    } catch (e) {
+      assert.ok(e instanceof JournalError && e.code === "rotation-incomplete");
+    }
+  }
+  const seg1 = readFileSync(join(dir, segmentName(1)));
+  const afterRotation = seg1.length;
+  broken = false;
+  w.append({ ...big, i: 99 });
+  assert.equal(
+    readFileSync(join(dir, segmentName(1))).length,
+    afterRotation,
+    "segment 1 was not written after n + 1 was published",
+  );
+  assert.equal(w.segment, 2);
+  assert.ok(lastOk >= 0);
+});
+
+test("close is idempotent even when the descriptor close throws, and append after close is a journal error", (t) => {
+  const dir = seriesDir(t);
+  let closes = 0;
+  const fs = wrapFs({
+    close: (fd) => {
+      closes++;
+      nodeJournalFs.close(fd);
+      throw Object.assign(new Error("input/output error"), { code: "EIO" });
+    },
+  });
+  const w = open(dir, { fs });
+  assert.throws(() => w.close(), /input\/output/);
+  w.close(); // must not close the same fd number again: it may belong to someone else now
+  assert.equal(closes, 1);
+  assert.throws(
+    () => w.append({ n: 1 }),
+    (e) => e instanceof JournalError && e.code === "closed" && /Open a new/.test(e.message),
+  );
+});
+
+test("a file-system error while appending is a journal error with the cause and the action", (t) => {
+  const dir = seriesDir(t);
+  const fs = wrapFs({
+    write: () => {
+      throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+    },
+  });
+  const w = open(dir, { fs });
+  assert.throws(
+    () => w.append({ n: 1 }),
+    (e) =>
+      e instanceof JournalError &&
+      e.code === "io" &&
+      /no space left/.test(e.message) &&
+      /Free disk space/.test(e.message) &&
+      (e.cause as { code?: string }).code === "ENOSPC",
+  );
+});
+
+test("rotation happens only when the frame does not fit: a segment filled to exactly segmentMaxBytes stays", (t) => {
+  const probe = open(seriesDir(t));
+  const header = probe.size;
+  probe.close();
+  const bodyBytes = 990;
+  const frame = FRAME_PREFIX_BYTES + bodyBytes;
+  const notice = { p: "x".repeat(bodyBytes - JSON.stringify({ p: "" }).length) };
+  assert.equal(encodeJsonBody(notice).length, bodyBytes);
+  const limits = { ...LIMITS, segmentMaxBytes: header + 2 * frame };
+  assert.ok(limits.segmentMaxBytes >= 2 * (FRAME_PREFIX_BYTES + limits.frameMaxBytes));
+  const w = open(seriesDir(t), { limits });
+  assert.equal(w.append(notice).segment, 1);
+  assert.equal(w.append(notice).segment, 1, "exactly full is not over the limit");
+  assert.equal(w.size, limits.segmentMaxBytes);
+  assert.equal(w.append(notice).segment, 2, "one frame more rotates");
 });
