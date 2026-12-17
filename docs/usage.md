@@ -51,6 +51,17 @@ tools: [read, bash]
 Review the change you are given. Report each finding with the file and the evidence.
 ```
 
+**Tools that need the owner's approval.** A pi definition can list tools in `approvalTools` (exact names, composing with `+name`/`-name` like `tools`). The child may call them, but each call is held until its owner agent answers with `answer_tool_call`; an unanswered call is denied after `approval.waitMs`. A name that is also granted (`tools`, a required pelegate tool) or excluded (`excludeTools`) is a definition error naming both fields, and a `harness: claude` definition with `approvalTools` is refused at launch (#236). The owner agent answers, not the user. A gate is only as strong as the child's other grants: a child with an ungated write tool or shell can write records into its own mailbox, and the child runtime does not authenticate the answer's sender, the same as for the existing record kinds. Design: `docs/design-tool-approval.md`.
+
+```markdown
+---
+name: operator
+description: Runs commands only after its owner approves them.
+tools: [read]
+approvalTools: [bash]
+---
+```
+
 The bundled `generalist` sets only `inheritProjectContext` and `inheritSkills`, because pelegate's loader otherwise defaults to no context files (`--no-context-files`) and no skills (`--no-skills`). It sets no `tools`, `noExtensions`, `noSkills` or `extensions`, so the child gets pi's default tools and discovers the user's extensions. Every other field is documented in `packages/pelegate/src/definitions/agent-definitions.ts`. Earlier versions bundled `implementer`, `researcher`, `reviewer`, `scout`, `ship` and `validator`; recreate any you used as your own definitions.
 
 ## Migrating from pi-herdsman

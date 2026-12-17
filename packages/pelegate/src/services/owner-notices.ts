@@ -33,6 +33,7 @@ import { LifecycleGuard } from "./shared/lifecycle-guard.ts";
 /** Most urgent first. */
 const URGENCY: readonly NoticeKind[] = [
   "ask",
+  "approval",
   "result",
   "ownerMessage",
   "peerMessage",

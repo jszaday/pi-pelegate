@@ -5,6 +5,7 @@ import { LABEL_PATTERN } from "../kinds/common.ts";
 import type { InspectResult } from "../ports/services.ts";
 import type { ToolDef, ToolResult } from "../ports/tool.ts";
 import { envelope, fromOutcome, invalidParameter } from "../presentation/format.ts";
+import { approvalState, formatArgs } from "../presentation/approval.ts";
 import { usageClause } from "../presentation/usage.ts";
 import type { Settings } from "../settings/schema.ts";
 
@@ -34,12 +35,12 @@ export const inspectAgent: ToolDef<typeof inspectParameters> = {
         "the label of an agent you own, as listed by list_agents",
       );
     return fromOutcome(await ctx.services.inspection.inspect(params.agent, signal), (r) =>
-      formatInspect(r, ctx.settings),
+      formatInspect(r, ctx.settings, ctx.clock.now()),
     );
   },
 };
 
-function formatInspect(r: InspectResult, settings: Settings): ToolResult {
+function formatInspect(r: InspectResult, settings: Settings, now: number): ToolResult {
   const notes: string[] = [];
   if (!r.complete)
     notes.push(
@@ -54,6 +55,18 @@ function formatInspect(r: InspectResult, settings: Settings): ToolResult {
     ...(r.foreground
       ? [`Foreground process: ${r.foreground.name} (pid ${r.foreground.pid}).`]
       : []),
+    ...(r.approval
+      ? [
+          `Holds a tool call for your approval, ${approvalState(r.approval, now)}. Arguments, in full:`,
+          envelope(`child:${r.label}`, "tool-arguments", formatArgs(r.approval.args)),
+          `Decide it with answer_tool_call (agent "${r.label}", approvalId ${r.approval.id}).`,
+        ]
+      : []),
+    ...(r.approvalGrants && r.approvalGrants.length > 0
+      ? [
+          `Run-scoped grants (calls to these tools run without asking until the assignment ends): ${r.approvalGrants.join(", ")}. Withdraw one with answer_tool_call decision revoke.`,
+        ]
+      : []),
     envelope(`child:${r.label}`, "screen", r.screen),
     ...notes,
   ];
@@ -67,6 +80,10 @@ function formatInspect(r: InspectResult, settings: Settings): ToolResult {
       complete: r.complete,
       truncated: r.truncated,
       ...(r.foreground ? { foreground: r.foreground } : {}),
+      ...(r.approval ? { approval: r.approval } : {}),
+      ...(r.approvalGrants && r.approvalGrants.length > 0
+        ? { approvalGrants: r.approvalGrants }
+        : {}),
       ...(r.usage !== undefined ? { usage: r.usage } : {}),
       ...(r.treeUsage !== undefined ? { treeUsage: r.treeUsage } : {}),
     },

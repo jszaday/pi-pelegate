@@ -98,6 +98,42 @@ export interface OwnerMessageRecord extends RecordEnvelope {
   attachments?: Attachment[];
 }
 
+/**
+ * Child to owner: a held tool call waits for the owner's decision (#235). The record's `id` is the
+ * approval id. `args` is the call's input as pi gave it, never truncated: it is capped before
+ * the record is written (`approval.argsMaxBytes`), so the owner approves exactly what runs.
+ */
+export interface ApprovalRequestRecord extends RecordEnvelope {
+  kind: "approvalRequest";
+  requestId: string;
+  toolName: string;
+  args: Record<string, unknown>;
+  /** When the child gives up waiting and denies the call (`Clock.now()` scale). */
+  expiresAt: number;
+}
+
+/** What an owner decides about a held call, or about a run-scoped grant. */
+export type ApprovalDecision = "approve" | "deny" | "revoke";
+
+/** How long an approval holds: this call only, or the rest of the assignment. */
+export type ApprovalScope = "once" | "run";
+
+/**
+ * Owner to child: the decision on a held call (`approve`, `deny`: `approvalId` names the
+ * request), or the withdrawal of a run-scoped grant (`revoke`: `toolName` names the tool).
+ * `decidedBy` is the answering agent's id: an owner agent's decision, never the user's approval.
+ */
+export interface ApprovalAnswerRecord extends RecordEnvelope {
+  kind: "approvalAnswer";
+  requestId: string;
+  decision: ApprovalDecision;
+  approvalId?: string;
+  toolName?: string;
+  reason?: string;
+  scope?: ApprovalScope;
+  decidedBy: string;
+}
+
 export type ResultErrorCode =
   | "empty_result"
   | "execution_error"
@@ -167,6 +203,8 @@ export interface RecordKindMap {
   reply: ReplyRecord;
   ask: AskRecord;
   ownerMessage: OwnerMessageRecord;
+  approvalRequest: ApprovalRequestRecord;
+  approvalAnswer: ApprovalAnswerRecord;
   result: ResultRecord;
   peerMessage: PeerMessageRecord;
 }
@@ -282,7 +320,29 @@ export interface AgentState {
    * no agents and gets no notices about its children. A launch writes a fresh state without it.
    */
   stoppingAt?: number;
+  /**
+   * A tool call the child holds for the owner's decision (#235): set before the wait, cleared
+   * after it. At most one: pi preflights the calls of one message in turn.
+   */
+  pendingApproval?: PendingApproval;
+  /** Tools the owner approved for the rest of the current assignment (`scope: run`); cleared by the next request. */
+  approvalGrants?: string[];
+  /** How the latest held call ended, so a late answer is refused with the true cause. */
+  lastApproval?: {
+    id: string;
+    tool: string;
+    outcome: "approved" | "denied" | "expired" | "withdrawn";
+    at: number;
+    decidedBy?: string;
+  };
   updatedAt: number;
+}
+
+/** The held call as the state and the status carry it. */
+export interface PendingApproval {
+  id: string;
+  tool: string;
+  expiresAt: number;
 }
 
 export type StartupStage =

@@ -85,6 +85,8 @@ export interface InactivityFacts {
   activeRequestId?: string;
   lastActivityAt?: number;
   pendingAskId?: string;
+  /** A tool call is held for the owner's decision (#235): the child waits for the owner, it is not silent. */
+  pendingApprovalId?: string;
   /** An interrupt is being recovered (pending marker or unacknowledged interrupt record). */
   interruptPending: boolean;
   /** A result for the active request already exists. */
@@ -92,8 +94,8 @@ export interface InactivityFacts {
 }
 
 /**
- * Herdsman's stale rule: a live, working agent with an active request, no pending ask or
- * interrupt and no result, whose last activity is at least `health.inactivityMs` old. A future
+ * Herdsman's stale rule: a live, working agent with an active request, no pending ask, pending
+ * approval or interrupt and no result, whose last activity is at least `health.inactivityMs` old. A future
  * timestamp (clock skew) is never stale.
  */
 export function inactivity(
@@ -107,6 +109,7 @@ export function inactivity(
     facts.presentation !== "working" ||
     !facts.activeRequestId ||
     facts.pendingAskId ||
+    facts.pendingApprovalId ||
     facts.interruptPending ||
     facts.resultPending ||
     lastActivityAt === undefined ||

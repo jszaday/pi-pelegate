@@ -394,11 +394,15 @@ export class OwnerWatcher implements Lifecycle {
     );
     const requests = lazy(() => this.#requestThreads(mailbox));
     const replies = lazy(() => this.#replies(mailbox));
+    const approvals = lazy(() => this.#approvalOutcomes(mailbox));
     const highest = inSequence(records, index).at(-1)!.seq;
     for (const { stored } of plan.deliver) {
       if (run.guard.disposed) return;
       const record = stored.record;
-      if (record.kind === "ask" && this.#askIsStale(record, records, replies())) {
+      const staleAsk = record.kind === "ask" && this.#askIsStale(record, records, replies());
+      const staleApproval =
+        record.kind === "approvalRequest" && this.#approvalIsStale(record, records, approvals());
+      if (staleAsk || staleApproval) {
         // A late-failed delivery of this ask still holds its entry: reuse it, one entry per id.
         const held = run.queues.get(mailbox)?.find((p) => p.id === record.id);
         if (held) {
@@ -645,6 +649,35 @@ export class OwnerWatcher implements Lifecycle {
       (r) => r.record.kind === "result" && r.record.requestId === ask.requestId,
     );
     return answered || settled;
+  }
+
+  /**
+   * A held call that was answered, or whose call already ended (expired, withdrawn, approved) or whose
+   * request has a result, no longer waits: its notice is not delivered (an answer is not asked for twice).
+   */
+  #approvalIsStale(
+    approval: Extract<AnyRecord, { kind: "approvalRequest" }>,
+    batch: readonly StoredRecord[],
+    outcomes: ReadonlySet<string>,
+  ): boolean {
+    return (
+      outcomes.has(approval.id) ||
+      batch.some((r) => r.record.kind === "result" && r.record.requestId === approval.requestId)
+    );
+  }
+
+  /** The approval ids that no longer wait: answered, or recorded as ended in the child's state. */
+  #approvalOutcomes(mailbox: MailboxId): ReadonlySet<string> {
+    const ended = new Set<string>();
+    try {
+      for (const stored of this.#deps.store.list(mailbox, ["approvalAnswer"]))
+        if (stored.record.approvalId !== undefined) ended.add(stored.record.approvalId);
+      const last = this.#deps.store.readState(mailbox)?.lastApproval;
+      if (last) ended.add(last.id);
+    } catch {
+      // Unreadable: the notice is shown; the owner's answer is checked again when it is sent.
+    }
+    return ended;
   }
 
   /** Undefined when the requests cannot be read: the result is then shown without the match note. */

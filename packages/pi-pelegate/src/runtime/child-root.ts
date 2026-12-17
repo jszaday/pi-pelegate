@@ -51,9 +51,10 @@ import { listOwnedAgents } from "@jszaday/pelegate/services/shared/owned-agents"
 import { COMMON_TOOLS } from "@jszaday/pelegate/tools/common-registry";
 import { TOOLS } from "@jszaday/pelegate/tools/registry";
 import { createChildStatusWidget, type StatusWidgetController } from "../ui/index.ts";
-import { parseChildIdentity } from "@jszaday/pelegate/adapters/env-reader";
+import { approvalToolsFromEnv, parseChildIdentity } from "@jszaday/pelegate/adapters/env-reader";
 import { PiBgTasks } from "../adapters/pi-bg-tasks.ts";
 import { PiChildSession } from "../adapters/pi-child-session.ts";
+import { installToolApprovalGate } from "../adapters/pi-tool-approval.ts";
 import { createProcessSignaler } from "@jszaday/pelegate/adapters/process-signal";
 import type { ToolRegistration } from "../adapters/pi-tools.ts";
 import type { TSchema } from "typebox";
@@ -119,6 +120,7 @@ function depthLimited(): OwnerServices {
       steer: out,
       interrupt: out,
       reply: out,
+      answerToolCall: out,
     },
     inspection: { listAgents: out, inspect: out, transcript: out, readEvidence: out },
     peers: peersForChildren(),
@@ -209,6 +211,11 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
   const slot = new NotifierSlot(pi, deps);
   let state: ChildSessionState | undefined;
   let stopping: Promise<void> | undefined;
+
+  // #235: approval-gated tools are known from the launch contract before the session starts, so the
+  // gate is armed from the first call. It blocks every gated call while the runtime is not
+  // running, and is not registered at all when no tool is gated.
+  installToolApprovalGate(pi, approvalToolsFromEnv(deps.env), () => state?.parts.runtime);
 
   // #155: another source may have taken one of pelegate's tool names since the tools were registered.
   pi.on("agent_start", () => {

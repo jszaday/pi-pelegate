@@ -135,6 +135,7 @@ export function mergeStatus(mailbox: MailboxFacts, hc: HcFacts): AgentStatus {
     ...(hc.blockedKind !== undefined ? { blockedKind: hc.blockedKind } : {}),
     ...(state.activeRequestId !== undefined ? { activeRequestId: state.activeRequestId } : {}),
     ...(state.pendingAskId !== undefined ? { pendingAskId: state.pendingAskId } : {}),
+    ...(state.pendingApproval !== undefined ? { pendingApproval: state.pendingApproval } : {}),
     ...(mailbox.task !== undefined ? { task: mailbox.task } : {}),
     ...(mailbox.startedAt !== undefined ? { startedAt: mailbox.startedAt } : {}),
     ...(state.lastActivityAt !== undefined ? { lastActivityAt: state.lastActivityAt } : {}),
@@ -184,6 +185,10 @@ export function presentationState(status: AgentStatus, mailbox: MailboxFacts): P
   if (status.liveness === "finished" || status.liveness === "removed") return "lost";
   if (status.lifecycle === "starting") return "starting";
   if (status.liveness === "unknown") return "unknown";
+  // A call held for the owner's decision: the child waits for the owner and is not working, though
+  // hc reports its terminal as working while the tool call is held (#235).
+  if (status.pendingApproval !== undefined && status.activeRequestId !== undefined)
+    return "blocked";
   const activity = normalizeActivity(status.activity);
   const live = controlState({
     activity,
@@ -288,6 +293,9 @@ export function toViewRow(
       ...(status.activeRequestId !== undefined ? { activeRequestId: status.activeRequestId } : {}),
       ...(status.lastActivityAt !== undefined ? { lastActivityAt: status.lastActivityAt } : {}),
       ...(status.pendingAskId !== undefined ? { pendingAskId: status.pendingAskId } : {}),
+      ...(status.pendingApproval !== undefined
+        ? { pendingApprovalId: status.pendingApproval.id }
+        : {}),
       interruptPending: recovery !== undefined || record.pendingInterrupt !== undefined,
       resultPending: mailbox.completionPending,
     },
@@ -313,5 +321,6 @@ export function toViewRow(
     ...(stale.stale ? { stale: true, inactiveMs: stale.inactiveMs } : {}),
     ...(recovery ? { interruptRecovery: recovery } : {}),
     ...(status.parentLabel !== undefined ? { parentLabel: status.parentLabel } : {}),
+    ...(status.pendingApproval !== undefined ? { pendingApproval: status.pendingApproval } : {}),
   };
 }

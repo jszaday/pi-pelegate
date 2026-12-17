@@ -33,7 +33,14 @@ const BOOLEAN_FIELDS = [
   "inheritProjectContext",
   "inheritSkills",
 ] as const;
-const ARRAY_FIELDS = ["tools", "excludeTools", "skills", "extensions", "agents"] as const;
+const ARRAY_FIELDS = [
+  "tools",
+  "excludeTools",
+  "approvalTools",
+  "skills",
+  "extensions",
+  "agents",
+] as const;
 const KNOWN_FIELDS = new Set<string>([
   "name",
   "description",
@@ -110,6 +117,16 @@ function validateArrayFields(frontmatter: DefinitionFrontmatter, invalid: Invali
             ? "modifiers require exact tool names without wildcards"
             : "modifiers require a non-empty name",
         );
+    // A gate keys on the call's exact name: a pattern or a comma list would silently gate nothing.
+    if (field === "approvalTools")
+      for (const entry of entries) {
+        const name = (isArrayModifier(entry) ? entry.slice(1) : entry).trim();
+        if (/[*,\s]/u.test(name))
+          invalid(
+            field,
+            `${JSON.stringify(entry)} is not an exact tool name; list one tool name per entry, without wildcards, commas or spaces`,
+          );
+      }
   }
 }
 
@@ -131,6 +148,8 @@ export function validateFrontmatter(
     if (frontmatter[field] !== undefined && typeof frontmatter[field] !== "boolean")
       invalid(field, "must be a boolean");
   validateArrayFields(frontmatter, invalid);
+  const conflict = approvalConflict(frontmatter, []);
+  if (conflict) invalid("approvalTools", conflict);
   if (
     frontmatter.model !== undefined &&
     (typeof frontmatter.model !== "string" || !frontmatter.model)
@@ -206,6 +225,44 @@ export function composeFrontmatter(
     effective[field] = applyArrayModifiers(inherited, entries);
   }
   return effective;
+}
+
+/** The tool names gated for the owner's approval, with `+name`/`-name` edits applied. */
+export function approvalToolNames(frontmatter: DefinitionFrontmatter): string[] {
+  const entries = (frontmatter.approvalTools ?? []).map((entry) => entry.trim()).filter(Boolean);
+  return applyArrayModifiers([], entries);
+}
+
+/**
+ * The cause when a gated name is also granted or excluded, naming both fields, else undefined. A
+ * tool is granted (a plain or `+` entry of `tools`, or a required pelegate tool), excluded
+ * (`excludeTools`, a `-` entry of `tools`) or approval-gated, never two of them. With no `tools`
+ * field the default set cannot be listed, so only the explicit fields are checked; the gate holds
+ * such a call whether or not pi also has the tool by default.
+ */
+export function approvalConflict(
+  frontmatter: DefinitionFrontmatter,
+  requiredTools: readonly string[],
+): string | undefined {
+  const gated = approvalToolNames(frontmatter);
+  if (gated.length === 0) return undefined;
+  const tools = normalizedToolNames(frontmatter.tools);
+  const grantedPatterns = tools
+    .filter((tool) => tool[0] !== "-")
+    .map((tool) => tool.replace(/^\+/u, ""));
+  const excludedPatterns = [
+    ...normalizedToolNames(frontmatter.excludeTools),
+    ...tools.filter((tool) => tool[0] === "-").map((tool) => tool.slice(1)),
+  ];
+  for (const name of gated) {
+    if (requiredTools.includes(name))
+      return `${JSON.stringify(name)} is also a required pelegate tool of every child, which is always granted. A tool is granted or approval-gated, not both: remove it from approvalTools.`;
+    if (grantedPatterns.some((pattern) => matchesToolPattern(pattern, name)))
+      return `${JSON.stringify(name)} is also granted in the tools field. A tool is granted or approval-gated, not both: remove it from tools to gate it, or from approvalTools to grant it.`;
+    if (excludedPatterns.some((pattern) => matchesToolPattern(pattern, name)))
+      return `${JSON.stringify(name)} is also excluded (excludeTools or a "-" entry of tools). A tool is excluded or approval-gated, not both: remove it from the exclusion to gate it, or from approvalTools to keep it excluded.`;
+  }
+  return undefined;
 }
 
 export function bodyModeOf(frontmatter: DefinitionFrontmatter): BodyMode {

@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
+import { approvalToolsFromEnv, APPROVAL_TOOLS_ENV as READER_ENV } from "../adapters/env-reader.ts";
 import { CLAUDE_CHILD_PREAMBLE } from "../core/claude-launch.ts";
 import {
   buildLaunch,
   childEnv,
   contractEnv,
+  APPROVAL_TOOLS_ENV,
   ENV_PROGRAM,
   matchesEnvPattern,
   type LaunchContract,
@@ -435,4 +437,23 @@ test("a harness-less input is the pi launch (explicit pi equals absent)", () => 
   const absent = buildLaunch(input({}, { cleanEnv: false })).params.argv;
   const explicit = buildLaunch(input({ harness: "pi" }, { cleanEnv: false })).params.argv;
   assert.deepEqual(explicit, absent);
+});
+
+test("approval tools: the contract env carries the gated names, and the child reads exactly them", () => {
+  assert.equal(APPROVAL_TOOLS_ENV, READER_ENV, "the writer and the reader name one variable");
+  const env = contractEnv({ ...contract, approvalTools: ["bash", "mcp__srv__t"] });
+  assert.equal(env[APPROVAL_TOOLS_ENV], "bash,mcp__srv__t");
+  assert.deepEqual(approvalToolsFromEnv(env), ["bash", "mcp__srv__t"]);
+});
+
+test("approval tools off: no variable is set, so a child's environment is what it was", () => {
+  for (const approvalTools of [undefined, []]) {
+    const env = contractEnv({ ...contract, ...(approvalTools ? { approvalTools } : {}) });
+    assert.equal(APPROVAL_TOOLS_ENV in env, false);
+    assert.deepEqual(approvalToolsFromEnv(env), []);
+  }
+  assert.deepEqual(approvalToolsFromEnv({ [APPROVAL_TOOLS_ENV]: " bash , ,write " }), [
+    "bash",
+    "write",
+  ]);
 });

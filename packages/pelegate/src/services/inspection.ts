@@ -15,6 +15,7 @@
 
 import { parseResultRef } from "../kinds/result-ref.ts";
 import type { HcBackend } from "../ports/hc.ts";
+import type { AgentState } from "../ports/records.ts";
 import type { DefinitionCatalog, DefinitionSummary } from "../ports/definitions.ts";
 import type { EvidencePage, EvidenceStore, MailboxStore, SessionReader } from "../ports/store.ts";
 import type {
@@ -181,8 +182,13 @@ export class AgentInspectionService implements InspectionService {
         );
       const read = await hc.read(terminalId, { lines: settings.inspect.lines }, signal);
       const cut = tailBytes(read.text, settings.inspect.maxBytes);
+      const approval = this.#heldApproval(found.value.mailbox, state);
       return ok({
         label,
+        ...(approval !== undefined ? { approval } : {}),
+        ...((state.approvalGrants?.length ?? 0) > 0
+          ? { approvalGrants: state.approvalGrants! }
+          : {}),
         terminalId,
         liveness: merged?.liveness ?? (terminal.state === "live" ? "live" : "finished"),
         activity: merged?.activity ?? terminal.status?.state ?? "unknown",
@@ -215,6 +221,19 @@ export class AgentInspectionService implements InspectionService {
       }
       throw error;
     }
+  }
+
+  /** The held call with its arguments in full (from its request record), or undefined. */
+  #heldApproval(
+    mailbox: Parameters<Pick<MailboxStore, "list">["list"]>[0],
+    state: AgentState,
+  ): InspectResult["approval"] {
+    const pending = state.pendingApproval;
+    if (!pending) return undefined;
+    const asked = this.#d.store
+      .list(mailbox, ["approvalRequest"])
+      .find((stored) => stored.record.id === pending.id);
+    return asked ? { ...pending, args: asked.record.args } : { ...pending, args: {} };
   }
 
   // -- read_agent_transcript ------------------------------------------------------------------

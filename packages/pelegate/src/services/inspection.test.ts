@@ -548,3 +548,62 @@ test("readEvidence: evidence no mailbox of this owner names is not readable, eve
   await attach(w, mine);
   assert.ok((await inspection.readEvidence({ ref: mine.id })).ok);
 });
+
+// -- approval (#235) -------------------------------------------------------------------------------
+
+test("approval: a held call is on the listing row, and inspect shows its full args and the grants", async (t) => {
+  const { w, tracker, inspection } = setup(t);
+  const a = await launchAgent(w);
+  const id = w.ids.uuid();
+  const args = { command: "make deploy", env: { TARGET: "prod" } };
+  await w.store.append(a.mailbox, "approvalRequest", {
+    version: 1,
+    id,
+    runId: a.runId,
+    ownerSessionId: a.state.ownerSessionId,
+    scopeId: a.state.scopeId,
+    label: a.label,
+    createdAt: w.clock.now(),
+    kind: "approvalRequest",
+    requestId: a.requestId!,
+    toolName: "bash",
+    args,
+    expiresAt: w.clock.now() + 60_000,
+  });
+  w.store.writeState(a.mailbox, {
+    ...w.store.readState(a.mailbox)!,
+    pendingApproval: { id, tool: "bash", expiresAt: w.clock.now() + 60_000 },
+    approvalGrants: ["write"],
+  });
+  w.hc.setReadText(a.term!.address, "screen");
+  await started(tracker);
+  const listed = await inspection.listAgents();
+  assert.ok(listed.ok);
+  assert.deepEqual(listed.value.agents[0]?.pendingApproval, {
+    id,
+    tool: "bash",
+    expiresAt: w.clock.now() + 60_000,
+  });
+  const out = await inspection.inspect("worker");
+  assert.ok(out.ok);
+  assert.deepEqual(out.value.approval, {
+    id,
+    tool: "bash",
+    expiresAt: w.clock.now() + 60_000,
+    args,
+  });
+  assert.deepEqual(out.value.approvalGrants, ["write"]);
+});
+
+test("approval: with nothing held, neither the row nor inspect mention approval (feature off)", async (t) => {
+  const { w, tracker, inspection } = setup(t);
+  await launchAgent(w);
+  await started(tracker);
+  const listed = await inspection.listAgents();
+  assert.ok(listed.ok);
+  assert.equal("pendingApproval" in listed.value.agents[0]!, false);
+  const out = await inspection.inspect("worker");
+  assert.ok(out.ok);
+  assert.equal("approval" in out.value, false);
+  assert.equal("approvalGrants" in out.value, false);
+});

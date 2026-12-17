@@ -28,6 +28,8 @@ export interface DeliveryState {
   /** The active request already settled; its result is being written or collected. */
   completionPending: boolean;
   pendingAskId?: string;
+  /** The tool call the recipient holds for the owner's decision. */
+  pendingApprovalId?: string;
 }
 
 export type DropReason =
@@ -80,6 +82,8 @@ function judge(record: AnyRecord, injection: Injection, state: DeliveryState): V
   }
   if (state.activeRequestId !== target || state.completionPending) return "stale";
   if ("askId" in record && record.askId !== state.pendingAskId) return "stale";
+  // A decision names the call held now; a revoke names a tool and needs no pending call.
+  if ("approvalId" in record && record.approvalId !== state.pendingApprovalId) return "stale";
   if (injection === "prompt") return state.idle ? "accept" : "hold";
   return "accept";
 }
@@ -88,6 +92,7 @@ function judge(record: AnyRecord, injection: Injection, state: DeliveryState): V
 function advance(state: DeliveryState, record: AnyRecord, injection: Injection): DeliveryState {
   if (injection === "notify") return state;
   const next: DeliveryState = { ...state };
+  if ("approvalId" in record) delete next.pendingApprovalId;
   if (refersTo(record) === undefined) next.activeRequestId = record.id;
   if ("askId" in record) delete next.pendingAskId;
   // A prompt or interrupt starts a turn; a steer joins the running one.
@@ -133,7 +138,9 @@ export function planDelivery(
     }
     seen.add(id);
     const injection = def.delivery.injection;
-    if (blocked) {
+    // An `answer` resolves a wait inside the process and is not injected, so no held record blocks
+    // it, and it never blocks later ones.
+    if (blocked && injection !== "answer") {
       plan.held.push(stored);
       continue;
     }

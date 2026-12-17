@@ -168,3 +168,28 @@ test("inspect_agent: no usage published, no usage reported (not zero)", async ()
   );
   assert.equal("usage" in run.details, false);
 });
+
+test("inspect_agent: a held call shows its args in full inside a tool-arguments envelope, and the grants", async () => {
+  const h = makeToolContext();
+  const now = h.ctx.clock.now();
+  const args = { command: "make deploy", env: { TARGET: "prod" } };
+  h.stubs.inspection.setResult("inspect", {
+    ok: true,
+    value: {
+      ...inspectResult(),
+      approval: { id: "appr-1", tool: "bash", expiresAt: now + 30_000, args },
+      approvalGrants: ["write"],
+    },
+  });
+  const run = await registerOne(inspectAgent, { ctx: h.ctx }).run({ agent: "reviewer" });
+  assert.match(run.text, /awaiting-approval: bash \(approval appr-1, 30s left\)/);
+  assert.ok(run.text.includes('<pelegate from="child:reviewer" kind="tool-arguments">'), run.text);
+  assert.ok(run.text.includes('"command": "make deploy"') && run.text.includes('"TARGET": "prod"'));
+  assert.match(run.text, /Run-scoped grants.*: write\./);
+  assert.match(run.text, /answer_tool_call/);
+  const plain = await (async () => {
+    h.stubs.inspection.setResult("inspect", { ok: true, value: inspectResult() });
+    return await registerOne(inspectAgent, { ctx: h.ctx }).run({ agent: "reviewer" });
+  })();
+  assert.doesNotMatch(plain.text, /awaiting-approval|Run-scoped grants/, "negative control");
+});

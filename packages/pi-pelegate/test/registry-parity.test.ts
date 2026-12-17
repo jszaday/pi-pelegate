@@ -29,6 +29,8 @@ const KIND_NAMES = {
   reply: true,
   ask: true,
   ownerMessage: true,
+  approvalRequest: true,
+  approvalAnswer: true,
   result: true,
   peerMessage: true,
 } satisfies Record<KindName, true>;

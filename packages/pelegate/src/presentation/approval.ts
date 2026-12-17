@@ -1,0 +1,32 @@
+// How an agent that holds a tool call for the owner's decision is shown (#235).
+
+import type { PendingApproval } from "../ports/records.ts";
+
+const MS_PER_SECOND = 1000; // pelegate-protocol: milliseconds in a second
+const SECONDS_PER_MINUTE = 60; // pelegate-protocol: seconds in a minute
+const ARGS_INDENT = 2; // pelegate-protocol: display indent of a call's arguments
+
+/** The arguments of a held call as the owner reads them: pretty JSON, never shortened. */
+export function formatArgs(args: Record<string, unknown>): string {
+  return JSON.stringify(args, null, ARGS_INDENT);
+}
+
+/** `3m 05s`, `42s` or `expired`: the time until `expiresAt`. */
+export function timeLeft(expiresAt: number, now: number): string {
+  const seconds = Math.ceil((expiresAt - now) / MS_PER_SECOND);
+  if (seconds <= 0) return "expired";
+  if (seconds < SECONDS_PER_MINUTE) return `${seconds}s`;
+  const minutes = Math.floor(seconds / SECONDS_PER_MINUTE);
+  return `${minutes}m ${String(seconds % SECONDS_PER_MINUTE).padStart(String(SECONDS_PER_MINUTE).length, "0")}s`;
+}
+
+/** `awaiting-approval: bash (approval <id>, 3m 05s left)`: the text of a pending approval. */
+export function approvalState(pending: PendingApproval, now: number): string {
+  const left = timeLeft(pending.expiresAt, now);
+  return `awaiting-approval: ${pending.tool} (approval ${pending.id}, ${left === "expired" ? "expired" : `${left} left`})`;
+}
+
+/** `, awaiting-approval: ...` for a row with a pending approval; "" when none. */
+export function approvalClause(agent: { pendingApproval?: PendingApproval }, now: number): string {
+  return agent.pendingApproval ? `, ${approvalState(agent.pendingApproval, now)}` : "";
+}

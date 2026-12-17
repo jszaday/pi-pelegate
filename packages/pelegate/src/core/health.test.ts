@@ -39,6 +39,7 @@ test("inactivity: each herdsman exclusion keeps an agent from being stale", () =
     { presentation: "blocked" as const },
     { activeRequestId: undefined },
     { pendingAskId: "ask" },
+    { pendingApprovalId: "approval" },
     { interruptPending: true },
     { resultPending: true },
     { lastActivityAt: undefined },

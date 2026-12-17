@@ -16,6 +16,7 @@ import type {
 } from "../ports/definitions.ts";
 import type { Settings } from "../settings/schema.ts";
 import {
+  approvalToolNames,
   bodyModeOf,
   composeFrontmatter,
   contextInheritance,
@@ -317,7 +318,7 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
         skillPaths: skillRefs.map((skill) => skill.path),
         requiredTools: options.requiredTools?.(definition) ?? [],
       });
-      return { args, dispose };
+      return { args, approvalTools: approvalToolNames(definition.frontmatter), dispose };
     } catch (error) {
       await dispose();
       throw error;

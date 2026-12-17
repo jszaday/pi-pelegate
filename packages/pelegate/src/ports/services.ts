@@ -14,9 +14,12 @@ import type { DefinitionSummary } from "./definitions.ts";
 import type { HcInterruptResult, HcStatusState, TerminalId } from "./hc.ts";
 import type {
   AgentLifecycle,
+  ApprovalDecision,
+  ApprovalScope,
   Attachment,
   BackgroundTaskSummary,
   ModelSource,
+  PendingApproval,
   UsageTotals,
 } from "./records.ts";
 import type { EvidencePage, EvidencePageRequest, TranscriptEntry } from "./store.ts";
@@ -38,6 +41,8 @@ export type ServiceErrorCode =
   | "not_live"
   /** reply_agent without a pending await_owner question. */
   | "no_pending_ask"
+  /** answer_tool_call for a held call that is not pending (unknown, answered, expired, withdrawn). */
+  | "no_pending_approval"
   /** await_owner while another question is pending. */
   | "ask_pending"
   /** delegation.contextRetirement refuses to resume this session, or a retired child to start one. */
@@ -195,6 +200,41 @@ export interface MessagingService extends Lifecycle {
   interrupt(request: AgentMessageRequest, signal?: AbortSignal): Promise<Outcome<InterruptReceipt>>;
   /** Answers the agent's pending ask; `no_pending_ask` otherwise. */
   reply(request: AgentMessageRequest, signal?: AbortSignal): Promise<Outcome<MessageReceipt>>;
+  /**
+   * Decides a tool call the agent holds for approval (or revokes a run-scoped grant);
+   * `no_pending_approval` with the cause when the call is not pending (#235).
+   */
+  answerToolCall(
+    request: AnswerToolCallRequest,
+    signal?: AbortSignal,
+  ): Promise<Outcome<ApprovalReceipt>>;
+}
+
+/** `answer_tool_call` input, after schema validation. */
+export interface AnswerToolCallRequest {
+  agent: string;
+  decision: ApprovalDecision;
+  /** The request id from the approval notice: `approve` and `deny`. */
+  approvalId?: string;
+  /** The tool whose run-scoped grant to withdraw: `revoke`. */
+  tool?: string;
+  /** Text the child sees with a denial. */
+  reason?: string;
+  /** `approve` only; default `once`. */
+  scope?: ApprovalScope;
+}
+
+export interface ApprovalReceipt {
+  label: string;
+  recordId: string;
+  requestId: string;
+  decision: ApprovalDecision;
+  /** The tool the decision concerns. */
+  tool: string;
+  approvalId?: string;
+  scope?: ApprovalScope;
+  /** The answering agent's id, as the child will see it. */
+  decidedBy: string;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -220,6 +260,8 @@ export interface AgentStatus {
   turn?: number;
   activeRequestId?: string;
   pendingAskId?: string;
+  /** A tool call the agent holds for the owner's decision; absent means none. */
+  pendingApproval?: PendingApproval;
   /** Summary of the active task, for the widget. */
   task?: string;
   startedAt?: number;
@@ -288,6 +330,8 @@ export interface AgentViewRow {
   inactiveMs?: number;
   interruptRecovery?: InterruptRecovery;
   parentLabel?: string;
+  /** The held tool call (`AgentStatus.pendingApproval`); the row's state is `blocked`. */
+  pendingApproval?: PendingApproval;
 }
 
 export interface BreadcrumbSegment {
@@ -403,6 +447,10 @@ export interface InspectResult {
   complete: boolean;
   truncated: boolean;
   foreground?: { pid: number; name: string; argv: string[] };
+  /** The tool call the agent holds for approval, with its arguments in full. */
+  approval?: { id: string; tool: string; expiresAt: number; args: Record<string, unknown> };
+  /** Tools approved for the rest of the current assignment (revocable). */
+  approvalGrants?: string[];
   /** The agent's own usage (`AgentStatus.usage`). */
   usage?: UsageTotals;
   /** Its usage plus its descendants' (`AgentStatus.treeUsage`). */

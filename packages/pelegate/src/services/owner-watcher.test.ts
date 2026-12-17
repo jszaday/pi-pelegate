@@ -1218,3 +1218,95 @@ test("a pass over a few hundred processed records reads the processed file once,
     `${counter.reads.length} reads of the processed file for ${RETAINED + 1} records`,
   );
 });
+
+// -- approval requests (#235) ----------------------------------------------------------------------
+
+async function writeApproval(
+  w: ServiceWorld,
+  agent: Awaited<ReturnType<typeof addAgent>>,
+  args: Record<string, unknown> = { command: "rm -rf build" },
+) {
+  return await w.store.append(agent.mailbox, "approvalRequest", {
+    version: 1,
+    id: w.ids.uuid(),
+    runId: agent.runId,
+    ownerSessionId: OWNER_SESSION_ID,
+    scopeId: w.identity.scopeId,
+    label: agent.label,
+    createdAt: w.clock.now(),
+    kind: "approvalRequest",
+    requestId: agent.requestId,
+    toolName: "bash",
+    args,
+    expiresAt: w.clock.now() + 60_000,
+  });
+}
+
+test("an approval request reaches the owner with the full args, the id, the deadline and how to answer", async (t) => {
+  const w = world(t);
+  const agent = await addAgent(w, "ops");
+  const asked = await writeApproval(w, agent, { command: "rm -rf build", cwd: "/work" });
+  await started(t, w);
+  assert.equal(w.notifier.delivered.length, 1);
+  const notice = w.notifier.delivered[0]!;
+  assert.equal(notice.kind, "approval");
+  assert.equal(notice.from, "ops");
+  assert.match(notice.content, /^<pelegate from="child:ops" kind="approval">/);
+  assert.ok(
+    notice.content.includes('"command":"rm -rf build"') && notice.content.includes("/work"),
+  );
+  assert.ok(notice.content.includes(asked.record.id));
+  assert.match(notice.content, /answer_tool_call/);
+  assert.match(notice.content, /the user has not approved/);
+  assert.equal(notice.details?.approvalId, asked.record.id);
+});
+
+test("an approval that was answered, ended in the state, or whose assignment settled is not delivered", async (t) => {
+  const w = world(t);
+  const answered = await addAgent(w, "answered");
+  const a = await writeApproval(w, answered);
+  await w.store.append(answered.mailbox, "approvalAnswer", {
+    version: 1,
+    id: w.ids.uuid(),
+    runId: answered.runId,
+    ownerSessionId: OWNER_SESSION_ID,
+    scopeId: w.identity.scopeId,
+    label: "answered",
+    createdAt: w.clock.now(),
+    kind: "approvalAnswer",
+    requestId: answered.requestId,
+    decision: "deny",
+    approvalId: a.record.id,
+    decidedBy: OWNER_SESSION_ID,
+  });
+  const expired = await addAgent(w, "expired");
+  const e = await writeApproval(w, expired);
+  w.store.writeState(expired.mailbox, {
+    ...w.store.readState(expired.mailbox)!,
+    lastApproval: { id: e.record.id, tool: "bash", outcome: "expired", at: w.clock.now() },
+  });
+  const settled = await addAgent(w, "settled");
+  await writeApproval(w, settled);
+  await writeResult(w, settled);
+  const open = await addAgent(w, "open");
+  await writeApproval(w, open, { command: "echo still waiting" });
+  await started(t, w);
+  const approvals = w.notifier.delivered.filter((n) => n.kind === "approval");
+  assert.equal(approvals.length, 1, "only the open one");
+  assert.ok(approvals[0]!.content.includes("still waiting"));
+  assert.equal(w.store.isProcessed(answered.mailbox, "owner", a.record.id), true);
+});
+
+test("an approval notice written while the owner was down is delivered at start, once", async (t) => {
+  const w = world(t);
+  const agent = await addAgent(w, "ops");
+  await writeApproval(w, agent);
+  const first = await started(t, w);
+  assert.equal(w.notifier.delivered.filter((n) => n.kind === "approval").length, 1);
+  await first.stop();
+  const again = build(w);
+  await again.start();
+  await settle();
+  t.after(() => again.stop());
+  assert.equal(w.notifier.delivered.filter((n) => n.kind === "approval").length, 1, "no repeat");
+});

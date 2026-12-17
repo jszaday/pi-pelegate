@@ -2,6 +2,7 @@
 // (amendment A6); a tool task exports its ToolDef and ships an isolated registration test.
 
 import type { ToolDef } from "../ports/tool.ts";
+import { answerToolCall } from "./answer-tool-call.ts";
 import { delegateAgent } from "./delegate-agent.ts";
 import { inspectAgent } from "./inspect-agent.ts";
 import { interruptAgent } from "./interrupt-agent.ts";
@@ -21,6 +22,7 @@ export const TOOLS: readonly ToolDef[] = [
   steerAgent,
   interruptAgent,
   replyAgent,
+  answerToolCall,
   stopAgent,
   inspectAgent,
   readAgentTranscript,

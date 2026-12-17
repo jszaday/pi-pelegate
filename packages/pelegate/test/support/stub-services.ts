@@ -118,6 +118,17 @@ export const stubMessaging = (): Stub<MessagingService> =>
     steer: () => ok(receipt()),
     interrupt: () => ok({ ...receipt(), hc: { key: "Escape", outcome: "stopped" } }),
     reply: () => ok(receipt()),
+    answerToolCall: () =>
+      ok({
+        label: "reviewer",
+        recordId: "rec-1",
+        requestId: "req-1",
+        decision: "approve" as const,
+        tool: "bash",
+        approvalId: "appr-1",
+        scope: "once" as const,
+        decidedBy: "owner-session",
+      }),
   });
 
 export const stubInspection = (): Stub<InspectionService> =>

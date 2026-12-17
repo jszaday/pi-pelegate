@@ -1334,6 +1334,9 @@ export class StatusTrackerService implements StatusTracker {
       ...(status.activeRequestId !== undefined ? { activeRequestId: status.activeRequestId } : {}),
       ...(status.lastActivityAt !== undefined ? { lastActivityAt: status.lastActivityAt } : {}),
       ...(status.pendingAskId !== undefined ? { pendingAskId: status.pendingAskId } : {}),
+      ...(status.pendingApproval !== undefined
+        ? { pendingApprovalId: status.pendingApproval.id }
+        : {}),
       interruptPending: row.interruptRecovery !== undefined || state.pendingInterrupt !== undefined,
       resultPending: facts.completionPending,
       ...(row.interruptRecovery !== undefined ? { interruptRecovery: row.interruptRecovery } : {}),

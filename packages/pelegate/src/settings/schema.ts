@@ -1,4 +1,5 @@
 import { Type, type Static, type TSchema } from "typebox";
+import { approvalSection } from "./sections/approval.ts";
 import { delegationSection } from "./sections/delegation.ts";
 import { evidenceSection } from "./sections/evidence.ts";
 import { hcSection } from "./sections/hc.ts";
@@ -22,6 +23,7 @@ export const SettingsSchema = Type.Object(
     hc: hcSection,
     launch: launchSection,
     delegation: delegationSection,
+    approval: approvalSection,
     health: healthSection,
     mailbox: mailboxSection,
     evidence: evidenceSection,
@@ -88,12 +90,27 @@ export const DEFAULTS: Settings = (() => {
   return out as Settings;
 })();
 
-/** `lesser <= greater`, or `lesser < greater` when `strict`. */
+/** `lesser <= greater`, or `lesser < greater` when `strict`; `lesser + reserve <= greater` with a `reserve`. */
 export interface Constraint {
   lesser: string;
   greater: string;
   strict?: true;
+  /** Fixed amount the lesser value needs on top of itself, such as a record envelope around a payload. */
+  reserve?: number;
+  /**
+   * Only the lesser key is reset when the pair breaks. For a constraint added after the greater key
+   * existed: a user who tuned `greater` and never touched `lesser` keeps their setting, and the
+   * code that uses `lesser` clamps to what `greater` allows.
+   */
+  lesserOnly?: true;
 }
+
+/**
+ * Bytes a tool-approval request record needs besides its arguments: the envelope, ids, tool name
+ * and deadline. The record carries the arguments as a JSON object, so its size is this plus the
+ * argument bytes; the cross-check below keeps that under the mailbox limits (design-tool-approval.md).
+ */
+export const APPROVAL_RECORD_RESERVE_BYTES = 2048;
 
 export const CONSTRAINTS: readonly Constraint[] = [
   { lesser: "mailbox.payloadLimitBytes", greater: "mailbox.protocolLimitBytes" },
@@ -105,4 +122,10 @@ export const CONSTRAINTS: readonly Constraint[] = [
   { lesser: "delegation.maxConcurrentChildren", greater: "delegation.maxScopeAgents" },
   { lesser: "mailbox.resultInlineMaxBytes", greater: "mailbox.payloadLimitBytes" },
   { lesser: "evidence.snapshotMaxBytes", greater: "evidence.totalMaxBytes" },
+  {
+    lesser: "approval.argsMaxBytes",
+    greater: "mailbox.payloadLimitBytes",
+    reserve: APPROVAL_RECORD_RESERVE_BYTES,
+    lesserOnly: true,
+  },
 ];

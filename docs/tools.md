@@ -84,6 +84,23 @@ Result: confirmation, with a reminder that the reply is not user approval; the r
 
 Failure cases: as for `steer_agent`, and an agent with no pending question (`no_pending_ask`).
 
+### `answer_tool_call`
+
+Purpose: decide a tool call that a direct agent holds for the owner's approval (#235), or withdraw a run-scoped grant. A definition lists such tools in `approvalTools` (`docs/usage.md`); the child can call them, and each call waits in pi's `tool_call` hook until the owner answers, `approval.waitMs` passes (the call is then denied and the owner gets an attention message, nothing is killed) or the agent is interrupted or stopped (the request is withdrawn). The decision is the owner agent's own: the record carries `decidedBy`, the child sees "approved/denied by owner agent <id>", and nothing implies the user approved.
+
+Parameters:
+
+- `agent` (string, required): label of a live agent the caller owns.
+- `decision` (`approve` | `deny` | `revoke`, required): approve runs the real tool with the arguments the owner was shown (a change made to them during the hold blocks the call); deny blocks it with the reason; revoke withdraws a run-scoped grant.
+- `approvalId` (string): the approval id from the notice, `list_agents` or `inspect_agent`. Required for approve and deny; refused with revoke.
+- `tool` (string): the tool whose grant to withdraw. Required for revoke only.
+- `reason` (string, optional): why; shown to the agent with a denial.
+- `scope` (`once` | `run`, optional, approve only): `once` (default) covers this call; `run` lets later calls to the same tool run without asking until the agent's current assignment ends (a new assignment clears it). Argument patterns are not supported (#238).
+
+Result: confirmation that the answer record is written (the agent applies it when it reads its mailbox), with the approval id, scope and decider.
+
+Failure cases: a malformed label (`invalid_request`); an unknown agent (`not_found`); an agent that is not live or has no active assignment (`not_live`); a request that is not pending, with the cause (already answered, expired, withdrawn, a different call is held, unknown id) or a revoke of a tool with no grant (`no_pending_approval`); contradictory parameters (`invalid_request`). First settle wins: an answer that loses a race is refused with the cause.
+
 ### `stop_agent`
 
 Purpose: stop an agent the caller owns and its owned descendants, abandoning unfinished assignments. It is only for abandoning unfinished work: a finished agent's terminal closes by itself once the caller has its result (see `delegate_agent`). First every member of the subtree is fenced, so none can start an agent (`owner_stopping`) or be woken by notices about its children. Then the agents are reaped top-down, the target first, each with `terminal.interrupt`, a wait of `delegation.stopGraceMs`, `terminal.kill`, then `terminal.rm` once the terminal has finished; after each level the subtree is read again, so an agent started meanwhile is reaped too, up to `delegation.stopMaxRounds` levels. The saved pi session is kept, so `resume_agent` can continue it later. It does not complete the work or restart it.
@@ -104,7 +121,7 @@ Parameters:
 
 - `agent` (string, required): label of an agent the caller owns.
 
-Result: the terminal id, liveness, activity, the agent's usage and its usage with descendants when published (input, output, cache read, cache write and cost, as in pi's footer), the foreground process when known, and the screen text inside a `<pelegate from="child:<label>">` envelope. Notes say when the output is incomplete (`hc` returned partial text) or truncated at `inspect.maxBytes`.
+Result: the terminal id, liveness, activity, a held tool call (tool, approval id, time left and its arguments in full, inside a `<pelegate from="child:<label>" kind="tool-arguments">` envelope) and the run-scoped grants, the agent's usage and its usage with descendants when published (input, output, cache read, cache write and cost, as in pi's footer), the foreground process when known, and the screen text inside a `<pelegate from="child:<label>">` envelope. Notes say when the output is incomplete (`hc` returned partial text) or truncated at `inspect.maxBytes`.
 
 Failure cases: a malformed label (`invalid_request`); an unknown agent (`not_found`); an agent with no terminal left, or `hc` unreachable (`hc_unavailable`).
 
@@ -143,7 +160,7 @@ Parameters:
 
 - `include_finished` (boolean, optional): also list finished agents.
 
-Result: one line per agent (with its usage, and its usage with descendants when that differs, when published) and per enabled definition (name, origin only when it is not `global`, harness `pi` or `claude`, model when set; the structured result lists each definition as `{ name, harness }`), with the disabled definitions named on one line, a line such as `3 finished hidden; call list_agents with include_finished: true to see them` when some are hidden, the permitted models when applicable, and warnings such as unreadable mailboxes or definition files that were skipped.
+Result: one line per agent (an agent waiting on a tool call shows `awaiting-approval: <tool> (approval <id>, <time> left)`; with its usage, and its usage with descendants when that differs, when published) and per enabled definition (name, origin only when it is not `global`, harness `pi` or `claude`, model when set; the structured result lists each definition as `{ name, harness }`), with the disabled definitions named on one line, a line such as `3 finished hidden; call list_agents with include_finished: true to see them` when some are hidden, the permitted models when applicable, and warnings such as unreadable mailboxes or definition files that were skipped.
 
 Failure cases: `hc` or the store unreadable (`hc_unavailable`, `io`); the listing still names what could be read where it can.
 

@@ -117,6 +117,61 @@ test("an interrupt is injected as an interrupt; a prompt waits for the turn to e
   assert.deepEqual(ids(quiet.deliver), [uuid(14)]);
 });
 
+const approvalAnswer = (seq: number, id: string, approvalId: string): StoredRecord => ({
+  seq,
+  record: {
+    ...env(id),
+    kind: "approvalAnswer",
+    requestId: REQ,
+    decision: "approve",
+    approvalId,
+    decidedBy: "o",
+  },
+});
+const PENDING = uuid(40);
+
+test("an approval answer is never held behind an earlier prompt record, even mid-turn (R2)", () => {
+  const state: DeliveryState = { ...running, pendingApprovalId: PENDING };
+  const plan = planDelivery(
+    [request(1, uuid(41)), approvalAnswer(2, uuid(42), PENDING)],
+    "child",
+    kinds,
+    state,
+    new Set(),
+  );
+  assert.deepEqual(ids(plan.held), [uuid(41)], "the queued prompt waits for the turn to end");
+  assert.deepEqual(ids(plan.deliver), [uuid(42)], "the answer passes it");
+  assert.equal(plan.deliver[0]?.injection, "answer");
+  assert.deepEqual(plan.dropped, []);
+});
+
+test("an approval answer for another call is stale; after the answer the pending id is gone", () => {
+  const state: DeliveryState = { ...running, pendingApprovalId: PENDING };
+  const wrong = planDelivery(
+    [approvalAnswer(1, uuid(43), uuid(99))],
+    "child",
+    kinds,
+    state,
+    new Set(),
+  );
+  assert.deepEqual(
+    wrong.dropped.map((d) => d.reason),
+    ["stale"],
+  );
+  const none = planDelivery(
+    [approvalAnswer(1, uuid(44), PENDING)],
+    "child",
+    kinds,
+    running,
+    new Set(),
+  );
+  assert.deepEqual(
+    none.dropped.map((d) => d.reason),
+    ["stale"],
+    "no call is held: stale",
+  );
+});
+
 test("a reply is stale unless it answers the pending ask", () => {
   const state: DeliveryState = { ...running, idle: true, pendingAskId: ASK };
   assert.deepEqual(
