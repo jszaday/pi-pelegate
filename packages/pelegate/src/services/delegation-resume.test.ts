@@ -108,6 +108,31 @@ test("resume by result ref continues the session file in its recorded cwd under 
   assert.equal(world.w.store.list(first.mailbox, ["result"]).length, 1);
 });
 
+test("resume relaunches with the model and thinking the agent ran with, without the override gate", async (t) => {
+  const world = await newWorld(t);
+  const first = await settledAgent(world, "worker");
+  world.w.store.writeState(first.mailbox, {
+    ...world.w.store.readState(first.mailbox)!,
+    model: "other/model",
+    thinking: "high",
+  });
+  expectOk(await resume(world, "result:worker#1"));
+  const argv = world.runs[1]!.argv;
+  assert.equal(argv[argv.lastIndexOf("--model") + 1], "other/model");
+  assert.equal(world.catalog.plans[1]!.options.thinking, "high");
+  assert.ok(!argv.includes("owner/model"), "the owner's own model is still not injected");
+  // The stored choice is not a new request: the plan carries no model option (gate is off here).
+  assert.equal(world.catalog.plans[1]!.options.model, undefined);
+});
+
+test("resume adds no model or thinking when the agent reported none", async (t) => {
+  const world = await newWorld(t);
+  await settledAgent(world, "worker");
+  expectOk(await resume(world, "result:worker#1"));
+  assert.ok(!world.runs[1]!.argv.includes("--model"));
+  assert.equal(world.catalog.plans[1]!.options.thinking, undefined);
+});
+
 test("resume keeps the session's last published usage until the child publishes again", async (t) => {
   const world = await newWorld(t);
   const first = await settledAgent(world, "worker");

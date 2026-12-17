@@ -40,7 +40,8 @@ const fullSchema = () =>
       model: Type.Optional(
         Type.String({
           minLength: 1,
-          description: "Exact permitted provider/model ID for this assignment.",
+          description:
+            "provider/model ID for this assignment, if the owner's settings permit it. Omit to use the definition's model, then the host default.",
         }),
       ),
       thinking: Type.Optional(
@@ -94,7 +95,7 @@ export const delegateAgent: ToolDef<DelegateSchema> = {
       return notAllowed(
         params.model !== undefined ? "model" : "thinking",
         "Model overrides are disabled.",
-        "Omit `model` and `thinking`, or ask the user to enable `delegation.allowAgentModelOverrides`.",
+        "Omit `model` and `thinking` to use the default, or ask the user to set `delegation.allowAgentModelOverrides` to true in their global (not project) pelegate settings.",
       );
     if (params.cwd !== undefined && !cwdAllowed(ctx))
       return notAllowed(

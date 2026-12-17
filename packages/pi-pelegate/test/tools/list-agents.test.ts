@@ -168,17 +168,24 @@ test("list_agents: definitions show origin and enabled state; models and warning
   assert.match(run.text, /^Disabled: ship\.$/m);
   assert.doesNotMatch(run.text, /^- ship/m);
   assert.doesNotMatch(run.text, /enabled/);
-  assert.match(run.text, /Models you may pass as `model`: p\/m, q\/n\./);
+  assert.match(run.text, /Models you may pass as `model`: patterns p\/m, q\/n \(/);
   assert.match(run.text, /^Warning: skipped broken\.md/m);
 });
 
-test("list_agents: models are omitted when overrides are off, and an empty list says none", async () => {
+test("list_agents: overrides off says how to turn them on, and an empty list says any model", async () => {
   const h = makeToolContext();
   const t = registerOne(listAgents, { ctx: h.ctx });
   h.stubs.inspection.setResult("listAgents", { ok: true, value: listing() });
-  assert.doesNotMatch((await t.run({})).text, /Models you may pass/);
+  const off = (await t.run({})).text;
+  assert.doesNotMatch(off, /Models you may pass/);
+  assert.match(
+    off,
+    /Model overrides are off.*delegation\.allowAgentModelOverrides to true.*global \(not project\)/,
+  );
   h.stubs.inspection.setResult("listAgents", { ok: true, value: listing({ models: [] }) });
-  assert.match((await t.run({})).text, /Models you may pass as `model`: none\./);
+  const any = (await t.run({})).text;
+  assert.match(any, /Models you may pass as `model`: any model\./);
+  assert.doesNotMatch(any, /Model overrides are off/);
 });
 
 test("list_agents: an empty roster says so and points at delegate_agent", async () => {

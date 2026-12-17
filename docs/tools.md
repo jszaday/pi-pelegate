@@ -18,15 +18,15 @@ Parameters:
 - `task` (string, required): the assignment. State the purpose and the expected output and include everything the agent needs, since it does not see the caller's conversation.
 - `label` (string, optional): the agent's label. A label based on the definition is chosen when omitted.
 - `files` (array of strings, optional): readable local file paths or result refs handed to the agent as evidence.
-- `model` (string, optional): exact `provider/model` ID for this assignment. Present only when `delegation.allowAgentModelOverrides` is on.
-- `thinking` (string, optional): one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. Present only when `delegation.allowAgentModelOverrides` is on.
+- `model` (string, optional): `provider/model` ID for this assignment; omitted, the agent runs the definition's model, then the host default. Present only when `delegation.allowAgentModelOverrides` is on, and refused unless it matches an entry of `delegation.allowedAgentModels` (exact id or pattern; an empty list allows any model). A Claude Code child gets it as `--model`.
+- `thinking` (string, optional): one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. Present only when `delegation.allowAgentModelOverrides` is on. Refused for a Claude Code child, which takes no thinking level yet (#68).
 - `cwd` (string, optional): execution directory for the agent; relative paths resolve against the caller's directory. Present only for a top-level owner when `delegation.allowAgentCwdOverride` is on.
 
 Result: a confirmation naming the definition and label, a reminder that the result and questions arrive as messages, and any warnings. The request id, working directory, run id, terminal id, session id and the `hc attach <terminal>` command are in the structured details, not the model-facing text; the user finds the attach command in `/pelegate`.
 
 Once the caller has received the agent's result, pelegate closes the agent's terminal by itself (`delegation.closeOnResult`, after `delegation.closeOnResultDelayMs`), together with any descendant still live. The mailbox, evidence and pi session file stay, so `read_evidence` keeps working and `resume_agent` continues the agent in a fresh terminal; that is how to follow up on a finished agent.
 
-Failure cases: an empty `task` or `definition`, or a malformed `label` or `thinking` value (`invalid_request`); `model`, `thinking` or `cwd` sent while their setting is off, or `cwd` from a child (`not_allowed`); an unknown definition (`not_found`); the depth limit (`depth_exceeded`); the per-owner or per-scope agent cap (`capacity`); a label already used by a live agent (`label_taken`); `hc` not running or incompatible (`hc_unavailable`); a child that failed to start or did not report in time (`launch_failed`, `startup_timeout`), after which the launch is rolled back; a call from a child whose own context is retired while `delegation.contextRetirement` is on and its assignment is active (`retired`); and an aborted call (`aborted`), also rolled back.
+Failure cases: an empty `task` or `definition`, or a malformed `label` or `thinking` value (`invalid_request`); `model`, `thinking` or `cwd` sent while their setting is off, a `model` that matches no `delegation.allowedAgentModels` entry, or `cwd` from a child (`not_allowed`); `thinking` for a Claude Code definition (`invalid_request`); an unknown definition (`not_found`); the depth limit (`depth_exceeded`); the per-owner or per-scope agent cap (`capacity`); a label already used by a live agent (`label_taken`); `hc` not running or incompatible (`hc_unavailable`); a child that failed to start or did not report in time (`launch_failed`, `startup_timeout`), after which the launch is rolled back; a call from a child whose own context is retired while `delegation.contextRetirement` is on and its assignment is active (`retired`); and an aborted call (`aborted`), also rolled back.
 
 ### `resume_agent`
 
@@ -137,7 +137,7 @@ Failure cases: an empty `ref` (`invalid_request`); an unknown ref or evidence id
 
 ### `list_agents`
 
-Purpose: list the agents the caller owns with their lifecycle, liveness, activity and terminal, and the agent definitions it may delegate to. Finished agents (settled or exited, with their result already delivered to the caller) are hidden unless `include_finished` is set or `ui.showFinishedAgents` is on, and the listing says how many are hidden. When model overrides are enabled it also lists the models that may be passed. It is for control and recovery decisions, not progress polling: results arrive as messages. Its prompt guidance also carries pelegate's delegation rules (see the skill).
+Purpose: list the agents the caller owns with their lifecycle, liveness, activity and terminal, and the agent definitions it may delegate to. Finished agents (settled or exited, with their result already delivered to the caller) are hidden unless `include_finished` is set or `ui.showFinishedAgents` is on, and the listing says how many are hidden. When model overrides are enabled it also lists the `delegation.allowedAgentModels` patterns that may be passed (or says any model may be), and when they are off it says so and how to turn them on. It is for control and recovery decisions, not progress polling: results arrive as messages. Its prompt guidance also carries pelegate's delegation rules (see the skill).
 
 Parameters:
 

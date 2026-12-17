@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Changed
+
+- `delegation.allowedAgentModels` entries are now patterns: an entry without `*` is an exact id as before, and `*` matches any run of characters including `/` (`anthropic/*`, `*haiku*`); case-sensitive, and an empty list still allows any model once `delegation.allowAgentModelOverrides` is on. Both settings stay off by default and never project-overridable. (#234)
+- `resume_agent` relaunches with the model and thinking level the agent last ran with, instead of only the definition's model, without re-checking the override gate. (#234)
+- A per-call `model` reaches a Claude Code child as `--model`, and a per-call `thinking` for one is refused before launch with the cause (#68) and the action. Refusals of a model override name the setting to change and say it belongs in the global, not project, settings. `list_agents` shows the allowed model patterns (or any model), and says model overrides are off and how to turn them on when they are. (#234)
+
 ## [0.4.0] - 2026-12-16
 
 ### Added

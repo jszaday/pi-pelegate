@@ -117,6 +117,7 @@ test("delegate_agent: model, thinking and cwd are refused at runtime when their 
   assert.equal(model.isError, true);
   assert.match(model.text, /`model` is not allowed/);
   assert.match(model.text, /delegation\.allowAgentModelOverrides/);
+  assert.match(model.text, /to true in their global \(not project\) pelegate settings/);
   assert.match(model.text, /\(code: not_allowed\)/);
   const thinking = await t.run({ definition: "d", task: "t", thinking: "high" });
   assert.match(thinking.text, /`thinking` is not allowed/);

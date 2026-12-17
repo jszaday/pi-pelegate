@@ -145,6 +145,12 @@ interface LaunchTarget {
   task: PreparedMessage;
   model?: string;
   thinking?: string;
+  /**
+   * Resume: the model and thinking level the agent last reported. They relaunch it as it ran,
+   * without the override gate, because a resume is not a new choice.
+   */
+  keepModel?: string;
+  keepThinking?: string;
   /** The child's depth. */
   depth: number;
   coreId: string;
@@ -499,7 +505,7 @@ export class Delegation implements DelegationService {
       return fail(
         "not_allowed",
         `Model override ${JSON.stringify(request.model)} was refused: delegation.allowAgentModelOverrides is false.`,
-        "Omit `model` to use the definition's model, or ask the user to enable delegation.allowAgentModelOverrides in their global pelegate settings.",
+        "Omit `model` to use the definition's model, or ask the user to set delegation.allowAgentModelOverrides to true in their global (not project) pelegate settings.",
         { model: request.model },
       );
     if (
@@ -535,6 +541,13 @@ export class Delegation implements DelegationService {
     if (badCwd) return badCwd;
     const definition = await this.#definition(request.definition, cwd, depth.value, signal);
     if (!definition.ok) return definition;
+    if (request.thinking !== undefined && definition.value.frontmatter.harness === "claude")
+      return fail(
+        "invalid_request",
+        `Thinking level ${JSON.stringify(request.thinking)} was refused: agent ${definition.value.name} runs on Claude Code, which does not take a thinking level from pelegate yet (issue #68).`,
+        "Omit `thinking`; a `model` is still passed through.",
+        { thinking: request.thinking, definition: definition.value.name },
+      );
     const files = await prepareAttachments(
       this.#d,
       REQUEST_ATTACHMENTS,
@@ -643,6 +656,8 @@ export class Delegation implements DelegationService {
         coreId: hello.core.id,
         session: info,
         entry,
+        ...(entry.state.model === undefined ? {} : { keepModel: entry.state.model }),
+        ...(entry.state.thinking === undefined ? {} : { keepThinking: entry.state.thinking }),
       },
       signal,
     );
@@ -724,10 +739,11 @@ export class Delegation implements DelegationService {
       );
     let plan: LaunchPlan;
     try {
+      const thinking = target.thinking ?? target.keepThinking;
       plan = await catalog.plan(target.definition, {
         cwd: target.cwd,
         ...(target.model === undefined ? {} : { model: target.model }),
-        ...(target.thinking === undefined ? {} : { thinking: target.thinking }),
+        ...(thinking === undefined ? {} : { thinking }),
       });
     } catch (error) {
       if (isAbortError(error) || signal.aborted) throw error;
@@ -736,7 +752,7 @@ export class Delegation implements DelegationService {
         ? fail(
             "not_allowed",
             message,
-            "Pick a model from delegation.allowedAgentModels, or omit `model`.",
+            "Add a matching pattern to delegation.allowedAgentModels in the global (not project) pelegate settings, or omit `model` to use the default.",
             { model: target.model },
           )
         : fail(
@@ -746,6 +762,10 @@ export class Delegation implements DelegationService {
             { definition: target.definition.name },
           );
     }
+    // The plan gates only a requested model, so the stored model is appended here: the last
+    // --model wins in pi and outranks the definition's own.
+    if (target.keepModel !== undefined)
+      plan = { ...plan, args: [...plan.args, "--model", target.keepModel] };
     let reservation: Outcome<Reserved>;
     try {
       signal.throwIfAborted();
