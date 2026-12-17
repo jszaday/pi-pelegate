@@ -102,6 +102,14 @@ function isEnvProperty(p: any): boolean {
 }
 
 /** Scan `srcDir` (the src/ root of package `options.pkg`). Test files are exempt. */
+/** The layers whose rule allows node:* imports, from the config, for the error message. */
+function nodeLayers(config: LayersConfig): string {
+  return Object.entries(config.LAYER_RULES)
+    .filter(([, rule]) => rule.node)
+    .map(([name]) => name)
+    .join(", ");
+}
+
 export function checkLayers(
   srcDir: string,
   config: LayersConfig = defaultConfig,
@@ -340,7 +348,7 @@ export function checkLayers(
         if (!rule.node)
           report(
             where,
-            `"${spec}" imported in layer "${layer}"; node:* is allowed only in settings, backend, store, definitions, adapters and roots, so reach it through a port`,
+            `"${spec}" imported in layer "${layer}"; node:* is allowed only in ${nodeLayers(config)}, so reach it through a port`,
           );
         else if (rule.typesOnly && !imp.typeOnly)
           report(
