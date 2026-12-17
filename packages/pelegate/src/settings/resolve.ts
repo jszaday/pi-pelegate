@@ -5,6 +5,7 @@ import {
   FIELDS,
   FIELD_BY_KEY,
   SettingsSchema,
+  type Constraint,
   type Field,
   type Settings,
 } from "./schema.ts";
@@ -217,8 +218,12 @@ function enforceConstraints(
     for (;;) {
       const lo = values.get(c.lesser) as number;
       const hi = values.get(c.greater) as number;
-      const need = lo + (c.reserve ?? 0);
+      const need = lo * (c.factor ?? 1) + (c.reserve ?? 0);
       if (c.strict ? need < hi : need <= hi) break;
+      if (c.adjust) {
+        adjustPair(c, lo, hi, need, values, sources, issues, labelOf);
+        break;
+      }
       // A lesser-only pair guards a value the user set. The default stays: a user who tuned the
       // greater key down keeps it, and the runtime clamps the lesser (argsLimitBytes).
       if (c.lesserOnly && lo === FIELD_BY_KEY.get(c.lesser)!.default) break;
@@ -248,6 +253,40 @@ function enforceConstraints(
       });
     }
   }
+}
+
+/**
+ * Moves one side of a broken pair to the nearest value that satisfies it. The key keeps the layer
+ * that set it (the layer of the pair's other key when it was the default), and the issue names the
+ * value, the rule and the action.
+ */
+function adjustPair(
+  c: Constraint,
+  lo: number,
+  hi: number,
+  need: number,
+  values: Map<string, unknown>,
+  sources: Map<string, Source>,
+  issues: Issue[],
+  labelOf: (source: Source) => string,
+): void {
+  const factor = c.factor ?? 1;
+  const reserve = c.reserve ?? 0;
+  const moved = c.adjust === "greater" ? c.greater : c.lesser;
+  const other = c.adjust === "greater" ? c.lesser : c.greater;
+  const next = c.adjust === "greater" ? need : Math.floor((hi - reserve) / factor);
+  const sourceOf = (key: string) => sources.get(key) ?? "default";
+  const layer: Source = sourceOf(moved) !== "default" ? sourceOf(moved) : sourceOf(other);
+  // Both default means the pair is valid by construction (a test checks), so layer is never "default" here.
+  values.set(moved, next);
+  sources.set(moved, layer);
+  const times = factor === 1 ? "" : `${factor} x `;
+  const plus = reserve ? ` + ${reserve}` : "";
+  issues.push({
+    key: moved,
+    layer: layer === "default" ? "global" : layer,
+    message: `"${c.lesser}" = ${lo} needs "${c.greater}" = ${hi} to be at least ${times}"${c.lesser}"${plus}: "${moved}" was ${c.adjust === "greater" ? "raised" : "lowered"} to ${next}. Set both values in ${labelOf(layer)} so the pair is consistent.`,
+  });
 }
 
 function build(values: Map<string, unknown>): Settings {

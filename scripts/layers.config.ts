@@ -45,6 +45,7 @@ export const LAYER_PATHS: Record<string, string[]> = {
   kinds: ["pelegate/kinds/"],
   backend: ["pelegate/backend/"],
   store: ["pelegate/store/"],
+  journal: ["pelegate/journal/"],
   definitions: ["pelegate/definitions/"],
   core: ["pelegate/core/"],
   services: ["pelegate/services/"],
@@ -136,6 +137,18 @@ export const LAYER_RULES: Record<string, LayerRule> = {
     node: true,
     pi: "none",
     typebox: "any",
+    env: false,
+    otherPackages: false,
+  },
+  // The change-journal format, writer and tail reader (docs/design-mailbox-journal.md). Its own
+  // layer, not `store/`: it is pure frame logic plus a small file-system port, it needs nothing
+  // from ports or kinds, and keeping store imports out lets slice 6 put the notice hook in `store/`
+  // (which will then import this layer) without a cycle. Nothing imports it yet.
+  journal: {
+    imports: [],
+    node: true,
+    pi: "none",
+    typebox: "none",
     env: false,
     otherPackages: false,
   },

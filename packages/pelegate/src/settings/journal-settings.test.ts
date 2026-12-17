@@ -1,0 +1,211 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { FRAME_PREFIX_BYTES } from "../journal/format.ts";
+import { resolveSettings, serializeSettings, settingsFromSnapshot } from "./resolve.ts";
+import {
+  CONSTRAINTS,
+  DEFAULTS,
+  FIELDS,
+  FIELD_BY_KEY,
+  JOURNAL_FRAME_PREFIX_RESERVE_BYTES,
+} from "./schema.ts";
+
+const msgs = (r: { issues: { message: string }[] }) => r.issues.map((i) => i.message).join("\n");
+
+test("journal defaults and bounds are those of design section 12.8", () => {
+  const want: Record<string, [number, number, number]> = {
+    reconcileMs: [60000, 5000, 3600000],
+    segmentMaxBytes: [1048576, 65536, 67108864],
+    retainedSegments: [2, 2, 64],
+    segmentRetentionMs: [600000, 60000, 604800000],
+    frameMaxBytes: [4096, 1024, 16384],
+    tailReopenAttempts: [3, 1, 20],
+    noticeGraceMs: [5000, 500, 300000],
+    quietWindowMs: [7200000, 60000, 172800000],
+    registryRefreshMs: [30000, 1000, 600000],
+    registryStaleMs: [90000, 2000, 1800000],
+  };
+  const journal = FIELDS.filter((f) => f.section === "journal");
+  assert.deepEqual(journal.map((f) => f.name).sort(), Object.keys(want).sort());
+  for (const f of journal) {
+    const [def, min, max] = want[f.name]!;
+    assert.deepEqual([f.default, f.schema.minimum, f.schema.maximum], [def, min, max], f.key);
+    assert.equal(f.projectOverridable, false, `${f.key} is machine-level`);
+  }
+});
+
+test("the settings and the format agree: two frame prefixes are the reserve, and the cap minimum holds a maximal header", () => {
+  assert.equal(JOURNAL_FRAME_PREFIX_RESERVE_BYTES, 2 * FRAME_PREFIX_BYTES);
+  assert.equal(FIELD_BY_KEY.get("journal.frameMaxBytes")!.schema.minimum, 1024);
+  // 2 x 16394 against the 65536 minimum: the rule can never break within the bounds
+  const frame = FIELD_BY_KEY.get("journal.frameMaxBytes")!.schema;
+  const segment = FIELD_BY_KEY.get("journal.segmentMaxBytes")!.schema;
+  assert.ok(2 * frame.maximum! + JOURNAL_FRAME_PREFIX_RESERVE_BYTES <= segment.minimum!);
+});
+
+/** [rule, raw settings that break it, key that moves, value it moves to, raw settings that just satisfy it]. */
+const BREAKS: [string, Record<string, unknown>, string, number, Record<string, unknown>][] = [
+  [
+    "retention at least twice reconcile (retention raised)",
+    { journal: { reconcileMs: 3600000 } },
+    "journal.segmentRetentionMs",
+    7200000,
+    { journal: { reconcileMs: 300000 } }, // 600000 = 2 x 300000, equal is fine
+  ],
+  [
+    "retention below twice a custom reconcile",
+    { journal: { reconcileMs: 60000, segmentRetentionMs: 119999 } },
+    "journal.segmentRetentionMs",
+    120000,
+    { journal: { reconcileMs: 60000, segmentRetentionMs: 120000 } },
+  ],
+  [
+    "notice grace at most half of reconcile (grace lowered)",
+    { journal: { noticeGraceMs: 30001 } },
+    "journal.noticeGraceMs",
+    30000,
+    { journal: { noticeGraceMs: 30000 } },
+  ],
+  [
+    "grace follows a shorter reconcile",
+    { journal: { reconcileMs: 5000 } },
+    "journal.noticeGraceMs",
+    2500,
+    { journal: { reconcileMs: 10000 } },
+  ],
+  [
+    "quiet window at least twice mailbox.gcIntervalMs (window raised)",
+    { journal: { quietWindowMs: 60000 } },
+    "journal.quietWindowMs",
+    7200000,
+    { journal: { quietWindowMs: 7200000 } },
+  ],
+  [
+    "quiet window follows a longer gc interval",
+    { mailbox: { gcIntervalMs: 86400000 } },
+    "journal.quietWindowMs",
+    172800000,
+    { mailbox: { gcIntervalMs: 3600000 } },
+  ],
+  [
+    "registry stale at least twice refresh (stale raised)",
+    { journal: { registryStaleMs: 59999 } },
+    "journal.registryStaleMs",
+    60000,
+    { journal: { registryStaleMs: 60000 } },
+  ],
+  [
+    "stale follows a slower refresh",
+    { journal: { registryRefreshMs: 600000 } },
+    "journal.registryStaleMs",
+    1200000,
+    { journal: { registryRefreshMs: 45000 } }, // 90000 default stale = 2 x 45000
+  ],
+];
+
+test("each cross-field rule fails on a value that breaks it and holds on the boundary", () => {
+  for (const [rule, broken, key, to, fine] of BREAKS) {
+    const r = resolveSettings(broken, undefined, false, { global: "G.json" });
+    const [section, name] = key.split(".") as [string, string];
+    assert.equal(
+      (r.settings as never as Record<string, Record<string, number>>)[section]![name],
+      to,
+      rule,
+    );
+    const issue = r.issues.find((i) => i.key === key);
+    assert.ok(issue, `${rule}: an issue names the moved key`);
+    assert.match(issue.message, /G\.json/, `${rule}: names where to fix it`);
+    assert.match(issue.message, /raised|lowered/, rule);
+    assert.equal(r.issues.length, 1, `${rule}: only the broken pair is reported: ${msgs(r)}`);
+    const ok = resolveSettings(fine, undefined, false);
+    assert.deepEqual(ok.issues, [], `${rule}: boundary value is accepted`);
+  }
+});
+
+test("every rule is a registered constraint with the factor and reserve the design gives", () => {
+  const rules = CONSTRAINTS.filter(
+    (c) => c.greater.startsWith("journal.") || c.lesser.startsWith("journal."),
+  );
+  assert.deepEqual(
+    rules.map((c) => [c.lesser, c.greater, c.factor, c.reserve ?? 0, c.adjust]),
+    [
+      ["journal.reconcileMs", "journal.segmentRetentionMs", 2, 0, "greater"],
+      ["journal.frameMaxBytes", "journal.segmentMaxBytes", 2, 20, "lesser"],
+      ["journal.noticeGraceMs", "journal.reconcileMs", 2, 0, "lesser"],
+      ["mailbox.gcIntervalMs", "journal.quietWindowMs", 2, 0, "greater"],
+      ["journal.registryRefreshMs", "journal.registryStaleMs", 2, 0, "greater"],
+    ],
+  );
+});
+
+test("every rule can be met inside the moved key's own bounds, at the other key's extremes", () => {
+  for (const c of CONSTRAINTS.filter((x) => x.adjust)) {
+    const lesser = FIELD_BY_KEY.get(c.lesser)!.schema;
+    const greater = FIELD_BY_KEY.get(c.greater)!.schema;
+    const factor = c.factor ?? 1;
+    const reserve = c.reserve ?? 0;
+    if (c.adjust === "greater") {
+      assert.ok(
+        lesser.maximum! * factor + reserve <= greater.maximum!,
+        `${c.greater} can be raised to fit ${c.lesser} at its maximum`,
+      );
+    } else {
+      assert.ok(
+        Math.floor((greater.minimum! - reserve) / factor) >= lesser.minimum!,
+        `${c.lesser} can be lowered to fit ${c.greater} at its minimum`,
+      );
+    }
+  }
+});
+
+test("the frame and segment rule would lower the cap if its bounds ever allowed a break", () => {
+  const frame = FIELD_BY_KEY.get("journal.frameMaxBytes")!;
+  const saved = frame.schema.maximum;
+  frame.schema.maximum = 100000; // widen the bound only for this check: the shipped bounds cannot break the rule
+  try {
+    const r = resolveSettings(
+      { journal: { segmentMaxBytes: 65536, frameMaxBytes: 40000 } },
+      undefined,
+      false,
+    );
+    assert.equal(r.settings.journal.frameMaxBytes, Math.floor((65536 - 20) / 2));
+    assert.match(msgs(r), /"journal\.frameMaxBytes" was lowered/);
+    const fits = resolveSettings(
+      { journal: { segmentMaxBytes: 65536, frameMaxBytes: 32758 } },
+      undefined,
+      false,
+    );
+    assert.deepEqual(fits.issues, []);
+  } finally {
+    frame.schema.maximum = saved;
+  }
+});
+
+test("an adjusted value is not silently changed back: a snapshot of it resolves clean and keeps it", () => {
+  const r = resolveSettings({ journal: { reconcileMs: 3600000 } }, undefined, false);
+  assert.equal(r.settings.journal.segmentRetentionMs, 7200000);
+  const back = settingsFromSnapshot(JSON.parse(JSON.stringify(serializeSettings(r.settings))));
+  assert.deepEqual(back.issues, []);
+  assert.deepEqual(back.settings, r.settings);
+  assert.equal(
+    r.sources.get("journal.segmentRetentionMs"),
+    "global",
+    "reported as derived from a global value",
+  );
+});
+
+test("out-of-bounds journal values fall back to their defaults with the bound named, and untouched defaults resolve clean", () => {
+  assert.deepEqual(resolveSettings({}, undefined, false).settings.journal, DEFAULTS.journal);
+  for (const [key, bad] of [
+    ["reconcileMs", 4999],
+    ["retainedSegments", 1],
+    ["frameMaxBytes", 1023],
+    ["frameMaxBytes", 16385],
+    ["tailReopenAttempts", 0],
+    ["registryStaleMs", 1999],
+  ] as const) {
+    const r = resolveSettings({ journal: { [key]: bad } }, undefined, false);
+    assert.equal(r.settings.journal[key], DEFAULTS.journal[key], `${key}=${bad}`);
+    assert.match(msgs(r), new RegExp(`journal\\.${key}`));
+  }
+});
