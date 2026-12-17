@@ -1390,35 +1390,46 @@ test("watch falls back to polling every mailbox.watchFallbackPollMs and reports 
 /**
  * A clock for tests of real fs events: polls (positive delays) run on `fake` and so fire only when
  * the test advances it, while the watcher's zero-delay debounce of an fs event runs for real.
- * `nextDebounce` resolves once a debounce has run, and rejects if none does within five seconds.
+ * `debounces()` counts the debounces that have run.
  */
 function pollOnFakeClock(fake: FakeClock) {
-  const waiting: (() => void)[] = [];
+  let debounced = 0;
   const clock: Clock = {
     now: () => fake.now(),
     setTimeout(fn, delayMs) {
       if (delayMs > 0) return fake.setTimeout(fn, delayMs);
       const handle = setTimeout(() => {
         fn();
-        for (const wake of waiting.splice(0)) wake();
+        debounced += 1;
       }, 0);
       return { cancel: () => clearTimeout(handle) };
     },
     setInterval: (fn, intervalMs) => fake.setInterval(fn, intervalMs),
     sleep: (delayMs, signal) => fake.sleep(delayMs, signal),
   };
-  const nextDebounce = () =>
-    new Promise<void>((resolve, reject) => {
-      const guard = setTimeout(
-        () => reject(new Error("no fs event reached the watcher within 5 s")),
-        5000,
-      );
-      waiting.push(() => {
-        clearTimeout(guard);
-        resolve();
-      });
-    });
-  return { clock, nextDebounce };
+  return { clock, debounces: () => debounced };
+}
+
+/**
+ * Repeats `action` (if any) every few real ms until `done()` holds, and fails after five real
+ * seconds. FSEvents (macOS) starts a watch on a thread of its own, so a change made within a few
+ * ms of `fs.watch` returning can go unreported (the store's fallback poll covers that gap; these
+ * tests keep the poll off). Each repeat is a fresh change, so the first one the live watch sees
+ * ends the wait. Never use it where a repeat could satisfy `done` without an event.
+ */
+async function eventually(
+  what: string,
+  done: () => boolean,
+  action?: () => unknown,
+): Promise<void> {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    await action?.();
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    if (done()) return;
+    if (Date.now() > deadline)
+      throw new Error(`no fs event reached the watcher within 5 s: ${what}`);
+  }
 }
 
 test("watch sees a change through fs.watch before any poll (real clock, poll set to its maximum)", async () => {
@@ -1435,19 +1446,17 @@ test("watch sees a change through fs.watch before any poll (real clock, poll set
   let notify!: () => void;
   const changed = new Promise<void>((resolve) => (notify = resolve));
   const stop = store.watch(box(), notify);
-  // The guard is cleared once the race is over: left pending, it would keep the test process alive
-  // for its full five seconds after the last test finished.
-  let guard: ReturnType<typeof setTimeout> | undefined;
+  let fired = false;
+  void changed.then(() => (fired = true));
   try {
-    await store.append(box(), "request", request(1));
-    await Promise.race([
-      changed,
-      new Promise((_, reject) => {
-        guard = setTimeout(() => reject(new Error("fs.watch never fired")), 5000);
-      }),
-    ]);
+    // Appends until the watch reports one: on macOS the first can land before the watch is live.
+    let n = 0;
+    await eventually(
+      "append",
+      () => fired,
+      () => store.append(box(), "request", request(++n)),
+    );
   } finally {
-    clearTimeout(guard);
     stop();
   }
 });
@@ -1571,7 +1580,7 @@ test("watchAll(scope) reports its own mailboxes' state, not another scope's", ()
 });
 
 test("watchAll does not call back when a wake-up changed nothing in scope", async () => {
-  const { clock, nextDebounce } = pollOnFakeClock(ws.clock);
+  const { clock, debounces } = pollOnFakeClock(ws.clock);
   const store = new FileMailboxStore({
     mailboxRoot: ws.mailboxRoot,
     peersRoot: ws.peersRoot,
@@ -1585,15 +1594,24 @@ test("watchAll does not call back when a wake-up changed nothing in scope", asyn
   const stop = store.watchAll(() => calls++, { scopeId: "scope-a" });
   try {
     // The directory event is real, the signature is unchanged: no callback.
-    const woken = nextDebounce();
-    chmodSync(mine, 0o700);
-    utimesSync(mine, new Date(), new Date());
-    await woken;
+    const before = debounces();
+    await eventually(
+      "a touch of the mailbox",
+      () => debounces() > before,
+      () => {
+        chmodSync(mine, 0o700);
+        utimesSync(mine, new Date(), new Date());
+      },
+    );
     assert.equal(calls, 0, "an event with no change in scope is not reported");
-    const written = nextDebounce();
-    store.writeState(mine, agentState({ scopeId: "scope-a", label: "one", cwd: "/z" }));
-    await written;
-    assert.equal(calls, 1, "a real change is, through the mailbox's own watch");
+    let n = 0;
+    await eventually(
+      "a state write",
+      () => calls > 0,
+      () =>
+        store.writeState(mine, agentState({ scopeId: "scope-a", label: "one", cwd: `/z${n++}` })),
+    );
+    assert.ok(calls >= 1, "a real change is, through the mailbox's own watch");
   } finally {
     stop();
   }
@@ -1802,7 +1820,7 @@ test("watchAll sees a state written into a mailbox claimed by another process, l
   });
   // The poll runs on the fake clock, so it fires only when advanced: a callback after the state
   // write can come only from fs.watch, however long the poll has backed off.
-  const { clock, nextDebounce } = pollOnFakeClock(ws.clock);
+  const { clock } = pollOnFakeClock(ws.clock);
   const options = {
     mailboxRoot: ws.mailboxRoot,
     peersRoot: ws.peersRoot,
@@ -1814,11 +1832,15 @@ test("watchAll sees a state written into a mailbox claimed by another process, l
   const watcher = new FileMailboxStore(options);
   const writer = new FileMailboxStore(options);
   mkdirSync(ws.mailboxRoot, { recursive: true });
+  // The claim comes before the watch: a directory created within moments of a watch starting can
+  // go unreported by FSEvents (macOS) for good, and only its being claimed matters here. Its scope
+  // is unknown until a state is written, which is what makes watchAll watch it.
+  const mailbox = writer.locate("scope-a", "late");
+  const release = writer.claim(mailbox);
   let seen = 0;
   const stop = watcher.watchAll(() => seen++, { scopeId: "scope-a" });
   // Raw watches, only to log which event drove the callback.
   const events: string[] = [];
-  const mailbox = writer.locate("scope-a", "late");
   const spy = (dir: string, name: string) => {
     try {
       return fs.watch(dir, { persistent: false }, (type, file) =>
@@ -1829,22 +1851,26 @@ test("watchAll sees a state written into a mailbox claimed by another process, l
     }
   };
   const rootSpy = spy(ws.mailboxRoot, "root");
-  let mailboxSpy: ReturnType<typeof spy>;
+  const mailboxSpy = spy(mailbox, "mailbox");
   try {
     // Let the poll back off: ticks at 50, 150, 350 and 750 ms leave the next one at about 1550 ms.
     ws.clock.advance(900);
     assert.equal(seen, 0, "nothing changed yet");
-    const claimed = nextDebounce();
-    const release = writer.claim(mailbox);
-    mailboxSpy = spy(mailbox, "mailbox");
-    await claimed;
     // A claim is held while the child starts, long enough for the poll to back off again.
     ws.clock.advance(1000);
     release();
     const seenBeforeWrite = seen;
-    const reported = nextDebounce();
-    writer.writeState(mailbox, agentState({ scopeId: "scope-a", label: "late" }));
-    await reported;
+    // Written until the mailbox's new watch reports one: the first can land before it is live.
+    let n = 0;
+    await eventually(
+      "the state write",
+      () => seen > seenBeforeWrite,
+      () =>
+        writer.writeState(
+          mailbox,
+          agentState({ scopeId: "scope-a", label: "late", cwd: `/w${n++}` }),
+        ),
+    );
     t.diagnostic(`events: ${events.join("; ")}`);
     assert.ok(
       seen > seenBeforeWrite,

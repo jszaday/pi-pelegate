@@ -1112,10 +1112,17 @@ const realPause = (ms: number) => new Promise<void>((resolve) => setTimeout(reso
 const FS_ATTEMPT_MS = 10;
 const FS_ATTEMPTS = 200;
 
-/** Fake ms until `done`, giving fs.watch real time; fails if it needs the fallback poll. */
-async function untilWatched(w: ServiceWorld, done: () => boolean): Promise<number> {
+/** Fake ms until `done`, making `change` each attempt and giving fs.watch real time; fails if it needs the fallback poll. */
+async function untilWatched(
+  w: ServiceWorld,
+  done: () => boolean,
+  change: () => void,
+): Promise<number> {
   const start = w.clock.now();
   for (let i = 0; i < FS_ATTEMPTS && !done(); i++) {
+    // Repeated: FSEvents (macOS) starts a watch on a thread of its own, so a change made within a
+    // few ms of fs.watch returning can go unreported until the fallback poll.
+    change();
     await realPause(FS_ATTEMPT_MS);
     await w.clock.advanceAsync(1);
   }
@@ -1131,8 +1138,12 @@ test("status: a shown agent's state write reaches the view before the fallback p
   const a = await launchAgent(w, { state: { contextPercent: 10 } });
   await started(tracker);
   await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
-  w.store.writeState(a.mailbox, { ...a.state, contextPercent: 55, updatedAt: w.clock.now() });
-  const took = await untilWatched(w, () => tracker.snapshot().agents[0]?.contextPercent === 55);
+  const took = await untilWatched(
+    w,
+    () => tracker.snapshot().agents[0]?.contextPercent === 55,
+    () =>
+      w.store.writeState(a.mailbox, { ...a.state, contextPercent: 55, updatedAt: w.clock.now() }),
+  );
   assert.ok(
     took < w.settings.mailbox.watchFallbackPollMs,
     `took ${took} ms, not under the ${w.settings.mailbox.watchFallbackPollMs} ms poll`,
