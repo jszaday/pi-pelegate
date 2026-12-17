@@ -80,6 +80,11 @@ export class FakeCatalog implements DefinitionCatalog {
       throw new Error(
         `Model override ${JSON.stringify(options.model)} refused: it is not in delegation.allowedAgentModels.`,
       );
+    if (
+      options.thinking !== undefined &&
+      !["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(options.thinking)
+    )
+      throw new Error(`Thinking level ${JSON.stringify(options.thinking)} is not valid.`);
     this.plans.push({ definition: def.name, options });
     return {
       args: [...this.planArgs, ...(options.model === undefined ? [] : ["--model", options.model])],

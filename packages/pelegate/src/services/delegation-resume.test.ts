@@ -125,6 +125,44 @@ test("resume relaunches with the model and thinking the agent ran with, without 
   assert.equal(world.catalog.plans[1]!.options.model, undefined);
 });
 
+test("a stored thinking level that is not valid, or a blank stored model, is ignored with a warning and does not block the resume", async (t) => {
+  const world = await newWorld(t);
+  const first = await settledAgent(world, "worker");
+  world.w.store.writeState(first.mailbox, {
+    ...world.w.store.readState(first.mailbox)!,
+    model: "  ",
+    thinking: "turbo",
+  });
+  const out = expectOk(await resume(world, "result:worker#1"));
+  assert.equal(out.warnings.filter((w) => /"turbo".*not valid/.test(w)).length, 1);
+  assert.equal(out.warnings.filter((w) => /blank/.test(w)).length, 1);
+  assert.equal(world.catalog.plans.at(-1)!.options.thinking, undefined);
+  assert.ok(!world.runs[1]!.argv.includes("--model"));
+});
+
+test("resume keeps a stored model that the gate would now refuse, since a resume is not a new choice", async (t) => {
+  const world = await newWorld(t, {
+    settings: settingsWith({
+      delegation: { allowAgentModelOverrides: true, allowedAgentModels: ["x/y"] },
+    }),
+  });
+  world.catalog.allowedModels = ["x/y"];
+  const first = await settledAgent(world, "worker");
+  world.w.store.writeState(first.mailbox, {
+    ...world.w.store.readState(first.mailbox)!,
+    model: "other/model",
+  });
+  const out = expectOk(await resume(world, "result:worker#1"));
+  assert.deepEqual(out.warnings, []);
+  const argv = world.runs[1]!.argv;
+  assert.equal(argv[argv.lastIndexOf("--model") + 1], "other/model");
+  // Negative control: a requested model outside the list is still refused by the same fake.
+  expectFailure(
+    await world.svc.delegate({ definition: "scout", task: "t", model: "other/model" }),
+    "not_allowed",
+  );
+});
+
 test("resume adds no model or thinking when the agent reported none", async (t) => {
   const world = await newWorld(t);
   await settledAgent(world, "worker");

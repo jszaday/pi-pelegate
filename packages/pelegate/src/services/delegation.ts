@@ -151,6 +151,8 @@ interface LaunchTarget {
    */
   keepModel?: string;
   keepThinking?: string;
+  /** Warnings the launch adds to its result (resume: stored values that were ignored). */
+  notes?: string[];
   /** The child's depth. */
   depth: number;
   coreId: string;
@@ -656,8 +658,14 @@ export class Delegation implements DelegationService {
         coreId: hello.core.id,
         session: info,
         entry,
-        ...(entry.state.model === undefined ? {} : { keepModel: entry.state.model }),
+        ...(entry.state.model?.trim() ? { keepModel: entry.state.model.trim() } : {}),
         ...(entry.state.thinking === undefined ? {} : { keepThinking: entry.state.thinking }),
+        notes:
+          entry.state.model !== undefined && !entry.state.model.trim()
+            ? [
+                `The stored model ${JSON.stringify(entry.state.model)} is blank, so it was ignored and the agent resumes with its default model.`,
+              ]
+            : [],
       },
       signal,
     );
@@ -739,12 +747,28 @@ export class Delegation implements DelegationService {
       );
     let plan: LaunchPlan;
     try {
-      const thinking = target.thinking ?? target.keepThinking;
-      plan = await catalog.plan(target.definition, {
-        cwd: target.cwd,
-        ...(target.model === undefined ? {} : { model: target.model }),
-        ...(thinking === undefined ? {} : { thinking }),
-      });
+      const planWith = (thinking: string | undefined) =>
+        catalog.plan(target.definition, {
+          cwd: target.cwd,
+          ...(target.model === undefined ? {} : { model: target.model }),
+          ...(thinking === undefined ? {} : { thinking }),
+        });
+      try {
+        plan = await planWith(target.thinking ?? target.keepThinking);
+      } catch (error) {
+        // A stored thinking value pi no longer accepts must not block the resume: the catalog's
+        // own level check rejects it, so retry without it and say so.
+        if (
+          target.thinking !== undefined ||
+          target.keepThinking === undefined ||
+          !errorText(error).startsWith("Thinking level")
+        )
+          throw error;
+        (target.notes ??= []).push(
+          `The stored thinking level ${JSON.stringify(target.keepThinking)} is not valid, so it was ignored and the agent resumes with its default thinking level.`,
+        );
+        plan = await planWith(undefined);
+      }
     } catch (error) {
       if (isAbortError(error) || signal.aborted) throw error;
       const message = errorText(error);
@@ -1128,7 +1152,7 @@ export class Delegation implements DelegationService {
       });
       const launched = launchModel(built.params.argv);
       if (launched !== undefined) r.launchedModel = launched;
-      warnings = [...target.task.warnings, ...built.warnings];
+      warnings = [...target.task.warnings, ...(target.notes ?? []), ...built.warnings];
       // The child claims the mailbox as its first act (child-runtime), so the owner's startup
       // claim must be gone before the terminal exists. The state and request are already written,
       // so another owner process sees the label as taken; #inFlight covers this process.
