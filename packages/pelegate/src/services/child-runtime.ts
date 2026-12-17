@@ -1130,9 +1130,16 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     const { store, session } = this.#deps;
     const state = this.#readState();
     if (!state) return;
-    const records = store
-      .list(this.#mailbox, OWNER_TO_CHILD)
-      .filter((stored) => !this.#isProcessed(stored.record.id));
+    // Names only (#175): a directory listing per kind, no record file opened. A record already
+    // marked processed (by this process or on disk) is never read again, so a pass costs the listing
+    // plus the reads of what is new, not of every retained steer. There is no cursor, so a record
+    // whose file appears with a lower sequence number than one already processed is still found.
+    const records: StoredRecord[] = [];
+    for (const name of store.recordNames(this.#mailbox, OWNER_TO_CHILD)) {
+      if (this.#isProcessed(name.id)) continue;
+      const stored = name.read();
+      if (stored) records.push(stored);
+    }
     if (records.length === 0) return;
     const live: StoredRecord[] = [];
     const starting = state.lifecycle === "starting";
