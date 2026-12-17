@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import {
@@ -701,6 +701,70 @@ test("delivery A9: owner records are injected in sequence order with the mode of
   assertEnvelope(texts[1]!, "steer");
   assert.equal(fx.state().lastAck?.recordId, second.id);
   assert.equal(fx.w.store.isProcessed(fx.mailbox, "child", first.id), true);
+});
+
+/** Counts the record files a pass opens: `list` reads them all, `recordNames` only names them. */
+function countRecordReads(w: { store: object }): { reads: number } {
+  const counts = { reads: 0 };
+  const store = w.store as {
+    list: (...a: unknown[]) => { record: { kind: string } }[];
+    recordNames: (...a: unknown[]) => { read(): unknown }[];
+  };
+  const list = store.list.bind(store);
+  const names = store.recordNames.bind(store);
+  store.list = (...a) => {
+    const found = list(...a);
+    counts.reads += found.length;
+    return found;
+  };
+  store.recordNames = (...a) =>
+    names(...a).map((n) => ({
+      ...n,
+      read: () => {
+        counts.reads += 1;
+        return n.read();
+      },
+    }));
+  return counts;
+}
+
+test("delivery #175: a pass opens no record already marked processed, only the new one", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  for (let i = 0; i < 40; i++) await fx.send.steer(fx.firstRequest, `old ${i}`);
+  await fx.rt.poll();
+  assert.equal(fx.session.injections.length, 41);
+  const counts = countRecordReads(fx.w);
+  await fx.rt.poll();
+  assert.equal(counts.reads, 0, "a pass over 40 retained steers opens none of them");
+  await fx.send.steer(fx.firstRequest, "fresh");
+  await fx.rt.poll();
+  assert.equal(counts.reads, 1, "only the new steer is opened");
+  assert.ok(fx.session.injections.at(-1)!.text.includes("fresh"));
+});
+
+test("delivery #175: a record that appears below the highest processed sequence is still delivered", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  const first = await fx.send.steer(fx.firstRequest, "one");
+  await fx.send.steer(fx.firstRequest, "two");
+  await fx.send.steer(fx.firstRequest, "three");
+  await fx.rt.poll();
+  const late = await fx.send.steer(fx.firstRequest, "late");
+  // Put the new record's file under the sequence number of one already processed, as a rename from
+  // another writer could: a cursor above the highest processed sequence would never see it.
+  const dir = join(fx.mailbox, "to-child");
+  const files = readdirSync(dir);
+  const firstSeq = files.find((f) => f.includes(first.id))!.split("-")[0]!;
+  const lateFile = files.find((f) => f.includes(late.id))!;
+  fx.w.store.delete(fx.mailbox, "steer", first.id);
+  renameSync(join(dir, lateFile), join(dir, lateFile.replace(/^\d+/, firstSeq)));
+  await fx.rt.poll();
+  assert.ok(
+    fx.session.injections.at(-1)!.text.includes("late"),
+    "the low-sequence record is delivered",
+  );
+  assert.equal(fx.w.store.isProcessed(fx.mailbox, "child", late.id), true);
 });
 
 test("delivery FM-03: two identical payloads with different ids are both delivered; the same record twice once", async (t) => {
