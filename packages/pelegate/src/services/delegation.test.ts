@@ -123,11 +123,17 @@ test("the result reports the effective model and its source: override, definitio
   const pinned = expectOk(await delegate(world, { definition: "pinned", label: "d" }));
   assert.equal(pinned.modelSource, "definition");
   assert.equal(pinned.model, "def/model");
-  // Neither: the host default, named only because the owner's model is injected into the argv.
+  // Neither: the owner's model is injected into the argv, so it is named and labelled owner.
   world.catalog.planArgs = [];
-  const host = expectOk(await delegate(world, { label: "h" }));
+  const owner = expectOk(await delegate(world, { label: "h" }));
+  assert.equal(owner.modelSource, "owner");
+  assert.equal(owner.model, "owner/model");
+  assert.equal(world.w.store.readState(world.w.store.locate(SCOPE_ID, "h"))!.modelSource, "owner");
+  // No owner model either: nothing is named at launch, so the host's default applies.
+  world.svc = new Delegation({ ...world.deps, ownerModel: () => undefined });
+  const host = expectOk(await delegate(world, { label: "x" }));
   assert.equal(host.modelSource, "host default");
-  assert.equal(host.model, "owner/model");
+  assert.equal(host.model, undefined);
   // Negative control: a definition model is not reported as an override.
   assert.notEqual(pinned.modelSource, "override");
 });

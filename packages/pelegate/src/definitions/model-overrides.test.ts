@@ -43,6 +43,12 @@ test("patterns: * matches any run including /, everything else is literal and ca
   assert.equal(matchesModelPattern("a/*/c", "a/b/b/c"), true);
   assert.equal(matchesModelPattern("a*b*c", "acb"), false);
   assert.equal(matchesModelPattern("a*ab*b", "ab"), false, "parts may not overlap");
+  assert.equal(
+    matchesModelPattern("a*bb*b", "axbb"),
+    false,
+    "the last part may not reuse a middle part",
+  );
+  assert.equal(matchesModelPattern("a*bb*b", "axbbb"), true);
   assert.equal(matchesModelPattern("*", "anything/at/all"), true);
   assert.equal(matchesModelPattern("Anthropic/*", "anthropic/x"), false);
   assert.equal(matchesModelPattern("a?/x", "ab/x"), false, "? is not a metacharacter");

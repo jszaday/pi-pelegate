@@ -105,6 +105,11 @@ test("delegate_agent: the result states the effective model and its source, or s
   assert.equal(named.details["modelSource"], "override");
   h.stubs.delegation.setResult("delegate", {
     ok: true,
+    value: delegateResult({ model: "o/m", modelSource: "owner" }),
+  });
+  assert.match((await t.run({ definition: "d", task: "t" })).text, /^model: o\/m \(owner\)$/m);
+  h.stubs.delegation.setResult("delegate", {
+    ok: true,
     value: delegateResult({ modelSource: "host default" }),
   });
   const unknown = await t.run({ definition: "d", task: "t" });

@@ -12,9 +12,17 @@
 
 import type { DefinitionSummary } from "./definitions.ts";
 import type { HcInterruptResult, HcStatusState, TerminalId } from "./hc.ts";
-import type { AgentLifecycle, Attachment, BackgroundTaskSummary, UsageTotals } from "./records.ts";
+import type {
+  AgentLifecycle,
+  Attachment,
+  BackgroundTaskSummary,
+  ModelSource,
+  UsageTotals,
+} from "./records.ts";
 import type { EvidencePage, EvidencePageRequest, TranscriptEntry } from "./store.ts";
 import type { Unsubscribe } from "./runtime.ts";
+
+export type { ModelSource };
 
 export type ServiceErrorCode =
   /** Parameters failed a check the schema cannot express. */
@@ -93,9 +101,6 @@ export interface ResumeRequest {
   task: string;
   files?: string[];
 }
-
-/** Where a launched agent's model came from: the call, the definition, or the host's own default. */
-export type ModelSource = "override" | "definition" | "host default";
 
 export interface DelegateResult {
   label: string;

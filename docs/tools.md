@@ -22,7 +22,7 @@ Parameters:
 - `thinking` (string, optional): one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. Present only when `delegation.allowAgentModelOverrides` is on. Refused for a Claude Code child, which takes no thinking level yet (#68).
 - `cwd` (string, optional): execution directory for the agent; relative paths resolve against the caller's directory. Present only for a top-level owner when `delegation.allowAgentCwdOverride` is on.
 
-Result: a confirmation naming the definition and label, one `model:` line with the model the agent was launched with and where it came from (`override` for a per-call `model`, `definition`, or `host default`, which names the model only when the launch argument list does; thinking levels are not reported), a reminder that the result and questions arrive as messages, and any warnings. The request id, working directory, run id, terminal id, session id and the `hc attach <terminal>` command are in the structured details, not the model-facing text; the user finds the attach command in `/pelegate`.
+Result: a confirmation naming the definition and label, one `model:` line with the model the agent was launched with and where it came from (`override` for a model the owner chose for this assignment, kept across `resume_agent`; `owner` for the owner's own model inherited at launch; `definition`; or `host default` when no model was named, which then prints without a name; thinking levels are not reported), a reminder that the result and questions arrive as messages, and any warnings. The request id, working directory, run id, terminal id, session id and the `hc attach <terminal>` command are in the structured details, not the model-facing text; the user finds the attach command in `/pelegate`.
 
 Once the caller has received the agent's result, pelegate closes the agent's terminal by itself (`delegation.closeOnResult`, after `delegation.closeOnResultDelayMs`), together with any descendant still live. The mailbox, evidence and pi session file stay, so `read_evidence` keeps working and `resume_agent` continues the agent in a fresh terminal; that is how to follow up on a finished agent.
 
@@ -38,7 +38,7 @@ Parameters:
 - `task` (string, required): the new assignment, stating purpose and expected output.
 - `files` (array of strings, optional): files or result refs handed to the agent.
 
-Result: the same confirmation as `delegate_agent`, worded "Resumed".
+Result: the same confirmation as `delegate_agent`, worded "Resumed", including the `model:` line (the source stored with the agent's run) and `model` and `modelSource` in the details.
 
 Failure cases: an empty `session` or `task` (`invalid_request`); a session that cannot be found or does not belong to this owner (`not_found`); a session whose context is retired while `delegation.contextRetirement` is on (`retired`); an agent in this scope that is still running that session (`label_taken`, with a pointer to `steer_agent` or `stop_agent`); depth and capacity limits, and a retired caller, as for `delegate_agent`; and the launch failures listed there.
 

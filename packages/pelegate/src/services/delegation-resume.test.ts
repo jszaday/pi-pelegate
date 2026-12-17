@@ -113,6 +113,7 @@ test("resume relaunches with the model and thinking the agent ran with, without 
   const first = await settledAgent(world, "worker");
   world.w.store.writeState(first.mailbox, {
     ...world.w.store.readState(first.mailbox)!,
+    modelSource: "override" as const,
     model: "other/model",
     thinking: "high",
   });
@@ -130,6 +131,7 @@ test("a stored thinking level that is not valid, or a blank stored model, is ign
   const first = await settledAgent(world, "worker");
   world.w.store.writeState(first.mailbox, {
     ...world.w.store.readState(first.mailbox)!,
+    modelSource: "override" as const,
     model: "  ",
     thinking: "turbo",
   });
@@ -150,6 +152,7 @@ test("resume keeps a stored model that the gate would now refuse, since a resume
   const first = await settledAgent(world, "worker");
   world.w.store.writeState(first.mailbox, {
     ...world.w.store.readState(first.mailbox)!,
+    modelSource: "override" as const,
     model: "other/model",
   });
   const out = expectOk(await resume(world, "result:worker#1"));
@@ -163,16 +166,66 @@ test("resume keeps a stored model that the gate would now refuse, since a resume
   );
 });
 
-test("resume reports the stored model as the launched one, an override when it differs from the definition's", async (t) => {
+test("a resumed agent reports the source stored with its run: an override stays an override", async (t) => {
   const world = await newWorld(t);
   const first = await settledAgent(world, "worker");
   world.w.store.writeState(first.mailbox, {
     ...world.w.store.readState(first.mailbox)!,
+    modelSource: "override" as const,
     model: "other/model",
   });
   const out = expectOk(await resume(world, "result:worker#1"));
   assert.equal(out.model, "other/model");
   assert.equal(out.modelSource, "override");
+  assert.equal(world.w.store.readState(first.mailbox)!.modelSource, "override");
+});
+
+test("a resumed agent whose run was not an override never reports one, and its model is not pinned", async (t) => {
+  // Definition without a model: the child reported the owner's model as provider/id.
+  const world = await newWorld(t);
+  const first = await settledAgent(world, "worker");
+  assert.equal(world.w.store.readState(first.mailbox)!.modelSource, "owner");
+  world.w.store.writeState(first.mailbox, {
+    ...world.w.store.readState(first.mailbox)!,
+    model: "prov/owner-model",
+  });
+  const owner = expectOk(await resume(world, "result:worker#1"));
+  assert.equal(owner.modelSource, "owner");
+  assert.equal(owner.model, "prov/owner-model");
+  assert.ok(!world.runs[1]!.argv.includes("--model"), "pi restores the session's model itself");
+});
+
+test("a bare definition model with a provider/id model reported by the child is a definition source, not an override", async (t) => {
+  const world = await newWorld(t);
+  world.catalog.defs.set("pinned", definition("pinned", { model: "sonnet" }));
+  world.catalog.planArgs = ["--model", "sonnet"];
+  const out = expectOk(
+    await world.svc.delegate({ definition: "pinned", task: "first job", label: "worker" }),
+  );
+  assert.equal(out.modelSource, "definition");
+  const mailbox = world.w.store.locate(SCOPE_ID, "worker");
+  const file = `/agent/sessions/work/1_${out.sessionId}.jsonl`;
+  world.sessions.add({ sessionId: out.sessionId, path: file });
+  world.w.store.writeState(mailbox, {
+    ...world.w.store.readState(mailbox)!,
+    lifecycle: "settled" as const,
+    piSessionFile: file,
+    model: "anthropic/claude-sonnet-4",
+  });
+  world.w.hc.exit(out.terminalId);
+  const resumed = expectOk(await resume(world, file));
+  assert.equal(resumed.modelSource, "definition");
+  assert.equal(resumed.model, "sonnet");
+});
+
+test("a run record without a stored source is labelled by the definition and never as an override", async (t) => {
+  const world = await newWorld(t);
+  const first = await settledAgent(world, "worker");
+  const { modelSource: _dropped, ...old } = world.w.store.readState(first.mailbox)!;
+  world.w.store.writeState(first.mailbox, { ...old, model: "prov/model" });
+  const out = expectOk(await resume(world, "result:worker#1"));
+  assert.equal(out.modelSource, "host default");
+  assert.ok(!world.runs[1]!.argv.includes("--model"));
 });
 
 test("resume adds no model or thinking when the agent reported none", async (t) => {
