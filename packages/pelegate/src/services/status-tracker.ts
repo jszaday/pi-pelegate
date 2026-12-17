@@ -26,7 +26,9 @@
 //   `ui.statusReloadCoalesceMs`, so a burst of writes costs one read. `watchAll` (scoped to
 //   this session's tree, with the content of each mailbox) sees every write at once through a
 //   watch of its own on each mailbox, a new or removed mailbox through the root, and polls as the
-//   fallback; descendants share this scope. A reload that finds nothing changed redraws nothing. An hc terminal of a run with
+//   fallback; descendants share this scope. A change that names its mailbox re-reads only that
+//   agent (#211, see `#load`); an anonymous watch event and the periodic scan read them all. A reload that finds nothing changed
+//   redraws nothing. An hc terminal of a run with
 //   no row yet also triggers a read, for a first launch before the root existed. A finished row
 //   that lingers is hidden by a timer at its linger end. The periodic scan stays as the last
 //   fallback. With no agent shown, neither timer exists. The owner watcher's processed marks do
@@ -189,6 +191,10 @@ export class StatusTrackerService implements StatusTracker {
   #reloadTimer: TimerHandle | undefined;
   /** What the last `#load` read, to tell a reload that found nothing new. */
   #loadKey: string | undefined;
+  /** Mailboxes a writer named since the last read (`noteMailboxChange`); re-read even if their state is unchanged. */
+  readonly #changed = new Set<MailboxId>();
+  /** An unnamed change (a store watch event) arrived since the last coalesced read: read everything. */
+  #anonymous = false;
   #lingerTimer: { at: number; handle: TimerHandle } | undefined;
   /** Seq of the last hc snapshot; events at or below it are already in it. */
   #snapshotSeq: number | undefined;
@@ -229,6 +235,8 @@ export class StatusTrackerService implements StatusTracker {
     this.#settling.clear();
     this.#scanning = false;
     this.#loadKey = undefined;
+    this.#changed.clear();
+    this.#anonymous = false;
     this.#viewSignatures.clear();
     this.#recordCaches.clear();
     this.#snapshotSeq = undefined;
@@ -458,20 +466,31 @@ export class StatusTrackerService implements StatusTracker {
     const relevant = this.#descRuns.has(term.labels[LABEL_RUN] ?? "");
     switch (event.type) {
       case "status":
-        this.#scopeTerms.set(term.address, { ...term, status: event.data.status, status_ms: now });
+        this.#scopeTerms.set(term.address, {
+          ...term,
+          status: event.data.status,
+          status_ms: now,
+        });
         break;
       case "turn":
         this.#scopeTerms.set(term.address, { ...term, turn: event.data.turn });
         break;
       case "finished":
-        this.#scopeTerms.set(term.address, { ...term, state: "finished", finished_ms: now });
+        this.#scopeTerms.set(term.address, {
+          ...term,
+          state: "finished",
+          finished_ms: now,
+        });
         break;
       case "removed":
         this.#scopeTerms.delete(term.address);
         break;
       case "labels":
         if (event.data.labels !== undefined)
-          this.#scopeTerms.set(term.address, { ...term, labels: event.data.labels });
+          this.#scopeTerms.set(term.address, {
+            ...term,
+            labels: event.data.labels,
+          });
         break;
       default:
         if (relevant) void this.#guarded(() => this.#fetch(event.terminal));
@@ -596,18 +615,27 @@ export class StatusTrackerService implements StatusTracker {
    * The owner wrote a mailbox change this tracker shows (a processed mark): re-read through the
    * same coalesced path as a store watch, without depending on a file-system notification.
    */
-  noteMailboxChange(): void {
-    this.#onStoreChange();
+  noteMailboxChange(mailbox?: MailboxId): void {
+    if (mailbox !== undefined) this.#changed.add(mailbox);
+    this.#onStoreChange(mailbox !== undefined);
   }
 
-  /** A mailbox changed: re-read once the burst is over (`ui.statusReloadCoalesceMs`). */
-  #onStoreChange(): void {
+  /**
+   * A mailbox changed: re-read once the burst is over (`ui.statusReloadCoalesceMs`). A change that
+   * names its mailbox (`named`) reads only that one (#211, see `#load`); an anonymous one, as
+   * the store watch is today, reads every mailbox, and so does a burst that holds any anonymous one.
+   */
+  #onStoreChange(named = false): void {
     const guard = this.#guard;
-    if (guard === undefined || guard.disposed || this.#reloadTimer !== undefined) return;
+    if (guard === undefined || guard.disposed) return;
+    if (!named) this.#anonymous = true;
+    if (this.#reloadTimer !== undefined) return;
     this.#reloadTimer = guard.setTimeout(() => {
       this.#reloadTimer = undefined;
+      const targeted = !this.#anonymous;
+      this.#anonymous = false;
       // A wake-up that found the same mailboxes redraws nothing.
-      if (this.#load()) this.#project();
+      if (this.#load(targeted)) this.#project();
     }, this.#d.settings.ui.statusReloadCoalesceMs);
   }
 
@@ -632,8 +660,18 @@ export class StatusTrackerService implements StatusTracker {
     this.#lingerTimer = { at, handle };
   }
 
-  /** Re-reads the scope's mailboxes; false when what was read is exactly what the last read found. */
-  #load(): boolean {
+  /**
+   * Re-reads the scope's mailboxes; false when what was read is exactly what the last read found.
+   *
+   * `targeted` (every change in the burst named its mailbox, #211) lists the scope's state files,
+   * which the store serves from its stat-validated cache, but re-reads the records of an agent only
+   * when something shows it changed: its state differs from the one its view was built on, a writer
+   * named it, it is new, or its view waits on a write that leaves its state alone (a result the
+   * owner has not marked processed, a record the child has not acknowledged). A record written
+   * with no state write and no name is missed by that read and found by the next full one. Every
+   * other caller (an anonymous change, the periodic scan, an hc snapshot, a settle) reads everything.
+   */
+  #load(targeted = false): boolean {
     const { store, identity, logger } = this.#d;
     let scope;
     try {
@@ -669,6 +707,8 @@ export class StatusTrackerService implements StatusTracker {
         ...(state.usage !== undefined ? { usage: state.usage } : {}),
       })),
     );
+    const named = new Set(this.#changed);
+    this.#changed.clear();
     const next = new Map<string, MailboxView>();
     // A child of ours with an assignment of its own in progress is waiting on its children.
     const waiting = new Set(
@@ -677,7 +717,9 @@ export class StatusTrackerService implements StatusTracker {
     this.#loadDescendants(scope, entries, waiting);
     for (const entry of entries) {
       try {
-        const view = this.#readView(entry);
+        const view =
+          (targeted && !named.has(entry.mailbox) ? this.#unchangedView(entry) : undefined) ??
+          this.#readView(entry);
         if (waiting.has(entry.state.piSessionId)) view.facts.waitingForChildren = true;
         next.set(entry.state.label, view);
         this.#unreadable.delete(`agent:${entry.state.label}`);
@@ -708,6 +750,27 @@ export class StatusTrackerService implements StatusTracker {
     const changed = key !== this.#loadKey;
     this.#loadKey = key;
     return changed;
+  }
+
+  /**
+   * The view an earlier read built for `entry`, with its fresh state, when nothing shows the mailbox
+   * changed: same mailbox and run, same state write (`updatedAt`) and lifecycle, nothing pending.
+   */
+  #unchangedView(entry: MailboxEntry): MailboxView | undefined {
+    const { state, mailbox } = entry;
+    const previous = this.#views.get(state.label);
+    if (
+      previous === undefined ||
+      previous.mailbox !== mailbox ||
+      previous.state.runId !== state.runId ||
+      previous.state.updatedAt !== state.updatedAt ||
+      previous.state.lifecycle !== state.lifecycle ||
+      previous.facts.completionPending ||
+      previous.facts.unacknowledged !== undefined
+    )
+      return undefined;
+    const { waitingForChildren: _w, ...facts } = previous.facts;
+    return { ...previous, state, facts: { ...facts, state } };
   }
 
   /**
@@ -1126,7 +1189,9 @@ export class StatusTrackerService implements StatusTracker {
         "error",
       );
     } catch (error) {
-      this.#d.logger.warn("alert about a core change failed", { error: describe(error) });
+      this.#d.logger.warn("alert about a core change failed", {
+        error: describe(error),
+      });
     }
   }
 
@@ -1136,7 +1201,9 @@ export class StatusTrackerService implements StatusTracker {
       try {
         listener();
       } catch (error) {
-        this.#d.logger.warn("a status listener threw", { error: describe(error) });
+        this.#d.logger.warn("a status listener threw", {
+          error: describe(error),
+        });
       }
     }
   }
@@ -1445,7 +1512,11 @@ export class StatusTrackerService implements StatusTracker {
     const turns = (term?.turn ?? 0) - (this.#turnBaseline.get(requestId) ?? term?.turn ?? 0);
     const wallClock = view.requestCreatedAt === undefined ? 0 : now - view.requestCreatedAt;
     const checks = [
-      { ceiling: "turns" as const, actual: turns, limit: delegation.maxTurnsPerAssignment },
+      {
+        ceiling: "turns" as const,
+        actual: turns,
+        limit: delegation.maxTurnsPerAssignment,
+      },
       {
         ceiling: "wallClock" as const,
         actual: wallClock,

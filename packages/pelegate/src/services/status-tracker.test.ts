@@ -1252,6 +1252,87 @@ test("status: a finished agent's view is reused while its mailbox is unchanged, 
   assert.equal(reads(done.mailbox), 2);
 });
 
+test("status (#211): a change that names its mailbox re-reads only that mailbox", async (t) => {
+  const { w, tracker } = setup(t);
+  const done = await launchAgent(w, { label: "done", lifecycle: "settled", withRequest: false });
+  const idle = await launchAgent(w, { label: "idle" });
+  const busy = await launchAgent(w, { label: "busy", state: { contextPercent: 5 } });
+  // No store watch, so only the named changes below trigger a read.
+  t.mock.method(w.store, "watchAll", () => () => {});
+  await started(tracker);
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  const list = t.mock.method(w.store, "list");
+  const names = t.mock.method(w.store, "recordNames");
+  const processed = t.mock.method(w.store, "processedIds");
+  const signature = t.mock.method(w.store, "contentSignature");
+  const touched = () =>
+    new Set(
+      [list, names, processed].flatMap((spy) =>
+        spy.mock.calls.map((c) => c.arguments[0] as string),
+      ),
+    );
+  for (const contextPercent of [10, 20]) {
+    w.clock.advance(1);
+    w.store.writeState(busy.mailbox, { ...busy.state, contextPercent, updatedAt: w.clock.now() });
+    tracker.noteMailboxChange(busy.mailbox);
+    await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+    assert.equal(
+      tracker.snapshot().agents.find((row) => row.label === "busy")?.contextPercent,
+      contextPercent,
+    );
+  }
+  assert.deepEqual([...touched()], [busy.mailbox], "only the changed mailbox is read");
+  assert.equal(tracker.status("idle")?.lifecycle, idle.state.lifecycle);
+  assert.equal(tracker.status("done")?.lifecycle, "settled");
+  // Negative control: naming an unchanged mailbox gets it read, and nothing else.
+  tracker.noteMailboxChange(idle.mailbox);
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  assert.ok(touched().has(idle.mailbox), "a named mailbox is read");
+  assert.ok(!touched().has(done.mailbox), "an unnamed, unchanged one still is not");
+  const checked = () => signature.mock.calls.filter((c) => c.arguments[0] === done.mailbox).length;
+  assert.equal(checked(), 0, "a named burst does not even check the finished agent");
+  // Negative control: an anonymous change in the same burst reads everything.
+  tracker.noteMailboxChange(busy.mailbox);
+  tracker.noteMailboxChange();
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  assert.ok(checked() > 0, "a burst with an anonymous change checks every mailbox");
+});
+
+test("status (#211): a record only an anonymous change or the periodic scan announces", async (t) => {
+  const { w, tracker } = setup(t);
+  const a = await launchAgent(w);
+  const other = await launchAgent(w, { label: "other" });
+  let notifyChange: (() => void) | undefined;
+  t.mock.method(w.store, "watchAll", (onChange: () => void) => {
+    notifyChange = onChange;
+    return () => {
+      notifyChange = undefined;
+    };
+  });
+  await started(tracker);
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  const names = t.mock.method(w.store, "recordNames");
+  const reads = () => names.mock.calls.filter((c) => c.arguments[0] === a.mailbox).length;
+  const steer = (n: number) =>
+    w.store.append(a.mailbox, "steer", {
+      ...request(n),
+      kind: "steer",
+      requestId: a.requestId!,
+      text: "look at this too",
+    });
+  await steer(2);
+  tracker.noteMailboxChange(other.mailbox);
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  assert.equal(reads(), 0, "a change that names another mailbox does not look for it");
+  await w.clock.advanceAsync(w.settings.health.staleScanMs);
+  assert.ok(reads() > 0, "the periodic full reload reads every mailbox again");
+  const before = reads();
+  await steer(3);
+  notifyChange!();
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  assert.ok(reads() > before, "an anonymous watch event reads it at once");
+});
+
 test("status: a terminal of a run with no row yet reads the launch's state at once", async (t) => {
   const { w, tracker } = setup(t);
   // Started before any mailbox exists, as on a first launch: watchAll has only its poll.
