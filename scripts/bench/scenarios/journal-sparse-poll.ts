@@ -9,7 +9,7 @@
 // interval, mailbox.watchFallbackPollMs). Fixed time rather than one poll firing, so modes whose
 // detectors run at different cadences (the walk backing off to watchFallbackPollMaxMs, a journal
 // read per notice grace, #255) compare over equal owner time. Counters per tick are the owner's
-// file-system calls over the window (every node:fs function by name, `metaOps`, `read.*`,
+// file-system calls done inside the window (every node:fs function by name, `metaOps`, `read.*`,
 // `direntsListed`), the active agents' writes and their journal excluded; `shadow.*` are the
 // journal shadow's counters at close (shadow mode only), `missed.*` the writes never discovered.
 // `info.latencyMs` is write-to-discovery latency in owner (fake-clock) milliseconds: for `record`,
@@ -17,9 +17,13 @@
 // write until the status view shows it. `info.startup` is the owner's start, not in the counters.
 //
 // Each active agent writes its state every `stateEveryMs` and an owner message every
-// `messageEveryMs`, at seeded offsets inside the tick. After the window the clock runs on, quiet,
-// long enough for every write to be found (a backed-off poll, the coalescing windows) and for the
-// shadow to settle its comparisons (two notice grace windows). Parameters: PELEGATE_BENCH_SPARSE.
+// `messageEveryMs`, at seeded offsets, from the start of the warm-up to the end of the window, so
+// the counters are the owner's steady rate under that activity (see the window below); a window
+// shorter than `messageEveryMs` holds a message from some agents and not others, so its figure
+// depends on the seed. After the window the clock runs on, quiet, long enough for every write to
+// be found (a backed-off poll, the coalescing windows) and for the shadow to settle its
+// comparisons (two notice grace windows); that settle is not counted. Parameters:
+// PELEGATE_BENCH_SPARSE.
 import type { Counters } from "../counters.ts";
 import {
   instrument,
@@ -51,38 +55,52 @@ export default {
     const startMark = meter.mark();
     const startedAt = performance.now();
     await world.start();
-    await clock.advanceAsync(warmupMs);
     const startup = { counters: meter.since(startMark), wallMs: performance.now() - startedAt };
 
-    // The writes of the window, at seeded offsets, in time order.
+    // The writes of the warm-up and the window, at seeded offsets, in time order. Writing starts
+    // with the warm-up, so the window opens on the owner already in the regime the writes keep it in
+    // (the poll at its base interval, follow-ups under way) rather than backed off from a quiet start.
     const rnd = random(p.seed);
     const t0 = clock.now();
+    const windowStart = t0 + warmupMs;
+    const windowEnd = windowStart + ticks * tickMs;
     const events: { at: number; agent: ActiveAgent; kind: WriteKind }[] = [];
     for (const agent of world.active) {
       for (const [kind, every] of [
         ["state", stateEveryMs],
         ["record", p.messageEveryMs],
       ] as const) {
-        for (let at = t0 + Math.floor(rnd() * every); at < t0 + ticks * tickMs; at += every)
+        for (let at = t0 + Math.floor(rnd() * every); at < windowEnd; at += every)
           events.push({ at, agent, kind });
       }
     }
     events.sort((a, b) => a.at - b.at);
+    /** Every write made (warm-up and window; the latencies cover them all), and those of the window. */
     const written: Record<WriteKind, number> = { state: 0, record: 0 };
-
-    const windowMark = meter.mark();
-    const windowStarted = performance.now();
+    const inWindow: Record<WriteKind, number> = { state: 0, record: 0 };
     let next = 0;
-    for (let tick = 1; tick <= ticks; tick++) {
-      const end = t0 + tick * tickMs;
-      while (next < events.length && events[next]!.at < end) {
+    const runUntil = async (until: number): Promise<void> => {
+      while (next < events.length && events[next]!.at < until) {
         const e = events[next++]!;
         await clock.advanceAsync(e.at - clock.now());
         await world.write(e.agent, e.kind);
         written[e.kind] += 1;
+        if (e.at >= windowStart) inWindow[e.kind] += 1;
       }
-      await clock.advanceAsync(end - clock.now());
-    }
+      await clock.advanceAsync(until - clock.now());
+    };
+
+    // The counters are the owner's work done inside the window, whichever write caused it: work
+    // of a warm-up write that falls inside is counted, work of a late write that falls after it is
+    // not, and with writes on both sides of the window the two balance, so the figure per tick is
+    // the owner's steady rate and does not depend on the window's length. (Counting each window
+    // write's follow-up to its end instead would add a quiet tail, or stop the writes early, and
+    // either way the share of quiet time, with the poll backing off, would shrink as the window
+    // grows.)
+    await runUntil(windowStart);
+    const windowMark = meter.mark();
+    const windowStarted = performance.now();
+    for (let tick = 1; tick <= ticks; tick++) await runUntil(windowStart + tick * tickMs);
     const counters = meter.since(windowMark);
     const wallMs = performance.now() - windowStarted - (meter.excludedMs - windowMark.ms);
 
@@ -95,7 +113,7 @@ export default {
     const missed = { state: world.pendingOf("state"), record: world.pendingOf("record") };
     const shadow = await world.stop();
 
-    if (written.state + written.record === 0)
+    if (inWindow.state + inWindow.record === 0)
       throw new Error("journal-sparse-poll: the window made no write; raise windowMs");
     if (p.mode !== "scan" && shadow === undefined)
       throw new Error(
@@ -111,6 +129,7 @@ export default {
       info: {
         params: { ...p, tickMs, warmupMs, stateEveryMs },
         written,
+        inWindow,
         latencyMs: {
           state: summarize(world.latencies.state),
           record: summarize(world.latencies.record),

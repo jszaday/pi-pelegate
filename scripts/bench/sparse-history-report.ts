@@ -1,6 +1,8 @@
 // The report of the journal-sparse-* scenarios over a grid of tree sizes and modes (issue #275): each
 // cell runs `--runs` times, each run a fresh child process (child.ts), and the tables give the median
-// over runs with the spread (max minus min) of every figure.
+// over runs with the spread (max minus min) of every figure. The runs go round-robin over the cells
+// (every cell's first run, then every cell's second, ...), so a drift in the host's load spreads over
+// all cells instead of biasing the ones run last.
 //   node scripts/bench/sparse-history-report.ts --tree DIR [--node BIN] [--idle 0,256,1024]
 //     [--modes scan,shadow] [--detectors poll,watch] [--runs 5] [--params JSON] [--out FILE]
 // --params is merged into every cell's PELEGATE_BENCH_SPARSE (for example {"records":50,"active":4});
@@ -11,7 +13,7 @@ import { spawnSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
 import { loadavg } from "node:os";
 import { join, resolve } from "node:path";
-import { PARAMS_ENV } from "./sparse-history-world.ts";
+import { PARAMS_ENV, sparseParams } from "./sparse-history-world.ts";
 
 const args = process.argv.slice(2);
 const flag = (name: string, fallback?: string): string => {
@@ -23,11 +25,34 @@ const flag = (name: string, fallback?: string): string => {
 };
 const tree = resolve(flag("tree"));
 const nodeBin = flag("node", process.execPath);
-const idles = flag("idle", "0,256,1024").split(",").map(Number);
+const idleFlag = flag("idle", "0,256,1024");
+const idles = idleFlag.split(",").map(Number);
+if (idles.some((n) => !Number.isInteger(n) || n < 0))
+  throw new Error(
+    `sparse-history-report.ts: --idle ${idleFlag} is not a list of whole numbers >= 0; give one such as 0,256,1024`,
+  );
 const modes = flag("modes", "scan,shadow").split(",");
 const detectors = flag("detectors", "poll,watch").split(",");
-const runs = Number(flag("runs", "5"));
-const extra = JSON.parse(flag("params", "{}")) as Record<string, unknown>;
+const runsFlag = flag("runs", "5");
+const runs = Number(runsFlag);
+if (!Number.isInteger(runs) || runs < 1)
+  throw new Error(
+    `sparse-history-report.ts: --runs ${runsFlag} is not a whole number >= 1; give one such as 5`,
+  );
+const paramsFlag = flag("params", "{}");
+let extra: Record<string, unknown>;
+try {
+  extra = JSON.parse(paramsFlag) as Record<string, unknown>;
+} catch (error) {
+  throw new Error(
+    `sparse-history-report.ts: --params is not JSON (${(error as Error).message}); give an object such as {"records":50}`,
+    { cause: error },
+  );
+}
+// The parameters every cell runs with (idle and mode aside), checked here so a bad --params fails
+// before the first child, and shown in the report's header.
+process.env[PARAMS_ENV] = JSON.stringify(extra);
+const shared = sparseParams(false);
 const out = args.includes("--out") ? resolve(flag("out")) : undefined;
 /** A cell at 1024 idle mailboxes takes about a minute on a loaded host; far past that is a hang. */
 const CHILD_TIMEOUT_MS = 600_000;
@@ -42,7 +67,7 @@ const COUNTERS = [
   "read.processed",
   "writeSync",
 ];
-const SHADOW = ["matched", "unannounced", "unattributed", "gaps", "pending"];
+const SHADOW = ["matched", "unannounced", "unattributed", "noticeOnly", "gaps", "pending"];
 
 interface Run {
   units: number;
@@ -109,25 +134,40 @@ const version = spawnSync(nodeBin, ["--version"], { encoding: "utf8" }).stdout.t
 console.log(
   `# journal-sparse report: node ${version}, ${runs} runs per cell, load ${loadavg()[0]!.toFixed(2)} at start\n`,
 );
+const ms = (v: number | undefined, fallback: string): string =>
+  v === undefined ? `default (${fallback})` : `${v} ms`;
 console.log(
-  `Extra parameters: ${JSON.stringify(extra)}. Figures: median over runs, ±spread (max minus min) when runs differ.\n`,
+  `Parameters: ${shared.records} records per finished agent, ${shared.foreignIdle} foreign finished agents, ${shared.active} active agents (${shared.unannounced} without a journal), seed ${shared.seed}. Poll: window ${shared.windowMs} ms of owner time after a warm-up of ${ms(shared.warmupMs, "mailbox.watchFallbackPollMaxMs")}, tick ${ms(shared.tickMs, "mailbox.watchFallbackPollMs")}, each active agent writing its state every ${ms(shared.stateEveryMs, "ui.presentationMinIntervalMs")} and an owner message every ${shared.messageEveryMs} ms. Watch: ${shared.samples} writes, timeout ${shared.timeoutMs} ms. Given: ${JSON.stringify(extra)}.\n`,
 );
+console.log(
+  "Figures: median over runs, ±spread (max minus min) when runs differ. Counters are deterministic in poll mode; wall time and the watch counters are not.\n",
+);
+// Every cell's runs, taken round-robin over the cells; a cell the tree cannot run is reported once.
+const cells = detectors.flatMap((detector) =>
+  modes.flatMap((mode) => idles.map((idle) => ({ detector, mode, idle }))),
+);
+const resultsOf = new Map<string, Run[]>();
+const skipped = new Set<string>();
+for (let r = 0; r < runs; r++) {
+  for (const { detector, mode, idle } of cells) {
+    const key = `${detector}/${mode}/${idle}`;
+    if (skipped.has(key)) continue;
+    const one = runOnce(detector, mode, idle);
+    if ("skipped" in one) {
+      console.log(`journal-sparse-${detector} ${mode} idle=${idle}: n/a (${one.skipped})`);
+      skipped.add(key);
+      continue;
+    }
+    resultsOf.set(key, [...(resultsOf.get(key) ?? []), one]);
+  }
+}
 for (const detector of detectors) {
   const results = new Map<string, Run[]>();
-  for (const mode of modes) {
+  for (const mode of modes)
     for (const idle of idles) {
-      const list: Run[] = [];
-      for (let r = 0; r < runs; r++) {
-        const one = runOnce(detector, mode, idle);
-        if ("skipped" in one) {
-          console.log(`journal-sparse-${detector} ${mode} idle=${idle}: n/a (${one.skipped})`);
-          break;
-        }
-        list.push(one);
-      }
-      if (list.length > 0) results.set(`${mode}/${idle}`, list);
+      const list = resultsOf.get(`${detector}/${mode}/${idle}`);
+      if (list !== undefined) results.set(`${mode}/${idle}`, list);
     }
-  }
   const unit = detector === "poll" ? "owner tick" : "write";
   console.log(`\n## journal-sparse-${detector} (per ${unit})\n`);
   const head = ["mode", "idle", ...COUNTERS, ...(detector === "poll" ? ["wall ms"] : [])];

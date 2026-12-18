@@ -1,10 +1,12 @@
 // Smoke checks of the journal-sparse-* bench scenarios (#275), each a bench child at the smoke size
-// (--smoke), run concurrently so the file stays well inside the suite's per-file timeout. The
-// journal-* prefix keeps them out of test/bench.test.ts's pass over every scenario; these checks
-// assert what the scenarios exist to measure: every write discovered with a latency, the owner's
-// counters per tick, and the shadow's agreement counters, which must be able to move (an agent
-// writing without a journal is counted unannounced) and must stay at zero when every writer
-// announces. The grid over tree sizes is scripts/bench/sparse-history-report.ts's job.
+// (--smoke), run concurrently so the file stays well inside the suite's per-file timeout. The journal
+// smoke shard (test/bench-smoke-journal.test.ts) leaves these two scenarios to this file, which runs
+// them in the modes they exist to compare and asserts what they measure: every write discovered with
+// a latency, the owner's counters per tick, and the shadow's agreement counters, which must be able
+// to move (an agent writing without a journal is counted unannounced) and must stay at zero when
+// every writer announces. Also the parts of the bench world a wrong run would not show: the owner's
+// counters exclude the writers' work, and bad parameters are refused. The grid over tree sizes is
+// scripts/bench/sparse-history-report.ts's job.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -12,8 +14,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
+import type { Counters } from "../scripts/bench/counters.ts";
 import {
   openSparseWorld,
+  OwnerMeter,
   PARAMS_ENV,
   sparseParams,
   summarize,
@@ -112,4 +116,65 @@ test("latency percentiles are nearest-rank", () => {
   });
   const s = summarize([5, 1, 4, 2, 3, 6, 7, 8, 9, 10]);
   assert.deepEqual(s, { n: 10, p50: 5, p90: 9, p99: 10, max: 10 });
+});
+
+/** Counters kept in memory, as installCounters() keeps them, without touching node:fs. */
+function memoryCounters(): Counters & { values: Record<string, number> } {
+  const values: Record<string, number> = {};
+  return {
+    values,
+    add(name: string, n = 1) {
+      values[name] = (values[name] ?? 0) + n;
+    },
+    snapshot: () => ({ ...values }),
+    reset() {
+      for (const k of Object.keys(values)) delete values[k];
+    },
+    wrapMethod: () => false,
+  } as Counters & { values: Record<string, number> };
+}
+
+test("the owner's counters leave out what the writers do inside excluded, sync or async", async () => {
+  const counters = memoryCounters();
+  const meter = new OwnerMeter(counters);
+  counters.add("statSync", 2);
+  const mark = meter.mark();
+  counters.add("statSync");
+  meter.excludedSync(() => {
+    counters.add("statSync", 10);
+    counters.add("writeSync", 3);
+    // Nested exclusion is counted once.
+    meter.excludedSync(() => counters.add("writeSync", 4));
+  });
+  await meter.excluded(async () => {
+    counters.add("openSync", 5);
+    await Promise.resolve();
+    counters.add("openSync", 6);
+  });
+  counters.add("openSync");
+  assert.deepEqual(meter.since(mark), { statSync: 1, openSync: 1 });
+  // A later mark starts from what was excluded by then, so earlier exclusions do not go negative.
+  const later = meter.mark();
+  counters.add("writeSync");
+  assert.deepEqual(meter.since(later), { writeSync: 1 });
+});
+
+test("bad parameters are refused with the parameter, the value and what to give instead", (t) => {
+  const given = process.env[PARAMS_ENV];
+  t.after(() => {
+    if (given === undefined) delete process.env[PARAMS_ENV];
+    else process.env[PARAMS_ENV] = given;
+  });
+  const refuse = (params: Record<string, unknown>, pattern: RegExp) => {
+    process.env[PARAMS_ENV] = JSON.stringify(params);
+    assert.throws(() => sparseParams(true), pattern);
+  };
+  for (const key of ["messageEveryMs", "stateEveryMs", "tickMs", "windowMs"]) {
+    refuse({ [key]: 0 }, new RegExp(`${key} must be a number of milliseconds above 0, got 0`));
+    refuse({ [key]: -5 }, new RegExp(`${key} must be .* got -5.*leave ${key} out`));
+    refuse({ [key]: "1000" }, new RegExp(`${key} must be .* got "1000"`));
+  }
+  refuse({ idle: 1.5 }, /idle must be a whole number >= 0, got 1.5/);
+  process.env[PARAMS_ENV] = JSON.stringify({ messageEveryMs: 1000, tickMs: 250 });
+  assert.equal(sparseParams(true).tickMs, 250);
 });

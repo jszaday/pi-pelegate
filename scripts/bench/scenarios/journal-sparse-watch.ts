@@ -59,12 +59,14 @@ export default {
     for (let i = 0; i < p.samples; i++) {
       const agent = world.active[Math.floor(i / 2) % world.active.length]!;
       const kind = i % 2 === 0 ? "state" : "record";
-      await world.write(agent, kind);
-      const found = await Promise.race([
-        world.drained().then(() => true),
+      const { found } = await world.write(agent, kind);
+      // This write alone: one still undiscovered at its timeout is missed once, and a write missed
+      // earlier does not hold up or count against the later ones.
+      const discovered = await Promise.race([
+        found.then(() => true),
         sleep(p.timeoutMs).then(() => false),
       ]);
-      if (!found) missed[kind] += world.pendingOf(kind);
+      if (!discovered) missed[kind] += 1;
       await sleep(followUpMs);
     }
     const counters = meter.since(mark);

@@ -30,11 +30,9 @@ import { importFrom } from "./load-tree.ts";
 import { countReadKinds } from "./read-kinds.ts";
 import { countDirents } from "./scoped-store.ts";
 
-/** The owner's discovery mode, as `journal.mode`. `journal` is for a tree that has it (#255). */
-export type SparseMode = string;
-
 export interface SparseParams {
-  mode: SparseMode;
+  /** The owner's discovery mode, as `journal.mode`; `journal` is for a tree that has it (#255). */
+  mode: string;
   /** Finished agents of the owner's own scope (the history the walk pays for today). */
   idle: number;
   /** Finished agents of other owners' scopes in the same data root. */
@@ -52,7 +50,7 @@ export interface SparseParams {
   windowMs: number;
   /** Length of one owner tick (the unit); default `mailbox.watchFallbackPollMs`. */
   tickMs?: number;
-  /** Quiet owner time between start and the window; default `mailbox.watchFallbackPollMaxMs`. */
+  /** Owner time between start and the window, with the writes already running; default `mailbox.watchFallbackPollMaxMs`. */
   warmupMs?: number;
   /** Interval of an active agent's state write; default `ui.presentationMinIntervalMs`. */
   stateEveryMs?: number;
@@ -105,7 +103,26 @@ export function sparseParams(smoke: boolean | undefined): SparseParams {
   const p = { ...DEFAULTS, ...(smoke ? SMOKE : {}), ...given };
   for (const key of ["idle", "foreignIdle", "records", "active", "unannounced", "samples"] as const)
     if (!Number.isInteger(p[key]) || p[key] < 0)
-      throw new Error(`${PARAMS_ENV}: ${key} must be a whole number >= 0, got ${String(p[key])}`);
+      throw new Error(
+        `${PARAMS_ENV}: ${key} must be a whole number >= 0, got ${JSON.stringify(p[key])}; give a count such as 0 or 8, or leave ${key} out for its default.`,
+      );
+  for (const key of [
+    "windowMs",
+    "messageEveryMs",
+    "timeoutMs",
+    "tickMs",
+    "stateEveryMs",
+  ] as const) {
+    const v = p[key];
+    if (v !== undefined && !(typeof v === "number" && Number.isFinite(v) && v > 0))
+      throw new Error(
+        `${PARAMS_ENV}: ${key} must be a number of milliseconds above 0, got ${JSON.stringify(v)} (a step of 0 would schedule writes or ticks without end). Give a positive number, or leave ${key} out for its default.`,
+      );
+  }
+  if (p.warmupMs !== undefined && !(Number.isFinite(p.warmupMs) && p.warmupMs >= 0))
+    throw new Error(
+      `${PARAMS_ENV}: warmupMs must be a number of milliseconds >= 0, got ${JSON.stringify(p.warmupMs)}; give one, or leave warmupMs out for its default.`,
+    );
   if (p.active < 1) throw new Error(`${PARAMS_ENV}: active must be at least 1, or nothing changes`);
   if (p.unannounced > p.active)
     throw new Error(`${PARAMS_ENV}: unannounced (${p.unannounced}) exceeds active (${p.active})`);
@@ -222,6 +239,14 @@ export class OwnerMeter {
       this.#add(before, started);
     }
   }
+  /**
+   * The async form of `excludedSync`. It subtracts every counter that moves between its start and
+   * the end of the await, whoever moved it: an owner continuation that ran during the await would be
+   * dropped from the owner's counters too. That is correct here only because what it wraps (an
+   * uncontended append and the journal flush, on the bench's own store) does no real asynchronous
+   * I/O, so no owner callback can run inside it; wrapping anything that waits on real I/O or a timer
+   * would undercount the owner.
+   */
   async excluded<T>(fn: () => Promise<T>): Promise<T> {
     if (this.#depth > 0) return fn();
     this.#depth++;
@@ -287,14 +312,14 @@ export interface SparseWorld {
   hasJournal: boolean;
   /** Starts the owner (`OwnerSide.start`); returns once its start has run. */
   start(): Promise<void>;
-  /** One write by an active agent, as another process; returns its time on `now()`. */
-  write(agent: ActiveAgent, kind: WriteKind): Promise<number>;
+  /**
+   * One write by an active agent, as another process. Returns its time on `now()` and a promise
+   * that resolves when the owner discovers this write (or never; race it with a timeout).
+   */
+  write(agent: ActiveAgent, kind: WriteKind): Promise<{ at: number; found: Promise<void> }>;
   /** Discovery so far: latency per write kind, and writes still waiting. */
   latencies: Record<WriteKind, number[]>;
-  pending(): number;
   pendingOf(kind: WriteKind): number;
-  /** Resolves when nothing is pending (or never; race it with a timeout). */
-  drained(): Promise<void>;
   /** Stops the owner and the writers; returns the shadow's counters (undefined without a shadow). */
   stop(): Promise<Record<string, number> | undefined>;
   /** Warnings and errors the owner logged, and alerts it raised. */
@@ -618,32 +643,38 @@ export async function openSparseWorld(
   // window), and the status view shows a state write's usage.
   const now = options.fakeClock ? () => clock.now() : () => performance.now();
   const latencies: Record<WriteKind, number[]> = { state: [], record: [] };
-  const waitingRecords = new Map<string, number>();
-  const waitingStates = new Map<string, { usage: number; at: number }[]>();
-  let onDrained: (() => void) | undefined;
-  const pendingCount = () =>
-    waitingRecords.size + [...waitingStates.values()].reduce((s, l) => s + l.length, 0);
-  const settleCheck = () => {
-    if (pendingCount() === 0) onDrained?.();
+  interface Waiting {
+    at: number;
+    found: () => void;
+  }
+  const waitingRecords = new Map<string, Waiting>();
+  const waitingStates = new Map<string, (Waiting & { usage: number })[]>();
+  const waiting = (): { at: number; found: Promise<void>; entry: Waiting } => {
+    const at = now();
+    let resolve!: () => void;
+    const found = new Promise<void>((r) => (resolve = r));
+    return { at, found, entry: { at, found: resolve } };
   };
   const deliver = side.coalescer.deliver.bind(side.coalescer);
   side.coalescer.deliver = (notice: { content: string }, ...rest: unknown[]) => {
-    for (const [marker, at] of waitingRecords)
+    for (const [marker, w] of waitingRecords)
       if (notice.content.includes(marker)) {
-        latencies.record.push(now() - at);
+        latencies.record.push(now() - w.at);
         waitingRecords.delete(marker);
+        w.found();
       }
-    settleCheck();
     return deliver(notice, ...rest);
   };
   side.status.onChange(() => {
     for (const [label, waits] of waitingStates) {
       const shown = side.status.status(label)?.usage?.input;
       if (shown === undefined) continue;
-      while (waits.length > 0 && waits[0]!.usage <= shown)
-        latencies.state.push(now() - waits.shift()!.at);
+      while (waits.length > 0 && waits[0]!.usage <= shown) {
+        const w = waits.shift()!;
+        latencies.state.push(now() - w.at);
+        w.found();
+      }
     }
-    settleCheck();
   });
 
   let messages = 0;
@@ -675,11 +706,11 @@ export async function openSparseWorld(
           writer.writeState(a.mailbox, stateOf(a));
           writerJournal?.notices.flush();
         });
-        const at = now();
+        const w = waiting();
         const waits = waitingStates.get(a.label) ?? [];
-        waits.push({ usage: a.usage, at });
+        waits.push({ ...w.entry, usage: a.usage });
         waitingStates.set(a.label, waits);
-        return at;
+        return { at: w.at, found: w.found };
       }
       const marker = `sparse-message-${++messages}`;
       await meter.excluded(async () => {
@@ -698,9 +729,9 @@ export async function openSparseWorld(
         });
         writerJournal?.notices.flush();
       });
-      const at = now();
-      waitingRecords.set(marker, at);
-      return at;
+      const w = waiting();
+      waitingRecords.set(marker, w.entry);
+      return { at: w.at, found: w.found };
     },
     assertHealthy(scenario) {
       const bad = problems.filter((l) => /^(alert|error):/.test(l));
@@ -709,16 +740,10 @@ export async function openSparseWorld(
           `${scenario}: the owner raised ${bad.length} alerts or errors, so the run did not measure a healthy owner: ${bad.slice(0, 3).join(" | ")}`,
         );
     },
-    pending: pendingCount,
     pendingOf: (kind) =>
       kind === "record"
         ? waitingRecords.size
         : [...waitingStates.values()].reduce((s, l) => s + l.length, 0),
-    drained: () =>
-      new Promise<void>((resolve) => {
-        onDrained = resolve;
-        settleCheck();
-      }),
     async stop() {
       abort.abort();
       await side.stopServices();
