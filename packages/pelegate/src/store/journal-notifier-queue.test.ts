@@ -8,7 +8,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import { FakeClock } from "../../test/support/fake-clock.ts";
-import { errno, faultyFs, readJournal, type FaultyFs } from "../../test/support/journal-notices.ts";
+import {
+  errno,
+  faultyFs,
+  readJournal,
+  readRegistry,
+  type FaultyFs,
+} from "../../test/support/journal-notices.ts";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
 import type { Logger } from "../ports/runtime.ts";
 import type { MailboxChange } from "../ports/store.ts";
@@ -248,4 +254,78 @@ test("close in an episode that already warned does not warn again, and still cou
   assert.equal(warnings.length, 0, "no second warning in the episode");
   assert.equal(notifier.stats().dropped, before + 4);
   assert.equal(infos.filter((m) => /4 pending notices/.test(m)).length, 1);
+});
+
+// Dropped notices as evidence for the owner's shadow (#271).
+type Rec = { closedAt?: number; refreshedAt: number; stats: { dropped: number; state: string } };
+const records = () => readRegistry(dir) as unknown as Rec[];
+/** Opens the series with one notice, then overflows the queue by `over` in one turn. */
+function overflow(over: number) {
+  make({ queueMaxNotices: 16, registryRefreshMs: 30000 });
+  notifier.announce(change(BOX_A, 0));
+  runScheduled();
+  assert.equal(records()[0]!.stats.dropped, 0);
+  for (let i = 1; i <= 16 + over; i++) notifier.announce(change(BOX_A, i));
+}
+
+test("the first drop of a healthy series is on its registry record after the next drain, not the next refresh", () => {
+  overflow(3);
+  runScheduled();
+  assert.equal(records()[0]!.stats.dropped, 3, "published without a refresh tick");
+  fs.reset();
+  for (let i = 1; i <= 20; i++) notifier.announce(change(BOX_B, i));
+  runScheduled();
+  assert.equal(
+    fs.calls.filter((c) => c === "writeFileAtomic").length,
+    0,
+    "a record that already shows a drop is not rewritten per drain",
+  );
+});
+
+test("close within journal.registryStaleMs of a drop keeps the record, marked closedAt, with the drops", () => {
+  overflow(3);
+  runScheduled();
+  clock.advance(1000);
+  mono += 1000;
+  notifier.close();
+  const [record, ...rest] = records();
+  assert.equal(rest.length, 0);
+  assert.equal(record!.closedAt, clock.now());
+  assert.equal(record!.refreshedAt, clock.now(), "fresh from the close, so the owner reads it");
+  assert.equal(record!.stats.state, "off");
+  assert.equal(record!.stats.dropped, 3);
+});
+
+test("close drops a failing queue: the drops it counts at close keep the record too", () => {
+  make({ queueMaxNotices: 16 });
+  notifier.announce(change(BOX_A, 0));
+  runScheduled();
+  notifier.announce(change(BOX_A, 1));
+  fs.fail("write", errno("ENOSPC"));
+  runScheduled();
+  assert.equal(notifier.stats().state, "failing");
+  for (let i = 2; i <= 4; i++) notifier.announce(change(BOX_A, i));
+  notifier.close();
+  const [record, ...rest] = records();
+  assert.equal(rest.length, 0, "the failed series' record, not a second one");
+  assert.equal(typeof record!.closedAt, "number");
+  assert.equal(record!.stats.dropped, 4);
+});
+
+test("close long after the last drop removes the record, as a clean close does (negative control)", () => {
+  overflow(3);
+  runScheduled();
+  mono += settingsWith().journal.registryStaleMs;
+  notifier.close();
+  assert.deepEqual(records(), []);
+});
+
+test("an unwritable registry costs one prompt write per series, not one per drain", () => {
+  overflow(3);
+  fs.fail("writeFileAtomic", errno("EACCES"));
+  fs.reset();
+  runScheduled();
+  for (let i = 1; i <= 20; i++) notifier.announce(change(BOX_B, i));
+  runScheduled();
+  assert.equal(fs.calls.filter((c) => c === "writeFileAtomic").length, 1);
 });

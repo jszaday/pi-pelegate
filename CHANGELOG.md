@@ -22,6 +22,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 
+- Shadow mode no longer counts the misses of a process that dropped journal notices and exited within `journal.noticeGraceMs` as an older build's (`unannounced`): a close within `journal.registryStaleMs` of a dropped notice keeps the process's journal registry record, marked `closedAt`, so the owner counts them `unattributed`, and the first dropped notice of a healthy journal is written to the record at once instead of at the next refresh. A process killed outright still records nothing. (#271)
 - The mailbox fallback poll backs off again after a transient watch error: a directory whose watch failed is watched again at the next poll tick, and the poll returns to its base interval only while a watch is failing, not for the rest of the session. (#183)
 
 ## [0.4.0] - 2026-12-16
