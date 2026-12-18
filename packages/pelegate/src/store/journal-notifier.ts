@@ -1,4 +1,4 @@
-// The writer side of the mailbox change journal in shadow mode (docs/design-mailbox-journal.md
+// The writer side of the mailbox change journal, in every mode but scan (docs/design-mailbox-journal.md
 // sections 5.1, 5.2, 5.5 and 8; #254). One notifier per process receives every store write after
 // the durable step and appends one notice to this process's series. It never throws and never
 // blocks a write on a broken journal: any failure moves it to `failing`, raises one issue, and no
@@ -250,6 +250,7 @@ class Notifier implements JournalNotifier {
     try {
       if (this.#closed) return;
       const { journal } = this.#o.settings();
+      // TODO(#320): scan mode, which writes no journal, is a transition escape hatch.
       if (journal.mode === "scan") return;
       if (!MAILBOX_DIR_PATTERN.test(basename(change.mailbox))) return;
       if (this.#queue.length >= journal.queueMaxNotices) {

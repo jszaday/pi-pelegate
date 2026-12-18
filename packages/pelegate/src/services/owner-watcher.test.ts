@@ -546,14 +546,16 @@ test("a saved processed mark calls onMarked once per flush; a failed save does n
     await real(mailbox, side, id);
   };
   let marked = 0;
+  // Recorded and asserted outside the callback: the watcher catches what onMarked throws.
+  const calls: { mailbox: unknown; durable: boolean }[] = [];
   const watcher = new OwnerWatcher({
     ...w.deps,
     store: w.store,
     notifier: w.notifier,
     kinds: KINDS,
-    onMarked: () => {
+    onMarked: (mailbox) => {
       marked += 1;
-      assert.equal(processed(w, agent.mailbox, stored), true, "called after the mark is durable");
+      calls.push({ mailbox, durable: processed(w, agent.mailbox, stored) });
     },
   });
   await watcher.start();
@@ -562,6 +564,8 @@ test("a saved processed mark calls onMarked once per flush; a failed save does n
   w.clock.advance(w.settings.mailbox.deliveryRetryMs);
   await settle();
   assert.equal(marked, 1, "the retried save is announced");
+  // It names the mailbox whose marks were saved (#281), and is called after the mark is durable.
+  assert.deepEqual(calls, [{ mailbox: agent.mailbox, durable: true }]);
   pollWatchers(w);
   await settle();
   assert.equal(marked, 1, "a pass that marks nothing announces nothing");

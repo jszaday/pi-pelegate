@@ -2,7 +2,9 @@
 // slice 6b): the one reader of the change journal in a process. It reads every series of the
 // journal's current epoch with one SeriesReader each, coalesces the notices of a poll by mailbox and
 // hands every subscriber the same batch: the changed mailboxes and the reasons to reconcile. It acts
-// on nothing; the shadow comparison (store/journal-shadow.ts) is its only subscriber so far.
+// on nothing; its subscribers are the shadow comparison (store/journal-shadow.ts) in shadow mode,
+// and the owner watcher, the status tracker, the reconcile scheduler and the unannounced-writer
+// alert in journal mode (#281).
 //
 // Decisions:
 // - One per process, built by the composition root with the process's journal (ProcessJournal), so
@@ -49,6 +51,7 @@ import type {
   ReconcileReason,
 } from "../ports/journal-follower.ts";
 import type { Settings } from "../settings/schema.ts";
+import { readsNotices } from "../settings/sections/journal.ts";
 import {
   FORMAT_MAJOR,
   isHostId,
@@ -216,6 +219,9 @@ class Follower implements JournalFollower {
         this.#seriesFailed(state, `throw@${where}:${errorText(error)}`, at, error, draft);
       }
     }
+    // Journal mode acts on a `drops` reason (a reconcile scan follows it), so the registry
+    // is read every journal.registryRefreshMs, not only while some series is quiet (#281).
+    if (readsNotices(this.#o.settings().journal.mode)) this.#liveSeries(now, draft);
     return this.#finish(draft, true, true);
   }
 
@@ -367,7 +373,7 @@ class Follower implements JournalFollower {
     // Bound of an idle pass (the owner polls it on every watch event): a retired series costs no
     // call, a series with nothing new costs two stats (its segment's size and whether a next one
     // exists, which is exactly what the reader would look at first), and only a series with news is
-    // opened. The follower reads only in shadow mode (journal.mode), which is opt-in.
+    // opened. The follower reads in every mode but scan (journal.mode).
     const cursor = state.reader.cursor();
     if (cursor && this.#retired(state, now, draft)) return;
     // Where the pass starts and how many bytes were there to read: a fresh reader starts at the lowest segment.
@@ -526,7 +532,12 @@ class Follower implements JournalFollower {
     return live !== undefined && !live.has(`${state.host}/${state.series}`);
   }
 
-  // TODO(#255): the registry is read only while some series is quiet past journal.registryStaleMs, so a "drops" reason is reported only then; journal mode must read it every journal.registryRefreshMs to rely on it.
+  /**
+   * The series with a fresh registry record, read at most once per journal.registryRefreshMs; each
+   * read reports a `drops` reason for a record that newly reports drops or a failing writer. In
+   * shadow mode it runs only while some series is quiet past journal.registryStaleMs, in journal
+   * mode on every poll (#281).
+   */
   #liveSeries(now: number, draft: Draft): Set<string> | undefined {
     const { registryStaleMs, registryRefreshMs } = this.#o.settings().journal;
     const cached = this.#liveCache;

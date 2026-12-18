@@ -88,12 +88,12 @@ const DEFAULTS: SparseParams = {
   // ui.presentationMinIntervalMs when the scenario was written, fixed so the workload does not move
   // with a tree's settings.
   tickMs: 1_000,
-  // TODO(#255): these suit scan and shadow mode only. Journal mode's reconcile scan runs at its
-  // start (counted as startup) and then every journal.reconcileMs (60 s), so at a 10 s warm-up and
-  // a 30 s window it never falls in the window and journal mode would read cheaper by exactly its
-  // backstop. Before journal mode is compared, the window must cover whole multiples of
-  // journal.reconcileMs, and the settle (settleMs) must include one, or a write found only by a
-  // reconcile scan is missed or found depending on its phase.
+  // The defaults suit scan and shadow mode. Journal mode's reconcile scan runs at its start
+  // (counted as startup) and then every journal.reconcileMs (60 s), so a window that is not a whole
+  // multiple of journal.reconcileMs would hold a phase-dependent share of it: the poll scenario
+  // refuses such a window in that mode (give windowMs, e.g. 60000, for every mode compared), and
+  // its default settle adds one journal.reconcileMs in it, so a write found only by a reconcile
+  // scan is found within the settle whatever its phase (#281).
   warmupMs: 10_000,
   stateEveryMs: 2_000,
   messageEveryMs: 10_000,
@@ -388,10 +388,18 @@ export interface SparseWorld {
   pendingOf(kind: WriteKind): number;
   /** Stops the owner and the writers; returns the shadow's counters (undefined without a shadow). */
   stop(): Promise<Record<string, number> | undefined>;
+  /**
+   * The owner's journal alerts' counters in journal mode (#281); undefined in scan and shadow mode,
+   * or on a tree without them.
+   */
+  journalAlerts(): Record<string, number> | undefined;
   /** Warnings and errors the owner logged, and alerts it raised. */
   problems: string[];
-  /** Throws when the owner raised an alert or logged an error: the run did not measure a healthy owner. */
-  assertHealthy(scenario: string): void;
+  /**
+   * Throws when the owner raised an alert (other than one `allowed` matches) or logged an error:
+   * the run did not measure a healthy owner.
+   */
+  assertHealthy(scenario: string, allowed?: RegExp): void;
 }
 
 /** Writes the finished agents straight to disk, an hour old, as a long session leaves them. */
@@ -801,12 +809,18 @@ export async function openSparseWorld(
       waitingRecords.set(marker, w.entry);
       return { at: w.at, found: w.found, abandon: () => waitingRecords.delete(marker) };
     },
-    assertHealthy(scenario) {
-      const bad = problems.filter((l) => /^(alert|error):/.test(l));
+    assertHealthy(scenario, allowed) {
+      const bad = problems.filter(
+        (l) => /^(alert|error):/.test(l) && !(allowed?.test(l) === true && l.startsWith("alert:")),
+      );
       if (bad.length > 0)
         throw new Error(
           `${scenario}: the owner raised ${bad.length} alerts or errors, so the run did not measure a healthy owner: ${bad.slice(0, 3).join(" | ")}`,
         );
+    },
+    journalAlerts() {
+      const alerts = side.journalAlerts;
+      return alerts === undefined ? undefined : { ...alerts.stats() };
     },
     pendingOf: (kind) =>
       kind === "record"

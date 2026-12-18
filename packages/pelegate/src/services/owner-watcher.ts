@@ -53,7 +53,7 @@
 //   empty (reused by later passes) and released when its last mark lands, or at `stop`. A crash
 //   between deliver and mark still repeats the record (at-least-once). When the lock is held
 //   elsewhere the pass is retried after `mailbox.deliveryRetryMs`.
-// - A saved mark calls `onMarked` (once per flush), so the status view re-reads at once instead of
+// - A saved mark calls `onMarked` with its mailbox (once per flush), so the status view re-reads at once instead of
 //   waiting for a file-system notification or the periodic scan (#141). It is not called for a
 //   failed save: the result stays unsettled until the retried save is durable. It needs no wake of
 //   a parked mailbox: a mailbox is parked only with an empty queue, so a mark in flight means it
@@ -106,9 +106,10 @@ interface OwnerWatcherScanDeps extends CommonDeps {
   /**
    * Called after a processed mark was saved. The owner's status view hears the mark through the
    * store's watch only, which can be late or absent; the root passes its refresh so a row waiting
-   * on this mark settles at once.
+   * on this mark settles at once. It names the mailbox whose marks were saved, so the view re-reads
+   * that agent only (#211, #281).
    */
-  onMarked?: () => void;
+  onMarked?: (mailbox: MailboxId) => void;
   /**
    * The journal shadow reader (docs/design-mailbox-journal.md, slice 6). The watcher tells it which
    * mailboxes its own walk found changed and lets it poll the journal; nothing here reads a notice
@@ -329,6 +330,8 @@ export class OwnerWatcher implements Lifecycle {
       this.#walkJournal(run, live);
       return;
     }
+    // TODO(#320): the scan path below runs only in scan and shadow mode, the transition's escape
+    // hatches; remove it with them.
     for (const [mailbox, unsubscribe] of run.subscriptions) {
       if (live.has(mailbox)) continue;
       unsubscribe();
@@ -421,7 +424,7 @@ export class OwnerWatcher implements Lifecycle {
       // Once per inactive stretch: an active batch ends it.
       if (!run.inactive)
         this.#deps.logger.warn(
-          "owner watcher: the change journal is not being followed (journal.mode, or its marker is missing, unreadable or of another major version); new records are delivered by the reconcile scan, within journal.reconcileMs, until it is.",
+          "owner watcher: the change journal is not being followed (its marker is missing, unreadable, not ready or of another major version); new records are delivered by the reconcile scan, within journal.reconcileMs, until it is.",
         );
       run.inactive = true;
       return;
@@ -887,15 +890,15 @@ export class OwnerWatcher implements Lifecycle {
       this.#releaseIfIdle(run, mailbox);
     } finally {
       run.flushing.delete(mailbox);
-      this.#noteMarked(marked);
+      this.#noteMarked(mailbox, marked);
     }
   }
 
   /** Tells the root that marks were saved; a throwing callback must not break the flush. */
-  #noteMarked(marked: boolean): void {
+  #noteMarked(mailbox: MailboxId, marked: boolean): void {
     if (!marked) return;
     try {
-      this.#deps.onMarked?.();
+      this.#deps.onMarked?.(mailbox);
     } catch (error) {
       this.#deps.logger.warn(
         "owner watcher: the status refresh after a processed mark failed; the status view updates on its next scan",

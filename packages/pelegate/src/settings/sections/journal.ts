@@ -2,11 +2,17 @@ import { Type } from "typebox";
 import { bytes, count, ms, section } from "../fields.ts";
 
 /**
- * What the journal does in this session. `scan`: nothing, no journal file is ever created.
- * `shadow`: every store write is announced and nothing acts on a notice. `journal` and `auto`
- * arrive with the slices that read notices: a value with no reader would only freeze a name.
+ * What the journal does in this session. `journal` (the default): the owner discovers changes from
+ * notices, with the reconcile scan as the backstop, and alerts its user when a process that does not
+ * announce (an older build) writes to the data root (docs/design-mailbox-journal.md section 7.2).
+ * `scan` and `shadow` are temporary escape hatches: `scan` creates no journal file and discovers by
+ * the store watch and poll; `shadow` announces and compares notices with that walk.
  */
-export const JOURNAL_MODES = ["scan", "shadow"] as const;
+// TODO(#320): `scan` and `shadow` are escape hatches for the transition to the journal; remove them,
+// and the code paths they keep, a version or two after `journal` ships.
+export const JOURNAL_MODES = ["scan", "shadow", "journal"] as const;
+/** The modes in which the owner discovers changes from notices. */
+export const readsNotices = (mode: JournalMode): boolean => mode === "journal";
 export type JournalMode = (typeof JOURNAL_MODES)[number];
 
 // Defaults, bounds and the cross-field rules are decided in docs/design-mailbox-journal.md
@@ -17,9 +23,9 @@ export const journalSection = section({
   mode: Type.Unsafe<JournalMode>({
     type: "string",
     enum: [...JOURNAL_MODES],
-    default: "scan",
+    default: "journal",
     description:
-      'Whether sessions announce store writes in the mailbox change journal. "scan" (default): no journal file is created or written, and a delegated agent follows its owner\'s value. "shadow" (opt-in): every write queues a notice that is appended just after the write returns, and the owner compares notices with its own walk and records agreement counters; nothing acts on a notice, so discovery stays on the watch and poll. Shadow costs about 5 percent on a burst of store writes and adds files under the data root. It is off by default because its measured write cost exceeded the pre-registered 5 percent gate on Node 22.',
+      'How sessions use the mailbox change journal. "journal" (default): every store write is announced by a notice appended just after the write returns, and an owner discovers changes from the notices, re-reading only the mailboxes they name, with a reconcile scan every journal.reconcileMs as the backstop. Older pelegate builds (0.4.x and earlier) do not announce and are not supported on a shared data root: their writes are found only by the reconcile scan, and an owner that sees one alerts its user once, until journal.quietWindowMs passes with none. While the journal cannot be followed (its marker unreadable, not ready or of another major version) an owner discovers by the reconcile scan alone and alerts when following stops. "scan" and "shadow" are temporary escape hatches, to be removed: "scan" creates and writes no journal file and discovers by the store watch and poll; "shadow" announces every write and the owner compares notices with that walk, recording agreement counters, and acts on none. In every mode a delegated agent follows its owner\'s value.',
   }),
   retryMs: ms({
     default: 60000,
@@ -89,14 +95,14 @@ export const journalSection = section({
     minimum: 500,
     maximum: 300000,
     description:
-      "Provisional (design #245, section 12.9). How long after a record's rename shadow mode waits for its notice before counting the change as unannounced. Lowered to half of journal.reconcileMs if higher, since raising the interval to fit a grace would loosen the staleness bound.",
+      "Provisional (design #245, section 12.9). How long after a record's rename shadow mode waits for its notice before counting the change as unannounced. In journal mode, how long after a reconcile scan finds a change the owner waits for a notice that explains it before counting it toward the older-build alert (journal.quietWindowMs). Lowered to half of journal.reconcileMs if higher, since raising the interval to fit a grace would loosen the staleness bound.",
   }),
   quietWindowMs: ms({
     default: 7200000,
     minimum: 60000,
     maximum: 172800000,
     description:
-      "How long without an unannounced change before a reader leaves mixed mode (an older build writes mailboxes without notices). Raised to twice mailbox.gcIntervalMs if lower, so an older build's retention sweep runs at least once inside the window.",
+      "In journal mode, how long without an unannounced change (a mailbox change the reconcile scan found that no notice explained: an older build writing to the data root) before the owner's alert about it can be raised again; each such change restarts the window. Raised to twice mailbox.gcIntervalMs if lower, so a steady older build's retention sweep runs at least once inside the window and does not re-raise the alert.",
   }),
   registryRefreshMs: ms({
     default: 30000,

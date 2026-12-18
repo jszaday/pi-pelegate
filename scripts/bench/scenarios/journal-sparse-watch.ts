@@ -17,9 +17,10 @@
 // by writes is counted as the share of it that falls in the span: in shadow mode the shadow's
 // journal reads (every journal.noticeGraceMs) and its stats (every journal.registryRefreshMs), so
 // the shadow row is the event-driven walk plus a time-paced share of the shadow's reads, not the
-// shadow's cost per write. The shadow's cost per tick comes from journal-sparse-poll. The scenario
-// measures scan and shadow mode; journal mode (#255) needs its follow-up first (the TODO(#255) at
-// `followUpMs`).
+// shadow's cost per write. The shadow's cost per tick comes from journal-sparse-poll. In journal
+// mode the owner has no file-system watch to wake it (#310): it discovers a write at its next
+// follower poll (mailbox.watchFallbackPollMs), so that poll keeps its shipped interval there, the
+// follow-up adds one poll interval, and the span counts those polls (#281).
 //
 // `info.latencyMs` is write-to-discovery latency in real milliseconds over the discovered writes
 // only (`n` per kind; no wall time is reported: the span is mostly waiting), measured from the
@@ -29,9 +30,9 @@
 // not deterministic: fs.watch may deliver one change as one event or several, so they can differ
 // by a call or so per write between runs.
 //
-// The fallback poll is moved out of the window (watchFallbackPollMs and its maximum set to an
-// hour), as idle-watch does, so the counters do not depend on how long the window took: the poll's
-// own cost is what journal-sparse-poll measures. The journal shadow keeps its shipped intervals;
+// In scan and shadow mode the fallback poll is moved out of the window (watchFallbackPollMs and
+// its maximum set to an hour), as idle-watch does, so the counters do not depend on how long the
+// window took: the poll's own cost is what journal-sparse-poll measures. The journal shadow keeps its shipped intervals;
 // its comparisons may still be pending at close (`info.shadow.pending`) because the grace window is
 // real time here, so the shadow's agreement counters are journal-sparse-poll's to report.
 // Parameters: PELEGATE_BENCH_SPARSE.
@@ -50,9 +51,11 @@ export default {
   async run(ctx: { tree: string; counters: Counters; tmpDir: string; smoke?: boolean }) {
     const p = sparseParams(ctx.smoke);
     instrument(ctx.counters, false);
+    const readsNotices = p.mode === "journal";
     const world = await openSparseWorld(ctx, p, {
       fakeClock: false,
       settingsPatch: (s) => {
+        if (readsNotices) return; // the follower poll is journal mode's detector
         s.mailbox.watchFallbackPollMs = POLL_OUT_OF_WINDOW_MS;
         s.mailbox.watchFallbackPollMaxMs = POLL_OUT_OF_WINDOW_MS;
       },
@@ -60,12 +63,12 @@ export default {
     if ("skipped" in world) return world;
     if (p.samples < 1) throw new Error("journal-sparse-watch: samples must be at least 1");
     const { settings, meter } = world;
-    // TODO(#255): the follow-up waited for after each write is scan and shadow mode's (the notice
-    // coalescing and status reload windows). Before journal mode is compared here, it must cover
-    // that mode's own follow-up (its notice grace and reconcile reads), or journal mode reads
-    // cheaper per write only because its work lands after the measured windows.
+    // The owner's follow-up after a write: the notice coalescing and status reload windows, and in
+    // journal mode the follower poll that names the mailbox before either starts.
     const followUpMs =
-      Math.max(settings.mailbox.noticeCoalesceMs, settings.ui.statusReloadCoalesceMs) + MARGIN_MS;
+      Math.max(settings.mailbox.noticeCoalesceMs, settings.ui.statusReloadCoalesceMs) +
+      (readsNotices ? settings.mailbox.watchFallbackPollMs : 0) +
+      MARGIN_MS;
 
     const startMark = meter.mark();
     const startedAt = performance.now();
@@ -96,7 +99,7 @@ export default {
     const counters = meter.since(mark);
     const shadow = await world.stop();
 
-    if (p.mode !== "scan" && shadow === undefined)
+    if (p.mode === "shadow" && shadow === undefined)
       throw new Error(
         `journal-sparse-watch: mode ${p.mode} logged no journal shadow summary at close; the owner built no shadow`,
       );

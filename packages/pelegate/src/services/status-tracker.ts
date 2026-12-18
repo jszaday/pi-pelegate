@@ -269,6 +269,8 @@ export class StatusTrackerService implements StatusTracker {
     this.#project();
     const { journal } = this.#d;
     if (journal === undefined) {
+      // TODO(#320): the store watch drives reloads only in scan and shadow mode, the transition's
+      // escape hatches; remove it with them.
       guard.own(
         store.watchAll(
           guard.callback(() => this.#onStoreChange()),
