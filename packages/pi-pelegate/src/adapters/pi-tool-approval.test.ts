@@ -183,12 +183,21 @@ async function runLoop(
 test("pi loop: a held call waits in real time, then an approval runs the real tool", async () => {
   const HOLD_MS = 1500;
   let pendingId: string | undefined;
-  const released = new Promise<ApprovalVerdict>((resolve) =>
-    setTimeout(() => {
-      pendingId = undefined;
-      resolve({ allow: true });
-    }, HOLD_MS),
-  );
+  let heldAt: number | undefined;
+  let releasedAt: number | undefined;
+  // The hold clock starts when the gate is first asked, not when the test starts: session setup runs
+  // first and takes a load-dependent time, so a window measured from the test's start can end early.
+  const hold = (): Promise<ApprovalVerdict> => {
+    heldAt = Date.now();
+    pendingId = "approval-1";
+    return new Promise<ApprovalVerdict>((resolve) =>
+      setTimeout(() => {
+        pendingId = undefined;
+        releasedAt = Date.now();
+        resolve({ allow: true });
+      }, HOLD_MS),
+    );
+  };
   const facts = {
     base: {
       liveness: "live",
@@ -213,10 +222,17 @@ test("pi loop: a held call waits in real time, then an approval runs the real to
       staleWithout: inactivity(facts.base, now, health).stale,
     });
   }, 100);
-  pendingId = "approval-1";
-  const result = await runLoop({ hold: () => released });
+  const result = await runLoop({ hold });
+  const finishedAt = Date.now();
   clearInterval(sampler);
-  assert.ok(result.elapsedMs >= HOLD_MS - 100, `the call waited (${result.elapsedMs} ms)`);
+  assert.ok(
+    heldAt !== undefined && releasedAt !== undefined,
+    "the gate was consulted and released",
+  );
+  // Ordering, not a wall-clock window: the turn cannot finish before the approval was given, and
+  // the real tool ran (its output is in the result), so it ran only after the release.
+  assert.ok(finishedAt >= releasedAt, "the call stayed held until the approval");
+  assert.ok(releasedAt - heldAt >= HOLD_MS - 5, "the hold lasted the scripted time");
   assert.deepEqual(result.ran, ["bash"], "approved: pi ran the real tool");
   assert.equal(result.toolResults[0]?.isError, false);
   const during = probes.filter((p) => p.held);
