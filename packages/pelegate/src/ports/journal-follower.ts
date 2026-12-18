@@ -24,7 +24,13 @@ export interface ChangedMailbox {
  * `series` is `<host>/<series>`.
  */
 export type ReconcileReason =
-  /** A series reported a gap (corrupt bytes, a torn tail given up on, a missing segment, a bad header, an io error); `reason` is the reader's gap reason. */
+  /**
+   * A series reported a gap (corrupt bytes, a torn tail given up on, a missing segment, a bad
+   * header, an io error); `reason` is the reader's gap reason. A series that cannot be read is an
+   * `io` gap once when the failure starts, not on every poll while it lasts (#309). A resume at a
+   * recorded end that skips notices is a gap too: a set-aside series whose files changed (with
+   * the reason that set it aside), or a series whose lookup of its end had failed (`io`).
+   */
   | {
       readonly kind: "gap";
       readonly series: string;
@@ -52,7 +58,8 @@ export interface JournalBatch {
   readonly active: boolean;
   /**
    * False when the poll failed part-way: what it had read is delivered (the cursors already moved
-   * past it), the rest waits for the next poll.
+   * past it), the rest waits for the next poll. A series that could not be read does not make a
+   * poll incomplete: the other series were read, and a `gap` reason names it.
    */
   readonly complete: boolean;
   /** Mailboxes notices named, each once, with what its notices said. */
@@ -67,7 +74,10 @@ export interface JournalBatch {
   readonly series: {
     /** Series followed for the first time, those found at the baseline included. */
     readonly found: number;
-    /** Of those, series first seen after the baseline, read from byte 0. */
+    /**
+     * Of those, series read from byte 0: first seen after the baseline, or found at it but whose
+     * recorded end could not be read (#309).
+     */
     readonly created: number;
     /** Torn tails that completed on this poll, so were not a gap. */
     readonly tornCompleted: number;
