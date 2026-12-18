@@ -478,6 +478,7 @@ class Shadow implements JournalShadow {
     for (const [mailbox, at] of this.#pending) {
       if (now - at < grace) continue;
       this.#pending.delete(mailbox);
+      // TODO(#271): a child that drops notices and exits within journal.noticeGraceMs removes its failing registry record on close, so its misses are counted unannounced (an older build) here.
       dropsKnown ??= this.#dropsReported(now);
       const gapSeen = this.#lastGapAt !== undefined && this.#lastGapAt >= at - grace;
       if (dropsKnown || gapSeen) this.#counts.unattributed += 1;
@@ -547,6 +548,7 @@ class Shadow implements JournalShadow {
 
   // -- stats file ---------------------------------------------------------------------------
 
+  // TODO(#270): stats files are never pruned; they stay until dead-series removal (#256) or manual removal.
   #writeStats(): void {
     if (!this.#everActive) return;
     this.#guard("stats", () => {
