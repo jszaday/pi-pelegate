@@ -57,7 +57,7 @@ export async function loadStatusWorld(tree: string, options: { watch?: boolean }
     tracker: status as {
       start(): Promise<void>;
       stop(): Promise<void>;
-      noteMailboxChange(): void;
+      noteMailboxChange(mailbox?: string): void;
       all(): unknown[];
     },
     settle: world.settle as () => Promise<void>,

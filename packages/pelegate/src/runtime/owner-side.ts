@@ -255,6 +255,9 @@ export class OwnerSide {
       notifier,
       closeFinished: (label, runId, signal) => delegation.closeAfterResult(label, runId, signal),
       ...(input.localIdle ? { localIdle: input.localIdle } : {}),
+      // TODO(#281): journal and auto modes pass the same `journal: { follower, reconcile }` here as
+      // to the owner watcher below (see the wiring there); the tracker never polls the follower.
+      // Mixed mode keeps the store watch, as scan and shadow do.
     });
     // Shadow mode: the owner's watcher compares its walk with the journal's notices; nothing acts on
     // one. The shadow subscribes to the process's one journal follower rather than reading itself.
@@ -274,7 +277,8 @@ export class OwnerSide {
           });
     // The watcher closes it when it ran; stopServices closes it when the watcher never started.
     this.#shadow = shadow;
-    // TODO(#281): journal and auto modes turn on the watcher's journal path (#279) here: build one
+    // TODO(#281): journal and auto modes turn on the watcher's journal path (#279) here, and the
+    // status tracker's (#280) above: build one
     // `createReconcileScheduler({ clock, logger, settings, store, scopeId, follower:
     // journal.follower, writerDropped: () => journal.notices.stats().dropped })` shared with the
     // status tracker, pass `journal: { follower: journal.follower, reconcile }` below (and no
