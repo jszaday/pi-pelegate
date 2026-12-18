@@ -449,7 +449,7 @@ export class OwnerWatcher implements Lifecycle {
     if (!run.poll) this.#armPoll(run);
   }
 
-  // TODO(#255): a same-host fs.watch on the journal directory that polls early (design section 5.4); until then a notice waits up to mailbox.watchFallbackPollMs, where the scan path's watch is immediate.
+  // TODO(#310): a same-host fs.watch on the journal directory that polls early (design section 5.4); until then a notice waits up to mailbox.watchFallbackPollMs, where the scan path's watch is immediate.
   #armPoll(run: Run): void {
     run.poll?.cancel();
     run.poll = run.guard.setTimeout(
