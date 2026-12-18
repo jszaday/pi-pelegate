@@ -3,7 +3,8 @@
 // write, so every change is found by the owner's poll (design section 3), and time is a fake clock
 // that the scenario advances, so the poll's backoff, the status tracker's coalescing and periodic
 // scan, the shadow's grace window and the journal's timers run at their shipped intervals and the
-// whole run is deterministic. The owner is the tree's own OwnerSide (sparse-history-world.ts).
+// whole run repeats, apart from a few extra state reads per run on large trees (at most 6 in
+// 1.88 million metadata calls at 1024 idle mailboxes; the cause is not pinned down). The owner is the tree's own OwnerSide (sparse-history-world.ts).
 //
 // Unit of work: one owner tick, a fixed slice of owner time (`tickMs`, 1000 ms: the shipped base
 // poll interval, mailbox.watchFallbackPollMs, fixed so it does not move with a tree's settings).

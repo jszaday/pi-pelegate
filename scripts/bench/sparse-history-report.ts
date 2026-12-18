@@ -148,7 +148,7 @@ console.log(
   `Parameters: ${shared.records} records per finished agent, ${shared.foreignIdle} foreign finished agents, ${shared.active} active agents (${shared.unannounced} without a journal), seed ${shared.seed}. Poll: window ${shared.windowMs} ms of owner time after a warm-up of ${shared.warmupMs} ms, tick ${shared.tickMs} ms, each active agent writing its state every ${shared.stateEveryMs} ms and an owner message every ${shared.messageEveryMs} ms from the warm-up's start. Watch: ${shared.samples} writes, timeout ${shared.timeoutMs} ms. Given: ${JSON.stringify(extra)}.\n`,
 );
 console.log(
-  "Figures: median over runs, ±spread (max minus min) when runs differ. Poll counters are deterministic; wall time, latency in real ms and the watch counters (fs.watch may report one change as one event or several) are not. Poll counters per tick grow with elapsed owner time (the active mailboxes keep every message), so compare reports only at identical parameters; history's cost is the slope per idle mailbox below.\n",
+  "Figures: median over runs, ±spread (max minus min) when runs differ. Poll counters repeat, apart from a few extra state reads per run on large trees; wall time, latency in real ms and the watch counters (fs.watch may report one change as one event or several) are not. Poll counters per tick grow with elapsed owner time (the active mailboxes keep every message), so compare reports only at identical parameters; history's cost is the slope per idle mailbox below.\n",
 );
 // Every cell's runs, taken round-robin over the cells; a cell the tree cannot run is reported once.
 const cells = detectors.flatMap((detector) =>
