@@ -603,6 +603,7 @@ class Notifier implements JournalNotifier {
       return;
     }
     if (end === "evidence") {
+      // TODO(#256): nothing removes a kept record until the slice 8 sweep removes it with its series.
       try {
         this.#writeRegistry(open, true, this.#o.clock.now());
       } catch {
@@ -629,6 +630,7 @@ class Notifier implements JournalNotifier {
    * as the failure wrote it, marked `failing` with its drops, which is still evidence.
    */
   #keepFailedRecords(): void {
+    // TODO(#256): nothing removes these kept records until the slice 8 sweep removes them with their series.
     const records = this.#failedRecords;
     this.#failedRecords = [];
     for (const record of records) {

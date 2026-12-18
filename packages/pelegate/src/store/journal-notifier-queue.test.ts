@@ -296,19 +296,24 @@ test("close within journal.registryStaleMs of a drop keeps the record, marked cl
   assert.equal(record!.stats.dropped, 3);
 });
 
-test("close drops a failing queue: the drops it counts at close keep the record too", () => {
-  make({ queueMaxNotices: 16 });
+test("close drops a failing queue: those drops alone keep the record, marked closedAt", () => {
+  // A retry window longer than registryStaleMs, so the failure's own drop is too old to keep the
+  // record and only the drops close() counts can.
+  make({ queueMaxNotices: 16, retryMs: 600000 });
+  const staleMs = settingsWith().journal.registryStaleMs;
   notifier.announce(change(BOX_A, 0));
   runScheduled();
   notifier.announce(change(BOX_A, 1));
   fs.fail("write", errno("ENOSPC"));
   runScheduled();
   assert.equal(notifier.stats().state, "failing");
+  mono += staleMs + 1;
+  clock.advance(staleMs + 1);
   for (let i = 2; i <= 4; i++) notifier.announce(change(BOX_A, i));
   notifier.close();
   const [record, ...rest] = records();
   assert.equal(rest.length, 0, "the failed series' record, not a second one");
-  assert.equal(typeof record!.closedAt, "number");
+  assert.equal(record!.closedAt, clock.now());
   assert.equal(record!.stats.dropped, 4);
 });
 
