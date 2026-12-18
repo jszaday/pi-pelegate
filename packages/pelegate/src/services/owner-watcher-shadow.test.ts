@@ -159,22 +159,25 @@ test("watch events inside one interval make one poll, and the next interval poll
   await watcher.start();
   await settle();
   const afterStart = shadow.polls;
-  for (let n = 0; n < 5; n++) {
+  // Three base polls of the fake clock: well inside journal.noticeGraceMs, so no assertion sits on the boundary.
+  const inside = 3;
+  assert.ok(inside * w.settings.mailbox.watchFallbackPollMs < w.settings.journal.noticeGraceMs);
+  for (let n = 0; n < inside; n++) {
     await writeResult(w, agent, { text: `news ${n}`, requestId: w.ids.uuid() });
     pollWatchers(w);
     await settle();
   }
   assert.ok(shadow.observed.length >= 3, "the walk reported several changes");
-  assert.ok(w.clock.now() > 0);
   assert.equal(shadow.polls, afterStart, "no further poll inside journal.noticeGraceMs");
+  // Now clearly past the interval since the last poll (grace plus the three polls above).
   w.clock.advance(w.settings.journal.noticeGraceMs);
   await writeResult(w, agent, { text: "later", requestId: w.ids.uuid() });
   pollWatchers(w);
   await settle();
-  const later = shadow.polls - afterStart;
-  assert.ok(
-    later >= 1 && later <= 2,
-    `a poll once the interval has passed, not one per event: ${later}`,
+  assert.equal(
+    shadow.polls - afterStart,
+    1,
+    "one poll once the interval has passed, not one per event",
   );
   await watcher.stop();
 });
