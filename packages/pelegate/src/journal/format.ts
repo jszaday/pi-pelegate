@@ -21,6 +21,14 @@ export const FORMAT_MINOR = 0; // pelegate-protocol: compatible additions bump t
  * three of them stays under the smallest frame cap with no JSON escaping.
  */
 export const IDENTIFIER_MAX_BYTES = 255; // pelegate-protocol: NAME_MAX of common file systems
+/** Longest host identifier in characters: shorter than the general identifier cap, so a host id stays a readable directory name. */
+export const HOST_ID_MAX_CHARS = 64; // pelegate-protocol: the host id names the host's journal directory
+/** What a host identifier must match; the one definition, used by the override, the migration and the lock. */
+export const HOST_ID_PATTERN = `^[A-Za-z0-9][A-Za-z0-9._-]{0,${HOST_ID_MAX_CHARS - 1}}$`;
+const HOST_ID_RE = new RegExp(HOST_ID_PATTERN);
+/** The host-id rule in words, for every message that refuses one. */
+export const HOST_ID_RULE = `must be 1 to ${HOST_ID_MAX_CHARS} characters of A-Z, a-z, 0-9, '.', '_' or '-', starting with a letter or digit`;
+const RUN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/; // pelegate-protocol: RFC 9562 UUID, versions 1 to 8, variant 10xx, lowercase
 const SEGMENT_DIGITS = 12; // pelegate-protocol: zero-padded width of a segment number in its file name
 const SEGMENT_SUFFIX = ".seg"; // pelegate-protocol: segment file name suffix
 const SEGMENT_NAME = new RegExp(`^(\\d{${SEGMENT_DIGITS}})${SEGMENT_SUFFIX.replace(".", "\\.")}$`);
@@ -122,6 +130,24 @@ export function isIdentifier(v: unknown): v is string {
     v !== ".." &&
     /^[A-Za-z0-9._-]+$/.test(v)
   );
+}
+
+export function isHostId(v: unknown): v is string {
+  return typeof v === "string" && HOST_ID_RE.test(v);
+}
+
+/**
+ * A journal run id: a lowercase RFC 9562 UUID of any version (1 to 8). The journal only compares
+ * run ids for equality, so the version does not matter; the nil and max UUIDs are not accepted
+ * because a real run never produces them.
+ */
+export function isRunId(v: unknown): v is string {
+  return typeof v === "string" && RUN_ID_RE.test(v);
+}
+
+/** The recovery for a record kept under a host id this machine no longer uses (#256). */
+export function staleHostRecovery(hostId: string, what: string): string {
+  return `if host ${hostId} was this machine's earlier identifier (its state file was removed or PELEGATE_HOST_ID changed) or that host is gone, run \`pelegate journal forget-host ${hostId}\` (arrives with #256); until then remove ${what} by hand once no session on that host runs`;
 }
 
 export function segmentName(n: number): string {

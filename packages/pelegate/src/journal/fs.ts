@@ -1,5 +1,6 @@
 // The file-system port of the journal: exactly the calls the writer and reader make, so a test can
 // wrap them to inject a short write or to interleave a writer step between two reader steps.
+import { randomBytes } from "node:crypto";
 import {
   closeSync,
   fstatSync,
@@ -7,12 +8,19 @@ import {
   linkSync,
   mkdirSync,
   openSync,
+  readFileSync,
   readSync,
   readdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
   statSync,
   unlinkSync,
   writeSync,
 } from "node:fs";
+import { dirname } from "node:path";
+
+const TEMP_SUFFIX_BYTES = 4; // pelegate-protocol: random bytes in an atomic-write temporary name, beside the pid
 
 export interface JournalFs {
   /** Creates the directory and its parents. */
@@ -38,6 +46,29 @@ export interface JournalFs {
   /** Exclusive hard link: throws EEXIST when `to` exists. */
   link(from: string, to: string): void;
   unlink(path: string): void;
+  /** The whole file; throws ENOENT when absent. */
+  readFile(path: string): Uint8Array;
+  /**
+   * Replaces the file with these bytes so a reader sees the old or the new content, never a mix:
+   * a temporary sibling named with this pid and a random suffix, fsync, rename, then an fsync of
+   * the directory so the rename survives a crash.
+   */
+  writeFileAtomic(path: string, data: Uint8Array): void;
+  /** Removes the directory and everything beneath it (a symlink is unlinked, not followed). */
+  removeDir(path: string): void;
+  /** fsyncs the directory itself, so a create, rename or unlink inside it is durable. */
+  fsyncDir(path: string): void;
+  /** The canonical path; throws ENOENT when absent. */
+  realpath(path: string): string;
+}
+
+function fsyncDirectory(path: string): void {
+  const fd = openSync(path, "r");
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export const nodeJournalFs: JournalFs = {
@@ -62,6 +93,30 @@ export const nodeJournalFs: JournalFs = {
   },
   link: (from, to) => linkSync(from, to),
   unlink: (path) => unlinkSync(path),
+  readFile: (path) => readFileSync(path),
+  // TODO(#256): a crash between creating the temporary and the rename leaves `<name>.<pid>.<hex>.tmp`; the slice 8 sweep removes such temporaries by name and pid.
+  writeFileAtomic: (path, data) => {
+    const temporary = `${path}.${process.pid}.${randomBytes(TEMP_SUFFIX_BYTES).toString("hex")}.tmp`;
+    try {
+      const fd = openSync(temporary, "wx");
+      try {
+        writeSync(fd, data);
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      renameSync(temporary, path);
+    } catch (error) {
+      try {
+        unlinkSync(temporary);
+      } catch {}
+      throw error;
+    }
+    fsyncDirectory(dirname(path));
+  },
+  removeDir: (path) => rmSync(path, { recursive: true }),
+  fsyncDir: fsyncDirectory,
+  realpath: (path) => realpathSync(path),
 };
 
 /** A Node file-system error: its code is a POSIX name such as EMFILE, not an ERR_* internal code. */
