@@ -1,6 +1,7 @@
 import { Value } from "typebox/value";
 import {
   CONSTRAINTS,
+  constraintNeed,
   DEFAULTS,
   FIELDS,
   FIELD_BY_KEY,
@@ -218,7 +219,7 @@ function enforceConstraints(
     for (;;) {
       const lo = values.get(c.lesser) as number;
       const hi = values.get(c.greater) as number;
-      const need = lo * (c.factor ?? 1) + (c.reserve ?? 0);
+      const need = constraintNeed(c, (key) => values.get(key) as number);
       if (c.strict ? need < hi : need <= hi) break;
       if (c.adjust) {
         adjustPair(c, lo, hi, need, values, sources, issues, labelOf);
@@ -274,14 +275,20 @@ function adjustPair(
   const reserve = c.reserve ?? 0;
   const moved = c.adjust === "greater" ? c.greater : c.lesser;
   const other = c.adjust === "greater" ? c.lesser : c.greater;
-  const next = c.adjust === "greater" ? need : Math.floor((hi - reserve) / factor);
+  // need - lo * factor: what the lesser side needs besides the lesser value itself.
+  const next = c.adjust === "greater" ? need : Math.floor((hi - (need - lo * factor)) / factor);
   const sourceOf = (key: string) => sources.get(key) ?? "default";
   const layer: Source = sourceOf(moved) !== "default" ? sourceOf(moved) : sourceOf(other);
   // Both default means the pair is valid by construction (a test checks), so layer is never "default" here.
   values.set(moved, next);
   sources.set(moved, layer);
   const times = factor === 1 ? "" : `${factor} x `;
-  const plus = reserve ? ` + ${reserve}` : "";
+  const largest = (c.plusLargestOf ?? []).map((k) => `"${k}" = ${values.get(k) as number}`);
+  const plus =
+    (reserve ? ` + ${reserve}` : "") +
+    (largest.length === 0
+      ? ""
+      : ` + ${largest.length > 1 ? "the larger of " : ""}${largest.join(" and ")}`);
   issues.push({
     key: moved,
     layer: layer === "default" ? "global" : layer,

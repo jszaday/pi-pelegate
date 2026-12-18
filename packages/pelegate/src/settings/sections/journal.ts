@@ -109,6 +109,6 @@ export const journalSection = section({
     minimum: 2000,
     maximum: 1800000,
     description:
-      "Age at which a presence record counts as absent: a writer that missed this long is treated as gone, and a series with such a record may be removed. Raised to twice journal.registryRefreshMs if lower, so one missed refresh never looks like absence.",
+      "Age at which a presence record counts as absent: a writer that missed this long is treated as gone, and a series with such a record may be removed. Raised to twice journal.registryRefreshMs if lower, so one missed refresh never looks like absence. Also raised to twice journal.noticeGraceMs plus the backstop poll's interval (the larger of mailbox.watchFallbackPollMs and mailbox.watchFallbackPollMaxMs) if lower, so a writer's report of dropped notices is still fresh when shadow mode settles the miss it explains.",
   }),
 });

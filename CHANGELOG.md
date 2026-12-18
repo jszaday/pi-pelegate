@@ -22,6 +22,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 
+- A new settings rule raises `journal.registryStaleMs` to at least twice `journal.noticeGraceMs` plus the backstop poll's interval (the larger of `mailbox.watchFallbackPollMs` and `mailbox.watchFallbackPollMaxMs`) and reports that it did, as the other journal rules do. With a stale age shorter than that, a writer's report of dropped notices could go stale before shadow mode settled the miss it explains, so a known drop was counted `unannounced`, the counter that reads as an older build. The defaults (90000 against 20000) are unchanged and need no adjustment. (#285)
 - The mailbox fallback poll backs off again after a transient watch error: a directory whose watch failed is watched again at the next poll tick, and the poll returns to its base interval only while a watch is failing, not for the rest of the session. (#183)
 
 ## [0.4.0] - 2026-12-16
