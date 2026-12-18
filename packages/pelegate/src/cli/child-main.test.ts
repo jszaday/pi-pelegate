@@ -15,6 +15,8 @@ import type { Env } from "../ports/runtime.ts";
 import { serializeSettings } from "../settings/resolve.ts";
 import { agentLabels } from "../services/shared/hc-labels.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
+import { createJournalNotifier } from "../store/journal-notifier.ts";
+import { readJournal } from "../../test/support/journal-notices.ts";
 import { STOP_BLOCK_LIMIT, waitForInjection } from "./child-hook.ts";
 import {
   childRewake,
@@ -127,7 +129,10 @@ async function fixture(t: TestContext, options: { request?: boolean } = {}) {
     terminalId: term.address,
   };
   const queues = openClaudeQueues(mailboxRoot, mailbox);
-  const open = (patch: Partial<ChildContext> = {}) => {
+  const open = (
+    patch: Partial<ChildContext> = {},
+    extra: Pick<Parameters<typeof openChildMcp>[0], "notices"> = {},
+  ) => {
     const child = openChildMcp({
       ctx: { ...ctx, ...patch },
       ids: w.ids,
@@ -136,6 +141,7 @@ async function fixture(t: TestContext, options: { request?: boolean } = {}) {
       settings: w.settings,
       hc: w.hc,
       realCwd: () => "/work",
+      ...extra,
     });
     t.after(() => child.close());
     return child;
@@ -734,4 +740,67 @@ test("hook rewake puts back the entries it already claimed when a later claim fa
     /EIO/,
   );
   assert.equal(source.list().length, 2, "the first entry is back in the queue, not stranded");
+});
+
+// -- journal shadow mode in a child (#254) ---------------------------------------------------------
+
+test("a child whose owner snapshot says shadow announces its writes in its own series", async (t) => {
+  const f = await fixture(t);
+  const child = f.open(
+    {},
+    {
+      notices: (settings) =>
+        createJournalNotifier({
+          dataRoot: f.ctx.dataRoot,
+          settings,
+          clock: f.w.clock,
+          host: () => ({ ok: true, hostId: "host-a", hostname: "alpha" }),
+          runId: () => crypto.randomUUID(),
+          pid: process.pid,
+          version: TEST_VERSION,
+        }),
+    },
+  );
+  await child.started;
+  const series = readJournal(f.ctx.dataRoot);
+  assert.equal(series.length, 1, "the child opened one series");
+  const kinds = series[0]!.notices.map((n) => n.kind);
+  assert.ok(kinds.includes("state"), `the child's state writes were announced: ${kinds.join()}`);
+  await child.close();
+});
+
+test("a child whose owner snapshot says scan writes no journal file (children follow the owner's mode)", async (t) => {
+  const f = await fixture(t);
+  const scanOwner = structuredClone(f.w.settings);
+  scanOwner.journal.mode = "scan";
+  // the owner's snapshot reaches the child through the bootstrap record, as in delegation
+  f.store.writeBootstrap(f.mailbox, {
+    ...f.store.readBootstrap(f.mailbox)!,
+    settings: serializeSettings(scanOwner),
+  });
+  let consulted = 0;
+  const child = f.open(
+    {},
+    {
+      notices: (settings) => {
+        consulted++;
+        return createJournalNotifier({
+          dataRoot: f.ctx.dataRoot,
+          settings,
+          clock: f.w.clock,
+          host: () => ({ ok: true, hostId: "host-a", hostname: "alpha" }),
+          runId: () => crypto.randomUUID(),
+          pid: process.pid,
+          version: TEST_VERSION,
+        });
+      },
+    },
+  );
+  assert.equal(consulted, 1, "the notifier was wired, so only the mode keeps it quiet");
+  const startup = await child.started;
+  assert.equal(startup?.status, "ready");
+  assert.equal(f.store.readState(f.mailbox)!.lifecycle, "accepted", "the child ran");
+  assert.equal(existsSync(join(f.ctx.dataRoot, "journal")), false, "no journal directory");
+  await child.close();
+  assert.equal(existsSync(join(f.ctx.dataRoot, "journal")), false);
 });

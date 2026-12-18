@@ -19,6 +19,7 @@ import { KINDS } from "../kinds/registry.ts";
 import type { Clock, Env, IdGen, Logger, SelfIdentity } from "../ports/runtime.ts";
 import type { ChildStartup } from "../ports/services.ts";
 import type { HcBackend } from "../ports/hc.ts";
+import type { MailboxChangeSink } from "../ports/store.ts";
 import type { Settings } from "../settings/schema.ts";
 import { ChildRuntime } from "../services/child-runtime.ts";
 import { FileEvidenceStore } from "../store/evidence.ts";
@@ -235,6 +236,12 @@ export interface ChildMcpDeps {
   hc: Pick<HcBackend, "get">;
   /** The canonical real path of the working directory, echoed to the owner. */
   realCwd(): string | undefined;
+  /**
+   * Builds the change-journal notifier over the child's effective settings (the owner's snapshot
+   * once the bootstrap is read), so a `scan` owner's child writes no journal file. The child
+   * closes it. Absent: the child announces nothing.
+   */
+  notices?: (settings: () => Settings) => MailboxChangeSink & { close(): void };
 }
 
 export interface ChildMcp {
@@ -255,6 +262,7 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
   const { dataRoot } = ctx;
   let runtime: ChildRuntime | undefined;
   const effective = (): Settings => runtime?.effectiveSettings() ?? deps.settings;
+  const notices = deps.notices?.(effective);
   const store = new FileMailboxStore({
     mailboxRoot: join(dataRoot, "mailboxes"),
     peersRoot: join(dataRoot, "peers"),
@@ -263,6 +271,7 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
     settings: effective,
     clock: ctx.clock,
     logger,
+    ...(notices ? { notices } : {}),
   });
   const evidence = new FileEvidenceStore({
     root: join(dataRoot, "evidence"),
@@ -340,10 +349,14 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
     },
     close() {
       closed ??= (async () => {
-        abort.abort();
-        await started;
-        await rt.stop();
-        session.dispose();
+        try {
+          abort.abort();
+          await started;
+          await rt.stop();
+          session.dispose();
+        } finally {
+          notices?.close();
+        }
       })();
       return closed; // once: a signal and the end of input can both ask
     },

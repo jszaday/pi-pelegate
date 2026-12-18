@@ -3,7 +3,9 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { serviceWorld } from "../../test/support/service-harness.ts";
-import { OwnerSide, type OwnerSideInput } from "./owner-side.ts";
+import type { MailboxChange } from "../ports/store.ts";
+import { agentState } from "../../test/support/store-fixtures.ts";
+import { buildStores, OwnerSide, type OwnerSideInput } from "./owner-side.ts";
 
 // The composition root hands the recovery service the mailbox store as its lease, so the store-wide
 // cleanup of every session of one data root runs under the store's lease (#204).
@@ -37,4 +39,33 @@ test("owner side: the retention pass runs its store-wide cleanup under the data 
   await side.recovery.collectGarbage();
   assert.equal(intervals.length, 2);
   assert.ok(w.logger.at("info").some((l) => /store-wide cleanup skipped/.test(l.message)));
+});
+
+// #254: the process's notifier is built once by the composition root and shared by every store it
+// builds; a root that passes none gets stores that announce nothing.
+test("buildStores hands the change sink to the mailbox store it builds, and builds none without one", (t) => {
+  const w = serviceWorld();
+  t.after(w.cleanup);
+  const changes: MailboxChange[] = [];
+  const input = {
+    dataRoot: w.dir,
+    agentDir: w.dir,
+    scopeId: "scope-session",
+    settings: () => w.settings,
+    clock: w.clock,
+    ids: w.ids,
+    logger: w.logger,
+  };
+  const quiet = buildStores(input);
+  quiet.store.writeState(
+    quiet.store.locate("scope-session", "quiet"),
+    agentState({ label: "quiet" }),
+  );
+  assert.deepEqual(changes, []);
+  const loud = buildStores({ ...input, notices: { announce: (c) => void changes.push(c) } });
+  loud.store.writeState(loud.store.locate("scope-session", "loud"), agentState({ label: "loud" }));
+  assert.deepEqual(
+    changes.map((c) => c.kind),
+    ["state"],
+  );
 });

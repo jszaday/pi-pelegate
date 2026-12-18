@@ -12,6 +12,7 @@ import type { AgentDefinition, DefinitionCatalog } from "../ports/definitions.ts
 import type { HcBackend } from "../ports/hc.ts";
 import type { Clock, Env, IdGen, Logger, Notifier, SignalProcess } from "../ports/runtime.ts";
 import type { Outcome, PeerService } from "../ports/services.ts";
+import type { MailboxChangeSink } from "../ports/store.ts";
 import type { OwnerServices } from "../ports/tool.ts";
 import type { Settings } from "../settings/schema.ts";
 import { Delegation } from "../services/delegation.ts";
@@ -69,6 +70,11 @@ export function buildStores(input: {
   clock: Clock;
   ids: IdGen;
   logger: Logger;
+  /**
+   * The process's change-journal notifier (store/journal-notifier.ts), built once by the
+   * composition root and shared by every store it builds. Absent: the stores announce nothing.
+   */
+  notices?: MailboxChangeSink;
 }): Stores {
   const { dataRoot } = input;
   const store = new FileMailboxStore({
@@ -80,6 +86,7 @@ export function buildStores(input: {
     settings: input.settings,
     clock: input.clock,
     logger: input.logger,
+    ...(input.notices ? { notices: input.notices } : {}),
   });
   const evidence = new FileEvidenceStore({
     root: join(dataRoot, "evidence"),
