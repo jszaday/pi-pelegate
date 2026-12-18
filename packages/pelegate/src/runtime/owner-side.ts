@@ -403,7 +403,8 @@ export class OwnerSide {
     if (signal.aborted) return;
     // Journal mode: the alerts subscribe before anything polls the follower, so they hear its first
     // batch; the watcher's start polls it before its first walk (section 7.1); the scheduler starts
-    // last, once both consumers have subscribed, so its start scan reaches them.
+    // after both consumers. Its start scan runs on a timer a turn later, so a scheduler started
+    // first would still reach them; the order only states the intent.
     await this.#alerts?.start(signal);
     if (signal.aborted) return;
     await this.status.start(signal);

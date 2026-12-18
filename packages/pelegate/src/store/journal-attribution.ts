@@ -78,6 +78,10 @@ export class RegistryAttribution implements MissAttribution {
     return this.#explains(now, true);
   }
 
+  // TODO(#315): a writer on another host killed between a store write and its notice cannot be
+  // proven dead from here, so its lost notices raise the owner's "update pelegate" alert (once per
+  // journal.quietWindowMs) although nothing older is running; the miss itself is found by the
+  // reconcile scan and nothing is lost.
   writerFailedOrDied(since: number): boolean {
     return this.#explains(since, false);
   }

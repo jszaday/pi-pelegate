@@ -47,9 +47,13 @@
 // `info.pendingAtWindowEnd` holds those undiscovered when the window closed (the owner's backlog
 // then). `settleMs` overrides the settle. In journal mode the default settle adds one
 // journal.reconcileMs, so a write found only by the reconcile scan (an older build's, `unannounced`)
-// is found within it whatever its phase, and with `unannounced` writers journal.registryStaleMs,
-// so the owner's alert about their writes is due within it; `info.alerts` holds the journal alerts' counters there. The
-// older-build alert is the one alert a run with `unannounced` writers may raise. Parameters:
+// is found within it whatever its phase, and with `unannounced` writers the owner's wait before it
+// counts a change as unannounced (two journal.registryRefreshMs plus mailbox.watchFallbackPollMs,
+// unannouncedWaitMs in services/journal-alerts.ts), so the alert about their writes is due within
+// it; `info.alerts` holds the journal alerts' counters there. At the shipped settings that wait
+// (61 s) already covers the reconcile interval (60 s), so a run with `unannounced` writers cannot
+// tell the reconcile term's absence; the term is kept for settings where it would not. The
+// older-version alert is the one alert a run with `unannounced` writers may raise. Parameters:
 // PELEGATE_BENCH_SPARSE.
 import type { Counters } from "../counters.ts";
 import {
@@ -150,7 +154,15 @@ export default {
         // Journal mode: one reconcile scan, the bound for a write no notice announced, and with
         // unannounced writers the wait before the owner alerts about them.
         (readsNotices
-          ? reconcileMs + (p.unannounced > 0 ? (settings.journal?.registryStaleMs ?? 0) : 0)
+          ? reconcileMs +
+            // unannouncedWaitMs in services/journal-alerts.ts, read off this tree's settings.
+            (p.unannounced > 0
+              ? Math.max(
+                  settings.journal?.noticeGraceMs ?? 0,
+                  2 * (settings.journal?.registryRefreshMs ?? 0) +
+                    settings.mailbox.watchFallbackPollMs,
+                )
+              : 0)
           : 0);
     await clock.advanceAsync(settleMs);
     const missed = { state: world.pendingOf("state"), record: world.pendingOf("record") };

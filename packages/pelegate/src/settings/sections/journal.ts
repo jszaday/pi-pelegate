@@ -25,7 +25,7 @@ export const journalSection = section({
     enum: [...JOURNAL_MODES],
     default: "journal",
     description:
-      'How sessions use the mailbox change journal. "journal" (default): every store write is announced by a notice appended just after the write returns, and an owner discovers changes from the notices, re-reading only the mailboxes they name, with a reconcile scan every journal.reconcileMs as the backstop. Older pelegate builds (0.4.x and earlier) do not announce and are not supported on a shared data root: their writes are found only by the reconcile scan, and an owner that sees one alerts its user once, until journal.quietWindowMs passes with none. While the journal cannot be followed (its marker unreadable, not ready or of another major version) an owner discovers by the reconcile scan alone and alerts when following stops. "scan" and "shadow" are temporary escape hatches, to be removed: "scan" creates and writes no journal file and discovers by the store watch and poll; "shadow" announces every write and the owner compares notices with that walk, recording agreement counters, and acts on none. In every mode a delegated agent follows its owner\'s value.',
+      'How sessions use the mailbox change journal. "journal" (default): every store write is announced by a notice appended just after the write returns, and an owner discovers changes from the notices, re-reading only the mailboxes they name, with a reconcile scan every journal.reconcileMs as the backstop. Older pelegate versions, which do not announce, are not supported on a shared data root: their writes are found only by the reconcile scan, and an owner that sees one alerts its user, naming the agent, once until journal.quietWindowMs passes with none. While the journal cannot be followed (its marker unreadable, not ready or of another major version) an owner discovers by the reconcile scan alone, and alerts once the stretch lasts journal.reconcileMs. "scan" and "shadow" are temporary escape hatches, to be removed: "scan" creates and writes no journal file and discovers by the store watch and poll; "shadow" announces every write and the owner compares notices with that walk, recording agreement counters, and acts on none. In every mode a delegated agent follows its owner\'s value.',
   }),
   retryMs: ms({
     default: 60000,
@@ -95,7 +95,7 @@ export const journalSection = section({
     minimum: 500,
     maximum: 300000,
     description:
-      "Provisional (design #245, section 12.9). How long after a record's rename shadow mode waits for its notice before counting the change as unannounced. In journal mode, how long after a reconcile scan finds a change the owner waits for a notice that explains it before counting it toward the older-build alert (journal.quietWindowMs). Lowered to half of journal.reconcileMs if higher, since raising the interval to fit a grace would loosen the staleness bound.",
+      "Provisional (design #245, section 12.9). How long after a record's rename shadow mode waits for its notice before counting the change as unannounced. In journal mode, how long after a reconcile scan finds a change the owner waits for a notice that explains it before asking the presence registry whether a failing or dead writer excuses it; a change still unexplained then waits for the writer's reported drops (see journal.registryRefreshMs) before it counts as unannounced and raises the older-version alert. Lowered to half of journal.reconcileMs if higher, since raising the interval to fit a grace would loosen the staleness bound.",
   }),
   quietWindowMs: ms({
     default: 7200000,
@@ -109,14 +109,14 @@ export const journalSection = section({
     minimum: 1000,
     maximum: 600000,
     description:
-      "How often a live journal writer refreshes its presence record. The default equals health.staleScanMs so a refresh can ride the same timer.",
+      "How often a live journal writer refreshes its presence record, which carries its count of dropped notices. The default equals health.staleScanMs so a refresh can ride the same timer. In journal mode an owner waits twice this plus mailbox.watchFallbackPollMs after a reconcile scan (the writer's next refresh, the owner's next registry read and the poll that reads it) before it counts a change no notice explained as unannounced, so a writer's report of the notices it dropped excuses the change instead.",
   }),
   registryStaleMs: ms({
     default: 90000,
     minimum: 2000,
     maximum: 1800000,
     description:
-      "Age at which a presence record counts as absent: a writer that missed this long is treated as gone, and a series with such a record may be removed. Raised to twice journal.registryRefreshMs if lower, so one missed refresh never looks like absence. Also raised to twice journal.noticeGraceMs plus the backstop poll's interval (the larger of mailbox.watchFallbackPollMs and mailbox.watchFallbackPollMaxMs) if lower, so a writer's report of dropped notices is still fresh when shadow mode settles the miss it explains.",
+      "Age at which a presence record counts as absent: a writer that missed this long is treated as gone, and a series with such a record may be removed. Raised to twice journal.registryRefreshMs if lower, so one missed refresh never looks like absence. Also raised to twice journal.noticeGraceMs plus the backstop poll's interval (the larger of mailbox.watchFallbackPollMs and mailbox.watchFallbackPollMaxMs) if lower, so a writer's report of dropped notices is still fresh when shadow mode settles the miss it explains. In journal mode a failing writer, or one of this host proven dead by its series lock, excuses a change the reconcile scan found when its record was fresh by this age at the start of the interval the change was made in.",
   }),
   statsRetentionMs: ms({
     default: 604800000,

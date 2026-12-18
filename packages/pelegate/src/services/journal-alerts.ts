@@ -23,10 +23,23 @@
 //   presence record's count rises; a later drop is published only at the writer's next refresh and
 //   read at the follower's next registry read, so an unexplained change is judged twice: at the
 //   grace, when a failing writer or one of this host proven dead by its series lock
-//   (MissAttribution) excuses it while its record is still fresh, and again journal.registryStaleMs
-//   after the scan (at least two journal.registryRefreshMs, the publication and the read), when
-//   any reason heard since the previous scan excuses it. The registry's cumulative drop count is
-//   never read: one old drop must not excuse every later miss.
+//   (MissAttribution) excuses it while its record is still fresh, and again unannouncedWaitMs
+//   after the scan, when any reason heard since the previous scan excuses it. That wait is derived,
+//   not journal.registryStaleMs: a drop made just before the scan is published at the writer's next
+//   refresh (up to journal.registryRefreshMs), read at the follower's next registry read (up to
+//   another), on the follower poll that does it (up to mailbox.watchFallbackPollMs, the journal
+//   poll's fixed interval). Tying it to the stale age would need a cross-field rule that the
+//   shipped defaults break (2 x 30 s + 60 s, the poll's maximum, is above the 90 s stale age), and
+//   the stale age bounds something else: how long a silent writer counts as present. The
+//   registry's cumulative drop count is never read: one old drop must not excuse every later miss.
+//   A notice heard at either stage, up to the next scan, still explains the change; one heard
+//   after the next scan is that scan's.
+// - A mailbox the scan could not read keeps its last state, and when the scan's issues reach
+//   mailbox.issueLimit (the list is truncated, so an unreadable mailbox may be missing from it)
+//   every mailbox it did not list keeps its last state: neither is a removal, and reading it again
+//   unchanged is no change. A mailbox first seen unreadable is recorded with no state, and the first
+//   state read for it is not compared. Residual: past mailbox.issueLimit a mailbox never seen before
+//   and unreadable is not recorded, so its first readable scan counts as a creation.
 // - A child refuses to start when its pelegate version differs from its owner's (the bootstrap check
 //   in services/child-runtime.ts), so the realistic unannounced writer is an agent started before an
 //   upgrade and still running, or another session of an older version on the same data root.
@@ -34,10 +47,13 @@
 //   when journal.quietWindowMs passes with no other; each one restarts the window. Every
 //   unannounced change is logged.
 // - A journal that stops being followed (its marker became unreadable, not ready or of another
-//   major: another version migrated it, or a migration is under way) is alerted once per stretch;
-//   delivery is the reconcile scan's meanwhile. A journal never followed since this session started
-//   is not alerted here: its marker is absent until the first announced write of a fresh data root,
-//   and this process's own writer warns when it cannot open the journal.
+//   major: another version migrated it, or a migration is under way) is alerted once per stretch,
+//   and only when the stretch lasts journal.reconcileMs: delivery is the reconcile scan's
+//   meanwhile, so a shorter stretch (a migration's ready check, a transient read error) delays
+//   nothing by more than the backstop's own bound, and an alert would report a delay already over.
+//   Every stretch is logged. A journal never followed since this session started is not alerted
+//   here: its marker is absent until the first announced write of a fresh data root, and this
+//   process's own writer warns when it cannot open the journal.
 // - Cost: a map update per notice heard, one pass over the scan's entries per reconcile scan, and a
 //   read of the registry only when a change is still unexplained at the grace.
 // - Never throws into the follower, the scheduler or the notifier's caller.
@@ -72,7 +88,7 @@ export interface JournalAlertsStats {
   unattributed: number;
   /** Unannounced-writer alerts raised (one per episode). */
   alerts: number;
-  /** Times the journal stopped being followed after it was. */
+  /** Inactive-journal alerts raised: stretches unfollowed for journal.reconcileMs after it was followed. */
   inactive: number;
 }
 
@@ -99,11 +115,33 @@ export function noticeExplains(notice: string, change: ScanChange): boolean {
   return false;
 }
 
+/**
+ * How long after a reconcile scan a change no notice explained waits for its writer's dropped
+ * notices to be reported, before it counts as unannounced: two journal.registryRefreshMs (the
+ * writer's next refresh publishes the drop, the follower's next registry read sees it) plus
+ * mailbox.watchFallbackPollMs (the follower poll that reads it). Never shorter than the grace.
+ */
+export function unannouncedWaitMs(settings: Settings): number {
+  const { registryRefreshMs, noticeGraceMs } = settings.journal;
+  return Math.max(
+    noticeGraceMs,
+    registryRefreshMs + registryRefreshMs + settings.mailbox.watchFallbackPollMs,
+  );
+}
+
 /** A notice names a mailbox by its directory name; the store's id is its path. */
 const dirName = (mailbox: string): string => mailbox.split(/[\\/]/).pop() ?? mailbox;
 
+/** A mailbox as the last scan saw it: its state (absent while never read) and its agent's label. */
+interface Seen {
+  state?: string;
+  label?: string;
+}
+
 interface Pending {
   mailbox: string;
+  /** The agent's label, for the user: the alert names agents, not hash directories. */
+  label: string | undefined;
   change: ScanChange;
   /** The previous scan: notices heard after it explain the change, and reasons after it excuse it. */
   since: number;
@@ -117,6 +155,9 @@ export function createJournalAlerts(deps: JournalAlertsDeps): JournalAlerts {
   return new Alerts(deps);
 }
 
+/** An agent as the alert names it: its label, or its mailbox directory when the state had none. */
+const quoted = (p: Pending): string => (p.label === undefined ? p.mailbox : `"${p.label}"`);
+
 class Alerts implements JournalAlerts {
   readonly #d: JournalAlertsDeps;
   #guard: LifecycleGuard | undefined;
@@ -126,9 +167,11 @@ class Alerts implements JournalAlerts {
   #followedOnce = false;
   /** The current episode's window; undefined between episodes. */
   #episode: TimerHandle | undefined;
+  /** The wait before an inactive journal is alerted; undefined while followed or once alerted. */
+  #inactiveWait: TimerHandle | undefined;
   readonly #stats: JournalAlertsStats = { unannounced: 0, unattributed: 0, alerts: 0, inactive: 0 };
-  /** Each in-scope mailbox's state at the last scan, by directory name. */
-  #states: Map<string, string> | undefined;
+  /** Each in-scope mailbox as the last scan saw it, by directory name. */
+  #states: Map<string, Seen> | undefined;
   #lastScanAt: number | undefined;
   /** Notices heard since the last scan, by mailbox and kind: when last heard. */
   readonly #heard = new Map<string, Map<string, number>>();
@@ -153,6 +196,7 @@ class Alerts implements JournalAlerts {
     const guard = this.#guard;
     this.#guard = undefined;
     this.#episode = undefined;
+    this.#inactiveWait = undefined;
     guard?.dispose();
   }
 
@@ -166,13 +210,12 @@ class Alerts implements JournalAlerts {
     const following = batch.active;
     if (!following || !batch.complete || batch.reconcile.length > 0) this.#taintAt = batch.at;
     if (this.#following !== following) {
-      if (!following && this.#followedOnce) {
-        this.#stats.inactive += 1;
-        this.#alert(
-          "pelegate: the mailbox change journal can no longer be followed (its marker is unreadable, not ready or of another major version: a migration is under way, or another pelegate version changed it). Results and messages from agents are found by the reconcile scan alone meanwhile, up to journal.reconcileMs late. If this lasts, update pelegate in every session that shares this data root.",
-        );
-      } else if (following && this.#followedOnce)
+      if (!following && this.#followedOnce) this.#waitInactive();
+      else if (following && this.#followedOnce) {
+        this.#inactiveWait?.cancel();
+        this.#inactiveWait = undefined;
         this.#info("journal: the change journal is followed again");
+      }
       if (following) this.#followedOnce = true;
       this.#following = following;
     }
@@ -185,20 +228,48 @@ class Alerts implements JournalAlerts {
     if (this.#pending.length > 0) this.#settle(this.#d.clock.now());
   }
 
+  /** Alerts when the journal is still not followed journal.reconcileMs from now. */
+  #waitInactive(): void {
+    const guard = this.#guard;
+    if (!guard || guard.disposed) return;
+    this.#info(
+      "journal: the change journal is not followed; the reconcile scan delivers meanwhile",
+    );
+    this.#inactiveWait?.cancel();
+    this.#inactiveWait = guard.setTimeout(() => {
+      this.#inactiveWait = undefined;
+      if (this.#following !== false) return;
+      this.#stats.inactive += 1;
+      this.#alert(
+        "pelegate: the mailbox change journal has not been followed for journal.reconcileMs (its marker is unreadable, not ready or of another major version: a migration is under way, or another pelegate version changed it). Results and messages from agents are found by the reconcile scan alone meanwhile, up to journal.reconcileMs late. If this lasts, update pelegate in every session that shares this data root.",
+      );
+    }, this.#d.settings.journal.reconcileMs);
+  }
+
   // -- the reconcile scan -------------------------------------------------------------------------
 
-  // TODO(#320): the unannounced-writer comparison and its alert exist only for processes that
-  // predate the hard cut (0.4.x); remove them, with journal.quietWindowMs and MissAttribution, once
-  // no such process can still be running. The reconcile scan itself stays: it is the backstop for
-  // lost notices.
   #scanned(scan: ReconcileScan): void {
     const now = scan.at;
     // What the previous interval left unexplained is judged before this scan's notices are pruned.
     if (this.#pending.length > 0) this.#settle(now);
-    const states = new Map<string, string>();
+    const states = new Map<string, Seen>();
     for (const entry of scan.entries)
-      states.set(dirName(entry.mailbox), JSON.stringify(entry.state));
+      states.set(dirName(entry.mailbox), {
+        state: JSON.stringify(entry.state),
+        label: entry.state.label,
+      });
+    const unreadable = new Set(scan.issues.map((issue) => dirName(issue.mailbox)));
+    for (const mailbox of unreadable) if (!states.has(mailbox)) states.set(mailbox, {});
     const previous = this.#states;
+    // A truncated issue list may leave out a mailbox it could not read: nothing unlisted is removed.
+    const truncated = scan.issues.length >= this.#d.settings.mailbox.issueLimit;
+    const vanished: string[] = [];
+    for (const [mailbox, seen] of previous ?? []) {
+      const listed = states.get(mailbox);
+      if (listed?.state !== undefined) continue;
+      if (listed !== undefined || truncated) states.set(mailbox, seen);
+      else vanished.push(mailbox);
+    }
     const since = this.#lastScanAt;
     // A scan after a gap, a failed or inactive poll, a reason or this process's own drops does not
     // count (section 7.2): a lost notice and an older writer look the same, and the scan covers both.
@@ -209,15 +280,20 @@ class Alerts implements JournalAlerts {
       !scan.triggers.includes("reason") &&
       !scan.triggers.includes("recovery");
     if (counts) {
-      const unreadable = new Set(scan.issues.map((issue) => dirName(issue.mailbox)));
-      for (const [mailbox, state] of states) {
+      for (const [mailbox, seen] of states) {
+        // Unread now: carried over above, or first seen unreadable, so there is nothing to compare.
+        if (seen.state === undefined) continue;
         const before = previous.get(mailbox);
-        if (before === undefined) this.#compare(mailbox, "created", since, now);
-        else if (before !== state) this.#compare(mailbox, "state", since, now);
+        if (before === undefined) this.#compare(mailbox, seen.label, "created", since, now);
+        else if (before.state !== undefined && before.state !== seen.state)
+          this.#compare(mailbox, seen.label, "state", since, now);
       }
-      for (const mailbox of previous.keys())
-        if (!states.has(mailbox) && !unreadable.has(mailbox))
-          this.#compare(mailbox, "removed", since, now);
+      for (const mailbox of vanished) {
+        const before = previous.get(mailbox);
+        // Never read: its removal is no state change this comparison could have seen.
+        if (before?.state !== undefined)
+          this.#compare(mailbox, before.label, "removed", since, now);
+      }
     }
     this.#states = states;
     this.#lastScanAt = now;
@@ -228,9 +304,15 @@ class Alerts implements JournalAlerts {
     }
   }
 
-  #compare(mailbox: string, change: ScanChange, since: number, at: number): void {
+  #compare(
+    mailbox: string,
+    label: string | undefined,
+    change: ScanChange,
+    since: number,
+    at: number,
+  ): void {
     if (this.#explained(mailbox, change)) return;
-    this.#pending.push({ mailbox, change, since, at, unexplained: false });
+    this.#pending.push({ mailbox, label, change, since, at, unexplained: false });
   }
 
   #explained(mailbox: string, change: ScanChange): boolean {
@@ -241,14 +323,18 @@ class Alerts implements JournalAlerts {
 
   /** Judges every pending change whose grace, or whose wait for a published drop, has ended. */
   #settle(now: number): void {
-    const { noticeGraceMs, registryStaleMs } = this.#d.settings.journal;
+    const { noticeGraceMs } = this.#d.settings.journal;
+    const wait = unannouncedWaitMs(this.#d.settings);
     const kept: Pending[] = [];
+    const found: Pending[] = [];
     /** Per interval start: whether a failing or dead writer excuses its misses (one registry read). */
     const excused = new Map<number, boolean>();
     for (const p of this.#pending) {
+      // A notice heard before the next scan explains the change at either stage; once that scan
+      // has run, the notices heard are its own interval's.
+      if (this.#lastScanAt === p.at && this.#explained(p.mailbox, p.change)) continue;
       const tainted = this.#taintAt !== undefined && this.#taintAt >= p.since;
       if (!p.unexplained) {
-        if (this.#explained(p.mailbox, p.change)) continue;
         if (now - p.at < noticeGraceMs) {
           kept.push(p);
           continue;
@@ -264,23 +350,32 @@ class Alerts implements JournalAlerts {
         this.#stats.unattributed += 1;
         continue;
       }
-      if (now - p.at < registryStaleMs) {
+      if (now - p.at < wait) {
         kept.push(p);
         continue;
       }
-      this.#unannounced(p);
+      found.push(p);
     }
     this.#pending = kept;
+    if (found.length > 0) this.#unannounced(found);
   }
 
-  #unannounced(p: Pending): void {
+  /** Records changes no notice announced; the first of an episode raises the alert. */
+  #unannounced(found: readonly Pending[]): void {
     const guard = this.#guard;
     if (!guard || guard.disposed) return;
-    this.#stats.unannounced += 1;
-    this.#info(
-      "journal: a reconcile scan found a mailbox change that no notice announced (an older pelegate build writing?)",
-      { mailbox: p.mailbox, change: p.change },
-    );
+    for (const p of found) {
+      this.#stats.unannounced += 1;
+      this.#info(
+        `journal: a reconcile scan found a change to agent ${quoted(p)} that no notice announced (an older pelegate version writing?)`,
+        { label: p.label, mailbox: p.mailbox, change: p.change },
+      );
+    }
+    // TODO(#320): the alert below, and the episode that limits it (journal.quietWindowMs), exist
+    // only for processes that predate the hard cut; remove them a version or two after `journal`
+    // ships. The comparison stays, as the log line above and the `unannounced` counter: a change no
+    // notice announced is worth recording when no older version can be writing (a lost notice, a
+    // writer outside the store).
     const window = this.#d.settings.journal.quietWindowMs;
     const raise = this.#episode === undefined;
     this.#episode?.cancel();
@@ -289,8 +384,9 @@ class Alerts implements JournalAlerts {
     }, window);
     if (!raise) return;
     this.#stats.alerts += 1;
+    const agents = [...new Set(found.map(quoted))].join(", ");
     this.#alert(
-      "pelegate: a process that does not announce its writes is writing to this data root: most likely an agent still running from before pelegate was updated (0.4.x or earlier), or another session on an older version. Its changes reach this session only through the reconcile scan, up to journal.reconcileMs late. Restart such agents and update pelegate in every session that shares this data root; older versions are not supported beside this one. This alert is not repeated until journal.quietWindowMs passes with no such change.",
+      `pelegate: a process that does not announce its writes changed agent ${agents} in this data root: most likely that agent, still running from before pelegate was updated, or another session on an older pelegate version. Its changes reach this session only through the reconcile scan, up to journal.reconcileMs late. Restart such agents and update pelegate in every session that shares this data root; older versions are not supported beside this one. This alert is not repeated until journal.quietWindowMs passes with no such change.`,
     );
   }
 

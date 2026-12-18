@@ -22,11 +22,15 @@
 // they show whether a wide wall spread hides a real change.
 //   node scripts/bench/journal-default-gate.ts --tree DIR [--node BIN] [--runs 10] [--idle 256]
 //     [--out FILE]
-// --out appends one JSON line per child run.
+// --out appends one JSON line per child run. The rule itself is in default-gate-rule.ts.
+// TODO(#320): the saving is measured against a `scan`-mode owner; before `scan` is removed, freeze
+// this gate (record that its verdict stands for the release that dropped `scan`) or re-base it on a
+// baseline that still exists, such as the parent release's owner, or it can no longer run.
 import { spawnSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
 import { loadavg } from "node:os";
 import { join, resolve } from "node:path";
+import { gateVerdict, median, spread } from "./default-gate-rule.ts";
 import { PARAMS_ENV } from "./sparse-history-world.ts";
 
 const args = process.argv.slice(2);
@@ -114,18 +118,10 @@ const writesPerSecond = (r: Result): number => {
 };
 const metaPerTick = (r: Result): number => (r.counters.metaOps ?? 0) / r.units;
 
-const median = (v: number[]): number => {
-  const s = [...v].sort((a, b) => a - b);
-  const mid = Math.floor(s.length / 2);
-  return s.length % 2 === 1 ? s[mid]! : (s[mid - 1]! + s[mid]!) / 2;
+const verdict = (d: number[]): string => {
+  const v = gateVerdict(d);
+  return v === "inconclusive" ? "inconclusive (spread too wide)" : v;
 };
-const spread = (v: number[]): number => Math.max(...v) - Math.min(...v);
-
-function verdict(d: number[]): string {
-  const m = median(d);
-  if (m <= 0) return "fail";
-  return Math.min(...d) > 0 && m > spread(d) ? "pass" : "inconclusive (spread too wide)";
-}
 
 const saving: number[] = [];
 const cost: number[] = [];

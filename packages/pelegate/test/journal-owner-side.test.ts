@@ -5,15 +5,22 @@
 // own; an older build by a store with no journal hook.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import type { JournalSubscriber } from "../src/ports/journal-follower.ts";
 import type { Settings } from "../src/settings/schema.ts";
 import { KINDS } from "../src/kinds/registry.ts";
 import { OwnerSide, type OwnerSideInput } from "../src/runtime/owner-side.ts";
-import { createProcessJournal, type ProcessJournal } from "../src/store/journal-notifier.ts";
+import { unannouncedWaitMs } from "../src/services/journal-alerts.ts";
+import {
+  createProcessJournal,
+  journalSeriesLockPath,
+  type ProcessJournal,
+} from "../src/store/journal-notifier.ts";
 import { FileMailboxStore } from "../src/store/mailbox.ts";
+import { HOST, writeRegistry } from "./support/journal-shadow-fixtures.ts";
 import { serviceWorld, type ServiceWorld } from "./support/service-harness.ts";
 import { FakeSessions, launchAgent, settle } from "./support/status-world.ts";
 import { settingsWith } from "./support/store-fixtures.ts";
@@ -53,7 +60,15 @@ function storeOf(w: ServiceWorld, settings: Settings, journal?: ProcessJournal):
   });
 }
 
-async function ownerSide(t: Hooks, patch: Parameters<typeof settingsWith>[0] = {}) {
+/**
+ * `fresh`: the agent is launched by a store with no journal hook, so the data root has no journal
+ * until the first announced write after the owner starts (a fresh data root).
+ */
+async function ownerSide(
+  t: Hooks,
+  patch: Parameters<typeof settingsWith>[0] = {},
+  options: { fresh?: boolean } = {},
+) {
   const settings = settingsWith({ ...patch, journal: { ...patch.journal, mode: "journal" } });
   const base = serviceWorld({ settings });
   t.after(base.cleanup);
@@ -69,8 +84,11 @@ async function ownerSide(t: Hooks, patch: Parameters<typeof settingsWith>[0] = {
   const child = storeOf(base, settings, childJournal);
   // An older build writing the same tree: no notice ever.
   const older = storeOf(base, settings);
-  const agent = await launchAgent(w, { label: "worker", state: { contextPercent: 5 } });
-  drain(); // the journal exists before the owner starts
+  const agent = await launchAgent(options.fresh ? { ...base, store: older } : w, {
+    label: "worker",
+    state: { contextPercent: 5 },
+  });
+  if (!options.fresh) drain(); // the journal exists before the owner starts
   // Spy on the process follower: who subscribes.
   const subscribers = new Set<JournalSubscriber>();
   const follower = journal.follower;
@@ -223,7 +241,7 @@ test("control: the same state write with no notice waits for the reconcile scan"
 test("owner side: an older-build writer is found by the reconcile scan and alerted once; nothing opens a store watch", async (t) => {
   for (const older of [false, true]) {
     const s = await ownerSide(t);
-    const { reconcileMs, registryStaleMs } = s.settings.journal;
+    const { reconcileMs } = s.settings.journal;
     const writer = older ? s.older : s.child;
     for (let i = 0; i < 3; i++) {
       writer.writeState(s.agent.mailbox, {
@@ -233,7 +251,7 @@ test("owner side: an older-build writer is found by the reconcile scan and alert
       });
       await s.tick(reconcileMs);
     }
-    await s.tick(registryStaleMs);
+    await s.tick(unannouncedWaitMs(s.settings));
     assert.equal(s.row()?.contextPercent, 12, "every write found");
     const alerts = s.w.notifier.alerts.filter((a) => /does not announce/.test(a.text));
     assert.equal(alerts.length, older ? 1 : 0, `older: ${older}`);
@@ -300,4 +318,124 @@ test("owner side: a processed mark re-reads the marked agent by name", async (t)
   // The child's notice names it too; the mark must not add an anonymous read of every agent.
   assert.ok(!named.includes(undefined), "no anonymous read");
   assert.equal(s.w.store.isProcessed(s.agent.mailbox, "owner", id), true, "the result was marked");
+});
+
+/** A result record from the agent to its owner. */
+function resultOf(s: Awaited<ReturnType<typeof ownerSide>>, id = randomUUID()) {
+  return {
+    version: 1 as const,
+    id,
+    runId: s.agent.runId,
+    ownerSessionId: s.w.identity.sessionId,
+    scopeId: s.w.identity.scopeId,
+    label: s.agent.label,
+    createdAt: s.w.clock.now(),
+    kind: "result" as const,
+    requestId: s.agent.requestId!,
+    piSessionId: "child-session",
+    outcome: "completed" as const,
+    text: "done",
+    completedAt: s.w.clock.now(),
+  };
+}
+
+// The #281 cold review: OwnerSide must give the alerts the registry. A write no notice announced,
+// on a data root where a writer of this host has a fresh presence record and a series lock naming
+// a process that has exited, is that dead writer's lost notice, not an older version's. Mutation:
+// OwnerSide builds the alerts without `attribution` (the change alerts). The control is the same
+// write with no such record: alerted.
+test("owner side: a same-host writer proven dead by its series lock excuses an unannounced change", async (t) => {
+  for (const dead of [true, false]) {
+    const s = await ownerSide(t);
+    if (dead) {
+      const pid = spawnSync(process.execPath, ["-e", ""]).pid;
+      assert.ok(pid, "spawned a short-lived process");
+      const runId = randomUUID();
+      writeRegistry(join(s.w.dir, "journal"), "killed", {
+        refreshedAt: s.w.clock.now(),
+        dropped: 0,
+        runId,
+        pid,
+      });
+      const lock = journalSeriesLockPath(s.journal.locksDir, HOST, "killed");
+      mkdirSync(lock, { recursive: true });
+      const id = randomUUID();
+      writeFileSync(join(lock, `${pid}-${id}`), JSON.stringify({ pid, id, runId, hostId: HOST }));
+    }
+    s.older.writeState(s.agent.mailbox, {
+      ...s.agent.state,
+      contextPercent: 40,
+      updatedAt: s.w.clock.now(),
+    });
+    await s.tick(s.settings.journal.reconcileMs);
+    await s.tick(unannouncedWaitMs(s.settings));
+    assert.equal(s.row()?.contextPercent, 40, "found by the reconcile scan either way");
+    const stats = s.side.journalAlerts?.stats();
+    assert.deepEqual(
+      { unannounced: stats?.unannounced, unattributed: stats?.unattributed },
+      dead ? { unannounced: 0, unattributed: 1 } : { unannounced: 1, unattributed: 0 },
+      `dead: ${dead}`,
+    );
+    assert.equal(
+      s.w.notifier.alerts.filter((a) => /does not announce/.test(a.text)).length,
+      dead ? 0 : 1,
+    );
+  }
+});
+
+// The #281 cold review's end-to-end checks. A data root with no journal when the owner starts (the
+// first session after an upgrade) still delivers at the follower's polls, and the journal's
+// appearance alerts nothing.
+test("owner side: on a data root with no journal at start, a child's result is delivered at the next polls and nothing is alerted", async (t) => {
+  const s = await ownerSide(t, {}, { fresh: true });
+  assert.equal(existsSync(join(s.w.dir, "journal", "format.json")), false, "no marker at start");
+  const id = randomUUID();
+  await s.child.append(s.agent.mailbox, "result", resultOf(s, id));
+  for (let i = 0; i < 5; i++) await s.tick();
+  await s.tick(s.settings.mailbox.noticeCoalesceMs);
+  assert.equal(
+    s.w.store.isProcessed(s.agent.mailbox, "owner", id),
+    true,
+    "delivered well before journal.reconcileMs",
+  );
+  await s.tick(s.settings.journal.reconcileMs * 3 + unannouncedWaitMs(s.settings));
+  assert.deepEqual(s.w.notifier.alerts, []);
+});
+
+// No false alarm on an up-to-date tree: every kind of announced change the owner sees, from the
+// owner itself, a child and a restarted child, across reconcile scans. Mutations it catches: a
+// notice kind that no longer explains its change (the kind table), a removal or reset compared as
+// unannounced.
+test("owner side: announced traffic of every kind alerts nothing", async (t) => {
+  const s = await ownerSide(t);
+  const { reconcileMs } = s.settings.journal;
+  const state = (n: number, label = s.agent.state.label) => ({
+    ...s.agent.state,
+    label,
+    contextPercent: n,
+    updatedAt: s.w.clock.now(),
+  });
+  s.w.store.writeState(s.agent.mailbox, state(7)); // the owner's own write
+  await s.tick(reconcileMs);
+  await s.child.append(s.agent.mailbox, "result", resultOf(s));
+  s.child.writeState(s.agent.mailbox, state(8));
+  await s.tick(reconcileMs);
+  // A restarted child: a new series mid-session.
+  const restarted = storeOf(s.w, s.settings, processJournal(t, s.w, s.settings));
+  restarted.writeState(s.agent.mailbox, state(9));
+  await s.tick(reconcileMs);
+  // A second agent, then its removal, and a reset of the first.
+  const other = s.w.store.locate(s.w.identity.scopeId, "other");
+  restarted.claim(other)();
+  restarted.writeState(other, state(10, "other"));
+  await s.tick(reconcileMs);
+  restarted.remove(other);
+  await s.tick(reconcileMs);
+  restarted.reset(s.agent.mailbox);
+  await s.tick(reconcileMs);
+  restarted.writeState(s.agent.mailbox, state(11));
+  await s.tick(reconcileMs + unannouncedWaitMs(s.settings));
+  await s.tick(reconcileMs);
+  assert.equal(s.side.journalAlerts?.stats().unannounced, 0);
+  assert.deepEqual(s.w.notifier.alerts, []);
 });
