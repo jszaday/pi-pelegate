@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { segmentName } from "../journal/format.ts";
 import { nodeJournalFs, type JournalFs } from "../journal/fs.ts";
 import { FakeClock } from "../../test/support/fake-clock.ts";
-import { observedFs, wrapFs } from "../../test/support/journal-fixtures.ts";
+import { LIMITS, observedFs, wrapFs } from "../../test/support/journal-fixtures.ts";
+import { SeriesWriter } from "../journal/writer.ts";
 import {
   EPOCH,
   HOST,
@@ -555,7 +556,11 @@ test("an error that is not a file-system error in one series stops no other seri
   t.after(() => follower.close());
   follower.poll();
   assert.equal(last(batches).complete, true);
-  assert.ok(gapsOf(last(batches), "a").length > 0, JSON.stringify(last(batches).reconcile));
+  assert.deepEqual(
+    gapsOf(last(batches), "a").map((g) => g.kind === "gap" && g.reason),
+    ["io"],
+    "the failed lookup of its end and the failed read are one failure, reported once",
+  );
   a.append(notice(mailboxName(1)));
   b.append(notice(mailboxName(2)));
   follower.poll();
@@ -571,6 +576,188 @@ test("an error that is not a file-system error in one series stops no other seri
     last(batches).changed.map((c) => c.mailbox),
     [mailboxName(1)],
     "a, read from byte 0, loses nothing",
+  );
+  assert.equal(logger.at("warn").length, 1);
+});
+
+test("an error that is not a file-system error after the baseline is reported and logged once (#309)", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const a = openSeries(dir, "a");
+  const aDir = join(dir, EPOCH, HOST, "a");
+  let broken = false;
+  const fs = wrapFs({
+    openRead: (p) => {
+      if (broken && dirname(p) === aDir) throw new Error("a bug in the reader");
+      return nodeJournalFs.openRead(p);
+    },
+  });
+  const { follower, batches, logger } = build(dir, { fs });
+  t.after(() => follower.close());
+  follower.poll();
+  broken = true;
+  a.append(notice(mailboxName(1)));
+  follower.poll();
+  assert.equal(last(batches).complete, true);
+  assert.deepEqual(
+    gapsOf(last(batches), "a").map((g) => g.kind === "gap" && g.reason),
+    ["io"],
+  );
+  assert.equal(last(batches).reconcile.length, 1);
+  assert.equal(logger.at("warn").length, 1);
+  assert.match(logger.at("warn")[0]!.message, /not a file-system error/);
+});
+
+test("an io failure recurs as news after a pass without one, even at the same place (#309)", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  openSeries(dir, "a");
+  const aDir = join(dir, EPOCH, HOST, "a");
+  let denied = false;
+  const fs = wrapFs({
+    openRead: (p) => {
+      if (denied && dirname(p) === aDir) throw EACCES();
+      return nodeJournalFs.openRead(p);
+    },
+  });
+  const { follower, batches } = build(dir, { fs });
+  t.after(() => follower.close());
+  follower.poll();
+  // Two bytes of a frame that never completes: a pass reads past nothing, so the cursor stays put.
+  appendFileSync(join(aDir, segmentName(1)), Buffer.from([0x50, 0x4c]));
+  const reasons: number[] = [];
+  for (const deny of [true, false, true]) {
+    denied = deny;
+    follower.poll();
+    reasons.push(last(batches).reconcile.length);
+  }
+  assert.deepEqual(reasons, [1, 0, 1]);
+});
+
+test("an io failure that recurs further on in the same episode is not news again (#309)", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const w = openSeries(dir, "a");
+  const aDir = join(dir, EPOCH, HOST, "a");
+  const deniedSegments = new Set<string>();
+  const fs = wrapFs({
+    openRead: (p) => {
+      if (dirname(p) === aDir && deniedSegments.has(p)) throw EACCES();
+      return nodeJournalFs.openRead(p);
+    },
+  });
+  const { follower, batches, logger } = build(dir, { fs });
+  t.after(() => follower.close());
+  follower.poll();
+  deniedSegments.add(join(aDir, segmentName(1)));
+  deniedSegments.add(join(aDir, segmentName(2)));
+  let n = 0;
+  while (w.segment < 2) w.append(notice(mailboxName(++n)));
+  w.append(notice(mailboxName(++n)));
+  follower.poll();
+  assert.equal(gapsOf(last(batches), "a").length, 1, "the failure starts at the cursor");
+  // Segment 1 can be read again, 2 cannot: the pass reads on, then fails further on.
+  deniedSegments.delete(join(aDir, segmentName(1)));
+  follower.poll();
+  assert.ok(last(batches).changed.length > 0, "what could be read is delivered");
+  assert.deepEqual(last(batches).reconcile, [], "the same episode: not news");
+  assert.equal(logger.at("warn").length, 1);
+  deniedSegments.clear();
+  follower.poll();
+  assert.equal(
+    batches.reduce((count, b) => count + b.changed.length, 0),
+    n,
+    "every notice is delivered once the error clears",
+  );
+});
+
+/** A series created after the baseline with a segment of another epoch, so it is set aside. */
+function setAside(dir: string) {
+  const aDir = join(dir, EPOCH, HOST, "a");
+  SeriesWriter.open({
+    dir: aDir,
+    epoch: "fedcba9876543210fedcba9876543210",
+    host: HOST,
+    series: "a",
+    limits: LIMITS,
+  });
+  return aDir;
+}
+
+/** Replaces the set-aside series with a valid one that is appended until it rotates. */
+function replaceWithValid(dir: string, aDir: string): SeriesWriter {
+  rmSync(aDir, { recursive: true });
+  const w = openSeries(dir, "a");
+  let n = 0;
+  while (w.segment < 2) w.append(notice(mailboxName(++n)));
+  return w;
+}
+
+test("a set-aside series that resumes at its recorded end reports what it skips (#309)", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  openSeries(dir, "b");
+  const { follower, batches } = build(dir);
+  t.after(() => follower.close());
+  follower.poll();
+  const aDir = setAside(dir);
+  follower.poll();
+  assert.deepEqual(
+    gapsOf(last(batches), "a").map((g) => g.kind === "gap" && g.reason),
+    ["epoch"],
+  );
+  follower.poll();
+  assert.deepEqual(last(batches).reconcile, [], "set aside: not read, not reported again");
+  const w = replaceWithValid(dir, aDir);
+  follower.poll();
+  // It resumes at the end of its newest segment, past the notices appended since it was set
+  // aside, so a scan must follow.
+  assert.deepEqual(
+    gapsOf(last(batches), "a").map((g) => g.kind === "gap" && g.reason),
+    ["epoch"],
+  );
+  w.append(notice(mailboxName(99)));
+  follower.poll();
+  assert.deepEqual(
+    last(batches).changed.map((c) => c.mailbox),
+    [mailboxName(99)],
+    "then it is followed",
+  );
+  assert.deepEqual(last(batches).reconcile, []);
+});
+
+test("a set-aside series whose recorded end cannot be read stays set aside and is retried (#309)", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const { follower, batches, logger } = build(dir, {
+    fs: wrapFs({
+      openRead: (p) => {
+        if (denied && dirname(p) === join(dir, EPOCH, HOST, "a")) throw EACCES();
+        return nodeJournalFs.openRead(p);
+      },
+    }),
+  });
+  let denied = false;
+  t.after(() => follower.close());
+  follower.poll();
+  const aDir = setAside(dir);
+  follower.poll();
+  denied = true;
+  replaceWithValid(dir, aDir);
+  follower.poll();
+  assert.deepEqual(
+    gapsOf(last(batches), "a").map((g) => g.kind === "gap" && g.reason),
+    ["io"],
+    "the failed lookup is reported",
+  );
+  follower.poll();
+  assert.deepEqual(last(batches).reconcile, [], "the same failure: not news");
+  denied = false;
+  follower.poll();
+  assert.deepEqual(
+    gapsOf(last(batches), "a").map((g) => g.kind === "gap" && g.reason),
+    ["epoch"],
+    "it resumes as the set-aside series it still is",
   );
   assert.equal(logger.at("warn").length, 1);
 });

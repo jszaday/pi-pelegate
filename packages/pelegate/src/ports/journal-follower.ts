@@ -27,8 +27,9 @@ export type ReconcileReason =
   /**
    * A series reported a gap (corrupt bytes, a torn tail given up on, a missing segment, a bad
    * header, an io error); `reason` is the reader's gap reason. A series that cannot be read is an
-   * `io` gap once when the failure starts, not on every poll while it lasts, and again when a
-   * series that had to resume at its recorded end finally does (#309).
+   * `io` gap once when the failure starts, not on every poll while it lasts (#309). A resume at a
+   * recorded end that skips notices is a gap too: a set-aside series whose files changed (with
+   * the reason that set it aside), or a series whose lookup of its end had failed (`io`).
    */
   | {
       readonly kind: "gap";
