@@ -32,6 +32,7 @@ function run(t: TestContext, mode: "overflow-close" | "failing-close" | "kill"):
   const clock = new FakeClock(Date.now());
   const shadow = createJournalShadow({
     journalDir: join(dir, "journal"),
+    locksDir: join(dir, "locks"),
     hostId: "owner-host",
     settings: () => settings,
     clock,

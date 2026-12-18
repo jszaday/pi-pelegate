@@ -46,11 +46,21 @@ export function notice(mailbox: string, over: Partial<Notice> = {}): Record<stri
   return encodeNotice({ kind: "record", mailbox, recordKind: "result", seq: 1, at: 1, ...over });
 }
 
-/** A presence record the way a live writer refreshes it. */
+/**
+ * A presence record the way a live writer refreshes it. `runId` and `pid` name the writer whose
+ * series lock proves it dead or alive (#291); `seriesField` overrides the series the record names.
+ */
 export function writeRegistry(
   dir: string,
   series: string,
-  fields: { refreshedAt: number; dropped: number; state?: string },
+  fields: {
+    refreshedAt: number;
+    dropped: number;
+    state?: string;
+    runId?: string;
+    pid?: number;
+    seriesField?: string;
+  },
   host = HOST,
 ): void {
   const registry = join(dir, "registry", host);
@@ -58,11 +68,11 @@ export function writeRegistry(
   writeFileSync(
     join(registry, `${series}.json`),
     JSON.stringify({
-      series,
+      series: fields.seriesField ?? series,
       hostId: host,
       hostname: "box",
-      runId: "run-1",
-      pid: 1,
+      runId: fields.runId ?? "run-1",
+      pid: fields.pid ?? 1,
       version: "0.4.0",
       refreshedAt: fields.refreshedAt,
       stats: {

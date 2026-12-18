@@ -50,6 +50,7 @@ export async function runShadowTicks(
   const settings = storeFx.settingsWith({ journal: { mode: "shadow" } });
   const shadow = shadowMod.createJournalShadow({
     journalDir: dir,
+    locksDir: join(ctx.tmpDir, "locks"),
     hostId: "bench-host",
     settings: () => settings,
     clock,

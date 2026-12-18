@@ -29,8 +29,16 @@
 //   keeps every later miss unattributed while that series is live: the safe side of an accusation.
 //   A writer that closes within journal.registryStaleMs of a drop keeps its record, marked
 //   `closedAt` and refreshed at close, so its drops still explain misses settled after it exited
-//   (#271). A writer killed outright records nothing: its last record shows the drops it had
-//   published by then, and the notices it still held count as unannounced.
+//   (#271). A writer killed outright records nothing, so a fresh record of this host whose writer
+//   is proven dead explains misses too, on the same safe side (#291). The proof is the series lock
+//   the writer holds for its life, not the record's pid: the lock must name the record's run and
+//   pid, and the lock code must judge its owner gone here (pid plus Linux boot id and start ticks,
+//   so a reused pid is not the writer). Anything unproven is no death. A record refreshed after its
+//   writer was proven dead refutes the proof (a live writer in another PID namespace, #40) and is
+//   never trusted again, so a wrong proof hides misses for at most one journal.registryRefreshMs.
+//   Another host's writer is never proven dead here, so its lost queue still counts as unannounced:
+//   a fresh foreign record explaining misses would let any live remote writer hide an older build
+//   for as long as it runs (design section 13, slice 6a, accepts this residual).
 // - A notice no walk change claimed within the grace window, and that trails no change the walk saw
 //   in its mailbox, counts as noticeOnly once per mailbox and notice kind (harmless: a notice is a
 //   hint). Notices of other sessions on a shared data root are counted the same way.
@@ -46,16 +54,23 @@ import type { JournalBatch, JournalFollower } from "../ports/journal-follower.ts
 import type { JournalShadow, ObservedChange, ShadowStats } from "../ports/journal-shadow.ts";
 import type { ContentChange } from "../ports/store.ts";
 import type { Settings } from "../settings/schema.ts";
-import { isHostId } from "../journal/format.ts";
+import { isHostId, isIdentifier } from "../journal/format.ts";
 import { isNotFound, nodeJournalFs, type JournalFs } from "../journal/fs.ts";
 import { createJournalFollower } from "./journal-follower.ts";
+import { journalSeriesLockPath } from "./journal-notifier.ts";
+import { readJournalLockStatus } from "./lock.ts";
 import { pruneStatsFiles } from "./journal-stats.ts";
 
 export interface JournalShadowOptions {
   /** The journal directory, `<dataRoot>/journal`. */
   journalDir: string;
-  /** This host's identifier; it names the stats directory. */
+  /** This host's identifier; it names the stats directory, and only its writers can be proven dead. */
   hostId: string;
+  /**
+   * The data root's locks directory, `<dataRoot>/locks`, where each writer holds its series lock
+   * (store/journal-notifier.ts): the proof that a writer of this host is dead.
+   */
+  locksDir: string;
   settings: () => Settings;
   clock: Clock;
   logger?: Logger;
@@ -73,6 +88,16 @@ const STATS_DIR = "stats"; // pelegate-protocol: the shadow stats directory dire
 const REGISTRY_DIR = "registry"; // pelegate-protocol: the presence registry directory directly under the journal directory
 const STATS_VERSION = 1; // pelegate-protocol: version of the shadow stats file
 const ID_BYTES = 4; // pelegate-protocol: random bytes of a stats file id
+/** A death proof a later refresh of the same record contradicted. */
+const REFUTED = "refuted";
+/** The fields of a presence record the shadow reads (store/journal-notifier.ts writes them). */
+type RegistryRecord = {
+  series?: unknown;
+  runId?: unknown;
+  pid?: unknown;
+  refreshedAt?: unknown;
+  stats?: { dropped?: unknown; state?: unknown };
+};
 /** A walk change the walk cannot classify: any notice explains it, and it uses none up. */
 const OTHER: ContentChange = "other";
 /** Notice kinds that explain only some walk changes; any other kind explains every one. */
@@ -140,6 +165,12 @@ class Shadow implements JournalShadow {
   #reported = new Set<string>();
   #warnedUnannounced = false;
   #statsPruned = false;
+  /**
+   * Registry records whose writer was proven dead, by `<host>/<file>`: the refresh time the record
+   * showed then, or REFUTED once it was refreshed after that. One entry per writer of this host found
+   * dead while some miss settled, for the shadow's life.
+   */
+  readonly #deaths = new Map<string, number | typeof REFUTED>();
 
   constructor(o: JournalShadowOptions) {
     this.#o = o;
@@ -316,7 +347,7 @@ class Shadow implements JournalShadow {
   #settle(): void {
     const { noticeGraceMs: grace } = this.#o.settings().journal;
     const now = this.#o.clock.now();
-    let dropsKnown: boolean | undefined;
+    let registryKnown: boolean | undefined;
     for (const [mailbox, open] of this.#pending) {
       for (const [change, at] of open) {
         if (now - at < grace) continue;
@@ -327,7 +358,7 @@ class Shadow implements JournalShadow {
           at,
           now,
           grace,
-          () => (dropsKnown ??= this.#dropsReported(now)),
+          () => (registryKnown ??= this.#registryExplains(now)),
         );
       }
       if (open.size === 0) this.#pending.delete(mailbox);
@@ -354,10 +385,10 @@ class Shadow implements JournalShadow {
     at: number,
     now: number,
     grace: number,
-    dropsReported: () => boolean,
+    registryExplains: () => boolean,
   ): void {
     const gapSeen = this.#lastGapAt !== undefined && this.#lastGapAt >= at - grace;
-    if (dropsReported() || gapSeen) this.#counts.unattributed += 1;
+    if (registryExplains() || gapSeen) this.#counts.unattributed += 1;
     else {
       this.#counts.unannounced += 1;
       this.#noteUnannounced(mailbox, change);
@@ -376,13 +407,17 @@ class Shadow implements JournalShadow {
   }
 
   /**
-   * Whether a fresh registry record reports dropped notices or a failing writer. A closed writer's
-   * record (`closedAt`) counts too: it is kept, and refreshed at close, only to carry recent drops.
+   * Whether a fresh registry record explains a miss: it reports dropped notices or a failing
+   * writer, or it is this host's and its writer is proven dead (#291). A closed writer's record
+   * (`closedAt`) counts too: it is kept, and refreshed at close, only to carry recent drops. The
+   * reported drops are read first; a death is proven only when none explains the miss, since the
+   * proof costs a lock read per record.
    */
-  #dropsReported(now: number): boolean {
+  #registryExplains(now: number): boolean {
     const { registryStaleMs } = this.#o.settings().journal;
     const root = join(this.#o.journalDir, REGISTRY_DIR);
     const quiet = (): void => undefined;
+    const unexplained: { host: string; file: string; record: RegistryRecord; at: number }[] = [];
     for (const host of this.#listNames(root, quiet)) {
       for (const file of this.#listNames(join(root, host), quiet)) {
         let value: unknown;
@@ -393,10 +428,7 @@ class Shadow implements JournalShadow {
         } catch {
           continue;
         }
-        const r = value as {
-          refreshedAt?: unknown;
-          stats?: { dropped?: unknown; state?: unknown };
-        } | null;
+        const r = value as RegistryRecord | null;
         if (!r) continue;
         const at =
           typeof r.refreshedAt === "number"
@@ -404,14 +436,54 @@ class Shadow implements JournalShadow {
             : typeof r.refreshedAt === "string"
               ? Date.parse(r.refreshedAt)
               : Number.NaN;
+        if (!Number.isFinite(at) || now - at > registryStaleMs) continue;
         const dropped = r.stats?.dropped;
         // A writer in state failing explains a miss before it has counted anything.
-        const explains =
-          r.stats?.state === "failing" || (typeof dropped === "number" && dropped > 0);
-        if (Number.isFinite(at) && now - at <= registryStaleMs && explains) return true;
+        if (r.stats?.state === "failing" || (typeof dropped === "number" && dropped > 0))
+          return true;
+        unexplained.push({ host, file, record: r, at });
       }
     }
-    return false;
+    return unexplained.some(({ host, file, record, at }) =>
+      this.#writerDead(host, file, record, at),
+    );
+  }
+
+  /**
+   * Whether the writer of a fresh registry record is proven dead (#291). The record names its run
+   * and pid but carries no process birth, so the proof is the series lock the writer claimed at open
+   * and holds for its life: it must be recorded for this host and name the record's run and pid,
+   * and the lock code must judge its owner gone here (`readJournalLockStatus`: pid plus Linux boot
+   * id and start ticks, so a reused pid is not taken for the writer). Another host's lock is never
+   * judged here. A record
+   * refreshed after its writer was proven dead refutes the proof (a live writer in another PID
+   * namespace under this host id, #40): that record is never trusted again, so a wrong proof hides
+   * misses for at most one journal.registryRefreshMs. Anything unproven is not a death.
+   */
+  #writerDead(host: string, file: string, r: RegistryRecord, at: number): boolean {
+    // The series names the lock's path, so it must be one path segment.
+    if (!isIdentifier(r.series)) return false;
+    let status: ReturnType<typeof readJournalLockStatus>;
+    try {
+      status = readJournalLockStatus(
+        journalSeriesLockPath(this.#o.locksDir, host, r.series),
+        this.#o.hostId,
+        "journal series lock",
+      );
+    } catch {
+      return false;
+    }
+    // `live` is false only for a holder recorded for this host and judged gone here.
+    if (status?.live !== false || status.runId !== r.runId || status.claim.pid !== r.pid)
+      return false;
+    const key = `${host}/${file}`;
+    const proven = this.#deaths.get(key);
+    if (proven !== undefined && proven !== at) {
+      this.#deaths.set(key, REFUTED);
+      return false;
+    }
+    this.#deaths.set(key, at);
+    return true;
   }
 
   // -- stats file ---------------------------------------------------------------------------

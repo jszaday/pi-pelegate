@@ -65,6 +65,7 @@ async function run(t: Hooks, childAnnounces: boolean) {
   const agent = await addAgent({ ...w, store: ownerStore }, "worker");
   const shadow = createJournalShadow({
     journalDir: join(w.dir, "journal"),
+    locksDir: join(w.dir, "locks"),
     hostId: "owner-host",
     settings: () => w.settings,
     clock: w.clock,
