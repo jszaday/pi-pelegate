@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -73,6 +73,21 @@ function fixture(files: Record<string, string> = { "reads.ts": READS }): Fixture
     },
     done: () => rmSync(root, { recursive: true, force: true }),
   };
+}
+
+// Runs fn over items with at most `limit` in flight; results keep the order of items, and the first
+// rejection is thrown once the workers already started have settled.
+async function mapPool<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results = Array.from({ length: items.length }) as R[];
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await fn(items[i]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
+  return results;
 }
 
 function bench(f: Fixture, base: string, head: string, extra: string[] = [], env = {}) {
@@ -174,7 +189,8 @@ test("a failing timing child exits 2, not 1", () => {
 // Every shipped scenario, at its smoke size, against this checkout: each must finish and pass its own
 // sanity checks (a scenario that throws, or one whose setup no longer builds what it measures, fails
 // here instead of only when someone runs npm run bench). Skipping is a failure too: this tree has
-// every module the scenarios import. The children run concurrently to keep the file fast. The journal-*
+// every module the scenarios import. At most one child per available core runs at a time: starting every
+// child at once only oversubscribes a small runner, and the file's time then grows with the scenario count. The journal-*
 // scenarios are left to test/bench-journal-write.test.ts, which runs each at smoke size and asserts
 // its counts: running them here as well added four more children to a file that, on a two-core runner,
 // already sits at about 70% of the suite's 10 s per-file timeout (the unloaded Linux times are in the commit).
@@ -184,18 +200,16 @@ test("every bench scenario runs to completion on this tree (smoke sizes)", async
     .filter((f) => f.endsWith(".ts") && !f.startsWith(JOURNAL_PREFIX))
     .map((f) => f.slice(0, -3));
   assert.ok(names.length > 0, `no scenarios found in ${realScenarios}`);
-  const outcomes = await Promise.all(
-    names.map(async (name) => {
-      const { stdout } = await promisify(execFile)(
-        process.execPath,
-        [childScript, "--scenario", name, "--tree", repo, "--smoke"],
-        { encoding: "utf8", timeout: 60_000, maxBuffer: 16 * 1024 * 1024 },
-      );
-      const line = stdout.split("\n").find((l) => l.startsWith("BENCH_RESULT "));
-      assert.ok(line, `${name}: no BENCH_RESULT line\n${stdout}`);
-      return { name, out: JSON.parse(line.slice("BENCH_RESULT ".length)) };
-    }),
-  );
+  const outcomes = await mapPool(names, availableParallelism(), async (name) => {
+    const { stdout } = await promisify(execFile)(
+      process.execPath,
+      [childScript, "--scenario", name, "--tree", repo, "--smoke"],
+      { encoding: "utf8", timeout: 60_000, maxBuffer: 16 * 1024 * 1024 },
+    );
+    const line = stdout.split("\n").find((l) => l.startsWith("BENCH_RESULT "));
+    assert.ok(line, `${name}: no BENCH_RESULT line\n${stdout}`);
+    return { name, out: JSON.parse(line.slice("BENCH_RESULT ".length)) };
+  });
   for (const { name, out } of outcomes) {
     assert.equal(out.ok, true, `${name} failed:\n${out.error}`);
     assert.equal(out.result.skipped, undefined, `${name} skipped: ${out.result.skipped}`);
