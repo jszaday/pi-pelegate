@@ -174,10 +174,14 @@ test("a failing timing child exits 2, not 1", () => {
 // Every shipped scenario, at its smoke size, against this checkout: each must finish and pass its own
 // sanity checks (a scenario that throws, or one whose setup no longer builds what it measures, fails
 // here instead of only when someone runs npm run bench). Skipping is a failure too: this tree has
-// every module the scenarios import. The children run concurrently to keep the file fast.
+// every module the scenarios import. The children run concurrently to keep the file fast. The journal-*
+// scenarios are left to test/bench-journal-write.test.ts, which runs each at smoke size and asserts
+// its counts: running them here as well added four more children to a file that, on a two-core runner,
+// already sits at about 70% of the suite's 10 s per-file timeout (the unloaded Linux times are in the commit).
+const JOURNAL_PREFIX = "journal-";
 test("every bench scenario runs to completion on this tree (smoke sizes)", async () => {
   const names = readdirSync(realScenarios)
-    .filter((f) => f.endsWith(".ts"))
+    .filter((f) => f.endsWith(".ts") && !f.startsWith(JOURNAL_PREFIX))
     .map((f) => f.slice(0, -3));
   assert.ok(names.length > 0, `no scenarios found in ${realScenarios}`);
   const outcomes = await Promise.all(
