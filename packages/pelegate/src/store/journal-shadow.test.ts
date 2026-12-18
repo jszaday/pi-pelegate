@@ -7,9 +7,12 @@ import {
   rmSync,
   writeFileSync,
   existsSync,
+  renameSync,
   utimesSync,
 } from "node:fs";
-import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { encodeFrame, encodeJsonBody, segmentName } from "../journal/format.ts";
 import { nodeJournalFs, type JournalFs } from "../journal/fs.ts";
@@ -30,6 +33,8 @@ import { settingsWith } from "../../test/support/store-fixtures.ts";
 import type { JournalBatch } from "../ports/journal-follower.ts";
 import type { JournalShadow, ObservedChange } from "../ports/journal-shadow.ts";
 import { createJournalFollower } from "./journal-follower.ts";
+import { journalSeriesLockPath } from "./journal-notifier.ts";
+import { claimProcessLock } from "./lock.ts";
 import { GAP_BUCKET_BOUNDS_US, createJournalShadow, explains } from "./journal-shadow.ts";
 
 const GRACE = 5000;
@@ -46,6 +51,7 @@ function build(
     fs?: JournalFs;
     mode?: "scan" | "shadow";
     settings?: Parameters<typeof settingsWith>[0];
+    hostId?: string;
   } = {},
 ) {
   const clock = new FakeClock(1700000000000);
@@ -56,7 +62,8 @@ function build(
   });
   const shadow = createJournalShadow({
     journalDir: dir,
-    hostId: "owner-host",
+    locksDir: join(dirname(dir), "locks"),
+    hostId: over.hostId ?? "owner-host",
     settings: () => settings,
     clock,
     logger,
@@ -198,6 +205,265 @@ test("a registry that is stale, or reports no drops, does not excuse a miss", (t
   clock.advance(GRACE * 2);
   assert.equal(shadow.stats().unannounced, 1);
   assert.equal(shadow.stats().unattributed, 0);
+});
+
+// -- a writer proven dead (#291) -----------------------------------------------------------------
+
+const RUN = "0b7c3f9e-4d2a-4c1b-9e8f-1a2b3c4d5e6f";
+const OTHER_RUN = "5f4e3d2c-1b0a-4f9e-8d7c-6b5a4f3e2d1c";
+
+/** A pid no process has: a child that already exited (reuse within the test is not a concern). */
+function deadPid(): number {
+  const pid = spawnSync(process.execPath, ["-e", ""]).pid;
+  assert.ok(pid, "spawned a short-lived process");
+  return pid;
+}
+
+/** A series lock as the writer's claim leaves it, hand-written so its owner can be any pid. */
+function writeSeriesLock(
+  dir: string,
+  series: string,
+  owner: { pid: number; runId: string; linuxBirth?: { bootId: string; startTicks: string } },
+  host = HOST,
+): void {
+  const id = randomUUID();
+  const lock = journalSeriesLockPath(join(dirname(dir), "locks"), host, series);
+  mkdirSync(lock, { recursive: true });
+  writeFileSync(
+    join(lock, `${owner.pid}-${id}`),
+    JSON.stringify({
+      pid: owner.pid,
+      id,
+      runId: owner.runId,
+      hostId: host,
+      ...(owner.linuxBirth ? { linuxBirth: owner.linuxBirth } : {}),
+    }),
+  );
+}
+
+/** One miss on a fresh mailbox, settled; the counters after it. */
+function miss(shadow: JournalShadow, clock: FakeClock, n: number) {
+  shadow.observe(walk(mailboxName(n)));
+  clock.advance(GRACE * 2);
+  return shadow.stats();
+}
+
+test("a live record of this host whose series lock proves its writer dead explains a miss, until it goes stale (#291)", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  openSeries(dir, "s1");
+  const { shadow, clock } = build(dir, { hostId: HOST });
+  t.after(() => shadow.close());
+  shadow.poll();
+  const pid = deadPid();
+  writeRegistry(dir, "s1", { refreshedAt: clock.now(), dropped: 0, runId: RUN, pid });
+  writeSeriesLock(dir, "s1", { pid, runId: RUN });
+  let stats = miss(shadow, clock, 1);
+  assert.equal(stats.unattributed, 1, "a lost queue is not an older build");
+  assert.equal(stats.unannounced, 0);
+  clock.advance(settingsWith().journal.registryStaleMs);
+  stats = miss(shadow, clock, 2);
+  assert.equal(stats.unannounced, 1, "a stale record explains nothing, however its writer ended");
+  assert.equal(stats.unattributed, 1);
+});
+
+test(
+  "a reused pid is not taken for the writer: the lock's birth record proves the writer dead (#291)",
+  {
+    skip: process.platform === "linux" ? false : "the birth record exists only on Linux",
+  },
+  (t) => {
+    const dir = journalDir(t);
+    writeMarker(dir);
+    openSeries(dir, "s1");
+    const { shadow, clock } = build(dir, { hostId: HOST });
+    t.after(() => shadow.close());
+    shadow.poll();
+    // The writer's pid now belongs to a live process (this one), born after the writer was.
+    const bootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    writeRegistry(dir, "s1", {
+      refreshedAt: clock.now(),
+      dropped: 0,
+      runId: RUN,
+      pid: process.pid,
+    });
+    writeSeriesLock(dir, "s1", {
+      pid: process.pid,
+      runId: RUN,
+      linuxBirth: { bootId, startTicks: "1" },
+    });
+    const stats = miss(shadow, clock, 1);
+    assert.equal(stats.unattributed, 1, "the live process with the writer's pid is not the writer");
+    assert.equal(stats.unannounced, 0);
+  },
+);
+
+test("a writer whose series lock is held by its live process is not dead: the miss is unannounced (#291)", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  openSeries(dir, "s1");
+  const { shadow, clock } = build(dir, { hostId: HOST });
+  t.after(() => shadow.close());
+  shadow.poll();
+  writeRegistry(dir, "s1", { refreshedAt: clock.now(), dropped: 0, runId: RUN, pid: process.pid });
+  // The real claim, by this live process, with its real birth record.
+  const release = claimProcessLock(journalSeriesLockPath(join(dirname(dir), "locks"), HOST, "s1"), {
+    owner: { runId: RUN, hostId: HOST },
+  });
+  t.after(release);
+  const stats = miss(shadow, clock, 1);
+  assert.equal(stats.unannounced, 1);
+  assert.equal(stats.unattributed, 0);
+});
+
+for (const [name, setup] of [
+  [
+    "a lock of another run",
+    (dir: string, now: number) => {
+      const pid = deadPid();
+      writeRegistry(dir, "s1", { refreshedAt: now, dropped: 0, runId: RUN, pid });
+      writeSeriesLock(dir, "s1", { pid, runId: OTHER_RUN });
+    },
+  ],
+  [
+    "a lock of another pid",
+    (dir: string, now: number) => {
+      writeRegistry(dir, "s1", { refreshedAt: now, dropped: 0, runId: RUN, pid: deadPid() });
+      writeSeriesLock(dir, "s1", { pid: deadPid(), runId: RUN });
+    },
+  ],
+  [
+    "no lock",
+    (dir: string, now: number) => {
+      writeRegistry(dir, "s1", { refreshedAt: now, dropped: 0, runId: RUN, pid: deadPid() });
+    },
+  ],
+  [
+    "a series that is not one path segment",
+    (dir: string, now: number) => {
+      // Its lock path would resolve to a dead writer's lock directly under the locks directory.
+      const pid = deadPid();
+      writeRegistry(dir, "s1", {
+        refreshedAt: now,
+        dropped: 0,
+        runId: RUN,
+        pid,
+        seriesField: "s1/../../dead",
+      });
+      writeSeriesLock(dir, "dead", { pid, runId: RUN });
+      const lock = journalSeriesLockPath(join(dirname(dir), "locks"), HOST, "dead");
+      renameSync(lock, join(dirname(dir), "dead"));
+    },
+  ],
+  [
+    "a lock that cannot be verified (a live pid with no birth record)",
+    (dir: string, now: number) => {
+      // On Linux the lock code reports it unverifiable; elsewhere the live pid reads as alive.
+      writeRegistry(dir, "s1", { refreshedAt: now, dropped: 0, runId: RUN, pid: process.pid });
+      writeSeriesLock(dir, "s1", { pid: process.pid, runId: RUN });
+    },
+  ],
+  [
+    "a lock whose name matches but which is recorded for another host",
+    (dir: string, now: number) => {
+      // Host "host-a-x" with series "s1" and host "host-a" with series "x-s1" name one lock.
+      const pid = deadPid();
+      writeRegistry(dir, "s1", { refreshedAt: now, dropped: 0, runId: RUN, pid }, `${HOST}-x`);
+      writeSeriesLock(dir, "x-s1", { pid, runId: RUN });
+    },
+  ],
+  [
+    "another host's record",
+    (dir: string, now: number) => {
+      const pid = deadPid();
+      writeRegistry(dir, "s1", { refreshedAt: now, dropped: 0, runId: RUN, pid }, "host-b");
+      writeSeriesLock(dir, "s1", { pid, runId: RUN }, "host-b");
+    },
+  ],
+] as const) {
+  test(`${name} proves no writer dead: the miss is unannounced (#291)`, (t) => {
+    const dir = journalDir(t);
+    writeMarker(dir);
+    openSeries(dir, "s1");
+    const { shadow, clock } = build(dir, { hostId: HOST });
+    t.after(() => shadow.close());
+    shadow.poll();
+    setup(dir, clock.now());
+    const stats = miss(shadow, clock, 1);
+    assert.equal(stats.unannounced, 1, JSON.stringify(stats));
+    assert.equal(stats.unattributed, 0);
+  });
+}
+
+test("a record refreshed after its writer was proven dead is never trusted again (#291, #40)", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  openSeries(dir, "s1");
+  const { shadow, clock } = build(dir, { hostId: HOST });
+  t.after(() => shadow.close());
+  shadow.poll();
+  // A live writer in another PID namespace under this host id: its pid looks dead from here.
+  const pid = deadPid();
+  writeSeriesLock(dir, "s1", { pid, runId: RUN });
+  writeRegistry(dir, "s1", { refreshedAt: clock.now(), dropped: 0, runId: RUN, pid });
+  assert.equal(miss(shadow, clock, 1).unattributed, 1, "the first proof stands");
+  writeRegistry(dir, "s1", { refreshedAt: clock.now(), dropped: 0, runId: RUN, pid });
+  let stats = miss(shadow, clock, 2);
+  assert.equal(
+    stats.unannounced,
+    1,
+    "a dead writer cannot refresh its record: the proof was wrong",
+  );
+  stats = miss(shadow, clock, 3);
+  assert.equal(stats.unannounced, 2, "and the record is not proven dead again");
+  assert.equal(stats.unattributed, 1);
+});
+
+test("a record gone from the registry is forgotten: a new record of the same name is judged afresh (#291)", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  openSeries(dir, "s1");
+  const { shadow, clock } = build(dir, { hostId: HOST });
+  t.after(() => shadow.close());
+  shadow.poll();
+  const pid = deadPid();
+  writeSeriesLock(dir, "s1", { pid, runId: RUN });
+  writeRegistry(dir, "s1", { refreshedAt: clock.now(), dropped: 0, runId: RUN, pid });
+  assert.equal(miss(shadow, clock, 1).unattributed, 1, "proven dead");
+  rmSync(join(dir, "registry", HOST, "s1.json"));
+  assert.equal(miss(shadow, clock, 2).unannounced, 1, "no record, nothing explains");
+  writeRegistry(dir, "s1", { refreshedAt: clock.now(), dropped: 0, runId: RUN, pid });
+  const stats = miss(shadow, clock, 3);
+  assert.equal(stats.unattributed, 2, "its proof was not remembered, so nothing refutes it");
+  assert.equal(stats.unannounced, 1);
+});
+
+test("a registry listing that fails forgets no refutation (#291)", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  openSeries(dir, "s1");
+  let failing = false;
+  const fs = wrapFs({
+    list: (path) => {
+      if (failing && path === join(dir, "registry", HOST))
+        throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+      return nodeJournalFs.list(path);
+    },
+  });
+  const { shadow, clock } = build(dir, { hostId: HOST, fs });
+  t.after(() => shadow.close());
+  shadow.poll();
+  const pid = deadPid();
+  writeSeriesLock(dir, "s1", { pid, runId: RUN });
+  writeRegistry(dir, "s1", { refreshedAt: clock.now(), dropped: 0, runId: RUN, pid });
+  assert.equal(miss(shadow, clock, 1).unattributed, 1, "proven dead");
+  failing = true;
+  assert.equal(miss(shadow, clock, 2).unannounced, 1, "nothing listed, nothing explains");
+  failing = false;
+  writeRegistry(dir, "s1", { refreshedAt: clock.now(), dropped: 0, runId: RUN, pid });
+  const stats = miss(shadow, clock, 3);
+  assert.equal(stats.unannounced, 2, "the refresh still refutes the proof made before the failure");
+  assert.equal(stats.unattributed, 1);
 });
 
 test("a gap seen near a miss makes it unattributed", (t) => {
@@ -697,6 +963,7 @@ test("on the process's follower the shadow compares batches another caller polle
   follower.subscribe((b) => other.push(b));
   const shadow = createJournalShadow({
     journalDir: dir,
+    locksDir: join(dirname(dir), "locks"),
     hostId: "owner-host",
     settings: () => settings,
     clock,
@@ -904,6 +1171,7 @@ test("a poll that fails part-way settles nothing: a pending change waits for a c
   const clock = new FakeClock(1700000000000);
   const shadow = createJournalShadow({
     journalDir: dir,
+    locksDir: join(dirname(dir), "locks"),
     hostId: "owner-host",
     settings: () => settings,
     clock,

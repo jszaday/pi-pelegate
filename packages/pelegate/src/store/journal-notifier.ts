@@ -38,6 +38,7 @@ import { MAILBOX_DIR_PATTERN } from "./paths.ts";
 
 const JOURNAL_DIR = "journal"; // pelegate-protocol: the journal's directory name under the data root (design 5.1)
 const REGISTRY_DIR = "registry"; // pelegate-protocol: presence records live under <journal>/registry/<host>/ (design 5.1)
+const LOCKS_DIR = "locks"; // pelegate-protocol: the data root's locks directory, which holds each series lock
 const SERIES_LOCK_PREFIX = "journal-series-"; // pelegate-protocol: series lock directories under the locks directory; no other lock name starts with it
 const SERIES_RANDOM_BYTES = 4; // pelegate-protocol: random bytes in a series name, beside the start time and pid
 const SERIES_TIME_RADIX = 36; // pelegate-protocol: base of the start time in a series name (compact, directory-safe)
@@ -107,6 +108,14 @@ export interface JournalNotifierOptions {
   newSeriesId?: () => string;
 }
 
+/**
+ * The data root's locks directory, where each writer holds its series lock: the one place the
+ * notifier and the owner's shadow (which proves a writer dead by that lock, #291) both take it from.
+ */
+export function journalLocksDir(dataRoot: string): string {
+  return join(dataRoot, LOCKS_DIR);
+}
+
 /** The series lock of one series: `<locksDir>/journal-series-<host>-<series>`. */
 export function journalSeriesLockPath(locksDir: string, hostId: string, series: string): string {
   return join(locksDir, `${SERIES_LOCK_PREFIX}${hostId}-${series}`);
@@ -155,6 +164,8 @@ export interface ProcessJournal {
   follower: JournalFollower;
   /** The host identifier, or undefined when it cannot be resolved (the notifier then reports it). */
   hostId(): string | undefined;
+  /** Where the notifier holds its series locks (journalLocksDir), for the owner's shadow. */
+  locksDir: string;
   close(): void;
 }
 
@@ -177,6 +188,7 @@ export function createProcessJournal(options: JournalNotifierOptions): ProcessJo
   return {
     notices,
     follower,
+    locksDir: journalLocksDir(options.dataRoot),
     hostId: () => {
       const result = host();
       return result.ok ? result.hostId : undefined;
@@ -227,7 +239,7 @@ class Notifier implements JournalNotifier {
     this.#mono = options.monotonicNow ?? (() => performance.now());
     this.#schedule = options.schedule ?? ((fn) => void setImmediate(fn));
     this.#journalDir = join(options.dataRoot, JOURNAL_DIR);
-    this.#locksDir = join(options.dataRoot, "locks");
+    this.#locksDir = journalLocksDir(options.dataRoot);
   }
 
   /**

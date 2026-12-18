@@ -582,6 +582,7 @@ test("a failure that outlasts journal.registryStaleMs and a failed retry: the wr
   const settings = settingsWith({ journal: journal as never });
   const shadow = createJournalShadow({
     journalDir: join(dir, "journal"),
+    locksDir: join(dir, "locks"),
     hostId: "owner-host",
     settings: () => settings,
     clock,

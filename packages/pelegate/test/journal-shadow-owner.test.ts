@@ -46,6 +46,7 @@ async function run(
   options.prepare?.(w, dir);
   const shadow = createJournalShadow({
     journalDir: dir,
+    locksDir: join(w.dir, "locks"),
     hostId: "owner-host",
     settings: () => w.settings,
     clock: w.clock,

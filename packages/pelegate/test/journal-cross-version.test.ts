@@ -101,6 +101,7 @@ test(
     notifier.flush();
     const shadow = createJournalShadow({
       journalDir: join(dir, "journal"),
+      locksDir: join(dir, "locks"),
       hostId: "owner-host",
       settings: () => settings,
       clock,

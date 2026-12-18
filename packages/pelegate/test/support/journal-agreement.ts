@@ -29,7 +29,7 @@ import { settingsWith } from "./store-fixtures.ts";
 
 const CHILD = new URL("./journal-agreement-child.fixture.ts", import.meta.url).pathname;
 const OWNER_HOST = "host-a";
-const SCOPE = "scope-session";
+export const SCOPE = "scope-session";
 export const settings = settingsWith({ journal: { mode: "shadow" } as never });
 const grace = settings.journal.noticeGraceMs;
 
@@ -131,6 +131,7 @@ export function owner() {
   const clock = new FakeClock(Date.now());
   const shadow = createJournalShadow({
     journalDir,
+    locksDir: join(dataRoot, "locks"),
     hostId: OWNER_HOST,
     settings: () => settings,
     clock,
