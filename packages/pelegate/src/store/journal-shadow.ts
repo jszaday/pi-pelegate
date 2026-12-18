@@ -479,6 +479,7 @@ class Shadow implements JournalShadow {
       if (now - at < grace) continue;
       this.#pending.delete(mailbox);
       // TODO(#271): a child that drops notices and exits within journal.noticeGraceMs removes its failing registry record on close, so its misses are counted unannounced (an older build) here.
+      // TODO(#303): a failing writer's registry record stops refreshing at the failure, so a drop made more than journal.registryStaleMs, less one backstop poll and two graces, after the failure is counted unannounced (an older build) here; the settings rule of #285 covers drops only up to the moment the record stops refreshing.
       dropsKnown ??= this.#dropsReported(now);
       const gapSeen = this.#lastGapAt !== undefined && this.#lastGapAt >= at - grace;
       if (dropsKnown || gapSeen) this.#counts.unattributed += 1;

@@ -96,7 +96,7 @@ export const DEFAULTS: Settings = (() => {
  * `lesser <= greater`, or `lesser < greater` when `strict`; `lesser + reserve <= greater` with a
  * `reserve`; in full, `lesser * factor + reserve + max(plusLargestOf) <= greater` (`constraintNeed`).
  */
-export interface Constraint {
+interface ConstraintBase {
   lesser: string;
   greater: string;
   strict?: true;
@@ -110,20 +110,30 @@ export interface Constraint {
   lesserOnly?: true;
   /** The lesser value counts this many times: `lesser * factor + reserve <= greater`. Default 1. */
   factor?: number;
-  /**
-   * Keys whose largest value the lesser side also needs, such as a poll interval that delays when
-   * the lesser's clock starts. The largest, not the sum, because they are alternatives: the backstop
-   * poll's interval is the larger of its base and its maximum (`mailbox.watchFallbackPollMaxMs` is
-   * raised to `mailbox.watchFallbackPollMs` in code when lower). These keys never move.
-   */
-  plusLargestOf?: readonly string[];
-  /**
-   * Resolve a broken pair by moving one side to the nearest value that satisfies it (raise the
-   * greater or lower the lesser) instead of dropping values to a lower layer. The moved key's bounds
-   * must admit the result at the other key's own bounds, which a test checks.
-   */
-  adjust?: "lesser" | "greater";
 }
+
+/**
+ * A rule with `adjust` resolves a broken pair by moving one side to the nearest value that satisfies
+ * it (raise the greater or lower the lesser) instead of dropping values to a lower layer. The moved
+ * key's bounds must admit the result at the other key's own bounds, which a test checks.
+ * `plusLargestOf` is allowed only on a rule that raises the greater side: the drop path and the
+ * lowering arithmetic do not account for it, so the type keeps it off them.
+ */
+export type Constraint = ConstraintBase &
+  (
+    | { adjust?: "lesser"; plusLargestOf?: never }
+    | {
+        adjust: "greater";
+        /**
+         * Keys whose largest value the lesser side also needs, such as a poll interval that delays
+         * when the lesser's clock starts. The largest, not the sum, because they are alternatives: the
+         * backstop poll's interval is the larger of its base and its maximum
+         * (`mailbox.watchFallbackPollMaxMs` is raised to `mailbox.watchFallbackPollMs` in code when
+         * lower). These keys never move.
+         */
+        plusLargestOf?: readonly string[];
+      }
+  );
 
 /**
  * Bytes a tool-approval request record needs besides its arguments: the envelope, ids, tool name
@@ -180,6 +190,10 @@ export const CONSTRAINTS: readonly Constraint[] = [
   // After the grace rule, so it sees the grace that rule may have lowered. The walk sees a change up
   // to one backstop poll after its rename, and the shadow settles it on a poll that runs every
   // grace, so up to two graces later; a dropping writer's registry record must still be fresh then.
+  // That covers drops up to the moment the record stops refreshing. A failing writer keeps counting
+  // drops for up to journal.retryMs after its record froze (longer while retries fail), and those
+  // late drops can still count unannounced; retryMs does not fit in this sum within the stale age's
+  // bounds, so the fix is in the notifier (#303, see the TODO in store/journal-shadow.ts).
   {
     lesser: "journal.noticeGraceMs",
     greater: "journal.registryStaleMs",

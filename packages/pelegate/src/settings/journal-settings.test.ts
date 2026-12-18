@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { FRAME_PREFIX_BYTES } from "../journal/format.ts";
 import { resolveSettings, serializeSettings, settingsFromSnapshot } from "./resolve.ts";
 import {
+  type Constraint,
   CONSTRAINTS,
   DEFAULTS,
   FIELDS,
@@ -241,6 +242,45 @@ test("every rule is a registered constraint with the factor and reserve the desi
       ["journal.registryRefreshMs", "journal.registryStaleMs", 2, 0, undefined, "greater"],
     ],
   );
+});
+
+test("only a rule that raises its greater side adds plusLargestOf, which the drop path and lowering ignore", () => {
+  for (const c of CONSTRAINTS)
+    if (c.plusLargestOf) assert.equal(c.adjust, "greater", `${c.lesser}/${c.greater}`);
+  // The Constraint type refuses it elsewhere; these lines fail typecheck if that ever loosens.
+  const refused: Constraint[] = [
+    // @ts-expect-error plusLargestOf with a lowered lesser side
+    { lesser: "a", greater: "b", adjust: "lesser", plusLargestOf: ["c"] },
+    // @ts-expect-error plusLargestOf on a rule that drops values
+    { lesser: "a", greater: "b", plusLargestOf: ["c"] },
+  ];
+  assert.equal(refused.length, 2);
+});
+
+test("a rule with plusLargestOf holds at both defaults with the added keys at their maximums", () => {
+  // adjustPair files a moved value under the layer that set either side, so a pair whose two sides
+  // are defaults must never break, whatever a user sets the added keys to.
+  const def = (k: string) => FIELD_BY_KEY.get(k)!.default as number;
+  const rules = CONSTRAINTS.filter((c) => c.plusLargestOf);
+  assert.ok(rules.length > 0);
+  for (const c of rules) {
+    const plus = c.plusLargestOf!;
+    const need =
+      def(c.lesser) * (c.factor ?? 1) +
+      (c.reserve ?? 0) +
+      Math.max(...plus.map((k) => FIELD_BY_KEY.get(k)!.schema.maximum!));
+    assert.ok(
+      need <= def(c.greater),
+      `${c.greater} default fits ${c.lesser} default + ${plus.join("/")} maximums`,
+    );
+  }
+  const atMax = resolveSettings(
+    { mailbox: { watchFallbackPollMs: 60000, watchFallbackPollMaxMs: 60000 } },
+    undefined,
+    false,
+  );
+  assert.deepEqual(atMax.issues, []);
+  assert.equal(atMax.settings.journal.registryStaleMs, DEFAULTS.journal.registryStaleMs);
 });
 
 test("every rule can be met inside the moved key's own bounds, at the other key's extremes", () => {
