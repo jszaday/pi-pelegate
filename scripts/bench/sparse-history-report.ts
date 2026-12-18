@@ -67,6 +67,8 @@ const COUNTERS = [
   "read.processed",
   "writeSync",
 ];
+/** Fewest discovered writes for which a 99th percentile is more than the maximum under another name. */
+const P99_MIN_N = 100;
 const SHADOW = ["matched", "unannounced", "unattributed", "noticeOnly", "gaps", "pending"];
 
 interface Run {
@@ -187,17 +189,23 @@ for (const detector of detectors) {
     console.log(`| ${row.join(" | ")} |`);
   }
   const unitWord = detector === "poll" ? "owner ms (fake clock)" : "ms (real clock)";
+  const bound =
+    detector === "poll"
+      ? `within the settle after the window (${shared.settleMs === undefined ? "mailbox.watchFallbackPollMaxMs + mailbox.noticeCoalesceMs + ui.statusReloadCoalesceMs + 2 x journal.noticeGraceMs" : `${shared.settleMs} ms`} of owner time)`
+      : `within timeoutMs (${shared.timeoutMs} ms) of its write`;
   console.log(
-    `\nWrite-to-discovery latency, ${unitWord}; shadow counters are totals per run, missed are writes never discovered.\n`,
+    `\nWrite-to-discovery latency, ${unitWord}, over the writes discovered (n per kind); p99 is shown only when n >= ${P99_MIN_N}, max always. A state write counts as discovered when the status view shows its usage or a higher one, so a superseded write takes the later write's latency. missed: writes not discovered ${bound}, not writes never discovered. Shadow counters are totals per run.\n`,
   );
   const lhead = [
     "mode",
     "idle",
-    "state p50",
+    "state n",
+    "p50",
     "p90",
     "p99",
     "max",
-    "record p50",
+    "record n",
+    "p50",
     "p90",
     "p99",
     "max",
@@ -208,13 +216,17 @@ for (const detector of detectors) {
   console.log(`| ${lhead.map(() => "---").join(" | ")} |`);
   for (const [key, list] of results) {
     const [mode, idle] = key.split("/");
-    const lat = (kind: string, q: "p50" | "p90" | "p99" | "max") =>
-      cell(list.map((r) => r.info.latencyMs[kind]?.[q]));
+    const lat = (kind: string) => {
+      const of = (q: "n" | "p50" | "p90" | "p99" | "max") =>
+        cell(list.map((r) => r.info.latencyMs[kind]?.[q]));
+      const fewest = Math.min(...list.map((r) => r.info.latencyMs[kind]?.n ?? 0));
+      return [of("n"), of("p50"), of("p90"), fewest >= P99_MIN_N ? of("p99") : "-", of("max")];
+    };
     const row = [
       mode!,
       idle!,
-      ...(["p50", "p90", "p99", "max"] as const).map((q) => lat("state", q)),
-      ...(["p50", "p90", "p99", "max"] as const).map((q) => lat("record", q)),
+      ...lat("state"),
+      ...lat("record"),
       cell(list.map((r) => r.info.missed.state + r.info.missed.record)),
       ...SHADOW.map((s) =>
         mode === "scan" ? "-" : cell(list.map((r) => r.info.shadow?.[s] ?? 0)),

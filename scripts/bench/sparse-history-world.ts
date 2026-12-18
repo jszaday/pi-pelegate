@@ -61,10 +61,17 @@ export interface SparseParams {
   stateEveryMs: number;
   /** Interval of an active agent's owner message (a record the owner watcher delivers). */
   messageEveryMs: number;
+  /**
+   * Quiet owner time after the window within which a write must be discovered, or it counts as
+   * missed; default (undefined) the scenario's bound from the tree's settings: a backed-off poll
+   * (mailbox.watchFallbackPollMaxMs), the coalescing windows and two notice grace windows. A
+   * shorter one is for tests that must see a miss.
+   */
+  settleMs?: number;
   // Watch scenario (real clock):
   /** Writes measured, alternating state writes and owner messages over the active agents. */
   samples: number;
-  /** Longest real wait for one write to be discovered before it counts as missed. */
+  /** Longest real wait for one write to be discovered before it counts as missed (`info.missed`). */
   timeoutMs: number;
 }
 
@@ -81,6 +88,12 @@ const DEFAULTS: SparseParams = {
   // ui.presentationMinIntervalMs when the scenario was written, fixed so the workload does not move
   // with a tree's settings.
   tickMs: 1_000,
+  // TODO(#255): these suit scan and shadow mode only. Journal mode's reconcile scan runs at its
+  // start (counted as startup) and then every journal.reconcileMs (60 s), so at a 10 s warm-up and
+  // a 30 s window it never falls in the window and journal mode would read cheaper by exactly its
+  // backstop. Before journal mode is compared, the window must cover whole multiples of
+  // journal.reconcileMs, and the settle (settleMs) must include one, or a write found only by a
+  // reconcile scan is missed or found depending on its phase.
   warmupMs: 10_000,
   stateEveryMs: 2_000,
   messageEveryMs: 10_000,
@@ -130,6 +143,13 @@ export function sparseParams(smoke: boolean | undefined): SparseParams {
         `${PARAMS_ENV}: ${key} must be a number of milliseconds above 0, got ${JSON.stringify(v)} (a step of 0 would schedule writes or ticks without end). Give a positive number, or leave ${key} out for its default.`,
       );
   }
+  if (
+    p.settleMs !== undefined &&
+    !(typeof p.settleMs === "number" && Number.isFinite(p.settleMs) && p.settleMs >= 0)
+  )
+    throw new Error(
+      `${PARAMS_ENV}: settleMs must be a number of milliseconds >= 0, got ${JSON.stringify(p.settleMs)}; give one, or leave settleMs out for the scenario's bound.`,
+    );
   if (!(typeof p.warmupMs === "number" && Number.isFinite(p.warmupMs) && p.warmupMs >= 0))
     throw new Error(
       `${PARAMS_ENV}: warmupMs must be a number of milliseconds >= 0, got ${JSON.stringify(p.warmupMs)}; give one, or leave warmupMs out for its default.`,

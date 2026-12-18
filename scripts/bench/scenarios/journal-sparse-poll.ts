@@ -7,15 +7,20 @@
 //
 // Unit of work: one owner tick, a fixed slice of owner time (`tickMs`, 1000 ms: the shipped base
 // poll interval, mailbox.watchFallbackPollMs, fixed so it does not move with a tree's settings).
-// Fixed time rather than one poll firing, so modes whose detectors run at different cadences (the
-// walk backing off to watchFallbackPollMaxMs, a journal read per notice grace, #255) compare over
-// equal owner time. Counters per tick are the owner's file-system calls done inside the window
+// Fixed time rather than one poll firing, so scan and shadow mode (the walk backing off to
+// watchFallbackPollMaxMs, the shadow's reads per notice grace) compare over equal owner time. The
+// scenario measures those two modes; journal mode (#255) needs a longer window first (see the
+// TODO(#255) at the defaults in sparse-history-world.ts). Counters per tick are the owner's file-system calls done inside the window
 // (every node:fs function by name, `metaOps`, `read.*`, `direntsListed`), the active agents' writes
 // and their journal excluded. Totals that are not work per tick sit in `info`, where run.ts does not
-// divide or judge them: `info.missed` the writes never discovered, `info.shadow` the journal
-// shadow's counters at close (shadow mode only). `info.latencyMs` is write-to-discovery latency in
-// owner (fake-clock) milliseconds: for `record`, an owner message until the owner watcher hands it
-// to the owner's notices; for `state`, a state write until the status view shows it.
+// divide or judge them: `info.missed` the writes not discovered by the end of the settle (below;
+// not "never discovered"), `info.shadow` the journal shadow's counters at close (shadow mode only).
+// `info.latencyMs` is write-to-discovery latency in owner (fake-clock) milliseconds, over the
+// discovered writes only (`n` per kind): for `record`, an owner message until the owner watcher
+// hands it to the owner's notices; for `state`, a state write until the status view shows its usage
+// or a higher one. The status view keeps the last write, so a state write superseded before it is
+// shown counts as discovered with the later write's latency, and a lost state notice would show as
+// a longer latency, not as a miss.
 // `info.startup` is the owner's start, not in the counters.
 //
 // Each active agent writes its state every `stateEveryMs` and an owner message every
@@ -29,10 +34,14 @@
 // on them, grow with elapsed owner time (warm-up plus window). Compare runs only at identical
 // `warmupMs`, `windowMs` and write intervals, and read history's cost from the slope. A window
 // shorter than `messageEveryMs` holds a message from some agents and not others, so its figure
-// depends on the seed. After the window the clock runs on, quiet, long enough for every write to
-// be found (a backed-off poll, the coalescing windows) and for the shadow to settle its
-// comparisons (two notice grace windows); that settle is not counted. Parameters:
-// PELEGATE_BENCH_SPARSE.
+// depends on the seed. After the window the clock runs on, quiet, for the settle: by default
+// mailbox.watchFallbackPollMaxMs + mailbox.noticeCoalesceMs + ui.statusReloadCoalesceMs +
+// 2 x journal.noticeGraceMs of owner time, long enough for a scan- or shadow-mode owner to find
+// every write (a backed-off poll, the coalescing windows) and for the shadow to settle its
+// comparisons (two notice grace windows). That settle is not counted; a write still undiscovered
+// at its end is in `info.missed`. `settleMs` overrides it (tests that must see a miss). A write
+// found only by journal mode's reconcile scan would be found or missed here depending on its
+// phase (the TODO(#255) at the defaults). Parameters: PELEGATE_BENCH_SPARSE.
 import type { Counters } from "../counters.ts";
 import {
   instrument,
@@ -110,10 +119,11 @@ export default {
     const wallMs = performance.now() - windowStarted - (meter.excludedMs - windowMark.ms);
 
     const settleMs =
+      p.settleMs ??
       settings.mailbox.watchFallbackPollMaxMs +
-      settings.mailbox.noticeCoalesceMs +
-      settings.ui.statusReloadCoalesceMs +
-      2 * (settings.journal?.noticeGraceMs ?? 0);
+        settings.mailbox.noticeCoalesceMs +
+        settings.ui.statusReloadCoalesceMs +
+        2 * (settings.journal?.noticeGraceMs ?? 0);
     await clock.advanceAsync(settleMs);
     const missed = { state: world.pendingOf("state"), record: world.pendingOf("record") };
     const shadow = await world.stop();
@@ -130,7 +140,7 @@ export default {
       counters,
       wallMs,
       info: {
-        params: p,
+        params: { ...p, settleMs },
         written,
         inWindow,
         latencyMs: {

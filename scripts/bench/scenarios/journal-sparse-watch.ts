@@ -5,7 +5,8 @@
 //
 // Unit of work: one write by an active agent, alternating a state write and an owner message over
 // the active agents, `samples` of them. After each write the scenario waits until the owner has
-// discovered it (or `timeoutMs`, which counts it in `info.missed` and stops waiting for it), then
+// discovered it, or for `timeoutMs`: a write not discovered within `timeoutMs` of its return counts
+// in `info.missed` (not discovered in time, not "never discovered") and is no longer waited for; then
 // for the owner's own follow-up to finish: the notice coalescing window (mailbox.noticeCoalesceMs,
 // after which the owner marks the message processed) and the status reload
 // (ui.statusReloadCoalesceMs), plus a margin (`followUpMs`). The counters are the owner's work per
@@ -13,11 +14,13 @@
 // size. Work that lands later, on a journal cadence (journal.noticeGraceMs, journal.reconcileMs),
 // is not counted, so these per-write counters compare only modes whose follow-up to a write
 // finishes within `followUpMs`. Scan mode's does; in shadow mode the shadow's own journal reads,
-// on its grace and reconcile timers, fall partly outside and are undercounted. Cost across modes
-// comes from journal-sparse-poll, which counts all owner work over equal owner time. `info.latencyMs` is write-to-discovery latency in real milliseconds (no wall time is
-// reported: the window is mostly waiting), measured from the write's return (the record or state is
-// durable) to the owner watcher handing the message to the owner's notices, or the status view
-// showing the state. The counters are not deterministic: fs.watch may deliver one change as one
+// on its grace and reconcile timers, fall partly outside and are undercounted. The scenario
+// measures scan and shadow mode; journal mode (#255) needs its follow-up first (the TODO(#255) at
+// `followUpMs`). `info.latencyMs` is write-to-discovery latency in real milliseconds over the
+// discovered writes only (`n` per kind; no wall time is reported: the window is mostly waiting),
+// measured from the write's return (the record or state is durable) to the owner watcher handing
+// the message to the owner's notices, or the status view showing the state's usage or a higher one
+// (the view keeps the last write, so a lost state notice would show as latency, not as a miss). The counters are not deterministic: fs.watch may deliver one change as one
 // event or several, so they can differ by a call or so per write between runs.
 //
 // The fallback poll is moved out of the window (watchFallbackPollMs and its maximum set to an

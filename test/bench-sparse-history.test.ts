@@ -6,7 +6,8 @@
 // to move (an agent writing without a journal is counted unannounced) and must stay at zero when
 // every writer announces. Also the parts of the bench world a wrong run would not show: the owner's
 // counters exclude the writers' work (the meter itself, and a run in which the owner has nothing to
-// write), a message is found only by its own marker, and bad parameters are refused. The grid over
+// write), a message is found only by its own marker, a write not discovered within the scenario's
+// bound counts as missed, latency stays within the poll schedule, and bad parameters are refused. The grid over
 // tree sizes is scripts/bench/sparse-history-report.ts's job.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -15,6 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
+import { DEFAULTS as SETTINGS } from "../packages/pelegate/src/settings/schema.ts";
 import type { Counters } from "../scripts/bench/counters.ts";
 import {
   messageMarker,
@@ -36,7 +38,7 @@ interface Result {
     written?: { state: number; record: number };
     missed: { state: number; record: number };
     shadow?: Record<string, number>;
-    latencyMs: Record<"state" | "record", { n: number; p50?: number }>;
+    latencyMs: Record<"state" | "record", { n: number; p50?: number; max?: number }>;
   };
 }
 
@@ -64,12 +66,17 @@ async function run(scenario: string, params: Record<string, unknown>): Promise<R
 const STATE_ONLY = { messageEveryMs: 1_000_000_000 };
 
 test("journal-sparse-*: the scenarios discover every write and count what they exist to compare", async () => {
-  const [scan, quiet, shadow, silent, watch] = await Promise.all([
+  const [scan, unsettled, quiet, shadow, silent, watch, hurried] = await Promise.all([
     run("journal-sparse-poll", { mode: "scan" }),
+    // No settle after the window: the writes of its last moments are not yet discovered.
+    run("journal-sparse-poll", { mode: "scan", settleMs: 0 }),
     run("journal-sparse-poll", { mode: "scan", active: 2, ...STATE_ONLY }),
     run("journal-sparse-poll", { mode: "shadow", active: 2, ...STATE_ONLY }),
     run("journal-sparse-poll", { mode: "shadow", active: 2, unannounced: 1, ...STATE_ONLY }),
     run("journal-sparse-watch", { mode: "shadow" }),
+    // A state write is shown only after the status reload's coalescing window (50 ms), whose timer
+    // starts after this 1 ms timeout's, so every state write is missed, whatever the load.
+    run("journal-sparse-watch", { mode: "scan", timeoutMs: 1, samples: 4 }),
   ]);
 
   // Poll, scan mode: both kinds of write made, every one found, with its latency; the walk's
@@ -80,6 +87,18 @@ test("journal-sparse-*: the scenarios discover every write and count what they e
   assert.equal(scan.info.latencyMs.state.n, written.state);
   assert.equal(scan.info.latencyMs.record.n, written.record);
   assert.deepEqual(scan.info.missed, { state: 0, record: 0 });
+  // Latency is the poll schedule in owner time: above 0, and at most a backed-off poll plus the
+  // status reload's coalescing (a record is handed over before any coalescing).
+  const bound = SETTINGS.mailbox.watchFallbackPollMaxMs + SETTINGS.ui.statusReloadCoalesceMs;
+  for (const kind of ["state", "record"] as const) {
+    const l = scan.info.latencyMs[kind];
+    assert.ok((l.p50 ?? 0) > 0 && (l.max ?? Infinity) <= bound, `${kind}: ${JSON.stringify(l)}`);
+  }
+  // Without the settle some writes are missed, and every write is either discovered or missed.
+  const u = unsettled.info;
+  assert.ok(u.missed.state + u.missed.record > 0, JSON.stringify(u.missed));
+  for (const kind of ["state", "record"] as const)
+    assert.equal(u.latencyMs[kind].n + u.missed[kind], u.written![kind], kind);
   for (const name of ["metaOps", "readdirSync", "statSync"])
     assert.ok((scan.counters[name] ?? 0) > 0, `${name} counted`);
   assert.equal(scan.info.shadow, undefined, "scan mode builds no shadow");
@@ -116,6 +135,9 @@ test("journal-sparse-*: the scenarios discover every write and count what they e
   assert.deepEqual(watch.info.missed, { state: 0, record: 0 });
   assert.ok((watch.counters.metaOps ?? 0) > 0);
   assert.ok(watch.info.shadow?.matched !== undefined, "shadow mode builds a shadow");
+  // A watch write not found within timeoutMs is missed, once, and never also found later.
+  assert.equal(hurried.info.missed.state, hurried.units / 2, JSON.stringify(hurried.info));
+  assert.equal(hurried.info.latencyMs.state.n, 0, JSON.stringify(hurried.info.latencyMs));
 });
 
 test("a mode this tree's journal.mode does not accept is skipped, never run as another mode", async (t) => {
