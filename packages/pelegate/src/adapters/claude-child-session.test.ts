@@ -18,12 +18,7 @@ function make(t: TestContext) {
   const queues = openClaudeQueues(mailboxRoot, mailbox);
   const clock = new FakeClock(1000);
   const logger = new CapturingLogger();
-  const session = new ClaudeChildSession({
-    sessionId: "sid",
-    queues,
-    clock,
-    logger,
-  });
+  const session = new ClaudeChildSession({ sessionId: "sid", queues, clock, logger });
   t.after(() => session.dispose());
   return { session, queues, clock, logger };
 }
@@ -58,12 +53,7 @@ test("a settled event becomes one onSettled with the final text and idles the se
   const seen: { info: SettledInfo; idle: boolean }[] = [];
   session.onSettled((info) => seen.push({ info, idle: session.isIdle() }));
   session.sendUserMessage("work", "prompt");
-  queues.settled.append({
-    sessionId: "sid",
-    stopHookActive: false,
-    at: 1,
-    finalText: "result",
-  });
+  queues.settled.append({ sessionId: "sid", stopHookActive: false, at: 1, finalText: "result" });
   clock.advance(250);
   assert.deepEqual(seen, [{ info: { aborted: false, finalText: "result" }, idle: true }]);
   assert.equal(queues.settled.list().length, 0);
@@ -74,12 +64,7 @@ test("a settled event becomes one onSettled with the final text and idles the se
 test("events arriving before a listener subscribes are kept for it", (t) => {
   const { session, queues, clock } = make(t);
   session.open();
-  queues.settled.append({
-    sessionId: "sid",
-    stopHookActive: false,
-    at: 1,
-    finalText: "early",
-  });
+  queues.settled.append({ sessionId: "sid", stopHookActive: false, at: 1, finalText: "early" });
   clock.advance(500);
   assert.equal(queues.settled.list().length, 1);
   const texts: (string | undefined)[] = [];
@@ -91,12 +76,7 @@ test("events arriving before a listener subscribes are kept for it", (t) => {
 test("open() empties stale injections but keeps settles for delivery", (t) => {
   const { session, queues, clock } = make(t);
   queues.injections.append({ text: "stale", mode: "prompt", at: 1 });
-  queues.settled.append({
-    sessionId: "old",
-    stopHookActive: false,
-    at: 1,
-    finalText: "gap",
-  });
+  queues.settled.append({ sessionId: "old", stopHookActive: false, at: 1, finalText: "gap" });
   session.open();
   assert.equal(queues.injections.list().length, 0);
   assert.equal(queues.settled.list().length, 1, "a Stop written while the server was down stays");
@@ -116,12 +96,7 @@ test("a throwing listener keeps the event for a retry, which delivers it once it
     if (fail) throw new Error("boom");
     texts.push(info.finalText);
   });
-  queues.settled.append({
-    sessionId: "sid",
-    stopHookActive: false,
-    at: 1,
-    finalText: "r",
-  });
+  queues.settled.append({ sessionId: "sid", stopHookActive: false, at: 1, finalText: "r" });
   clock.advance(250);
   assert.ok(logger.lines.some((l) => /listener threw/.test(l.message)));
   assert.equal(queues.settled.list().length, 1, "not lost");
@@ -138,12 +113,7 @@ test("a listener that always throws is dropped after the attempt cap, with an er
   session.onSettled(() => {
     throw new Error("boom");
   });
-  queues.settled.append({
-    sessionId: "sid",
-    stopHookActive: false,
-    at: 1,
-    finalText: "r",
-  });
+  queues.settled.append({ sessionId: "sid", stopHookActive: false, at: 1, finalText: "r" });
   for (let i = 0; i < 10; i++) clock.advance(250);
   assert.equal(queues.settled.list().length, 0);
   assert.ok(logger.lines.some((l) => /dropping a settle event/.test(l.message)));
@@ -213,12 +183,7 @@ test("a real settle after abort lets prompts queue again", (t) => {
   session.open();
   session.onSettled(() => {});
   session.abort();
-  queues.settled.append({
-    sessionId: "sid",
-    stopHookActive: false,
-    at: 1,
-    finalText: "r",
-  });
+  queues.settled.append({ sessionId: "sid", stopHookActive: false, at: 1, finalText: "r" });
   clock.advance(250);
   session.sendUserMessage("again", "prompt");
   assert.equal(queues.injections.list().length, 1);

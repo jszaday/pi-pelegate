@@ -14,16 +14,17 @@
 //   adapter's seen set, a claim by a listed name). The sequence orders entries; it is unique among
 //   the entries present and each writer's are increasing (#126). More than one process can write
 //   a queue: the injections get the MCP server's appends and the hooks' restored claims, each Stop
-//   hook is a process of its own, and the owner wake queue (claude-owner-notifier.ts) gets the
-//   owner's MCP server and `hook rewake`'s restored claims. So a writer publishes in three steps,
-//   without a lock: stage the whole entry in a temp file (fsync); take the number N, one past the
-//   highest in the directory (entries, claimed entries and reservations) and past this writer's
-//   last, by linking a reservation `.reserve-<N>`, which
+//   hook is a process of its own, and the owner wake queue (claude-owner-notifier.ts) can have two
+//   owner MCP servers for a while (across a restart, or two sessions in one terminal). Consumers
+//   must not use the number as a watermark: when two writers overlap, N+1 can appear before N.
+//   So a writer publishes in three steps, without a lock: stage the whole entry in a temp file
+//   (fsync); take the number N, one past the highest in the directory (entries, claimed entries
+//   and reservations) and past this writer's last, by linking a reservation `.reserve-<N>`, which
 //   fails with EEXIST while another writer holds N; then, holding it, list again and give N up if
 //   any entry numbered N or higher is present (a writer that held N before and has finished), and
 //   otherwise link the staged file to `<N>-<uuid>.json` and drop the reservation. A reader never
-//   sees a partly written entry. A crash while holding a reservation
-//   leaves it behind; it only counts toward the highest number, so it costs a gap, not a stall.
+//   sees a partly written entry. A crash while holding a reservation leaves it (and the staged
+//   temp file) behind; it only counts toward the highest number, so it costs a gap, not a stall.
 // - The queues live inside the mailbox, so `stop_agent` removing the mailbox removes them. The
 //   mailbox path comes from the environment, so it is checked before use: a direct child of the
 //   mailbox root by real path, an existing directory, and not a symlink.
@@ -279,17 +280,28 @@ export class FileQueue<T> {
 
   /** Finishes a claim: `delivered` deletes the entry, `restore` puts it back for the next reader. */
   release(entry: ClaimedEntry, outcome: "delivered" | "restore"): void {
-    if (outcome === "restore") {
-      // Never overwrite. Names are not reused, so the old name is free unless something other
-      // than this queue wrote it; then the entry goes back under a new number, at the end.
-      try {
-        linkSync(entry.claimed, entry.from);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        this.#publish(entry.claimed);
-      }
+    if (outcome === "delivered") {
+      unlinkSync(entry.claimed);
+      return;
     }
-    unlinkSync(entry.claimed);
+    // Never overwrite. Names are not reused, so the old name is free unless something other than
+    // this queue wrote it; then the entry goes back under a new number, at the end.
+    try {
+      linkSync(entry.claimed, entry.from);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      this.#publish(entry.claimed);
+    }
+    // The entry is back in the queue: a failure from here on leaves only a stray file, so it must
+    // not be reported as a message that could not be put back.
+    try {
+      unlinkSync(entry.claimed);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+        this.#o.warn?.(
+          `pelegate: ${entry.name} is back in the queue, but its claimed copy ${entry.claimed} could not be removed: ${error instanceof Error ? error.message : String(error)}. Action: delete that file by hand; it is never read.`,
+        );
+    }
   }
 
   /** Removes every entry; used when a new runtime takes the queue over. */

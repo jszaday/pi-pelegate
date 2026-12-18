@@ -99,20 +99,12 @@ test("the shape parsers accept the written shapes and reject others", () => {
   });
   assert.equal(parseInjection({ text: "t", mode: "other", at: 1 }), undefined);
   assert.equal(parseSettled({ sessionId: "s", stopHookActive: "no", at: 1 }), undefined);
-  assert.deepEqual(
-    parseSettled({
-      sessionId: "s",
-      stopHookActive: true,
-      at: 1,
-      finalText: "f",
-    }),
-    {
-      sessionId: "s",
-      stopHookActive: true,
-      at: 1,
-      finalText: "f",
-    },
-  );
+  assert.deepEqual(parseSettled({ sessionId: "s", stopHookActive: true, at: 1, finalText: "f" }), {
+    sessionId: "s",
+    stopHookActive: true,
+    at: 1,
+    finalText: "f",
+  });
 });
 
 test("an oversize record is refused with a cause and an action", (t) => {
@@ -123,12 +115,7 @@ test("an oversize record is refused with a cause and an action", (t) => {
     parse: parseInjection,
   });
   assert.throws(
-    () =>
-      queue.append({
-        text: "x".repeat(17 * 1024 * 1024),
-        mode: "prompt",
-        at: 1,
-      }),
+    () => queue.append({ text: "x".repeat(17 * 1024 * 1024), mode: "prompt", at: 1 }),
     /larger than .* Action:/,
   );
 });
@@ -214,7 +201,8 @@ test("an append never takes the number of a claimed entry, so a restore puts it 
     anchor: dirname(injections.directory),
     parse: parseInjection,
   });
-  other.append({ text: "second", mode: "prompt", at: 2 });
+  const second = other.append({ text: "second", mode: "prompt", at: 2 });
+  assert.match(second, /^0000000002-/, "the claimed entry still holds number 1");
   injections.release(claim, "restore");
   assert.deepEqual(
     injections.list().map((e) => e.value.text),
