@@ -443,7 +443,7 @@ class Follower implements JournalFollower {
     // Bound of an idle pass (the owner polls it on every watch event): a retired series costs no
     // call, a series with nothing new costs two stats (its segment's size and whether a next one
     // exists, which is exactly what the reader would look at first), and only a series with news is
-    // opened.
+    // opened. The follower reads only in shadow mode (journal.mode), which is opt-in.
     const cursor = state.reader.cursor();
     state.retired = cursor !== undefined && this.#retired(state, now, draft);
     if (state.retired) return;
