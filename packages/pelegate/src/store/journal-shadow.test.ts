@@ -7,6 +7,7 @@ import {
   rmSync,
   writeFileSync,
   existsSync,
+  utimesSync,
 } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
@@ -33,6 +34,7 @@ import { GAP_BUCKET_BOUNDS_US, createJournalShadow } from "./journal-shadow.ts";
 
 const GRACE = 5000;
 const REFRESH = 30000;
+const DAY = 86400000;
 
 function build(
   dir: string,
@@ -414,6 +416,54 @@ test("the stats file is written every registry refresh and at close, and one sum
   shadow.close();
   assert.equal(logger.at("info").filter((l) => l.message.includes("summary")).length, 1);
   assert.equal(clock.pending, 0, "close cancels its timers");
+});
+
+test("the first stats write prunes this host's stale stats files once, and keeps fresh ones and other hosts' (#270)", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  openSeries(dir, "s1").append(notice(mailboxName(1)));
+  // A retention of two days, away from the seven-day default, the one-hour minimum and
+  // journal.registryStaleMs, with files on either side of it, so the test fails if the shadow
+  // prunes by any other value than the setting.
+  const retention = 2 * DAY;
+  const { shadow, clock } = build(dir, {
+    settings: {
+      journal: {
+        noticeGraceMs: GRACE,
+        registryRefreshMs: REFRESH,
+        mode: "shadow",
+        statsRetentionMs: retention,
+      },
+    },
+  });
+  t.after(() => shadow.close());
+  assert.notEqual(retention, settingsWith().journal.statsRetentionMs);
+  const now = clock.now();
+  const stale = (host: string, id: string, at: number) => {
+    const hostDir = join(dir, "stats", host);
+    mkdirSync(hostDir, { recursive: true });
+    const path = join(hostDir, `${id}.json`);
+    writeFileSync(path, JSON.stringify({ version: 1, host, id, updatedAt: at, stats: {} }));
+    utimesSync(path, at / 1000, at / 1000);
+    return path;
+  };
+  const old = now - retention - DAY; // three days: past the setting, short of the default
+  const dead = stale("owner-host", "1-0a0b0c0d", old);
+  const fresh = stale("owner-host", "2-0a0b0c0d", now - retention + DAY); // one day: inside it
+  const otherHost = stale("other-host", "3-0a0b0c0d", old);
+  shadow.poll();
+  clock.advance(REFRESH);
+  assert.equal(existsSync(dead), false, "this host's stale file is removed");
+  assert.ok(existsSync(fresh), "a recently rewritten file is kept");
+  assert.ok(existsSync(otherHost), "another host's file is never touched");
+  assert.equal(
+    readdirSync(join(dir, "stats", "owner-host")).length,
+    2,
+    "the fresh one and our own",
+  );
+  const later = stale("owner-host", "4-0a0b0c0d", old);
+  clock.advance(REFRESH);
+  assert.ok(existsSync(later), "one pass per shadow: the next owner's first write prunes it");
 });
 
 test("a corrupt or unreadable journal never throws and is reported once", (t) => {

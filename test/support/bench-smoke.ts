@@ -62,11 +62,25 @@ export interface ShardOptions {
   check?: (name: string, result: SmokeResult, line: string) => void;
   /** Variables added to the children's environment. */
   env?: Record<string, string>;
+  /**
+   * Scenarios of the shard that another test file already runs at smoke size, with checks of its
+   * own, so the pass does not run them twice. Each must be a scenario of the shard.
+   */
+  coveredElsewhere?: readonly string[];
 }
 
 /** Defines one test per scenario of `shard`, run at most one per available core at a time. */
-export function smokeShard(shard: Shard, { check, env }: ShardOptions = {}): void {
-  const names = shardScenarios(shard);
+export function smokeShard(
+  shard: Shard,
+  { check, env, coveredElsewhere = [] }: ShardOptions = {},
+): void {
+  const all = shardScenarios(shard);
+  for (const name of coveredElsewhere)
+    if (!all.includes(name))
+      throw new Error(
+        `bench smoke shard ${shard}: ${name} is listed as covered elsewhere but is not one of its scenarios; remove it from coveredElsewhere`,
+      );
+  const names = all.filter((name) => !coveredElsewhere.includes(name));
   test(
     `every ${shard} bench scenario runs to completion on this tree (smoke sizes)`,
     { concurrency: availableParallelism() },

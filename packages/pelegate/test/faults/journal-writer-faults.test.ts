@@ -123,7 +123,7 @@ test("journal directory unwritable: the store write succeeds, one issue, no fs c
   assert.equal(warnings.length, 1);
 });
 
-test("a failed series keeps its registry record marked failing through the window; recovery and close remove it", () => {
+test("a failed series keeps its registry record marked failing through the window; recovery removes it and close keeps it as evidence", () => {
   build();
   write();
   assert.equal(readRegistry(dir).length, 1);
@@ -149,7 +149,48 @@ test("a failed series keeps its registry record marked failing through the windo
   assert.equal(again.length, 1, "a second failure leaves its own failing record");
   assert.equal((again[0]!.stats as { state: string }).state, "failing");
   notifier.close();
-  assert.equal(readRegistry(dir).length, 0, "close removes every record, failing ones too");
+  const closed = readRegistry(dir);
+  assert.equal(closed.length, 1, "close within journal.registryStaleMs of a drop keeps it (#271)");
+  assert.equal(closed[0]!.closedAt, clock.now());
+  assert.equal(closed[0]!.refreshedAt, clock.now());
+  assert.equal((closed[0]!.stats as { state: string }).state, "off");
+});
+
+test("a close whose evidence write fails leaves the failed record as the failure wrote it, never removes it", () => {
+  build();
+  write();
+  fs.fail("write", errno("ENOSPC"));
+  write();
+  const failedAt = readRegistry(dir)[0]!.refreshedAt;
+  clock.advance(1);
+  fs.fail("writeFileAtomic", errno("ENOSPC"));
+  notifier.close();
+  const left = readRegistry(dir);
+  assert.equal(left.length, 1, "the failing record is still evidence of the drops");
+  assert.equal(left[0]!.closedAt, undefined);
+  assert.equal(left[0]!.refreshedAt, failedAt);
+  assert.equal((left[0]!.stats as { state: string }).state, "failing");
+});
+
+test("an open series whose close-time evidence write fails is removed, not left looking live", () => {
+  build();
+  write();
+  fs.fail("write", errno("ENOSPC"));
+  write();
+  fs.fail("write", null);
+  clock.advance(RETRY_MS);
+  write();
+  assert.equal(notifier.stats().state, "open");
+  fs.fail("writeFileAtomic", errno("ENOSPC"));
+  notifier.close();
+  assert.deepEqual(readRegistry(dir), []);
+});
+
+test("a close with no drop removes every record (negative control)", () => {
+  build();
+  write();
+  notifier.close();
+  assert.deepEqual(readRegistry(dir), []);
 });
 
 /** Series directories on disk, whatever their contents: `journal/<epoch>/<host>/<series>`. */

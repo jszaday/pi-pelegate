@@ -10,6 +10,12 @@
 // (held for the life of the process, so the slice 8 sweep can rely on it) and writes the presence
 // record `<journal>/registry/<host>/<series>.json`, refreshed on a timer. `journal.mode` = `scan`
 // makes every call a no-op that never touches the disk.
+//
+// Dropped notices are evidence for the owner's shadow (#271): a miss a drop explains must not be
+// blamed on an older build. The registry record carries the drop count; the first drop of a healthy
+// series is published at the drain that follows it, not at the next refresh, and a process that
+// closes within journal.registryStaleMs of its last drop keeps its record, marked `closedAt`, so the
+// evidence outlives the process until it goes stale (the slice 8 sweep removes it with the series).
 import { randomBytes } from "node:crypto";
 import { basename, join } from "node:path";
 import { isIdentifier } from "../journal/format.ts";
@@ -50,7 +56,11 @@ export interface NotifierStats {
 export interface JournalNotifier extends MailboxChangeSink {
   /** Appends every queued notice now, on the caller's stack. For a clean shutdown, a bench and tests; never throws. */
   flush(): void;
-  /** Cleanly ends the series: closes it, releases its lock and removes its registry record. Idempotent; never throws. */
+  /**
+   * Cleanly ends the series: closes it and releases its lock. Its registry record is removed, unless
+   * notices were dropped within journal.registryStaleMs: then the record is rewritten with `closedAt`
+   * and kept, so the owner attributes the misses to the drops (#271). Idempotent; never throws.
+   */
   close(): void;
   stats(): NotifierStats;
 }
@@ -101,16 +111,22 @@ interface Queued {
   at: number;
 }
 
-interface Open {
-  writer: SeriesWriter;
+/** What a registry record names: an open series, or one abandoned after a failure. */
+interface RecordIdentity {
   hostId: string;
   hostname: string;
   runId: string;
   series: string;
   registryPath: string;
+}
+
+interface Open extends RecordIdentity {
+  writer: SeriesWriter;
   releaseLock: () => void;
   timer: TimerHandle | undefined;
   segment: number;
+  /** The prompt write of the first drop was tried; a failed one is left to the refresh timer. */
+  dropsPublished: boolean;
 }
 
 const message = (error: unknown): string =>
@@ -179,7 +195,7 @@ class Notifier implements JournalNotifier {
   /** Registry records of abandoned series whose removal failed; retried at recovery. */
   #pendingRemoval: string[] = [];
   /** Records of failed series, kept as `failing` until recovery or close. */
-  #failedRecords: string[] = [];
+  #failedRecords: RecordIdentity[] = [];
   #closed = false;
   /** Announced and not yet appended, oldest first: one FIFO, so per-mailbox order is announce order. */
   #queue: Queued[] = [];
@@ -191,6 +207,10 @@ class Notifier implements JournalNotifier {
   #dropped = 0;
   #failures = 0;
   #rotations = 0;
+  /** Monotonic time of the last dropped notice, for the close-time evidence window. */
+  #lastDropAt: number | undefined;
+  /** The drop count on the last registry record written, so the first drop is published promptly. */
+  #dropsOnRecord = 0;
 
   constructor(options: JournalNotifierOptions) {
     this.#o = options;
@@ -212,7 +232,7 @@ class Notifier implements JournalNotifier {
       if (journal.mode === "scan") return;
       if (!MAILBOX_DIR_PATTERN.test(basename(change.mailbox))) return;
       if (this.#queue.length >= journal.queueMaxNotices) {
-        this.#dropped++;
+        this.#drop(1);
         this.#raiseQueueFull(journal.queueMaxNotices);
         return;
       }
@@ -249,6 +269,37 @@ class Notifier implements JournalNotifier {
     }
     // A queue-full episode ends with a drain that wrote notices; one that wrote nothing (a failing journal) does not.
     if (this.#written > writtenBefore) this.#queueFullIssued = false;
+    this.#publishDrops();
+  }
+
+  #drop(count: number): void {
+    this.#dropped += count;
+    this.#lastDropAt = this.#mono();
+  }
+
+  /**
+   * The first drop a healthy series' record does not show yet is written at once, not at the next
+   * refresh (#271): the owner settles a miss journal.noticeGraceMs after its walk saw the change,
+   * usually long before a refresh. Once the record shows a drop, the refresh keeps the count. One
+   * attempt per series, so an unwritable registry costs one write, not one per drain.
+   */
+  #publishDrops(): void {
+    const open = this.#open;
+    if (!open || this.#closed || open.dropsPublished) return;
+    if (this.#dropsOnRecord > 0 || this.#dropped === 0) return;
+    open.dropsPublished = true;
+    this.#writeRegistry(open, false);
+  }
+
+  /**
+   * Whether a drop is recent enough that a miss it caused may still be unsettled by an owner: within
+   * journal.registryStaleMs, the age at which the owner stops reading the record anyway. A monotonic
+   * source that went back counts as recent, the side that keeps the evidence.
+   */
+  #dropsRecent(): boolean {
+    if (this.#lastDropAt === undefined) return false;
+    const elapsed = this.#mono() - this.#lastDropAt;
+    return elapsed < 0 || elapsed < this.#o.settings().journal.registryStaleMs;
   }
 
   #raiseQueueFull(max: number): void {
@@ -282,10 +333,12 @@ class Notifier implements JournalNotifier {
     if (this.#closed) return;
     this.#closeQueue();
     this.#closed = true;
+    const evidence = this.#dropsRecent();
     const open = this.#open;
     this.#open = undefined;
-    if (open) this.#teardown(open);
-    this.#removeFailedRecords();
+    if (open) this.#teardown(open, evidence ? "evidence" : "clean");
+    if (evidence) this.#keepFailedRecords();
+    else this.#removeFailedRecords();
   }
 
   /** Flushes the queue when the journal is healthy; otherwise drops it, counted and logged once. */
@@ -297,7 +350,7 @@ class Notifier implements JournalNotifier {
       return;
     }
     this.#queue = [];
-    this.#dropped += pending;
+    this.#drop(pending);
     // An episode that already warned (queue full, or a failure issue) is not warned about twice.
     const text = `journal closed with ${pending} pending notices that could not be written (the journal is failing or off): they are dropped and sessions fall back to the reconcile scan within journal.reconcileMs`;
     try {
@@ -323,11 +376,11 @@ class Notifier implements JournalNotifier {
       // elapsed time (a source that went back anyway) counts as the window having passed.
       const elapsed = this.#mono() - (this.#failedAt ?? Number.NEGATIVE_INFINITY);
       if (this.#failedAt !== undefined && elapsed >= 0 && elapsed < journal.retryMs) {
-        this.#dropped++;
+        this.#drop(1);
         return;
       }
       if (!this.#openSeries()) {
-        this.#dropped++;
+        this.#drop(1);
         return;
       }
     }
@@ -351,7 +404,7 @@ class Notifier implements JournalNotifier {
     try {
       open.writer.append(encodeNotice(notice));
     } catch (error) {
-      this.#dropped++;
+      this.#drop(1);
       this.#fail(
         `journal notice write failed (${message(error)}); sessions fall back to the reconcile scan within journal.reconcileMs; free space under the data root or set journal.mode to scan`,
       );
@@ -443,6 +496,7 @@ class Notifier implements JournalNotifier {
         releaseLock,
         timer: undefined,
         segment: writer.segment,
+        dropsPublished: false,
       };
       this.#open = open;
       this.#writeRegistry(open, true);
@@ -490,7 +544,8 @@ class Notifier implements JournalNotifier {
     return id;
   }
 
-  #writeRegistry(open: Open, strict: boolean): void {
+  #writeRegistry(open: RecordIdentity, strict: boolean, closedAt?: number): void {
+    const stats = this.stats();
     const record = {
       series: open.series,
       hostId: open.hostId,
@@ -500,10 +555,13 @@ class Notifier implements JournalNotifier {
       ...(this.#o.sessionId === undefined ? {} : { sessionId: this.#o.sessionId }),
       version: this.#o.version,
       refreshedAt: this.#o.clock.now(),
-      stats: this.stats(),
+      // A closed writer's record: evidence of its drops, not presence (design section 7.2).
+      ...(closedAt === undefined ? {} : { closedAt }),
+      stats,
     };
     try {
       this.#fs.writeFileAtomic(open.registryPath, new TextEncoder().encode(JSON.stringify(record)));
+      this.#dropsOnRecord = stats.dropped;
     } catch (error) {
       if (strict) throw error;
       this.#failures++;
@@ -529,7 +587,7 @@ class Notifier implements JournalNotifier {
     this.#raise(text);
     const open = this.#open;
     this.#open = undefined;
-    if (open) this.#teardown(open, true);
+    if (open) this.#teardown(open, "failed");
   }
 
   /** Raises one issue per episode; the next one needs a successful notice in between. */
@@ -544,9 +602,11 @@ class Notifier implements JournalNotifier {
   /**
    * Ends a series. A failed one keeps its presence record, written once more with state `failing`
    * and its drops, so the owner's shadow does not blame the miss on an older build; it is removed
-   * when a new series opens or the notifier closes. A clean close removes it at once.
+   * when a new series opens or the notifier closes. A clean close removes it at once; a close with
+   * recent drops (`evidence`) rewrites it with `closedAt` and keeps it (#271), and removes it only
+   * when that write fails, so no record of a closed process is left looking like a live writer.
    */
-  #teardown(open: Open, failed = false): void {
+  #teardown(open: Open, end: "failed" | "clean" | "evidence"): void {
     open.timer?.cancel();
     try {
       open.writer.close();
@@ -554,11 +614,20 @@ class Notifier implements JournalNotifier {
     try {
       open.releaseLock();
     } catch {}
-    if (!failed) {
+    if (end === "clean") {
       this.#removeRegistry(open.registryPath);
       return;
     }
-    this.#failedRecords.push(open.registryPath);
+    if (end === "evidence") {
+      // TODO(#256): nothing removes a kept record until the slice 8 sweep removes it with its series.
+      try {
+        this.#writeRegistry(open, true, this.#o.clock.now());
+      } catch {
+        this.#removeRegistry(open.registryPath);
+      }
+      return;
+    }
+    this.#failedRecords.push(open);
     // One write at failure time, never raising: the failure is already the episode's issue.
     try {
       this.#writeRegistry(open, true);
@@ -566,9 +635,25 @@ class Notifier implements JournalNotifier {
   }
 
   #removeFailedRecords(): void {
-    const paths = this.#failedRecords;
+    const records = this.#failedRecords;
     this.#failedRecords = [];
-    for (const path of paths) this.#removeRegistry(path);
+    for (const record of records) this.#removeRegistry(record.registryPath);
+  }
+
+  /**
+   * At a close with recent drops: each failed series' record is rewritten with `closedAt` and kept
+   * (one write in place of the unlink a clean close makes). When the write fails the record is left
+   * as the failure wrote it, marked `failing` with its drops, which is still evidence.
+   */
+  #keepFailedRecords(): void {
+    // TODO(#256): nothing removes these kept records until the slice 8 sweep removes them with their series.
+    const records = this.#failedRecords;
+    this.#failedRecords = [];
+    for (const record of records) {
+      try {
+        this.#writeRegistry(record, true, this.#o.clock.now());
+      } catch {}
+    }
   }
 
   /** Best effort: a record that cannot be removed now is retried at the next open. */
