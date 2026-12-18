@@ -1,5 +1,5 @@
 // Endpoint resolution (design section 4.1, amendments F8, C1, S5). A pure function of the injected
-// env record, the `hc.socketPath` setting, the uid and a small file-system reader: it reads no
+// env record, the `hc.socketPath` setting, the uid, the platform and a small file-system reader: it reads no
 // process.env and touches no disk by itself. It mirrors hc's own `Paths::from_env`, with the
 // setting and HC_TERMINAL_SOCKET placed first.
 
@@ -76,7 +76,7 @@ function holderSocket(socketPath: string): string {
 }
 
 /** The `sockaddr_un.sun_path` size on `platform`, its terminating NUL included. */
-export function sunPathBytes(platform: NodeJS.Platform): number {
+function sunPathBytes(platform: NodeJS.Platform): number {
   return BSD_SUN_PATH_PLATFORMS.has(platform) ? SUN_PATH_BYTES_BSD : SUN_PATH_BYTES;
 }
 
@@ -88,7 +88,7 @@ function checkLength(socketPath: string, platform: NodeJS.Platform): void {
   if (longest > max) {
     throw hcError(
       "path_too_long",
-      `the hc socket path ${socketPath} needs ${longest} bytes (its .holder.<8hex>.sock sibling included) but a Unix socket path holds at most ${max}; use a shorter HC_SESSION or XDG_RUNTIME_DIR, or set hc.socketPath to a shorter path`,
+      `the hc socket path ${socketPath} needs ${longest} bytes (its .holder.<8hex>.sock sibling included) but a Unix socket path on ${platform} holds at most ${max}; use a shorter HC_SESSION or XDG_RUNTIME_DIR, or set hc.socketPath to a shorter path`,
     );
   }
 }

@@ -111,8 +111,10 @@ test("an invalid HC_SESSION is refused with the cause and the action", () => {
   );
 });
 
+/** A path of exactly n bytes; HC_SOCKET values are checked as given. */
+const withLen = (n: number) => `/${"d".repeat(n - "/x.sock".length - 1)}/x.sock`;
+
 test("S5: length is checked for the socket and its .holder.<8hex>.sock sibling", () => {
-  const withLen = (n: number) => `/${"d".repeat(n - "/x.sock".length - 1)}/x.sock`;
   // Longest allowed: holder path (socket + 7) + 1 + 8 must be <= 107, so socket <= 91 bytes.
   const ok = withLen(91);
   equal(ok.length, 91);
@@ -133,25 +135,26 @@ test("S5: length is checked for the socket and its .holder.<8hex>.sock sibling",
 });
 
 test("S5: the limit is 104 bytes on macOS and the BSDs, 108 on Linux and elsewhere (#249)", () => {
-  // A path of exactly n bytes; HC_SOCKET values are checked as given.
-  const withLen = (n: number) => `/${"d".repeat(n - "/x.sock".length - 1)}/x.sock`;
   const holder = (n: number) => n + ".holder".length + 1 + 8; // stem.holder.<8hex>.sock
   const resolve = (path: string, platform: NodeJS.Platform) =>
     resolveHcEndpoint(input({ HC_SOCKET: path }, { platform }), fakeFs()).socketPath;
   const tooLong = (e: unknown) =>
-    isHcError(e) && e.kind === "path_too_long" && /at most 103\b/.test(e.message);
-  // Linux boundary: the longest path (the holder sibling) may be 107 bytes, not 108.
+    isHcError(e) && e.kind === "path_too_long" && /on \w+ holds at most 103\b/.test(e.message);
+  // A holder sibling of 104 to 107 bytes fits Linux's 108-byte sun_path (the boundary is the
+  // test above) but not the 104 bytes of macOS and the BSDs; 103 fits both.
   equal(holder(91), 107);
-  equal(resolve(withLen(91), "linux"), withLen(91));
-  throws(() => resolve(withLen(92), "linux"), /at most 107\b/);
-  // macOS: a holder sibling of 104 to 107 bytes fits Linux but not darwin's 104-byte sun_path.
-  for (const n of [88, 89, 90, 91]) {
-    equal(resolve(withLen(n), "linux"), withLen(n));
-    throws(() => resolve(withLen(n), "darwin"), tooLong, `holder of ${holder(n)} bytes on darwin`);
-  }
   equal(holder(87), 103);
-  for (const platform of ["darwin", "freebsd", "openbsd", "netbsd"] as const)
+  for (const platform of ["darwin", "freebsd", "openbsd", "netbsd"] as const) {
+    for (const n of [88, 89, 90, 91]) {
+      equal(resolve(withLen(n), "linux"), withLen(n));
+      throws(
+        () => resolve(withLen(n), platform),
+        tooLong,
+        `holder of ${holder(n)} bytes on ${platform}`,
+      );
+    }
     equal(resolve(withLen(87), platform), withLen(87));
+  }
   // Every other platform keeps the 108-byte limit it had before.
   for (const platform of ["win32", "sunos", "aix", "android"] as const) {
     equal(resolve(withLen(91), platform), withLen(91));
