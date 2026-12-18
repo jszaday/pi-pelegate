@@ -2,7 +2,7 @@
 // [--scenarios DIR] [--tmp DIR] [--smoke]. Prints one line, "BENCH_RESULT " + JSON. Given --tmp, the
 // caller owns that directory and removes it; without it the child makes one and removes it before
 // exiting. --smoke runs each scenario at a tiny size: its counters mean nothing, but its own sanity
-// checks still run, which is what test/bench.test.ts relies on to catch a scenario that broke.
+// checks still run, which is what test/bench-smoke-*.test.ts rely on to catch a scenario that broke.
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
