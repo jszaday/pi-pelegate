@@ -17,6 +17,16 @@
 //   recorded end (section 5.4). A gap is reported and the cursor restarts at the recorded end. A
 //   series whose header is wrong (epoch, identity, header, version) is set aside until its segment
 //   list changes, so a damaged file is reported once, not once per pass.
+// - One series that cannot be read never stops the others (#309): each series is opened and read
+//   in its own catch. A failure is a `gap` reason with reason `io`, reported once when it starts
+//   (the same failure on later polls is not reported again) and logged once per distinct failure;
+//   the series is retried on every poll, at the cost of the calls one read attempt makes. A failed
+//   read keeps the cursor where it was, so it loses nothing; a failed lookup of a recorded end
+//   leaves the series to read from byte 0 at the baseline (counted as created, so the baseline's
+//   `found - created` stays the series resumed at their end), and after the baseline it is retried
+//   on the next poll and reported again when it succeeds, since what the series held meanwhile is
+//   skipped. A poll with such failures is still complete: it read every series it could, and its
+//   reasons name the ones it could not.
 // - A torn tail is "completed" only when bytes beyond the cursor existed before the pass began (so
 //   the reader could not consume them) and a later pass moved past them without a torn-tail gap.
 //   Bytes a writer appended during a pass are not torn.
@@ -43,10 +53,10 @@ import {
   parseSegmentName,
   segmentName,
 } from "../journal/format.ts";
-import { isNotFound, nodeJournalFs, type JournalFs } from "../journal/fs.ts";
+import { isFileSystemError, isNotFound, nodeJournalFs, type JournalFs } from "../journal/fs.ts";
 import { markerPath, epochPath } from "../journal/migration.ts";
 import { parseNotice } from "../journal/notice.ts";
-import { SeriesReader, type Gap } from "../journal/reader.ts";
+import { SeriesReader, type Cursor, type Gap } from "../journal/reader.ts";
 
 export interface JournalFollowerOptions {
   /** The journal directory, `<dataRoot>/journal`. */
@@ -62,6 +72,8 @@ const REGISTRY_DIR = "registry"; // pelegate-protocol: the presence registry dir
 const BROKEN = new Set(["epoch", "identity", "header", "version"]);
 const NO_CHANGES: readonly ChangedMailbox[] = Object.freeze([]);
 const NO_REASONS: readonly ReconcileReason[] = Object.freeze([]);
+const errorText = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
 
 interface SeriesState {
   reader: SeriesReader;
@@ -74,6 +86,10 @@ interface SeriesState {
   broken?: string;
   /** When the series was last seen to have something new (or was found), for retiring quiet ones. */
   growthAt: number;
+  /** The reader must resume at the series' recorded end before it reads: the last lookup failed. */
+  endPending?: boolean;
+  /** The failure this series is in, already reported: the same one on a later poll is not news. */
+  failing?: string;
 }
 
 /** A batch being read: notices coalesced by mailbox, in first-seen order. */
@@ -183,7 +199,22 @@ class Follower implements JournalFollower {
     const found = this.#discover(marker.epoch, draft);
     if (found) this.#dropVanished(found, draft);
     this.#baselined = true;
-    for (const state of this.#series.values()) this.#readSeries(state, draft);
+    for (const state of this.#series.values()) {
+      try {
+        this.#readSeries(state, draft);
+      } catch (error) {
+        // Not a file-system error the reader absorbed (those are io gaps): a bug, or a stub that
+        // throws. The cursor is wherever the reader left it, so its position is part of the failure.
+        const at = state.reader.cursor();
+        this.#seriesFailed(
+          state,
+          `throw@${at?.segment}:${at?.offset}:${errorText(error)}`,
+          at,
+          errorText(error),
+          draft,
+        );
+      }
+    }
     return this.#finish(draft, true, true);
   }
 
@@ -288,17 +319,30 @@ class Follower implements JournalFollower {
       limits: { frameMaxBytes, tailReopenAttempts },
       fs: this.#fs,
     });
-    // Everything found at the first active poll of a journal that already existed is history.
-    if (!this.#baselined && !this.#sawInert) reader.resume(reader.recordedEnd());
-    else draft.created += 1;
-    draft.found += 1;
-    this.#series.set(`${host}/${series}`, {
+    const state: SeriesState = {
       reader,
       dir,
       host,
       series,
       growthAt: this.#o.clock.now(),
-    });
+    };
+    draft.found += 1;
+    this.#series.set(`${host}/${series}`, state);
+    // Everything found at the first active poll of a journal that already existed is history.
+    if (this.#baselined || this.#sawInert) {
+      draft.created += 1;
+      return;
+    }
+    try {
+      reader.resume(reader.recordedEnd());
+    } catch (error) {
+      // Its end cannot be read (#309): it is read from byte 0 instead, like a series created after
+      // the baseline, so nothing it holds is skipped. The read on this same poll reports the
+      // failure as an io gap if it persists; anything else that throws is reported here.
+      draft.created += 1;
+      if (!isFileSystemError(error))
+        this.#seriesFailed(state, `end:${errorText(error)}`, undefined, errorText(error), draft);
+    }
   }
 
   #dropVanished(found: Set<string>, draft: Draft): void {
@@ -313,9 +357,10 @@ class Follower implements JournalFollower {
     const now = draft.at;
     if (state.broken !== undefined) {
       if (this.#listing(state.dir) === state.broken) return;
+      // Still set aside until its recorded end is read, so a failed lookup is retried next poll.
+      if (!this.#resumeAtEnd(state, draft)) return;
       state.broken = undefined;
-      state.reader.resume(state.reader.recordedEnd());
-    }
+    } else if (state.endPending && !this.#resumeAtEnd(state, draft)) return;
     // Bound of an idle pass (the owner polls it on every watch event): a retired series costs no
     // call, a series with nothing new costs two stats (its segment's size and whether a next one
     // exists, which is exactly what the reader would look at first), and only a series with news is
@@ -329,8 +374,16 @@ class Follower implements JournalFollower {
     const out = state.reader.poll();
     if (out.frames.length > 0 || out.gaps.length > 0) state.growthAt = now;
     let tornGap = false;
+    let ioGap = false;
     const key = `${state.host}/${state.series}`;
     for (const gap of out.gaps) {
+      if (gap.reason === "io") {
+        // The cursor sits past the last frame delivered, so the next pass retries without a loss;
+        // only a new failure (another place in the series) is news.
+        ioGap = true;
+        this.#seriesFailed(state, `io@${gap.segment}:${gap.offset}`, gap, gap.message, draft);
+        continue;
+      }
       draft.reconcile.push({
         kind: "gap",
         series: key,
@@ -341,13 +394,67 @@ class Follower implements JournalFollower {
       if (gap.reason === "torn-tail") tornGap = true;
       this.#logGap(key, gap);
     }
+    if (!ioGap) state.failing = undefined;
     if (out.discarded) {
       const reason = out.gaps.find((g) => BROKEN.has(g.reason));
       if (reason) state.broken = this.#listing(state.dir);
-      else state.reader.resume(state.reader.recordedEnd());
+      else this.#resumeAtEnd(state, draft);
     }
     this.#trackTorn(state, segmentBefore, sizeBefore, tornGap, draft);
     for (const frame of out.frames) this.#notice(frame.body, key, draft);
+  }
+
+  /**
+   * Resumes the reader at the series' recorded end. On failure the series is reported and the
+   * lookup retried on the next poll; when a retry succeeds what the series held meanwhile is
+   * skipped, so that is reported too. Returns whether the reader resumed.
+   */
+  #resumeAtEnd(state: SeriesState, draft: Draft): boolean {
+    let end: Cursor | undefined;
+    try {
+      end = state.reader.recordedEnd();
+    } catch (error) {
+      state.endPending = true;
+      this.#seriesFailed(state, `end:${errorText(error)}`, undefined, errorText(error), draft);
+      return false;
+    }
+    state.reader.resume(end);
+    if (state.endPending) {
+      draft.reconcile.push({
+        kind: "gap",
+        series: `${state.host}/${state.series}`,
+        reason: "io",
+        segment: end?.segment ?? 0,
+        offset: end?.offset ?? 0,
+      });
+    }
+    state.endPending = false;
+    state.failing = undefined;
+    return true;
+  }
+
+  /** A series that could not be read: reported once per failure, and logged once per distinct one. */
+  #seriesFailed(
+    state: SeriesState,
+    failure: string,
+    at: Cursor | undefined,
+    cause: string,
+    draft: Draft,
+  ): void {
+    if (state.failing === failure) return;
+    state.failing = failure;
+    const series = `${state.host}/${state.series}`;
+    draft.reconcile.push({
+      kind: "gap",
+      series,
+      reason: "io",
+      segment: at?.segment ?? 0,
+      offset: at?.offset ?? 0,
+    });
+    this.#warnOnce(
+      `series ${series}: ${cause}`,
+      `journal follower: series ${series} could not be read (${cause}); the other series are read as usual, this one is retried on every poll, and a reconcile scan covers what it holds meanwhile. Check the permissions of its directory under the journal directory.`,
+    );
   }
 
   #trackTorn(
@@ -408,7 +515,10 @@ class Follower implements JournalFollower {
           try {
             const r = JSON.parse(
               Buffer.from(this.#fs.readFile(join(root, host, file))).toString("utf8"),
-            ) as { refreshedAt?: unknown; stats?: { dropped?: unknown; state?: unknown } } | null;
+            ) as {
+              refreshedAt?: unknown;
+              stats?: { dropped?: unknown; state?: unknown };
+            } | null;
             const at = typeof r?.refreshedAt === "number" ? r.refreshedAt : Number.NaN;
             if (Number.isFinite(at) && now - at <= registryStaleMs) {
               const key = `${host}/${file.replace(/\.json$/, "")}`;
@@ -438,7 +548,10 @@ class Follower implements JournalFollower {
     const before = this.#drops.get(key) ?? { dropped: 0, failing: false };
     if (dropped > before.dropped || (failing && !before.failing))
       draft.reconcile.push({ kind: "drops", series: key });
-    this.#drops.set(key, { dropped: Math.max(dropped, before.dropped), failing });
+    this.#drops.set(key, {
+      dropped: Math.max(dropped, before.dropped),
+      failing,
+    });
   }
 
   #lowestSegment(state: SeriesState): number | undefined {
@@ -522,14 +635,18 @@ class Follower implements JournalFollower {
 
   /** One log line per distinct failure, so a broken journal cannot flood the log or the caller. */
   #reportOnce(what: string, error: unknown): void {
-    const cause = error instanceof Error ? error.message : String(error);
-    const key = `${what}: ${cause}`;
+    const cause = errorText(error);
+    this.#warnOnce(
+      `${what}: ${cause}`,
+      `journal follower: ${what} failed (${cause}); notices read from the journal may be incomplete and discovery is unaffected. Check the journal directory's permissions, or set journal.mode to scan.`,
+    );
+  }
+
+  #warnOnce(key: string, message: string): void {
     if (this.#reported.has(key)) return;
     this.#reported.add(key);
     try {
-      this.#o.logger?.warn(
-        `journal follower: ${what} failed (${cause}); notices read from the journal may be incomplete and discovery is unaffected. Check the journal directory's permissions, or set journal.mode to scan.`,
-      );
+      this.#o.logger?.warn(message);
     } catch {}
   }
 }
