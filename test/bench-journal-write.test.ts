@@ -1,65 +1,16 @@
-// Smoke checks of the journal write-path bench scenarios (#254), one bench child per test and the smallest
-// workload (--smoke), so the file stays well inside the suite's per-file timeout. The none/real/fsync
-// comparison, the full-size runs and the fsync negative control that shows the timing gate can trip are
-// the bench scripts' job (`npm run bench`, with PELEGATE_BENCH_JOURNAL=none|real|fsync), not the fast suite's.
+// The world behind the journal write-path bench scenarios (#254), in this process. The scenarios
+// themselves, at smoke size with their counts checked, run in test/bench-smoke-journal.test.ts.
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { promisify } from "node:util";
 import { openJournalWriteWorld } from "../scripts/bench/journal-write-world.ts";
-import { SMOKE_BURST_SIZE, timeBurst } from "../scripts/bench/scenarios/journal-write-burst.ts";
+import { timeBurst } from "../scripts/bench/scenarios/journal-write-burst.ts";
 import { Meter } from "../scripts/bench/status-world.ts";
-import { perUnit, type ScenarioRun } from "../scripts/bench/verdict.ts";
 import { readJournal } from "../packages/pelegate/test/support/journal-notices.ts";
 
 const repo = join(import.meta.dirname, "..");
-const childScript = join(repo, "scripts/bench/child.ts");
-
-async function run(scenario: string, mode: string): Promise<ScenarioRun> {
-  const { stdout } = await promisify(execFile)(
-    process.execPath,
-    [childScript, "--scenario", scenario, "--tree", repo, "--smoke"],
-    {
-      encoding: "utf8",
-      timeout: 60_000,
-      maxBuffer: 16 * 1024 * 1024,
-      env: { ...process.env, PELEGATE_BENCH_JOURNAL: mode },
-    },
-  );
-  const line = stdout.split("\n").find((l) => l.startsWith("BENCH_RESULT "));
-  assert.ok(line, `${scenario}/${mode}: no BENCH_RESULT line\n${stdout}`);
-  const out = JSON.parse(line.slice("BENCH_RESULT ".length));
-  assert.equal(out.ok, true, `${scenario}/${mode} failed:\n${out.error}`);
-  assert.equal(out.result.skipped, undefined, `${scenario}/${mode} skipped: ${out.result.skipped}`);
-  return out.result as ScenarioRun;
-}
-
-// Per unit, the baseline write path does 1 writeSync per append and 0 per state write (journal-write-world
-// in mode none); the real notifier adds exactly one buffered write per write and the scenario itself
-// throws when the notices written differ from the writes made.
-for (const [scenario, writes] of [
-  ["journal-write-append", 2],
-  ["journal-write-state", 1],
-] as const) {
-  test(`${scenario}: with the notifier a write is its own writes plus one notice write`, async () => {
-    const real = await run(scenario, "real");
-    assert.equal(perUnit(real).writeSync, writes);
-  });
-}
-
-test("journal-first-write opens the series: its header segment is linked and fsynced", async () => {
-  const real = await run("journal-first-write", "real");
-  assert.ok((perUnit(real).linkSync ?? 0) >= 1, "the header segment is linked into place");
-});
-
-test("journal-write-burst: every write of the burst is announced, one buffered write per notice", async () => {
-  const real = await run("journal-write-burst", "real");
-  // appends (1 writeSync each) + 2 notices per append/state pair
-  assert.equal(perUnit(real).writeSync, 3 * SMOKE_BURST_SIZE);
-});
 
 test("the world announces each append and state write once, in call order (FIFO)", async (t) => {
   const data = mkdtempSync(join(tmpdir(), "pelegate-bench-data-"));
