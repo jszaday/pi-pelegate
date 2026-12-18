@@ -16,7 +16,10 @@
 // The child process is simulated in the same OS process: a child that "dies" (hc finished) has its
 // runtime stopped, which releases its claim, as a real exit would.
 
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import type { TestContext } from "node:test";
+import { EventEmitter } from "node:events";
 import { join } from "node:path";
 import { parseChildIdentity } from "../../src/adapters/env-reader.ts";
 import type {
@@ -52,7 +55,7 @@ export const PI_PATH = "/opt/pi/bin/pi";
 export const EXTENSION_PATH = "/opt/pelegate/src/index.ts";
 export const WORK_DIR = "/work";
 
-type Cleanup = { after(fn: () => unknown): void };
+type Cleanup = { after(fn: () => unknown): void } & Pick<TestContext, "mock">;
 
 export function definition(
   name: string,
@@ -269,7 +272,10 @@ export class LifecycleWorld {
     this.childMode = options.childMode ?? "run";
     this.sessionDir = join(this.w.dir, "sessions");
     mkdirSync(this.sessionDir, { recursive: true });
-    this.#parentIdentity = ownerIdentity({ agentDir: this.w.dir, terminalId: "t1" });
+    this.#parentIdentity = ownerIdentity({
+      agentDir: this.w.dir,
+      terminalId: "t1",
+    });
     this.w.identity = this.#parentIdentity;
     this.w.deps.identity = this.#parentIdentity;
     this.catalog.defs.set("scout", definition("scout"));
@@ -597,7 +603,24 @@ export class LifecycleWorld {
 }
 
 /** A new world; the owner is built but not started. Cleans up when the test ends. */
+/**
+ * Replaces `fs.watch` with a watcher that never reports. The world runs on a fake clock, and the
+ * store turns a watch event into a zero-delay fake timer, so a real event arriving between two
+ * clock advances (macOS reports setup writes late) moves a store pass earlier than the poll tick
+ * the test counts on, and a held notice then reaches its coalescing deadline inside one advance
+ * (#265). The store's fake-clock poll still detects every change, deterministically.
+ */
+function silenceFsWatch(t: Cleanup): void {
+  t.mock.method(fs, "watch", () => Object.assign(new EventEmitter(), { close: () => {} }));
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+}
+
 export function lifecycleWorld(t: Cleanup, options: LifecycleOptions = {}): LifecycleWorld {
+  silenceFsWatch(t);
   const world = new LifecycleWorld(options);
   world.buildOwner();
   t.after(async () => {
