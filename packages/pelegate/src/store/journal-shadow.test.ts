@@ -28,11 +28,15 @@ import {
 import { CapturingLogger } from "../../test/support/service-harness.ts";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
 import type { JournalBatch } from "../ports/journal-follower.ts";
-import type { JournalShadow } from "../ports/journal-shadow.ts";
+import type { JournalShadow, ObservedChange } from "../ports/journal-shadow.ts";
 import { createJournalFollower } from "./journal-follower.ts";
-import { GAP_BUCKET_BOUNDS_US, createJournalShadow } from "./journal-shadow.ts";
+import { GAP_BUCKET_BOUNDS_US, createJournalShadow, explains } from "./journal-shadow.ts";
 
 const GRACE = 5000;
+
+/** Walk changes of the class the fixture's default notice (a `result` record) explains. */
+const walk = (...mailboxes: string[]): ObservedChange[] =>
+  mailboxes.map((mailbox) => ({ mailbox, changes: ["record:result"] }));
 const REFRESH = 30000;
 const DAY = 86400000;
 
@@ -73,7 +77,7 @@ test("a series created after the reader started is read from byte 0", (t) => {
   shadow.poll(); // the baseline: no series yet
   const writer = openSeries(dir, "s1");
   writer.append(notice(mailboxName(1)));
-  shadow.observe([mailboxName(1)]);
+  shadow.observe(walk(mailboxName(1)));
   shadow.poll();
   const stats = shadow.stats();
   assert.equal(stats.matched, 1, "the notice written before the first read of the series is seen");
@@ -95,7 +99,7 @@ test("a series that existed at the first poll is history: its old notices are no
   assert.equal(stats.seriesCreated, 0);
   assert.equal(stats.noticeOnly, 0, "history is skipped, not replayed as notice-only");
   old.append(notice(mailboxName(4)));
-  shadow.observe([mailboxName(4)]);
+  shadow.observe(walk(mailboxName(4)));
   shadow.poll();
   assert.equal(shadow.stats().matched, 1, "what the old series writes after the baseline is news");
 });
@@ -107,7 +111,7 @@ test("a journal that appears after the shadow started is read from byte 0", (t) 
   shadow.poll(); // no marker: inert
   writeMarker(dir);
   openSeries(dir, "s1").append(notice(mailboxName(1)));
-  shadow.observe([mailboxName(1)]);
+  shadow.observe(walk(mailboxName(1)));
   shadow.poll();
   assert.equal(shadow.stats().matched, 1);
   assert.equal(shadow.stats().seriesCreated, 1);
@@ -120,7 +124,7 @@ test("a walk change nobody announced counts as unannounced after the grace windo
   const { shadow, clock } = build(dir);
   t.after(() => shadow.close());
   shadow.poll();
-  shadow.observe([mailboxName(1)]);
+  shadow.observe(walk(mailboxName(1)));
   clock.advance(GRACE - 1);
   assert.equal(shadow.stats().unannounced, 0, "still inside the grace window");
   assert.equal(shadow.stats().pending, 1);
@@ -137,7 +141,7 @@ test("a notice that arrives inside the grace window still matches", (t) => {
   const { shadow, clock } = build(dir);
   t.after(() => shadow.close());
   shadow.poll();
-  shadow.observe([mailboxName(1)]);
+  shadow.observe(walk(mailboxName(1)));
   clock.advance(GRACE - 1);
   w.append(notice(mailboxName(1)));
   shadow.poll();
@@ -154,7 +158,7 @@ test("drops reported by a live registry make the same miss unattributed", (t) =>
   t.after(() => shadow.close());
   shadow.poll();
   writeRegistry(dir, "other", { refreshedAt: clock.now(), dropped: 2 });
-  shadow.observe([mailboxName(1)]);
+  shadow.observe(walk(mailboxName(1)));
   clock.advance(GRACE * 2);
   assert.equal(shadow.stats().unattributed, 1);
   assert.equal(shadow.stats().unannounced, 0, "a dropped notice explains the miss");
@@ -168,7 +172,7 @@ test("a registry in state failing explains a miss even with no drops counted", (
   t.after(() => shadow.close());
   shadow.poll();
   writeRegistry(dir, "other", { refreshedAt: clock.now(), dropped: 0, state: "failing" });
-  shadow.observe([mailboxName(1)]);
+  shadow.observe(walk(mailboxName(1)));
   clock.advance(GRACE * 2);
   assert.equal(shadow.stats().unattributed, 1);
   assert.equal(shadow.stats().unannounced, 0, "a failing writer is not an older build");
@@ -190,7 +194,7 @@ test("a registry that is stale, or reports no drops, does not excuse a miss", (t
     dropped: 0,
     state: "failing",
   });
-  shadow.observe([mailboxName(1)]);
+  shadow.observe(walk(mailboxName(1)));
   clock.advance(GRACE * 2);
   assert.equal(shadow.stats().unannounced, 1);
   assert.equal(shadow.stats().unattributed, 0);
@@ -214,7 +218,7 @@ test("a gap seen near a miss makes it unattributed", (t) => {
     file,
     Buffer.concat([bytes.subarray(0, at), Buffer.from("garbage!!"), bytes.subarray(at)]),
   );
-  shadow.observe([mailboxName(9)]);
+  shadow.observe(walk(mailboxName(9)));
   shadow.poll();
   assert.ok(shadow.stats().gaps >= 1);
   clock.advance(GRACE * 2);
@@ -233,7 +237,7 @@ test("a torn tail that later completes is counted as completed, not as a gap", (
   const frame = encodeFrame(encodeJsonBody(notice(mailboxName(2))), LIMITS.frameMaxBytes);
   const file = segmentPath(dir, "s1");
   appendFileSync(file, frame.subarray(0, frame.length - 5));
-  shadow.observe([mailboxName(1), mailboxName(2)]);
+  shadow.observe(walk(mailboxName(1), mailboxName(2)));
   shadow.poll();
   shadow.poll(); // still torn, still waiting (tailReopenAttempts not spent)
   assert.equal(shadow.stats().gaps, 0);
@@ -272,7 +276,7 @@ test("a rotation in the middle of reading loses no notice", (t) => {
   const total = 150; // far past one 4096-byte test segment
   for (let n = 1; n <= total; n++) {
     w.append(notice(mailboxName(n)));
-    shadow.observe([mailboxName(n)]);
+    shadow.observe(walk(mailboxName(n)));
     if (n % 7 === 0) shadow.poll();
   }
   shadow.poll();
@@ -294,7 +298,7 @@ test("a notice nobody's walk reported counts as notice-only once, and a coalesce
   w.append(notice(mailboxName(1))); // another session's mailbox
   w.append(notice(mailboxName(2))); // the walk coalesced two writes of this one
   shadow.poll();
-  shadow.observe([mailboxName(2)]);
+  shadow.observe(walk(mailboxName(2)));
   w.append(notice(mailboxName(2)));
   shadow.poll();
   clock.advance(GRACE * 3);
@@ -313,7 +317,7 @@ test("an epoch change counts a gap and reads the new epoch from byte 0", (t) => 
   const next = "fedcba9876543210fedcba9876543210";
   writeMarker(dir, next);
   openSeries(dir, "s2", next).append(notice(mailboxName(1)));
-  shadow.observe([mailboxName(1)]);
+  shadow.observe(walk(mailboxName(1)));
   shadow.poll();
   const stats = shadow.stats();
   assert.equal(stats.gaps, 1);
@@ -369,7 +373,7 @@ test("scan mode is inert: no file is read or written and nothing is compared", (
     writeFileAtomic: (p, d) => (calls.push(p), nodeJournalFs.writeFileAtomic(p, d)),
   });
   const { shadow, clock } = build(dir, { mode: "scan", fs: spy });
-  shadow.observe([mailboxName(1)]);
+  shadow.observe(walk(mailboxName(1)));
   shadow.poll();
   clock.advance(GRACE * 3);
   shadow.close();
@@ -381,7 +385,7 @@ test("scan mode is inert: no file is read or written and nothing is compared", (
 test("no journal at all: nothing is created and nothing is counted", (t) => {
   const dir = journalDir(t);
   const { shadow, clock } = build(dir);
-  shadow.observe([mailboxName(1)]);
+  shadow.observe(walk(mailboxName(1)));
   clock.advance(GRACE * 3);
   shadow.close();
   assert.equal(existsSync(dir), false);
@@ -402,7 +406,7 @@ test("the stats file is written every registry refresh and at close, and one sum
   const first = JSON.parse(readFileSync(join(statsDir, file!), "utf8"));
   assert.equal(first.host, "owner-host");
   assert.equal(first.stats.seriesSeen, 1);
-  shadow.observe([mailboxName(7)]);
+  shadow.observe(walk(mailboxName(7)));
   shadow.close();
   const last = JSON.parse(readFileSync(join(statsDir, file!), "utf8"));
   assert.equal(last.stats.pending, 1, "the close writes the final counters");
@@ -488,7 +492,7 @@ test("a corrupt or unreadable journal never throws and is reported once", (t) =>
   });
   const { shadow, clock, logger } = build(dir, { fs: boom });
   assert.doesNotThrow(() => {
-    shadow.observe([mailboxName(1)]);
+    shadow.observe(walk(mailboxName(1)));
     for (let i = 0; i < 5; i++) shadow.poll();
     clock.advance(GRACE * 3);
     shadow.close();
@@ -547,7 +551,7 @@ test("a throwing logger cannot make the shadow throw", (t) => {
       throw new Error("logger broke");
     };
   assert.doesNotThrow(() => {
-    shadow.observe([mailboxName(1)]);
+    shadow.observe(walk(mailboxName(1)));
     shadow.poll();
     shadow.close();
   });
@@ -638,7 +642,7 @@ test("a retired series that writes again is read within one registry refresh", (
   w.append(notice(mailboxName(1)));
   clock.advance(REFRESH); // the next registry read finds the series live again, and its pass reads the notice
   assert.equal(shadow.stats().noticeOnly + shadow.stats().matched, 0, "not yet compared");
-  shadow.observe([mailboxName(1)]);
+  shadow.observe(walk(mailboxName(1)));
   assert.equal(shadow.stats().matched, 1, "the notice was already read when the walk reported it");
 });
 
@@ -668,11 +672,11 @@ test("two notices of one mailbox in one poll are still compared one by one", (t)
   const { shadow, clock } = build(dir);
   t.after(() => shadow.close());
   shadow.poll();
-  shadow.observe([mailboxName(1)]);
+  shadow.observe(walk(mailboxName(1)));
   w.append(notice(mailboxName(1)));
   w.append(notice(mailboxName(1)));
   shadow.poll(); // the first notice matches the walk change, the second waits unclaimed
-  shadow.observe([mailboxName(1)]); // the walk's next change claims it
+  shadow.observe(walk(mailboxName(1))); // the walk's next change claims it
   clock.advance(GRACE * 3);
   const stats = shadow.stats();
   assert.equal(stats.matched, 2);
@@ -699,7 +703,7 @@ test("on the process's follower the shadow compares batches another caller polle
     follower,
   });
   shadow.poll(); // the baseline, through the shared follower
-  shadow.observe([mailboxName(1)]);
+  shadow.observe(walk(mailboxName(1)));
   w.append(notice(mailboxName(1)));
   follower.poll(); // another consumer's poll
   assert.equal(shadow.stats().matched, 1, "the shadow received the batch it did not ask for");
@@ -719,6 +723,165 @@ test("on the process's follower the shadow compares batches another caller polle
   );
 });
 
+test("the owner's own processed notice does not explain a record an older-build child added (#289)", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const owner = openSeries(dir, "owner");
+  const { shadow, clock } = build(dir);
+  t.after(() => shadow.close());
+  shadow.poll();
+  const box = mailboxName(1);
+  // The child (no journal) appended a message; the owner delivered it and marked it processed.
+  shadow.observe([{ mailbox: box, changes: ["record:to-owner"] }]);
+  owner.append(notice(box, { kind: "processed", recordKind: undefined, seq: undefined }));
+  shadow.observe([{ mailbox: box, changes: ["processed"] }]);
+  shadow.poll();
+  clock.advance(GRACE * 3);
+  shadow.poll();
+  const stats = shadow.stats();
+  assert.equal(stats.matched, 1, "the processed mark is the owner's own, announced");
+  assert.equal(stats.unannounced, 1, "the child's record had no notice of its kind");
+  assert.equal(stats.unattributed + stats.noticeOnly + stats.pending, 0);
+});
+
+test("an announcing child and the owner's own processed marks and steer count nothing unannounced (#289)", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const owner = openSeries(dir, "owner");
+  const child = openSeries(dir, "child");
+  const { shadow, clock } = build(dir);
+  t.after(() => shadow.close());
+  shadow.poll();
+  const box = mailboxName(1);
+  child.append(notice(box, { kind: "record", recordKind: "to-owner" }));
+  shadow.observe([{ mailbox: box, changes: ["record:to-owner"] }]);
+  shadow.poll();
+  // The walk saw the processed mark before its notice was read, and the steer after it.
+  shadow.observe([{ mailbox: box, changes: ["processed"] }]);
+  owner.append(notice(box, { kind: "processed", recordKind: undefined, seq: undefined }));
+  owner.append(notice(box, { kind: "record", recordKind: "to-child" }));
+  shadow.poll();
+  shadow.observe([{ mailbox: box, changes: ["record:to-child"] }]);
+  child.append(notice(box, { kind: "processed", recordKind: undefined, seq: undefined }));
+  child.append(notice(box, { kind: "state", recordKind: undefined, seq: undefined }));
+  shadow.observe([{ mailbox: box, changes: ["processed", "state"] }]);
+  shadow.poll();
+  clock.advance(GRACE * 3);
+  shadow.poll();
+  const stats = shadow.stats();
+  assert.equal(stats.matched, 5);
+  assert.equal(stats.unannounced + stats.unattributed + stats.noticeOnly + stats.pending, 0);
+});
+
+test("a notice explains only the changes its kind could have made", () => {
+  const yes: [string, string][] = [
+    ["state", "state"],
+    ["processed", "processed"],
+    ["record:to-owner", "record:to-owner"],
+    ["record", "record:to-owner"],
+    ["deleted:to-child", "deleted:to-child"],
+    ["reset", "processed"],
+    ["removed", "record:to-owner"],
+    ["unknown", "state"],
+    ["later-kind", "deleted:to-child"],
+    ["created", "other"],
+    ["processed", "other"],
+    ["state", "a-later-change"],
+  ];
+  const no: [string, string][] = [
+    ["processed", "record:to-owner"],
+    ["state", "processed"],
+    ["record:to-child", "record:to-owner"],
+    ["record:to-owner", "deleted:to-owner"],
+    ["created", "state"],
+    ["deleted:to-owner", "record:to-owner"],
+  ];
+  for (const [n, c] of yes) assert.equal(explains(n, c), true, `${n} explains ${c}`);
+  for (const [n, c] of no) assert.equal(explains(n, c), false, `${n} does not explain ${c}`);
+});
+
+test("a walk change with nothing in it is ignored", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const w = openSeries(dir, "s1");
+  const { shadow, clock } = build(dir);
+  t.after(() => shadow.close());
+  shadow.poll();
+  shadow.observe([{ mailbox: mailboxName(1), changes: [] }]);
+  // Had the empty change counted as the walk seeing the mailbox, this notice would trail it.
+  w.append(notice(mailboxName(1)));
+  shadow.poll();
+  clock.advance(GRACE * 3);
+  shadow.poll();
+  const stats = shadow.stats();
+  assert.equal(stats.unannounced + stats.matched + stats.pending, 0);
+  assert.equal(stats.noticeOnly, 1, "the walk reported nothing for the mailbox");
+});
+
+// An `other` change (a mailbox the walk found, a change it cannot classify) is explained by any
+// notice, but it does not use the notice up: the same write may be the walk's next, specific change.
+for (const order of ["walk first", "notice first"] as const) {
+  test(`an \`other\` change does not use up the notice a later specific change needs (${order})`, (t) => {
+    const dir = journalDir(t);
+    writeMarker(dir);
+    const w = openSeries(dir, "s1");
+    const { shadow, clock } = build(dir);
+    t.after(() => shadow.close());
+    shadow.poll();
+    const box = mailboxName(1);
+    if (order === "walk first") shadow.observe([{ mailbox: box, changes: ["other"] }]);
+    w.append(notice(box, { kind: "state", recordKind: undefined, seq: undefined }));
+    shadow.poll();
+    if (order === "notice first") shadow.observe([{ mailbox: box, changes: ["other"] }]);
+    shadow.observe([{ mailbox: box, changes: ["state"] }]);
+    clock.advance(GRACE * 3);
+    shadow.poll();
+    const stats = shadow.stats();
+    assert.equal(stats.matched, 2, JSON.stringify(stats));
+    assert.equal(stats.unannounced + stats.unattributed + stats.noticeOnly + stats.pending, 0);
+  });
+}
+
+test("one walk change claims every waiting notice that explains it, so none is left for a later miss", (t) => {
+  // The walk coalesces: one `state` change may stand for a reset and a state write. Both notices
+  // are used, so a second `state` change nobody announced is still a miss.
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const w = openSeries(dir, "s1");
+  const { shadow, clock } = build(dir);
+  t.after(() => shadow.close());
+  shadow.poll();
+  const box = mailboxName(1);
+  w.append(notice(box, { kind: "reset", recordKind: undefined, seq: undefined }));
+  w.append(notice(box, { kind: "state", recordKind: undefined, seq: undefined }));
+  shadow.poll();
+  shadow.observe([{ mailbox: box, changes: ["state"] }]);
+  shadow.observe([{ mailbox: box, changes: ["state"] }]);
+  clock.advance(GRACE * 3);
+  shadow.poll();
+  const stats = shadow.stats();
+  assert.equal(stats.matched, 1, JSON.stringify(stats));
+  assert.equal(stats.unannounced, 1, JSON.stringify(stats));
+  assert.equal(stats.unattributed + stats.noticeOnly + stats.pending, 0);
+});
+
+test("a notice only an `other` change used is not notice-only: it trails what the walk saw", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const w = openSeries(dir, "s1");
+  const { shadow, clock } = build(dir);
+  t.after(() => shadow.close());
+  shadow.poll();
+  shadow.observe([{ mailbox: mailboxName(1), changes: ["other"] }]);
+  w.append(notice(mailboxName(1), { kind: "state", recordKind: undefined, seq: undefined }));
+  shadow.poll();
+  clock.advance(GRACE * 3);
+  shadow.poll();
+  const stats = shadow.stats();
+  assert.equal(stats.matched, 1, JSON.stringify(stats));
+  assert.equal(stats.unannounced + stats.unattributed + stats.noticeOnly + stats.pending, 0);
+});
+
 test("a poll that fails part-way settles nothing: a pending change waits for a complete poll", (t) => {
   const dir = journalDir(t);
   writeMarker(dir);
@@ -735,7 +898,7 @@ test("a poll that fails part-way settles nothing: a pending change waits for a c
   });
   const { shadow, clock } = build(dir, { fs });
   t.after(() => shadow.close());
-  shadow.observe([mailboxName(1)]);
+  shadow.observe(walk(mailboxName(1)));
   clock.advance(GRACE * 3); // every timer poll in here fails part-way
   shadow.poll();
   assert.equal(shadow.stats().pending, 1, "an incomplete poll may not have read its notice yet");

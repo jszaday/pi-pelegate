@@ -1,8 +1,9 @@
 // The owner-side shadow comparison of the change journal (docs/design-mailbox-journal.md sections
 // 7.2, 12.9 and 13 slices 6 and 6b). It subscribes to the process's journal follower
-// (store/journal-follower.ts), which reads the journal, and compares the mailboxes the notices named
-// with the mailboxes the owner's own walk found changed, counting agreement. Nothing acts on a
-// notice, so discovery is exactly what it was without it.
+// (store/journal-follower.ts), which reads the journal, and compares what the notices named (a
+// mailbox and a notice kind) with what the owner's own walk found changed (a mailbox and a class of
+// change, #289), counting agreement. Nothing acts on a notice, so discovery is exactly what it was
+// without it.
 //
 // Decisions:
 // - Inert when the follower reports the journal inactive (journal.mode "scan", or the marker absent,
@@ -11,7 +12,17 @@
 // - A gap or an epoch change the follower reports is counted. No reconcile action follows:
 //   discovery is untouched in shadow mode. Which series are read from byte 0, how a damaged series
 //   is set aside and when a torn tail counts as completed are the follower's decisions.
-// - A walk change with no notice for the same mailbox within journal.noticeGraceMs is "unannounced"
+// - A walk change is one class of change in one mailbox (ContentChange: state, processed marks, a
+//   record added to or gone from kind directory K, or other), and only a notice whose kind could
+//   have made it explains it (#289): state by state, processed by processed, a record in K by a
+//   record notice for K, a record gone from K by a deleted notice for K. A reset, removed or
+//   unknown notice (an unknown kind means "re-read") explains every class, and an `other` change
+//   (one the walk cannot classify) is explained by any notice but uses none up, so the walk's later,
+//   classified report of the same write still finds its notice; a notice that only explained
+//   `other` changes is suppressed as a trailer at settle time, never counted notice-only.
+//   So the owner's own processed notice no longer hides the record an older-build child added, yet
+//   the owner's own writes stay announced by its own series.
+// - A walk change with no notice explaining it within journal.noticeGraceMs is "unannounced"
 //   (a writer without the hook, e.g. an older build) only when no live series' registry reports
 //   drops and no gap was seen since the window opened; otherwise it is "unattributed", because a
 //   dropped or lost notice explains it (plan revision, item 3). A registry that ever reported drops
@@ -20,10 +31,11 @@
 //   `closedAt` and refreshed at close, so its drops still explain misses settled after it exited
 //   (#271). A writer killed outright records nothing: its last record shows the drops it had
 //   published by then, and the notices it still held count as unannounced.
-// - Notices for mailboxes the walk reported nothing for count as noticeOnly (harmless: a notice is a
+// - A notice no walk change claimed within the grace window, and that trails no change the walk saw
+//   in its mailbox, counts as noticeOnly once per mailbox and notice kind (harmless: a notice is a
 //   hint). Notices of other sessions on a shared data root are counted the same way.
-// - The follower coalesces a poll's notices by mailbox and keeps their count, so every notice is
-//   still compared one by one, exactly as when the shadow read the journal itself.
+// - The follower coalesces a poll's notices by mailbox and keeps each notice's kind, so every
+//   notice is still compared one by one, by the change class it could have made.
 // - Comparing never throws into the caller: every entry point is wrapped, and a repeated failure is
 //   logged once per distinct message.
 import { randomBytes } from "node:crypto";
@@ -31,7 +43,8 @@ import { join } from "node:path";
 import type { Clock } from "../ports/runtime.ts";
 import type { Logger } from "../ports/runtime.ts";
 import type { JournalBatch, JournalFollower } from "../ports/journal-follower.ts";
-import type { JournalShadow, ShadowStats } from "../ports/journal-shadow.ts";
+import type { JournalShadow, ObservedChange, ShadowStats } from "../ports/journal-shadow.ts";
+import type { ContentChange } from "../ports/store.ts";
 import type { Settings } from "../settings/schema.ts";
 import { isHostId } from "../journal/format.ts";
 import { isNotFound, nodeJournalFs, type JournalFs } from "../journal/fs.ts";
@@ -60,6 +73,34 @@ const STATS_DIR = "stats"; // pelegate-protocol: the shadow stats directory dire
 const REGISTRY_DIR = "registry"; // pelegate-protocol: the presence registry directory directly under the journal directory
 const STATS_VERSION = 1; // pelegate-protocol: version of the shadow stats file
 const ID_BYTES = 4; // pelegate-protocol: random bytes of a stats file id
+/** A walk change the walk cannot classify: any notice explains it, and it uses none up. */
+const OTHER: ContentChange = "other";
+/** Notice kinds that explain only some walk changes; any other kind explains every one. */
+const SPECIFIC_NOTICES: ReadonlySet<string> = new Set([
+  "created",
+  "state",
+  "record",
+  "processed",
+  "deleted",
+]);
+
+/**
+ * Whether a notice (its kind, with `:<recordKind>` when it carries one) could have been written for
+ * a walk change. A notice of a kind outside SPECIFIC_NOTICES (reset, removed, unknown, a later
+ * minor's kind) explains every change; an `other` change, or one this build does not know, is
+ * explained by every notice.
+ */
+export function explains(notice: string, change: string): boolean {
+  const colon = notice.indexOf(":");
+  const kind = colon < 0 ? notice : notice.slice(0, colon);
+  if (!SPECIFIC_NOTICES.has(kind)) return true;
+  if (change === "state" || change === "processed") return kind === change;
+  const at = change.indexOf(":");
+  const changeKind = at < 0 ? change : change.slice(0, at);
+  if (changeKind !== "record" && changeKind !== "deleted") return true;
+  // A record or deleted notice without a recordKind names no directory: it explains any.
+  return kind === changeKind && (colon < 0 || notice.slice(colon + 1) === change.slice(at + 1));
+}
 
 export function createJournalShadow(options: JournalShadowOptions): JournalShadow {
   return new Shadow(options);
@@ -74,10 +115,10 @@ class Shadow implements JournalShadow {
   /** The follower was built here, so the shadow closes it. */
   readonly #ownsFollower: boolean;
   #unsubscribe: () => void = () => undefined;
-  /** Walk changes waiting for a notice, by mailbox: when first observed. */
-  readonly #pending = new Map<string, number>();
-  /** Notices no walk change claimed yet, by mailbox: first arrival and count. */
-  readonly #unclaimed = new Map<string, { at: number; count: number }>();
+  /** Walk changes waiting for a notice, by mailbox and change: when first observed. */
+  readonly #pending = new Map<string, Map<string, number>>();
+  /** Notices no walk change claimed yet, by mailbox and notice kind: the first one's arrival. */
+  readonly #unclaimed = new Map<string, Map<string, number>>();
   /** When the walk last reported each mailbox, so a trailing notice of a coalesced change is not "notice only". */
   readonly #observed = new Map<string, number>();
   readonly #counts = {
@@ -124,19 +165,38 @@ class Shadow implements JournalShadow {
     });
   }
 
-  observe(changedMailboxes: readonly string[]): void {
+  observe(changed: readonly ObservedChange[]): void {
     if (this.#closed) return;
     this.#guard("observe", () => {
       const now = this.#o.clock.now();
       const grace = this.#o.settings().journal.noticeGraceMs;
-      for (const mailbox of changedMailboxes) {
+      for (const { mailbox, changes } of changed) {
+        if (changes.length === 0) continue;
         this.#observed.set(mailbox, now);
         const waiting = this.#unclaimed.get(mailbox);
-        if (waiting && now - waiting.at <= grace) {
-          this.#unclaimed.delete(mailbox);
-          this.#counts.matched += 1;
-        } else if (!this.#pending.has(mailbox)) {
-          this.#pending.set(mailbox, now);
+        // Every notice that explains one of these changes is claimed, as one walk change may
+        // stand for several writes the walk coalesced. An `other` change claims none: it is
+        // explained by any notice, and the walk may report the same write again, classified.
+        const claimed = new Set<string>();
+        for (const change of changes) {
+          let explained = false;
+          if (waiting)
+            for (const [notice, at] of waiting)
+              if (now - at <= grace && explains(notice, change)) {
+                if (change !== OTHER) claimed.add(notice);
+                explained = true;
+              }
+          if (explained) {
+            this.#counts.matched += 1;
+            continue;
+          }
+          let open = this.#pending.get(mailbox);
+          if (!open) this.#pending.set(mailbox, (open = new Map()));
+          if (!open.has(change)) open.set(change, now);
+        }
+        if (waiting) {
+          for (const notice of claimed) waiting.delete(notice);
+          if (waiting.size === 0) this.#unclaimed.delete(mailbox);
         }
       }
     });
@@ -151,7 +211,7 @@ class Shadow implements JournalShadow {
   stats(): ShadowStats {
     return {
       ...this.#counts,
-      pending: this.#pending.size,
+      pending: [...this.#pending.values()].reduce((sum, open) => sum + open.size, 0),
       gapHistogram: { boundsUs: GAP_BUCKET_BOUNDS_US, counts: [...this.#histogram] },
     };
   }
@@ -193,7 +253,7 @@ class Shadow implements JournalShadow {
         }
         for (const changed of batch.changed) {
           for (const gapUs of changed.gapsUs) this.#bucket(gapUs);
-          for (let n = 0; n < changed.notices; n++) this.#notice(changed.mailbox, now);
+          for (const kind of changed.kinds) this.#notice(changed.mailbox, kind, now);
         }
       }
       if (batch.complete) this.#settle();
@@ -206,14 +266,26 @@ class Shadow implements JournalShadow {
     this.#unclaimed.clear();
   }
 
-  #notice(mailbox: string, now: number): void {
-    if (this.#pending.delete(mailbox)) {
-      this.#counts.matched += 1;
-      return;
+  /**
+   * One notice: it settles every waiting change of its mailbox it explains, and waits itself unless
+   * one of them was a specific change. Settling only `other` changes does not use it up (see observe).
+   */
+  #notice(mailbox: string, kind: string, now: number): void {
+    const open = this.#pending.get(mailbox);
+    let claimed = false;
+    if (open) {
+      for (const change of open.keys())
+        if (explains(kind, change)) {
+          open.delete(change);
+          this.#counts.matched += 1;
+          if (change !== OTHER) claimed = true;
+        }
+      if (open.size === 0) this.#pending.delete(mailbox);
     }
-    const waiting = this.#unclaimed.get(mailbox);
-    if (waiting) waiting.count += 1;
-    else this.#unclaimed.set(mailbox, { at: now, count: 1 });
+    if (claimed) return;
+    let waiting = this.#unclaimed.get(mailbox);
+    if (!waiting) this.#unclaimed.set(mailbox, (waiting = new Map()));
+    if (!waiting.has(kind)) waiting.set(kind, now);
   }
 
   #bucket(gapUs: number): void {
@@ -245,37 +317,61 @@ class Shadow implements JournalShadow {
     const { noticeGraceMs: grace } = this.#o.settings().journal;
     const now = this.#o.clock.now();
     let dropsKnown: boolean | undefined;
-    for (const [mailbox, at] of this.#pending) {
-      if (now - at < grace) continue;
-      this.#pending.delete(mailbox);
-      // TODO(#303): a failing writer's registry record stops refreshing at the failure, so a drop made more than journal.registryStaleMs, less one backstop poll and two graces, after the failure is counted unannounced (an older build) here; the settings rule of #285 covers drops only up to the moment the record stops refreshing.
-      dropsKnown ??= this.#dropsReported(now);
-      const gapSeen = this.#lastGapAt !== undefined && this.#lastGapAt >= at - grace;
-      if (dropsKnown || gapSeen) this.#counts.unattributed += 1;
-      else {
-        this.#counts.unannounced += 1;
-        this.#noteUnannounced(mailbox);
+    for (const [mailbox, open] of this.#pending) {
+      for (const [change, at] of open) {
+        if (now - at < grace) continue;
+        open.delete(change);
+        this.#settleMiss(
+          mailbox,
+          change,
+          at,
+          now,
+          grace,
+          () => (dropsKnown ??= this.#dropsReported(now)),
+        );
       }
+      if (open.size === 0) this.#pending.delete(mailbox);
     }
     for (const [mailbox, waiting] of this.#unclaimed) {
-      if (now - waiting.at < grace) continue;
-      this.#unclaimed.delete(mailbox);
-      const seen = this.#observed.get(mailbox);
-      // A trailing notice of a change the walk coalesced with an earlier one is not a miss.
-      if (seen !== undefined && Math.abs(seen - waiting.at) <= grace) continue;
-      this.#counts.noticeOnly += 1;
+      for (const [notice, at] of waiting) {
+        if (now - at < grace) continue;
+        waiting.delete(notice);
+        const seen = this.#observed.get(mailbox);
+        // A trailing notice of a change the walk coalesced with an earlier one is not a miss.
+        if (seen !== undefined && Math.abs(seen - at) <= grace) continue;
+        this.#counts.noticeOnly += 1;
+      }
+      if (waiting.size === 0) this.#unclaimed.delete(mailbox);
     }
     for (const [mailbox, at] of this.#observed)
       if (now - at > grace + grace) this.#observed.delete(mailbox);
   }
 
-  #noteUnannounced(mailbox: string): void {
+  /** A walk change whose grace window ended with no notice explaining it. */
+  #settleMiss(
+    mailbox: string,
+    change: string,
+    at: number,
+    now: number,
+    grace: number,
+    dropsReported: () => boolean,
+  ): void {
+    // TODO(#303): a failing writer's registry record stops refreshing at the failure, so a drop made more than journal.registryStaleMs, less one backstop poll and two graces, after the failure is counted unannounced (an older build) here; the settings rule of #285 covers drops only up to the moment the record stops refreshing.
+    const gapSeen = this.#lastGapAt !== undefined && this.#lastGapAt >= at - grace;
+    if (dropsReported() || gapSeen) this.#counts.unattributed += 1;
+    else {
+      this.#counts.unannounced += 1;
+      this.#noteUnannounced(mailbox, change);
+    }
+  }
+
+  #noteUnannounced(mailbox: string, change: string): void {
     if (this.#warnedUnannounced) return;
     this.#warnedUnannounced = true;
     this.#guard("log", () =>
       this.#o.logger?.debug(
         "journal shadow: the walk found a change no notice announced, so a writer on this data root does not announce its writes (an older pelegate build?); notices stay advisory and discovery is unchanged",
-        { mailbox },
+        { mailbox, change },
       ),
     );
   }

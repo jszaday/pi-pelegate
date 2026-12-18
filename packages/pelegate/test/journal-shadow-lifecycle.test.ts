@@ -29,6 +29,7 @@ test("a writer that closes before exiting: its queued notices are flushed and ma
     w.child.exitCode === null ? w.child.once("exit", () => resolve()) : resolve(),
   );
   o.compare(true);
+  // Each label is a mailbox the walk first sees after the baseline: one `other` unit each.
   assertAgreement(o.settle(), labels.length);
   assert.equal(o.observed(), labels.length);
   const before = reply["before"] as { written: number };
@@ -64,7 +65,12 @@ test(
       1,
       "its queue died with it",
     );
-    assert.equal(o.compare(true).length, burst.length, "the walk found the burst");
+    // Each burst label is a mailbox first seen by the walk: one `other` unit each.
+    assert.deepEqual(
+      o.compare(true).map((c) => c.changes),
+      burst.map(() => ["other"]),
+      "the walk found the burst",
+    );
     const stats = o.settle();
     const [record] = readRegistry(o.dataRoot);
     assert.ok(record, "the killed writer's presence record stays");
@@ -118,6 +124,7 @@ test("rotation by a small segment size during a burst: no gap, no lost notice", 
   assert.equal(last.rotations, series!.segments.length - 1);
   assert.ok(polls > 1, "the reader polled during the burst");
   o.compare(true);
+  // Each of the `total` state writes made a mailbox the walk first sees: one `other` unit each.
   assertAgreement(o.settle(), total);
   assert.equal(o.observed(), total);
   await w.killed();

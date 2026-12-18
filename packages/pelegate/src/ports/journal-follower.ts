@@ -9,6 +9,12 @@ export interface ChangedMailbox {
   readonly mailbox: string;
   /** Notices read for it in this poll, at least 1; a notice is a hint, so the count only feeds diagnostics. */
   readonly notices: number;
+  /**
+   * What each notice named, in read order, one per notice: its kind, followed by `:<recordKind>`
+   * for a `record` or `deleted` notice that carries one, or `unknown` for a notice the reader could
+   * not trust or of a kind it does not know (which means "re-read the mailbox").
+   */
+  readonly kinds: readonly string[];
   /** The rename-to-notice gaps, in microseconds, that its well-formed notices carried, in read order. */
   readonly gapsUs: readonly number[];
 }

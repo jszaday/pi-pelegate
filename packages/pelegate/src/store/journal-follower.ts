@@ -79,7 +79,7 @@ interface SeriesState {
 /** A batch being read: notices coalesced by mailbox, in first-seen order. */
 interface Draft {
   at: number;
-  changed: Map<string, { notices: number; gapsUs: number[] }>;
+  changed: Map<string, { notices: number; kinds: string[]; gapsUs: number[] }>;
   reconcile: ReconcileReason[];
   found: number;
   created: number;
@@ -197,7 +197,12 @@ class Follower implements JournalFollower {
         ? NO_CHANGES
         : Object.freeze(
             [...draft.changed].map(([mailbox, c]) =>
-              Object.freeze({ mailbox, notices: c.notices, gapsUs: Object.freeze(c.gapsUs) }),
+              Object.freeze({
+                mailbox,
+                notices: c.notices,
+                kinds: Object.freeze(c.kinds),
+                gapsUs: Object.freeze(c.gapsUs),
+              }),
             ),
           );
     return Object.freeze({
@@ -474,10 +479,15 @@ class Follower implements JournalFollower {
     }
     let entry = draft.changed.get(mailbox);
     if (!entry) {
-      entry = { notices: 0, gapsUs: [] };
+      entry = { notices: 0, kinds: [], gapsUs: [] };
       draft.changed.set(mailbox, entry);
     }
     entry.notices += 1;
+    entry.kinds.push(
+      notice.kind !== "unknown" && notice.recordKind !== undefined
+        ? `${notice.kind}:${notice.recordKind}`
+        : notice.kind,
+    );
     if (notice.kind !== "unknown") {
       const gap = notice.gapUs;
       if (typeof gap === "number" && Number.isFinite(gap) && gap >= 0) entry.gapsUs.push(gap);
