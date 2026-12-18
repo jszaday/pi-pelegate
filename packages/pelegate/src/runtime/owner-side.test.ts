@@ -61,7 +61,7 @@ test("buildStores hands the change sink to the mailbox store it builds, and buil
     quiet.store.locate("scope-session", "quiet"),
     agentState({ label: "quiet" }),
   );
-  assert.deepEqual(changes, []);
+  assert.equal(changes.length, 0);
   const loud = buildStores({ ...input, notices: { announce: (c) => void changes.push(c) } });
   loud.store.writeState(loud.store.locate("scope-session", "loud"), agentState({ label: "loud" }));
   assert.deepEqual(
