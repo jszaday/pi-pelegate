@@ -80,7 +80,7 @@ export function buildStores(input: {
    * composition root and shared by every store it builds. Absent: the stores announce nothing.
    */
   notices?: MailboxChangeSink;
-  /** The process's journal: its notifier is the stores' sink, and its host id names the owner's shadow stats. */
+  /** The process's journal: its notifier is the stores' sink, its follower feeds the owner's shadow, and its host id names the shadow's stats. */
   journal?: ProcessJournal;
 }): Stores {
   const { dataRoot } = input;
@@ -256,10 +256,12 @@ export class OwnerSide {
       closeFinished: (label, runId, signal) => delegation.closeAfterResult(label, runId, signal),
       ...(input.localIdle ? { localIdle: input.localIdle } : {}),
     });
-    // Shadow mode: the owner's watcher compares its walk with the journal's notices; nothing acts on one.
-    const hostId = common.settings.journal.mode === "scan" ? undefined : stores.journal?.hostId();
+    // Shadow mode: the owner's watcher compares its walk with the journal's notices; nothing acts on
+    // one. The shadow subscribes to the process's one journal follower rather than reading itself.
+    const journal = stores.journal;
+    const hostId = common.settings.journal.mode === "scan" ? undefined : journal?.hostId();
     const shadow =
-      hostId === undefined
+      hostId === undefined || journal === undefined
         ? undefined
         : createJournalShadow({
             journalDir: join(stores.dataRoot, "journal"),
@@ -267,6 +269,7 @@ export class OwnerSide {
             settings: () => common.settings,
             clock: common.clock,
             logger: common.logger,
+            follower: journal.follower,
           });
     // The watcher closes it when it ran; stopServices closes it when the watcher never started.
     this.#shadow = shadow;

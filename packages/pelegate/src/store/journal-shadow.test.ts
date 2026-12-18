@@ -26,7 +26,9 @@ import {
 } from "../../test/support/journal-shadow-fixtures.ts";
 import { CapturingLogger } from "../../test/support/service-harness.ts";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
+import type { JournalBatch } from "../ports/journal-follower.ts";
 import type { JournalShadow } from "../ports/journal-shadow.ts";
+import { createJournalFollower } from "./journal-follower.ts";
 import { GAP_BUCKET_BOUNDS_US, createJournalShadow } from "./journal-shadow.ts";
 
 const GRACE = 5000;
@@ -588,4 +590,81 @@ test("a retired series that writes again is read within one registry refresh", (
   assert.equal(shadow.stats().noticeOnly + shadow.stats().matched, 0, "not yet compared");
   shadow.observe([mailboxName(1)]);
   assert.equal(shadow.stats().matched, 1, "the notice was already read when the walk reported it");
+});
+
+test("an idle pass costs exactly 3 file-system calls at 5 and at 50 retired series", (t) => {
+  // The marker read, the epoch listing and the host listing; a retired series costs nothing.
+  const stale = settingsWith().journal.registryStaleMs;
+  for (const count of [5, 50]) {
+    const dir = journalDir(t);
+    writeMarker(dir);
+    seriesWithNotice(dir, count);
+    callsDuring(dir, (shadow, clock, calls) => {
+      shadow.poll();
+      clock.advance(stale + REFRESH);
+      shadow.poll();
+      calls.reset();
+      shadow.poll();
+      assert.deepEqual(calls.names(), ["readFile", "list", "list"], `${count} series`);
+    });
+  }
+});
+
+test("two notices of one mailbox in one poll are still compared one by one", (t) => {
+  // The follower coalesces a poll by mailbox; the shadow must count as when it read each notice.
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const w = openSeries(dir, "s1");
+  const { shadow, clock } = build(dir);
+  t.after(() => shadow.close());
+  shadow.poll();
+  shadow.observe([mailboxName(1)]);
+  w.append(notice(mailboxName(1)));
+  w.append(notice(mailboxName(1)));
+  shadow.poll(); // the first notice matches the walk change, the second waits unclaimed
+  shadow.observe([mailboxName(1)]); // the walk's next change claims it
+  clock.advance(GRACE * 3);
+  const stats = shadow.stats();
+  assert.equal(stats.matched, 2);
+  assert.equal(stats.unannounced + stats.unattributed + stats.noticeOnly + stats.pending, 0);
+});
+
+test("on the process's follower the shadow compares batches another caller polled, and leaves it open at close", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const w = openSeries(dir, "s1");
+  const clock = new FakeClock(1700000000000);
+  const settings = settingsWith({
+    journal: { noticeGraceMs: GRACE, registryRefreshMs: REFRESH, mode: "shadow" },
+  });
+  const follower = createJournalFollower({ journalDir: dir, settings: () => settings, clock });
+  t.after(() => follower.close());
+  const other: JournalBatch[] = [];
+  follower.subscribe((b) => other.push(b));
+  const shadow = createJournalShadow({
+    journalDir: dir,
+    hostId: "owner-host",
+    settings: () => settings,
+    clock,
+    follower,
+  });
+  shadow.poll(); // the baseline, through the shared follower
+  shadow.observe([mailboxName(1)]);
+  w.append(notice(mailboxName(1)));
+  follower.poll(); // another consumer's poll
+  assert.equal(shadow.stats().matched, 1, "the shadow received the batch it did not ask for");
+  assert.equal(other.length, 2, "and so did the other subscriber, for the shadow's poll too");
+  shadow.close();
+  w.append(notice(mailboxName(2)));
+  follower.poll();
+  assert.deepEqual(
+    other.at(-1)?.changed.map((c) => c.mailbox),
+    [mailboxName(2)],
+    "the shared follower outlives the shadow",
+  );
+  assert.equal(
+    shadow.stats().noticeOnly + shadow.stats().matched,
+    1,
+    "a closed shadow counts nothing",
+  );
 });
