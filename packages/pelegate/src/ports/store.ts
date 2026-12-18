@@ -151,6 +151,12 @@ export interface MailboxChangeSink {
 export interface MailboxStore {
   /** `<agentDir>/pelegate/mailboxes/sha256(scopeId\0label)[:32]`. Pure; creates nothing. */
   locate(scopeId: string, label: string): MailboxId;
+  /**
+   * The mailbox whose directory name (the 32-hex name `locate` produces, as a journal notice names
+   * it) is `name`, or undefined when `name` is not such a name. Pure; creates nothing, and the
+   * mailbox may not exist.
+   */
+  mailboxNamed(name: string): MailboxId | undefined;
   /** Peer inbox `<dataRoot>/peers/<sessionId>`. Pure; creates nothing. */
   peerInbox(sessionId: string): MailboxId;
   /**
