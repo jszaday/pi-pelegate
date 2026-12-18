@@ -1098,7 +1098,8 @@ test("stale recovery interleaved with competing recoverers never yields two leas
   const actors: { count: number }[] = [];
   let plan: number[] = [];
   let leases: ReturnType<typeof acquireProcessLock>[] = [];
-  let opsOfFirstActor = 0;
+  // The most fs operations seen at each nesting depth in the current run.
+  let ops: number[] = [];
   const setup = () => {
     rmSync(path, { recursive: true, force: true });
     mkdirSync(path, 0o700);
@@ -1119,7 +1120,7 @@ test("stale recovery interleaved with competing recoverers never yields two leas
       const depth = actors.length - 1;
       if (depth >= 0 && String(args[0]).startsWith(dirname(path))) {
         const self = actors[depth]!;
-        if (depth === 0) opsOfFirstActor = Math.max(opsOfFirstActor, self.count + 1);
+        ops[depth] = Math.max(ops[depth] ?? 0, self.count + 1);
         if (self.count++ === plan[depth]) actor();
       }
       return originals[name]!(...args);
@@ -1129,21 +1130,25 @@ test("stale recovery interleaved with competing recoverers never yields two leas
     const run = (next: number[]) => {
       plan = next;
       leases = [];
+      ops = [];
       setup();
       actor();
       equal(leases.length <= 1, true, `two leases for plan ${JSON.stringify(next)}`);
       for (const lease of leases.splice(0)) lease.release();
       // Nothing may be stranded: after every lease is released a fresh claim succeeds.
       claimProcessLock(path)();
+      return ops;
     };
-    run([]);
-    const total = opsOfFirstActor;
+    const total = run([])[0] ?? 0;
     equal(total > 5, true, "fs operations of a recovery were not observed");
+    // A step past the last operation an actor makes never starts the next actor, so that run
+    // repeats the shorter plan exactly. Each depth is bounded by the operations the run one
+    // level up observed at that depth, which covers every distinct interleaving once.
     for (let k = 0; k < total; k++) {
-      run([k]);
-      for (let j = 0; j < total; j++) {
-        run([k, j]);
-        for (let l = 0; l < total; l++) run([k, j, l]);
+      const second = run([k])[1] ?? 0;
+      for (let j = 0; j < second; j++) {
+        const third = run([k, j])[2] ?? 0;
+        for (let l = 0; l < third; l++) run([k, j, l]);
       }
     }
   } finally {

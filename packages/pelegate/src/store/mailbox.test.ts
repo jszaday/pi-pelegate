@@ -86,6 +86,15 @@ async function assertMailboxRejects(
 
 // -- addressing ---------------------------------------------------------------------------
 
+// #279: a journal notice names a mailbox by its directory name; the watcher keys mailboxes by the id
+// `locate` and `scan` return. Mutation tried: no name check (a traversal resolves). Fails below.
+test("mailboxNamed returns the id locate gives for a 32-hex name, and nothing for any other name", () => {
+  const id = ws.store.locate("scope-session", "worker");
+  assert.equal(ws.store.mailboxNamed(basename(id)), id);
+  for (const name of ["", "..", "../peers", `${basename(id)}x`, basename(id).toUpperCase()])
+    assert.equal(ws.store.mailboxNamed(name), undefined, JSON.stringify(name));
+});
+
 test("locate is sha256(scopeId NUL label) sliced to the protocol length, and creates nothing", () => {
   const expected = createHash("sha256")
     .update("scope-session\0worker")
