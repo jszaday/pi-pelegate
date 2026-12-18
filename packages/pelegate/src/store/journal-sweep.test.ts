@@ -315,6 +315,28 @@ test("a foreign series ages out only after journal.foreignSeriesRetentionMs, and
   assert.equal(existsSync(join(dir, "registry", OTHER)), false);
 });
 
+test("removing another host's series is logged at info with its name and idle time; this host's own stays at debug", async (t) => {
+  // Kills: logging a foreign removal at debug (or not at all), and logging this host's own at info.
+  const { dir, t0 } = setup(t);
+  deadSeries(dir, "f1", t0, OTHER);
+  deadSeries(dir, "own1", t0);
+  writeSeriesLock(dir, "own1", { pid: deadPid(), runId: RUN });
+  const infos: { text: string; data: unknown }[] = [];
+  const logger = {
+    debug() {},
+    info: (text: string, data?: unknown) => void infos.push({ text, data }),
+    warn() {},
+    error() {},
+  };
+  const report = await run(dir, t0 + FOREIGN + 1000, { logger });
+  assert.equal(report.removedSeries, 2);
+  assert.equal(infos.length, 1, "only the foreign removal is logged at info");
+  const [line] = infos;
+  assert.ok(line?.text.includes(`${OTHER}/f1`), line?.text);
+  assert.ok(line?.text.includes("foreignSeriesRetentionMs"), line?.text);
+  assert.deepEqual(line?.data, { series: `${OTHER}/f1`, own: false, idleMs: FOREIGN + 1000 });
+});
+
 test("a foreign record refreshed within the window keeps its series, however old the segments", async (t) => {
   // Kills: dropping the record from both looks of the foreign judgement. Dropping it from the full
   // judgement alone is not killed: the cheap first look already keeps a young record's series.

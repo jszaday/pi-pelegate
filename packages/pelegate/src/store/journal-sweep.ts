@@ -25,8 +25,8 @@
 //   expected: a series or segment the other one removed first is "already gone", never an issue.
 // - A series of ANOTHER host identifier cannot be proven dead here (its pid means nothing on this
 //   machine, #40), so it only ages out: nothing of it written, and its record not refreshed, within
-//   `journal.foreignSeriesRetentionMs` (a day by default; section 12.5 says why, and that this
-//   reading of red line 5 awaits the owner's sign-off). Its lock is never claimed or touched, so the
+//   `journal.foreignSeriesRetentionMs` (a day by default; section 12.5 says why, and that the owner
+//   accepted this reading of red line 5). Each such removal is logged at info. Its lock is never claimed or touched, so the
 //   lock of a crashed foreign process stays until `pelegate journal forget-host`. The identity
 //   re-check is the same. A host that is in fact alive after that long loses notices, not only
 //   time: its writer finds the series gone at its next registry refresh or segment rotation,
@@ -108,7 +108,11 @@ export const nodeSweepFs: SweepFs = {
   list: (dir) => readdirSync(dir),
   lstat: (path) => {
     const s = lstatSync(path);
-    return { mtimeMs: s.mtimeMs, isFile: s.isFile(), isDirectory: s.isDirectory() };
+    return {
+      mtimeMs: s.mtimeMs,
+      isFile: s.isFile(),
+      isDirectory: s.isDirectory(),
+    };
   },
   readFile: (path) => readFileSync(path),
   unlink: (path) => unlinkSync(path),
@@ -149,7 +153,12 @@ export function nodeSeriesLocks(locksDir: string, localHostId: string): SeriesLo
       );
       return status === undefined
         ? undefined
-        : { hostId: status.hostId, runId: status.runId, pid: status.claim.pid, live: status.live };
+        : {
+            hostId: status.hostId,
+            runId: status.runId,
+            pid: status.claim.pid,
+            live: status.live,
+          };
     },
     claim(hostId, series, runId) {
       try {
@@ -403,7 +412,7 @@ class Sweep {
         !old(after)
       )
         return false;
-      return await this.#remove(host, series, f);
+      return await this.#remove(host, series, f, this.#now - after.newest);
     } catch (error) {
       this.#issue(
         `journal series ${host}/${series} could not be removed (${errorText(error)}); what is left is removed at the next sweep. Check the permissions of the journal directory.`,
@@ -554,7 +563,7 @@ class Sweep {
   }
 
   /** Segment directories first, the record last: a crash part-way leaves what the next sweep finishes. */
-  async #remove(host: string, series: string, f: Found): Promise<boolean> {
+  async #remove(host: string, series: string, f: Found, idleMs: number): Promise<boolean> {
     for (const dir of f.dirs) {
       let names: string[];
       try {
@@ -587,10 +596,19 @@ class Sweep {
     if (f.dirs.length > 0) this.#report.removedSeries += 1;
     else this.#report.removedRecords += 1;
     try {
-      this.#o.logger?.debug("journal sweep: removed a dead series", {
-        series: `${host}/${series}`,
-        own: host === this.#o.hostId,
-      });
+      // Another host's series is removed by age alone (section 12.5), so each one is logged at info
+      // with how long it was idle: an operator can see what was removed and why. This host's own,
+      // proven dead under its lock, stays at debug.
+      if (host === this.#o.hostId)
+        this.#o.logger?.debug("journal sweep: removed a dead series", {
+          series: `${host}/${series}`,
+          own: true,
+        });
+      else
+        this.#o.logger?.info(
+          `journal sweep: removed another host's series ${host}/${series}, idle ${idleMs} ms (journal.foreignSeriesRetentionMs ${this.#settings.journal.foreignSeriesRetentionMs} ms)`,
+          { series: `${host}/${series}`, own: false, idleMs },
+        );
     } catch {}
     await this.#turn();
     return true;
