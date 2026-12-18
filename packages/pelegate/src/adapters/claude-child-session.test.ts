@@ -7,7 +7,7 @@ import { FakeClock } from "../../test/support/fake-clock.ts";
 import { CapturingLogger } from "../../test/support/service-harness.ts";
 import type { SettledInfo } from "../ports/runtime.ts";
 import { ClaudeChildSession } from "./claude-child-session.ts";
-import { openClaudeQueues } from "./claude-queue.ts";
+import { FileQueue, openClaudeQueues, parseSettled } from "./claude-queue.ts";
 
 function make(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "pelegate-session-"));
@@ -187,4 +187,33 @@ test("a real settle after abort lets prompts queue again", (t) => {
   clock.advance(250);
   session.sendUserMessage("again", "prompt");
   assert.equal(queues.injections.list().length, 1);
+});
+
+test("a later turn's settle, written by a fresh Stop hook process, is delivered too", (t) => {
+  const { session, queues, clock } = make(t);
+  session.open();
+  const texts: (string | undefined)[] = [];
+  session.onSettled((info) => texts.push(info.finalText));
+  // Each `hook stop` is its own process, so each turn writes through a fresh queue.
+  const fresh = () =>
+    new FileQueue({
+      directory: queues.settled.directory,
+      anchor: join(queues.settled.directory, ".."),
+      parse: parseSettled,
+    });
+  fresh().append({
+    sessionId: "sid",
+    stopHookActive: false,
+    at: 1,
+    finalText: "turn 1",
+  });
+  clock.advance(250);
+  fresh().append({
+    sessionId: "sid",
+    stopHookActive: false,
+    at: 2,
+    finalText: "turn 2",
+  });
+  clock.advance(250);
+  assert.deepEqual(texts, ["turn 1", "turn 2"]);
 });
