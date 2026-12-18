@@ -18,6 +18,10 @@
 //   drops and no gap was seen since the window opened; otherwise it is "unattributed", because a
 //   dropped or lost notice explains it (plan revision, item 3). A registry that ever reported drops
 //   keeps every later miss unattributed while that series is live: the safe side of an accusation.
+//   A writer that closes within journal.registryStaleMs of a drop keeps its record, marked
+//   `closedAt` and refreshed at close, so its drops still explain misses settled after it exited
+//   (#271). A writer killed outright records nothing: its last record shows the drops it had
+//   published by then, and the notices it still held count as unannounced.
 // - A torn tail is "completed" only when bytes beyond the cursor existed before the pass began (so
 //   the reader could not consume them) and a later pass moved past them without a torn-tail gap.
 //   Bytes a writer appended during a pass are not torn.
@@ -42,6 +46,7 @@ import { isNotFound, nodeJournalFs, type JournalFs } from "../journal/fs.ts";
 import { markerPath, epochPath } from "../journal/migration.ts";
 import { parseNotice } from "../journal/notice.ts";
 import { SeriesReader, type Gap } from "../journal/reader.ts";
+import { pruneStatsFiles } from "./journal-stats.ts";
 
 export interface JournalShadowOptions {
   /** The journal directory, `<dataRoot>/journal`. */
@@ -117,6 +122,7 @@ class Shadow implements JournalShadow {
   #reported = new Set<string>();
   #warnedUnannounced = false;
   #liveCache: { at: number; keys: Set<string> | undefined } | undefined;
+  #statsPruned = false;
 
   constructor(o: JournalShadowOptions) {
     this.#o = o;
@@ -478,7 +484,6 @@ class Shadow implements JournalShadow {
     for (const [mailbox, at] of this.#pending) {
       if (now - at < grace) continue;
       this.#pending.delete(mailbox);
-      // TODO(#271): a child that drops notices and exits within journal.noticeGraceMs removes its failing registry record on close, so its misses are counted unannounced (an older build) here.
       // TODO(#303): a failing writer's registry record stops refreshing at the failure, so a drop made more than journal.registryStaleMs, less one backstop poll and two graces, after the failure is counted unannounced (an older build) here; the settings rule of #285 covers drops only up to the moment the record stops refreshing.
       dropsKnown ??= this.#dropsReported(now);
       const gapSeen = this.#lastGapAt !== undefined && this.#lastGapAt >= at - grace;
@@ -511,7 +516,10 @@ class Shadow implements JournalShadow {
     );
   }
 
-  /** Whether a live series' registry record reports dropped notices or a failing writer. */
+  /**
+   * Whether a fresh registry record reports dropped notices or a failing writer. A closed writer's
+   * record (`closedAt`) counts too: it is kept, and refreshed at close, only to carry recent drops.
+   */
   #dropsReported(now: number): boolean {
     const { registryStaleMs } = this.#o.settings().journal;
     const root = join(this.#o.journalDir, REGISTRY_DIR);
@@ -549,7 +557,6 @@ class Shadow implements JournalShadow {
 
   // -- stats file ---------------------------------------------------------------------------
 
-  // TODO(#270): stats files are never pruned; they stay until dead-series removal (#256) or manual removal.
   #writeStats(): void {
     if (!this.#everActive) return;
     this.#guard("stats", () => {
@@ -566,6 +573,25 @@ class Shadow implements JournalShadow {
         stats: this.stats(),
       };
       this.#fs.writeFileAtomic(join(dir, `${this.#id}.json`), Buffer.from(JSON.stringify(body)));
+    });
+    this.#pruneStats();
+  }
+
+  /** Once per shadow, after its first stats write attempt (even a failed one): this host's stale stats files (#270). */
+  #pruneStats(): void {
+    if (this.#statsPruned) return;
+    this.#statsPruned = true;
+    this.#guard("stats prune", () => {
+      const { hostId, journalDir } = this.#o;
+      if (!isHostId(hostId)) return;
+      pruneStatsFiles({
+        hostDir: join(journalDir, STATS_DIR, hostId),
+        hostId,
+        ownId: this.#id,
+        version: STATS_VERSION,
+        now: this.#o.clock.now(),
+        retentionMs: this.#o.settings().journal.statsRetentionMs,
+      });
     });
   }
 

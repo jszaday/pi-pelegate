@@ -127,6 +127,24 @@ test("a ready marker at this major is left untouched", () => {
   assert.equal(f.lock.releases, 1);
 });
 
+test("a ready marker is ready while another process holds the lock, on this host or another (#274)", () => {
+  const cases: MigrationClaim[] = [
+    { kind: "busy" },
+    { kind: "held-other-host", hostId: OTHER, runId: randomUUID() },
+    { kind: "unverifiable", cause: "owner record unreadable" },
+  ];
+  for (const claim of cases) {
+    const f = fixture();
+    const text = putMarker(f);
+    f.lock.override = claim;
+    assert.deepEqual(migrate(f.base()), { status: "ready", epoch: EPOCH_A, migrated: false });
+    assert.equal(read(f), text);
+    // A marker that is not ready still needs the lock, and says why it could not have it.
+    putMarker(f, { state: "migrating" });
+    assertFailure(migrate(f.base()), claim.kind);
+  }
+});
+
 test("an unusable host identifier is refused before the lock is touched", () => {
   const f = fixture();
   for (const hostId of ["", "..", "a/b", "x".repeat(65), "x".repeat(256)]) {
