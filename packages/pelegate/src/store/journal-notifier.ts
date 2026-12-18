@@ -48,7 +48,10 @@ export type NotifierState = "idle" | "open" | "failing" | "off";
 export interface NotifierStats {
   /** Notices appended. */
   written: number;
-  /** Changes not announced because the journal was failing. */
+  /**
+   * Changes not announced: dropped while the journal was failing, when the queue was full, or
+   * still queued at a close that could not write them. Cumulative for the process; never decreases.
+   */
   dropped: number;
   /** Failure events: an open, an append or a rotation that could not complete. */
   failures: number;

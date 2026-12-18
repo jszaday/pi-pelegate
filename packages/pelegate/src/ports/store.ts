@@ -266,7 +266,12 @@ export interface MailboxStore {
    */
   contentSignature(mailbox: MailboxId): string;
 
-  /** Every mailbox with a readable state, optionally only those of `scopeId`, plus problems found. */
+  /**
+   * Every mailbox with a readable state, optionally only those of `scopeId`, plus problems found.
+   * Lists the mailbox root afresh on every call, never from the watch poll's cached listing
+   * (`mailbox.rootRelistMaxMs`), and refreshes that cache: this is the journal's reconcile scan
+   * (docs/design-mailbox-journal.md section 5.6, services/journal-reconcile.ts).
+   */
   scan(
     scopeId?: string,
     options?: StateReadOptions,

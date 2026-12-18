@@ -58,7 +58,12 @@ export interface JournalBatch {
   /** Mailboxes notices named, each once, with what its notices said. */
   readonly changed: readonly ChangedMailbox[];
   readonly reconcile: readonly ReconcileReason[];
-  /** Series bookkeeping of this poll, for diagnostics. */
+  /**
+   * Series bookkeeping of this poll. `found - created` is the number of series this poll resumed
+   * at their recorded end (the baseline of section 7.1: what they held before it is never
+   * delivered); the reconcile scheduler (services/journal-reconcile.ts) depends on that to run a
+   * scan after the baseline. The rest is for diagnostics.
+   */
   readonly series: {
     /** Series followed for the first time, those found at the baseline included. */
     readonly found: number;
