@@ -345,6 +345,8 @@ export interface HcEndpointInput {
   socketPathSetting: string;
   /** The process uid, for the `/run/user/<uid>/herdr-core` fallback. */
   uid: number;
+  /** `process.platform`, for the platform's Unix socket path limit. */
+  platform: NodeJS.Platform;
 }
 
 /** Where a resolved socket came from, for messages and `/pelegate`. */

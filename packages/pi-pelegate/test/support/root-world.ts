@@ -208,6 +208,7 @@ export class RootWorld {
       claudeMainPath: "/opt/pelegate/src/cli/main.ts",
       bundledAgentsDir: BUNDLED_AGENTS_DIR,
       uid: process.getuid?.() ?? 0,
+      platform: process.platform,
       agentDir: () => this.agentDir,
       endpointFs: nodeEndpointFs,
       hcClient: () => {

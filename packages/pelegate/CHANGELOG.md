@@ -23,6 +23,7 @@ All notable changes to this project are documented in this file. The format foll
 ### Fixed
 
 - The mailbox fallback poll backs off again after a transient watch error: a directory whose watch failed is watched again at the next poll tick, and the poll returns to its base interval only while a watch is failing, not for the rest of the session. (#183)
+- The hc socket path check uses the platform's Unix socket limit: 104 bytes on macOS and the BSDs, 108 on Linux and elsewhere as before. A path that fit Linux but not macOS (a `.holder.<8hex>.sock` sibling of 104 to 107 bytes) is now refused up front with the cause and action instead of failing later in hc or the kernel. `HcEndpointInput` gains a required `platform` field, which **breaks callers of `resolveHcEndpoint`**. (#249)
 
 ## [0.4.0] - 2026-12-16
 

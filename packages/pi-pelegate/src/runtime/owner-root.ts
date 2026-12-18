@@ -140,6 +140,8 @@ export interface RootDeps {
   bundledAgentsDir: string;
   /** Process uid, for the endpoint resolver's `/run/user/<uid>` fallback. */
   uid: number;
+  /** `process.platform`, for the endpoint resolver's socket path limit. */
+  platform: NodeJS.Platform;
   /** pi's agent directory. */
   agentDir(): string;
   endpointFs: HcEndpointFs;
@@ -243,7 +245,12 @@ export interface Endpoint {
 export function connectEndpoint(deps: RootDeps, settings: Settings, logger: Logger): Endpoint {
   try {
     const endpoint = resolveHcEndpoint(
-      { env: deps.env, socketPathSetting: settings.hc.socketPath, uid: deps.uid },
+      {
+        env: deps.env,
+        socketPathSetting: settings.hc.socketPath,
+        uid: deps.uid,
+        platform: deps.platform,
+      },
       deps.endpointFs,
     );
     return { endpoint, hc: deps.hcClient({ endpoint, settings, logger }) };

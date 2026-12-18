@@ -208,7 +208,12 @@ async function run(
       logger.warn(`settings ${issue.key} (${issue.layer}): ${issue.message}`);
 
   const endpoint = resolveHcEndpoint(
-    { env, socketPathSetting: settings.hc.socketPath, uid: process.getuid?.() ?? 0 },
+    {
+      env,
+      socketPathSetting: settings.hc.socketPath,
+      uid: process.getuid?.() ?? 0,
+      platform: process.platform,
+    },
     nodeEndpointFs,
   );
   const hc = createHcClient({ endpoint, env, clock, settings: settings.hc, logger });

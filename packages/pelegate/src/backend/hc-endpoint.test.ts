@@ -26,7 +26,13 @@ function fakeFs(
 }
 
 function input(env: Record<string, string>, over: Partial<HcEndpointInput> = {}): HcEndpointInput {
-  return { env: { HOME: "/home/u", ...env }, socketPathSetting: "", uid: 1000, ...over };
+  return {
+    env: { HOME: "/home/u", ...env },
+    socketPathSetting: "",
+    uid: 1000,
+    platform: "linux",
+    ...over,
+  };
 }
 
 test("order: setting beats HC_TERMINAL_SOCKET beats HC_SOCKET beats config beats default", () => {
@@ -124,6 +130,33 @@ test("S5: length is checked for the socket and its .holder.<8hex>.sock sibling",
     () => resolveHcEndpoint(input({}, { socketPathSetting: withLen(200) }), fakeFs()),
     (e: unknown) => isHcError(e) && e.kind === "path_too_long",
   );
+});
+
+test("S5: the limit is 104 bytes on macOS and the BSDs, 108 on Linux and elsewhere (#249)", () => {
+  // A path of exactly n bytes; HC_SOCKET values are checked as given.
+  const withLen = (n: number) => `/${"d".repeat(n - "/x.sock".length - 1)}/x.sock`;
+  const holder = (n: number) => n + ".holder".length + 1 + 8; // stem.holder.<8hex>.sock
+  const resolve = (path: string, platform: NodeJS.Platform) =>
+    resolveHcEndpoint(input({ HC_SOCKET: path }, { platform }), fakeFs()).socketPath;
+  const tooLong = (e: unknown) =>
+    isHcError(e) && e.kind === "path_too_long" && /at most 103\b/.test(e.message);
+  // Linux boundary: the longest path (the holder sibling) may be 107 bytes, not 108.
+  equal(holder(91), 107);
+  equal(resolve(withLen(91), "linux"), withLen(91));
+  throws(() => resolve(withLen(92), "linux"), /at most 107\b/);
+  // macOS: a holder sibling of 104 to 107 bytes fits Linux but not darwin's 104-byte sun_path.
+  for (const n of [88, 89, 90, 91]) {
+    equal(resolve(withLen(n), "linux"), withLen(n));
+    throws(() => resolve(withLen(n), "darwin"), tooLong, `holder of ${holder(n)} bytes on darwin`);
+  }
+  equal(holder(87), 103);
+  for (const platform of ["darwin", "freebsd", "openbsd", "netbsd"] as const)
+    equal(resolve(withLen(87), platform), withLen(87));
+  // Every other platform keeps the 108-byte limit it had before.
+  for (const platform of ["win32", "sunos", "aix", "android"] as const) {
+    equal(resolve(withLen(91), platform), withLen(91));
+    throws(() => resolve(withLen(92), platform), /at most 107\b/);
+  }
 });
 
 test("HC_TERMINAL_ID is trusted only when HC_TERMINAL_SOCKET equals the resolved socket", () => {
