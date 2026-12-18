@@ -1049,7 +1049,20 @@ test("receipt: a notice pi keeps rejecting after accepting it alerts once when t
   const agent = await addAgent(w, "worker");
   const stored = await writeResult(w, agent);
   w.notifier.holdReceipts = true;
-  await started(t, w);
+  // The store's real fs.watch is switched off: macOS can report the setup writes after the watcher
+  // started, and that change-driven pass would be one more attempt on top of the timed retries
+  // counted here (#261). The timed retry is the only trigger left, so the count is deterministic.
+  const quietStore = new Proxy(w.store, {
+    get(target, prop) {
+      if (prop === "watch" || prop === "watchAll") return () => () => {};
+      const value: unknown = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const watcher = new OwnerWatcher({ ...w.deps, store: quietStore, notifier: w.notifier });
+  await watcher.start();
+  await settle();
+  t.after(() => watcher.stop());
   for (let i = 0; i < 5; i++) {
     w.notifier.failHeld(new Error("pi rejected it late"));
     await settle();
