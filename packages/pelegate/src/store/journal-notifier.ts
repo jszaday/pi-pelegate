@@ -2,15 +2,18 @@
 // sections 5.1, 5.2, 5.5 and 8; #254). One notifier per process receives every store write after
 // the durable step and appends one notice to this process's series. It never throws and never
 // blocks a write on a broken journal: any failure moves it to `failing`, raises one issue, and no
-// journal file-system call is made until `journal.retryMs` has passed but one write of the failed
-// series' registry record per `journal.registryRefreshMs` (#303); then it opens a NEW series and
-// abandons the old one (fd closed, lock released, registry record removed).
+// series is opened and no notice is written for `journal.retryMs` (the failed series' registry
+// record is still refreshed every `journal.registryRefreshMs`, failed retries included, so its drops
+// keep explaining misses, #303); then it opens a NEW series and abandons the old one (fd closed,
+// lock released, registry record removed).
 //
 // The series opens lazily on the first announced write, so a process that never writes creates
 // nothing. Opening runs the migration with one non-waiting lock attempt, claims the series lock
 // (held for the life of the process, so the slice 8 sweep can rely on it) and writes the presence
 // record `<journal>/registry/<host>/<series>.json`, refreshed on a timer. `journal.mode` = `scan`
-// makes every call a no-op that never touches the disk.
+// makes every announce a no-op that never touches the disk. A switch to `scan` while the process runs
+// leaves an open series open and does not stop either refresh (the open series' and a failed one's):
+// both continue until close, with state `off` on the record, so a switch back resumes the series.
 //
 // Dropped notices are evidence for the owner's shadow (#271): a miss a drop explains must not be
 // blamed on an older build. The registry record carries the drop count; the first drop of a healthy

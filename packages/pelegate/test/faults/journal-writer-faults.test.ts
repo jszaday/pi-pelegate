@@ -1,7 +1,7 @@
 // Fault tests for the writer side of the change journal (design section 8, #254): each failure
-// leaves the store write intact, raises exactly one issue, makes no journal file-system call until
-// journal.retryMs has passed but one refresh of the failed series' registry record per
-// journal.registryRefreshMs (#303), and recovery resumes notices on a NEW series.
+// leaves the store write intact, raises exactly one issue, opens no series and writes no notice for
+// journal.retryMs (the failed series' registry record is still refreshed every
+// journal.registryRefreshMs, #303), and recovery resumes notices on a NEW series.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
@@ -68,11 +68,7 @@ function build(extra: Record<string, unknown> = {}) {
     fs,
     migrationLock: (hostId) =>
       lockOverride ??
-      createMigrationLock({
-        locksDir: join(dir, "locks"),
-        hostId,
-        ticketWaitMs: 1000,
-      }),
+      createMigrationLock({ locksDir: join(dir, "locks"), hostId, ticketWaitMs: 1000 }),
   });
   store = new FileMailboxStore({
     mailboxRoot: join(dir, "mailboxes"),
@@ -246,10 +242,7 @@ test("ENOSPC on append: one issue, quiet window, then a NEW series; the old one 
     "the abandoned series keeps a presence record marked failing until recovery",
   );
   const oldLock = journalSeriesLockPath(join(dir, "locks"), HOST, first!.series);
-  claimProcessLock(oldLock, {
-    name: "probe",
-    owner: { runId: randomUUID(), hostId: HOST },
-  })();
+  claimProcessLock(oldLock, { name: "probe", owner: { runId: randomUUID(), hostId: HOST } })();
 
   fs.reset();
   write();
@@ -306,12 +299,7 @@ test("rotation failing: one issue, notices keep appending to the current segment
   fs.fail("link", errno("ENOSPC"), (args) => String(args[1]).endsWith("000000000002.seg"));
   const total = 900;
   for (let i = 0; i < total; i++)
-    notifier.announce({
-      kind: "record",
-      mailbox: box(),
-      recordKind: "to-child",
-      seq: i + 1,
-    });
+    notifier.announce({ kind: "record", mailbox: box(), recordKind: "to-child", seq: i + 1 });
   assert.equal(notifier.stats().state, "open", "a rotation failure never fails the series");
   assert.equal(warnings.length, 1, "one issue for the whole episode");
   assert.match(warnings[0]!, /could not start segment/);
@@ -336,20 +324,11 @@ test("rotation failing: no segment build is attempted again until journal.retryM
   fs.fail("link", errno("ENOSPC"), (args) => String(args[1]).endsWith("000000000002.seg"));
   const announce = (n: number, from: number) => {
     for (let i = 0; i < n; i++)
-      notifier.announce({
-        kind: "record",
-        mailbox: box(),
-        recordKind: "to-child",
-        seq: from + i,
-      });
+      notifier.announce({ kind: "record", mailbox: box(), recordKind: "to-child", seq: from + i });
   };
   const count = (name: string) => fs.calls.filter((c) => c === name).length;
   announce(900, 1); // fills the segment; the first failed rotation starts the window
-  const before = {
-    createFile: count("createFile"),
-    link: count("link"),
-    unlink: count("unlink"),
-  };
+  const before = { createFile: count("createFile"), link: count("link"), unlink: count("unlink") };
   fs.reset();
   announce(300, 1000);
   assert.equal(count("createFile"), 0, "no temporary segment is built inside the window");
@@ -370,12 +349,7 @@ test("migration lock held by another host: the write succeeds, one issue names t
   lockOverride = {
     tryClaim(runId): MigrationClaim {
       claims++;
-      if (held)
-        return {
-          kind: "held-other-host",
-          hostId: "host-z",
-          runId: randomUUID(),
-        };
+      if (held) return { kind: "held-other-host", hostId: "host-z", runId: randomUUID() };
       return createMigrationLock({
         locksDir: join(dir, "locks"),
         hostId: HOST,
