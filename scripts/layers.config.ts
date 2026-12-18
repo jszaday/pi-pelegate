@@ -133,7 +133,7 @@ export const LAYER_RULES: Record<string, LayerRule> = {
     otherPackages: false,
   },
   store: {
-    imports: ["ports", "settings", "kinds"],
+    imports: ["ports", "settings", "kinds", "journal"],
     node: true,
     pi: "none",
     typebox: "any",
@@ -142,8 +142,9 @@ export const LAYER_RULES: Record<string, LayerRule> = {
   },
   // The change-journal format, writer and tail reader (docs/design-mailbox-journal.md). Its own
   // layer, not `store/`: it is pure frame logic plus a small file-system port, it needs nothing
-  // from ports or kinds, and keeping store imports out lets slice 6 put the notice hook in `store/`
-  // (which will then import this layer) without a cycle. Nothing imports it yet.
+  // from ports or kinds, and keeping store imports out keeps the dependency one way: `store/` imports
+  // this layer (the journal lock's owner checks, the migration's lock adapter, and from slice 6 the
+  // notice hook), never the reverse. Nothing outside `store/` imports it yet.
   journal: {
     imports: [],
     node: true,

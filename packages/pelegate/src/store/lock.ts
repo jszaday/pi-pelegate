@@ -3,10 +3,13 @@ import * as fs from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { basename, dirname, join } from "node:path";
+import { isIdentifier } from "../journal/format.ts";
 import { isIncidentalMetadata, PRIVATE_DIR_MODE, PRIVATE_FILE_MODE } from "./fs-atomic.ts";
 
 const CLAIM_FIELD_COUNT = 2; // pelegate-protocol: owner record fields {pid, id} on disk
 const CLAIM_WITH_BIRTH_FIELD_COUNT = 3; // pelegate-protocol: owner record fields {pid, id, linuxBirth} on disk
+const JOURNAL_CLAIM_FIELD_COUNT = 4; // pelegate-protocol: journal owner record fields {pid, id, runId, hostId} on disk
+const JOURNAL_CLAIM_WITH_BIRTH_FIELD_COUNT = 5; // pelegate-protocol: journal owner record fields {pid, id, runId, hostId, linuxBirth} on disk
 const BIRTH_FIELD_COUNT = 2; // pelegate-protocol: linuxBirth fields {bootId, startTicks} on disk
 const GROUP_OTHER_WRITE_BITS = 0o022; // pelegate-protocol: POSIX group/other write permission bits
 const STAT_AFTER_COMM_SKIP = 2; // pelegate-protocol: length of ") " closing the comm field in /proc/<pid>/stat
@@ -26,7 +29,30 @@ export class ProcessLockUnverifiableError extends Error {
   readonly code = "PROCESS_LOCK_UNVERIFIABLE";
 }
 
+/** The holder of a journal lock that this host cannot judge: another host's, named so the caller can report it. */
+export type ProcessLockHolder = { hostId: string; runId: string; pid: number };
+
+/**
+ * A journal lock recorded for another host. Its pid means nothing here, so it is never displaced,
+ * live or not; the holder is carried so the caller can name host and run (callers match this type).
+ */
+export class ProcessLockHeldByOtherHostError extends ProcessLockUnverifiableError {
+  readonly holder: ProcessLockHolder;
+  constructor(name: string, holder: ProcessLockHolder) {
+    super(
+      `Unable to verify ${name}: it is held by host ${holder.hostId} (run ${holder.runId}, pid ${holder.pid}) and only that host can show the holder is gone; ask its owner to finish or remove it`,
+    );
+    this.holder = holder;
+  }
+}
+
 export type ProcessLockClaim = { pid: number; id: string };
+
+/**
+ * Opt-in owner fields for the journal's own lock names. Existing lock names never set it, so their
+ * records stay exactly {pid, id} (plus linuxBirth) and an older build never meets another shape.
+ */
+export type JournalLockOwner = { runId: string; hostId: string };
 
 /** Lock directories live directly under `locksDir`, which the caller owns and resolves. */
 export function assignmentLockPath(locksDir: string, mailbox: string): string {
@@ -93,6 +119,8 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 
 type ProcessLockLease = { claim: ProcessLockClaim; release: () => void };
 type LockOwner = ProcessLockClaim & {
+  runId?: string;
+  hostId?: string;
   linuxBirth?: { bootId: string; startTicks: string };
 };
 
@@ -103,6 +131,8 @@ type ProcessLockOptions = {
   name?: string;
   occupiedMessage?: string;
   verifyIntegrity?: boolean;
+  /** Writes and reads the journal owner shape (runId, hostId) and displaces same-host holders only. */
+  owner?: JournalLockOwner;
 };
 
 export function isProcessLockClaim(value: unknown): value is ProcessLockClaim {
@@ -140,6 +170,7 @@ function readProcessLockOwner(
   owner: string,
   verifyIntegrity: boolean,
   fileName = owner,
+  journal = false,
 ): LockOwner {
   const ownerPath = join(path, fileName);
   if (verifyIntegrity) {
@@ -151,15 +182,26 @@ function readProcessLockOwner(
     throw new Error("invalid process lock claim");
   const record = value as Record<string, unknown>;
   const claim = { pid: record.pid, id: record.id };
+  const fieldCount = journal ? JOURNAL_CLAIM_FIELD_COUNT : CLAIM_FIELD_COUNT;
+  const withBirthCount = journal
+    ? JOURNAL_CLAIM_WITH_BIRTH_FIELD_COUNT
+    : CLAIM_WITH_BIRTH_FIELD_COUNT;
   if (
     !isProcessLockClaim(claim) ||
     owner !== `${claim.pid}-${claim.id}` ||
-    (Object.keys(record).length !== CLAIM_FIELD_COUNT &&
-      Object.keys(record).length !== CLAIM_WITH_BIRTH_FIELD_COUNT) ||
-    (Object.keys(record).length === CLAIM_WITH_BIRTH_FIELD_COUNT &&
-      !Object.hasOwn(record, "linuxBirth"))
+    (Object.keys(record).length !== fieldCount && Object.keys(record).length !== withBirthCount) ||
+    (Object.keys(record).length === withBirthCount && !Object.hasOwn(record, "linuxBirth")) ||
+    (journal &&
+      (!Object.hasOwn(record, "runId") ||
+        !Object.hasOwn(record, "hostId") ||
+        typeof record.runId !== "string" ||
+        !UUID.test(record.runId) ||
+        !isIdentifier(record.hostId)))
   )
     throw new Error("invalid process lock claim");
+  const journalFields = journal
+    ? { runId: record.runId as string, hostId: record.hostId as string }
+    : {};
   if (Object.hasOwn(record, "linuxBirth")) {
     const birth = record.linuxBirth;
     if (
@@ -175,9 +217,9 @@ function readProcessLockOwner(
       !/^(0|[1-9][0-9]*)$/.test((birth as Record<string, string>).startTicks)
     )
       throw new Error("invalid process lock identity");
-    return { ...claim, linuxBirth: birth as LockOwner["linuxBirth"] };
+    return { ...claim, ...journalFields, linuxBirth: birth as LockOwner["linuxBirth"] };
   }
-  return claim;
+  return { ...claim, ...journalFields };
 }
 
 function readLinuxBirth(pid: number): NonNullable<LockOwner["linuxBirth"]> | undefined {
@@ -230,6 +272,18 @@ function processOwnerExists(owner: LockOwner): boolean {
   return (
     current.bootId === owner.linuxBirth.bootId && current.startTicks === owner.linuxBirth.startTicks
   );
+}
+
+/** A record this build could not read back would strand its own release, so refuse it before writing. */
+function assertJournalLockOwner(owner: JournalLockOwner): void {
+  if (!UUID.test(owner.runId))
+    throw new Error(
+      `Journal lock owner runId "${owner.runId}" is not a UUID; pass the run's UUID so the lock record can be read back`,
+    );
+  if (!isIdentifier(owner.hostId))
+    throw new Error(
+      `Journal lock owner hostId "${owner.hostId}" is not a valid host identifier; resolve it with the host identity before claiming the lock`,
+    );
 }
 
 function publicClaim(owner: LockOwner): ProcessLockClaim {
@@ -362,6 +416,38 @@ export function readOptionalProcessLockStatus(
   return readProcessLockStatus(path, name, verifyIntegrity);
 }
 
+/**
+ * Observe a journal lock (one acquired with `owner`): the holder's host and run, and whether its
+ * process is alive when it is recorded for `localHostId`; `live` is undefined for another host's
+ * holder, whose pid says nothing here. Absent or retired locks yield undefined; a record that is not
+ * in the journal shape throws ProcessLockUnverifiableError.
+ */
+export function readJournalLockStatus(
+  path: string,
+  localHostId: string,
+  name = "journal lock",
+  verifyIntegrity = false,
+):
+  | { claim: ProcessLockClaim; live: boolean | undefined; hostId: string; runId: string }
+  | undefined {
+  if (!fs.lstatSync(path, { throwIfNoEntry: false })) return undefined;
+  try {
+    const observation = observeLockOwner(path, verifyIntegrity, true);
+    if (!observation) return undefined;
+    const record = readProcessLockOwner(path, observation.owner, verifyIntegrity, undefined, true);
+    const hostId = record.hostId!;
+    return {
+      claim: publicClaim(record),
+      live: hostId === localHostId ? processOwnerExists(record) : undefined,
+      hostId,
+      runId: record.runId!,
+    };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new ProcessLockUnverifiableError(`Unable to verify ${name}`, { cause: error });
+  }
+}
+
 /** Observe an optional lock beneath an already validated Manager authority path. */
 export function readManagerLockStatus(path: string, name = "Manager supervision lease") {
   return readOptionalProcessLockStatus(path, name, true);
@@ -381,15 +467,23 @@ export function acquireProcessLock(
   fs.mkdirSync(parent, { recursive: true, mode: PRIVATE_DIR_MODE });
   fs.chmodSync(parent, PRIVATE_DIR_MODE);
   const claimDir = path;
+  const journalOwner = options.owner;
+  if (journalOwner) assertJournalLockOwner(journalOwner);
   const claim: ProcessLockClaim = { pid: process.pid, id: randomUUID() };
+  const identity: ProcessLockClaim & Partial<JournalLockOwner> = journalOwner
+    ? { ...claim, runId: journalOwner.runId, hostId: journalOwner.hostId }
+    : claim;
   const lockOwner: LockOwner =
-    process.platform === "linux" ? { ...claim, linuxBirth: readLinuxBirth(process.pid)! } : claim;
+    process.platform === "linux"
+      ? { ...identity, linuxBirth: readLinuxBirth(process.pid)! }
+      : identity;
   const owner = `${claim.pid}-${claim.id}`;
   const payload = JSON.stringify(lockOwner);
   const ownerPath = join(claimDir, owner);
   const lease: ProcessLockLease = {
     claim,
-    release: () => releaseProcessLock(claimDir, ownerPath, claim, name, verifyIntegrity),
+    release: () =>
+      releaseProcessLock(claimDir, ownerPath, claim, name, verifyIntegrity, journalOwner),
   };
 
   // Any other unreadable, unsafe, or multi-owner state is ambiguous and must not be replaced. An
@@ -426,7 +520,13 @@ export function acquireProcessLock(
     const { owner: observedOwner, metadata } = observation;
     let staleOwner: LockOwner;
     try {
-      staleOwner = readProcessLockOwner(claimDir, observedOwner, verifyIntegrity);
+      staleOwner = readProcessLockOwner(
+        claimDir,
+        observedOwner,
+        verifyIntegrity,
+        undefined,
+        journalOwner !== undefined,
+      );
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
         let currentOwner: string;
@@ -444,7 +544,13 @@ export function acquireProcessLock(
 
         if (currentOwner !== observedOwner) {
           try {
-            readProcessLockOwner(claimDir, currentOwner, verifyIntegrity);
+            readProcessLockOwner(
+              claimDir,
+              currentOwner,
+              verifyIntegrity,
+              undefined,
+              journalOwner !== undefined,
+            );
           } catch (checkError) {
             // The new owner was released between observation and read: contention, not damage.
             if ((checkError as NodeJS.ErrnoException).code === "ENOENT")
@@ -457,6 +563,13 @@ export function acquireProcessLock(
       }
       throw new ProcessLockUnverifiableError(verifyMessage, { cause: error });
     }
+    // A journal lock recorded for another host is judged by nobody here: its pid is meaningless.
+    if (journalOwner && staleOwner.hostId !== journalOwner.hostId)
+      throw new ProcessLockHeldByOtherHostError(name, {
+        hostId: staleOwner.hostId!,
+        runId: staleOwner.runId!,
+        pid: staleOwner.pid,
+      });
     try {
       if (processOwnerExists(staleOwner)) throw new ProcessLockOccupiedError(occupiedMessage);
     } catch (error) {
@@ -702,6 +815,7 @@ function releaseProcessLock(
   claim: ProcessLockClaim,
   name: string,
   verifyIntegrity: boolean,
+  journalOwner?: JournalLockOwner,
 ): void {
   let owner: string;
   try {
@@ -735,12 +849,22 @@ function releaseProcessLock(
   }
   let current: LockOwner;
   try {
-    current = readProcessLockOwner(claimDir, basename(ownerPath), verifyIntegrity);
+    current = readProcessLockOwner(
+      claimDir,
+      basename(ownerPath),
+      verifyIntegrity,
+      undefined,
+      journalOwner !== undefined,
+    );
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT" && ownerMissing(ownerPath)) return;
     throw new ProcessLockUnverifiableError(`Unable to verify ${name} ownership`, { cause: error });
   }
-  if (current.pid !== claim.pid || current.id !== claim.id)
+  if (
+    current.pid !== claim.pid ||
+    current.id !== claim.id ||
+    (journalOwner && current.runId !== journalOwner.runId)
+  )
     throw new Error(`${name[0].toUpperCase()}${name.slice(1)} ownership changed`);
   // Retire the complete claim before cleanup; a new canonical owner may follow.
   const retired = join(dirname(claimDir), `.${basename(claimDir)}.${randomUUID()}.released`);
@@ -750,7 +874,13 @@ function releaseProcessLock(
   try {
     ({ owner: retiredOwner, metadata } = lockOwnerEntry(retired, verifyIntegrity));
     if (retiredOwner !== basename(ownerPath)) throw new Error("Process lock owner changed");
-    const relocated = readProcessLockOwner(retired, retiredOwner, verifyIntegrity);
+    const relocated = readProcessLockOwner(
+      retired,
+      retiredOwner,
+      verifyIntegrity,
+      undefined,
+      journalOwner !== undefined,
+    );
     if (relocated.pid !== claim.pid || relocated.id !== claim.id)
       throw new Error("Process lock generation changed");
   } catch (error) {
