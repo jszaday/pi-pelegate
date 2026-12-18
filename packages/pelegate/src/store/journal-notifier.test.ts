@@ -249,3 +249,29 @@ test("two notifiers (two processes) get separate series, locks and registry reco
   a.close();
   b.close();
 });
+
+test("the retry window runs on the monotonic source: a wall-clock step in either direction neither ends nor extends it", () => {
+  let mono = 5000;
+  const host: HostResolution = { ok: false, message: "no host id" };
+  const settings = settingsWith({ journal: { retryMs: 1000 } as never });
+  const n = createJournalNotifier({
+    dataRoot: dir,
+    settings: () => settings,
+    clock,
+    logger,
+    host: () => host,
+    runId: () => randomUUID(),
+    pid: process.pid,
+    version: "test",
+    monotonicNow: () => mono,
+  });
+  n.announce(change());
+  assert.equal(n.stats().state, "failing");
+  clock.advance(10 * 60 * 1000); // the wall clock jumps forward: still inside the window
+  n.announce(change());
+  assert.equal(n.stats().failures, 1, "no second attempt while the monotonic window is open");
+  mono += 1000; // the window passes on the monotonic source alone
+  n.announce(change());
+  assert.equal(n.stats().failures, 2, "one attempt once monotonic time has passed");
+  n.close();
+});

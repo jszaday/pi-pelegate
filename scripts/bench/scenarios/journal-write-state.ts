@@ -25,7 +25,7 @@ export default {
           store.writeState(mailbox, state);
         });
       }
-      if (world.announcing && world.written() - before !== writes) {
+      if (world.expectAnnouncing && world.written() - before !== writes) {
         throw new Error(
           `journal-write-state: ${world.written() - before} notices for ${writes} writes; the scenario no longer measures the notice path`,
         );

@@ -56,6 +56,7 @@ function build(extra: Record<string, unknown> = {}) {
     dataRoot: dir,
     settings: () => settings,
     clock,
+    monotonicNow: () => clock.now(),
     logger: logger(),
     host: () => host,
     runId: () => randomUUID(),
@@ -121,6 +122,35 @@ test("journal directory unwritable: the store write succeeds, one issue, no fs c
   assert.equal(warnings.length, 1);
 });
 
+test("a failed series keeps its registry record marked failing through the window; recovery and close remove it", () => {
+  build();
+  write();
+  assert.equal(readRegistry(dir).length, 1);
+  fs.fail("write", errno("ENOSPC"));
+  write();
+  const failed = readRegistry(dir);
+  assert.equal(failed.length, 1, "the failed series is still announced as present");
+  assert.equal((failed[0]!.stats as { state: string }).state, "failing");
+  assert.ok((failed[0]!.stats as { dropped: number }).dropped >= 1, "its own drop is on record");
+  fs.reset();
+  clock.advance(RETRY_MS - 1);
+  write();
+  assert.deepEqual(fs.calls, [], "no file-system call after the one failure-time write");
+  fs.fail("write", null);
+  clock.advance(1);
+  write();
+  const recovered = readRegistry(dir);
+  assert.equal(recovered.length, 1, "the failed record is gone, the new series' record is there");
+  assert.equal((recovered[0]!.stats as { state: string }).state, "open");
+  fs.fail("write", errno("ENOSPC"));
+  write();
+  const again = readRegistry(dir);
+  assert.equal(again.length, 1, "a second failure leaves its own failing record");
+  assert.equal((again[0]!.stats as { state: string }).state, "failing");
+  notifier.close();
+  assert.equal(readRegistry(dir).length, 0, "close removes every record, failing ones too");
+});
+
 test("ENOSPC on append: one issue, quiet window, then a NEW series; the old one is abandoned cleanly", () => {
   build();
   write();
@@ -134,7 +164,11 @@ test("ENOSPC on append: one issue, quiet window, then a NEW series; the old one 
   assert.match(warnings[0]!, /ENOSPC/);
   assert.match(warnings[0]!, /free space under the data root or set journal\.mode to scan/);
   assert.equal(notifier.stats().state, "failing");
-  assert.deepEqual(readRegistry(dir), [], "the abandoned series left no presence record");
+  assert.deepEqual(
+    readRegistry(dir).map((r) => (r.stats as { state: string }).state),
+    ["failing"],
+    "the abandoned series keeps a presence record marked failing until recovery",
+  );
   const oldLock = journalSeriesLockPath(join(dir, "locks"), HOST, first!.series);
   claimProcessLock(oldLock, { name: "probe", owner: { runId: randomUUID(), hostId: HOST } })();
 
@@ -201,6 +235,7 @@ test("rotation failing: one issue, notices keep appending to the current segment
   assert.deepEqual(series!.segments, [1], "still on the first segment");
   assert.ok(series!.notices.length >= total);
   fs.fail("link", null);
+  clock.advance(RETRY_MS);
   for (let i = 0; i < 5; i++)
     notifier.announce({
       kind: "record",
@@ -210,6 +245,30 @@ test("rotation failing: one issue, notices keep appending to the current segment
     });
   assert.deepEqual(readJournal(dir)[0]!.segments, [1, 2], "rotation resumed");
   assert.equal(notifier.stats().rotations, 1);
+});
+
+test("rotation failing: no segment build is attempted again until journal.retryMs, then exactly one", () => {
+  build({ segmentMaxBytes: 65536, retainedSegments: 2 });
+  fs.fail("link", errno("ENOSPC"), (args) => String(args[1]).endsWith("000000000002.seg"));
+  const announce = (n: number, from: number) => {
+    for (let i = 0; i < n; i++)
+      notifier.announce({ kind: "record", mailbox: box(), recordKind: "to-child", seq: from + i });
+  };
+  const count = (name: string) => fs.calls.filter((c) => c === name).length;
+  announce(900, 1); // fills the segment; the first failed rotation starts the window
+  const before = { createFile: count("createFile"), link: count("link"), unlink: count("unlink") };
+  fs.reset();
+  announce(300, 1000);
+  assert.equal(count("createFile"), 0, "no temporary segment is built inside the window");
+  assert.equal(count("link"), 0, "no link is attempted inside the window");
+  assert.equal(count("unlink"), 0, "no unlink inside the window");
+  assert.ok(before.createFile >= 1, "the first failure did try once");
+  clock.advance(RETRY_MS);
+  announce(50, 2000);
+  assert.equal(count("createFile"), 1, "one attempt once the window has passed");
+  assert.equal(count("link"), 1);
+  assert.equal(notifier.stats().state, "open");
+  assert.equal(warnings.length, 1, "still one issue for the episode");
 });
 
 test("migration lock held by another host: the write succeeds, one issue names the holder, one claim per window, recovery resumes", () => {

@@ -22,7 +22,7 @@ export default {
         await meter.step(async () => {
           world.store.writeState(world.mailbox, state);
         });
-        if (world.announcing && world.written() !== 1) {
+        if (world.expectAnnouncing && world.written() !== 1) {
           throw new Error(
             `journal-first-write: ${world.written()} notices after the first write; the notifier did not open`,
           );

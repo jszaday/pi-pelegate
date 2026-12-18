@@ -5,9 +5,12 @@
 // negative control (an fsync per notice) adds one fsync per write, which the verdict flags.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
+import { openJournalWriteWorld } from "../scripts/bench/journal-write-world.ts";
 import { compare, perUnit, type ScenarioRun } from "../scripts/bench/verdict.ts";
 
 const repo = join(import.meta.dirname, "..");
@@ -71,4 +74,47 @@ test("journal-first-write opens the series: its migration, lock and header are c
     perUnit(real).fsyncSync! > perUnit(none).fsyncSync!,
     "the open fsyncs its marker and header",
   );
+});
+
+/**
+ * A tree of symlinks to this repository's production files, with store/journal-notifier.ts replaced
+ * by `notifier` (or left out when undefined), so the world's tree check can be driven both ways.
+ */
+function fakeTree(notifier: string | undefined): string {
+  const tree = mkdtempSync(join(tmpdir(), "pelegate-bench-tree-"));
+  const src = join(tree, "packages/pelegate/src");
+  mkdirSync(src, { recursive: true });
+  symlinkSync(join(repo, "packages/pelegate/test"), join(tree, "packages/pelegate/test"));
+  for (const entry of readdirSync(join(repo, "packages/pelegate/src")))
+    if (entry !== "store")
+      symlinkSync(join(repo, "packages/pelegate/src", entry), join(src, entry));
+  mkdirSync(join(src, "store"));
+  for (const file of readdirSync(join(repo, "packages/pelegate/src/store")))
+    if (file !== "journal-notifier.ts")
+      symlinkSync(join(repo, "packages/pelegate/src/store", file), join(src, "store", file));
+  if (notifier !== undefined) writeFileSync(join(src, "store/journal-notifier.ts"), notifier);
+  return tree;
+}
+
+test("a tree whose notifier import is broken fails the world instead of running as the baseline", async (t) => {
+  const tree = fakeTree('import "./does-not-exist.ts";\nexport const createJournalNotifier = 0;\n');
+  t.after(() => rmSync(tree, { recursive: true, force: true }));
+  const data = mkdtempSync(join(tmpdir(), "pelegate-bench-data-"));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  await assert.rejects(
+    openJournalWriteWorld(tree, data),
+    /journal-notifier\.ts.*could not be loaded/,
+  );
+});
+
+test("a tree that has no notifier file is the baseline: no notifier, none expected (negative control)", async (t) => {
+  const tree = fakeTree(undefined);
+  t.after(() => rmSync(tree, { recursive: true, force: true }));
+  const data = mkdtempSync(join(tmpdir(), "pelegate-bench-data-"));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  const world = await openJournalWriteWorld(tree, data);
+  assert.ok(!("skipped" in world), JSON.stringify(world));
+  assert.equal(world.announcing, false);
+  assert.equal(world.expectAnnouncing, false);
+  world.close();
 });

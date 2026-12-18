@@ -156,6 +156,20 @@ test("drops reported by a live registry make the same miss unattributed", (t) =>
   assert.equal(shadow.stats().unannounced, 0, "a dropped notice explains the miss");
 });
 
+test("a registry in state failing explains a miss even with no drops counted", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  openSeries(dir, "other");
+  const { shadow, clock } = build(dir);
+  t.after(() => shadow.close());
+  shadow.poll();
+  writeRegistry(dir, "other", { refreshedAt: clock.now(), dropped: 0, state: "failing" });
+  shadow.observe([mailboxName(1)]);
+  clock.advance(GRACE * 2);
+  assert.equal(shadow.stats().unattributed, 1);
+  assert.equal(shadow.stats().unannounced, 0, "a failing writer is not an older build");
+});
+
 test("a registry that is stale, or reports no drops, does not excuse a miss", (t) => {
   const dir = journalDir(t);
   writeMarker(dir);
@@ -167,6 +181,11 @@ test("a registry that is stale, or reports no drops, does not excuse a miss", (t
   const staleMs = settingsWith().journal.registryStaleMs;
   writeRegistry(dir, "dead", { refreshedAt: clock.now() - staleMs - 1, dropped: 9 });
   writeRegistry(dir, "fine", { refreshedAt: clock.now(), dropped: 0 });
+  writeRegistry(dir, "stale-failing", {
+    refreshedAt: clock.now() - staleMs - 1,
+    dropped: 0,
+    state: "failing",
+  });
   shadow.observe([mailboxName(1)]);
   clock.advance(GRACE * 2);
   assert.equal(shadow.stats().unannounced, 1);

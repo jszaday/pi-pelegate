@@ -5,11 +5,12 @@
 //   "none"           no notifier, the baseline on any tree
 //   "fsync"          negative control: the notifier's file system also fsyncs after every notice,
 //                    which the gate must show as a clear slowdown, or the gate proves nothing
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { importFrom } from "./load-tree.ts";
 
 const SUPPORT = "packages/pelegate/test/support";
+const NOTIFIER = "packages/pelegate/src/store/journal-notifier.ts";
 
 export type JournalBenchMode = "real" | "none" | "fsync";
 
@@ -27,6 +28,8 @@ export interface JournalWriteWorld {
   mode: JournalBenchMode;
   /** True when the notifier is in play on this tree (false on a tree that predates it, or in "none"). */
   announcing: boolean;
+  /** True when this tree has a notifier and the mode asks for it: the scenarios must then see notices, or fail. */
+  expectAnnouncing: boolean;
   /** Notices the notifier appended; 0 when it is not in play. */
   written(): number;
   store: any;
@@ -58,10 +61,13 @@ export async function openJournalWriteWorld(
   const [mailbox, registry, fixtures, fakeClock] = mods;
   const mode = benchMode();
   let notifier: any;
-  if (mode !== "none") {
+  // Only a tree that genuinely lacks the notifier file is a baseline; any other import failure on a
+  // tree that has it is a defect and must not pass as "no notifier".
+  const hasNotifier = existsSync(join(tree, NOTIFIER));
+  if (mode !== "none" && hasNotifier) {
     try {
       const [notifierMod, fsMod] = await Promise.all([
-        importFrom(tree, "packages/pelegate/src/store/journal-notifier.ts"),
+        importFrom(tree, NOTIFIER),
         importFrom(tree, "packages/pelegate/src/journal/fs.ts"),
       ]);
       const real = fsMod.nodeJournalFs;
@@ -88,10 +94,15 @@ export async function openJournalWriteWorld(
         fs,
       });
     } catch (error) {
-      if ((error as { code?: string }).code !== "ERR_MODULE_NOT_FOUND") throw error;
-      // the parent tree has no notifier: its write path is the baseline as it stands
+      throw new Error(
+        `journal write scenarios: the tree has ${NOTIFIER} but it could not be loaded or built (${(error as Error).message}); fix the import instead of measuring a baseline in its place.`,
+        { cause: error },
+      );
     }
   }
+  const expectAnnouncing = mode !== "none" && hasNotifier;
+  if (expectAnnouncing && !notifier)
+    throw new Error("journal write scenarios: the notifier was not built.");
   const settings = fixtures.settingsWith();
   mkdirSync(dataRoot, { recursive: true });
   const store = new mailbox.FileMailboxStore({
@@ -106,6 +117,7 @@ export async function openJournalWriteWorld(
   return {
     mode,
     announcing: notifier !== undefined,
+    expectAnnouncing,
     written: () => notifier?.stats().written ?? 0,
     store,
     mailbox: store.locate("bench-scope", "worker"),

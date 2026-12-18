@@ -452,7 +452,7 @@ class Shadow implements JournalShadow {
     );
   }
 
-  /** Whether a live series' registry record reports dropped notices. */
+  /** Whether a live series' registry record reports dropped notices or a failing writer. */
   #dropsReported(now: number): boolean {
     const { registryStaleMs } = this.#o.settings().journal;
     const root = join(this.#o.journalDir, REGISTRY_DIR);
@@ -467,7 +467,10 @@ class Shadow implements JournalShadow {
         } catch {
           continue;
         }
-        const r = value as { refreshedAt?: unknown; stats?: { dropped?: unknown } } | null;
+        const r = value as {
+          refreshedAt?: unknown;
+          stats?: { dropped?: unknown; state?: unknown };
+        } | null;
         if (!r) continue;
         const at =
           typeof r.refreshedAt === "number"
@@ -476,13 +479,10 @@ class Shadow implements JournalShadow {
               ? Date.parse(r.refreshedAt)
               : Number.NaN;
         const dropped = r.stats?.dropped;
-        if (
-          Number.isFinite(at) &&
-          now - at <= registryStaleMs &&
-          typeof dropped === "number" &&
-          dropped > 0
-        )
-          return true;
+        // A writer in state failing explains a miss before it has counted anything.
+        const explains =
+          r.stats?.state === "failing" || (typeof dropped === "number" && dropped > 0);
+        if (Number.isFinite(at) && now - at <= registryStaleMs && explains) return true;
       }
     }
     return false;

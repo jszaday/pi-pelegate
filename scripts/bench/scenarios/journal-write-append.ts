@@ -28,7 +28,7 @@ export default {
           await store.append(mailbox, "request", record);
         });
       }
-      if (world.announcing && world.written() - before !== appends) {
+      if (world.expectAnnouncing && world.written() - before !== appends) {
         throw new Error(
           `journal-write-append: ${world.written() - before} notices for ${appends} appends; the scenario no longer measures the notice path`,
         );

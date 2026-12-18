@@ -50,7 +50,7 @@ export function notice(mailbox: string, over: Partial<Notice> = {}): Record<stri
 export function writeRegistry(
   dir: string,
   series: string,
-  fields: { refreshedAt: number; dropped: number },
+  fields: { refreshedAt: number; dropped: number; state?: string },
   host = HOST,
 ): void {
   const registry = join(dir, "registry", host);
@@ -65,7 +65,13 @@ export function writeRegistry(
       pid: 1,
       version: "0.4.0",
       refreshedAt: fields.refreshedAt,
-      stats: { written: 1, dropped: fields.dropped, failures: 0, rotations: 0, state: "ok" },
+      stats: {
+        written: 1,
+        dropped: fields.dropped,
+        failures: 0,
+        rotations: 0,
+        state: fields.state ?? "ok",
+      },
     }),
   );
 }

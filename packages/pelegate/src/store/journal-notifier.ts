@@ -148,6 +148,8 @@ class Notifier implements JournalNotifier {
   #issued = false;
   /** Registry records of abandoned series whose removal failed; retried at recovery. */
   #pendingRemoval: string[] = [];
+  /** Records of failed series, kept as `failing` until recovery or close. */
+  #failedRecords: string[] = [];
   #closed = false;
   #written = 0;
   #dropped = 0;
@@ -190,6 +192,7 @@ class Notifier implements JournalNotifier {
     const open = this.#open;
     this.#open = undefined;
     if (open) this.#teardown(open);
+    this.#removeFailedRecords();
   }
 
   #state(): NotifierState {
@@ -205,8 +208,10 @@ class Notifier implements JournalNotifier {
     const mailbox = basename(change.mailbox);
     if (!MAILBOX_DIR_PATTERN.test(mailbox)) return;
     if (!this.#open) {
-      const now = this.#o.clock.now();
-      if (this.#failedAt !== undefined && now - this.#failedAt < journal.retryMs) {
+      // Monotonic, so a wall-clock step back cannot hold the journal in `failing`; a negative
+      // elapsed time (a source that went back anyway) counts as the window having passed.
+      const elapsed = this.#mono() - (this.#failedAt ?? Number.NEGATIVE_INFINITY);
+      if (this.#failedAt !== undefined && elapsed >= 0 && elapsed < journal.retryMs) {
         this.#dropped++;
         return;
       }
@@ -308,6 +313,8 @@ class Notifier implements JournalNotifier {
           appendAttempts: settings.journal.appendAttempts,
         },
         fs: this.#fs,
+        rotationRetryMs: settings.journal.retryMs,
+        monotonicNow: this.#mono,
         onIssue: (text) => {
           this.#failures++;
           this.#raise(text);
@@ -332,6 +339,7 @@ class Notifier implements JournalNotifier {
         settings.journal.registryRefreshMs,
       );
       this.#failedAt = undefined;
+      this.#removeFailedRecords();
       return true;
     } catch (error) {
       this.#open = undefined;
@@ -391,11 +399,11 @@ class Notifier implements JournalNotifier {
   /** Enters `failing`: raises the episode's one issue, abandons the open series and starts the retry window. */
   #fail(text: string): void {
     this.#failures++;
-    this.#failedAt = this.#o.clock.now();
+    this.#failedAt = this.#mono();
     this.#raise(text);
     const open = this.#open;
     this.#open = undefined;
-    if (open) this.#teardown(open);
+    if (open) this.#teardown(open, true);
   }
 
   /** Raises one issue per episode; the next one needs a successful notice in between. */
@@ -407,7 +415,12 @@ class Notifier implements JournalNotifier {
     } catch {}
   }
 
-  #teardown(open: Open): void {
+  /**
+   * Ends a series. A failed one keeps its presence record, written once more with state `failing`
+   * and its drops, so the owner's shadow does not blame the miss on an older build; it is removed
+   * when a new series opens or the notifier closes. A clean close removes it at once.
+   */
+  #teardown(open: Open, failed = false): void {
     open.timer?.cancel();
     try {
       open.writer.close();
@@ -415,7 +428,21 @@ class Notifier implements JournalNotifier {
     try {
       open.releaseLock();
     } catch {}
-    this.#removeRegistry(open.registryPath);
+    if (!failed) {
+      this.#removeRegistry(open.registryPath);
+      return;
+    }
+    this.#failedRecords.push(open.registryPath);
+    // One write at failure time, never raising: the failure is already the episode's issue.
+    try {
+      this.#writeRegistry(open, true);
+    } catch {}
+  }
+
+  #removeFailedRecords(): void {
+    const paths = this.#failedRecords;
+    this.#failedRecords = [];
+    for (const path of paths) this.#removeRegistry(path);
   }
 
   /** Best effort: a record that cannot be removed now is retried at the next open. */
