@@ -39,7 +39,7 @@ const OTHER = "host-b";
 const RUN = "22222222-2222-4222-8222-222222222222";
 const MIN = 60_000;
 const RETENTION = 10 * MIN; // journal.segmentRetentionMs default
-const FOREIGN = 7 * 24 * 60 * MIN; // journal.foreignSeriesRetentionMs default
+const FOREIGN = 24 * 60 * MIN; // journal.foreignSeriesRetentionMs default
 const settings = settingsWith({});
 
 /** A pid no process has: a child that already exited. */
@@ -124,8 +124,9 @@ function setup(t: TestContext) {
 // -- this host ---------------------------------------------------------------------------------
 
 test("a dead writer's series is removed only after journal.segmentRetentionMs, record last, lock released", async (t) => {
-  // Kills: dropping the window check (`old`), removing the record before the segments is not
-  // observable here, so the order is in the crash test below.
+  // Kills: dropping the window from both the cheap first look and the judgement (either alone is
+  // backed by the other here). The record-last order is not observable here; the crash test below
+  // has it.
   const { dir, t0 } = setup(t);
   deadSeries(dir, "s1", t0);
   writeSeriesLock(dir, "s1", { pid: deadPid(), runId: RUN });
@@ -145,8 +146,8 @@ test("a dead writer's series is removed only after journal.segmentRetentionMs, r
 });
 
 test("a cleanly closed series (no record, no lock) is removed after the window; a fresh segment keeps it", async (t) => {
-  // Kills: using the record alone as the age (a series with no record would go at once), and
-  // dropping the newest-file time from the snapshot.
+  // Kills: dropping the window from the judgement alone (the cheap look passes a series with no
+  // record and old directories), and dropping the newest file's time from the snapshot.
   const { dir, t0 } = setup(t);
   deadSeries(dir, "closed", t0, HOST, false);
   deadSeries(dir, "recent", t0, HOST, false);
@@ -158,8 +159,8 @@ test("a cleanly closed series (no record, no lock) is removed after the window; 
 });
 
 test("a registry record younger than journal.registryStaleMs keeps a series whose lock proves its writer dead (colliding host id, section 12.4)", async (t) => {
-  // Kills: dropping the registry-staleness condition for this host. The stale age is set above the
-  // retention here, so the segments' window alone would let the series go.
+  // Kills: dropping the registry-staleness condition for this host (both looks use it). The stale
+  // age is set above the retention here, so the segments' window alone would let the series go.
   const { dir, t0 } = setup(t);
   const long = settingsWith({
     journal: { segmentRetentionMs: 2 * MIN, registryStaleMs: 30 * MIN } as never,
@@ -175,9 +176,8 @@ test("a registry record younger than journal.registryStaleMs keeps a series whos
 });
 
 test("a live writer's series is never removed, however old its files and record look", async (t) => {
-  // Kills: claiming the lock without reading the holder first and ignoring `busy` (the live claim
-  // is refused by the lock code too, so the mutation must drop both checks), or treating
-  // `live: undefined` as dead.
+  // Kills: claiming the lock without reading the holder first and ignoring `busy` together (the
+  // live claim is refused by the lock code too, so either check alone is backed by the other).
   const { dir, t0 } = setup(t);
   deadSeries(dir, "s1", t0);
   const release = claimProcessLock(journalSeriesLockPath(locksOf(dir), HOST, "s1"), {
@@ -193,8 +193,8 @@ test("a live writer's series is never removed, however old its files and record 
 });
 
 test("a pid in use does not count as dead: only the lock's birth record can show it is another process", async (t) => {
-  // Kills: judging the writer by kill(pid, 0) on the record's pid instead of the lock code, and
-  // treating an unverifiable lock as dead.
+  // Kills: treating an unverifiable lock as dead at the read and at the claim together (on Linux;
+  // elsewhere the pid reads as alive and the series is kept as live).
   const { dir, t0 } = setup(t);
   deadSeries(dir, "nobirth", t0);
   // This live process's pid with no birth record: on Linux unverifiable, elsewhere alive.
@@ -227,7 +227,8 @@ test("a pid in use does not count as dead: only the lock's birth record can show
 });
 
 test("under the lock the series is judged again: a record refreshed meanwhile keeps it", async (t) => {
-  // Kills: dropping the re-check under the lock (`after.record !== before.record`).
+  // Kills: dropping the whole re-check under the lock. Dropping only its record comparison is not
+  // killed here: the refreshed record also fails the window check of the re-check.
   const { dir, t0 } = setup(t);
   deadSeries(dir, "s1", t0);
   const now = t0 + RETENTION + 1;
@@ -278,7 +279,8 @@ test("a crash after the segments leaves the record, and the next sweep finishes 
 });
 
 test("a series lock held live with no series yet (a writer between its claim and its directory) is left alone", async (t) => {
-  // Kills: claiming leftover locks without checking the holder is dead.
+  // Kills: dropping both the holder check and the claim's result check in the leftover-lock pass
+  // (the lock code refuses to claim a live lock, so either check alone is backed by the other).
   const { dir, t0 } = setup(t);
   const release = claimProcessLock(journalSeriesLockPath(locksOf(dir), HOST, "opening"), {
     owner: { runId: RUN, hostId: HOST },
@@ -286,6 +288,7 @@ test("a series lock held live with no series yet (a writer between its claim and
   t.after(release);
   const report = await run(dir, t0 + FOREIGN * 2);
   assert.equal(report.removedLocks, 0);
+  assert.deepEqual(report.issues, []);
   assert.ok(existsSync(journalSeriesLockPath(locksOf(dir), HOST, "opening")));
 });
 
@@ -296,9 +299,9 @@ test("a foreign series ages out only after journal.foreignSeriesRetentionMs, and
   const { dir, t0 } = setup(t);
   deadSeries(dir, "f1", t0, OTHER);
   const lock = writeSeriesLock(dir, "f1", { pid: deadPid(), runId: RUN }, OTHER);
-  const withinWeek = await run(dir, t0 + FOREIGN);
+  const withinWindow = await run(dir, t0 + FOREIGN);
   assert.equal(
-    withinWeek.removedSeries,
+    withinWindow.removedSeries,
     0,
     "a dead series of this host would be gone; a foreign one is not",
   );
@@ -313,7 +316,8 @@ test("a foreign series ages out only after journal.foreignSeriesRetentionMs, and
 });
 
 test("a foreign record refreshed within the window keeps its series, however old the segments", async (t) => {
-  // Kills: dropping the record from the foreign judgement.
+  // Kills: dropping the record from both looks of the foreign judgement. Dropping it from the full
+  // judgement alone is not killed: the cheap first look already keeps a young record's series.
   const { dir, t0 } = setup(t);
   deadSeries(dir, "f1", t0, OTHER);
   const now = t0 + FOREIGN * 2;
@@ -324,7 +328,8 @@ test("a foreign record refreshed within the window keeps its series, however old
 });
 
 test("a foreign series directory just created (no segment, no record yet) is not removed", async (t) => {
-  // Kills: leaving the directories' own mtimes out of the snapshot.
+  // Kills: leaving the directories' own mtimes out of both looks. Leaving them out of the snapshot
+  // alone is not killed: the cheap first look judges the same times with the same window.
   const { dir, t0 } = setup(t);
   mkdirSync(join(dir, EPOCH, OTHER, "new"), { recursive: true });
   const report = await run(dir, Date.now());
@@ -372,6 +377,24 @@ test("a symlinked series directory is never followed", async (t) => {
   nodeFs.symlinkSync(outside, join(dir, EPOCH, HOST, "link"));
   await run(dir, t0 + FOREIGN * 2);
   assert.ok(existsSync(join(outside, "000000000001.seg")));
+});
+
+test("a symlinked journal directory is not followed, and the sweep says so in one issue", async (t) => {
+  // Kills: following the link at the journal directory, and returning silently there.
+  const { dir, t0 } = setup(t);
+  deadSeries(dir, "s1", t0);
+  const link = join(dirname(dir), "journal-link");
+  nodeFs.symlinkSync(dir, link);
+  const report = await run(link, t0 + RETENTION + 1);
+  assert.equal(report.removedSeries, 0);
+  assert.ok(exists(dir, "s1"));
+  assert.equal(report.issues.length, 1);
+  assert.match(report.issues[0]!, /not a real directory/);
+  assert.deepEqual(
+    (await run(join(dirname(dir), "absent"), t0)).issues,
+    [],
+    "no journal: no issue",
+  );
 });
 
 test("epochs: an emptied old epoch goes, the marker's epoch never does, and a fresh empty epoch (a bump in progress) stays", async (t) => {
@@ -434,8 +457,8 @@ test("a follower that has a removed series reports it vanished and keeps reading
 });
 
 test("a writer whose series is removed under it opens a new series at its next refresh, and readers follow it", async (t) => {
-  // Kills: dropping the path check in the notifier's refresh (#seriesRemoved), or SeriesWriter.intact
-  // comparing only that the path exists.
+  // Kills: dropping the path check in the notifier's refresh (#seriesRemoved). intact() comparing
+  // only that the path exists is killed by the SeriesWriter.intact test below.
   const root = dirname(journalDir(t));
   const clock = new FakeClock(Date.now());
   const s = settingsWith({ journal: { mode: "shadow", registryRefreshMs: 5000 } as never });
@@ -480,7 +503,7 @@ test("a writer whose series is removed under it opens a new series at its next r
 });
 
 test("a sweep and a writer opening a new series at once: the new series is never removed", async (t) => {
-  // Kills: removing a series whose directory is fresh but whose record is not written yet.
+  // Pins, killing no single mutation: the fresh directory and the live lock each keep the series.
   const { dir, t0 } = setup(t);
   const release = claimProcessLock(journalSeriesLockPath(locksOf(dir), HOST, "opening"), {
     owner: { runId: RUN, hostId: HOST },
@@ -496,7 +519,7 @@ test("a sweep and a writer opening a new series at once: the new series is never
 });
 
 test("the sweep never touches the migration lock or the marker", async (t) => {
-  // Kills: a sweep that treats the journal directory's own files as leftovers.
+  // Pins, killing no mutation tried: the marker and the migration lock match no leftover pattern.
   const { dir, t0 } = setup(t);
   const migration = join(locksOf(dir), "journal-migration");
   mkdirSync(migration, { recursive: true });
@@ -527,4 +550,280 @@ test("SeriesWriter.intact is false once its segment path is gone or names anothe
   assert.equal(w.intact(), false, "same name, another file");
   rmSync(seriesDir, { recursive: true });
   assert.equal(w.intact(), false, "gone");
+});
+
+// -- the process journal's sweep, concurrency, turns ----------------------------------------------
+
+/** A process journal on `root` whose next series is `series`, with its own clock. */
+function processJournal(root: string, clock: FakeClock, series: string) {
+  const s = settingsWith({ journal: { mode: "shadow" } as never });
+  return createProcessJournal({
+    dataRoot: root,
+    settings: () => s,
+    clock,
+    host: () => ({ ok: true, hostId: HOST, hostname: "alpha" }),
+    runId: () => randomUUID(),
+    pid: process.pid,
+    version: "test",
+    schedule: () => {},
+    newSeriesId: () => series,
+  });
+}
+
+test("ProcessJournal.sweep keeps a live writer's series however stale its record looks, and removes it once the writer closed", async (t) => {
+  // Kills: ProcessJournal.sweep passing nodeSeriesLocks another locks directory (the live writer's
+  // lock is then not found, so its series goes once its record looks stale) or another host id (a
+  // dead writer's lock then cannot be proven gone, so its series is kept).
+  const root = dirname(journalDir(t));
+  const now = Date.now();
+  const writer = processJournal(root, new FakeClock(now), "w1");
+  t.after(() => writer.close());
+  writer.notices.announce({ kind: "state", mailbox: join(root, "mailboxes", mailboxName(1)) });
+  writer.notices.flush();
+  // Another session of this host sweeps a day later: the writer's record looks a day stale.
+  const later = new FakeClock(now + 24 * 60 * MIN);
+  (later as unknown as { sleep: () => Promise<void> }).sleep = async () => {};
+  const sweeper = processJournal(root, later, "unused");
+  t.after(() => sweeper.close());
+  const dir = join(root, "journal");
+  const epoch = readdirSync(dir).find((e) => /^[0-9a-f]{32}$/.test(e))!;
+  const kept = await sweeper.sweep();
+  assert.equal(kept.removedSeries, 0);
+  assert.equal(kept.keptLive, 1);
+  assert.ok(readdirSync(join(dir, epoch, HOST)).includes("w1"));
+  writer.close();
+  // As if the writer had been killed instead: its lock stays, held by a pid that is gone.
+  writeSeriesLock(dir, "w1", { pid: deadPid(), runId: RUN });
+  const removed = await sweeper.sweep();
+  assert.equal(removed.removedSeries, 1);
+  assert.equal(removed.removedLocks, 0, "the series lock is released with the removal");
+  assert.ok(!readdirSync(join(dir, epoch, HOST)).includes("w1"));
+  assert.equal(existsSync(journalSeriesLockPath(locksOf(dir), HOST, "w1")), false);
+});
+
+test("a series another session's sweep removes between discovery and judgement, or during the removal, is already gone: no issue", async (t) => {
+  // Kills: reporting a not-found in the judgement's first look or in the removal's listing as a
+  // permissions problem (two sweeps of one host at once).
+  const { dir, t0 } = setup(t);
+  for (const name of ["s1", "s2"]) deadSeries(dir, name, t0, HOST, false);
+  const s1 = join(dir, EPOCH, HOST, "s1");
+  const s2 = join(dir, EPOCH, HOST, "s2");
+  let s2Lists = 0;
+  const racing: SweepFs = {
+    ...nodeSweepFs,
+    lstat: (p) => {
+      // s1: gone before the first look.
+      if (p === s1 && existsSync(s1)) rmSync(s1, { recursive: true });
+      return nodeSweepFs.lstat(p);
+    },
+    list: (p) => {
+      // s2: gone after the re-check, before the removal lists it (the snapshot lists it twice).
+      if (p === s2 && ++s2Lists === 3) rmSync(s2, { recursive: true });
+      return nodeSweepFs.list(p);
+    },
+  };
+  const report = await run(dir, t0 + RETENTION + 1, { fs: racing });
+  assert.deepEqual(report.issues, []);
+  assert.equal(existsSync(s1) || existsSync(s2), false);
+});
+
+test("this host's registry directory is never removed, even when the sweep emptied it", async (t) => {
+  // Kills: dropping the guard that skips this host in the registry's empty-directory pass.
+  const { dir, t0 } = setup(t);
+  deadSeries(dir, "s1", t0);
+  const report = await run(dir, t0 + RETENTION + 1);
+  assert.equal(report.removedSeries, 1);
+  assert.deepEqual(readdirSync(join(dir, "registry", HOST)), []);
+});
+
+test("the sweep takes turns of the event loop while it discovers and judges, and an abort stops it between series", async (t) => {
+  // Kills: dropping the turn after each discovery listing, the turn per gcBatchSize series judged,
+  // or the abort check between series.
+  const { dir, t0 } = setup(t);
+  for (let i = 0; i < 6; i++) deadSeries(dir, `young-${i}`, Date.now());
+  const one = settingsWith({ mailbox: { gcBatchSize: 1 } as never });
+  const turns: string[] = [];
+  let lists = 0;
+  const counting: SweepFs = {
+    ...nodeSweepFs,
+    list: (p) => {
+      lists += 1;
+      return nodeSweepFs.list(p);
+    },
+  };
+  const now = t0 + FOREIGN * 2;
+  await run(dir, Date.now(), {
+    settings: () => one,
+    fs: counting,
+    clock: {
+      now: () => Date.now(),
+      sleep: async () => void turns.push(`after ${lists} lists`),
+    } as never,
+  });
+  assert.ok(turns.length >= 6 + 2, `a turn per series judged and per listing: ${turns.length}`);
+  assert.equal(
+    turns[0],
+    "after 3 lists",
+    "the first turn comes right after the first host's listing",
+  );
+  // Abort: removal of the first old series, then stop.
+  for (let i = 0; i < 4; i++) deadSeries(dir, `old-${i}`, t0);
+  const controller = new AbortController();
+  let removals = 0;
+  const aborting: SweepFs = {
+    ...nodeSweepFs,
+    rmdir: (p) => {
+      nodeSweepFs.rmdir(p);
+      if (++removals === 1) controller.abort();
+    },
+  };
+  await assert.rejects(
+    sweepJournal(
+      {
+        journalDir: dir,
+        hostId: HOST,
+        settings: () => settings,
+        clock: { now: () => now, sleep: async () => {} } as never,
+        runId: () => randomUUID(),
+        locks: nodeSeriesLocks(locksOf(dir), HOST),
+        fs: aborting,
+      },
+      controller.signal,
+    ),
+    { name: "AbortError" },
+  );
+  const left = readdirSync(join(dir, EPOCH, HOST)).filter((n) => n.startsWith("old-"));
+  assert.equal(left.length, 3, "only the series removed before the abort is gone");
+});
+
+test("a notice written into a removed series before the writer's next refresh reaches no reader and raises no reason: only the periodic reconcile scan covers it", (t) => {
+  // Pins the honest claim of design 5.5 and 7.4: a wrong removal costs a gap plus, for notices
+  // appended before the writer's path check, the periodic reconcile scan's bound.
+  const root = dirname(journalDir(t));
+  const clock = new FakeClock(Date.now());
+  const s = settingsWith({ journal: { mode: "shadow", registryRefreshMs: 5000 } as never });
+  let n = 0;
+  const pj = createProcessJournal({
+    dataRoot: root,
+    settings: () => s,
+    clock,
+    host: () => ({ ok: true, hostId: HOST, hostname: "alpha" }),
+    runId: () => randomUUID(),
+    pid: process.pid,
+    version: "test",
+    schedule: () => {},
+    newSeriesId: () => `series-${++n}`,
+  });
+  t.after(() => pj.close());
+  const change = (m: number): MailboxChange => ({
+    kind: "state",
+    mailbox: join(root, "mailboxes", mailboxName(m)),
+  });
+  pj.notices.announce(change(1));
+  pj.notices.flush();
+  const dir = join(root, "journal");
+  const epoch = readdirSync(dir).find((e) => /^[0-9a-f]{32}$/.test(e))!;
+  const batches: JournalBatch[] = [];
+  pj.follower.subscribe((b) => batches.push(b));
+  pj.follower.poll();
+  rmSync(join(dir, epoch, HOST, "series-1"), { recursive: true });
+  pj.follower.poll();
+  assert.deepEqual(batches.at(-1)!.reconcile, [{ kind: "vanished", series: `${HOST}/series-1` }]);
+  const seen = batches.length;
+  pj.notices.announce(change(3)); // lands in the unlinked file
+  pj.notices.flush();
+  pj.follower.poll();
+  clock.advance(5000); // the refresh finds the path gone and ends the series
+  pj.notices.announce(change(4));
+  pj.notices.flush();
+  pj.follower.poll();
+  const after = batches.slice(seen);
+  const changed = after.flatMap((b) => b.changed.map((c) => c.mailbox));
+  assert.ok(!changed.includes(mailboxName(3)));
+  assert.deepEqual(
+    after.flatMap((b) => b.reconcile),
+    [],
+  );
+  assert.ok(changed.includes(mailboxName(4)));
+});
+
+test("a rotation that finds its series removed opens a new series and writes the notice there, with no disk-space issue", (t) => {
+  // Kills: dropping the rotation's series-removed check in SeriesWriter (the rotation then reports
+  // "Free disk space" and keeps appending to the unlinked file), or the notifier's retry on it.
+  const root = dirname(journalDir(t));
+  const clock = new FakeClock(Date.now());
+  // The smallest segment that holds a header and one full notice: the second notice rotates.
+  const s = settingsWith({
+    journal: { mode: "shadow", segmentMaxBytes: 65536, frameMaxBytes: 16384 } as never,
+  });
+  const warnings: string[] = [];
+  let n = 0;
+  const pj = createProcessJournal({
+    dataRoot: root,
+    settings: () => s,
+    clock,
+    logger: { debug() {}, info() {}, warn: (m: string) => void warnings.push(m), error() {} },
+    host: () => ({ ok: true, hostId: HOST, hostname: "alpha" }),
+    runId: () => randomUUID(),
+    pid: process.pid,
+    version: "test",
+    schedule: () => {},
+    newSeriesId: () => `series-${++n}`,
+  });
+  t.after(() => pj.close());
+  const big = (m: number): MailboxChange => ({
+    kind: "state",
+    mailbox: join(root, "mailboxes", mailboxName(m)),
+  });
+  const dir = join(root, "journal");
+  // Fill the first segment until the next notice must rotate.
+  let m = 0;
+  pj.notices.announce(big(++m));
+  pj.notices.flush();
+  const epoch = readdirSync(dir).find((e) => /^[0-9a-f]{32}$/.test(e))!;
+  const batches: JournalBatch[] = [];
+  const reader = createJournalFollower({ journalDir: dir, settings: () => s, clock });
+  t.after(() => reader.close());
+  reader.subscribe((b) => batches.push(b));
+  reader.poll(); // baseline
+  const segment = join(dir, epoch, HOST, "series-1", "000000000001.seg");
+  while (nodeFs.statSync(segment).size < 65536 - 400) {
+    pj.notices.announce(big(++m));
+    pj.notices.flush();
+  }
+  rmSync(join(dir, epoch, HOST, "series-1"), { recursive: true });
+  for (let i = 0; i < 4; i++) {
+    pj.notices.announce(big(++m));
+    pj.notices.flush();
+  }
+  assert.ok(existsSync(join(dir, epoch, HOST, "series-2")), "a new series opened");
+  assert.ok(!warnings.some((w) => /Free disk space/.test(w)), warnings.join("\n"));
+  assert.equal(pj.notices.stats().state, "open");
+  reader.poll();
+  assert.ok(batches.at(-1)!.changed.some((c) => c.mailbox === mailboxName(m)));
+});
+
+test("a follower skips the vanish of a series it had retired with nothing left to read, and still reports one it had not caught up with", (t) => {
+  // Kills (follower): dropping the retired-and-drained condition in #dropVanished (every removal
+  // then sends every follower into a reconcile scan), or skipping a retired series that was not
+  // drained (one the follower last read new bytes from without an idle pass since).
+  const { dir, t0 } = setup(t);
+  deadSeries(dir, "done", t0);
+  const behind = openSeries(dir, "behind");
+  t.after(() => behind.close());
+  const clock = new FakeClock(Date.now());
+  const s = settingsWith({ journal: { mode: "shadow" } });
+  const follower = createJournalFollower({ journalDir: dir, settings: () => s, clock });
+  t.after(() => follower.close());
+  const batches: JournalBatch[] = [];
+  follower.subscribe((b) => batches.push(b));
+  follower.poll(); // baseline: both resume at their recorded end
+  follower.poll(); // an idle pass: both drained
+  behind.append(notice(mailboxName(2)));
+  follower.poll(); // reads it: "behind" is not known to be drained until an idle pass
+  clock.advance(s.journal.registryStaleMs + s.journal.registryRefreshMs);
+  follower.poll(); // both quiet with no live record: retired
+  for (const name of ["done", "behind"]) rmSync(join(dir, EPOCH, HOST, name), { recursive: true });
+  follower.poll();
+  assert.deepEqual(batches.at(-1)!.reconcile, [{ kind: "vanished", series: `${HOST}/behind` }]);
 });

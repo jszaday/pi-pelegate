@@ -26,6 +26,7 @@ import { isIdentifier } from "../journal/format.ts";
 import { nodeJournalFs, type JournalFs } from "../journal/fs.ts";
 import { migrate, type MigrationLock } from "../journal/migration.ts";
 import { encodeNotice, scopeDigest, type Notice } from "../journal/notice.ts";
+import { JournalError } from "../journal/errors.ts";
 import { SeriesWriter } from "../journal/writer.ts";
 import type { JournalFollower } from "../ports/journal-follower.ts";
 import type { JournalSweepReport } from "../ports/journal-sweep.ts";
@@ -406,7 +407,7 @@ class Notifier implements JournalNotifier {
     return this.#failedAt === undefined ? "idle" : "failing";
   }
 
-  #announce({ change, at }: Queued): void {
+  #announce({ change, at }: Queued, retried = false): void {
     if (this.#closed) return;
     const { journal } = this.#o.settings();
     if (journal.mode === "scan") return;
@@ -445,6 +446,13 @@ class Notifier implements JournalNotifier {
     try {
       open.writer.append(encodeNotice(notice));
     } catch (error) {
+      // A rotation found the series removed under it (design section 7.4): end it and append this
+      // notice to a new series, once; a second failure is an ordinary one.
+      if (error instanceof JournalError && error.code === "series-removed" && !retried) {
+        this.#replaceRemoved(open);
+        this.#announce({ change, at }, true);
+        return;
+      }
       this.#drop(1);
       this.#fail(
         `journal notice write failed (${message(error)}); sessions fall back to the reconcile scan within journal.reconcileMs; free space under the data root or set journal.mode to scan`,
@@ -627,9 +635,10 @@ class Notifier implements JournalNotifier {
    * Design section 7.4 (#256): a series whose segment path is gone or names another file was removed
    * under this writer (by the retention sweep, which judged it dead, or by forget-host), so its
    * notices land in an unlinked file no reader lists. The series is closed as on a clean close (lock
-   * released, registry record removed, not rewritten) and the next notice opens a new one; readers
-   * saw the series vanish and ran the reconcile scan, which covers the notices written meanwhile. A
-   * check that fails for another reason keeps the series: only "not found" or another file is proof.
+   * released, registry record removed, not rewritten) and the next notice opens a new one. Notices
+   * appended between the removal and this check reach no reader and raise no reason to reconcile:
+   * only the periodic reconcile scan covers them, within journal.reconcileMs. A check that fails
+   * for another reason keeps the series: only "not found" or another file is proof.
    */
   #seriesRemoved(open: Open): boolean {
     let intact: boolean;
@@ -639,14 +648,19 @@ class Notifier implements JournalNotifier {
       return false;
     }
     if (intact) return false;
+    this.#replaceRemoved(open);
+    return true;
+  }
+
+  /** Ends a series removed under this writer, as on a clean close; the next notice opens a new one. */
+  #replaceRemoved(open: Open): void {
     this.#open = undefined;
     this.#teardown(open, "clean");
     try {
       this.#o.logger?.warn(
-        `journal series ${open.hostId}/${open.series} was removed while this session wrote to it (a retention sweep judged its writer gone, or forget-host removed the host); a new series opens with the next notice, and sessions covered the interval with the reconcile scan`,
+        `journal series ${open.hostId}/${open.series} was removed while this session wrote to it (a retention sweep judged its writer gone, or forget-host removed the host); a new series opens with the next notice. Notices written to it since the removal reach no reader; the periodic reconcile scan covers them within journal.reconcileMs`,
       );
     } catch {}
-    return true;
   }
 
   /** Enters `failing`: raises the episode's one issue, abandons the open series and starts the retry window. */

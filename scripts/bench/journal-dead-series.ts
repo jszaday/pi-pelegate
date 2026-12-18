@@ -9,6 +9,12 @@
 //   steady poll  an idle poll once the dead series are retired: the host directory listing only
 //   sweep        one pass of store/journal-sweep.ts over the tree (then everything is measured again)
 // Calls are deterministic; times are medians of --reps runs on this machine and only illustrate.
+//   node scripts/bench/journal-dead-series.ts --foreign 1000,10000 [--delay-ms 0,1]
+// Instead: one sweep over N series of another host that are all within
+// journal.foreignSeriesRetentionMs (a record and a segment each, refreshed a minute ago), so none may
+// go. Measured: the sweep's file calls, its wall time, and the longest stretch in which it held the
+// event loop (the largest gap between turns of a timer that asks for one every millisecond). With
+// --delay-ms each file call first spins for that long, as on a slow or network file system.
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -33,6 +39,10 @@ const flag = (name: string, fallback: string): string => {
   return i < 0 ? fallback : args[i + 1]!;
 };
 const sizes = flag("sizes", "0,1000,10000").split(",").map(Number);
+const foreign = args.includes("--foreign")
+  ? flag("foreign", "1000,10000").split(",").map(Number)
+  : undefined;
+const delays = flag("delay-ms", "0").split(",").map(Number);
 const reps = Number(flag("reps", "7"));
 const LIVE = 8;
 const EPOCH = "0123456789abcdef0123456789abcdef";
@@ -121,6 +131,79 @@ function measure(dir: string): Record<string, { calls: number; ms: number }> {
   return Object.fromEntries(
     Object.entries(out).map(([k, v]) => [k, { calls: median(v.calls), ms: median(v.ms) }]),
   );
+}
+
+const { nodeSweepFs } = await import(`${root}src/store/journal-sweep.ts`);
+const { encodeJsonBody: encodeRecord } = await import(`${root}src/journal/format.ts`);
+
+async function foreignSweep(n: number, delayMs: number): Promise<string> {
+  const dir = tree(0);
+  const other = "bench-other";
+  const at = Date.now() - 60_000;
+  for (let i = 0; i < n; i++) {
+    const series = `young-${i}`;
+    const seriesDir = join(dir, EPOCH, other, series);
+    mkdirSync(seriesDir, { recursive: true });
+    writeFileSync(join(seriesDir, segmentName(1)), "x");
+    mkdirSync(join(dir, "registry", other), { recursive: true });
+    writeFileSync(
+      join(dir, "registry", other, `${series}.json`),
+      encodeRecord({ series, refreshedAt: at, dropped: 0, runId: randomUUID(), pid: 1 }),
+    );
+  }
+  let fsCalls = 0;
+  const spin = (): void => {
+    const until = performance.now() + delayMs;
+    while (performance.now() < until);
+  };
+  const fs = Object.fromEntries(
+    Object.entries(nodeSweepFs).map(([k, f]) => [
+      k,
+      (...a: unknown[]) => {
+        fsCalls += 1;
+        if (delayMs > 0) spin();
+        return (f as (...x: unknown[]) => unknown)(...a);
+      },
+    ]),
+  );
+  let last = performance.now();
+  let longest = 0;
+  const timer = setInterval(() => {
+    const t = performance.now();
+    longest = Math.max(longest, t - last);
+    last = t;
+  }, 1);
+  try {
+    const t = performance.now();
+    last = t;
+    const report = await sweepJournal({
+      journalDir: dir,
+      hostId: HOST,
+      settings: () => settings,
+      clock: {
+        now: () => Date.now(),
+        sleep: (ms: number) => new Promise((resolve) => setTimeout(resolve, ms)),
+      },
+      runId: () => randomUUID(),
+      locks: nodeSeriesLocks(join(dir, "..", "locks"), HOST),
+      fs,
+    });
+    const wall = performance.now() - t;
+    longest = Math.max(longest, performance.now() - last);
+    return `| ${n} | ${delayMs} | ${fsCalls} | ${wall.toFixed(0)} | ${longest.toFixed(1)} | ${report.removedSeries} |`;
+  } finally {
+    clearInterval(timer);
+    rmSync(join(dir, ".."), { recursive: true, force: true });
+  }
+}
+
+if (foreign !== undefined) {
+  console.log(`Node ${process.version}, foreign series within the window, one sweep each`);
+  console.log("| series | delay ms/call | file calls | wall ms | longest hold ms | removed |");
+  console.log("| --- | --- | --- | --- | --- | --- |");
+  for (const delayMs of delays)
+    for (const n of foreign) console.log(await foreignSweep(n, delayMs));
+  process.exit(0);
 }
 
 const rows: string[] = [];

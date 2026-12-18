@@ -71,11 +71,11 @@ export const journalSection = section({
       "How long a dead series' newest segment is kept before the retention sweep removes the series. Raised to twice journal.reconcileMs if lower, so a reader that lagged by a whole reconcile interval still finds its segment.",
   }),
   foreignSeriesRetentionMs: ms({
-    default: 604800000,
-    minimum: 86400000,
+    default: 86400000,
+    minimum: 3600000,
     maximum: 7776000000,
     description:
-      "How long a series of another host identifier is kept, after its presence record was last refreshed and its newest segment last written, before the retention sweep removes it. A writer on another host cannot be proven dead from here, so its series only ages out: a live writer refreshes its record every journal.registryRefreshMs, and one that comes back after this long opens a new series at its next refresh. Raised to journal.segmentRetentionMs if lower.",
+      "How long a series of another host identifier is kept, after its presence record was last refreshed and its newest segment last written, before the retention sweep removes it. A writer on another host cannot be proven dead from here, so its series only ages out: a live writer refreshes its record every journal.registryRefreshMs, and one that comes back after this long opens a new series at its next refresh or rotation; the notices it wrote meanwhile reach no reader, and the periodic reconcile scan (journal.reconcileMs) finds their changes. Until then every reader lists each dead host's directory on every poll. Raised to journal.segmentRetentionMs if lower.",
   }),
   frameMaxBytes: bytes({
     default: 4096,

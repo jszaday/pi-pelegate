@@ -16,21 +16,29 @@
 //   directories, their files, its record) was written within `journal.segmentRetentionMs`, and
 //   (3) the sweep claims its series lock: an absent lock, or one whose holder the lock code proves
 //   gone on this host (pid plus, on Linux, boot id and start ticks, so a reused pid is not the
-//   writer). A live holder keeps the series; a lock that cannot be verified keeps it and raises one
-//   issue asking the owner to look (red line 5). Under the lock the record and the newest time are
-//   read again and must be unchanged; then the segment directories are removed, the record last,
-//   and the lock released, so a crash part-way leaves a state the next sweep finishes.
+//   writer). A live holder keeps the series (`keptLive`, which also counts a lock held by another
+//   session's sweep of the same series at that moment); a lock that cannot be verified keeps it,
+//   and the pass raises one issue naming a few such series and counting the rest, asking the owner
+//   to look (red line 5). Under the lock the record and the newest time are read again and must be
+//   unchanged; then the segment directories are removed, the record last, and the lock released,
+//   so a crash part-way leaves a state the next sweep finishes. Two sweeps of one host at once are
+//   expected: a series or segment the other one removed first is "already gone", never an issue.
 // - A series of ANOTHER host identifier cannot be proven dead here (its pid means nothing on this
 //   machine, #40), so it only ages out: nothing of it written, and its record not refreshed, within
-//   `journal.foreignSeriesRetentionMs` (a week by default). Its lock is never claimed or touched.
-//   The identity re-check is the same (record bytes and newest time unchanged right before the
-//   removal). A host that is in fact alive after that long loses only a gap: its writer sees its
-//   segment path gone at its next registry refresh and opens a new series, and readers saw the
-//   series vanish and ran the reconcile scan (section 7.4).
+//   `journal.foreignSeriesRetentionMs` (a day by default; section 12.5 says why, and that this
+//   reading of red line 5 awaits the owner's sign-off). Its lock is never claimed or touched, so the
+//   lock of a crashed foreign process stays until `pelegate journal forget-host`. The identity
+//   re-check is the same. A host that is in fact alive after that long loses notices, not only
+//   time: its writer finds the series gone at its next registry refresh or segment rotation,
+//   whichever comes first, and opens a new series, but notices it appended in between went to
+//   files no reader will open; readers that had the series saw it vanish and ran the reconcile
+//   scan, and those notices are found only by the periodic reconcile scan, within
+//   `journal.reconcileMs` (section 7.4).
 // - Readers are not tracked. A follower polls every `mailbox.watchFallbackPollMs` (1 s), so a series
 //   untouched for `journal.segmentRetentionMs` (ten minutes, at least two reconcile intervals) was
 //   read long ago; one that lagged past that sees the series vanish (`vanished`) or a segment go
-//   (`missing-segment`), both reasons to reconcile, so the cost is a scan, never a lost change.
+//   (`missing-segment`), both reasons to reconcile, so the cost is a scan, never a lost change. A
+//   follower that had read a series to its end and retired it does not report its removal.
 // - Leftovers: abandoned temporary files of the atomic writes (`<name>.<pid>.<hex>.tmp`) in this
 //   host's registry and stats directories once older than `journal.segmentRetentionMs` and their pid
 //   is not alive here (a live pid, even a reused one, keeps the file); another host's, and the
@@ -42,9 +50,16 @@
 //   the host's window; the marker's epoch and this host's directory in it are never removed, and
 //   when the marker cannot be read no epoch is treated as old.
 // - Nothing follows a symlink: every entry is judged by lstat, and only real directories and regular
-//   files are removed. Every removal takes a turn of the event loop, and every
-//   `mailbox.gcBatchSize` series checked another, so a store with thousands of dead series never
-//   freezes the session.
+//   files are removed. That includes the journal directory itself: when it is a link the sweep
+//   removes nothing and raises one issue.
+// - Turns: discovery lists names only, one call per directory with a turn of the event loop after
+//   each; judgement then looks at the cheapest evidence first (the record's mtime and refresh time,
+//   then each directory's mtime) and lists segments only for a series that may be old, so a live or
+//   young series costs one to three calls; every removal takes a turn, and every
+//   `mailbox.gcBatchSize` series judged another. Measured with scripts/bench/journal-dead-series.ts
+//   --foreign, one sweep over 10,000 series of another host all within the window: 10,032 file calls
+//   and at most 28 ms without a turn on one machine (60,056 calls and 79 ms before the cheap look), and
+//   with 1 ms per file call, 1,000 such series hold the loop at most 19 ms (1.08 s before).
 // - Never throws for a file-system problem: each is an issue (capped at `mailbox.issueLimit`) and the
 //   rest of the pass goes on; only an abort rejects.
 import { lstatSync, readFileSync, readdirSync, rmdirSync, unlinkSync } from "node:fs";
@@ -70,6 +85,7 @@ const RECORD_SUFFIX = ".json"; // pelegate-protocol: a registry record is <serie
 const EPOCH_NAME = /^[0-9a-f]{32}$/; // pelegate-protocol: an epoch directory name (32 lowercase hex, design 5.1)
 const TEMP_NAME = /^.+\.([1-9][0-9]*)\.[0-9a-f]+\.tmp$/; // pelegate-protocol: writeFileAtomic's temporary <name>.<pid>.<hex>.tmp (journal/fs.ts)
 const LOCK_LABEL = "journal series lock";
+const UNVERIFIABLE_SHOWN = 3; // pelegate-protocol: series named in the one unverifiable-lock issue of a pass; the rest are counted
 
 /** What an entry is, by lstat: a symlink is neither a file nor a directory. */
 export interface SweepEntry {
@@ -207,6 +223,16 @@ interface Snapshot {
   newest: number;
 }
 
+/** A record's refreshedAt, or -Infinity when it is unparsable or has none (then its mtime decides). */
+function refreshedAt(record: string): number {
+  try {
+    const parsed = JSON.parse(record) as { refreshedAt?: unknown } | null;
+    if (typeof parsed?.refreshedAt === "number" && Number.isFinite(parsed.refreshedAt))
+      return parsed.refreshedAt;
+  } catch {}
+  return Number.NEGATIVE_INFINITY;
+}
+
 const errorText = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
@@ -252,6 +278,7 @@ class Sweep {
   readonly #settings: Settings;
   readonly #report: JournalSweepReport = emptySweepReport();
   #checked = 0;
+  readonly #unverifiableSeries: string[] = [];
 
   constructor(o: JournalSweepOptions, signal: AbortSignal | undefined) {
     this.#o = o;
@@ -263,7 +290,25 @@ class Sweep {
 
   async run(): Promise<JournalSweepReport> {
     const { journalDir } = this.#o;
-    if (!this.#isDir(journalDir)) return this.#report;
+    let root: SweepEntry;
+    try {
+      root = this.#fs.lstat(journalDir);
+    } catch (error) {
+      if (!isNotFound(error))
+        // else no journal yet
+        this.#issue(
+          `the journal directory ${journalDir} could not be read (${errorText(error)}), so its dead series are not removed. Check its permissions.`,
+        );
+      return this.#report;
+    }
+    if (!root.isDirectory) {
+      // A symlink (or anything else) in the journal's place is not followed, like any other entry;
+      // the writers and readers do follow it, so say once that nothing here is removed.
+      this.#issue(
+        `the journal directory ${journalDir} is not a real directory (a symbolic link?), so its dead series are not removed. Replace the link with the directory it points to.`,
+      );
+      return this.#report;
+    }
     const current = this.#markerEpoch();
     const epochs = this.#names(journalDir).filter(
       (name) => EPOCH_NAME.test(name) && this.#isDir(join(journalDir, name)),
@@ -277,19 +322,27 @@ class Sweep {
       if (!f) byHost.set(series, (f = { dirs: [] }));
       return f;
     };
+    // Discovery lists names only (one call per directory, a turn after each); what each entry is
+    // and how old is judged per series below, where the turns are counted.
     for (const epoch of epochs) {
-      for (const host of this.#hostDirs(join(journalDir, epoch)))
+      for (const host of this.#hostDirs(join(journalDir, epoch))) {
         for (const series of this.#names(join(journalDir, epoch, host)))
-          if (isIdentifier(series) && this.#isDir(join(journalDir, epoch, host, series)))
+          if (isIdentifier(series))
             found(host, series).dirs.push(join(journalDir, epoch, host, series));
+        this.#signal?.throwIfAborted();
+        await this.#turn();
+      }
     }
     const registry = join(journalDir, REGISTRY_DIR);
-    for (const host of this.#hostDirs(registry))
+    for (const host of this.#hostDirs(registry)) {
       for (const file of this.#names(join(registry, host))) {
         if (!file.endsWith(RECORD_SUFFIX)) continue;
         const series = file.slice(0, -RECORD_SUFFIX.length);
         if (isIdentifier(series)) found(host, series).record = join(registry, host, file);
       }
+      this.#signal?.throwIfAborted();
+      await this.#turn();
+    }
 
     const emptied = new Set<string>();
     for (const [host, byHost] of hosts)
@@ -301,6 +354,7 @@ class Sweep {
         }
         await this.#tick();
       }
+    this.#reportUnverifiable();
     await this.#orphanLocks(hosts.get(this.#o.hostId));
     await this.#temporaries(journalDir, registry);
     await this.#emptyDirs(journalDir, registry, epochs, current, emptied);
@@ -318,8 +372,11 @@ class Sweep {
     const recordWindow = own ? registryStaleMs : foreignSeriesRetentionMs;
     const old = (s: Snapshot): boolean =>
       this.#now - s.newest > window && this.#now - s.recordAt > recordWindow;
-    let before: Snapshot;
+    let before: Snapshot | undefined;
     try {
+      // The cheap look first: a live or young series costs its record and its directories' own
+      // times, and only a candidate has its segments listed.
+      if (!this.#mayBeOld(f, Math.max(window, recordWindow), window)) return false;
       before = this.#snapshot(f);
     } catch (error) {
       this.#issue(
@@ -327,7 +384,8 @@ class Sweep {
       );
       return false;
     }
-    if (!old(before)) return false;
+    // Gone (another session's sweep removed it meanwhile), or not a series: nothing to do.
+    if (before === undefined || !old(before)) return false;
     let release: (() => void) | undefined;
     if (own) {
       const claimed = this.#claim(host, series);
@@ -337,14 +395,13 @@ class Sweep {
     try {
       // The identity re-check, under the lock for this host: nothing of the series changed since it
       // was judged (a live writer would have refreshed its record or appended).
-      let after: Snapshot;
-      try {
-        after = this.#snapshot(f);
-      } catch (error) {
-        if (!isNotFound(error)) throw error;
-        return false; // another sweep removed it meanwhile
-      }
-      if (after.record !== before.record || after.newest !== before.newest || !old(after))
+      const after = this.#snapshot(f);
+      if (
+        after === undefined ||
+        after.record !== before.record ||
+        after.newest !== before.newest ||
+        !old(after)
+      )
         return false;
       return await this.#remove(host, series, f);
     } catch (error) {
@@ -403,19 +460,73 @@ class Sweep {
 
   #unverifiable(host: string, series: string, cause: string): void {
     this.#report.keptUnverifiable += 1;
+    this.#unverifiableSeries.push(`${host}/${series} (${cause})`);
+  }
+
+  /** One issue per pass for every series kept unverifiable, with the count and the first few. */
+  #reportUnverifiable(): void {
+    const all = this.#unverifiableSeries.sort();
+    if (all.length === 0) return;
+    const shown = all.slice(0, UNVERIFIABLE_SHOWN).join(", ");
+    const more =
+      all.length > UNVERIFIABLE_SHOWN ? ` and ${all.length - UNVERIFIABLE_SHOWN} more` : "";
     this.#issue(
-      `journal series ${host}/${series} looks dead but its writer cannot be proven gone (${cause}), so it was kept; nothing is removed by guess. If no pelegate process on this host writes it, remove its series lock under the data root's locks directory by hand, and the next sweep removes the series.`,
+      `${all.length} journal series look dead but their writers cannot be proven gone, so they were kept; nothing is removed by guess: ${shown}${more}. If no pelegate process on this host writes one, remove its series lock under the data root's locks directory by hand, and the next sweep removes the series.`,
     );
   }
 
-  #snapshot(f: Found): Snapshot {
-    let newest = Number.NEGATIVE_INFINITY;
+  /**
+   * False when the series is certainly too young to remove, judged without listing it: its record's
+   * mtime and refreshedAt within `recordYoung`, or a directory's own mtime (a new segment renames
+   * into it) within `dirYoung`. Also false for an entry that is not a real directory (a symlink is
+   * never a series). True means only that the full snapshot must decide.
+   */
+  #mayBeOld(f: Found, recordYoung: number, dirYoung: number): boolean {
+    if (f.record !== undefined) {
+      try {
+        const entry = this.#fs.lstat(f.record);
+        if (this.#now - entry.mtimeMs <= recordYoung) return false;
+        if (entry.isFile) {
+          const at = refreshedAt(Buffer.from(this.#fs.readFile(f.record)).toString("utf8"));
+          if (this.#now - at <= recordYoung) return false;
+        }
+      } catch (error) {
+        if (!isNotFound(error)) throw error;
+      }
+    }
     for (const dir of f.dirs) {
-      const d = this.#fs.lstat(dir);
-      if (!d.isDirectory)
-        throw Object.assign(new Error(`${dir} is not a directory`), { code: "ENOTDIR" });
+      try {
+        const d = this.#fs.lstat(dir);
+        if (!d.isDirectory || this.#now - d.mtimeMs <= dirYoung) return false;
+      } catch (error) {
+        if (!isNotFound(error)) throw error;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Everything the judgement and its re-check compare. Undefined when nothing of the series is left
+   * (another session's sweep removed it: already gone, not a problem) or an entry is not a real
+   * directory. Directories that vanished are left out.
+   */
+  #snapshot(f: Found): Snapshot | undefined {
+    let newest = Number.NEGATIVE_INFINITY;
+    let present = 0;
+    for (const dir of f.dirs) {
+      let d: SweepEntry;
+      let names: string[];
+      try {
+        d = this.#fs.lstat(dir);
+        if (!d.isDirectory) return undefined;
+        names = this.#fs.list(dir);
+      } catch (error) {
+        if (isNotFound(error)) continue;
+        throw error;
+      }
+      present += 1;
       newest = Math.max(newest, d.mtimeMs);
-      for (const name of this.#fs.list(dir)) {
+      for (const name of names) {
         try {
           newest = Math.max(newest, this.#fs.lstat(join(dir, name)).mtimeMs);
         } catch (error) {
@@ -430,28 +541,29 @@ class Sweep {
         const entry = this.#fs.lstat(f.record);
         if (!entry.isFile) throw new Error(`${f.record} is not a regular file`);
         record = Buffer.from(this.#fs.readFile(f.record)).toString("utf8");
-        let refreshedAt = Number.NEGATIVE_INFINITY;
-        try {
-          const parsed = JSON.parse(record) as { refreshedAt?: unknown } | null;
-          if (typeof parsed?.refreshedAt === "number" && Number.isFinite(parsed.refreshedAt))
-            refreshedAt = parsed.refreshedAt;
-        } catch {
-          // An unparsable record is judged by its mtime alone.
-        }
         // The newer of the two, so neither a record written with a clock behind nor a stale
         // timestamp copied into a fresh file makes a live writer look old.
-        recordAt = Math.max(refreshedAt, entry.mtimeMs);
+        recordAt = Math.max(refreshedAt(record), entry.mtimeMs);
+        present += 1;
       } catch (error) {
         if (!isNotFound(error)) throw error;
       }
     }
+    if (present === 0) return undefined;
     return { record, recordAt, newest: Math.max(newest, recordAt) };
   }
 
   /** Segment directories first, the record last: a crash part-way leaves what the next sweep finishes. */
   async #remove(host: string, series: string, f: Found): Promise<boolean> {
     for (const dir of f.dirs) {
-      for (const name of this.#fs.list(dir)) {
+      let names: string[];
+      try {
+        names = this.#fs.list(dir);
+      } catch (error) {
+        if (isNotFound(error)) continue; // already gone
+        throw error;
+      }
+      for (const name of names) {
         const path = join(dir, name);
         let entry: SweepEntry;
         try {

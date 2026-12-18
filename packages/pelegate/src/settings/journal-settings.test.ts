@@ -26,7 +26,7 @@ test("journal defaults and bounds are those of design section 12.8", () => {
     registryRefreshMs: [30000, 1000, 600000],
     registryStaleMs: [90000, 2000, 1800000],
     statsRetentionMs: [604800000, 3600000, 2592000000],
-    foreignSeriesRetentionMs: [604800000, 86400000, 7776000000],
+    foreignSeriesRetentionMs: [86400000, 3600000, 7776000000],
     retryMs: [60000, 1000, 3600000],
     appendAttempts: [2, 1, 5],
     queueMaxNotices: [1024, 16, 65536],
@@ -181,10 +181,10 @@ const BREAKS: [string, Record<string, unknown>, string, number, Record<string, u
   ],
   [
     "a foreign series is kept at least as long as a dead series of this host (foreign retention raised)",
-    { journal: { segmentRetentionMs: 604800000, foreignSeriesRetentionMs: 86400000 } },
+    { journal: { segmentRetentionMs: 604800000 } },
     "journal.foreignSeriesRetentionMs",
     604800000,
-    { journal: { segmentRetentionMs: 86400000, foreignSeriesRetentionMs: 86400000 } }, // equal is fine
+    { journal: { segmentRetentionMs: 86400000 } }, // equal to the default foreign retention is fine
   ],
 ];
 

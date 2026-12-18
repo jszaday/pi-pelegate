@@ -206,3 +206,51 @@ for (const mode of ["shadow", "scan"] as const) {
     assert.equal(subscribers, before, "and does not hear the follower");
   });
 }
+
+// #256: the composition root hands the retention lifecycle the process journal, so the journal's
+// dead-series removal runs with every retention pass.
+test("owner side: the retention lifecycle runs the process journal's sweep", async (t) => {
+  const w = serviceWorld();
+  t.after(w.cleanup);
+  let sweeps = 0;
+  const journal = createProcessJournal({
+    dataRoot: w.dir,
+    settings: () => w.settings,
+    clock: w.clock,
+    host: () => ({ ok: true, hostId: "host-a", hostname: "alpha" }),
+    runId: () => randomUUID(),
+    pid: process.pid,
+    version: "test",
+  });
+  t.after(() => journal.close());
+  const spied = {
+    ...journal,
+    sweep: (signal?: AbortSignal) => {
+      sweeps += 1;
+      return journal.sweep(signal);
+    },
+  };
+  const side = new OwnerSide({
+    common: w.deps,
+    hc: w.hc,
+    stores: {
+      dataRoot: w.dir,
+      store: w.store,
+      evidence: w.evidence,
+      sessions: {} as never,
+      journal: spied,
+    },
+    notifier: w.notifier,
+    catalog: {} as never,
+    deps: { host: {} } as never,
+    ownerModel: () => undefined,
+    retention: true,
+  } satisfies OwnerSideInput);
+  const retention = side.retention!;
+  t.after(() => retention.stop());
+  await retention.start();
+  await w.clock.advanceAsync(0);
+  // The store's sweep runs first on real files, which the fake clock cannot flush.
+  await retention.whenIdle();
+  assert.equal(sweeps, 1);
+});

@@ -14,9 +14,9 @@ export interface JournalSweepReport {
   removedTemporaries: number;
   /** Empty host and epoch directories. */
   removedDirectories: number;
-  /** Series of this host that were old enough but whose writer is alive (the lock is held). */
+  /** Series of this host that were old enough but whose lock is held by a live process: their writer, or another session's sweep of the same series at that moment. */
   keptLive: number;
-  /** Series that were old enough but whose writer could not be proven gone; each is an issue. */
+  /** Series that were old enough but whose writer could not be proven gone; the pass raises one issue for all of them. */
   keptUnverifiable: number;
   /** Problems the owner should look at; stable text per cause, so the lifecycle alerts once. */
   issues: string[];
