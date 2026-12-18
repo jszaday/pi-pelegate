@@ -37,16 +37,16 @@ test("journal defaults and bounds are those of design section 12.8", () => {
   }
 });
 
-test("journal.mode is scan or shadow, defaults to shadow and rejects every other value", () => {
-  assert.equal(DEFAULTS.journal.mode, "shadow");
+test("journal.mode is scan or shadow, defaults to scan (#254: the timing rule did not pass) and rejects every other value", () => {
+  assert.equal(DEFAULTS.journal.mode, "scan");
   assert.equal(
-    resolveSettings({ journal: { mode: "scan" } }, undefined, false).settings.journal.mode,
-    "scan",
+    resolveSettings({ journal: { mode: "shadow" } }, undefined, false).settings.journal.mode,
+    "shadow",
   );
   assert.equal(FIELD_BY_KEY.get("journal.mode")!.projectOverridable, false);
   for (const bad of ["journal", "auto", "", 1]) {
     const r = resolveSettings({ journal: { mode: bad } }, undefined, false);
-    assert.equal(r.settings.journal.mode, "shadow", String(bad));
+    assert.equal(r.settings.journal.mode, "scan", String(bad));
     assert.match(msgs(r), /journal\.mode/, String(bad));
   }
 });

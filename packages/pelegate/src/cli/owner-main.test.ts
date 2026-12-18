@@ -47,7 +47,7 @@ function fixture(
   mkdirSync(agentDir, { recursive: true });
   const clock = new FakeClock(1700000000000);
   const logger = new CapturingLogger();
-  const settings = settingsWith();
+  const settings = settingsWith(options.journal ? { journal: { mode: "shadow" } as never } : {});
   const hc = new FakeHc({ now: () => clock.now(), coreId: "core-1" });
   const store = new FileMailboxStore({
     mailboxRoot: join(agentDir, "pelegate", "mailboxes"),

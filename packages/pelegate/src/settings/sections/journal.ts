@@ -16,9 +16,9 @@ export const journalSection = section({
   mode: Type.Unsafe<JournalMode>({
     type: "string",
     enum: [...JOURNAL_MODES],
-    default: "shadow",
+    default: "scan",
     description:
-      'Whether sessions announce store writes in the mailbox change journal. "shadow" (default): every write appends a notice and nothing reads it yet; discovery stays on the watch and poll, so behaviour is unchanged except for the journal files under the data root. "scan": no journal file is created or written, and a delegated agent follows its owner\'s value. Costs one small append per store write; set "scan" if the data root is on a slow network mount.',
+      'Whether sessions announce store writes in the mailbox change journal. "scan" (default): no journal file is created or written, and a delegated agent follows its owner\'s value. "shadow" (opt-in): every write queues a notice that is appended just after the write returns, and the owner compares notices with its own walk and records agreement counters; nothing acts on a notice, so discovery stays on the watch and poll. Shadow costs about 5 percent on a burst of store writes and adds files under the data root. It is off by default because its measured write cost exceeded the pre-registered 5 percent gate on Node 22.',
   }),
   retryMs: ms({
     default: 60000,
@@ -39,7 +39,7 @@ export const journalSection = section({
     minimum: 16,
     maximum: 65536,
     description:
-      "Notices a session holds between a store write and the journal append, which runs just after the write returns, off its path. When the queue is full new notices are dropped (counted, one warning per episode); the reconcile scan still finds the change. The default is a burst of about a thousand writes within one event-loop turn; each queued notice is a few hundred bytes.",
+      "Notices a session holds between a store write and the journal append, which runs just after the write returns, off its path. When the queue is full new notices are dropped (counted); one warning is logged per episode, which starts when the queue first fills and ends when a drain appends notices again; the reconcile scan still finds the change. The default is a burst of about a thousand writes within one event-loop turn; each queued notice is a few hundred bytes.",
   }),
   reconcileMs: ms({
     default: 60000,

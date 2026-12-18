@@ -746,6 +746,12 @@ test("hook rewake puts back the entries it already claimed when a later claim fa
 
 test("a child whose owner snapshot says shadow announces its writes in its own series", async (t) => {
   const f = await fixture(t);
+  const shadowOwner = structuredClone(f.w.settings);
+  shadowOwner.journal.mode = "shadow";
+  f.store.writeBootstrap(f.mailbox, {
+    ...f.store.readBootstrap(f.mailbox)!,
+    settings: serializeSettings(shadowOwner),
+  });
   const child = f.open(
     {},
     {

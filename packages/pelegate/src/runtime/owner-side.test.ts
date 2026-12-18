@@ -79,9 +79,11 @@ for (const mode of ["shadow", "scan"] as const) {
     t.after(w.cleanup);
     const settings = structuredClone(w.settings);
     settings.journal.mode = mode;
+    const shadowSettings = structuredClone(w.settings);
+    shadowSettings.journal.mode = "shadow";
     const journal = createProcessJournal({
       dataRoot: w.dir,
-      settings: () => w.settings, // always shadow: a scan owner's journal exists, its shadow must not
+      settings: () => shadowSettings, // always shadow: a scan owner's journal exists, its shadow must not
       clock: w.clock,
       host: () => ({ ok: true, hostId: "host-a", hostname: "alpha" }),
       runId: () => randomUUID(),

@@ -50,7 +50,7 @@ const change = (patch: Partial<MailboxChange> = {}): MailboxChange => ({
 });
 
 function make(patch: Partial<JournalNotifierOptions> = {}, journal: Record<string, unknown> = {}) {
-  const settings = settingsWith({ journal: journal as never });
+  const settings = settingsWith({ journal: { mode: "shadow", ...journal } as never });
   const host: HostResolution = { ok: true, hostId: HOST, hostname: "alpha" };
   return createJournalNotifier({
     dataRoot: dir,
@@ -254,7 +254,7 @@ test("two notifiers (two processes) get separate series, locks and registry reco
 test("the retry window runs on the monotonic source: a wall-clock step in either direction neither ends nor extends it", () => {
   let mono = 5000;
   const host: HostResolution = { ok: false, message: "no host id" };
-  const settings = settingsWith({ journal: { retryMs: 1000 } as never });
+  const settings = settingsWith({ journal: { mode: "shadow", retryMs: 1000 } as never });
   const n = createJournalNotifier({
     dataRoot: dir,
     settings: () => settings,
@@ -276,4 +276,25 @@ test("the retry window runs on the monotonic source: a wall-clock step in either
   n.announce(change());
   assert.equal(n.stats().failures, 2, "one attempt once monotonic time has passed");
   n.close();
+});
+
+test("the default settings write no journal file: journal.mode is scan unless shadow is chosen (#254)", () => {
+  const settings = settingsWith();
+  const plain = createJournalNotifier({
+    dataRoot: dir,
+    settings: () => settings,
+    clock,
+    logger,
+    host: () => ({ ok: true, hostId: HOST, hostname: "alpha" }),
+    runId: () => randomUUID(),
+    pid: process.pid,
+    version: "test",
+    schedule: (fn) => fn(),
+  });
+  plain.announce(change());
+  plain.announce(change());
+  assert.equal(plain.stats().state, "off");
+  assert.equal(existsSync(join(dir, "journal")), false);
+  assert.equal(existsSync(join(dir, "locks")), false);
+  plain.close();
 });
