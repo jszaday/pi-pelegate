@@ -533,3 +533,49 @@ test("retention: evidence of an undelivered result or of a running mailbox is ne
   );
   assert.equal(w.notifier.alerts.length, 1, "still over the cap, reported once");
 });
+
+test("retention: the journal's dead-series removal runs after each collection, and its issues alert once like the others (#256)", async (t) => {
+  const w = serviceWorld();
+  t.after(w.cleanup);
+  let sweeps = 0;
+  const retention = new RetentionLifecycle({
+    ...w.deps,
+    notifier: w.notifier,
+    recovery: { collectGarbage: async () => empty({ issues: ["mailbox issue"] }) },
+    journal: {
+      sweep: async () => {
+        sweeps += 1;
+        if (sweeps === 3) throw new Error("EIO");
+        return {
+          removedSeries: 1,
+          removedRecords: 0,
+          removedLocks: 0,
+          removedTemporaries: 0,
+          removedDirectories: 0,
+          keptLive: 0,
+          keptUnverifiable: 1,
+          issues: ["journal issue"],
+        };
+      },
+    },
+  });
+  t.after(() => retention.stop());
+  await retention.start();
+  await advance(w, retention, 0);
+  assert.equal(sweeps, 1);
+  await advance(w, retention, w.settings.mailbox.gcIntervalMs);
+  assert.equal(sweeps, 2);
+  const texts = w.notifier.alerts.map((a) => a.text);
+  assert.deepEqual(
+    texts.filter((m) => m === "journal issue").length,
+    1,
+    "alerted once while it persists",
+  );
+  assert.ok(texts.includes("mailbox issue"));
+  await advance(w, retention, w.settings.mailbox.gcIntervalMs);
+  assert.equal(sweeps, 3);
+  assert.ok(
+    w.notifier.alerts.some((a) => /journal sweep failed \(EIO\)/.test(a.text)),
+    "a failed pass is an issue, not a crash of the lifecycle",
+  );
+});

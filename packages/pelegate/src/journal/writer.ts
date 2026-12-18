@@ -172,6 +172,23 @@ export class SeriesWriter {
     );
   }
 
+  /**
+   * Whether the segment this writer appends to is still the file at its path (design section 7.4).
+   * False when the path is gone or names another file: a retention sweep or `forget-host` removed
+   * the series, so appends would land in an unlinked file no reader sees. A writer that is closed
+   * or between rotation steps reports true; any error other than "not found" is thrown.
+   */
+  intact(): boolean {
+    if (this.#fd < 0 || this.#pending) return true;
+    const own = this.#fs.fileId(this.#fd);
+    try {
+      return this.#fs.pathId(join(this.#o.dir, segmentName(this.#segment))) === own;
+    } catch (error) {
+      if (isNotFound(error)) return false;
+      throw error;
+    }
+  }
+
   /** Releases the descriptor. The field is cleared first: a close that throws still frees the fd number. */
   close(): void {
     this.#pending = undefined;
