@@ -1,5 +1,5 @@
 import { deepEqual, equal, ok, rejects } from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
@@ -287,6 +287,39 @@ test("A2 negative control: without PELEGATE_TEST=1 the same path passes the guar
   equal(checkTestSocketGuard({ PELEGATE_TEST: "1" }, path)?.kind, "guard");
   equal(checkTestSocketGuard({}, path), undefined);
   equal(checkTestSocketGuard({ PELEGATE_TEST: "0" }, path), undefined);
+});
+
+test("A2: a symlinked temp root allows sockets under its real path and still refuses others (#248)", () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "pelegate-guard-")));
+  try {
+    // The macOS shape: the temp root is a link (/tmp) whose target (/private/tmp) is where
+    // socket paths resolve to.
+    const real = join(base, "private", "tmp");
+    mkdirSync(join(real, "hc"), { recursive: true });
+    mkdirSync(join(base, "elsewhere"));
+    const link = join(base, "tmp");
+    symlinkSync(real, link);
+    const env = { PELEGATE_TEST: "1" };
+    const guard = (path: string) => checkTestSocketGuard(env, path, link)?.kind;
+    // A socket named through the link is allowed, and so is one named by its real path.
+    equal(guard(join(link, "hc", "hc.sock")), undefined);
+    equal(guard(join(real, "hc", "hc.sock")), undefined);
+    // A socket in a directory that does not exist yet keeps its link form and is still allowed.
+    equal(guard(join(link, "missing", "hc.sock")), undefined);
+    // Outside the temp root, even next to it and with .. through the link, it is refused.
+    equal(guard(join(base, "elsewhere", "hc.sock")), "guard");
+    equal(guard(join(link, "..", "elsewhere", "hc.sock")), "guard");
+    equal(guard(join(real, "..", "hc.sock")), "guard");
+    equal(guard("/run/user/1000/herdr-core/default.sock"), "guard");
+    // The refusal names the real path too, since that is what the socket was compared with.
+    ok(
+      checkTestSocketGuard(env, join(base, "elsewhere", "hc.sock"), link)?.message.includes(
+        `${link} (${real})`,
+      ),
+    );
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
 });
 
 test("close rejects pending calls with kind closed and is idempotent", async () => {
