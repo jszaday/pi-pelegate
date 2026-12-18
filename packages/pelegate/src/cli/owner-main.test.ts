@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
@@ -14,7 +15,9 @@ import { KINDS } from "../kinds/registry.ts";
 import type { HcRunParams } from "../ports/hc.ts";
 import type { PeerService } from "../ports/services.ts";
 import { TOOLS } from "../tools/registry.ts";
+import { createProcessJournal } from "../store/journal-notifier.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
+import { readJournal } from "../../test/support/journal-notices.ts";
 import { createMcpServer } from "./mcp.ts";
 import { openOwnerWakeQueue, ownerWakeKey } from "../adapters/claude-owner-notifier.ts";
 import { openOwnerMcp } from "./owner-main.ts";
@@ -33,7 +36,10 @@ const noPeers: PeerService = {
 };
 
 /** An owner MCP over the fake hc and a temp agent dir; a launched child reports `ready` at once. */
-function fixture(t: TestContext, options: { projectTrusted?: boolean; terminalId?: string } = {}) {
+function fixture(
+  t: TestContext,
+  options: { projectTrusted?: boolean; terminalId?: string; journal?: boolean } = {},
+) {
   const dir = mkdtempSync(join(tmpdir(), "pelegate-owner-main-"));
   const agentDir = join(dir, "agent");
   const cwd = join(dir, "work");
@@ -88,7 +94,21 @@ function fixture(t: TestContext, options: { projectTrusted?: boolean; terminalId
     agentDir,
     ...(options.terminalId !== undefined ? { terminalId: options.terminalId } : {}),
   });
+  // The process journal cli/main.ts builds once and hands to the owner (#254); drained at once.
+  const journal = options.journal
+    ? createProcessJournal({
+        dataRoot: join(agentDir, "pelegate"),
+        settings: () => settings,
+        clock,
+        host: () => ({ ok: true, hostId: "host-a", hostname: "alpha" }),
+        runId: () => randomUUID(),
+        pid: process.pid,
+        version: "0.0.0-test",
+        schedule: (fn) => fn(),
+      })
+    : undefined;
   const owner = openOwnerMcp({
+    ...(journal ? { journal } : {}),
     env: { PATH: "/usr/bin" },
     extensionPath: "/opt/pelegate/src/index.ts",
     claudeMainPath: "/opt/pelegate/src/cli/main.ts",
@@ -118,6 +138,7 @@ function fixture(t: TestContext, options: { projectTrusted?: boolean; terminalId
   });
   t.after(async () => {
     await owner.close();
+    journal?.close();
     rmSync(dir, { recursive: true, force: true });
   });
   const rpc = async (method: string, params?: unknown) =>
@@ -151,6 +172,7 @@ function fixture(t: TestContext, options: { projectTrusted?: boolean; terminalId
     runs,
     alerts,
     owner,
+    journal,
     rpc,
     call,
     until,
@@ -382,4 +404,39 @@ test("close stops the services once and is idempotent", async (t) => {
   await x.owner.close();
   await x.owner.close();
   assert.deepEqual(x.alerts, []);
+});
+
+// #254: cli/main.ts builds one journal per process and passes it as `journal`; the owner's stores must
+// announce through it, and the owner side builds its shadow from its host id.
+test("the owner's stores announce their writes through the journal dep, and the shadow reads it", async (t) => {
+  const x = fixture(t, { journal: true });
+  await x.owner.started;
+  const out = await x.call("delegate_agent", {
+    definition: "generalist",
+    task: "go",
+    label: "kid",
+  });
+  assert.notEqual(out.isError, true, text(out));
+  assert.ok(x.journal!.notices.stats().written > 0, "the delegation's store writes were announced");
+  const series = readJournal(join(x.agentDir, "pelegate"));
+  assert.equal(series.length, 1, "one series for the owner process");
+  assert.ok(series[0]!.notices.length > 0);
+  await x.owner.close();
+  assert.equal(
+    readdirSync(join(x.agentDir, "pelegate", "journal", "stats")).length > 0,
+    true,
+    "the shadow built from the journal's host id wrote its counters at close",
+  );
+});
+
+test("without a journal dep the owner writes no journal (negative control)", async (t) => {
+  const x = fixture(t);
+  await x.owner.started;
+  const out = await x.call("delegate_agent", {
+    definition: "generalist",
+    task: "go",
+    label: "kid",
+  });
+  assert.notEqual(out.isError, true, text(out));
+  assert.equal(existsSync(join(x.agentDir, "pelegate", "journal")), false);
 });
