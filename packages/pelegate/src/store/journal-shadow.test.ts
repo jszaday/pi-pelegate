@@ -565,7 +565,8 @@ test("an idle pass costs the same number of calls for 5 retired series as for 50
     return total;
   };
   const few = measure(5);
-  const many = measure(50);  assert.equal(
+  const many = measure(50);
+  assert.equal(
     many,
     few,
     `calls per idle pass grew with the series count: 5 -> ${few}, 50 -> ${many}`,
