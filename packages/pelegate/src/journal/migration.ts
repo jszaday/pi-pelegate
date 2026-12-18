@@ -362,7 +362,7 @@ export function migrate(o: MigrateOptions): MigrationResult {
     : result;
 }
 
-/** The outcomes of a claim that did not succeed; nothing was read or written under the lock. */
+/** Outcomes after which a ready marker may still be read without the lock. */
 const CLAIM_FAILURES: ReadonlySet<string> = new Set(["busy", "held-other-host", "unverifiable"]);
 
 function migrateUnderLock(o: MigrateOptions): MigrationResult {
