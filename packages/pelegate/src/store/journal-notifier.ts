@@ -220,7 +220,7 @@ class Notifier implements JournalNotifier {
   flush(): void {
     const batch = this.#queue;
     this.#queue = [];
-    this.#queueFullIssued = false;
+    const writtenBefore = this.#written;
     for (const entry of batch) {
       try {
         this.#announce(entry);
@@ -231,6 +231,8 @@ class Notifier implements JournalNotifier {
         );
       }
     }
+    // A queue-full episode ends with a drain that wrote notices; one that wrote nothing (a failing journal) does not.
+    if (this.#written > writtenBefore) this.#queueFullIssued = false;
   }
 
   #raiseQueueFull(max: number): void {
@@ -280,10 +282,11 @@ class Notifier implements JournalNotifier {
     }
     this.#queue = [];
     this.#dropped += pending;
+    // An episode that already warned (queue full, or a failure issue) is not warned about twice.
+    const text = `journal closed with ${pending} pending notices that could not be written (the journal is failing or off): they are dropped and sessions fall back to the reconcile scan within journal.reconcileMs`;
     try {
-      this.#o.logger?.warn(
-        `journal closed with ${pending} pending notices that could not be written (the journal is failing or off): they are dropped and sessions fall back to the reconcile scan within journal.reconcileMs`,
-      );
+      if (this.#issued || this.#queueFullIssued) this.#o.logger?.info(text);
+      else this.#o.logger?.warn(text);
     } catch {}
   }
 
@@ -383,6 +386,7 @@ class Notifier implements JournalNotifier {
     let releaseLock: (() => void) | undefined;
     let writer: SeriesWriter | undefined;
     const registryPath = join(this.#journalDir, REGISTRY_DIR, hostId, `${series}.json`);
+    const seriesDir = join(this.#journalDir, migration.epoch, hostId, series);
     try {
       const lockPath = journalSeriesLockPath(this.#locksDir, hostId, series);
       const owner = { runId, hostId };
@@ -394,7 +398,7 @@ class Notifier implements JournalNotifier {
             owner,
           });
       writer = SeriesWriter.open({
-        dir: join(this.#journalDir, migration.epoch, hostId, series),
+        dir: seriesDir,
         epoch: migration.epoch,
         host: hostId,
         series,
@@ -442,10 +446,24 @@ class Notifier implements JournalNotifier {
         releaseLock?.();
       } catch {}
       this.#removeRegistry(registryPath);
+      this.#removeSeriesDir(seriesDir, series);
       this.#fail(
         `journal unavailable (${message(error)}); no notices are written and sessions fall back to the reconcile scan within journal.reconcileMs; check the permissions and free space of the data root, or set journal.mode to scan; this session retries after journal.retryMs`,
       );
       return false;
+    }
+  }
+
+  /**
+   * Removes the directory of a series whose open failed, so each retry window leaves nothing behind.
+   * Only a directory this attempt made: the series id is fresh and random, and the path must end in it.
+   */
+  #removeSeriesDir(dir: string, series: string): void {
+    if (basename(dir) !== series) return;
+    try {
+      this.#fs.removeDir(dir);
+    } catch {
+      // best effort: an empty or header-only directory is harmless to readers
     }
   }
 

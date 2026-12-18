@@ -3,7 +3,7 @@
 // journal.retryMs has passed, and recovery resumes notices on a NEW series.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
@@ -50,7 +50,7 @@ const logger = (): Logger => ({
 });
 
 function build(extra: Record<string, unknown> = {}) {
-  journal = { retryMs: RETRY_MS, ...extra };
+  journal = { mode: "shadow", retryMs: RETRY_MS, ...extra };
   const settings = settingsWith({ journal: journal as never });
   notifier = createJournalNotifier({
     dataRoot: dir,
@@ -150,6 +150,34 @@ test("a failed series keeps its registry record marked failing through the windo
   assert.equal((again[0]!.stats as { state: string }).state, "failing");
   notifier.close();
   assert.equal(readRegistry(dir).length, 0, "close removes every record, failing ones too");
+});
+
+/** Series directories on disk, whatever their contents: `journal/<epoch>/<host>/<series>`. */
+function seriesDirs(): string[] {
+  const root = join(dir, "journal");
+  if (!existsSync(root)) return [];
+  return readdirSync(root, { withFileTypes: true })
+    .filter((e) => e.isDirectory() && e.name !== "registry" && e.name !== "stats")
+    .flatMap((epoch) => {
+      const host = join(root, epoch.name, HOST);
+      return existsSync(host) ? readdirSync(host).map((s) => join(host, s)) : [];
+    });
+}
+
+test("a series open that fails after its directory exists leaves no orphan directory, over several retry windows", () => {
+  build();
+  fs.fail("mkdir", errno("EACCES"), (args) => String(args[0]).includes("registry"));
+  for (let window = 0; window < 4; window++) {
+    write();
+    assert.equal(notifier.stats().state, "failing");
+    assert.deepEqual(seriesDirs(), [], `window ${window}: the failed series' directory is removed`);
+    clock.advance(RETRY_MS);
+  }
+  assert.equal(warnings.length, 1, "still one issue for the episode");
+  fs.fail("mkdir", null);
+  write();
+  assert.equal(notifier.stats().state, "open");
+  assert.equal(seriesDirs().length, 1, "negative control: a healthy open keeps its directory");
 });
 
 test("ENOSPC on append: one issue, quiet window, then a NEW series; the old one is abandoned cleanly", () => {

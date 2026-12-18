@@ -30,6 +30,7 @@ let clock: FakeClock;
 let mono: number;
 let fs: FaultyFs;
 let warnings: string[];
+let infos: string[];
 let scheduled: (() => void)[];
 let notifier: JournalNotifier;
 
@@ -39,6 +40,7 @@ beforeEach(() => {
   mono = 1000;
   fs = faultyFs();
   warnings = [];
+  infos = [];
   scheduled = [];
 });
 afterEach(() => {
@@ -47,8 +49,15 @@ afterEach(() => {
 });
 
 function make(journal: Record<string, unknown> = {}, patch: Partial<JournalNotifierOptions> = {}) {
-  const settings = settingsWith({ journal: { retryMs: RETRY_MS, ...journal } as never });
-  const logger: Logger = { debug() {}, info() {}, warn: (m) => void warnings.push(m), error() {} };
+  const settings = settingsWith({
+    journal: { mode: "shadow", retryMs: RETRY_MS, ...journal } as never,
+  });
+  const logger: Logger = {
+    debug() {},
+    info: (m) => void infos.push(m),
+    warn: (m) => void warnings.push(m),
+    error() {},
+  };
   notifier = createJournalNotifier({
     dataRoot: dir,
     settings: () => settings,
@@ -181,9 +190,8 @@ test("close drops the queue knowingly when the journal is failing: counted, logg
   notifier.close();
   assert.deepEqual(fs.calls, [], "nothing is attempted against a failing journal");
   assert.equal(notifier.stats().dropped, droppedBefore + 3);
-  assert.equal(warnings.length, 1);
-  assert.match(warnings[0]!, /3 pending notices/);
-  assert.match(warnings[0]!, /reconcile scan/);
+  assert.equal(warnings.length, 0, "the failure episode already warned: the count goes to info");
+  assert.equal(infos.filter((m) => /3 pending notices/.test(m)).length, 1);
 });
 
 test("the gap still runs from the store's rename to the append, queue time included", () => {
@@ -201,4 +209,43 @@ test("a scan-mode announce enqueues nothing and schedules nothing", () => {
   notifier.announce(change(BOX_A, 1));
   assert.equal(scheduled.length, 0);
   assert.deepEqual(fs.calls, []);
+});
+
+const queueWarnings = () => warnings.filter((m) => /queue is full/.test(m));
+
+test("the queue-full warning is once per episode: a flush that wrote nothing does not end it, a successful drain does", () => {
+  make({ queueMaxNotices: 16 });
+  for (let i = 1; i <= 20; i++) notifier.announce(change(BOX_A, i));
+  assert.equal(queueWarnings().length, 1);
+  fs.fail("write", errno("ENOSPC")); // the drain opens the series, then cannot append: nothing is written
+  runScheduled();
+  assert.equal(notifier.stats().state, "failing");
+  for (let i = 21; i <= 40; i++) notifier.announce(change(BOX_A, i));
+  assert.equal(
+    queueWarnings().length,
+    1,
+    "same episode: the drain that wrote nothing did not end it",
+  );
+  fs.fail("write", null);
+  mono += RETRY_MS;
+  runScheduled(); // recovers on a new series and appends: the episode ends
+  assert.ok(notifier.stats().written > 0);
+  for (let i = 41; i <= 70; i++) notifier.announce(change(BOX_A, i));
+  assert.equal(queueWarnings().length, 2, "a new episode warns again");
+});
+
+test("close in an episode that already warned does not warn again, and still counts and informs", () => {
+  make({ queueMaxNotices: 16 });
+  for (let i = 1; i <= 20; i++) notifier.announce(change(BOX_A, i));
+  assert.equal(queueWarnings().length, 1);
+  fs.fail("mkdir", errno("EACCES"), (args) => String(args[0]).includes(`${dir}/journal`));
+  runScheduled();
+  assert.equal(notifier.stats().state, "failing");
+  warnings.length = 0;
+  for (let i = 21; i <= 24; i++) notifier.announce(change(BOX_A, i));
+  const before = notifier.stats().dropped;
+  notifier.close();
+  assert.equal(warnings.length, 0, "no second warning in the episode");
+  assert.equal(notifier.stats().dropped, before + 4);
+  assert.equal(infos.filter((m) => /4 pending notices/.test(m)).length, 1);
 });
