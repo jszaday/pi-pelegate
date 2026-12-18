@@ -1,17 +1,16 @@
 import assert from "node:assert/strict";
-import { execFile, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { availableParallelism, tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import { readKind } from "../scripts/bench/read-kinds.ts";
 import { compare } from "../scripts/bench/verdict.ts";
+import { SMOKE_SHARDS, type Shard, shardScenarios } from "./support/bench-smoke.ts";
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
 const runScript = join(repo, "scripts/bench/run.ts");
-const childScript = join(repo, "scripts/bench/child.ts");
 const realScenarios = join(repo, "scripts/bench/scenarios");
 
 // A scenario that does the same logical read in the way its tree's mode.txt names.
@@ -73,21 +72,6 @@ function fixture(files: Record<string, string> = { "reads.ts": READS }): Fixture
     },
     done: () => rmSync(root, { recursive: true, force: true }),
   };
-}
-
-// Runs fn over items with at most `limit` in flight; results keep the order of items, and the first
-// rejection is thrown once the workers already started have settled.
-async function mapPool<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
-  const results = Array.from({ length: items.length }) as R[];
-  let next = 0;
-  const worker = async () => {
-    while (next < items.length) {
-      const i = next++;
-      results[i] = await fn(items[i]!);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
-  return results;
 }
 
 function bench(f: Fixture, base: string, head: string, extra: string[] = [], env = {}) {
@@ -186,34 +170,25 @@ test("a failing timing child exits 2, not 1", () => {
     f.done();
   }
 });
-// Every shipped scenario, at its smoke size, against this checkout: each must finish and pass its own
-// sanity checks (a scenario that throws, or one whose setup no longer builds what it measures, fails
-// here instead of only when someone runs npm run bench). Skipping is a failure too: this tree has
-// every module the scenarios import. At most one child per available core runs at a time: starting every
-// child at once only oversubscribes a small runner, and the file's time then grows with the scenario count. The journal-*
-// scenarios are left to test/bench-journal-write.test.ts, which runs each at smoke size and asserts
-// its counts: running them here as well added four more children to a file that, on a two-core runner,
-// already sits at about 70% of the suite's 10 s per-file timeout (the unloaded Linux times are in the commit).
-const JOURNAL_PREFIX = "journal-";
-test("every bench scenario runs to completion on this tree (smoke sizes)", async () => {
-  const names = readdirSync(realScenarios)
-    .filter((f) => f.endsWith(".ts") && !f.startsWith(JOURNAL_PREFIX))
-    .map((f) => f.slice(0, -3));
-  assert.ok(names.length > 0, `no scenarios found in ${realScenarios}`);
-  const outcomes = await mapPool(names, availableParallelism(), async (name) => {
-    const { stdout } = await promisify(execFile)(
-      process.execPath,
-      [childScript, "--scenario", name, "--tree", repo, "--smoke"],
-      { encoding: "utf8", timeout: 60_000, maxBuffer: 16 * 1024 * 1024 },
+// The smoke pass over the shipped scenarios lives in test/bench-smoke-*.test.ts, one file per family
+// (test/support/bench-smoke.ts); every scenario must be run by exactly one of them, and every shard
+// needs its file.
+test("every bench scenario belongs to exactly one smoke shard", () => {
+  const all = readdirSync(realScenarios)
+    .filter((f) => f.endsWith(".ts"))
+    .map((f) => f.slice(0, -3))
+    .sort();
+  const shards = (Object.keys(SMOKE_SHARDS) as Shard[]).flatMap(shardScenarios);
+  assert.equal(new Set(shards).size, shards.length, `a scenario is in two shards: ${shards}`);
+  assert.deepEqual([...shards].sort(), all);
+  for (const shard of Object.keys(SMOKE_SHARDS) as Shard[]) {
+    assert.ok(shardScenarios(shard).length > 0, `the ${shard} shard runs nothing`);
+    const file = `bench-smoke-${shard}.test.ts`;
+    assert.match(
+      readFileSync(join(repo, "test", file), "utf8"),
+      new RegExp(`smokeShard\\("${shard}"`),
+      `${file} must run the ${shard} shard`,
     );
-    const line = stdout.split("\n").find((l) => l.startsWith("BENCH_RESULT "));
-    assert.ok(line, `${name}: no BENCH_RESULT line\n${stdout}`);
-    return { name, out: JSON.parse(line.slice("BENCH_RESULT ".length)) };
-  });
-  for (const { name, out } of outcomes) {
-    assert.equal(out.ok, true, `${name} failed:\n${out.error}`);
-    assert.equal(out.result.skipped, undefined, `${name} skipped: ${out.result.skipped}`);
-    assert.ok(out.result.units > 0, `${name} measured no units`);
   }
 });
 
@@ -225,28 +200,4 @@ test("readKind sorts mailbox files by what the store reads them as", () => {
   assert.equal(readKind(`${box}/steer/0001-abc.json`), "record");
   assert.equal(readKind("/proc/sys/kernel/random/boot_id"), "other");
   assert.equal(readKind(`${box}/steer/0001-abc.tmp`), "other");
-});
-
-// The status-cost scenarios exist to count which files the tracker reads; a scenario that counted
-// nothing would pass the smoke test above and compare nothing.
-test("the status-cost scenarios count the state, record and processed reads they exist to compare", async () => {
-  const expected: Record<string, string[]> = {
-    "status-scan-idle": ["read.state"],
-    "status-reload-burst": ["read.state", "read.record", "read.processed"],
-    "status-reload-records": ["read.state", "read.record", "read.processed"],
-  };
-  for (const [name, counters] of Object.entries(expected)) {
-    const { stdout } = await promisify(execFile)(
-      process.execPath,
-      [childScript, "--scenario", name, "--tree", repo, "--smoke"],
-      { encoding: "utf8", timeout: 60_000, maxBuffer: 16 * 1024 * 1024 },
-    );
-    const line = stdout.split("\n").find((l) => l.startsWith("BENCH_RESULT "));
-    assert.ok(line, `${name}: no BENCH_RESULT line\n${stdout}`);
-    const out = JSON.parse(line.slice("BENCH_RESULT ".length));
-    assert.equal(out.ok, true, `${name} failed:\n${out.error}`);
-    for (const counter of counters)
-      assert.ok(out.result.counters[counter] > 0, `${name}: ${counter} is zero\n${line}`);
-    assert.ok(out.result.wallMs > 0, `${name}: no wall time reported`);
-  }
 });
