@@ -68,7 +68,7 @@
 //   The follower is polled `mailbox.watchFallbackPollMs` after the last batch any subscriber caused,
 //   the bound a missed file-system event has on the scan path. A notice for a mailbox that is gone,
 //   not yet written, unreadable or another owner's is a no-op; the reconcile scan finds removals.
-//   There is no walk change to compare, so a shadow passed with it is only closed at stop.
+//   There is no walk change to compare, so a shadow is refused with it (OwnerWatcherDeps).
 
 import { correlate } from "../core/correlation.ts";
 import { inSequence, kindIndex, planDelivery } from "../core/delivery.ts";
@@ -93,7 +93,7 @@ import { listOwnedAgents } from "./shared/owned-agents.ts";
 import { isFenced } from "./shared/stop-fence.ts";
 import { formatOwnerRecord } from "./messaging-format.ts";
 
-export interface OwnerWatcherDeps extends CommonDeps {
+interface OwnerWatcherScanDeps extends CommonDeps {
   store: MailboxStore;
   notifier: Notifier;
   /** Kind registry; default: the shipped KINDS. */
@@ -116,14 +116,26 @@ export interface OwnerWatcherDeps extends CommonDeps {
    * Absent: exactly the behaviour without a journal.
    */
   shadow?: JournalShadow;
-  /**
-   * The journal path (see the header): present, the watcher drains what the journal's notices name
-   * and walks at every reconcile scan, and it watches no mailbox. Absent: the scan path, exactly as
-   * without a journal. The root owns both; the watcher only subscribes, and must subscribe before
-   * the scheduler starts (the watcher's own start walks once anyway).
-   */
-  journal?: OwnerWatcherJournal;
+  journal?: never;
 }
+
+/**
+ * The scan path (`shadow` optional) or the journal path (`journal`), never both: the journal path
+ * makes no walk changes, so a shadow given with it would poll and write counters of notices alone,
+ * which would read as disagreement in the cutover review.
+ */
+export type OwnerWatcherDeps =
+  | OwnerWatcherScanDeps
+  | (Omit<OwnerWatcherScanDeps, "shadow" | "journal"> & {
+      shadow?: never;
+      /**
+       * The journal path (see the header): present, the watcher drains what the journal's notices
+       * name and walks at every reconcile scan, and it watches no mailbox. The root owns both; the
+       * watcher only subscribes, and must subscribe before the scheduler starts (the watcher's own
+       * start walks once anyway).
+       */
+      journal: OwnerWatcherJournal;
+    });
 
 /** What the journal path takes from the composition root. */
 export interface OwnerWatcherJournal {
@@ -189,7 +201,7 @@ class Run {
   readonly foreign = new Set<MailboxId>();
   /** Journal path: the next follower poll, re-armed by every batch whoever polled. */
   poll?: TimerHandle;
-  /** Journal path: the journal is not followed, and that was logged. */
+  /** Journal path: the journal is not followed, and that was logged (once per inactive stretch). */
   inactive = false;
   /**
    * Exited mailboxes with nothing left to deliver, by the content signature they were parked at.
@@ -232,6 +244,11 @@ export class OwnerWatcher implements Lifecycle {
   #shadowPolledAt: number | undefined;
 
   constructor(deps: OwnerWatcherDeps) {
+    // For callers the types do not reach (JavaScript, casts): see OwnerWatcherDeps.
+    if (deps.journal && deps.shadow)
+      throw new Error(
+        "owner watcher: a journal shadow and the journal path were both given; pass the shadow only in shadow mode.",
+      );
     this.#deps = deps;
     this.#kinds = deps.kinds ?? KINDS;
     this.#ownerKinds = this.#kinds
@@ -283,7 +300,7 @@ export class OwnerWatcher implements Lifecycle {
       // The subscription stays; the next mailbox change retries.
       logger.error("owner watcher: first scan failed", { error: errorText(error) });
       this.#deps.notifier.alert(
-        `pelegate could not read this session's agent mailboxes: ${errorText(error)} Fix the problem named above; delivery resumes on the next mailbox change.`,
+        `pelegate could not read this session's agent mailboxes: ${errorText(error)} Fix the problem named above; ${this.#resumes()}`,
         "error",
       );
     }
@@ -353,6 +370,13 @@ export class OwnerWatcher implements Lifecycle {
     this.#shadowNote(run);
   }
 
+  /** When a pass that failed is tried again, for the owner's alert. */
+  #resumes(): string {
+    return this.#deps.journal
+      ? "delivery resumes at the next reconcile scan, within journal.reconcileMs, or sooner for an agent whose mailbox changes."
+      : "delivery resumes on the next mailbox change.";
+  }
+
   /** Drops what the run holds for a mailbox that is no longer this owner's or no longer exists. */
   #forget(run: Run, mailbox: MailboxId): void {
     run.cursor.delete(mailbox);
@@ -394,6 +418,7 @@ export class OwnerWatcher implements Lifecycle {
     if (run.guard.disposed) return;
     this.#armPoll(run);
     if (!batch.active) {
+      // Once per inactive stretch: an active batch ends it.
       if (!run.inactive)
         this.#deps.logger.warn(
           "owner watcher: the change journal is not being followed (journal.mode, or its marker is missing, unreadable or of another major version); new records are delivered by the reconcile scan, within journal.reconcileMs, until it is.",
@@ -550,7 +575,7 @@ export class OwnerWatcher implements Lifecycle {
         run,
         mailbox,
         run.labels.get(mailbox) ?? mailbox,
-        `Reading or delivering this mailbox failed: ${errorText(error)} Fix or remove the file it names; delivery resumes on the next mailbox change.`,
+        `Reading or delivering this mailbox failed: ${errorText(error)} Fix or remove the file it names; ${this.#resumes()}`,
       );
     }
   }
@@ -769,16 +794,19 @@ export class OwnerWatcher implements Lifecycle {
     const { notifier, logger, settings } = this.#deps;
     const attempts = (run.attempts.get(id) ?? 0) + 1;
     run.attempts.set(id, attempts);
-    logger.warn("owner watcher: notifier rejected a notice", {
-      id,
-      attempts,
-      error: errorText(error),
-    });
     const { deliveryMaxAttempts } = settings.mailbox;
+    // Journal path: every reconcile scan retries a spent record, so past the bounded retries it
+    // stays quiet until a receipt clears its count (one warning episode, not one a scan).
+    if (!this.#deps.journal || attempts <= deliveryMaxAttempts)
+      logger.warn("owner watcher: notifier rejected a notice", {
+        id,
+        attempts,
+        error: errorText(error),
+      });
     if (attempts < deliveryMaxAttempts) this.#scheduleRetry(run);
     else if (attempts === deliveryMaxAttempts) {
       notifier.alert(
-        `pelegate could not deliver a ${notice.kind} notice from agent "${notice.from ?? "?"}" after ${attempts} tries: ${errorText(error)} It stays queued; it is tried again on the next mailbox change or when pi restarts, and list_agents shows the agent's state meanwhile.`,
+        `pelegate could not deliver a ${notice.kind} notice from agent "${notice.from ?? "?"}" after ${attempts} tries: ${errorText(error)} It stays queued; it is tried again ${this.#deps.journal ? "at every reconcile scan (journal.reconcileMs), on the next change to that agent's mailbox" : "on the next mailbox change"} or when pi restarts, and list_agents shows the agent's state meanwhile.`,
         "error",
       );
     }

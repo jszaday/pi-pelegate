@@ -7,18 +7,17 @@ import assert from "node:assert/strict";
 import { basename } from "node:path";
 import test from "node:test";
 import type { ChangedMailbox, JournalBatch, JournalSubscriber } from "../ports/journal-follower.ts";
-import type { JournalShadow, ObservedChange } from "../ports/journal-shadow.ts";
+import type { JournalShadow } from "../ports/journal-shadow.ts";
 import type { MailboxStore } from "../ports/store.ts";
 import {
   addAgent,
-  pollWatchers,
   writeOwnerMessage,
   writeResult,
   type TestAgent,
 } from "../../test/support/messaging-world.ts";
 import { serviceWorld, type ServiceWorld } from "../../test/support/service-harness.ts";
 import { settle } from "../../test/support/status-world.ts";
-import { agentState, settingsWith } from "../../test/support/store-fixtures.ts";
+import { agentState, RUN_ID, settingsWith } from "../../test/support/store-fixtures.ts";
 import { createReconcileScheduler } from "./journal-reconcile.ts";
 import { OwnerWatcher } from "./owner-watcher.ts";
 
@@ -104,7 +103,7 @@ async function journalWorld(
   options: {
     agents?: string[];
     reconcile?: boolean;
-    shadow?: JournalShadow;
+    claimDelivery?: (mailbox: string) => (() => void) | undefined;
     patch?: Parameters<typeof settingsWith>[0];
   } = {},
 ): Promise<JournalWorld & { agents: TestAgent[] }> {
@@ -126,7 +125,7 @@ async function journalWorld(
     ...w.deps,
     store: spy.store,
     notifier: w.notifier,
-    ...(options.shadow ? { shadow: options.shadow } : {}),
+    ...(options.claimDelivery ? { claimDelivery: options.claimDelivery } : {}),
     journal: {
       follower,
       // Without it the watcher hears no reconcile scan (the mutation the fault test names).
@@ -324,56 +323,157 @@ test("the follower is polled once per interval, and a batch another subscriber c
   assert.equal(j.follower.polls, quietFrom + 1, "the watcher polls once the others stop");
 });
 
-// Mutation tried: #hear drains the named mailboxes of an inactive batch too, and logs every time.
-test("an inactive journal is logged once, and delivery falls back to the reconcile scan", async (t) => {
+// Mutations tried: #hear drains the named mailboxes of an inactive batch too, and logs every time;
+// the poll re-armed only by active batches with the `if (!run.poll)` fallback removed (polling stops
+// after the first inactive batch, so the active batch is never read); `run.inactive` never reset (no
+// second warning).
+test("an inactive journal is logged once per inactive stretch, delivery falls back to the reconcile scan, and polling goes on", async (t) => {
   const j = await journalWorld(t, { agents: ["worker"] });
-  await writeOwnerMessage(j.w, j.agents[0]!, { text: "while the journal is not followed" });
+  const worker = j.agents[0]!;
+  const warnings = () =>
+    j.w.logger.at("warn").filter((l) => l.message.includes("not being followed")).length;
+  const startedAt = j.w.clock.now();
+  await writeOwnerMessage(j.w, worker, { text: "while the journal is not followed" });
   for (let i = 0; i < 3; i++) {
     j.follower.announce([], { active: false });
     await j.tick();
   }
-  const warned = j.w.logger.at("warn").filter((l) => l.message.includes("not being followed"));
-  assert.equal(warned.length, 1);
+  assert.equal(warnings(), 1);
   assert.equal(j.w.notifier.delivered.length, 0);
+  // The journal is followed again: the next poll reads a batch naming the mailbox.
+  j.follower.announce([named(worker.mailbox, "record:ownerMessage")]);
+  await j.tick();
+  assert.equal(
+    j.w.notifier.delivered.length,
+    1,
+    "delivered by the poll after the inactive stretch",
+  );
+  assert.ok(j.w.clock.now() - startedAt < j.w.settings.journal.reconcileMs / 2);
+  // A second inactive stretch is logged again.
+  j.follower.announce([], { active: false });
+  await j.tick();
+  assert.equal(warnings(), 2);
+  await writeOwnerMessage(j.w, worker, { text: "during the second stretch" });
   j.w.clock.advance(j.w.settings.journal.reconcileMs);
   await settle();
-  assert.equal(j.w.notifier.delivered.length, 1);
+  assert.equal(j.w.notifier.delivered.length, 2, "the reconcile scan delivers meanwhile");
 });
 
-class RecordingShadow implements JournalShadow {
-  observed: ObservedChange[][] = [];
-  polls = 0;
-  closes = 0;
-  observe(changed: readonly ObservedChange[]): void {
-    this.observed.push([...changed]);
-  }
-  poll(): void {
-    this.polls += 1;
-  }
-  stats(): ReturnType<JournalShadow["stats"]> {
-    throw new Error("not read here");
-  }
-  close(): void {
-    this.closes += 1;
-  }
-}
+// A mailbox in another scope that names this session as its owner is not this session's (the scan
+// path never lists another scope). Mutation tried: #adopt without `|| state.scopeId !==
+// identity.scopeId`. Fails: its result is delivered.
+test("a mailbox of another scope naming this session as owner is not adopted", async (t) => {
+  const j = await journalWorld(t);
+  const scopeId = "another-scope";
+  const mailbox = j.w.store.locate(scopeId, "elsewhere");
+  j.w.store.claim(mailbox)();
+  const state = agentState({
+    label: "elsewhere",
+    scopeId,
+    ownerSessionId: j.w.identity.sessionId,
+    runId: RUN_ID,
+  });
+  j.w.store.writeState(mailbox, state);
+  await writeResult(j.w, {
+    label: "elsewhere",
+    mailbox,
+    requestId: j.w.ids.uuid(),
+    runId: RUN_ID,
+  });
+  j.follower.announce([named(mailbox, "created", "state", "record:result")]);
+  await j.tick();
+  assert.equal(j.w.notifier.delivered.length, 0);
+});
 
-// Shadow is a different mode: the shadow compares the walk's changes with notices, and the journal
-// path has no walk changes. Mutation tried: the journal path calls #shadowNote after a drain. Fails:
-// the shadow is observed and polled.
-test("a shadow given with the journal path is never observed or polled, only closed", async (t) => {
-  const shadow = new RecordingShadow();
-  const j = await journalWorld(t, { agents: ["a"], shadow });
+// The reconcile scan forgets a mailbox it no longer lists (#forget): its delivery lock is released
+// and a mailbox recreated under the same name and run starts from sequence 1 again. Mutations tried:
+// #walkJournal never forgets; #forget keeps the claim; #forget keeps the cursor. Each fails below.
+test("a mailbox that vanished is forgotten at the reconcile scan, so a recreated one starts fresh", async (t) => {
+  const claimed = new Set<string>();
+  const j = await journalWorld(t, {
+    agents: ["worker"],
+    claimDelivery: (mailbox) => {
+      claimed.add(mailbox);
+      return () => void claimed.delete(mailbox);
+    },
+  });
+  const worker = j.agents[0]!;
+  j.w.notifier.holdReceipts = true; // its mark waits, so the delivery lock stays held
+  await writeResult(j.w, worker, { text: "first run" });
+  j.follower.announce([named(worker.mailbox)]);
+  await j.tick();
+  assert.equal(j.w.notifier.delivered.length, 1);
+  assert.ok(claimed.has(worker.mailbox), "the lock is held while the mark waits");
+  j.w.store.remove(worker.mailbox);
+  j.w.clock.advance(j.w.settings.journal.reconcileMs);
+  await settle();
+  assert.equal(claimed.has(worker.mailbox), false, "forgetting released the lock");
+  // Same label, same run id: only a forgotten cursor lets sequence 1 through again.
+  const again = await addAgent(j.w, "worker");
+  await writeResult(j.w, again, { text: "recreated" });
+  j.follower.announce([named(again.mailbox, "created", "state", "record:result")]);
+  await j.tick();
+  assert.equal(j.w.notifier.delivered.length, 2);
+  assert.match(j.w.notifier.delivered[1]!.content, /recreated/);
+});
+
+// Every reconcile scan retries a spent record on the journal path. Mutation tried: the warning not
+// gated on the bounded attempts. Fails: one more warning per scan.
+test("a notifier that keeps rejecting warns once per attempt up to the bound, not at every reconcile scan", async (t) => {
+  const j = await journalWorld(t, {
+    agents: ["worker"],
+    patch: { mailbox: { deliveryMaxAttempts: 3 } },
+  });
+  j.w.notifier.failDeliveryWith = new Error("pi is busy");
   await writeResult(j.w, j.agents[0]!);
   j.follower.announce([named(j.agents[0]!.mailbox)]);
   await j.tick();
-  pollWatchers(j.w);
+  for (let i = 0; i < 4; i++) j.w.clock.advance(j.w.settings.mailbox.deliveryRetryMs);
   await settle();
-  assert.equal(j.w.notifier.delivered.length, 1);
-  assert.deepEqual(shadow.observed, []);
-  assert.equal(shadow.polls, 0);
-  await j.watcher.stop();
-  assert.equal(shadow.closes, 1, "the watcher still owns it");
+  const rejected = () =>
+    j.w.logger.at("warn").filter((l) => l.message.includes("notifier rejected")).length;
+  assert.equal(rejected(), 3);
+  const alerts = j.w.notifier.alerts.filter((a) => /could not deliver/.test(a.text));
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0]!.text, /every reconcile scan/);
+  for (let i = 0; i < 3; i++) j.w.clock.advance(j.w.settings.journal.reconcileMs);
+  await settle();
+  assert.equal(rejected(), 3, "the reconcile scans retried quietly");
+  assert.equal(j.w.notifier.delivered.length, 0);
+});
+
+const noShadow: JournalShadow = {
+  observe: () => undefined,
+  poll: () => undefined,
+  stats: () => {
+    throw new Error("not read here");
+  },
+  close: () => undefined,
+};
+
+// Shadow is a different mode: it compares the walk's changes with notices, and the journal path makes
+// none, so a shadow given with it would only poll and write counters of notices alone. Mutation
+// tried: `shadow?: JournalShadow` on the journal arm of OwnerWatcherDeps (the expect-error goes
+// unused and typecheck fails); the constructor's check removed (no throw).
+test("a shadow with the journal path is refused by the types and at run time", (t) => {
+  const w = serviceWorld({ settings: settingsWith() });
+  t.after(w.cleanup);
+  const journal = {
+    follower: new StubFollower(),
+    reconcile: { subscribe: () => () => undefined },
+  };
+  assert.throws(
+    () =>
+      // @ts-expect-error -- the journal path takes no shadow
+      new OwnerWatcher({
+        ...w.deps,
+        store: w.store,
+        notifier: w.notifier,
+        journal,
+        shadow: noShadow,
+      }),
+    /both given/,
+  );
 });
 
 // Section 7.1: record the series' ends, then walk, then tail. Mutation tried: #pollJournal moved

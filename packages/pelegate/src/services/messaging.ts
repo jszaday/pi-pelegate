@@ -43,7 +43,8 @@ import { prepareAttachments, type AttachmentOptions } from "./shared/attachments
 import { findOwnedAgent } from "./shared/owned-agents.ts";
 import { fail, ok } from "./shared/outcome.ts";
 import { traced } from "./shared/trace.ts";
-import { OwnerWatcher, type OwnerWatcherDeps } from "./owner-watcher.ts";
+import { OwnerWatcher, type OwnerWatcherDeps, type OwnerWatcherJournal } from "./owner-watcher.ts";
+import type { JournalShadow } from "../ports/journal-shadow.ts";
 
 /** Owner messages may cite any agent's result in scope, store embedded files inline, and fail on abort. */
 const OWNER_ATTACHMENTS: AttachmentOptions = {
@@ -61,7 +62,7 @@ const OWNER_ATTACHMENTS: AttachmentOptions = {
  * - `kinds`: optional kind registry for the watcher (default: the shipped KINDS).
  * - `claimDelivery`: optional cross-process delivery lock for the watcher.
  */
-export interface MessagingDeps extends CommonDeps {
+interface MessagingCommonDeps extends CommonDeps {
   store: MailboxStore;
   evidence: EvidenceStore;
   hc: Pick<HcBackend, "hello" | "get" | "interrupt">;
@@ -71,11 +72,15 @@ export interface MessagingDeps extends CommonDeps {
   claimDelivery?: OwnerWatcherDeps["claimDelivery"];
   /** Called after the owner watcher saved a processed mark; the owner root passes the status refresh. */
   onMarked?: OwnerWatcherDeps["onMarked"];
-  /** The journal shadow reader (see OwnerWatcherDeps); the owner side passes it in shadow mode. */
-  shadow?: OwnerWatcherDeps["shadow"];
-  /** The watcher's journal path (see OwnerWatcherDeps); no root passes it yet (#281). */
-  journal?: OwnerWatcherDeps["journal"];
 }
+
+/**
+ * The watcher's scan path with an optional shadow, or its journal path, never both (see
+ * OwnerWatcherDeps): the owner side passes the shadow in shadow mode; no root passes the journal
+ * path yet (#281).
+ */
+export type MessagingDeps = MessagingCommonDeps &
+  ({ shadow?: JournalShadow; journal?: never } | { shadow?: never; journal: OwnerWatcherJournal });
 
 type OwnerToChildKind = "steer" | "interrupt" | "reply";
 
