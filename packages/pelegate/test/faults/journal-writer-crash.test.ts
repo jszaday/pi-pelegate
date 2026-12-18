@@ -1,84 +1,20 @@
 // Crash tests for the writer side of the change journal (design section 8, #254), with real child
-// processes killed at a known point: a torn notice, a record with no notice, and each step of a
-// rotation. After every kill the notices written before it are all readable, and a fresh process
-// opens a new series and carries on.
+// processes killed at a known point: a torn notice and a record with no notice. After every kill the
+// notices written before it are all readable, and a fresh process opens a new series and carries on.
+// Each step of a rotation is in journal-writer-rotation-crash.test.ts, split for the time limit.
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import { KINDS } from "../../src/kinds/registry.ts";
 import { journalSeriesLockPath } from "../../src/store/journal-notifier.ts";
 import { claimProcessLock } from "../../src/store/lock.ts";
 import { FileMailboxStore } from "../../src/store/mailbox.ts";
-import { readJournal, readRegistry } from "../support/journal-notices.ts";
+import { readJournal } from "../support/journal-notices.ts";
 import { FakeClock } from "../support/fake-clock.ts";
 import { settingsWith } from "../support/store-fixtures.ts";
-
-const WORKER = new URL("./support/journal-writer-worker.ts", import.meta.url).pathname;
-const HOST = "host-a";
-
-const roots: string[] = [];
-const live = new Set<ChildProcess>();
-after(() => {
-  for (const child of live) child.kill("SIGKILL");
-  for (const root of roots) rmSync(root, { recursive: true, force: true });
-});
-
-const dataRoot = () => {
-  const root = mkdtempSync(join(tmpdir(), "pelegate-journal-crash-"));
-  roots.push(root);
-  return root;
-};
-
-function run(job: Record<string, unknown>): { child: ChildProcess; line: Promise<string> } {
-  const child = spawn(process.execPath, [WORKER, JSON.stringify(job)], {
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  live.add(child);
-  let text = "";
-  let stderr = "";
-  child.stderr!.on("data", (d: Buffer) => (stderr += String(d)));
-  const line = new Promise<string>((resolve, reject) => {
-    child.stdout!.on("data", (d: Buffer) => {
-      text += String(d);
-      const end = text.indexOf("\n");
-      if (end >= 0) resolve(text.slice(0, end));
-    });
-    child.on("exit", (code) =>
-      reject(new Error(`worker exited (${code}) before reporting: ${stderr}`)),
-    );
-  });
-  return { child, line };
-}
-
-async function killed(child: ChildProcess): Promise<void> {
-  const done = new Promise<void>((resolve) => child.once("exit", () => resolve()));
-  child.kill("SIGKILL");
-  await done;
-  live.delete(child);
-  assert.equal(child.pid !== undefined && isAlive(child.pid), false, "the worker is gone");
-}
-
-function isAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-const appendedOf = (line: string) => Number(/appended=(\d+)/.exec(line)![1]);
-
-/** A fresh process opens a new series and writes five notices. */
-async function recover(root: string, expectSeries: number): Promise<void> {
-  const { line } = run({ mode: "clean", dataRoot: root, count: 5 });
-  assert.match(await line, /^done appended=5$/);
-  assert.equal(readJournal(root).length, expectSeries, "the restart used a new series");
-}
+import { HOST, appendedOf, dataRoot, killed, recover, run } from "./support/journal-crash.ts";
 
 test("a notice torn by a crash costs only itself: earlier notices read, the series never grows again, a restart opens a new series", async () => {
   const root = dataRoot();
@@ -120,49 +56,6 @@ test("a crash after the durable write and before the notice leaves the record, u
     "and no notice names it, which the reconcile scan finds",
   );
 });
-
-const STEPS = [
-  ["after-temp", [1], true],
-  ["after-link", [1, 2], true],
-  ["before-adopt", [1, 2], false],
-] as const;
-
-for (const [blockAt, segments, tempLeft] of STEPS) {
-  test(`rotation crashed at ${blockAt}: no notice is lost and a restart opens a new series`, async () => {
-    const root = dataRoot();
-    const { child, line } = run({ mode: "rotate", dataRoot: root, blockAt });
-    const reached = await line;
-    assert.match(reached, new RegExp(`^reached ${blockAt}`));
-    const before = appendedOf(reached);
-    assert.ok(before > 100, `a rotation after ${before} notices`);
-    await killed(child);
-    const [crashed] = readJournal(root);
-    assert.deepEqual(crashed!.segments, segments);
-    assert.equal(crashed!.notices.length, before, "every notice before the rotation is readable");
-    assert.deepEqual(
-      crashed!.notices.map((n) => (n.kind === "record" ? n.seq : -1)),
-      Array.from({ length: before }, (_, i) => i + 1),
-    );
-    const seriesDir = join(
-      root,
-      "journal",
-      readdirSync(join(root, "journal")).find((n) => /^[0-9a-f]{32}$/.test(n))!,
-      HOST,
-      crashed!.series,
-    );
-    assert.equal(
-      readdirSync(seriesDir).some((n) => n.endsWith(".tmp")),
-      tempLeft,
-      "temporary header file",
-    );
-    assert.equal(
-      readRegistry(root).length,
-      1,
-      "the dead writer's presence record stays for the sweep (#256)",
-    );
-    await recover(root, 2);
-  });
-}
 
 test("a crashed writer's series lock is retired by the next claimant on this host (the sweep's premise)", async () => {
   const root = dataRoot();
