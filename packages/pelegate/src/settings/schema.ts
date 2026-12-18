@@ -92,8 +92,11 @@ export const DEFAULTS: Settings = (() => {
   return out as Settings;
 })();
 
-/** `lesser <= greater`, or `lesser < greater` when `strict`; `lesser + reserve <= greater` with a `reserve`. */
-export interface Constraint {
+/**
+ * `lesser <= greater`, or `lesser < greater` when `strict`; `lesser + reserve <= greater` with a
+ * `reserve`; in full, `lesser * factor + reserve + max(plusLargestOf) <= greater` (`constraintNeed`).
+ */
+interface ConstraintBase {
   lesser: string;
   greater: string;
   strict?: true;
@@ -107,13 +110,30 @@ export interface Constraint {
   lesserOnly?: true;
   /** The lesser value counts this many times: `lesser * factor + reserve <= greater`. Default 1. */
   factor?: number;
-  /**
-   * Resolve a broken pair by moving one side to the nearest value that satisfies it (raise the
-   * greater or lower the lesser) instead of dropping values to a lower layer. The moved key's bounds
-   * must admit the result at the other key's own bounds, which a test checks.
-   */
-  adjust?: "lesser" | "greater";
 }
+
+/**
+ * A rule with `adjust` resolves a broken pair by moving one side to the nearest value that satisfies
+ * it (raise the greater or lower the lesser) instead of dropping values to a lower layer. The moved
+ * key's bounds must admit the result at the other key's own bounds, which a test checks.
+ * `plusLargestOf` is allowed only on a rule that raises the greater side: the drop path and the
+ * lowering arithmetic do not account for it, so the type keeps it off them.
+ */
+export type Constraint = ConstraintBase &
+  (
+    | { adjust?: "lesser"; plusLargestOf?: never }
+    | {
+        adjust: "greater";
+        /**
+         * Keys whose largest value the lesser side also needs, such as a poll interval that delays
+         * when the lesser's clock starts. The largest, not the sum, because they are alternatives: the
+         * backstop poll's interval is the larger of its base and its maximum
+         * (`mailbox.watchFallbackPollMaxMs` is raised to `mailbox.watchFallbackPollMs` in code when
+         * lower). These keys never move.
+         */
+        plusLargestOf?: readonly string[];
+      }
+  );
 
 /**
  * Bytes a tool-approval request record needs besides its arguments: the envelope, ids, tool name
@@ -129,6 +149,12 @@ export const APPROVAL_RECORD_RESERVE_BYTES = 2048;
  * must equal it; a journal test pins that, since `settings/` cannot import the journal layer.
  */
 export const JOURNAL_FRAME_PREFIX_RESERVE_BYTES = 20;
+
+/** The value `c.greater` must reach (or exceed, when strict), given a reader of the other values. */
+export function constraintNeed(c: Constraint, value: (key: string) => number): number {
+  const plus = c.plusLargestOf ? Math.max(...c.plusLargestOf.map(value)) : 0;
+  return value(c.lesser) * (c.factor ?? 1) + (c.reserve ?? 0) + plus;
+}
 
 export const CONSTRAINTS: readonly Constraint[] = [
   { lesser: "mailbox.payloadLimitBytes", greater: "mailbox.protocolLimitBytes" },
@@ -161,6 +187,20 @@ export const CONSTRAINTS: readonly Constraint[] = [
     adjust: "lesser",
   },
   { lesser: "journal.noticeGraceMs", greater: "journal.reconcileMs", factor: 2, adjust: "lesser" },
+  // After the grace rule, so it sees the grace that rule may have lowered. The walk sees a change up
+  // to one backstop poll after its rename, and the shadow settles it on a poll that runs every
+  // grace, so up to two graces later; a dropping writer's registry record must still be fresh then.
+  // That covers drops up to the moment the record stops refreshing. A failing writer keeps counting
+  // drops for up to journal.retryMs after its record froze (longer while retries fail), and those
+  // late drops can still count unannounced; retryMs does not fit in this sum within the stale age's
+  // bounds, so the fix is in the notifier (#303, see the TODO in store/journal-shadow.ts).
+  {
+    lesser: "journal.noticeGraceMs",
+    greater: "journal.registryStaleMs",
+    factor: 2,
+    plusLargestOf: ["mailbox.watchFallbackPollMs", "mailbox.watchFallbackPollMaxMs"],
+    adjust: "greater",
+  },
   {
     lesser: "mailbox.gcIntervalMs",
     greater: "journal.quietWindowMs",
