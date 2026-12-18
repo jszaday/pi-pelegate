@@ -39,12 +39,12 @@ test("a writer that closes before exiting: its queued notices are flushed and ma
   assert.deepEqual(readRegistry(o.dataRoot), [], "a clean close removes the presence record");
 });
 
-// TODO(#274): fails as built: a hard-killed writer's record stays live with no drops and state
+// TODO(#291): fails as built: a hard-killed writer's record stays live with no drops and state
 // "open", so the shadow counts the queued burst it lost as unannounced (an older build).
 test(
   "a writer killed mid-burst: its misses are not counted unannounced while its registry record is live",
   {
-    todo: "the shadow blames a killed writer's lost queue on an older build (#274)",
+    todo: "the shadow blames a killed writer's lost queue on an older build (#291)",
   },
   async () => {
     const o = owner();
