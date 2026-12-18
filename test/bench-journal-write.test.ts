@@ -11,6 +11,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import { openJournalWriteWorld } from "../scripts/bench/journal-write-world.ts";
+import { timeBurst } from "../scripts/bench/scenarios/journal-write-burst.ts";
+import { Meter } from "../scripts/bench/status-world.ts";
 import { compare, perUnit, type ScenarioRun } from "../scripts/bench/verdict.ts";
 
 const repo = join(import.meta.dirname, "..");
@@ -129,4 +131,39 @@ test("the world's store write only enqueues: no notice is written until drain, w
   assert.equal(world.written(), 0, "the timed store write carries no journal append");
   world.drain();
   assert.equal(world.written(), 1, "the drain, outside the timed section, writes it");
+});
+
+test("journal-write-burst: the timed section includes the drain, and real mode writes two notices per write pair", async () => {
+  const delay = 40;
+  const fake = (drainMs: number) => ({
+    store: { append: async () => undefined, writeState: () => undefined },
+    mailbox: "m",
+    fixtures: { request: () => ({}), agentState: () => ({}) },
+    drain: () => {
+      const until = performance.now() + drainMs;
+      while (performance.now() < until);
+    },
+  });
+  const slow = new Meter({ snapshot: () => ({}) } as never);
+  await timeBurst(fake(delay) as never, slow, 4, 1);
+  assert.ok(
+    slow.wallMs >= delay,
+    `the drain's ${delay} ms is inside the timed section: ${slow.wallMs}`,
+  );
+  const fast = new Meter({ snapshot: () => ({}) } as never);
+  await timeBurst(fake(0) as never, fast, 4, 1);
+  assert.ok(fast.wallMs < delay, "negative control: without a slow drain the burst is quick");
+  const none = await run("journal-write-burst", "none");
+  const real = await run("journal-write-burst", "real");
+  const fsync = await run("journal-write-burst", "fsync");
+  assert.equal(
+    (perUnit(real).writeSync ?? 0) - (perUnit(none).writeSync ?? 0),
+    128,
+    "2 x 64 notices per burst, one write each",
+  );
+  assert.equal(
+    (perUnit(fsync).fsyncSync ?? 0) - (perUnit(none).fsyncSync ?? 0),
+    128,
+    "the control adds an fsync per notice",
+  );
 });
