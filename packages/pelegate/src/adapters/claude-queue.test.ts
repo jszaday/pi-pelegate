@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -99,12 +99,20 @@ test("the shape parsers accept the written shapes and reject others", () => {
   });
   assert.equal(parseInjection({ text: "t", mode: "other", at: 1 }), undefined);
   assert.equal(parseSettled({ sessionId: "s", stopHookActive: "no", at: 1 }), undefined);
-  assert.deepEqual(parseSettled({ sessionId: "s", stopHookActive: true, at: 1, finalText: "f" }), {
-    sessionId: "s",
-    stopHookActive: true,
-    at: 1,
-    finalText: "f",
-  });
+  assert.deepEqual(
+    parseSettled({
+      sessionId: "s",
+      stopHookActive: true,
+      at: 1,
+      finalText: "f",
+    }),
+    {
+      sessionId: "s",
+      stopHookActive: true,
+      at: 1,
+      finalText: "f",
+    },
+  );
 });
 
 test("an oversize record is refused with a cause and an action", (t) => {
@@ -115,7 +123,12 @@ test("an oversize record is refused with a cause and an action", (t) => {
     parse: parseInjection,
   });
   assert.throws(
-    () => queue.append({ text: "x".repeat(17 * 1024 * 1024), mode: "prompt", at: 1 }),
+    () =>
+      queue.append({
+        text: "x".repeat(17 * 1024 * 1024),
+        mode: "prompt",
+        at: 1,
+      }),
     /larger than .* Action:/,
   );
 });
@@ -209,12 +222,12 @@ test("an append never takes the number of a claimed entry, so a restore puts it 
   );
 });
 
-test("a restore whose number was taken meanwhile goes to the end instead of overwriting", (t) => {
+test("a restore never overwrites a file at the entry's name; the entry goes to the end", (t) => {
   const d = dirs(t);
   const { injections } = openClaudeQueues(d.mailboxRoot, d.mailbox);
   injections.append({ text: "claimed", mode: "prompt", at: 1 });
   const claim = injections.claim(injections.list()[0]!.name)!;
-  // A writer whose scan missed the claimed file published under its number.
+  // Something other than this queue wrote a file under the claimed name.
   writeFileSync(claim.from, JSON.stringify({ text: "taken", mode: "prompt", at: 2 }));
   injections.release(claim, "restore");
   assert.deepEqual(
@@ -222,4 +235,58 @@ test("a restore whose number was taken meanwhile goes to the end instead of over
     ["taken", "claimed"],
   );
   assert.ok(!readdirSync(injections.directory).some((n) => n.includes(".claimed-")));
+});
+
+test("a removed entry's name is never issued again, even by a writer with no memory of it", (t) => {
+  const d = dirs(t);
+  const fresh = () => openClaudeQueues(d.mailboxRoot, d.mailbox).settled; // one per Stop hook
+  const first = fresh().append({
+    sessionId: "s",
+    stopHookActive: false,
+    at: 1,
+  });
+  fresh().remove(first);
+  const second = fresh().append({
+    sessionId: "s",
+    stopHookActive: false,
+    at: 2,
+  });
+  assert.notEqual(second, first);
+});
+
+test("a claim by a name listed before the entry was consumed does not take a newer entry", (t) => {
+  const d = dirs(t);
+  const q = () => openClaudeQueues(d.mailboxRoot, d.mailbox).injections;
+  q().append({ text: "A", mode: "prompt", at: 1 });
+  const listedByRewake = q().list(); // `hook rewake` lists [A]
+  const stop = q(); // the parallel `hook stop` claims and delivers A first
+  stop.release(stop.claim(listedByRewake[0]!.name)!, "delivered");
+  q().append({ text: "B", mode: "prompt", at: 2 }); // a fresh writer (the MCP server restarted)
+  const claim = q().claim(listedByRewake[0]!.name);
+  assert.equal(
+    claim && JSON.parse(readFileSync(claim.claimed, "utf8")).text,
+    undefined,
+    "the consumed entry's name must not resolve to B",
+  );
+  assert.deepEqual(
+    q()
+      .list()
+      .map((e) => e.value.text),
+    ["B"],
+  );
+});
+
+test("reservations left by crashed writers cost numbers, never an append", (t) => {
+  const d = dirs(t);
+  const { injections } = openClaudeQueues(d.mailboxRoot, d.mailbox);
+  mkdirSync(injections.directory, { recursive: true });
+  // More than one append's retry bound: they must be skipped, not tried one by one.
+  for (let n = 1; n <= 70; n++)
+    writeFileSync(join(injections.directory, `.reserve-${String(n).padStart(10, "0")}`), "");
+  const name = injections.append({ text: "x", mode: "prompt", at: 1 });
+  assert.match(name, /^0000000071-/);
+  assert.deepEqual(
+    injections.list().map((e) => e.value.text),
+    ["x"],
+  );
 });

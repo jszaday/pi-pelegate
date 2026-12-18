@@ -9,14 +9,21 @@
 //   adapter, which reports it to the runtime as a settle.
 //
 // Decisions:
-// - Files are `<seq>-<uuid>.json` at mode 0600 in 0700 directories. A writer stages the whole
-//   record in a temp file (fsync), then publishes it with link(2) under the next sequence number:
-//   one past the highest number in the directory (claimed entries included) and past this
-//   writer's last. link fails with EEXIST when another process took that number first, so the
-//   writer scans again and tries the next one (#126). A number is therefore never shared, a reader
-//   never sees a partly written entry, and each writer's entries list in its write order. The
-//   uuid part is a fixed value (`SLOT`): the number alone must decide the name, or two writers
-//   could both publish it. Older builds wrote a random uuid there; the reader accepts both.
+// - Files are `<seq>-<uuid>.json` at mode 0600 in 0700 directories. The uuid is random, so a name
+//   is never reused over the life of a queue directory and consumers may use it as identity (the
+//   adapter's seen set, a claim by a listed name). The sequence orders entries; it is unique among
+//   the entries present and each writer's are increasing (#126). More than one process can write
+//   a queue: the injections get the MCP server's appends and the hooks' restored claims, each Stop
+//   hook is a process of its own, and the owner wake queue (claude-owner-notifier.ts) gets the
+//   owner's MCP server and `hook rewake`'s restored claims. So a writer publishes in three steps,
+//   without a lock: stage the whole entry in a temp file (fsync); take the number N, one past the
+//   highest in the directory (entries, claimed entries and reservations) and past this writer's
+//   last, by linking a reservation `.reserve-<N>`, which
+//   fails with EEXIST while another writer holds N; then, holding it, list again and give N up if
+//   any entry numbered N or higher is present (a writer that held N before and has finished), and
+//   otherwise link the staged file to `<N>-<uuid>.json` and drop the reservation. A reader never
+//   sees a partly written entry. A crash while holding a reservation
+//   leaves it behind; it only counts toward the highest number, so it costs a gap, not a stall.
 // - The queues live inside the mailbox, so `stop_agent` removing the mailbox removes them. The
 //   mailbox path comes from the environment, so it is checked before use: a direct child of the
 //   mailbox root by real path, an existing directory, and not a symlink.
@@ -62,23 +69,20 @@ export const QUEUE_MAX_BYTES = 16 * 1024 * 1024; // pelegate-protocol: queue fil
 const SEQUENCE_DIGITS = 10; // pelegate-protocol: queue file name format
 
 /**
- * How many sequence numbers one append tries before it gives up. Each EEXIST is another writer's
- * entry published between this writer's scan and its link, and the writer scans again after it, so
- * reaching the bound takes that many entries from other writers landing inside one append's
- * scan-to-link windows (a handful of processes write a queue), or a file system that reports EEXIST
- * for a name its listing does not show.
+ * How many sequence numbers one append tries before it gives up. Each failed attempt is another
+ * writer holding that number or having published under it since this writer's scan, and the writer
+ * scans again after each, so reaching the bound takes that many entries from other writers landing
+ * inside one append's scan-to-publish windows (a handful of processes write a queue).
  */
-const PUBLISH_ATTEMPTS = 64; // pelegate-protocol: loop guard; each failed attempt is another writer's published entry
-/** The uuid part of the names this build writes: fixed, so a sequence number has one name. */
-const SLOT = "00000000-0000-4000-8000-000000000000";
-
+const PUBLISH_ATTEMPTS = 64; // pelegate-protocol: loop guard; each failed attempt is another writer's entry
 const NAME = new RegExp(`^[0-9]{${SEQUENCE_DIGITS}}-[0-9a-f-]{36}\\.json$`);
 const REJECTED = ".rejected";
 // TODO(#72): a claim left by a hard kill between claim and print is never restored. Current behavior: that message is lost.
 const CLAIMED = ".claimed-";
-/** A queue entry or a claimed one: both hold their sequence number. */
+const RESERVE = ".reserve-";
+/** A queue entry or a claimed one (`entry`), or a reservation (`reserved`): each holds a number. */
 const NUMBERED = new RegExp(
-  `^([0-9]{${SEQUENCE_DIGITS}})-[0-9a-f-]{36}\\.json(?:${CLAIMED}[0-9a-f-]{36})?$`,
+  `^(?:(?<entry>[0-9]{${SEQUENCE_DIGITS}})-[0-9a-f-]{36}\\.json(?:${CLAIMED}[0-9a-f-]{36})?|\\.reserve-(?<reserved>[0-9]{${SEQUENCE_DIGITS}}))$`,
 );
 
 const isObject = (v: unknown): v is Record<string, unknown> =>
@@ -180,23 +184,45 @@ export class FileQueue<T> {
    * makes the link durable and returns the name; the caller removes `source`.
    */
   #publish(source: string): string {
+    const directory = this.#o.directory;
     let sequence = this.#last;
     for (let attempt = 0; attempt < PUBLISH_ATTEMPTS; attempt++) {
-      sequence = Math.max(sequence, this.#highest()) + 1;
-      const name = `${String(sequence).padStart(SEQUENCE_DIGITS, "0")}-${SLOT}.json`;
+      sequence = Math.max(sequence, this.#highest().all) + 1;
+      const number = String(sequence).padStart(SEQUENCE_DIGITS, "0");
+      const reservation = join(directory, `${RESERVE}${number}`);
       try {
-        linkSync(source, join(this.#o.directory, name));
+        linkSync(source, reservation);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
         throw error;
       }
-      this.#last = sequence;
-      fsyncDirectory(this.#o.directory);
-      return name;
+      try {
+        // A writer that held this number before us has published under it (or higher) already.
+        if (this.#highest().entries >= sequence) continue;
+        const name = `${number}-${randomUUID()}.json`;
+        linkSync(source, join(directory, name));
+        this.#last = sequence;
+        fsyncDirectory(directory);
+        return name;
+      } finally {
+        this.#dropReservation(reservation);
+      }
     }
     throw new Error(
-      `Every sequence number tried for an entry in ${this.#o.directory} was taken (${PUBLISH_ATTEMPTS} attempts), so it was not queued. Action: check that the directory holds only pelegate queue files, then send it again.`,
+      `Every sequence number tried for an entry in ${directory} was taken (${PUBLISH_ATTEMPTS} attempts), so it was not queued. Action: check that the directory holds only pelegate queue files, then send it again.`,
     );
+  }
+
+  /** A reservation that cannot be removed only skips its number (it counts toward the highest). */
+  #dropReservation(path: string): void {
+    try {
+      unlinkSync(path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+        this.#o.warn?.(
+          `pelegate: could not remove the queue reservation ${path}: ${error instanceof Error ? error.message : String(error)}. Action: none needed; it only skips one sequence number, and it may be deleted by hand.`,
+        );
+    }
   }
 
   /** The queued entries in write order; a missing directory is an empty queue. */
@@ -254,8 +280,8 @@ export class FileQueue<T> {
   /** Finishes a claim: `delivered` deletes the entry, `restore` puts it back for the next reader. */
   release(entry: ClaimedEntry, outcome: "delivered" | "restore"): void {
     if (outcome === "restore") {
-      // Never overwrite: a writer may have published the same number meanwhile (only if a scan
-      // missed the claimed file). Then the entry goes back under a new number, at the end.
+      // Never overwrite. Names are not reused, so the old name is free unless something other
+      // than this queue wrote it; then the entry goes back under a new number, at the end.
       try {
         linkSync(entry.claimed, entry.from);
       } catch (error) {
@@ -282,21 +308,28 @@ export class FileQueue<T> {
     return names.filter((name) => NAME.test(name)).sort();
   }
 
-  /** The highest sequence number in the directory, counting claimed entries, which may come back. */
-  #highest(): number {
+  /**
+   * The highest number in the directory: `entries` counts entries and claimed entries (which may
+   * come back), `all` reservations as well.
+   */
+  #highest(): { entries: number; all: number } {
     let names: string[];
     try {
       names = readdirSync(this.#o.directory);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { entries: 0, all: 0 };
       throw error;
     }
-    let highest = 0;
+    let entries = 0;
+    let all = 0;
     for (const name of names) {
-      const match = NUMBERED.exec(name);
-      if (match) highest = Math.max(highest, Number(match[1]));
+      const groups = NUMBERED.exec(name)?.groups;
+      if (groups === undefined) continue;
+      const value = Number(groups.entry ?? groups.reserved);
+      if (groups.entry !== undefined) entries = Math.max(entries, value);
+      all = Math.max(all, value);
     }
-    return highest;
+    return { entries, all };
   }
 
   #reject(name: string, path: string, cause: string): void {
