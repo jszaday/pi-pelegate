@@ -46,9 +46,11 @@ function run(t: TestContext, mode: "overflow-close" | "failing-close" | "kill"):
   const line = result.stdout.trim().split("\n").pop() ?? "";
   assert.ok(line.startsWith("{"), `child output: ${result.stdout} ${result.stderr}`);
   const child = JSON.parse(line) as Outcome["child"];
-  // The child has exited; the owner's walk now reports every mailbox it wrote.
+  // The child has exited; the owner's walk now reports every mailbox it wrote. Each was created
+  // after the walk's first sync, so the walk reports it as `other` (#289), as the owner watcher does
+  // a mailbox it finds then: one unit per mailbox, which any notice of that mailbox explains.
   shadow.poll();
-  shadow.observe(child.mailboxes);
+  shadow.observe(child.mailboxes.map((mailbox) => ({ mailbox, changes: ["other"] })));
   clock.advance(settings.journal.noticeGraceMs * 3);
   shadow.poll();
   return { child, signal: result.signal, stats: shadow.stats(), registry: readRegistry(dir) };
