@@ -301,7 +301,7 @@ test("A2: a symlinked temp root allows sockets under its real path and still ref
     symlinkSync(real, link);
     const env = { PELEGATE_TEST: "1" };
     const guard = (path: string) => checkTestSocketGuard(env, path, link)?.kind;
-    // The socket named through the link resolves to the real path; so does one named directly.
+    // A socket named through the link is allowed, and so is one named by its real path.
     equal(guard(join(link, "hc", "hc.sock")), undefined);
     equal(guard(join(real, "hc", "hc.sock")), undefined);
     // A socket in a directory that does not exist yet keeps its link form and is still allowed.
@@ -311,6 +311,12 @@ test("A2: a symlinked temp root allows sockets under its real path and still ref
     equal(guard(join(link, "..", "elsewhere", "hc.sock")), "guard");
     equal(guard(join(real, "..", "hc.sock")), "guard");
     equal(guard("/run/user/1000/herdr-core/default.sock"), "guard");
+    // The refusal names the real path too, since that is what the socket was compared with.
+    ok(
+      checkTestSocketGuard(env, join(base, "elsewhere", "hc.sock"), link)?.message.includes(
+        `${link} (${real})`,
+      ),
+    );
   } finally {
     rmSync(base, { recursive: true, force: true });
   }
