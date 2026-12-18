@@ -72,6 +72,8 @@ interface SeriesState {
   torn?: { segment: number; offset: number };
   /** Set aside after a header-class gap, until the series directory listing differs. */
   broken?: string;
+  /** When the series was last seen to have something new (or was found), for retiring quiet ones. */
+  growthAt: number;
 }
 
 export function createJournalShadow(options: JournalShadowOptions): JournalShadow {
@@ -114,6 +116,7 @@ class Shadow implements JournalShadow {
   #timers: { cancel(): void }[] = [];
   #reported = new Set<string>();
   #warnedUnannounced = false;
+  #liveCache: { at: number; keys: Set<string> | undefined } | undefined;
 
   constructor(o: JournalShadowOptions) {
     this.#o = o;
@@ -277,7 +280,13 @@ class Shadow implements JournalShadow {
     if (!this.#baselined && !this.#sawInert) reader.resume(reader.recordedEnd());
     else this.#counts.seriesCreated += 1;
     this.#counts.seriesSeen += 1;
-    this.#series.set(`${host}/${series}`, { reader, dir, host, series });
+    this.#series.set(`${host}/${series}`, {
+      reader,
+      dir,
+      host,
+      series,
+      growthAt: this.#o.clock.now(),
+    });
   }
 
   #dropVanished(found: Set<string>): void {
@@ -294,10 +303,18 @@ class Shadow implements JournalShadow {
       state.broken = undefined;
       state.reader.resume(state.reader.recordedEnd());
     }
+    // Bound of an idle pass (the owner polls it on every watch event): a retired series costs no
+    // call, a series with nothing new costs two stats (its segment's size and whether a next one
+    // exists, which is exactly what the reader would look at first), and only a series with news is
+    // opened. The shadow exists only in shadow mode (journal.mode), which is opt-in.
+    const cursor = state.reader.cursor();
+    if (cursor && this.#retired(state, now)) return;
     // Where the pass starts and how many bytes were there to read: a fresh reader starts at the lowest segment.
-    const segmentBefore = state.reader.cursor()?.segment ?? this.#lowestSegment(state);
+    const segmentBefore = cursor?.segment ?? this.#lowestSegment(state);
     const sizeBefore = segmentBefore === undefined ? undefined : this.#sizeOf(state, segmentBefore);
+    if (cursor && sizeBefore === cursor.offset && !this.#sizeOf(state, cursor.segment + 1)) return;
     const out = state.reader.poll();
+    if (out.frames.length > 0 || out.gaps.length > 0) state.growthAt = now;
     let tornGap = false;
     for (const gap of out.gaps) {
       this.#countGap(now);
@@ -343,6 +360,46 @@ class Shadow implements JournalShadow {
     ) {
       state.torn = { segment: cursor.segment, offset: cursor.offset };
     }
+  }
+
+  /**
+   * Quiet for longer than journal.registryStaleMs with no live registry record: its writer is gone,
+   * so it cannot grow. The registry is read at most once per journal.registryRefreshMs; a series
+   * that revives is picked up by the first pass after that. Unreadable registry: nothing retires.
+   */
+  #retired(state: SeriesState, now: number): boolean {
+    const { registryStaleMs } = this.#o.settings().journal;
+    if (now - state.growthAt < registryStaleMs) return false;
+    const live = this.#liveSeries(now);
+    return live !== undefined && !live.has(`${state.host}/${state.series}`);
+  }
+
+  #liveSeries(now: number): Set<string> | undefined {
+    const { registryStaleMs, registryRefreshMs } = this.#o.settings().journal;
+    const cached = this.#liveCache;
+    if (cached && now - cached.at < registryRefreshMs) return cached.keys;
+    let keys: Set<string> | undefined = new Set();
+    const root = join(this.#o.journalDir, REGISTRY_DIR);
+    try {
+      for (const host of this.#fs.list(root)) {
+        for (const file of this.#fs.list(join(root, host))) {
+          try {
+            const r = JSON.parse(
+              Buffer.from(this.#fs.readFile(join(root, host, file))).toString("utf8"),
+            ) as { refreshedAt?: unknown } | null;
+            const at = typeof r?.refreshedAt === "number" ? r.refreshedAt : Number.NaN;
+            if (Number.isFinite(at) && now - at <= registryStaleMs)
+              keys.add(`${host}/${file.replace(/\.json$/, "")}`);
+          } catch {
+            // One unreadable record: its series is not proven live, which is the retiring side.
+          }
+        }
+      }
+    } catch (error) {
+      if (!isNotFound(error)) keys = undefined;
+    }
+    this.#liveCache = { at: now, keys };
+    return keys;
   }
 
   #lowestSegment(state: SeriesState): number | undefined {

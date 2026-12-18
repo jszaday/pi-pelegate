@@ -13,7 +13,7 @@ import test from "node:test";
 import { encodeFrame, encodeJsonBody, segmentName } from "../journal/format.ts";
 import { nodeJournalFs, type JournalFs } from "../journal/fs.ts";
 import { FakeClock } from "../../test/support/fake-clock.ts";
-import { LIMITS, wrapFs } from "../../test/support/journal-fixtures.ts";
+import { LIMITS, observedFs, wrapFs } from "../../test/support/journal-fixtures.ts";
 import {
   EPOCH,
   HOST,
@@ -503,3 +503,88 @@ test("a throwing logger cannot make the shadow throw", (t) => {
 
 const _types: JournalShadow | undefined = undefined;
 void _types;
+
+/** Every file-system call a shadow made during `during`, by name. */
+function callsDuring(
+  dir: string,
+  during: (
+    shadow: JournalShadow,
+    clock: FakeClock,
+    count: { reset(): void; names(): string[] },
+  ) => void,
+  mode: "shadow" = "shadow",
+) {
+  let names: string[] = [];
+  const fs = observedFs((name) => names.push(name));
+  const { shadow, clock } = build(dir, { fs, mode });
+  try {
+    during(shadow, clock, { reset: () => (names = []), names: () => names });
+  } finally {
+    shadow.close();
+  }
+}
+
+function seriesWithNotice(dir: string, count: number) {
+  for (let n = 0; n < count; n++) openSeries(dir, `s${n}`).append(notice(mailboxName(n + 1)));
+}
+
+test("an idle pass over series with nothing new makes no open, read or listing of a series", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  seriesWithNotice(dir, 10);
+  let seen: string[] = [];
+  callsDuring(dir, (shadow, _clock, calls) => {
+    shadow.poll(); // the baseline
+    calls.reset();
+    shadow.poll();
+    seen = [...calls.names()];
+  });
+  for (const name of ["openRead", "read", "openAppend", "createFile"])
+    assert.equal(
+      seen.filter((n) => n === name).length,
+      0,
+      `${name} calls in an idle pass: ${seen.join(",")}`,
+    );
+});
+
+test("an idle pass costs the same number of calls for 5 retired series as for 50", (t) => {
+  const stale = settingsWith().journal.registryStaleMs;
+  const measure = (count: number): number => {
+    const dir = journalDir(t);
+    writeMarker(dir);
+    seriesWithNotice(dir, count);
+    let total = -1;
+    callsDuring(dir, (shadow, clock, calls) => {
+      shadow.poll();
+      clock.advance(stale + REFRESH); // no registry record and nothing new for longer than registryStaleMs
+      shadow.poll();
+      calls.reset();
+      shadow.poll();
+      total = [...calls.names()].length;
+    });
+    return total;
+  };
+  const few = measure(5);
+  const many = measure(50);  assert.equal(
+    many,
+    few,
+    `calls per idle pass grew with the series count: 5 -> ${few}, 50 -> ${many}`,
+  );
+});
+
+test("a retired series that writes again is read within one registry refresh", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const w = openSeries(dir, "sleeper");
+  const { shadow, clock } = build(dir);
+  t.after(() => shadow.close());
+  shadow.poll();
+  clock.advance(settingsWith().journal.registryStaleMs + REFRESH);
+  shadow.poll(); // retired by now
+  writeRegistry(dir, "sleeper", { refreshedAt: clock.now(), dropped: 0 });
+  w.append(notice(mailboxName(1)));
+  clock.advance(REFRESH); // the next registry read finds the series live again, and its pass reads the notice
+  assert.equal(shadow.stats().noticeOnly + shadow.stats().matched, 0, "not yet compared");
+  shadow.observe([mailboxName(1)]);
+  assert.equal(shadow.stats().matched, 1, "the notice was already read when the walk reported it");
+});

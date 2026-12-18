@@ -26,7 +26,7 @@ async function run(
     announce?: boolean;
   },
 ) {
-  const w = serviceWorld({ settings: settingsWith() });
+  const w = serviceWorld({ settings: settingsWith({ journal: { mode: "shadow" } }) });
   t.after(w.cleanup);
   const dir = join(w.dir, "journal");
   writeMarker(dir);

@@ -150,3 +150,31 @@ test("without a shadow the watcher behaves as before", async (t) => {
   assert.equal(r.delivered.length, 3);
   assert.equal(w.logger.at("warn").filter((l) => l.message.includes("journal shadow")).length, 0);
 });
+
+test("watch events inside one interval make one poll, and the next interval polls again", async (t) => {
+  const w = world(t);
+  const shadow = new RecordingShadow();
+  const agent = await addAgent(w, "worker");
+  const watcher = new OwnerWatcher({ ...w.deps, store: w.store, notifier: w.notifier, shadow });
+  await watcher.start();
+  await settle();
+  const afterStart = shadow.polls;
+  for (let n = 0; n < 5; n++) {
+    await writeResult(w, agent, { text: `news ${n}`, requestId: w.ids.uuid() });
+    pollWatchers(w);
+    await settle();
+  }
+  assert.ok(shadow.observed.length >= 3, "the walk reported several changes");
+  assert.ok(w.clock.now() > 0);
+  assert.equal(shadow.polls, afterStart, "no further poll inside journal.noticeGraceMs");
+  w.clock.advance(w.settings.journal.noticeGraceMs);
+  await writeResult(w, agent, { text: "later", requestId: w.ids.uuid() });
+  pollWatchers(w);
+  await settle();
+  const later = shadow.polls - afterStart;
+  assert.ok(
+    later >= 1 && later <= 2,
+    `a poll once the interval has passed, not one per event: ${later}`,
+  );
+  await watcher.stop();
+});

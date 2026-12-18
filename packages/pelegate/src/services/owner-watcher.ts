@@ -166,6 +166,8 @@ export class OwnerWatcher implements Lifecycle {
    * async, this must be a counter per mailbox.
    */
   #reports = 0;
+  /** When the shadow was last polled from here (see #shadowNote). */
+  #shadowPolledAt: number | undefined;
 
   constructor(deps: OwnerWatcherDeps) {
     this.#deps = deps;
@@ -181,6 +183,7 @@ export class OwnerWatcher implements Lifecycle {
     const run = new Run(new LifecycleGuard("owner-watcher", clock, logger));
     this.#run = run;
     // The shadow's baseline comes before the first walk, so notices of what the walk then changes are news.
+    this.#shadowPolledAt = undefined;
     this.#shadowNote(run);
     run.guard.own(
       store.watchAll(
@@ -281,7 +284,15 @@ export class OwnerWatcher implements Lifecycle {
     run.changed.clear();
     try {
       if (changed.length > 0) shadow.observe(changed);
-      shadow.poll();
+      // Polled at most once per journal.noticeGraceMs: the shadow's own timer polls at that
+      // interval too, so no notice waits longer than a grace window to be read, and a burst of
+      // watch events costs one pass over the journal, not one each.
+      const now = this.#deps.clock.now();
+      const every = this.#deps.settings.journal.noticeGraceMs;
+      if (this.#shadowPolledAt === undefined || now - this.#shadowPolledAt >= every) {
+        this.#shadowPolledAt = now;
+        shadow.poll();
+      }
     } catch (error) {
       this.#shadowFailed("compare", error);
     }
