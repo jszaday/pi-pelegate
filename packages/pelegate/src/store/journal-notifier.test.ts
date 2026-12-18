@@ -13,12 +13,15 @@ import { scopeDigest } from "../journal/notice.ts";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
 import { FakeClock } from "../../test/support/fake-clock.ts";
 import { readJournal, readRegistry } from "../../test/support/journal-notices.ts";
+import type { JournalBatch } from "../ports/journal-follower.ts";
 import {
   createJournalNotifier,
+  createProcessJournal,
   journalSeriesLockPath,
   type HostResolution,
   type JournalNotifierOptions,
 } from "./journal-notifier.ts";
+import { journalMigrationLockPath } from "./journal-lock.ts";
 import { claimProcessLock, ProcessLockOccupiedError } from "./lock.ts";
 
 const MAILBOX = "0123456789abcdef0123456789abcdef";
@@ -251,6 +254,26 @@ test("two notifiers (two processes) get separate series, locks and registry reco
   b.close();
 });
 
+test("a series opens on a ready journal while another process holds the migration lock, of this host or another (#274)", () => {
+  // The journal is ready; then a second process is inside its own (lock-held) ready check.
+  const first = make();
+  first.announce(change());
+  first.close();
+  for (const holder of [HOST, "host-b"]) {
+    const release = claimProcessLock(journalMigrationLockPath(join(dir, "locks")), {
+      name: "another process's migration check",
+      owner: { runId: randomUUID(), hostId: holder },
+    });
+    const n = make();
+    n.announce(change());
+    release();
+    assert.equal(n.stats().state, "open", `lock held by ${holder}: ${warnings.join("; ")}`);
+    assert.deepEqual([n.stats().written, n.stats().dropped], [1, 0]);
+    n.close();
+  }
+  assert.deepEqual(warnings, []);
+});
+
 test("the retry window runs on the monotonic source: a wall-clock step in either direction neither ends nor extends it", () => {
   let mono = 5000;
   const host: HostResolution = { ok: false, message: "no host id" };
@@ -297,4 +320,30 @@ test("the default settings write no journal file: journal.mode is scan unless sh
   assert.equal(existsSync(join(dir, "journal")), false);
   assert.equal(existsSync(join(dir, "locks")), false);
   plain.close();
+});
+
+test("closing the process journal closes its follower: a later poll delivers nothing (#276)", () => {
+  const settings = settingsWith({ journal: { mode: "shadow" } });
+  const journal = createProcessJournal({
+    dataRoot: dir,
+    settings: () => settings,
+    clock,
+    logger,
+    host: () => ({ ok: true, hostId: HOST, hostname: "alpha" }),
+    runId: () => randomUUID(),
+    pid: process.pid,
+    schedule: (fn) => fn(),
+    version: "9.9.9-test",
+  });
+  const batches: JournalBatch[] = [];
+  journal.follower.subscribe((b) => batches.push(b));
+  journal.notices.announce(change());
+  journal.follower.poll();
+  assert.equal(batches.length, 1, "the open follower delivers to its subscriber");
+  journal.close();
+  journal.notices.announce(change());
+  journal.follower.poll();
+  journal.follower.subscribe((b) => batches.push(b));
+  journal.follower.poll();
+  assert.equal(batches.length, 1, "a closed follower has no subscriber and delivers nothing");
 });
