@@ -46,6 +46,7 @@ import { isNotFound, nodeJournalFs, type JournalFs } from "../journal/fs.ts";
 import { markerPath, epochPath } from "../journal/migration.ts";
 import { parseNotice } from "../journal/notice.ts";
 import { SeriesReader, type Gap } from "../journal/reader.ts";
+import { pruneStatsFiles } from "./journal-stats.ts";
 
 export interface JournalShadowOptions {
   /** The journal directory, `<dataRoot>/journal`. */
@@ -121,6 +122,7 @@ class Shadow implements JournalShadow {
   #reported = new Set<string>();
   #warnedUnannounced = false;
   #liveCache: { at: number; keys: Set<string> | undefined } | undefined;
+  #statsPruned = false;
 
   constructor(o: JournalShadowOptions) {
     this.#o = o;
@@ -482,6 +484,7 @@ class Shadow implements JournalShadow {
     for (const [mailbox, at] of this.#pending) {
       if (now - at < grace) continue;
       this.#pending.delete(mailbox);
+      // TODO(#303): a failing writer's registry record stops refreshing at the failure, so a drop made more than journal.registryStaleMs, less one backstop poll and two graces, after the failure is counted unannounced (an older build) here; the settings rule of #285 covers drops only up to the moment the record stops refreshing.
       dropsKnown ??= this.#dropsReported(now);
       const gapSeen = this.#lastGapAt !== undefined && this.#lastGapAt >= at - grace;
       if (dropsKnown || gapSeen) this.#counts.unattributed += 1;
@@ -554,7 +557,6 @@ class Shadow implements JournalShadow {
 
   // -- stats file ---------------------------------------------------------------------------
 
-  // TODO(#270): stats files are never pruned; they stay until dead-series removal (#256) or manual removal.
   #writeStats(): void {
     if (!this.#everActive) return;
     this.#guard("stats", () => {
@@ -571,6 +573,25 @@ class Shadow implements JournalShadow {
         stats: this.stats(),
       };
       this.#fs.writeFileAtomic(join(dir, `${this.#id}.json`), Buffer.from(JSON.stringify(body)));
+    });
+    this.#pruneStats();
+  }
+
+  /** Once per shadow, after its first stats write attempt (even a failed one): this host's stale stats files (#270). */
+  #pruneStats(): void {
+    if (this.#statsPruned) return;
+    this.#statsPruned = true;
+    this.#guard("stats prune", () => {
+      const { hostId, journalDir } = this.#o;
+      if (!isHostId(hostId)) return;
+      pruneStatsFiles({
+        hostDir: join(journalDir, STATS_DIR, hostId),
+        hostId,
+        ownId: this.#id,
+        version: STATS_VERSION,
+        now: this.#o.clock.now(),
+        retentionMs: this.#o.settings().journal.statsRetentionMs,
+      });
     });
   }
 
