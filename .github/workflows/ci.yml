@@ -34,7 +34,7 @@ jobs:
         timeout-minutes: 5
       # The published 0.4.0 build, for the cross-version tests of the change journal (#254): they fail,
       # not skip, when CI is set and this tree is missing.
-      - run: npm install --prefix "$RUNNER_TEMP/v040" @jszaday/pelegate@0.4.0
+      - run: npm install --ignore-scripts --prefix "$RUNNER_TEMP/v040" @jszaday/pelegate@0.4.0
         timeout-minutes: 5
       # Format check, typecheck, lint (warnings denied), architecture/literal/TODO/workspace checks and
       # unit tests, over both packages. The opt-in smoke test (PELEGATE_SMOKE=1, needs the `pi` and `hc`
@@ -60,7 +60,7 @@ jobs:
           cache: npm
       - run: npm ci
         timeout-minutes: 5
-      - run: npm install --prefix "$RUNNER_TEMP/v040" @jszaday/pelegate@0.4.0
+      - run: npm install --ignore-scripts --prefix "$RUNNER_TEMP/v040" @jszaday/pelegate@0.4.0
         timeout-minutes: 5
       - run: npm run validate
         env:

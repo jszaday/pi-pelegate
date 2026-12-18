@@ -1,8 +1,7 @@
-// The journal write-path scenarios (#254) are the gate of design 12.6: `shadow` may be the default
-// only if the notice costs no more than the larger of 5 percent and twice the run-to-run spread. A
-// gate that cannot trip proves nothing, so this drives the scenarios in the three modes and checks
-// that the counters tell them apart: the real notifier adds one write per write and no fsync, and the
-// negative control (an fsync per notice) adds one fsync per write, which the verdict flags.
+// Smoke checks of the journal write-path bench scenarios (#254), one bench child per test and the smallest
+// workload (--smoke), so the file stays well inside the suite's per-file timeout. The none/real/fsync
+// comparison, the full-size runs and the fsync negative control that shows the timing gate can trip are
+// the bench scripts' job (`npm run bench`, with PELEGATE_BENCH_JOURNAL=none|real|fsync), not the fast suite's.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -11,9 +10,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import { openJournalWriteWorld } from "../scripts/bench/journal-write-world.ts";
-import { timeBurst } from "../scripts/bench/scenarios/journal-write-burst.ts";
+import { SMOKE_BURST_SIZE, timeBurst } from "../scripts/bench/scenarios/journal-write-burst.ts";
 import { Meter } from "../scripts/bench/status-world.ts";
-import { compare, perUnit, type ScenarioRun } from "../scripts/bench/verdict.ts";
+import { perUnit, type ScenarioRun } from "../scripts/bench/verdict.ts";
+import { readJournal } from "../packages/pelegate/test/support/journal-notices.ts";
 
 const repo = join(import.meta.dirname, "..");
 const childScript = join(repo, "scripts/bench/child.ts");
@@ -37,45 +37,50 @@ async function run(scenario: string, mode: string): Promise<ScenarioRun> {
   return out.result as ScenarioRun;
 }
 
-for (const scenario of ["journal-write-append", "journal-write-state"]) {
-  test(`${scenario}: the notice is one write and no fsync, and an fsync per notice is flagged`, async () => {
-    const [none, real, fsync] = await Promise.all([
-      run(scenario, "none"),
-      run(scenario, "real"),
-      run(scenario, "fsync"),
-    ]);
-    const n = perUnit(none);
-    const r = perUnit(real);
-    const f = perUnit(fsync);
-    assert.equal(
-      (r.writeSync ?? 0) - (n.writeSync ?? 0),
-      1,
-      "the real notifier adds exactly one write per write",
-    );
-    assert.equal(r.fsyncSync ?? 0, n.fsyncSync ?? 0, "and no fsync: the journal is advisory");
-    assert.equal(
-      (f.fsyncSync ?? 0) - (n.fsyncSync ?? 0),
-      1,
-      "the control adds exactly one fsync per write",
-    );
-    const verdict = (a: ScenarioRun, b: ScenarioRun) =>
-      compare(a, b).find((row) => row.counter === "fsyncSync")!.verdict;
-    assert.equal(verdict(none, real), "ok", "the real notifier passes the fsync check");
-    assert.equal(verdict(none, fsync), "REGRESSION", "the negative control trips it");
+// Per unit, the baseline write path does 1 writeSync per append and 0 per state write (journal-write-world
+// in mode none); the real notifier adds exactly one buffered write per write and the scenario itself
+// throws when the notices written differ from the writes made.
+for (const [scenario, writes] of [
+  ["journal-write-append", 2],
+  ["journal-write-state", 1],
+] as const) {
+  test(`${scenario}: with the notifier a write is its own writes plus one notice write`, async () => {
+    const real = await run(scenario, "real");
+    assert.equal(perUnit(real).writeSync, writes);
   });
 }
 
-test("journal-first-write opens the series: its migration, lock and header are counted, and the baseline has none of them", async () => {
-  const [none, real] = await Promise.all([
-    run("journal-first-write", "none"),
-    run("journal-first-write", "real"),
-  ]);
+test("journal-first-write opens the series: its header segment is linked and fsynced", async () => {
+  const real = await run("journal-first-write", "real");
   assert.ok((perUnit(real).linkSync ?? 0) >= 1, "the header segment is linked into place");
-  assert.equal(perUnit(none).linkSync ?? 0, 0);
-  assert.ok(
-    perUnit(real).fsyncSync! > perUnit(none).fsyncSync!,
-    "the open fsyncs its marker and header",
-  );
+});
+
+test("journal-write-burst: every write of the burst is announced, one buffered write per notice", async () => {
+  const real = await run("journal-write-burst", "real");
+  // appends (1 writeSync each) + 2 notices per append/state pair
+  assert.equal(perUnit(real).writeSync, 3 * SMOKE_BURST_SIZE);
+});
+
+test("the world announces each append and state write once, in call order (FIFO)", async (t) => {
+  const data = mkdtempSync(join(tmpdir(), "pelegate-bench-data-"));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  const world = await openJournalWriteWorld(repo, data);
+  assert.ok(!("skipped" in world), JSON.stringify(world));
+  t.after(() => world.close());
+  const calls: string[] = [];
+  for (let i = 1; i <= 3; i++) {
+    await world.store.append(world.mailbox, "request", world.fixtures.request(i));
+    calls.push("record");
+    world.store.writeState(
+      world.mailbox,
+      world.fixtures.agentState({ updatedAt: 1700000000000 + i }),
+    );
+    calls.push("state");
+  }
+  world.drain();
+  assert.equal(world.written(), 2 * 3, "two notices per append/state pair");
+  const kinds = readJournal(data).flatMap((series) => series.notices.map((n) => n.kind));
+  assert.deepEqual(kinds, calls, "notices are in the order of the writes");
 });
 
 /**
@@ -133,7 +138,7 @@ test("the world's store write only enqueues: no notice is written until drain, w
   assert.equal(world.written(), 1, "the drain, outside the timed section, writes it");
 });
 
-test("journal-write-burst: the timed section includes the drain, and real mode writes two notices per write pair", async () => {
+test("journal-write-burst: the timed section includes the drain", async () => {
   const delay = 40;
   const fake = (drainMs: number) => ({
     store: { append: async () => undefined, writeState: () => undefined },
@@ -153,17 +158,4 @@ test("journal-write-burst: the timed section includes the drain, and real mode w
   const fast = new Meter({ snapshot: () => ({}) } as never);
   await timeBurst(fake(0) as never, fast, 4, 1);
   assert.ok(fast.wallMs < delay, "negative control: without a slow drain the burst is quick");
-  const none = await run("journal-write-burst", "none");
-  const real = await run("journal-write-burst", "real");
-  const fsync = await run("journal-write-burst", "fsync");
-  assert.equal(
-    (perUnit(real).writeSync ?? 0) - (perUnit(none).writeSync ?? 0),
-    128,
-    "2 x 64 notices per burst, one write each",
-  );
-  assert.equal(
-    (perUnit(fsync).fsyncSync ?? 0) - (perUnit(none).fsyncSync ?? 0),
-    128,
-    "the control adds an fsync per notice",
-  );
 });

@@ -12,6 +12,8 @@ import { Meter } from "../status-world.ts";
 
 /** Bench workload size (appends, and state writes, per burst); not a product setting. */
 export const BURST_SIZE = 64;
+/** The burst under `--smoke` (the fast test suite): the same shape at a size that finishes in a fraction of a second. */
+export const SMOKE_BURST_SIZE = 4;
 
 /** Runs one burst inside `meter`'s timed section, the drain included. */
 export async function timeBurst(
@@ -38,18 +40,18 @@ export default {
   async run(ctx: { tree: string; counters: Counters; tmpDir: string; smoke?: boolean }) {
     const world = await openJournalWriteWorld(ctx.tree, join(ctx.tmpDir, "data"));
     if ("skipped" in world) return world;
-    const bursts = ctx.smoke ? 2 : 10;
+    const bursts = ctx.smoke ? 1 : 10;
+    const size = ctx.smoke ? SMOKE_BURST_SIZE : BURST_SIZE;
     try {
       world.store.writeState(world.mailbox, world.fixtures.agentState());
       world.drain(); // opens the series, unmeasured
       const before = world.written();
       const meter = new Meter(ctx.counters);
-      for (let b = 0; b < bursts; b++)
-        await timeBurst(world, meter, BURST_SIZE, 1 + b * BURST_SIZE);
+      for (let b = 0; b < bursts; b++) await timeBurst(world, meter, size, 1 + b * size);
       const notices = world.written() - before;
-      if (world.expectAnnouncing && notices !== bursts * BURST_SIZE * 2) {
+      if (world.expectAnnouncing && notices !== bursts * size * 2) {
         throw new Error(
-          `journal-write-burst: ${notices} notices for ${bursts * BURST_SIZE * 2} writes; the scenario no longer measures the notice path`,
+          `journal-write-burst: ${notices} notices for ${bursts * size * 2} writes; the scenario no longer measures the notice path`,
         );
       }
       return { units: bursts, counters: meter.counters, wallMs: meter.wallMs };
