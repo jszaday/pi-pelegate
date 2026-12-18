@@ -307,6 +307,10 @@ export class FileMailboxStore implements MailboxStore {
     return join(this.#mailboxRoot, mailboxDirName(scopeId, label));
   }
 
+  mailboxNamed(name: string): MailboxId | undefined {
+    return MAILBOX_DIR_PATTERN.test(name) ? join(this.#mailboxRoot, name) : undefined;
+  }
+
   peerInbox(sessionId: string): MailboxId {
     if (!SESSION_ID.test(sessionId))
       throw new MailboxError(

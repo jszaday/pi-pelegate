@@ -29,6 +29,7 @@ import type { SelfIdentity } from "../ports/runtime.ts";
 import { makeToolContext } from "../../test/support/stub-services.ts";
 import { describeSelf } from "../tools/whoami.ts";
 import { isAbortError } from "./shared/abort.ts";
+import { OwnerWatcher } from "./owner-watcher.ts";
 import { ENVELOPE_NOTICE } from "./shared/envelope.ts";
 
 const ALICE = "aaaaaaaa-0000-4000-8000-000000000001";
@@ -180,6 +181,44 @@ test("two sessions label themselves, list each other and exchange messages", asy
   assert.equal(alice.notifier.delivered.length, 1);
   assert.match(alice.notifier.delivered[0]!.content, /Yes, since Monday\./);
   assert.equal(bob.notifier.delivered.length, 1, "bob's own message is not delivered to bob");
+});
+
+// Design section 7.2 (#279): a peer may be an older build and peer-inbox writes are never announced,
+// so the inbox stays on direct polling whatever the owner watcher does. Here the watcher runs its
+// journal path with a follower that never names anything (as the journal never names a peer inbox).
+// Mutation tried: PeerServiceImpl.start without its `store.watch` of the inbox. Fails: the message is
+// not delivered.
+test("the peer inbox is still polled while the owner watcher runs on the journal", async (t) => {
+  const p = peersWorld(t);
+  const alice = await p.session(ALICE, "alice");
+  const bob = await p.session(BOB, "bob");
+  let polls = 0;
+  const subscribers: ((batch: never) => void)[] = [];
+  const watcher = new OwnerWatcher({
+    ...p.w.deps,
+    identity: bob.identity,
+    store: p.store,
+    notifier: bob.notifier,
+    journal: {
+      follower: {
+        subscribe: (fn) => {
+          subscribers.push(fn as (batch: never) => void);
+          return () => undefined;
+        },
+        poll: () => void (polls += 1),
+      },
+      reconcile: { subscribe: () => () => undefined },
+    },
+  });
+  await watcher.start();
+  t.after(() => watcher.stop());
+  await alice.svc.start();
+  await bob.svc.start();
+  expectOk(await alice.svc.message({ peer: "bob", message: "Is the API frozen?" }));
+  await p.poll();
+  assert.equal(bob.notifier.delivered.length, 1);
+  assert.equal(bob.notifier.delivered[0]!.kind, "peerMessage");
+  assert.ok(polls > 0 && subscribers.length === 1, "the watcher was on its journal path");
 });
 
 test("the peer id whoami reports is accepted by message_peer from another session", async (t) => {

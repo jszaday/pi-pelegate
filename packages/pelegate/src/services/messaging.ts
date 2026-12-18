@@ -73,6 +73,8 @@ export interface MessagingDeps extends CommonDeps {
   onMarked?: OwnerWatcherDeps["onMarked"];
   /** The journal shadow reader (see OwnerWatcherDeps); the owner side passes it in shadow mode. */
   shadow?: OwnerWatcherDeps["shadow"];
+  /** The watcher's journal path (see OwnerWatcherDeps); no root passes it yet (#281). */
+  journal?: OwnerWatcherDeps["journal"];
 }
 
 type OwnerToChildKind = "steer" | "interrupt" | "reply";

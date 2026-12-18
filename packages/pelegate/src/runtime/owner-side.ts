@@ -273,6 +273,12 @@ export class OwnerSide {
           });
     // The watcher closes it when it ran; stopServices closes it when the watcher never started.
     this.#shadow = shadow;
+    // TODO(#281): journal and auto modes turn on the watcher's journal path (#279) here: build one
+    // `createReconcileScheduler({ clock, logger, settings, store, scopeId, follower:
+    // journal.follower, writerDropped: () => journal.notices.stats().dropped })` shared with the
+    // status tracker, pass `journal: { follower: journal.follower, reconcile }` below (and no
+    // shadow), start the scheduler after `messaging.start` so the watcher has subscribed, and stop
+    // it with the other services. Until then no root passes it, so scan and shadow are unchanged.
     this.messaging = new MessagingServiceImpl({
       ...common,
       ...(shadow ? { shadow } : {}),
