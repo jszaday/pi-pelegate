@@ -758,3 +758,30 @@ test("a walk change with nothing in it is ignored", (t) => {
   const stats = shadow.stats();
   assert.equal(stats.unannounced + stats.matched + stats.pending, 0);
 });
+
+test("a poll that fails part-way settles nothing: a pending change waits for a complete poll", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  openSeries(dir, "s1");
+  openSeries(dir, "s2");
+  let broken = true;
+  // As in the follower's part-way test: an EIO listing one series fails the pass part-way.
+  const fs = wrapFs({
+    list: (p) => {
+      if (broken && p.endsWith(join(HOST, "s2")))
+        throw Object.assign(new Error("EIO: input/output error"), { code: "EIO" });
+      return nodeJournalFs.list(p);
+    },
+  });
+  const { shadow, clock } = build(dir, { fs });
+  t.after(() => shadow.close());
+  shadow.observe([mailboxName(1)]);
+  clock.advance(GRACE * 3); // every timer poll in here fails part-way
+  shadow.poll();
+  assert.equal(shadow.stats().pending, 1, "an incomplete poll may not have read its notice yet");
+  assert.equal(shadow.stats().unannounced + shadow.stats().unattributed, 0);
+  broken = false;
+  shadow.poll();
+  assert.equal(shadow.stats().pending, 0, "the first complete poll settles it");
+  assert.equal(shadow.stats().unannounced, 1);
+});
