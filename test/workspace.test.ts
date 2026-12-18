@@ -108,8 +108,15 @@ test("workspace: version:sync to a new version writes files the formatter accept
   const root = copyOfWorkspace(t);
   sync(root, "9.8.7-rc.1");
   assert.deepEqual(checkWorkspace(root), []);
+  // The repository's formatter options, so this agrees with `npm run format:check`; the keys that
+  // choose files rather than style are not format options.
+  const {
+    $schema: _schema,
+    ignorePatterns: _ignore,
+    ...options
+  } = JSON.parse(readFileSync(join(repo, ".oxfmtrc.json"), "utf8")) as Record<string, unknown>;
   for (const [file, text] of snapshot(root)) {
-    const formatted = await format(file, text);
+    const formatted = await format(file, text, options);
     assert.deepEqual(formatted.errors, [], file);
     assert.equal(formatted.code, text, `${file} is not in the formatter's style after the sync`);
   }
