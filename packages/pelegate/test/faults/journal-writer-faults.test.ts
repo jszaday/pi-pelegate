@@ -1,11 +1,12 @@
 // Fault tests for the writer side of the change journal (design section 8, #254): each failure
 // leaves the store write intact, raises exactly one issue, makes no journal file-system call until
-// journal.retryMs has passed, and recovery resumes notices on a NEW series.
+// journal.retryMs has passed but one refresh of the failed series' registry record per
+// journal.registryRefreshMs (#303), and recovery resumes notices on a NEW series.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import type { MigrationClaim, MigrationLock } from "../../src/journal/migration.ts";
 import { KINDS } from "../../src/kinds/registry.ts";
@@ -17,6 +18,7 @@ import {
   type HostResolution,
   type JournalNotifier,
 } from "../../src/store/journal-notifier.ts";
+import { createJournalShadow } from "../../src/store/journal-shadow.ts";
 import { claimProcessLock } from "../../src/store/lock.ts";
 import { FileMailboxStore } from "../../src/store/mailbox.ts";
 import { FakeClock } from "../support/fake-clock.ts";
@@ -66,7 +68,11 @@ function build(extra: Record<string, unknown> = {}) {
     fs,
     migrationLock: (hostId) =>
       lockOverride ??
-      createMigrationLock({ locksDir: join(dir, "locks"), hostId, ticketWaitMs: 1000 }),
+      createMigrationLock({
+        locksDir: join(dir, "locks"),
+        hostId,
+        ticketWaitMs: 1000,
+      }),
   });
   store = new FileMailboxStore({
     mailboxRoot: join(dir, "mailboxes"),
@@ -240,7 +246,10 @@ test("ENOSPC on append: one issue, quiet window, then a NEW series; the old one 
     "the abandoned series keeps a presence record marked failing until recovery",
   );
   const oldLock = journalSeriesLockPath(join(dir, "locks"), HOST, first!.series);
-  claimProcessLock(oldLock, { name: "probe", owner: { runId: randomUUID(), hostId: HOST } })();
+  claimProcessLock(oldLock, {
+    name: "probe",
+    owner: { runId: randomUUID(), hostId: HOST },
+  })();
 
   fs.reset();
   write();
@@ -297,7 +306,12 @@ test("rotation failing: one issue, notices keep appending to the current segment
   fs.fail("link", errno("ENOSPC"), (args) => String(args[1]).endsWith("000000000002.seg"));
   const total = 900;
   for (let i = 0; i < total; i++)
-    notifier.announce({ kind: "record", mailbox: box(), recordKind: "to-child", seq: i + 1 });
+    notifier.announce({
+      kind: "record",
+      mailbox: box(),
+      recordKind: "to-child",
+      seq: i + 1,
+    });
   assert.equal(notifier.stats().state, "open", "a rotation failure never fails the series");
   assert.equal(warnings.length, 1, "one issue for the whole episode");
   assert.match(warnings[0]!, /could not start segment/);
@@ -322,11 +336,20 @@ test("rotation failing: no segment build is attempted again until journal.retryM
   fs.fail("link", errno("ENOSPC"), (args) => String(args[1]).endsWith("000000000002.seg"));
   const announce = (n: number, from: number) => {
     for (let i = 0; i < n; i++)
-      notifier.announce({ kind: "record", mailbox: box(), recordKind: "to-child", seq: from + i });
+      notifier.announce({
+        kind: "record",
+        mailbox: box(),
+        recordKind: "to-child",
+        seq: from + i,
+      });
   };
   const count = (name: string) => fs.calls.filter((c) => c === name).length;
   announce(900, 1); // fills the segment; the first failed rotation starts the window
-  const before = { createFile: count("createFile"), link: count("link"), unlink: count("unlink") };
+  const before = {
+    createFile: count("createFile"),
+    link: count("link"),
+    unlink: count("unlink"),
+  };
   fs.reset();
   announce(300, 1000);
   assert.equal(count("createFile"), 0, "no temporary segment is built inside the window");
@@ -347,7 +370,12 @@ test("migration lock held by another host: the write succeeds, one issue names t
   lockOverride = {
     tryClaim(runId): MigrationClaim {
       claims++;
-      if (held) return { kind: "held-other-host", hostId: "host-z", runId: randomUUID() };
+      if (held)
+        return {
+          kind: "held-other-host",
+          hostId: "host-z",
+          runId: randomUUID(),
+        };
       return createMigrationLock({
         locksDir: join(dir, "locks"),
         hostId: HOST,
@@ -433,6 +461,188 @@ test("a registry refresh that fails raises one issue and notices keep flowing", 
   write();
   assert.equal(notifier.stats().state, "open");
   assert.equal(notices().length, 2);
+});
+
+const REFRESH_MS = 1000;
+const failingRecord = () => {
+  const records = readRegistry(dir);
+  assert.equal(records.length, 1, JSON.stringify(records));
+  return records[0] as {
+    series: string;
+    refreshedAt: number;
+    closedAt?: number;
+    stats: { state: string; dropped: number };
+  };
+};
+
+/**
+ * An open series whose appends then fail (ENOSPC): the notifier is `failing` with one kept record.
+ * A retry's series open fails too (its directory cannot be made), as on a full disk.
+ */
+function failOnAppend(): number {
+  write();
+  fs.fail("write", errno("ENOSPC"));
+  fs.fail("mkdir", errno("ENOSPC"));
+  write();
+  assert.equal(notifier.stats().state, "failing");
+  return clock.now();
+}
+
+test("a failed series' record is refreshed every journal.registryRefreshMs while failing, across failed retries (#303)", () => {
+  build({ registryRefreshMs: REFRESH_MS });
+  const failedAt = failOnAppend();
+  fs.calls.length = 0;
+  clock.advance(REFRESH_MS - 1);
+  assert.deepEqual(fs.calls, [], "nothing before the first refresh");
+  write();
+  clock.advance(1);
+  assert.deepEqual(fs.calls, ["writeFileAtomic"], "one registry write per refresh, nothing else");
+  assert.equal(failingRecord().refreshedAt, failedAt + REFRESH_MS);
+  assert.equal(failingRecord().stats.state, "failing");
+  assert.equal(failingRecord().stats.dropped, 2, "the drop since the failure is on record");
+
+  // The retry fails too (the disk is still full): the old record keeps refreshing.
+  const { series } = failingRecord();
+  const failures = notifier.stats().failures;
+  clock.advance(RETRY_MS - REFRESH_MS);
+  write();
+  assert.equal(notifier.stats().state, "failing");
+  assert.equal(notifier.stats().failures, failures + 1, "the retry's series open failed");
+  assert.equal(readJournal(dir).length, 1, "and left no series behind");
+  for (let tick = 1; tick <= 3; tick++) {
+    fs.calls.length = 0;
+    clock.advance(REFRESH_MS);
+    assert.deepEqual(fs.calls, ["writeFileAtomic"], `tick ${tick} after the failed retry`);
+  }
+  const record = failingRecord();
+  assert.equal(record.refreshedAt, clock.now());
+  assert.equal(record.stats.state, "failing");
+  assert.equal(record.stats.dropped, 3);
+  assert.equal(record.series, series, "the first series' record");
+  assert.equal(warnings.length, 1, "still the episode's one issue");
+});
+
+test("a failing refresh write is retried only at the next refresh, counted, and never logged again in the episode (#303)", () => {
+  build({ registryRefreshMs: REFRESH_MS });
+  const failedAt = failOnAppend();
+  const failuresAtFailure = notifier.stats().failures;
+  // The registry directory is unwritable from here on: no refresh can succeed.
+  fs.fail("writeFileAtomic", errno("EACCES"));
+  fs.calls.length = 0;
+  const ticks = 5;
+  clock.advance(REFRESH_MS * ticks);
+  assert.deepEqual(
+    fs.calls,
+    Array<string>(ticks).fill("writeFileAtomic"),
+    "one attempt per refresh, no hot retry",
+  );
+  assert.equal(
+    notifier.stats().failures,
+    failuresAtFailure + ticks,
+    "each failed refresh is counted",
+  );
+  assert.equal(
+    warnings.length,
+    1,
+    "and none is logged: the failure is already the episode's issue",
+  );
+  assert.equal(failingRecord().refreshedAt, failedAt, "the record stays as the failure wrote it");
+  fs.fail("writeFileAtomic", null);
+  clock.advance(REFRESH_MS);
+  assert.equal(failingRecord().refreshedAt, clock.now(), "a later refresh that can write does");
+});
+
+test("recovery onto a new series removes the failed record for good: its refresh stops (#303)", () => {
+  build({ registryRefreshMs: REFRESH_MS });
+  failOnAppend();
+  fs.fail("write", null);
+  fs.fail("mkdir", null);
+  clock.advance(RETRY_MS);
+  write();
+  assert.equal(notifier.stats().state, "open");
+  const [fresh] = readRegistry(dir);
+  assert.equal((fresh!.stats as { state: string }).state, "open");
+  for (let tick = 0; tick < 3; tick++) {
+    clock.advance(REFRESH_MS);
+    const records = readRegistry(dir);
+    assert.equal(records.length, 1, `tick ${tick}: the failed record is not written back`);
+    assert.equal((records[0]!.stats as { state: string }).state, "open");
+    assert.equal(records[0]!.series, fresh!.series);
+  }
+  assert.equal(clock.pending, 1, "only the new series' refresh timer");
+});
+
+function closeWhileFailing(evidence: boolean) {
+  build({ registryRefreshMs: REFRESH_MS, registryStaleMs: REFRESH_MS * 3 });
+  failOnAppend();
+  // The last drop is the failing write; a close more than registryStaleMs later keeps nothing.
+  clock.advance(REFRESH_MS * (evidence ? 1 : 4));
+  notifier.close();
+  assert.equal(clock.pending, 0, "no timer is left");
+  const closed = readRegistry(dir);
+  fs.calls.length = 0;
+  clock.advance(REFRESH_MS * 5);
+  assert.deepEqual(fs.calls, [], "no file-system call after close");
+  assert.deepEqual(readRegistry(dir), closed, "the registry is as close left it");
+  return closed;
+}
+
+test("after a close that keeps the failed record as evidence, it is no longer refreshed (#303)", () => {
+  const closed = closeWhileFailing(true);
+  assert.equal(closed.length, 1);
+  assert.equal(closed[0]!.closedAt, closed[0]!.refreshedAt);
+});
+
+test("after a close that removes the failed record, it is not written back (#303)", () => {
+  assert.deepEqual(closeWhileFailing(false), []);
+});
+
+test("a failure that outlasts journal.registryStaleMs and a failed retry: the writer's drops still count unattributed in the shadow (#303)", () => {
+  const grace = 500;
+  build({
+    registryRefreshMs: REFRESH_MS,
+    registryStaleMs: REFRESH_MS * 3,
+    noticeGraceMs: grace,
+    retryMs: RETRY_MS,
+  });
+  const settings = settingsWith({ journal: journal as never });
+  const shadow = createJournalShadow({
+    journalDir: join(dir, "journal"),
+    hostId: "owner-host",
+    settings: () => settings,
+    clock,
+  });
+  try {
+    write();
+    shadow.poll(); // the series is known; its notices from here on are news
+    const mailbox = basename(box());
+    fs.fail("write", errno("ENOSPC"));
+    fs.fail("mkdir", errno("ENOSPC"));
+    const failedAt = clock.now();
+    // Drops long after the failure: past registryStaleMs, at a retry that fails (the disk is still
+    // full), and past registryStaleMs after that retry, in its second window.
+    const drops = [0, REFRESH_MS * 4, RETRY_MS + REFRESH_MS, RETRY_MS + REFRESH_MS * 5];
+    for (const offset of drops) {
+      clock.advance(failedAt + offset - clock.now());
+      write();
+      assert.equal(notifier.stats().state, "failing");
+      shadow.observe([mailbox]);
+      clock.advance(grace);
+      shadow.poll();
+    }
+    assert.ok(
+      clock.now() - failedAt > settings.journal.registryStaleMs + RETRY_MS,
+      "the failure outlasted the stale age and a retry window",
+    );
+    assert.equal(notifier.stats().written, 1);
+    assert.equal(readJournal(dir).length, 1, "the retry opened no series: its open failed");
+    assert.equal(notifier.stats().dropped, drops.length);
+    const stats = shadow.stats();
+    assert.equal(stats.unattributed, drops.length, JSON.stringify(stats));
+    assert.equal(stats.unannounced, 0, JSON.stringify(stats));
+  } finally {
+    shadow.close();
+  }
 });
 
 test("a store that wrote nothing durable (a veto) announces nothing, and a broken journal is never consulted", () => {

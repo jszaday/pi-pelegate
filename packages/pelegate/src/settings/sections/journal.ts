@@ -25,7 +25,7 @@ export const journalSection = section({
     minimum: 1000,
     maximum: 3600000,
     description:
-      "After a journal failure (unwritable data root, full disk, a migration held by another host) no journal file-system call is made for this long; store writes carry on and are not announced meanwhile. Then a fresh series is opened and notices resume.",
+      "After a journal failure (unwritable data root, full disk, a migration held by another host) no series is opened and no notice is written for this long; store writes carry on and are not announced meanwhile. The only journal file-system call meanwhile is one small write of the failed series' presence record every journal.registryRefreshMs, so other sessions keep reading its dropped notices. Then a fresh series is opened and notices resume.",
   }),
   appendAttempts: count({
     default: 2,
