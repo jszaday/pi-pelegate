@@ -20,8 +20,8 @@ for (const name of [
 // from it are real paths: product code compares realpaths, and tests compare them to what they created.
 // Every failure a symlinked TMPDIR caused was test-side (#239): the store, evidence and host adapters
 // canonicalize their roots, and the tests compared those real paths with the link form they built.
-// The one product-side mismatch is the PELEGATE_TEST-only socket guard in backend/hc-rpc.ts, which
-// resolves only the temp root's parent. mailbox.test.ts keeps one test on a symlinked root.
+// The socket guard in backend/hc-rpc.ts also accepts the temp root's real path (#248), so this is
+// needed only by those test-side comparisons. mailbox.test.ts keeps one test on a symlinked root.
 process.env.TMPDIR = realpathSync(tmpdir());
 
 const agentDir = mkdtempSync(join(tmpdir(), "pelegate-test-"));

@@ -23,6 +23,7 @@ All notable changes to this project are documented in this file. The format foll
 ### Fixed
 
 - The mailbox fallback poll backs off again after a transient watch error: a directory whose watch failed is watched again at the next poll tick, and the poll returns to its base interval only while a watch is failing, not for the rest of the session. (#183)
+- The test-only socket guard (`PELEGATE_TEST=1`) accepts sockets under the real path of a symlinked temp root, such as macOS `/tmp` to `/private/tmp`, and still refuses sockets outside it. Only the test environment runs the guard, so users are not affected. (#248)
 
 ## [0.4.0] - 2026-12-16
 
