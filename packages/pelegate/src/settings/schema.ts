@@ -190,10 +190,9 @@ export const CONSTRAINTS: readonly Constraint[] = [
   // After the grace rule, so it sees the grace that rule may have lowered. The walk sees a change up
   // to one backstop poll after its rename, and the shadow settles it on a poll that runs every
   // grace, so up to two graces later; a dropping writer's registry record must still be fresh then.
-  // That covers drops up to the moment the record stops refreshing. A failing writer keeps counting
-  // drops for up to journal.retryMs after its record froze (longer while retries fail), and those
-  // late drops can still count unannounced; retryMs does not fit in this sum within the stale age's
-  // bounds, so the fix is in the notifier (#303, see the TODO in store/journal-shadow.ts).
+  // That covers drops up to the moment the record stops refreshing; a failing writer's record keeps
+  // refreshing until recovery or close (#303), so journal.retryMs need not be in this sum (it would
+  // not fit within the stale age's bounds).
   {
     lesser: "journal.noticeGraceMs",
     greater: "journal.registryStaleMs",

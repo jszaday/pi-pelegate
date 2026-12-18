@@ -2,14 +2,18 @@
 // sections 5.1, 5.2, 5.5 and 8; #254). One notifier per process receives every store write after
 // the durable step and appends one notice to this process's series. It never throws and never
 // blocks a write on a broken journal: any failure moves it to `failing`, raises one issue, and no
-// journal file-system call is made until `journal.retryMs` has passed; then it opens a NEW series
-// and abandons the old one (fd closed, lock released, registry record removed).
+// series is opened and no notice is written for `journal.retryMs` (the failed series' registry
+// record is still refreshed every `journal.registryRefreshMs`, failed retries included, so its drops
+// keep explaining misses, #303); then it opens a NEW series and abandons the old one (fd closed,
+// lock released, registry record removed).
 //
 // The series opens lazily on the first announced write, so a process that never writes creates
 // nothing. Opening runs the migration with one non-waiting lock attempt, claims the series lock
 // (held for the life of the process, so the slice 8 sweep can rely on it) and writes the presence
 // record `<journal>/registry/<host>/<series>.json`, refreshed on a timer. `journal.mode` = `scan`
-// makes every call a no-op that never touches the disk.
+// makes every announce a no-op that never touches the disk. A switch to `scan` while the process runs
+// leaves an open series open and does not stop either refresh (the open series' and a failed one's):
+// both continue until close, with state `off` on the record, so a switch back resumes the series.
 //
 // Dropped notices are evidence for the owner's shadow (#271): a miss a drop explains must not be
 // blamed on an older build. The registry record carries the drop count; the first drop of a healthy
@@ -199,6 +203,8 @@ class Notifier implements JournalNotifier {
   #pendingRemoval: string[] = [];
   /** Records of failed series, kept as `failing` until recovery or close. */
   #failedRecords: RecordIdentity[] = [];
+  /** Refreshes the failed records while `failing`, across failed retries; stopped at recovery and close (#303). */
+  #failedTimer: TimerHandle | undefined;
   #closed = false;
   /** Announced and not yet appended, oldest first: one FIFO, so per-mailbox order is announce order. */
   #queue: Queued[] = [];
@@ -604,10 +610,11 @@ class Notifier implements JournalNotifier {
 
   /**
    * Ends a series. A failed one keeps its presence record, written once more with state `failing`
-   * and its drops, so the owner's shadow does not blame the miss on an older build; it is removed
-   * when a new series opens or the notifier closes. A clean close removes it at once; a close with
-   * recent drops (`evidence`) rewrites it with `closedAt` and keeps it (#271), and removes it only
-   * when that write fails, so no record of a closed process is left looking like a live writer.
+   * and its drops and then refreshed every journal.registryRefreshMs (#303), so the owner's shadow
+   * does not blame the miss on an older build; it is removed when a new series opens or the notifier
+   * closes. A clean close removes it at once; a close with recent drops (`evidence`) rewrites it
+   * with `closedAt` and keeps it (#271), and removes it only when that write fails, so no record of
+   * a closed process is left looking like a live writer.
    */
   #teardown(open: Open, end: "failed" | "clean" | "evidence"): void {
     open.timer?.cancel();
@@ -635,9 +642,37 @@ class Notifier implements JournalNotifier {
     try {
       this.#writeRegistry(open, true);
     } catch {}
+    // Then one write per refresh until recovery or close, so the record stays fresh for the owner's
+    // shadow however long the failure lasts (#303). The timer survives failed retries: it is the
+    // notifier's, not the series'. A refresh that fails is counted and waits for the next tick.
+    try {
+      this.#failedTimer ??= this.#o.clock.setInterval(
+        () => this.#refreshFailed(),
+        this.#o.settings().journal.registryRefreshMs,
+      );
+    } catch {}
+  }
+
+  #refreshFailed(): void {
+    try {
+      if (this.#closed) return;
+      // Non-strict: a failed write counts a failure; its issue is the episode's one, already raised.
+      for (const record of this.#failedRecords) this.#writeRegistry(record, false);
+    } catch {
+      // a timer callback must not throw
+    }
+  }
+
+  #stopFailedRefresh(): void {
+    const timer = this.#failedTimer;
+    this.#failedTimer = undefined;
+    try {
+      timer?.cancel();
+    } catch {}
   }
 
   #removeFailedRecords(): void {
+    this.#stopFailedRefresh();
     const records = this.#failedRecords;
     this.#failedRecords = [];
     for (const record of records) this.#removeRegistry(record.registryPath);
@@ -650,6 +685,7 @@ class Notifier implements JournalNotifier {
    */
   #keepFailedRecords(): void {
     // TODO(#256): nothing removes these kept records until the slice 8 sweep removes them with their series.
+    this.#stopFailedRefresh();
     const records = this.#failedRecords;
     this.#failedRecords = [];
     for (const record of records) {
