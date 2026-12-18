@@ -32,11 +32,17 @@ jobs:
           cache: npm
       - run: npm ci
         timeout-minutes: 5
+      # The published 0.4.0 build, for the cross-version tests of the change journal (#254): they fail,
+      # not skip, when CI is set and this tree is missing.
+      - run: npm install --prefix "$RUNNER_TEMP/v040" @jszaday/pelegate@0.4.0
+        timeout-minutes: 5
       # Format check, typecheck, lint (warnings denied), architecture/literal/TODO/workspace checks and
       # unit tests, over both packages. The opt-in smoke test (PELEGATE_SMOKE=1, needs the `pi` and `hc`
       # binaries) is deliberately not run here.
       - run: npm run validate
         timeout-minutes: 10
+        env:
+          PELEGATE_V040_TREE: ${{ runner.temp }}/v040/node_modules/@jszaday/pelegate
 
   validate-macos:
     name: Validate macOS (Node 24, advisory)
@@ -54,8 +60,11 @@ jobs:
           cache: npm
       - run: npm ci
         timeout-minutes: 5
+      - run: npm install --prefix "$RUNNER_TEMP/v040" @jszaday/pelegate@0.4.0
+        timeout-minutes: 5
       - run: npm run validate
         env:
+          PELEGATE_V040_TREE: ${{ runner.temp }}/v040/node_modules/@jszaday/pelegate
           # The runner's default TMPDIR is a long /var/folders path, and a Unix socket path on macOS is limited to 104 bytes (NUL included).
           TMPDIR: /private/tmp
         timeout-minutes: 10

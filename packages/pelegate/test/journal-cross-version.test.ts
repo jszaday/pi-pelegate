@@ -1,7 +1,8 @@
 // Cross-version check of the change journal's shadow mode (#254): a store from the published 0.4.0
 // build next to this branch's. Opt in with PELEGATE_V040_TREE=<an installed @jszaday/pelegate@0.4.0
 // directory>, for example after `npm install --prefix <dir> @jszaday/pelegate@0.4.0` and then
-// <dir>/node_modules/@jszaday/pelegate. CI runs offline from a source export, so it skips with a reason.
+// <dir>/node_modules/@jszaday/pelegate. Without it the tests skip with a reason; when CI is set they
+// fail instead, so a missing or wrong tree cannot pass silently (the validate jobs install 0.4.0).
 //
 // Direction 1: a 0.4.0 writer (it has no notice hook) writes in a child process while this branch's
 // shadow reader watches; its writes must count as unannounced, and this branch's own write, as a
@@ -23,13 +24,21 @@ import { readJournal } from "./support/journal-notices.ts";
 import { agentState, request, settingsWith, uuid } from "./support/store-fixtures.ts";
 
 const tree = process.env["PELEGATE_V040_TREE"];
-const skip = tree
+const problem = tree
   ? !existsSync(join(tree, "dist", "store", "mailbox.js")) &&
     `PELEGATE_V040_TREE has no dist/store/mailbox.js: point it at the installed @jszaday/pelegate@0.4.0 directory`
   : "set PELEGATE_V040_TREE to an installed @jszaday/pelegate@0.4.0 directory to run the cross-version check";
+const inCi = Boolean(process.env["CI"]);
+/** Skips locally without the tree; in CI the tests run and fail on it. */
+const skip = inCi ? false : problem;
+
+test("CI has the 0.4.0 tree the cross-version tests need", { skip: !inCi }, () => {
+  assert.equal(problem, false, String(problem));
+});
 
 const CHILD = new URL("./support/journal-v040-child.fixture.ts", import.meta.url).pathname;
-const settings = settingsWith();
+// Shadow is opt-in (the default is scan), and this test is about shadow mode.
+const settings = settingsWith({ journal: { mode: "shadow" } as never });
 
 function child(dir: string, mode: "write" | "read", mailbox = ""): Record<string, unknown> {
   const out = execFileSync(process.execPath, [CHILD, tree as string, dir, mode, mailbox], {
@@ -150,6 +159,8 @@ test(
     assert.deepEqual(
       snapshot(join(dir, "journal")),
       before,
+      // Cannot fail by construction: 0.4.0 has no journal code, so it never touches these files.
+      // Kept as a guard against a future 0.4.x that does.
       "0.4.0 left the journal files untouched",
     );
   },
