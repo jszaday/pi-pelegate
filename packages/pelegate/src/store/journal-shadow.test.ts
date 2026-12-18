@@ -888,15 +888,27 @@ test("a poll that fails part-way settles nothing: a pending change waits for a c
   openSeries(dir, "s1");
   openSeries(dir, "s2");
   let broken = true;
-  // As in the follower's part-way test: an EIO listing one series fails the pass part-way.
-  const fs = wrapFs({
-    list: (p) => {
-      if (broken && p.endsWith(join(HOST, "s2")))
-        throw Object.assign(new Error("EIO: input/output error"), { code: "EIO" });
-      return nodeJournalFs.list(p);
+  // As in the follower's part-way test: a failure outside any one series (reading the settings
+  // that open a series) fails the pass part-way. One unreadable series no longer does (#309).
+  const base = settingsWith({
+    journal: { noticeGraceMs: GRACE, registryRefreshMs: REFRESH, mode: "shadow" },
+  });
+  const journal = { ...base.journal };
+  Object.defineProperty(journal, "tailReopenAttempts", {
+    get: () => {
+      if (broken) throw new Error("settings unavailable");
+      return base.journal.tailReopenAttempts;
     },
   });
-  const { shadow, clock } = build(dir, { fs });
+  const settings = { ...base, journal };
+  const clock = new FakeClock(1700000000000);
+  const shadow = createJournalShadow({
+    journalDir: dir,
+    hostId: "owner-host",
+    settings: () => settings,
+    clock,
+    logger: new CapturingLogger(),
+  });
   t.after(() => shadow.close());
   shadow.observe(walk(mailboxName(1)));
   clock.advance(GRACE * 3); // every timer poll in here fails part-way

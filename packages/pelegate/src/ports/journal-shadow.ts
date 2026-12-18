@@ -38,7 +38,7 @@ export interface ShadowStats {
   tornCompleted: number;
   /** Series read so far, those found at the baseline included. */
   seriesSeen: number;
-  /** Series first seen after the baseline, read from byte 0. */
+  /** Series read from byte 0: first seen after the baseline, or found at it but whose recorded end could not be read. */
   seriesCreated: number;
   /** Series whose directory disappeared while read. */
   seriesRemoved: number;
