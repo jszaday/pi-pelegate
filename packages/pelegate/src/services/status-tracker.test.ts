@@ -1333,6 +1333,52 @@ test("status (#211): a record only an anonymous change or the periodic scan anno
   assert.ok(reads() > before, "an anonymous watch event reads it at once");
 });
 
+test("status (#211): a view waiting on a processed mark is re-read by a burst that names another mailbox", async (t) => {
+  const { w, tracker } = setup(t);
+  const a = await launchAgent(w);
+  const other = await launchAgent(w, { label: "other" });
+  t.mock.method(w.store, "watchAll", () => () => {});
+  await started(tracker);
+  w.hc.exit(a.term!.address, { exit_code: 3 });
+  await settle();
+  const [result] = kinds(w, a.mailbox);
+  const row = () => tracker.snapshot().agents.find((r) => r.label === a.label);
+  assert.equal(row()?.state, "settling", "the synthetic result waits for the owner's mark");
+  // The mark leaves the state alone and nothing names the mailbox: only its pending result says
+  // that its view can change, so a read that names another mailbox must still read it.
+  await w.store.markProcessed(a.mailbox, "owner", result!.id);
+  tracker.noteMailboxChange(other.mailbox);
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  assert.equal(row(), undefined, "the mark settled the row");
+});
+
+test("status (#211): a view waiting on the child's acknowledgement is re-read by a burst that names another mailbox", async (t) => {
+  const { w, tracker } = setup(t);
+  const a = await launchAgent(w);
+  const other = await launchAgent(w, { label: "other" });
+  t.mock.method(w.store, "watchAll", () => () => {});
+  w.hc.setStatus(a.term!.address, { state: "working" });
+  await started(tracker);
+  const row = () => tracker.snapshot().agents.find((r) => r.label === a.label)?.state;
+  assert.equal(row(), "working");
+  const { id } = request(9);
+  await w.store.append(a.mailbox, "steer", {
+    ...request(9),
+    runId: a.runId,
+    kind: "steer",
+    requestId: a.requestId!,
+    text: "change course",
+  });
+  tracker.noteMailboxChange(a.mailbox);
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  assert.equal(row(), "settling", "the steer waits for the child");
+  // The child's mark leaves its state alone and nothing names the mailbox.
+  await w.store.markProcessed(a.mailbox, "child", id);
+  tracker.noteMailboxChange(other.mailbox);
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  assert.equal(row(), "working", "the acknowledgement shows");
+});
+
 test("status: a terminal of a run with no row yet reads the launch's state at once", async (t) => {
   const { w, tracker } = setup(t);
   // Started before any mailbox exists, as on a first launch: watchAll has only its poll.

@@ -149,3 +149,60 @@ for (const mode of ["shadow", "scan"] as const) {
     );
   });
 }
+
+// #280: the status tracker's journal path is built but not enabled; in scan and shadow mode it
+// keeps the store watch and is not one of the follower's subscribers (#281 turns it on).
+for (const mode of ["shadow", "scan"] as const) {
+  test(`owner side: journal.mode ${mode} keeps the status tracker on the store watch`, async (t) => {
+    const w = serviceWorld();
+    t.after(w.cleanup);
+    const settings = structuredClone(w.settings);
+    settings.journal.mode = mode;
+    const journal = createProcessJournal({
+      dataRoot: w.dir,
+      settings: () => settings,
+      clock: w.clock,
+      host: () => ({ ok: true, hostId: "host-a", hostname: "alpha" }),
+      runId: () => randomUUID(),
+      pid: process.pid,
+      version: "test",
+      schedule: (fn) => fn(),
+    });
+    t.after(() => journal.close());
+    let subscribers = 0;
+    const follower = journal.follower;
+    const spied = {
+      ...journal,
+      follower: {
+        subscribe: (fn: Parameters<typeof follower.subscribe>[0]) => {
+          subscribers++;
+          return follower.subscribe(fn);
+        },
+        poll: () => follower.poll(),
+        close: () => follower.close(),
+      },
+    };
+    const watch = t.mock.method(w.store, "watchAll", () => () => {});
+    const side = new OwnerSide({
+      common: { ...w.deps, settings },
+      hc: w.hc,
+      stores: {
+        dataRoot: w.dir,
+        store: w.store,
+        evidence: w.evidence,
+        sessions: {} as never,
+        journal: spied,
+      },
+      notifier: w.notifier,
+      catalog: {} as never,
+      deps: { host: {} } as never,
+      ownerModel: () => undefined,
+      retention: false,
+    } satisfies OwnerSideInput);
+    t.after(() => side.status.stop());
+    const before = subscribers; // a shadow the owner side built may already be one
+    await side.status.start();
+    assert.equal(watch.mock.callCount(), 1, "the tracker watches the store");
+    assert.equal(subscribers, before, "and does not hear the follower");
+  });
+}
