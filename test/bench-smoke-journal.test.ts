@@ -24,8 +24,8 @@ const COUNTED: Record<string, (perUnit: Record<string, number>) => void> = {
 
 smokeShard("journal", {
   env: { PELEGATE_BENCH_JOURNAL: "real" },
-  // test/bench-sparse-history.test.ts runs these at smoke size, in several modes, with the checks
-  // of what they measure.
+  // test/bench-sparse-history.test.ts and test/bench-sparse-history-watch.test.ts run these at
+  // smoke size, in several modes, with the checks of what they measure.
   coveredElsewhere: ["journal-sparse-poll", "journal-sparse-watch"],
   check(name, result) {
     COUNTED[name]?.(perUnit(result as ScenarioRun));
@@ -35,4 +35,11 @@ smokeShard("journal", {
 test("the journal scenarios whose counts are checked are in the journal shard", () => {
   const names = shardScenarios("journal");
   for (const name of Object.keys(COUNTED)) assert.ok(names.includes(name), `${name} is not run`);
+});
+
+test("a scenario listed as covered elsewhere must be one of the shard's", () => {
+  assert.throws(
+    () => smokeShard("journal", { coveredElsewhere: ["journal-no-such-scenario"] }),
+    /journal-no-such-scenario is listed as covered elsewhere but is not one of its scenarios/,
+  );
 });

@@ -1,6 +1,7 @@
-// A real owner session over a large historical tree in which only a few mailboxes change (issue #275,
-// docs/design-mailbox-journal.md sections 3 and 12.9): the shape the change journal is for. Not a
-// scenario itself; scenarios/journal-sparse-poll.ts and scenarios/journal-sparse-watch.ts drive it.
+// A real owner session over a large historical tree in which only a few mailboxes change (issue
+// #275, docs/design-mailbox-journal.md sections 3 and 12.9): the shape the change journal is for.
+// Not a scenario itself; scenarios/journal-sparse-poll.ts and scenarios/journal-sparse-watch.ts
+// drive it.
 //
 // The owner is built by the tree's own composition code, unchanged: `buildStores` and `OwnerSide`
 // from runtime/owner-side.ts, with the process journal from store/journal-notifier.ts, started with
@@ -21,9 +22,9 @@
 // Parameters: JSON in PELEGATE_BENCH_SPARSE (run.ts passes the environment to its children), over
 // the scenario's defaults. Settings are the shipped defaults (`DEFAULTS`, so the poll backs off as
 // it does in a session) with `journal.mode` set; the watch scenario also moves the fallback poll
-// out of its window (see there). The workload's own timing (tick, warm-up, write intervals) is fixed
-// here in milliseconds, not taken from the tree's settings, so a base and a head whose settings
-// differ still run the same workload over the same owner time.
+// out of its window (see there). The workload's own timing (tick, warm-up, write intervals) is
+// fixed here in milliseconds, not taken from the tree's settings, so a base and a head whose
+// settings differ still run the same workload over the same owner time.
 import fs, { mkdirSync, utimesSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
@@ -64,8 +65,7 @@ export interface SparseParams {
   /**
    * Quiet owner time after the window within which a write must be discovered, or it counts as
    * missed; default (undefined) the scenario's bound from the tree's settings: a backed-off poll
-   * (mailbox.watchFallbackPollMaxMs), the coalescing windows and two notice grace windows. A
-   * shorter one is for tests that must see a miss.
+   * (mailbox.watchFallbackPollMaxMs), the coalescing windows and two notice grace windows.
    */
   settleMs?: number;
   // Watch scenario (real clock):
@@ -337,6 +337,17 @@ export function takeMentioned<T>(content: string, waiting: Map<string, T>): T[] 
       found.push(w);
     }
   return found;
+}
+
+/**
+ * Removes from `waits` (one agent's state writes, oldest first) every write the status view now
+ * shows: a write counts as shown once the view shows its usage or a higher one, because the view
+ * keeps the last write, so a write superseded before it was shown is discovered with the later one.
+ */
+export function takeShown<T extends { usage: number }>(shown: number, waits: T[]): T[] {
+  const taken: T[] = [];
+  while (waits.length > 0 && waits[0]!.usage <= shown) taken.push(waits.shift()!);
+  return taken;
 }
 
 export interface ActiveAgent {
@@ -722,8 +733,7 @@ export async function openSparseWorld(
     for (const [label, waits] of waitingStates) {
       const shown = side.status.status(label)?.usage?.input;
       if (shown === undefined) continue;
-      while (waits.length > 0 && waits[0]!.usage <= shown) {
-        const w = waits.shift()!;
+      for (const w of takeShown(shown, waits)) {
         latencies.state.push(now() - w.at);
         w.found();
       }

@@ -1,14 +1,15 @@
-// The report of the journal-sparse-* scenarios over a grid of tree sizes and modes (issue #275): each
-// cell runs `--runs` times, each run a fresh child process (child.ts), and the tables give the median
-// over runs with the spread (max minus min) of every figure. The runs go round-robin over the cells
-// (every cell's first run, then every cell's second, ...), so a drift in the host's load spreads over
-// all cells instead of biasing the ones run last.
+// The report of the journal-sparse-* scenarios over a grid of tree sizes and modes (issue #275):
+// each cell runs `--runs` times, each run a fresh child process (child.ts), and the tables give the
+// median over runs with the spread (max minus min) of every figure. The runs go round-robin over
+// the cells (every cell's first run, then every cell's second, ...), so a drift in the host's load
+// spreads over all cells instead of biasing the ones run last.
 //   node scripts/bench/sparse-history-report.ts --tree DIR [--node BIN] [--idle 0,256,1024]
 //     [--modes scan,shadow] [--detectors poll,watch] [--runs 5] [--params JSON] [--out FILE]
-// --params is merged into every cell's PELEGATE_BENCH_SPARSE (for example {"records":50,"active":4});
-// --out appends one JSON line per run. The scaling lines fit each counter against the idle mailbox
-// count with the smallest and largest sizes and show what that line predicts at the sizes between,
-// so linear growth (the walk today) reads as predicted equal to measured.
+// --params is merged into every cell's PELEGATE_BENCH_SPARSE (for example
+// {"records":50,"active":4}); --out appends one JSON line per run. The scaling lines fit each
+// counter against the idle mailbox count with the smallest and largest sizes and show what that
+// line predicts at the sizes between, so linear growth (the walk today) reads as predicted equal to
+// measured.
 import { spawnSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
 import { loadavg } from "node:os";
@@ -30,6 +31,10 @@ const idles = idleFlag.split(",").map(Number);
 if (idles.some((n) => !Number.isInteger(n) || n < 0))
   throw new Error(
     `sparse-history-report.ts: --idle ${idleFlag} is not a list of whole numbers >= 0; give one such as 0,256,1024`,
+  );
+if (new Set(idles).size !== idles.length)
+  throw new Error(
+    `sparse-history-report.ts: --idle ${idleFlag} names a size twice; give each size once, such as 0,256,1024`,
   );
 const modes = flag("modes", "scan,shadow").split(",");
 const detectors = flag("detectors", "poll,watch").split(",");
@@ -176,7 +181,7 @@ for (const detector of detectors) {
   const followUp = [...results.values()][0]?.[0]?.info.params.followUpMs;
   if (detector === "watch" && followUp !== undefined)
     console.log(
-      `Owner work counted for ${String(followUp)} ms after each write's discovery; work a mode does later is not in these counters.\n`,
+      `Counters: the owner's work over one span, from the first write to the end of the last follow-up (each write's discovery plus ${String(followUp)} ms), divided by the writes. In scan mode that is the event-driven walk per write; in shadow mode it adds the share of the shadow's time-paced journal reads (every journal.noticeGraceMs) that falls in the span, not the shadow's cost per write, which comes per tick from journal-sparse-poll.\n`,
     );
   const head = ["mode", "idle", ...COUNTERS, ...(detector === "poll" ? ["wall ms"] : [])];
   console.log(`| ${head.join(" | ")} |`);
@@ -237,8 +242,12 @@ for (const detector of detectors) {
   if (idles.length >= 2) {
     const lo = Math.min(...idles);
     const hi = Math.max(...idles);
+    const terms =
+      detector === "poll"
+        ? "its intercept (the owner's work without history, which grows with elapsed owner time, warm-up plus window, as the active mailboxes keep every message) and its slope per idle mailbox (the history-proportional figure, nearly independent of the window: within 3 percent from 15 s to 120 s)"
+        : "its intercept (the owner's work per write without history) and its slope per idle mailbox (the history-proportional figure per write)";
     console.log(
-      `\nScaling against idle mailboxes: a line through idle=${lo} and idle=${hi}, as its intercept (the owner's work without history, which in poll mode grows with warm-up plus window) and its slope per idle mailbox (the history-proportional figure, independent of the window), then predicted/measured at the sizes between:\n`,
+      `\nScaling against idle mailboxes: a line through idle=${lo} and idle=${hi}, as ${terms}, then predicted/measured at the sizes between:\n`,
     );
     for (const mode of modes) {
       const at = (idle: number, name: string) => {

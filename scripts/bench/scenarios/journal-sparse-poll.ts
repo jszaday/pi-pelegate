@@ -10,38 +10,42 @@
 // Fixed time rather than one poll firing, so scan and shadow mode (the walk backing off to
 // watchFallbackPollMaxMs, the shadow's reads per notice grace) compare over equal owner time. The
 // scenario measures those two modes; journal mode (#255) needs a longer window first (see the
-// TODO(#255) at the defaults in sparse-history-world.ts). Counters per tick are the owner's file-system calls done inside the window
-// (every node:fs function by name, `metaOps`, `read.*`, `direntsListed`), the active agents' writes
-// and their journal excluded. Totals that are not work per tick sit in `info`, where run.ts does not
-// divide or judge them: `info.missed` the writes not discovered by the end of the settle (below;
-// not "never discovered"), `info.shadow` the journal shadow's counters at close (shadow mode only).
+// TODO(#255) at the defaults in sparse-history-world.ts).
+//
+// Counters per tick are the owner's file-system calls done inside the window (every node:fs
+// function by name, `metaOps`, `read.*`, `direntsListed`), the active agents' writes and their
+// journal excluded. Totals that are not work per tick sit in `info`, where run.ts does not divide
+// or judge them: `info.missed` the writes not discovered by the end of the settle (below; not
+// "never discovered"), `info.shadow` the journal shadow's counters at close (shadow mode only).
 // `info.latencyMs` is write-to-discovery latency in owner (fake-clock) milliseconds, over the
 // discovered writes only (`n` per kind): for `record`, an owner message until the owner watcher
-// hands it to the owner's notices; for `state`, a state write until the status view shows its usage
-// or a higher one. The status view keeps the last write, so a state write superseded before it is
-// shown counts as discovered with the later write's latency, and a lost state notice would show as
-// a longer latency, not as a miss.
-// `info.startup` is the owner's start, not in the counters.
+// hands it to the owner's notices; for `state`, a state write until the status view shows its
+// usage or a higher one. The status view keeps the last write, so a state write superseded before
+// it is shown counts as discovered with the later write's latency, and a lost state notice would
+// show as a longer latency, not as a miss. `info.startup` is the owner's start, not in the
+// counters.
 //
 // Each active agent writes its state every `stateEveryMs` and an owner message every
 // `messageEveryMs`, at seeded offsets, from the start of the warm-up (`warmupMs`) to the end of the
 // window, and the counters are the work done inside the window, whichever write caused it: work of
 // a warm-up write that lands in the window is counted, work of a late write that lands after it is
 // not. So the window opens on an owner already busy with the writes, not on a backed-off poll, and
-// the cost per idle mailbox per tick (the slope against `idle`, the history-proportional figure)
-// does not depend on the window's length. The absolute figure per tick does: every owner message
-// stays in its active mailbox as a retained record, so the active mailboxes, and the owner's work
-// on them, grow with elapsed owner time (warm-up plus window). Compare runs only at identical
-// `warmupMs`, `windowMs` and write intervals, and read history's cost from the slope. A window
-// shorter than `messageEveryMs` holds a message from some agents and not others, so its figure
-// depends on the seed. After the window the clock runs on, quiet, for the settle: by default
-// mailbox.watchFallbackPollMaxMs + mailbox.noticeCoalesceMs + ui.statusReloadCoalesceMs +
-// 2 x journal.noticeGraceMs of owner time, long enough for a scan- or shadow-mode owner to find
-// every write (a backed-off poll, the coalescing windows) and for the shadow to settle its
-// comparisons (two notice grace windows). That settle is not counted; a write still undiscovered
-// at its end is in `info.missed`. `settleMs` overrides it (tests that must see a miss). A write
-// found only by journal mode's reconcile scan would be found or missed here depending on its
-// phase (the TODO(#255) at the defaults). Parameters: PELEGATE_BENCH_SPARSE.
+// the cost per idle mailbox per tick (the slope against `idle`, the history-proportional figure) is
+// nearly independent of the window's length (within 3 percent from 15 s to 120 s). The absolute
+// figure per tick does depend on it: every owner message stays in its active mailbox as a retained
+// record, so the active mailboxes, and the owner's work on them, grow with elapsed owner time
+// (warm-up plus window). Compare runs only at identical `warmupMs`, `windowMs` and write intervals,
+// and read history's cost from the slope. A window shorter than `messageEveryMs` holds a message
+// from some agents and not others, so its figure depends on the seed. After the window the clock
+// runs on, quiet, for the settle: by default mailbox.watchFallbackPollMaxMs +
+// mailbox.noticeCoalesceMs + ui.statusReloadCoalesceMs + 2 x journal.noticeGraceMs of owner time,
+// long enough for a scan- or shadow-mode owner to find every write (a backed-off poll, the
+// coalescing windows) and for the shadow to settle its comparisons (two notice grace windows). That
+// settle is not counted; a write still undiscovered at its end is in `info.missed`, and
+// `info.pendingAtWindowEnd` holds those undiscovered when the window closed (the owner's backlog
+// then). `settleMs` overrides the settle. A write found only by journal mode's reconcile scan would
+// be found or missed here depending on its phase (the TODO(#255) at the defaults). Parameters:
+// PELEGATE_BENCH_SPARSE.
 import type { Counters } from "../counters.ts";
 import {
   instrument,
@@ -72,8 +76,9 @@ export default {
     const startup = { counters: meter.since(startMark), wallMs: performance.now() - startedAt };
 
     // The writes of the warm-up and the window, at seeded offsets, in time order. Writing starts
-    // with the warm-up, so the window opens on the owner already in the regime the writes keep it in
-    // (the poll at its base interval, follow-ups under way) rather than backed off from a quiet start.
+    // with the warm-up, so the window opens on the owner already in the regime the writes keep it
+    // in (the poll at its base interval, follow-ups under way) rather than backed off from a quiet
+    // start.
     const rnd = random(p.seed);
     const t0 = clock.now();
     const windowStart = t0 + warmupMs;
@@ -117,12 +122,19 @@ export default {
     for (let tick = 1; tick <= ticks; tick++) await runUntil(windowStart + tick * tickMs);
     const counters = meter.since(windowMark);
     const wallMs = performance.now() - windowStarted - (meter.excludedMs - windowMark.ms);
+    /** Writes made but not yet discovered when the window closes: the owner's backlog then. */
+    const pendingAtWindowEnd = {
+      state: world.pendingOf("state"),
+      record: world.pendingOf("record"),
+    };
 
     const settleMs =
       p.settleMs ??
       settings.mailbox.watchFallbackPollMaxMs +
         settings.mailbox.noticeCoalesceMs +
         settings.ui.statusReloadCoalesceMs +
+        // The shadow's comparisons settle within two grace windows. At the shipped settings the
+        // poll's backoff already covers them; the term keeps them covered where it would not.
         2 * (settings.journal?.noticeGraceMs ?? 0);
     await clock.advanceAsync(settleMs);
     const missed = { state: world.pendingOf("state"), record: world.pendingOf("record") };
@@ -147,6 +159,7 @@ export default {
           state: summarize(world.latencies.state),
           record: summarize(world.latencies.record),
         },
+        pendingAtWindowEnd,
         missed,
         shadow,
         startup,
