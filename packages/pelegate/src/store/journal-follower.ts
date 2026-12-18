@@ -59,7 +59,7 @@
 //   called in its own catch, a repeated failure is logged once per distinct message, and a pass does
 //   one listing per host plus the new bytes per series.
 import { watch } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { Clock, Logger, TimerHandle } from "../ports/runtime.ts";
 import type {
   ChangedMailbox,
@@ -92,16 +92,30 @@ export interface JournalFollowerOptions {
   watchDir?: WatchDir;
 }
 
-/** A watch on one directory: `onEvent` on any change in it, `onError` when the watch fails later. */
+/**
+ * A watch on one directory: `onEvent` on any change in it, `onError` when the watch fails later.
+ * The directory itself being removed or replaced must reach `onError` as a not-found error
+ * (`ENOENT`), so the follower drops the watch and sets up a new one on whatever is at the path.
+ */
 export type WatchDir = (
   dir: string,
   onEvent: () => void,
   onError: (error: unknown) => void,
 ) => { close(): void };
 
-/** Node's `fs.watch`, not persistent, so a watch never keeps a process alive. */
+/**
+ * Node's `fs.watch`, not persistent, so a watch never keeps a process alive. On Linux a watched
+ * directory that is removed reports `rename` with its own name and then nothing, not an `error`,
+ * even once a new directory is made at the same path (#310 review), so that event is reported as
+ * not found. A file inside with the directory's own name costs at most a watch set up again.
+ */
 export const nodeWatchDir: WatchDir = (dir, onEvent, onError) => {
-  const watcher = watch(dir, { persistent: false }, () => onEvent());
+  const self = basename(dir);
+  const watcher = watch(dir, { persistent: false }, (event, name) => {
+    onEvent();
+    if (event === "rename" && name !== null && String(name) === self)
+      onError(Object.assign(new Error(`${dir} was removed or replaced`), { code: "ENOENT" }));
+  });
   watcher.on("error", onError);
   return watcher;
 };
@@ -443,7 +457,7 @@ class Follower implements JournalFollower {
     // Bound of an idle pass (the owner polls it on every watch event): a retired series costs no
     // call, a series with nothing new costs two stats (its segment's size and whether a next one
     // exists, which is exactly what the reader would look at first), and only a series with news is
-    // opened. The follower reads only in shadow mode (journal.mode), which is opt-in.
+    // opened. The follower reads in every mode but scan (journal.mode).
     const cursor = state.reader.cursor();
     state.retired = cursor !== undefined && this.#retired(state, now, draft);
     if (state.retired) return;
@@ -798,7 +812,7 @@ class Follower implements JournalFollower {
       const cause = typeof code === "string" ? code : errorText(error);
       this.#warnOnce(
         `watch: ${cause}`,
-        `journal follower: a file-system watch on the journal directory failed (${errorText(error)}); notices written on this host are read at the next poll (every mailbox.watchFallbackPollMs) instead of at once, and the watch is tried again after that interval. On Linux, ENOSPC means the inotify watch limit (fs.inotify.max_user_watches) is reached.`,
+        `journal follower: a file-system watch on ${dir} failed (${errorText(error)}); notices written on this host are read at the next poll (every mailbox.watchFallbackPollMs) instead of at once, and the watch is tried again after that interval. On Linux, ENOSPC means the inotify watch limit (fs.inotify.max_user_watches) is reached. Another directory failing for the same cause is not logged again.`,
       );
     } catch {}
   }

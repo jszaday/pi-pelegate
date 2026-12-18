@@ -28,12 +28,13 @@ class StubFollower {
   #subscribers: JournalSubscriber[] = [];
   readonly #queue: JournalBatch[] = [];
   polls = 0;
-  /** Open `wakeOnChange` holds, and the polls run before the first one. */
+  /** Open `wakeOnChange` holds. */
   holds = 0;
-  pollsBeforeHold: number | undefined;
   onPoll?: () => void;
+  /** `wakeOnChange` calls ever made. */
+  taken = 0;
   wakeOnChange(): () => void {
-    this.pollsBeforeHold ??= this.polls;
+    this.taken += 1;
     this.holds += 1;
     return () => void (this.holds -= 1);
   }
@@ -450,18 +451,47 @@ test("a notifier that keeps rejecting warns once per attempt up to the bound, no
   assert.equal(j.w.notifier.delivered.length, 0);
 });
 
-// Mutation tried: start() takes no `wakeOnChange` hold (the call removed): no hold while running;
-// the release not owned by the run guard: the hold outlives stop().
-test("the watcher holds the follower's early polls while it runs, from before its first poll", async (t) => {
-  const j = await journalWorld(t);
-  assert.equal(j.follower.holds, 1, "held while running");
-  assert.equal(
-    j.follower.pollsBeforeHold,
-    0,
-    "held before the first poll, which sets up the watches",
-  );
+// #310: the early-poll hold is taken only while this owner has an unsettled child, so a leaf agent
+// or an idle owner watches nothing. Mutations tried: `#holdWake` not called after a batch (no hold
+// once a child starts running); the unsettled set never shrinks (`run.unsettled.delete` on a settled
+// state removed: the hold outlives the last child); the release not waiting for a timer poll that
+// starts with no unsettled child (`idle &&` removed: the poll whose batch settled the child releases
+// it); the run guard does not release it (the hold outlives stop()).
+test("the watcher holds the follower's early polls only while it has an unsettled child", async (t) => {
+  const j = await journalWorld(t, { agents: ["a"] });
+  const [a] = j.agents;
+  assert.equal(j.follower.holds, 1, "a running child: held after the first walk");
+
+  // The child settles: the batch that names it does not release; the next timer poll does.
+  const stateOf = () => j.w.store.readState(a!.mailbox)!;
+  j.w.store.writeState(a!.mailbox, { ...stateOf(), lifecycle: "settled" });
+  j.follower.announce([named(a!.mailbox, "state")]);
+  await j.tick();
+  assert.equal(j.follower.holds, 1, "not released by the batch itself");
+  await j.tick();
+  assert.equal(j.follower.holds, 0, "released by the timer poll after a quiet interval");
+
+  // A continuation: the child runs again, and the batch that names it takes the hold again.
+  j.w.store.writeState(a!.mailbox, { ...stateOf(), lifecycle: "accepted" });
+  j.follower.announce([named(a!.mailbox, "state")]);
+  await j.tick();
+  assert.equal(j.follower.holds, 1, "held again");
   await j.watcher.stop();
   assert.equal(j.follower.holds, 0, "released at stop");
+});
+
+// Mutation tried: `#holdWake` ignores the unsettled set (holds whenever the journal path runs).
+test("an owner with no child, or only settled ones, holds nothing", async (t) => {
+  const none = await journalWorld(t);
+  await none.tick();
+  assert.equal(none.follower.taken, 0, "a leaf agent watches nothing");
+  const settled = await journalWorld(t);
+  await addAgent(settled.w, "done", { lifecycle: "settled" });
+  await addAgent(settled.w, "gone", { lifecycle: "exited" });
+  settled.w.clock.advance(settled.w.settings.journal.reconcileMs);
+  await settle();
+  await settled.tick();
+  assert.equal(settled.follower.taken, 0, "settled and exited children need no early poll");
 });
 
 const noShadow: JournalShadow = {

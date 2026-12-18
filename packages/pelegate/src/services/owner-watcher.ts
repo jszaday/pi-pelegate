@@ -141,11 +141,10 @@ export type OwnerWatcherDeps =
 export interface OwnerWatcherJournal {
   /**
    * The process's journal follower; the watcher polls it and drains what each batch names. It holds
-   * `wakeOnChange` while it runs, so a write on this host is read before its next poll (#310); a
-   * stand-in without it is polled on the timer alone.
+   * `wakeOnChange` while it owns an unsettled child, so a write on this host is read before its
+   * next poll (#310).
    */
-  follower: Pick<JournalFollower, "subscribe" | "poll"> &
-    Partial<Pick<JournalFollower, "wakeOnChange">>;
+  follower: Pick<JournalFollower, "subscribe" | "poll" | "wakeOnChange">;
   /** The reconcile scan scheduler; each scan's entries are walked like the scan path's own listing. */
   reconcile: Pick<ReconcileScheduler, "subscribe">;
 }
@@ -208,6 +207,13 @@ class Run {
   poll?: TimerHandle;
   /** Journal path: the journal is not followed, and that was logged (once per inactive stretch). */
   inactive = false;
+  /**
+   * Journal path: own mailboxes whose last state read showed an unsettled lifecycle (not `settled`
+   * or `exited`), the children that may still write without this owner acting first.
+   */
+  readonly unsettled = new Set<MailboxId>();
+  /** Journal path: the release of the follower's `wakeOnChange` hold, while held (#310). */
+  wake?: () => void;
   /**
    * Exited mailboxes with nothing left to deliver, by the content signature they were parked at.
    * They have no watch or poll of their own and are not drained until that signature changes.
@@ -278,9 +284,7 @@ export class OwnerWatcher implements Lifecycle {
           run.guard.callback((scan: ReconcileScan) => this.#reconciled(run, scan)),
         ),
       );
-      // Early polls on a same-host change; held before the first poll, so it sets up the watches.
-      const release = journal.follower.wakeOnChange?.();
-      if (release) run.guard.own(release);
+      run.guard.own(() => this.#releaseWake(run));
     } else {
       // The shadow's baseline comes before the first walk, so notices of what the walk then changes are news.
       this.#shadowPolledAt = undefined;
@@ -394,6 +398,7 @@ export class OwnerWatcher implements Lifecycle {
     run.queues.delete(mailbox);
     run.claims.get(mailbox)?.();
     run.claims.delete(mailbox);
+    run.unsettled.delete(mailbox);
   }
 
   /** Journal path: a full walk, the first one or a reconcile scan's. Watches nothing, parks nothing. */
@@ -408,6 +413,7 @@ export class OwnerWatcher implements Lifecycle {
       run.foreign.delete(mailbox);
     }
     for (const mailbox of live) this.#drain(run, mailbox);
+    this.#holdWake(run);
   }
 
   /** Journal path: every reconcile scan walks the owned mailboxes it listed. */
@@ -419,6 +425,7 @@ export class OwnerWatcher implements Lifecycle {
       run,
       scan.entries.filter((entry) => entry.state.ownerSessionId === sessionId),
     );
+    this.#holdWake(run);
   }
 
   /** Journal path: one follower batch drains exactly the mailboxes its notices named. */
@@ -441,6 +448,7 @@ export class OwnerWatcher implements Lifecycle {
       if (!run.known.has(mailbox) && !this.#adopt(run, mailbox, changed.kinds)) continue;
       this.#drain(run, mailbox);
     }
+    this.#holdWake(run);
   }
 
   /**
@@ -471,6 +479,7 @@ export class OwnerWatcher implements Lifecycle {
   #pollJournal(run: Run): void {
     if (run.guard.disposed) return;
     run.poll = undefined;
+    const idle = run.unsettled.size === 0;
     try {
       this.#deps.journal?.follower.poll();
     } catch (error) {
@@ -480,6 +489,38 @@ export class OwnerWatcher implements Lifecycle {
     }
     // No batch came back (a closed follower, or a poll nested in another's delivery): poll again later.
     if (!run.poll) this.#armPoll(run);
+    // Only a timer poll that starts and ends with no unsettled child releases the hold: one whole
+    // interval after the last child settled, so a child that flips between settled and running
+    // does not open and close the watches on every notice.
+    if (idle && run.unsettled.size === 0) this.#releaseWake(run);
+  }
+
+  /**
+   * Journal path (#310): takes the follower's early-poll hold while this owner has an unsettled
+   * child, the only time it waits for a write it did not cause. A leaf agent, or an owner whose
+   * children have all settled, watches nothing: a write after that (a continuation's acceptance, a
+   * late record) is read at the next timer poll, and an unsettled state found then takes the hold
+   * again. The hold only makes reads earlier; nothing waits on it.
+   */
+  #holdWake(run: Run): void {
+    if (run.guard.disposed || run.wake || run.unsettled.size === 0) return;
+    const follower = this.#deps.journal?.follower;
+    if (!follower) return;
+    try {
+      run.wake = follower.wakeOnChange();
+    } catch (error) {
+      this.#deps.logger.warn("owner watcher: the journal follower's wakeOnChange failed", {
+        error: errorText(error),
+      });
+    }
+  }
+
+  #releaseWake(run: Run): void {
+    const release = run.wake;
+    run.wake = undefined;
+    try {
+      release?.();
+    } catch {}
   }
 
   /**
@@ -602,7 +643,13 @@ export class OwnerWatcher implements Lifecycle {
     this.#retryMarks(run, mailbox);
     const state = store.readState(mailbox);
     // Not ours any more (state rewritten for another owner session): nothing to deliver.
-    if (!state || state.ownerSessionId !== identity.sessionId) return;
+    if (!state || state.ownerSessionId !== identity.sessionId) {
+      run.unsettled.delete(mailbox);
+      return;
+    }
+    if (state.lifecycle === "settled" || state.lifecycle === "exited")
+      run.unsettled.delete(mailbox);
+    else run.unsettled.add(mailbox);
     const label = state.label;
     run.labels.set(mailbox, label);
     // The mailbox was removed and recreated for a new run between two passes: its sequence numbers

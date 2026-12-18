@@ -5,7 +5,11 @@
 // poll interval" means the clock never reached mailbox.watchFallbackPollMs; the others inject a
 // stand-in watch to drive events and failures exactly.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import type { EventEmitter } from "node:events";
+import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import test from "node:test";
 import { FakeClock } from "../../test/support/fake-clock.ts";
 import {
@@ -20,7 +24,8 @@ import {
 import { CapturingLogger } from "../../test/support/service-harness.ts";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
 import type { JournalBatch } from "../ports/journal-follower.ts";
-import { createJournalFollower, type WatchDir } from "./journal-follower.ts";
+import type { Clock } from "../ports/runtime.ts";
+import { createJournalFollower, nodeWatchDir, type WatchDir } from "./journal-follower.ts";
 
 const settings = settingsWith({ journal: { mode: "shadow" } });
 const POLL_MS = settings.mailbox.watchFallbackPollMs;
@@ -70,20 +75,40 @@ function standIn() {
 
 const errno = (code: string) => Object.assign(new Error(`${code}: watch failed`), { code });
 
-/** Waits in real time for a condition a real fs.watch event brings about. */
-async function until(cond: () => boolean, what: string, ms = 5000): Promise<void> {
-  const end = Date.now() + ms;
-  while (!cond()) {
-    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
-    await new Promise((r) => setTimeout(r, 5));
-  }
-}
-
 const sleepReal = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const named = (batches: JournalBatch[]) => batches.flatMap((b) => b.changed.map((c) => c.mailbox));
 
 const seriesDir = (dir: string, series: string) => join(dir, EPOCH, HOST, series);
+
+/** Runs the early polls the follower scheduled; it has no other timer, so nothing else can run. */
+function runEarlyPolls(clock: FakeClock): void {
+  for (let i = 0; i < 8 && clock.pending > 0; i++) clock.advance(MIN_MS);
+}
+
+/**
+ * Writes until `mailbox` is delivered, running only early polls, and checks it came before the
+ * caller's poll interval. The write repeats, as `eventually` does in store/mailbox.test.ts, because
+ * a watch set up microseconds before the first write may miss it (FSEvents on macOS); each repeat
+ * moves the fake clock only by the early polls it caused.
+ */
+async function deliveredEarly(
+  clock: FakeClock,
+  batches: JournalBatch[],
+  mailbox: string,
+  write: () => void,
+): Promise<void> {
+  const start = clock.now();
+  const deadline = Date.now() + 5000;
+  while (!named(batches).includes(mailbox)) {
+    if (Date.now() > deadline)
+      throw new Error(`no fs event woke the follower within 5 s for ${mailbox}`);
+    write();
+    await sleepReal(10);
+    runEarlyPolls(clock);
+  }
+  assert.ok(clock.now() - start < POLL_MS, "delivered before the caller's poll interval");
+}
 
 // Mutation: the watch event does not wake the follower (`() => this.#wake()` replaced by a no-op), or
 // the hold sets up no watch (`#attach` not called from poll): the append is never delivered here.
@@ -100,22 +125,19 @@ test("a write on this host wakes the follower before its poll interval, with the
   assert.equal(clock.pending, 1, "one early poll after the watches were added");
   clock.advance(MIN_MS);
   assert.equal(clock.pending, 0, "a poll that added no watch schedules nothing");
+
+  await deliveredEarly(clock, batches, mailboxName(1), () => a.append(notice(mailboxName(1))));
+
+  // Its own reads raise no event, so a quiet journal does not keep polling: over 200 ms, at most
+  // one more poll (an event of the last write that arrived after the poll that read it).
+  await sleepReal(20);
+  runEarlyPolls(clock);
   const before = batches.length;
-  const start = clock.now();
-
-  a.append(notice(mailboxName(1)));
-  await until(() => clock.pending > 0, "the watch event to schedule an early poll");
-  assert.ok(
-    (clock.nextDue() ?? Infinity) - start <= MIN_MS,
-    "due within journal.wakeMinIntervalMs",
-  );
-  clock.advance(MIN_MS);
-  assert.deepEqual(named(batches.slice(before)), [mailboxName(1)]);
-  assert.ok(clock.now() - start < POLL_MS, "delivered before the caller's poll interval");
-
-  // Its own reads raise no event, so a quiet journal does not keep polling.
-  await sleepReal(100);
-  assert.equal(clock.pending, 0, "reading the journal does not wake the follower");
+  for (let i = 0; i < 10; i++) {
+    await sleepReal(20);
+    runEarlyPolls(clock);
+  }
+  assert.ok(batches.length - before <= 1, "reading the journal does not keep waking the follower");
   release();
 });
 
@@ -130,19 +152,46 @@ test("a new series on this host is found and read early, through the host direct
   follower.wakeOnChange();
   follower.poll();
   clock.advance(MIN_MS);
-  const start = clock.now();
 
-  const b = openSeries(dir, "b");
-  t.after(() => b.close());
-  b.append(notice(mailboxName(2)));
   // The series directory's creation wakes a poll that finds the series and reads it from byte 0;
   // the watch it then adds on the series polls once more, in case of a write in between.
-  for (let i = 0; i < 4 && !named(batches).includes(mailboxName(2)); i++) {
-    await until(() => clock.pending > 0, "an early poll");
-    clock.advance(MIN_MS);
+  let b: ReturnType<typeof openSeries> | undefined;
+  t.after(() => b?.close());
+  await deliveredEarly(clock, batches, mailboxName(2), () => {
+    b ??= openSeries(dir, "b");
+    b.append(notice(mailboxName(2)));
+  });
+});
+
+// The review's repro (#310): on Linux a removed directory reports `rename` with its own name and
+// never `error`, so the watch on a host directory removed and made again stayed on the dead inode
+// and the new series in it waited for the poll. #256's sweep removes emptied host directories.
+// Mutation: `nodeWatchDir` reports no error for its own name: the series in the new directory is
+// never read early (this test times out).
+test("a host directory removed and made again at the same path is watched again", async (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const a = openSeries(dir, "a");
+  const { follower, clock, batches } = build(dir);
+  t.after(() => follower.close());
+  follower.wakeOnChange();
+  follower.poll();
+  clock.advance(MIN_MS);
+  a.close();
+  const host = join(dir, EPOCH, HOST);
+  rmSync(host, { recursive: true, force: true });
+  mkdirSync(host);
+  // The removal's events wake polls that follow the listing (series a vanished).
+  for (let i = 0; i < 5; i++) {
+    await sleepReal(20);
+    runEarlyPolls(clock);
   }
-  assert.ok(named(batches).includes(mailboxName(2)), "the new series' notice was delivered");
-  assert.ok(clock.now() - start < POLL_MS, "before the caller's poll interval");
+  let b: ReturnType<typeof openSeries> | undefined;
+  t.after(() => b?.close());
+  await deliveredEarly(clock, batches, mailboxName(5), () => {
+    b ??= openSeries(dir, "b");
+    b.append(notice(mailboxName(5)));
+  });
 });
 
 // Mutations: the `#wakeTimer !== undefined` guard in `#wake` removed (one poll per event); the
@@ -200,7 +249,8 @@ test("an early poll waits out journal.wakeMinIntervalMs after the last poll, and
 });
 
 // Mutations: `#watchFailed` schedules a poll (`this.#wake()` added): a pending timer after the error;
-// it logs on every failure (`#warnOnce` replaced by a plain warn): two lines; it sets no retry time:
+// it logs on every failure (`#warnOnce` replaced by a plain warn): two lines; the directory left
+// out of the line; it sets no retry time:
 // the next poll tries again at once; it never retries (`#watchRetryAt` entry kept for good): no
 // attempt after the interval; the failed watch is left open (no close): the watch is still open.
 test("a watch that fails falls back to the poll, logs once, does not spin and is retried after the poll interval", (t) => {
@@ -222,7 +272,8 @@ test("a watch that fails falls back to the poll, logs once, does not spin and is
   assert.equal(watch!.closed, true, "the failed watch is closed");
   assert.equal(clock.pending, 0, "a failure schedules no poll");
   assert.equal(logger.at("warn").length, 1);
-  assert.match(logger.at("warn")[0]!.message, /watch on the journal directory failed \(EACCES/);
+  // It names the directory, so the line says where to look.
+  assert.ok(logger.at("warn")[0]!.message.includes(`watch on ${sdir} failed (EACCES`));
 
   // The caller's poll still delivers, and does not retry the watch within the interval.
   a.append(notice(mailboxName(3)));
@@ -343,4 +394,85 @@ test("watches follow what the poll found and close with the last hold, and a ret
   second();
   assert.deepEqual(w.openDirs(), [], "the last release closes every watch");
   assert.equal(clock.pending, 0, "and cancels the pending poll");
+});
+
+// Mutation: `watcher.on("error", onError)` removed from `nodeWatchDir`: an error event on a real
+// watcher with no listener throws (in a session, an uncaught exception that ends the process).
+test("nodeWatchDir hands a real watcher's error to onError", (t) => {
+  const dir = journalDir(t);
+  mkdirSync(dir, { recursive: true });
+  const errors: unknown[] = [];
+  const watcher = nodeWatchDir(
+    dir,
+    () => undefined,
+    (e) => errors.push(e),
+  );
+  t.after(() => watcher.close());
+  const failure = errno("EACCES");
+  (watcher as unknown as EventEmitter).emit("error", failure);
+  assert.deepEqual(errors, [failure]);
+});
+
+// Mutation: `persistent: true` in `nodeWatchDir`: the child process never exits on its own.
+test("nodeWatchDir does not keep a process alive", (t) => {
+  const dir = journalDir(t);
+  mkdirSync(dir, { recursive: true });
+  const url = pathToFileURL(join(import.meta.dirname, "journal-follower.ts")).href;
+  const script = `import { nodeWatchDir } from ${JSON.stringify(url)}; nodeWatchDir(${JSON.stringify(dir)}, () => {}, () => {});`;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+    timeout: 5000,
+    encoding: "utf8",
+  });
+  assert.equal(run.signal, null, "exited by itself, not killed at the timeout");
+  assert.equal(run.status, 0, run.stderr);
+});
+
+// Mutation: the clamp in `#wake` removed (`Math.min(gap, ...)`): after the wall clock stepped back
+// 10 s, the early poll would wait 10 s plus the spacing.
+test("a wall clock that steps back delays an early poll by the spacing at most", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const a = openSeries(dir, "a");
+  t.after(() => a.close());
+  const w = standIn();
+  const fake = new FakeClock(1700000000000);
+  let offset = 0;
+  const clock: Clock = {
+    now: () => fake.now() + offset,
+    setTimeout: (fn, ms) => fake.setTimeout(fn, ms),
+    setInterval: (fn, ms) => fake.setInterval(fn, ms),
+    sleep: (ms, signal) => fake.sleep(ms, signal),
+  };
+  const follower = createJournalFollower({
+    journalDir: dir,
+    settings: () => settings,
+    clock,
+    watchDir: w.watchDir,
+  });
+  t.after(() => follower.close());
+  follower.wakeOnChange();
+  follower.poll();
+  fake.advance(MIN_MS);
+  offset = -10000;
+  w.open(seriesDir(dir, "a"))[0]!.onEvent();
+  assert.equal(fake.nextDue(), fake.now() + MIN_MS);
+});
+
+// TODO(#320): scan mode reads no journal, so a held follower watches nothing; this test goes with it.
+// Mutation: the scan-mode check in `#watchDirs` removed: the journal directory is watched.
+test("in scan mode a held follower watches nothing", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const w = standIn();
+  const scan = settingsWith({ journal: { mode: "scan" } });
+  const follower = createJournalFollower({
+    journalDir: dir,
+    settings: () => scan,
+    clock: new FakeClock(0),
+    watchDir: w.watchDir,
+  });
+  t.after(() => follower.close());
+  follower.wakeOnChange();
+  follower.poll();
+  assert.deepEqual(w.all, []);
 });
