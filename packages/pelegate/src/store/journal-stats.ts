@@ -6,13 +6,18 @@
 // - Pruned, not one rolling file per host: owners on one host run side by side, and a shared file
 //   would hold whichever wrote last, losing the counters shadow mode exists to collect.
 // - Only this host's directory is ever listed; another host's files are never touched (red line 5:
-//   liveness cannot be proven across hosts). Nothing follows a symlink: a stats directory or file
-//   that is not a real directory or regular file is left alone.
+//   liveness cannot be proven across hosts). Nothing follows a symlink: entries are judged by
+//   lstat, so a stats directory or file that is not a real directory or regular file (a symlink,
+//   a FIFO, a directory) is left alone and never opened.
 // - A file is removed only when every check holds: its name is the shape a shadow writes and is
 //   not this process's own; it is a regular file; both its mtime and its recorded `updatedAt` are
 //   at least journal.statsRetentionMs old (a live owner rewrites it every journal.registryRefreshMs,
-//   and the retention's minimum is above twice the largest refresh); its content names this host,
-//   the same id and a known version. Right before the unlink the file is examined again (device,
+//   and the retention's minimum is six times the largest refresh); its content names this host,
+//   the same id and a version no newer than this build's. An older version is accepted so a
+//   future STATS_VERSION bump does not strand the files of older builds: every version so far
+//   records `host`, `id` and `updatedAt`, and a bump that drops one of them fails the content
+//   check here and keeps the file. A newer version is kept, because this build cannot know
+//   what a newer build's file means. Right before the unlink the file is examined again (device,
 //   inode, mtime, regular), so a rewrite in between, which renames a new inode into place, is
 //   never removed. A rewrite in the last instant between that check and the unlink would lose one
 //   refresh of a live owner's counters, which its next refresh writes again.
@@ -35,7 +40,6 @@ export interface StatsEntry {
   mtimeMs: number;
   isFile: boolean;
   isDirectory: boolean;
-  isSymbolicLink: boolean;
 }
 
 export const nodeStatsPruneFs: StatsPruneFs = {
@@ -48,7 +52,6 @@ export const nodeStatsPruneFs: StatsPruneFs = {
       mtimeMs: s.mtimeMs,
       isFile: s.isFile(),
       isDirectory: s.isDirectory(),
-      isSymbolicLink: s.isSymbolicLink(),
     };
   },
   readFile: (path) => readFileSync(path),
@@ -64,7 +67,7 @@ export interface PruneStatsOptions {
   hostId: string;
   /** This process's own stats file id, never removed. */
   ownId: string;
-  /** The only stats file version this build removes. */
+  /** This build's stats file version: files of this or an older version may be removed. */
   version: number;
   now: number;
   retentionMs: number;
@@ -81,7 +84,8 @@ export function pruneStatsFiles(o: PruneStatsOptions): string[] {
     if (isNotFound(error)) return [];
     throw error;
   }
-  if (!dir.isDirectory || dir.isSymbolicLink) return [];
+  // lstat: a symlink to a directory is not a directory.
+  if (!dir.isDirectory) return [];
   const removed: string[] = [];
   for (const name of fs.list(o.hostDir)) {
     try {
@@ -105,7 +109,8 @@ function pruneOne(fs: StatsPruneFs, o: PruneStatsOptions, name: string): boolean
     id?: unknown;
     updatedAt?: unknown;
   } | null;
-  if (!body || body.version !== o.version || body.host !== o.hostId || body.id !== id) return false;
+  if (!body || typeof body.version !== "number" || !(body.version <= o.version)) return false;
+  if (body.host !== o.hostId || body.id !== id) return false;
   if (typeof body.updatedAt !== "number" || !olderThanRetention(body.updatedAt, o)) return false;
   // Identity re-check: the same inode, untouched since it was judged.
   const again = fs.lstat(path);
@@ -117,7 +122,8 @@ function pruneOne(fs: StatsPruneFs, o: PruneStatsOptions, name: string): boolean
 }
 
 function oldRegularFile(e: StatsEntry, o: PruneStatsOptions): boolean {
-  return e.isFile && !e.isSymbolicLink && olderThanRetention(e.mtimeMs, o);
+  // lstat: a symlink is never a regular file, and anything but a regular file is never opened.
+  return e.isFile && olderThanRetention(e.mtimeMs, o);
 }
 
 /** A time in the future of `now` is never old (retention is positive). */

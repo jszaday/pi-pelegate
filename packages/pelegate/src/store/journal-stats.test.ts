@@ -53,12 +53,15 @@ function writeStats(
   return path;
 }
 
-function prune(hostDir: string, over: { fs?: StatsPruneFs; ownId?: string } = {}): string[] {
+function prune(
+  hostDir: string,
+  over: { fs?: StatsPruneFs; ownId?: string; version?: number } = {},
+): string[] {
   return pruneStatsFiles({
     hostDir,
     hostId: HOST,
     ownId: over.ownId ?? "9-ffffffff",
-    version: 1,
+    version: over.version ?? 1,
     now: NOW,
     retentionMs: RETENTION,
     ...(over.fs ? { fs: over.fs } : {}),
@@ -81,6 +84,53 @@ test("a fresh file is kept: a recent mtime, a recent recorded update, or either 
   writeStats(hostDir, "1-00000005", { mtime: NOW - RETENTION + 1 });
   assert.deepEqual(prune(hostDir), []);
   assert.equal(readdirSync(hostDir).length, 5);
+});
+
+test("retention is inclusive: a file exactly journal.statsRetentionMs old, by mtime and by record, is removed", (t) => {
+  const hostDir = join(statsRoot(t), HOST);
+  const path = writeStats(hostDir, "1-0a0b0c0d", {
+    mtime: NOW - RETENTION,
+    updatedAt: NOW - RETENTION,
+  });
+  assert.deepEqual(prune(hostDir), ["1-0a0b0c0d.json"]);
+  assert.equal(existsSync(path), false);
+});
+
+test("a file of an older stats version is removed after a version bump; a newer or non-numeric version is kept", (t) => {
+  const hostDir = join(statsRoot(t), HOST);
+  const older = writeStats(hostDir, "1-00000001", { version: 1 });
+  const current = writeStats(hostDir, "1-00000002", { version: 2 });
+  const newer = writeStats(hostDir, "1-00000003", { version: 3 });
+  const text = join(hostDir, "1-00000004.json");
+  writeFileSync(
+    text,
+    JSON.stringify({ version: "1", host: HOST, id: "1-00000004", updatedAt: OLD }),
+  );
+  utimesSync(text, OLD / 1000, OLD / 1000);
+  assert.deepEqual(prune(hostDir, { version: 2 }).sort(), ["1-00000001.json", "1-00000002.json"]);
+  assert.equal(existsSync(older), false);
+  assert.equal(existsSync(current), false);
+  assert.ok(existsSync(newer), "a newer build's file is kept");
+  assert.ok(existsSync(text), "a version that is not a number is kept");
+});
+
+test("an entry that is not a regular file is never opened, even when named and dated like a stats file", (t) => {
+  const hostDir = join(statsRoot(t), HOST);
+  const dirEntry = join(hostDir, "1-0a0b0c0d.json");
+  mkdirSync(dirEntry, { recursive: true });
+  utimesSync(dirEntry, OLD / 1000, OLD / 1000);
+  // A FIFO would block a read forever; a directory stands in for any non-regular entry.
+  const opened: string[] = [];
+  const fs: StatsPruneFs = {
+    ...nodeStatsPruneFs,
+    readFile: (path) => {
+      opened.push(path);
+      return nodeStatsPruneFs.readFile(path);
+    },
+  };
+  assert.deepEqual(prune(hostDir, { fs }), []);
+  assert.deepEqual(opened, []);
+  assert.ok(existsSync(dirEntry));
 });
 
 test("this shadow's own file is kept however old it looks", (t) => {

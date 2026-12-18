@@ -570,7 +570,7 @@ class Shadow implements JournalShadow {
     this.#pruneStats();
   }
 
-  /** Once per shadow, after its first stats write: this host's stale stats files (#270). */
+  /** Once per shadow, after its first stats write attempt (even a failed one): this host's stale stats files (#270). */
   #pruneStats(): void {
     if (this.#statsPruned) return;
     this.#statsPruned = true;

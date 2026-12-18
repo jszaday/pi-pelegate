@@ -32,6 +32,7 @@ import { GAP_BUCKET_BOUNDS_US, createJournalShadow } from "./journal-shadow.ts";
 
 const GRACE = 5000;
 const REFRESH = 30000;
+const DAY = 86400000;
 
 function build(
   dir: string,
@@ -419,9 +420,22 @@ test("the first stats write prunes this host's stale stats files once, and keeps
   const dir = journalDir(t);
   writeMarker(dir);
   openSeries(dir, "s1").append(notice(mailboxName(1)));
-  const { shadow, clock } = build(dir);
+  // A retention of two days, away from the seven-day default, the one-hour minimum and
+  // journal.registryStaleMs, with files on either side of it, so the test fails if the shadow
+  // prunes by any other value than the setting.
+  const retention = 2 * DAY;
+  const { shadow, clock } = build(dir, {
+    settings: {
+      journal: {
+        noticeGraceMs: GRACE,
+        registryRefreshMs: REFRESH,
+        mode: "shadow",
+        statsRetentionMs: retention,
+      },
+    },
+  });
   t.after(() => shadow.close());
-  const retention = settingsWith({}).journal.statsRetentionMs;
+  assert.notEqual(retention, settingsWith().journal.statsRetentionMs);
   const now = clock.now();
   const stale = (host: string, id: string, at: number) => {
     const hostDir = join(dir, "stats", host);
@@ -431,9 +445,9 @@ test("the first stats write prunes this host's stale stats files once, and keeps
     utimesSync(path, at / 1000, at / 1000);
     return path;
   };
-  const old = now - retention - REFRESH;
+  const old = now - retention - DAY; // three days: past the setting, short of the default
   const dead = stale("owner-host", "1-0a0b0c0d", old);
-  const fresh = stale("owner-host", "2-0a0b0c0d", now - REFRESH);
+  const fresh = stale("owner-host", "2-0a0b0c0d", now - retention + DAY); // one day: inside it
   const otherHost = stale("other-host", "3-0a0b0c0d", old);
   shadow.poll();
   clock.advance(REFRESH);

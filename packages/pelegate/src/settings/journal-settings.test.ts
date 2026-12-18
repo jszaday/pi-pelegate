@@ -38,12 +38,10 @@ test("journal defaults and bounds are those of design section 12.8", () => {
   }
 });
 
-test("a live owner's stats file can never reach journal.statsRetentionMs: its minimum is twice the largest stale age (#270)", () => {
+test("a live owner's stats file can never reach journal.statsRetentionMs: its minimum is at least twice the largest rewrite interval, journal.registryRefreshMs (#270)", () => {
   const stats = FIELD_BY_KEY.get("journal.statsRetentionMs")!.schema;
-  const stale = FIELD_BY_KEY.get("journal.registryStaleMs")!.schema;
   const refresh = FIELD_BY_KEY.get("journal.registryRefreshMs")!.schema;
-  assert.ok(stats.minimum! >= 2 * stale.maximum!);
-  assert.ok(stale.maximum! > refresh.maximum!);
+  assert.ok(stats.minimum! >= 2 * refresh.maximum!);
 });
 
 test("journal.mode is scan or shadow, defaults to scan (#254: the timing rule did not pass) and rejects every other value", () => {

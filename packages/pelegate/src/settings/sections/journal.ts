@@ -105,18 +105,18 @@ export const journalSection = section({
     description:
       "How often a live journal writer refreshes its presence record. The default equals health.staleScanMs so a refresh can ride the same timer.",
   }),
-  statsRetentionMs: ms({
-    default: 604800000,
-    minimum: 3600000,
-    maximum: 2592000000,
-    description:
-      "How long shadow mode keeps another owner's counters file under journal/stats on this host after its last rewrite; each owner in shadow mode removes this host's older ones once, after its first write. Files of other hosts are never removed. The minimum is twice the largest journal.registryStaleMs, so a live owner's file, rewritten every journal.registryRefreshMs, is never old enough.",
-  }),
   registryStaleMs: ms({
     default: 90000,
     minimum: 2000,
     maximum: 1800000,
     description:
       "Age at which a presence record counts as absent: a writer that missed this long is treated as gone, and a series with such a record may be removed. Raised to twice journal.registryRefreshMs if lower, so one missed refresh never looks like absence.",
+  }),
+  statsRetentionMs: ms({
+    default: 604800000,
+    minimum: 3600000,
+    maximum: 2592000000,
+    description:
+      "How long shadow mode keeps another owner's counters file under journal/stats on this host after its last rewrite; each owner in shadow mode removes this host's older ones once, after its first stats write attempt. Files of other hosts are never removed. The minimum is six times the largest journal.registryRefreshMs, the cadence at which a live owner rewrites its file, so a live owner's file is never old enough.",
   }),
 });
