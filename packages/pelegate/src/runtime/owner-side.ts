@@ -265,7 +265,7 @@ export class OwnerSide {
         ? undefined
         : createJournalShadow({
             journalDir: join(stores.dataRoot, "journal"),
-            locksDir: join(stores.dataRoot, "locks"),
+            locksDir: journal.locksDir,
             hostId,
             settings: () => common.settings,
             clock: common.clock,

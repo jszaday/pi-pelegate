@@ -33,12 +33,14 @@
 //   is proven dead explains misses too, on the same safe side (#291). The proof is the series lock
 //   the writer holds for its life, not the record's pid: the lock must name the record's run and
 //   pid, and the lock code must judge its owner gone here (pid plus Linux boot id and start ticks,
-//   so a reused pid is not the writer). Anything unproven is no death. A record refreshed after its
-//   writer was proven dead refutes the proof (a live writer in another PID namespace, #40) and is
-//   never trusted again, so a wrong proof hides misses for at most one journal.registryRefreshMs.
-//   Another host's writer is never proven dead here, so its lost queue still counts as unannounced:
-//   a fresh foreign record explaining misses would let any live remote writer hide an older build
-//   for as long as it runs (design section 13, slice 6a, accepts this residual).
+//   so a reused pid is not the writer; without a birth record, as on macOS, a live pid proves
+//   nothing). Anything unproven is no death. A record refreshed after its writer was proven dead
+//   refutes the proof (a live writer in another PID namespace, #40) and is never trusted again, so
+//   a wrong proof hides misses only until that writer's next refresh (one journal.registryRefreshMs
+//   when its timer runs on time, at most journal.registryStaleMs), once per series it opens.
+//   TODO(#315): another host's writer is never proven dead here, so its lost queue still counts as
+//   unannounced; a fresh foreign record explaining misses would let any live remote writer hide an
+//   older build for as long as it runs (design section 13, slice 6a).
 // - A notice no walk change claimed within the grace window, and that trails no change the walk saw
 //   in its mailbox, counts as noticeOnly once per mailbox and notice kind (harmless: a notice is a
 //   hint). Notices of other sessions on a shared data root are counted the same way.
@@ -388,7 +390,8 @@ class Shadow implements JournalShadow {
     registryExplains: () => boolean,
   ): void {
     const gapSeen = this.#lastGapAt !== undefined && this.#lastGapAt >= at - grace;
-    if (registryExplains() || gapSeen) this.#counts.unattributed += 1;
+    // A gap already explains the miss, so the registry is read only when none was seen.
+    if (gapSeen || registryExplains()) this.#counts.unattributed += 1;
     else {
       this.#counts.unannounced += 1;
       this.#noteUnannounced(mailbox, change);
@@ -416,10 +419,13 @@ class Shadow implements JournalShadow {
   #registryExplains(now: number): boolean {
     const { registryStaleMs } = this.#o.settings().journal;
     const root = join(this.#o.journalDir, REGISTRY_DIR);
-    const quiet = (): void => undefined;
+    let incomplete = false;
+    const quiet = (): void => void (incomplete = true);
     const unexplained: { host: string; file: string; record: RegistryRecord; at: number }[] = [];
+    const listed = new Set<string>();
     for (const host of this.#listNames(root, quiet)) {
       for (const file of this.#listNames(join(root, host), quiet)) {
+        listed.add(`${host}/${file}`);
         let value: unknown;
         try {
           value = JSON.parse(
@@ -444,6 +450,9 @@ class Shadow implements JournalShadow {
         unexplained.push({ host, file, record: r, at });
       }
     }
+    // A record gone from a complete listing needs no memory of its proof.
+    if (!incomplete)
+      for (const key of this.#deaths.keys()) if (!listed.has(key)) this.#deaths.delete(key);
     return unexplained.some(({ host, file, record, at }) =>
       this.#writerDead(host, file, record, at),
     );
@@ -455,10 +464,12 @@ class Shadow implements JournalShadow {
    * and holds for its life: it must be recorded for this host and name the record's run and pid,
    * and the lock code must judge its owner gone here (`readJournalLockStatus`: pid plus Linux boot
    * id and start ticks, so a reused pid is not taken for the writer). Another host's lock is never
-   * judged here. A record
-   * refreshed after its writer was proven dead refutes the proof (a live writer in another PID
-   * namespace under this host id, #40): that record is never trusted again, so a wrong proof hides
-   * misses for at most one journal.registryRefreshMs. Anything unproven is not a death.
+   * judged here, and a lock that cannot be verified proves nothing. A record refreshed after its
+   * writer was proven dead refutes the proof (a live writer in another PID namespace under this
+   * host id, #40): that record is never trusted again, so a wrong proof hides misses only until the
+   * writer's next refresh (one journal.registryRefreshMs when its timer runs on time, at most
+   * journal.registryStaleMs). Each new series of such a writer gets one such window. Anything
+   * unproven is not a death.
    */
   #writerDead(host: string, file: string, r: RegistryRecord, at: number): boolean {
     // The series names the lock's path, so it must be one path segment.
@@ -471,10 +482,17 @@ class Shadow implements JournalShadow {
         "journal series lock",
       );
     } catch {
+      // Unreadable or unverifiable (e.g. a live pid with no birth record): no proof.
       return false;
     }
-    // `live` is false only for a holder recorded for this host and judged gone here.
-    if (status?.live !== false || status.runId !== r.runId || status.claim.pid !== r.pid)
+    // `live` is false only for a holder recorded for this host and judged gone here. Host ids may
+    // contain `-`, so the lock's name does not settle whose it is: its recorded host must match.
+    if (
+      status?.live !== false ||
+      status.hostId !== host ||
+      status.runId !== r.runId ||
+      status.claim.pid !== r.pid
+    )
       return false;
     const key = `${host}/${file}`;
     const proven = this.#deaths.get(key);

@@ -356,6 +356,23 @@ for (const [name, setup] of [
     },
   ],
   [
+    "a lock that cannot be verified (a live pid with no birth record)",
+    (dir: string, now: number) => {
+      // On Linux the lock code reports it unverifiable; elsewhere the live pid reads as alive.
+      writeRegistry(dir, "s1", { refreshedAt: now, dropped: 0, runId: RUN, pid: process.pid });
+      writeSeriesLock(dir, "s1", { pid: process.pid, runId: RUN });
+    },
+  ],
+  [
+    "a lock whose name matches but which is recorded for another host",
+    (dir: string, now: number) => {
+      // Host "host-a-x" with series "s1" and host "host-a" with series "x-s1" name one lock.
+      const pid = deadPid();
+      writeRegistry(dir, "s1", { refreshedAt: now, dropped: 0, runId: RUN, pid }, `${HOST}-x`);
+      writeSeriesLock(dir, "x-s1", { pid, runId: RUN });
+    },
+  ],
+  [
     "another host's record",
     (dir: string, now: number) => {
       const pid = deadPid();
@@ -399,6 +416,53 @@ test("a record refreshed after its writer was proven dead is never trusted again
   );
   stats = miss(shadow, clock, 3);
   assert.equal(stats.unannounced, 2, "and the record is not proven dead again");
+  assert.equal(stats.unattributed, 1);
+});
+
+test("a record gone from the registry is forgotten: a new record of the same name is judged afresh (#291)", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  openSeries(dir, "s1");
+  const { shadow, clock } = build(dir, { hostId: HOST });
+  t.after(() => shadow.close());
+  shadow.poll();
+  const pid = deadPid();
+  writeSeriesLock(dir, "s1", { pid, runId: RUN });
+  writeRegistry(dir, "s1", { refreshedAt: clock.now(), dropped: 0, runId: RUN, pid });
+  assert.equal(miss(shadow, clock, 1).unattributed, 1, "proven dead");
+  rmSync(join(dir, "registry", HOST, "s1.json"));
+  assert.equal(miss(shadow, clock, 2).unannounced, 1, "no record, nothing explains");
+  writeRegistry(dir, "s1", { refreshedAt: clock.now(), dropped: 0, runId: RUN, pid });
+  const stats = miss(shadow, clock, 3);
+  assert.equal(stats.unattributed, 2, "its proof was not remembered, so nothing refutes it");
+  assert.equal(stats.unannounced, 1);
+});
+
+test("a registry listing that fails forgets no refutation (#291)", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  openSeries(dir, "s1");
+  let failing = false;
+  const fs = wrapFs({
+    list: (path) => {
+      if (failing && path === join(dir, "registry", HOST))
+        throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+      return nodeJournalFs.list(path);
+    },
+  });
+  const { shadow, clock } = build(dir, { hostId: HOST, fs });
+  t.after(() => shadow.close());
+  shadow.poll();
+  const pid = deadPid();
+  writeSeriesLock(dir, "s1", { pid, runId: RUN });
+  writeRegistry(dir, "s1", { refreshedAt: clock.now(), dropped: 0, runId: RUN, pid });
+  assert.equal(miss(shadow, clock, 1).unattributed, 1, "proven dead");
+  failing = true;
+  assert.equal(miss(shadow, clock, 2).unannounced, 1, "nothing listed, nothing explains");
+  failing = false;
+  writeRegistry(dir, "s1", { refreshedAt: clock.now(), dropped: 0, runId: RUN, pid });
+  const stats = miss(shadow, clock, 3);
+  assert.equal(stats.unannounced, 2, "the refresh still refutes the proof made before the failure");
   assert.equal(stats.unattributed, 1);
 });
 
