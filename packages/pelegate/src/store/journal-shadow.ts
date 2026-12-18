@@ -356,7 +356,6 @@ class Shadow implements JournalShadow {
     grace: number,
     dropsReported: () => boolean,
   ): void {
-    // TODO(#303): a failing writer's registry record stops refreshing at the failure, so a drop made more than journal.registryStaleMs, less one backstop poll and two graces, after the failure is counted unannounced (an older build) here; the settings rule of #285 covers drops only up to the moment the record stops refreshing.
     const gapSeen = this.#lastGapAt !== undefined && this.#lastGapAt >= at - grace;
     if (dropsReported() || gapSeen) this.#counts.unattributed += 1;
     else {

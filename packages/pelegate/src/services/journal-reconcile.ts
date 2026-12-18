@@ -55,7 +55,8 @@ export interface ReconcileSchedulerDeps {
    * Notices this process's journal writer dropped so far (`JournalNotifier.stats().dropped`): a
    * count above the one read at the last scan triggers a scan, read at each batch and before each
    * scan. It covers a full queue while the writer stays open as well as a failing writer, and it
-   * fires at most once per follower poll.
+   * fires at most once per follower poll. Assumed cumulative and never decreasing: a count that
+   * fell would hide later drops until it rose past the count read at the last scan.
    */
   writerDropped?: () => number;
 }
