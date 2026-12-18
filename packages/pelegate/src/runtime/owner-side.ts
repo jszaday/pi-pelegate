@@ -12,6 +12,10 @@ import type { AgentDefinition, DefinitionCatalog } from "../ports/definitions.ts
 import type { HcBackend } from "../ports/hc.ts";
 import type { Clock, Env, IdGen, Logger, Notifier, SignalProcess } from "../ports/runtime.ts";
 import type { Outcome, PeerService } from "../ports/services.ts";
+import type { MailboxChangeSink } from "../ports/store.ts";
+import type { JournalShadow } from "../ports/journal-shadow.ts";
+import { createJournalShadow } from "../store/journal-shadow.ts";
+import type { ProcessJournal } from "../store/journal-notifier.ts";
 import type { OwnerServices } from "../ports/tool.ts";
 import type { Settings } from "../settings/schema.ts";
 import { Delegation } from "../services/delegation.ts";
@@ -52,6 +56,8 @@ export interface OwnerSideDeps {
 }
 
 export interface Stores {
+  /** The process's change journal, when the root built one (`buildStores` input `journal`). */
+  journal?: ProcessJournal;
   dataRoot: string;
   store: FileMailboxStore;
   evidence: FileEvidenceStore;
@@ -69,6 +75,13 @@ export function buildStores(input: {
   clock: Clock;
   ids: IdGen;
   logger: Logger;
+  /**
+   * The process's change-journal notifier (store/journal-notifier.ts), built once by the
+   * composition root and shared by every store it builds. Absent: the stores announce nothing.
+   */
+  notices?: MailboxChangeSink;
+  /** The process's journal: its notifier is the stores' sink, and its host id names the owner's shadow stats. */
+  journal?: ProcessJournal;
 }): Stores {
   const { dataRoot } = input;
   const store = new FileMailboxStore({
@@ -80,6 +93,9 @@ export function buildStores(input: {
     settings: input.settings,
     clock: input.clock,
     logger: input.logger,
+    ...((input.notices ?? input.journal?.notices)
+      ? { notices: (input.notices ?? input.journal?.notices)! }
+      : {}),
   });
   const evidence = new FileEvidenceStore({
     root: join(dataRoot, "evidence"),
@@ -94,7 +110,13 @@ export function buildStores(input: {
     },
   });
   const sessions = new FileSessionReader({ agentDir: input.agentDir, settings: input.settings });
-  return { dataRoot, store, evidence, sessions };
+  return {
+    dataRoot,
+    store,
+    evidence,
+    sessions,
+    ...(input.journal ? { journal: input.journal } : {}),
+  };
 }
 
 export const prefixed = (settings: Settings, name: string): string =>
@@ -191,6 +213,7 @@ export class OwnerSide {
   readonly services: OwnerServices;
   readonly #notifier: Notifier;
   readonly #logger: Logger;
+  readonly #shadow: JournalShadow | undefined;
 
   constructor(input: OwnerSideInput) {
     const { common, hc, stores, deps } = input;
@@ -233,8 +256,23 @@ export class OwnerSide {
       closeFinished: (label, runId, signal) => delegation.closeAfterResult(label, runId, signal),
       ...(input.localIdle ? { localIdle: input.localIdle } : {}),
     });
+    // Shadow mode: the owner's watcher compares its walk with the journal's notices; nothing acts on one.
+    const hostId = common.settings.journal.mode === "scan" ? undefined : stores.journal?.hostId();
+    const shadow =
+      hostId === undefined
+        ? undefined
+        : createJournalShadow({
+            journalDir: join(stores.dataRoot, "journal"),
+            hostId,
+            settings: () => common.settings,
+            clock: common.clock,
+            logger: common.logger,
+          });
+    // The watcher closes it when it ran; stopServices closes it when the watcher never started.
+    this.#shadow = shadow;
     this.messaging = new MessagingServiceImpl({
       ...common,
+      ...(shadow ? { shadow } : {}),
       store,
       evidence,
       hc,
@@ -313,6 +351,7 @@ export class OwnerSide {
       ["dispose the delegation", () => this.delegation.dispose()],
       ["stop retention", () => this.retention?.stop()],
       ["stop messaging", () => this.messaging.stop()],
+      ["close the journal shadow", () => this.#shadow?.close()],
       ["stop the status tracker", () => this.status.stop()],
     ]);
   }

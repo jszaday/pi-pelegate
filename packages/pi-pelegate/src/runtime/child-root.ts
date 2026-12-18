@@ -52,6 +52,7 @@ import { COMMON_TOOLS } from "@jszaday/pelegate/tools/common-registry";
 import { TOOLS } from "@jszaday/pelegate/tools/registry";
 import { createChildStatusWidget, type StatusWidgetController } from "../ui/index.ts";
 import { approvalToolsFromEnv, parseChildIdentity } from "@jszaday/pelegate/adapters/env-reader";
+import type { ProcessJournal } from "@jszaday/pelegate/store/journal-notifier";
 import { PiBgTasks } from "../adapters/pi-bg-tasks.ts";
 import { PiChildSession } from "../adapters/pi-child-session.ts";
 import { installToolApprovalGate } from "../adapters/pi-tool-approval.ts";
@@ -78,6 +79,7 @@ import {
   registerCommandSet,
   alertTakeovers,
   registerToolSet,
+  openProcessJournal,
   releaseRuntime,
   requiredToolsFor,
   scopeOf,
@@ -161,6 +163,7 @@ export function ownerToolsAllowed(
 
 interface ChildParts {
   base?: SessionBase;
+  journal?: ProcessJournal;
   runtime?: ChildRuntime;
   widget?: StatusWidgetController;
   abort?: AbortController;
@@ -180,7 +183,7 @@ interface ChildSessionState {
 
 /** The wiring order, with the runtime stopped after the owner side and before the coalescer. */
 async function closeChild(parts: ChildParts, key: object, logger: Logger, clock: Clock) {
-  const { base, runtime, widget, abort, started, side, session } = parts;
+  const { base, runtime, widget, abort, started, side, session, journal } = parts;
   try {
     await runSteps(logger, [
       ["abort the background start", () => abort?.abort()],
@@ -197,6 +200,7 @@ async function closeChild(parts: ChildParts, key: object, logger: Logger, clock:
       ["detach the pi notifier", () => base?.detachNotifier()],
       ["dispose the child session", () => session?.dispose()],
       ["close the hc client", () => base?.link.hc.close()],
+      ["close the change journal", () => journal?.close()],
     ]);
   } finally {
     releaseRuntime(key);
@@ -261,6 +265,8 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
       let runtime: ChildRuntime | undefined;
       const local = base.resolved.settings;
       const effective = (): Settings => runtime?.effectiveSettings() ?? local;
+      const journal = openProcessJournal(deps, base, effective, identity.sessionId);
+      parts.journal = journal;
       const stores = buildStores({
         dataRoot: base.dataRoot,
         agentDir: base.agentDir,
@@ -269,6 +275,7 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
         clock: deps.clock,
         ids: deps.ids,
         logger: base.logger,
+        journal,
       });
       const common = (settings: Settings): CommonDeps => ({
         clock: deps.clock,

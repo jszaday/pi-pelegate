@@ -32,6 +32,8 @@ import type {
 } from "../ports/records.ts";
 import type { Clock, Logger, TimerHandle, Unsubscribe } from "../ports/runtime.ts";
 import type {
+  MailboxChange,
+  MailboxChangeSink,
   MailboxEntry,
   MailboxGcReport,
   MailboxId,
@@ -176,6 +178,12 @@ export interface FileMailboxStoreOptions {
    * (`<dataRoot>/mailbox-scope-index.json`). Absent: no index is read or written.
    */
   scopeIndexPath?: string;
+  /**
+   * Receives one change per durable write to a mailbox (never a peer inbox), after the write and
+   * after the store released its sequence and removal locks (#254). Wrapped in a catch: a sink can
+   * never fail a write.
+   */
+  notices?: MailboxChangeSink;
 }
 
 /**
@@ -324,7 +332,7 @@ export class FileMailboxStore implements MailboxStore {
    * Creates a managed directory and persists its creation back to the parent of its root, so a
    * mailbox that was acknowledged survives a crash. Every managed path sits under one of the roots.
    */
-  #ensureDirectory(path: string): void {
+  #ensureDirectory(path: string): boolean {
     const root = path.startsWith(`${this.#peersRoot}${sep}`) ? this.#peersRoot : this.#mailboxRoot;
     const created = makeDirectoryDurable(path, dirname(root), PRIVATE_DIR_MODE);
     if (created) this.#rootListing = undefined;
@@ -332,10 +340,44 @@ export class FileMailboxStore implements MailboxStore {
     // once per store instance for one that already existed. A chmod on every write would be an
     // attribute change that inotify reports to the watch on the parent, waking every watcher of
     // the mailbox root for every state write of every session.
-    if (!created && this.#modeVerified.has(path)) return;
+    if (!created && this.#modeVerified.has(path)) return created;
     if (created || (statSync(path).mode & MODE_BITS) !== PRIVATE_DIR_MODE)
       chmodSync(path, PRIVATE_DIR_MODE);
     this.#modeVerified.add(path);
+    return created;
+  }
+
+  /** `#announce` for a caller that only has the mailbox id: skips even the path check without a sink. */
+  #announceFor(mailbox: MailboxId, change: Omit<MailboxChange, "mailbox" | "durableAt">): void {
+    if (!this.#o.notices) return;
+    this.#announce(this.#assertManaged(mailbox), change, performance.now());
+  }
+
+  /**
+   * Reports one durable change to the sink, if there is one. Peer inboxes are skipped (a peer may
+   * be an older build, and each session polls its own inbox in every mode). `scopeId` falls back
+   * to the scope this store learned for the mailbox. Never throws: a sink must not fail a write.
+   */
+  #announce(
+    path: string,
+    change: Omit<MailboxChange, "mailbox" | "durableAt">,
+    durableAt: number,
+  ): void {
+    const sink = this.#o.notices;
+    if (!sink || dirname(path) !== this.#mailboxRoot) return;
+    const scopeId = change.scopeId ?? this.#scopes.get(basename(path));
+    try {
+      sink.announce({
+        ...change,
+        mailbox: path,
+        ...(scopeId === undefined ? {} : { scopeId }),
+        durableAt,
+      });
+    } catch (error) {
+      this.#o.logger?.warn(
+        `the change sink failed for ${path} (${error instanceof Error ? error.message : String(error)}); the write is intact, and the notice was not announced`,
+      );
+    }
   }
 
   /** Refuses a mailbox that is a symlink: removing through it would act on its target. */
@@ -356,7 +398,8 @@ export class FileMailboxStore implements MailboxStore {
 
   claim(mailbox: MailboxId): Release {
     const path = this.#assertManaged(mailbox);
-    this.#ensureDirectory(path);
+    const created = this.#ensureDirectory(path);
+    if (created) this.#announce(path, { kind: "created" }, performance.now());
     return this.#claimLock(path);
   }
 
@@ -391,6 +434,7 @@ export class FileMailboxStore implements MailboxStore {
     }
     // A fresh start: the rejected records were already reported when they were quarantined.
     rmSync(join(path, REJECTED_DIR), { recursive: true, force: true });
+    this.#announce(path, { kind: "reset" }, performance.now());
   }
 
   /**
@@ -408,6 +452,7 @@ export class FileMailboxStore implements MailboxStore {
     this.#assertNotLink(path);
     if (!stillDead) {
       this.#removeFiles(path);
+      this.#announce(path, { kind: "removed" }, performance.now());
       return true;
     }
     // The locks `append` (a kind directory) and `markProcessed` (the mailbox) take, in a fixed
@@ -415,6 +460,7 @@ export class FileMailboxStore implements MailboxStore {
     // vetoes the removal: everything taken so far is released and nothing is touched.
     const locked = [path, ...this.#directories.map((directory) => join(path, directory))];
     const releases: (() => void)[] = [];
+    let durableAt: number | undefined;
     try {
       for (const directory of locked) {
         const release = this.#tryClaimSequenceLock(directory);
@@ -423,10 +469,13 @@ export class FileMailboxStore implements MailboxStore {
       }
       if (!stillDead()) return false;
       this.#removeFiles(path);
-      return true;
+      durableAt = performance.now();
     } finally {
       for (const release of releases.reverse()) release();
     }
+    // After the locks are released, so a notice never lengthens their hold.
+    this.#announce(path, { kind: "removed" }, durableAt);
+    return true;
   }
 
   #removeFiles(path: string): void {
@@ -450,6 +499,7 @@ export class FileMailboxStore implements MailboxStore {
       this.#o.settings().mailbox.bootstrapLimitBytes,
       "mailbox.bootstrapLimitBytes",
     );
+    this.#announceFor(mailbox, { kind: "state" });
   }
   readBootstrap(mailbox: MailboxId): BootstrapRecord | undefined {
     return this.#readJson(
@@ -468,6 +518,7 @@ export class FileMailboxStore implements MailboxStore {
       this.#o.settings().mailbox.startupLimitBytes,
       "mailbox.startupLimitBytes",
     );
+    this.#announceFor(mailbox, { kind: "state" });
   }
   readStartup(mailbox: MailboxId): StartupOutcome | undefined {
     return this.#readJson(
@@ -489,6 +540,7 @@ export class FileMailboxStore implements MailboxStore {
       "mailbox.stateLimitBytes",
       this.#unknownStateFields(mailbox),
     );
+    const durableAt = performance.now();
     const managed = this.#assertManaged(mailbox);
     const name = basename(managed);
     if (MAILBOX_DIR_PATTERN.test(name)) {
@@ -496,6 +548,7 @@ export class FileMailboxStore implements MailboxStore {
       this.#broken.delete(name);
     }
     this.#stateCache.delete(join(managed, STATE_FILE));
+    this.#announce(managed, { kind: "state", scopeId: state.scopeId }, durableAt);
   }
   readState(mailbox: MailboxId, options: StateReadOptions = {}): AgentState | undefined {
     const file = join(this.#assertManaged(mailbox), STATE_FILE);
@@ -644,8 +697,10 @@ export class FileMailboxStore implements MailboxStore {
     // fsync is not part of the lock's hold time. Readers ignore the temp (parseRecordFileName only
     // accepts `<seq>-<prefix>-<id>.json`); it is renamed into place, or unlinked, below.
     const staged = stageFileDurably(directory, `${def.storage.prefix}-${id}.json`, text);
+    // Set only when this call wrote the record (a repeated id returns the stored one and writes nothing).
+    let written: { seq: number; durableAt: number } | undefined;
     try {
-      return await this.#withSequenceLock(directory, () => {
+      const stored = await this.#withSequenceLock(directory, () => {
         let highest = this.#readCounter(directory);
         for (const name of listNames(directory)) {
           const parsed = parseRecordFileName(name);
@@ -673,8 +728,17 @@ export class FileMailboxStore implements MailboxStore {
         writeFileAtomically(join(directory, SEQ_FILE), String(seq));
         renameSync(staged, join(directory, name));
         fsyncDirectory(directory);
+        written = { seq, durableAt: performance.now() };
         return { seq, record };
       });
+      // The lock is released: the notice does not lengthen its hold.
+      if (written)
+        this.#announce(
+          path,
+          { kind: "record", recordKind: def.storage.directory, seq: written.seq },
+          written.durableAt,
+        );
+      return stored;
     } finally {
       // Gone after the rename; still there when this was a duplicate id or a step failed.
       unlinkIfPresent(staged);
@@ -767,6 +831,16 @@ export class FileMailboxStore implements MailboxStore {
       this.#ensureDirectory(directory);
       if (existsSync(target)) target = `${target}.${randomUUID()}`;
       renameSync(file, target);
+      const parsed = parseRecordFileName(basename(file));
+      this.#announce(
+        mailboxPath,
+        {
+          kind: "deleted",
+          recordKind: basename(dirname(file)),
+          ...(parsed ? { seq: parsed.seq } : {}),
+        },
+        performance.now(),
+      );
     } catch (error) {
       if (isNotFound(error)) return undefined;
       throw new MailboxError(
@@ -787,7 +861,13 @@ export class FileMailboxStore implements MailboxStore {
 
   delete(mailbox: MailboxId, kind: KindName, id: string): void {
     const located = this.#find(mailbox, kind, id);
-    if (located) unlinkIfPresent(located.file);
+    if (!located) return;
+    unlinkIfPresent(located.file);
+    this.#announceFor(mailbox, {
+      kind: "deleted",
+      recordKind: basename(dirname(located.file)),
+      seq: located.seq,
+    });
   }
 
   #find(mailbox: MailboxId, kind: KindName, id: string) {
@@ -902,6 +982,7 @@ export class FileMailboxStore implements MailboxStore {
   async markProcessed(mailbox: MailboxId, side: RecipientSide, id: string): Promise<void> {
     const path = this.#assertManaged(mailbox);
     this.#ensureDirectory(path);
+    let durableAt: number | undefined;
     await this.#withSequenceLock(path, () => {
       const ids = this.#readProcessed(mailbox, side);
       if (ids.includes(id)) return;
@@ -911,7 +992,10 @@ export class FileMailboxStore implements MailboxStore {
         join(path, processedFile(side)),
         JSON.stringify({ version: 1, ids: ids.slice(-limit) }),
       );
+      durableAt = performance.now();
     });
+    // The lock is released: the notice does not lengthen its hold.
+    if (durableAt !== undefined) this.#announce(path, { kind: "processed" }, durableAt);
   }
 
   #readProcessed(mailbox: MailboxId, side: RecipientSide): string[] {
@@ -1497,13 +1581,16 @@ export class FileMailboxStore implements MailboxStore {
     // would miss anyway, but the entry must not outlive the mailbox. The scope and label maps are
     // left to #forget, as `remove` leaves them: the root relisting this resets prunes them.
     this.#stateCache.delete(join(path, STATE_FILE));
+    let renamed = false;
     try {
       renameSync(path, join(dirname(path), `${TOMBSTONE_PREFIX}${basename(path)}.${randomUUID()}`));
+      renamed = true;
     } catch (error) {
       if (!isNotFound(error)) throw error;
     }
     this.#modeVerified.delete(path);
     this.#rootListing = undefined;
+    if (renamed) this.#announce(path, { kind: "removed" }, performance.now());
   }
 
   /** Reports a mailbox kept for an unprocessed result once per store instance, not on every sweep. */

@@ -27,6 +27,7 @@ import type { HcBackend } from "../ports/hc.ts";
 import type { Clock, IdGen, Logger, SelfIdentity } from "../ports/runtime.ts";
 import type { PeerService } from "../ports/services.ts";
 import type { Settings } from "../settings/schema.ts";
+import type { ProcessJournal } from "../store/journal-notifier.ts";
 import {
   OwnerSide,
   boundedWait,
@@ -50,6 +51,8 @@ export interface OwnerMcpDeps extends OwnerSideDeps {
   logger: Logger;
   pelegateVersion: string;
   settings: Settings;
+  /** The process's change journal (cli/main.ts builds and closes it); its notifier is the store's sink and its host id names the shadow's stats. */
+  journal?: ProcessJournal;
   /** The owner's identity: role owner, the Claude session id as session and scope, depth 0. */
   identity: SelfIdentity;
   hc: HcBackend;
@@ -85,6 +88,7 @@ export function openOwnerMcp(deps: OwnerMcpDeps): OwnerMcp {
     clock: deps.clock,
     ids: deps.ids,
     logger,
+    ...(deps.journal ? { journal: deps.journal } : {}),
   });
   // This server keeps the session id it was spawned with while `hook rewake` gets a new one after
   // /clear, so the queue is keyed by the hc terminal both share (ownerWakeKey); outside hc it falls

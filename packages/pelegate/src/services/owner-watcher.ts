@@ -63,6 +63,7 @@ import { correlate } from "../core/correlation.ts";
 import { inSequence, kindIndex, planDelivery } from "../core/delivery.ts";
 import { KINDS } from "../kinds/registry.ts";
 import type { AnyKindDef } from "../kinds/contract.ts";
+import type { JournalShadow } from "../ports/journal-shadow.ts";
 import type { AnyRecord, KindName, StoredRecord } from "../ports/records.ts";
 import type { Notifier, OwnerNotice, TimerHandle, Unsubscribe } from "../ports/runtime.ts";
 import type { Lifecycle } from "../ports/services.ts";
@@ -89,6 +90,13 @@ export interface OwnerWatcherDeps extends CommonDeps {
    * on this mark settles at once.
    */
   onMarked?: () => void;
+  /**
+   * The journal shadow reader (docs/design-mailbox-journal.md, slice 6). The watcher tells it which
+   * mailboxes its own walk found changed and lets it poll the journal; nothing here reads a notice
+   * back, so discovery is the same with or without it. The watcher owns it: stop() closes it.
+   * Absent: exactly the behaviour without a journal.
+   */
+  shadow?: JournalShadow;
 }
 
 const errorText = (error: unknown): string =>
@@ -137,6 +145,10 @@ class Run {
    */
   readonly dormant = new Map<MailboxId, string>();
   retry?: TimerHandle;
+  /** The first sync ran; a mailbox found after it is a change for the shadow comparison. */
+  synced = false;
+  /** Mailboxes the walk found changed since the shadow was last told (see `OwnerWatcherDeps.shadow`). */
+  readonly changed = new Set<MailboxId>();
   constructor(guard: LifecycleGuard) {
     this.guard = guard;
   }
@@ -154,6 +166,8 @@ export class OwnerWatcher implements Lifecycle {
    * async, this must be a counter per mailbox.
    */
   #reports = 0;
+  /** When the shadow was last polled from here (see #shadowNote). */
+  #shadowPolledAt: number | undefined;
 
   constructor(deps: OwnerWatcherDeps) {
     this.#deps = deps;
@@ -168,6 +182,9 @@ export class OwnerWatcher implements Lifecycle {
     const { clock, logger, store } = this.#deps;
     const run = new Run(new LifecycleGuard("owner-watcher", clock, logger));
     this.#run = run;
+    // The shadow's baseline comes before the first walk, so notices of what the walk then changes are news.
+    this.#shadowPolledAt = undefined;
+    this.#shadowNote(run);
     run.guard.own(
       store.watchAll(
         run.guard.callback(() => this.#sync(run)),
@@ -200,6 +217,7 @@ export class OwnerWatcher implements Lifecycle {
     // the record again.
     if (run) await Promise.all(run.flushes);
     run?.guard.dispose();
+    if (run) this.#closeShadow();
   }
 
   /** Reconcile the per-mailbox watchers with the owned mailboxes, then drain each. */
@@ -235,16 +253,65 @@ export class OwnerWatcher implements Lifecycle {
     );
     for (const mailbox of live) {
       if (run.subscriptions.has(mailbox) || parked.has(mailbox)) continue;
+      if (run.synced) run.changed.add(mailbox);
       run.subscriptions.set(
         mailbox,
         store.watch(
           mailbox,
-          run.guard.callback(() => this.#drain(run, mailbox)),
+          run.guard.callback(() => {
+            this.#drain(run, mailbox);
+            run.changed.add(mailbox);
+            this.#shadowNote(run);
+          }),
         ),
       );
     }
     for (const mailbox of live) if (!parked.has(mailbox)) this.#drain(run, mailbox);
     for (const [mailbox, signature] of before) this.#park(run, mailbox, signature);
+    run.synced = true;
+    this.#shadowNote(run);
+  }
+
+  /**
+   * Tells the shadow which mailboxes the walk found changed, then lets it read the journal. It runs
+   * after the walk's own work and swallows every failure, so it cannot delay or alter discovery.
+   */
+  #shadowNote(run: Run): void {
+    const shadow = this.#deps.shadow;
+    if (!shadow || run.guard.disposed) return;
+    // A mailbox id is the directory's path; the journal names it by its last component.
+    const changed = [...run.changed].map((mailbox) => mailbox.split(/[\\/]/).pop() ?? mailbox);
+    run.changed.clear();
+    try {
+      if (changed.length > 0) shadow.observe(changed);
+      // Polled at most once per journal.noticeGraceMs: the shadow's own timer polls at that
+      // interval too, so no notice waits longer than a grace window to be read, and a burst of
+      // watch events costs one pass over the journal, not one each.
+      const now = this.#deps.clock.now();
+      const every = this.#deps.settings.journal.noticeGraceMs;
+      if (this.#shadowPolledAt === undefined || now - this.#shadowPolledAt >= every) {
+        this.#shadowPolledAt = now;
+        shadow.poll();
+      }
+    } catch (error) {
+      this.#shadowFailed("compare", error);
+    }
+  }
+
+  #closeShadow(): void {
+    try {
+      this.#deps.shadow?.close();
+    } catch (error) {
+      this.#shadowFailed("close", error);
+    }
+  }
+
+  #shadowFailed(what: string, error: unknown): void {
+    try {
+      this.#deps.logger.warn(
+        `owner watcher: the journal shadow failed to ${what} (${errorText(error)}); discovery is unaffected. Set journal.mode to scan to turn the shadow off.`,
+      );
+    } catch {}
   }
 
   #signatureOf(mailbox: MailboxId): string | undefined {

@@ -1,9 +1,46 @@
+import { Type } from "typebox";
 import { bytes, count, ms, section } from "../fields.ts";
 
+/**
+ * What the journal does in this session. `scan`: nothing, no journal file is ever created.
+ * `shadow`: every store write is announced and nothing acts on a notice. `journal` and `auto`
+ * arrive with the slices that read notices: a value with no reader would only freeze a name.
+ */
+export const JOURNAL_MODES = ["scan", "shadow"] as const;
+export type JournalMode = (typeof JOURNAL_MODES)[number];
+
 // Defaults, bounds and the cross-field rules are decided in docs/design-mailbox-journal.md
-// sections 10 and 12.8; the rules are CONSTRAINTS in ../schema.ts. `journal.mode` arrives with the
-// slice that reads it (shadow mode, #254): a mode with no reader would only freeze a name.
+// sections 10 and 12.8; the rules are CONSTRAINTS in ../schema.ts. `retryMs` and
+// `appendAttempts` are the additions of slice 6 (#254), recorded in docs/design.md.
 export const journalSection = section({
+  mode: Type.Unsafe<JournalMode>({
+    type: "string",
+    enum: [...JOURNAL_MODES],
+    default: "scan",
+    description:
+      'Whether sessions announce store writes in the mailbox change journal. "scan" (default): no journal file is created or written, and a delegated agent follows its owner\'s value. "shadow" (opt-in): every write queues a notice that is appended just after the write returns, and the owner compares notices with its own walk and records agreement counters; nothing acts on a notice, so discovery stays on the watch and poll. Shadow costs about 5 percent on a burst of store writes and adds files under the data root. It is off by default because its measured write cost exceeded the pre-registered 5 percent gate on Node 22.',
+  }),
+  retryMs: ms({
+    default: 60000,
+    minimum: 1000,
+    maximum: 3600000,
+    description:
+      "After a journal failure (unwritable data root, full disk, a migration held by another host) no journal file-system call is made for this long; store writes carry on and are not announced meanwhile. Then a fresh series is opened and notices resume.",
+  }),
+  appendAttempts: count({
+    default: 2,
+    minimum: 1,
+    maximum: 5,
+    description:
+      "Times a writer appends one notice frame before giving up on it. A short write leaves a torn prefix that readers skip, and each retry appends the whole frame again.",
+  }),
+  queueMaxNotices: count({
+    default: 1024,
+    minimum: 16,
+    maximum: 65536,
+    description:
+      "Notices a session holds between a store write and the journal append, which runs just after the write returns, off its path. When the queue is full new notices are dropped (counted); one warning is logged per episode, which starts when the queue first fills and ends when a drain appends notices again; the reconcile scan still finds the change. The default is a burst of about a thousand writes within one event-loop turn; each queued notice is a few hundred bytes.",
+  }),
   reconcileMs: ms({
     default: 60000,
     minimum: 5000,

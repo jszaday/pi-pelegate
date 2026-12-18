@@ -1,0 +1,591 @@
+import assert from "node:assert/strict";
+import {
+  appendFileSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+  existsSync,
+} from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+import { encodeFrame, encodeJsonBody, segmentName } from "../journal/format.ts";
+import { nodeJournalFs, type JournalFs } from "../journal/fs.ts";
+import { FakeClock } from "../../test/support/fake-clock.ts";
+import { LIMITS, observedFs, wrapFs } from "../../test/support/journal-fixtures.ts";
+import {
+  EPOCH,
+  HOST,
+  journalDir,
+  mailboxName,
+  notice,
+  openSeries,
+  writeMarker,
+  writeRegistry,
+} from "../../test/support/journal-shadow-fixtures.ts";
+import { CapturingLogger } from "../../test/support/service-harness.ts";
+import { settingsWith } from "../../test/support/store-fixtures.ts";
+import type { JournalShadow } from "../ports/journal-shadow.ts";
+import { GAP_BUCKET_BOUNDS_US, createJournalShadow } from "./journal-shadow.ts";
+
+const GRACE = 5000;
+const REFRESH = 30000;
+
+function build(
+  dir: string,
+  over: {
+    fs?: JournalFs;
+    mode?: "scan" | "shadow";
+    settings?: Parameters<typeof settingsWith>[0];
+  } = {},
+) {
+  const clock = new FakeClock(1700000000000);
+  const logger = new CapturingLogger();
+  const settings = settingsWith({
+    journal: { noticeGraceMs: GRACE, registryRefreshMs: REFRESH, mode: over.mode ?? "shadow" },
+    ...over.settings,
+  });
+  const shadow = createJournalShadow({
+    journalDir: dir,
+    hostId: "owner-host",
+    settings: () => settings,
+    clock,
+    logger,
+    ...(over.fs ? { fs: over.fs } : {}),
+  });
+  return { shadow, clock, logger };
+}
+
+/** The first series file's path of a series, for hand-damaging it. */
+const segmentPath = (dir: string, series: string, n = 1) =>
+  join(dir, EPOCH, HOST, series, segmentName(n));
+
+test("a series created after the reader started is read from byte 0", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const { shadow } = build(dir);
+  t.after(() => shadow.close());
+  shadow.poll(); // the baseline: no series yet
+  const writer = openSeries(dir, "s1");
+  writer.append(notice(mailboxName(1)));
+  shadow.observe([mailboxName(1)]);
+  shadow.poll();
+  const stats = shadow.stats();
+  assert.equal(stats.matched, 1, "the notice written before the first read of the series is seen");
+  assert.equal(stats.seriesCreated, 1);
+  assert.equal(stats.seriesSeen, 1);
+});
+
+test("a series that existed at the first poll is history: its old notices are not compared", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const old = openSeries(dir, "old");
+  for (let n = 1; n <= 3; n++) old.append(notice(mailboxName(n)));
+  const { shadow, clock } = build(dir);
+  t.after(() => shadow.close());
+  shadow.poll();
+  clock.advance(GRACE * 3);
+  const stats = shadow.stats();
+  assert.equal(stats.seriesSeen, 1);
+  assert.equal(stats.seriesCreated, 0);
+  assert.equal(stats.noticeOnly, 0, "history is skipped, not replayed as notice-only");
+  old.append(notice(mailboxName(4)));
+  shadow.observe([mailboxName(4)]);
+  shadow.poll();
+  assert.equal(shadow.stats().matched, 1, "what the old series writes after the baseline is news");
+});
+
+test("a journal that appears after the shadow started is read from byte 0", (t) => {
+  const dir = journalDir(t);
+  const { shadow } = build(dir);
+  t.after(() => shadow.close());
+  shadow.poll(); // no marker: inert
+  writeMarker(dir);
+  openSeries(dir, "s1").append(notice(mailboxName(1)));
+  shadow.observe([mailboxName(1)]);
+  shadow.poll();
+  assert.equal(shadow.stats().matched, 1);
+  assert.equal(shadow.stats().seriesCreated, 1);
+});
+
+test("a walk change nobody announced counts as unannounced after the grace window", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  openSeries(dir, "other");
+  const { shadow, clock } = build(dir);
+  t.after(() => shadow.close());
+  shadow.poll();
+  shadow.observe([mailboxName(1)]);
+  clock.advance(GRACE - 1);
+  assert.equal(shadow.stats().unannounced, 0, "still inside the grace window");
+  assert.equal(shadow.stats().pending, 1);
+  clock.advance(GRACE);
+  assert.equal(shadow.stats().unannounced, 1);
+  assert.equal(shadow.stats().unattributed, 0);
+  assert.equal(shadow.stats().pending, 0);
+});
+
+test("a notice that arrives inside the grace window still matches", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const w = openSeries(dir, "s1");
+  const { shadow, clock } = build(dir);
+  t.after(() => shadow.close());
+  shadow.poll();
+  shadow.observe([mailboxName(1)]);
+  clock.advance(GRACE - 1);
+  w.append(notice(mailboxName(1)));
+  shadow.poll();
+  clock.advance(GRACE * 3);
+  assert.equal(shadow.stats().matched, 1);
+  assert.equal(shadow.stats().unannounced, 0);
+});
+
+test("drops reported by a live registry make the same miss unattributed", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  openSeries(dir, "other");
+  const { shadow, clock } = build(dir);
+  t.after(() => shadow.close());
+  shadow.poll();
+  writeRegistry(dir, "other", { refreshedAt: clock.now(), dropped: 2 });
+  shadow.observe([mailboxName(1)]);
+  clock.advance(GRACE * 2);
+  assert.equal(shadow.stats().unattributed, 1);
+  assert.equal(shadow.stats().unannounced, 0, "a dropped notice explains the miss");
+});
+
+test("a registry in state failing explains a miss even with no drops counted", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  openSeries(dir, "other");
+  const { shadow, clock } = build(dir);
+  t.after(() => shadow.close());
+  shadow.poll();
+  writeRegistry(dir, "other", { refreshedAt: clock.now(), dropped: 0, state: "failing" });
+  shadow.observe([mailboxName(1)]);
+  clock.advance(GRACE * 2);
+  assert.equal(shadow.stats().unattributed, 1);
+  assert.equal(shadow.stats().unannounced, 0, "a failing writer is not an older build");
+});
+
+test("a registry that is stale, or reports no drops, does not excuse a miss", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  openSeries(dir, "dead");
+  openSeries(dir, "fine");
+  const { shadow, clock } = build(dir);
+  t.after(() => shadow.close());
+  shadow.poll();
+  const staleMs = settingsWith().journal.registryStaleMs;
+  writeRegistry(dir, "dead", { refreshedAt: clock.now() - staleMs - 1, dropped: 9 });
+  writeRegistry(dir, "fine", { refreshedAt: clock.now(), dropped: 0 });
+  writeRegistry(dir, "stale-failing", {
+    refreshedAt: clock.now() - staleMs - 1,
+    dropped: 0,
+    state: "failing",
+  });
+  shadow.observe([mailboxName(1)]);
+  clock.advance(GRACE * 2);
+  assert.equal(shadow.stats().unannounced, 1);
+  assert.equal(shadow.stats().unattributed, 0);
+});
+
+test("a gap seen near a miss makes it unattributed", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const w = openSeries(dir, "s1");
+  const { shadow, clock } = build(dir);
+  t.after(() => shadow.close());
+  shadow.poll();
+  w.append(notice(mailboxName(1)));
+  w.append(notice(mailboxName(2)));
+  w.append(notice(mailboxName(3)));
+  // Damage the middle of the file: a corrupt run between two valid frames is a gap.
+  const file = segmentPath(dir, "s1");
+  const bytes = readFileSync(file);
+  const at = Math.floor(bytes.length / 2);
+  writeFileSync(
+    file,
+    Buffer.concat([bytes.subarray(0, at), Buffer.from("garbage!!"), bytes.subarray(at)]),
+  );
+  shadow.observe([mailboxName(9)]);
+  shadow.poll();
+  assert.ok(shadow.stats().gaps >= 1);
+  clock.advance(GRACE * 2);
+  assert.equal(shadow.stats().unattributed, 1);
+  assert.equal(shadow.stats().unannounced, 0);
+});
+
+test("a torn tail that later completes is counted as completed, not as a gap", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const w = openSeries(dir, "s1");
+  const { shadow } = build(dir);
+  t.after(() => shadow.close());
+  shadow.poll();
+  w.append(notice(mailboxName(1)));
+  const frame = encodeFrame(encodeJsonBody(notice(mailboxName(2))), LIMITS.frameMaxBytes);
+  const file = segmentPath(dir, "s1");
+  appendFileSync(file, frame.subarray(0, frame.length - 5));
+  shadow.observe([mailboxName(1), mailboxName(2)]);
+  shadow.poll();
+  shadow.poll(); // still torn, still waiting (tailReopenAttempts not spent)
+  assert.equal(shadow.stats().gaps, 0);
+  assert.equal(shadow.stats().tornCompleted, 0);
+  appendFileSync(file, frame.subarray(frame.length - 5));
+  shadow.poll();
+  const stats = shadow.stats();
+  assert.equal(stats.tornCompleted, 1);
+  assert.equal(stats.gaps, 0);
+  assert.equal(stats.matched, 2, "both notices arrived, the torn one once complete");
+});
+
+test("a torn tail that never completes becomes a gap, not a completion", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const w = openSeries(dir, "s1");
+  const { shadow } = build(dir);
+  t.after(() => shadow.close());
+  shadow.poll();
+  w.append(notice(mailboxName(1)));
+  const frame = encodeFrame(encodeJsonBody(notice(mailboxName(2))), LIMITS.frameMaxBytes);
+  appendFileSync(segmentPath(dir, "s1"), frame.subarray(0, frame.length - 5));
+  const attempts = settingsWith().journal.tailReopenAttempts;
+  for (let i = 0; i <= attempts; i++) shadow.poll();
+  assert.equal(shadow.stats().gaps, 1);
+  assert.equal(shadow.stats().tornCompleted, 0);
+});
+
+test("a rotation in the middle of reading loses no notice", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const w = openSeries(dir, "s1");
+  const { shadow, clock } = build(dir);
+  t.after(() => shadow.close());
+  shadow.poll();
+  const total = 150; // far past one 4096-byte test segment
+  for (let n = 1; n <= total; n++) {
+    w.append(notice(mailboxName(n)));
+    shadow.observe([mailboxName(n)]);
+    if (n % 7 === 0) shadow.poll();
+  }
+  shadow.poll();
+  assert.ok(w.segment > 1, "the writer rotated");
+  clock.advance(GRACE * 3);
+  const stats = shadow.stats();
+  assert.equal(stats.matched, total);
+  assert.equal(stats.unannounced + stats.unattributed + stats.noticeOnly, 0);
+  assert.equal(stats.gaps, 0);
+});
+
+test("a notice nobody's walk reported counts as notice-only once, and a coalesced trailer does not", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const w = openSeries(dir, "s1");
+  const { shadow, clock } = build(dir);
+  t.after(() => shadow.close());
+  shadow.poll();
+  w.append(notice(mailboxName(1))); // another session's mailbox
+  w.append(notice(mailboxName(2))); // the walk coalesced two writes of this one
+  shadow.poll();
+  shadow.observe([mailboxName(2)]);
+  w.append(notice(mailboxName(2)));
+  shadow.poll();
+  clock.advance(GRACE * 3);
+  const stats = shadow.stats();
+  assert.equal(stats.matched, 1);
+  assert.equal(stats.noticeOnly, 1);
+});
+
+test("an epoch change counts a gap and reads the new epoch from byte 0", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  openSeries(dir, "s1");
+  const { shadow } = build(dir);
+  t.after(() => shadow.close());
+  shadow.poll();
+  const next = "fedcba9876543210fedcba9876543210";
+  writeMarker(dir, next);
+  openSeries(dir, "s2", next).append(notice(mailboxName(1)));
+  shadow.observe([mailboxName(1)]);
+  shadow.poll();
+  const stats = shadow.stats();
+  assert.equal(stats.gaps, 1);
+  assert.equal(stats.matched, 1);
+});
+
+test("a series whose directory disappears is counted as removed", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  openSeries(dir, "s1");
+  const { shadow } = build(dir);
+  t.after(() => shadow.close());
+  shadow.poll();
+  rmSync(join(dir, EPOCH, HOST, "s1"), { recursive: true });
+  shadow.poll();
+  assert.equal(shadow.stats().seriesRemoved, 1);
+  assert.equal(shadow.stats().seriesSeen, 1);
+});
+
+test("the rename-to-notice gap histogram follows the notices' gapUs", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const w = openSeries(dir, "s1");
+  const { shadow } = build(dir);
+  t.after(() => shadow.close());
+  shadow.poll();
+  const bounds = GAP_BUCKET_BOUNDS_US;
+  w.append(notice(mailboxName(1), { gapUs: 0 }));
+  w.append(notice(mailboxName(2), { gapUs: bounds[1]! }));
+  w.append(notice(mailboxName(3), { gapUs: bounds.at(-1)! + 1 }));
+  w.append(notice(mailboxName(4))); // no gap field: not counted
+  shadow.poll();
+  const { boundsUs, counts } = shadow.stats().gapHistogram;
+  assert.deepEqual(boundsUs, bounds);
+  assert.equal(counts.length, bounds.length + 1);
+  assert.equal(counts[0], 1);
+  assert.equal(counts[1], 1);
+  assert.equal(counts.at(-1), 1);
+  assert.equal(
+    counts.reduce((a, b) => a + b, 0),
+    3,
+  );
+});
+
+test("scan mode is inert: no file is read or written and nothing is compared", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  openSeries(dir, "s1").append(notice(mailboxName(1)));
+  const calls: string[] = [];
+  const spy = wrapFs({
+    readFile: (p) => (calls.push(p), nodeJournalFs.readFile(p)),
+    list: (p) => (calls.push(p), nodeJournalFs.list(p)),
+    writeFileAtomic: (p, d) => (calls.push(p), nodeJournalFs.writeFileAtomic(p, d)),
+  });
+  const { shadow, clock } = build(dir, { mode: "scan", fs: spy });
+  shadow.observe([mailboxName(1)]);
+  shadow.poll();
+  clock.advance(GRACE * 3);
+  shadow.close();
+  assert.deepEqual(calls, []);
+  assert.equal(shadow.stats().unannounced, 0);
+  assert.equal(readdirSync(dir).includes("stats"), false, "no stats directory in scan mode");
+});
+
+test("no journal at all: nothing is created and nothing is counted", (t) => {
+  const dir = journalDir(t);
+  const { shadow, clock } = build(dir);
+  shadow.observe([mailboxName(1)]);
+  clock.advance(GRACE * 3);
+  shadow.close();
+  assert.equal(existsSync(dir), false);
+  assert.equal(shadow.stats().unannounced, 0);
+});
+
+test("the stats file is written every registry refresh and at close, and one summary is logged", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  openSeries(dir, "s1").append(notice(mailboxName(1)));
+  const { shadow, clock, logger } = build(dir);
+  shadow.poll();
+  const statsDir = join(dir, "stats", "owner-host");
+  assert.equal(existsSync(statsDir), false, "not before the first refresh");
+  clock.advance(REFRESH);
+  const [file] = readdirSync(statsDir);
+  assert.ok(file?.endsWith(".json"));
+  const first = JSON.parse(readFileSync(join(statsDir, file!), "utf8"));
+  assert.equal(first.host, "owner-host");
+  assert.equal(first.stats.seriesSeen, 1);
+  shadow.observe([mailboxName(7)]);
+  shadow.close();
+  const last = JSON.parse(readFileSync(join(statsDir, file!), "utf8"));
+  assert.equal(last.stats.pending, 1, "the close writes the final counters");
+  assert.equal(readdirSync(statsDir).length, 1, "one file per shadow, replaced in place");
+  assert.equal(
+    readdirSync(statsDir).some((n) => n.includes(".tmp")),
+    false,
+  );
+  const summaries = logger.at("info").filter((l) => l.message.includes("summary"));
+  assert.equal(summaries.length, 1);
+  shadow.close();
+  assert.equal(logger.at("info").filter((l) => l.message.includes("summary")).length, 1);
+  assert.equal(clock.pending, 0, "close cancels its timers");
+});
+
+test("a corrupt or unreadable journal never throws and is reported once", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const w = openSeries(dir, "s1");
+  w.append(notice(mailboxName(1)));
+  writeFileSync(segmentPath(dir, "s1"), Buffer.from("not a journal segment at all, just bytes"));
+  mkdirSync(join(dir, EPOCH, HOST, "s2"), { recursive: true });
+  writeFileSync(segmentPath(dir, "s2"), Buffer.alloc(64, 0xff));
+  const boom: JournalFs = wrapFs({
+    statSize: (p) => {
+      if (p.includes("s2"))
+        throw Object.assign(new Error("EIO: input/output error"), { code: "EIO" });
+      return nodeJournalFs.statSize(p);
+    },
+    list: (p) => {
+      if (p.endsWith(HOST))
+        throw Object.assign(new Error("EIO: input/output error"), { code: "EIO" });
+      return nodeJournalFs.list(p);
+    },
+  });
+  const { shadow, clock, logger } = build(dir, { fs: boom });
+  assert.doesNotThrow(() => {
+    shadow.observe([mailboxName(1)]);
+    for (let i = 0; i < 5; i++) shadow.poll();
+    clock.advance(GRACE * 3);
+    shadow.close();
+  });
+  const warns = logger.at("warn");
+  assert.equal(warns.length, 1, "the same failure is logged once, not once per pass");
+  assert.match(warns[0]!.message, /journal\.mode to scan/);
+  // The real file system with the same damaged files: a gap is counted, nothing throws.
+  const { shadow: real } = build(dir);
+  assert.doesNotThrow(() => {
+    real.poll();
+    real.poll();
+    real.close();
+  });
+});
+
+test("a marker that cannot be read (EIO) never throws and is reported once", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const broken = wrapFs({
+    readFile: () => {
+      throw Object.assign(new Error("EIO: input/output error"), { code: "EIO" });
+    },
+  });
+  const { shadow, logger } = build(dir, { fs: broken });
+  assert.doesNotThrow(() => {
+    for (let i = 0; i < 4; i++) shadow.poll();
+    shadow.close();
+  });
+  assert.equal(logger.at("warn").length, 1);
+});
+
+test("a damaged series header is counted once, not once per pass", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const { shadow } = build(dir);
+  t.after(() => shadow.close());
+  shadow.poll();
+  mkdirSync(join(dir, EPOCH, HOST, "bad"), { recursive: true });
+  writeFileSync(segmentPath(dir, "bad"), Buffer.alloc(64, 0xff));
+  for (let i = 0; i < 8; i++) shadow.poll();
+  assert.ok(shadow.stats().gaps <= 1, `gaps stayed bounded: ${shadow.stats().gaps}`);
+});
+
+test("a throwing logger cannot make the shadow throw", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const throwing = wrapFs({
+    readFile: () => {
+      throw new Error("EIO");
+    },
+  });
+  const { shadow, logger } = build(dir, { fs: throwing });
+  for (const level of ["debug", "info", "warn", "error"] as const)
+    logger[level] = () => {
+      throw new Error("logger broke");
+    };
+  assert.doesNotThrow(() => {
+    shadow.observe([mailboxName(1)]);
+    shadow.poll();
+    shadow.close();
+  });
+});
+
+const _types: JournalShadow | undefined = undefined;
+void _types;
+
+/** Every file-system call a shadow made during `during`, by name. */
+function callsDuring(
+  dir: string,
+  during: (
+    shadow: JournalShadow,
+    clock: FakeClock,
+    count: { reset(): void; names(): string[] },
+  ) => void,
+  mode: "shadow" = "shadow",
+) {
+  let names: string[] = [];
+  const fs = observedFs((name) => names.push(name));
+  const { shadow, clock } = build(dir, { fs, mode });
+  try {
+    during(shadow, clock, { reset: () => (names = []), names: () => names });
+  } finally {
+    shadow.close();
+  }
+}
+
+function seriesWithNotice(dir: string, count: number) {
+  for (let n = 0; n < count; n++) openSeries(dir, `s${n}`).append(notice(mailboxName(n + 1)));
+}
+
+test("an idle pass over series with nothing new makes no open, read or listing of a series", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  seriesWithNotice(dir, 10);
+  let seen: string[] = [];
+  callsDuring(dir, (shadow, _clock, calls) => {
+    shadow.poll(); // the baseline
+    calls.reset();
+    shadow.poll();
+    seen = [...calls.names()];
+  });
+  for (const name of ["openRead", "read", "openAppend", "createFile"])
+    assert.equal(
+      seen.filter((n) => n === name).length,
+      0,
+      `${name} calls in an idle pass: ${seen.join(",")}`,
+    );
+});
+
+test("an idle pass costs the same number of calls for 5 retired series as for 50", (t) => {
+  const stale = settingsWith().journal.registryStaleMs;
+  const measure = (count: number): number => {
+    const dir = journalDir(t);
+    writeMarker(dir);
+    seriesWithNotice(dir, count);
+    let total = -1;
+    callsDuring(dir, (shadow, clock, calls) => {
+      shadow.poll();
+      clock.advance(stale + REFRESH); // no registry record and nothing new for longer than registryStaleMs
+      shadow.poll();
+      calls.reset();
+      shadow.poll();
+      total = [...calls.names()].length;
+    });
+    return total;
+  };
+  const few = measure(5);
+  const many = measure(50);
+  assert.equal(
+    many,
+    few,
+    `calls per idle pass grew with the series count: 5 -> ${few}, 50 -> ${many}`,
+  );
+});
+
+test("a retired series that writes again is read within one registry refresh", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const w = openSeries(dir, "sleeper");
+  const { shadow, clock } = build(dir);
+  t.after(() => shadow.close());
+  shadow.poll();
+  clock.advance(settingsWith().journal.registryStaleMs + REFRESH);
+  shadow.poll(); // retired by now
+  writeRegistry(dir, "sleeper", { refreshedAt: clock.now(), dropped: 0 });
+  w.append(notice(mailboxName(1)));
+  clock.advance(REFRESH); // the next registry read finds the series live again, and its pass reads the notice
+  assert.equal(shadow.stats().noticeOnly + shadow.stats().matched, 0, "not yet compared");
+  shadow.observe([mailboxName(1)]);
+  assert.equal(shadow.stats().matched, 1, "the notice was already read when the walk reported it");
+});

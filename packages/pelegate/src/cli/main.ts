@@ -8,11 +8,11 @@
 // the Claude Code owner (owner-main.ts) and `hook rewake` also waits on the owner wake queue; see
 // docs/cli.md.
 
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { createHcClient } from "../backend/hc-client.ts";
@@ -21,12 +21,15 @@ import { resolveHcEndpoint } from "../backend/hc-endpoint.ts";
 import { hasChildContract, readProcessEnv, resolveDataRoot } from "../adapters/env-reader.ts";
 import { openOwnerWakeQueue, ownerWakeKey } from "../adapters/claude-owner-notifier.ts";
 import { createNodeLaunchHost, nodeEndpointFs, nodeIds } from "../adapters/host.ts";
+import { resolveHostIdentity } from "../adapters/host-identity.ts";
 import { createNodeClock } from "../adapters/node-clock.ts";
 import { BUNDLED_AGENTS_DIR } from "../definitions/bundled.ts";
 import { KINDS } from "../kinds/registry.ts";
 import type { LogFields, Logger } from "../ports/runtime.ts";
 import { fileReaders, loadSettings, piSettingsPaths } from "../settings/sources.ts";
+import type { Settings } from "../settings/schema.ts";
 import { PeerServiceImpl } from "../services/peers.ts";
+import { createProcessJournal } from "../store/journal-notifier.ts";
 import { claimProcessLock, ProcessLockOccupiedError } from "../store/lock.ts";
 import { FileMailboxStore, isSessionId } from "../store/mailbox.ts";
 import { FilePeerInboxCollector } from "../store/peer-gc.ts";
@@ -70,6 +73,36 @@ function piExtensionPath(): string | undefined {
 function packageVersion(): string {
   const raw = readFileSync(new URL("../../package.json", import.meta.url), "utf8");
   return (JSON.parse(raw) as { version: string }).version;
+}
+
+/**
+ * This process's change-journal notifier (#254): one per process, shared by every store it builds.
+ * The host identity is resolved lazily, on the first announced write, so a process that never
+ * writes touches no state file; `journal.mode` = `scan` never touches the disk at all.
+ */
+function journalNotifier(o: {
+  env: ReturnType<typeof readProcessEnv>;
+  dataRoot: string;
+  settings: () => Settings;
+  clock: ReturnType<typeof createNodeClock>;
+  logger: Logger;
+  sessionId?: string;
+}) {
+  return createProcessJournal({
+    dataRoot: o.dataRoot,
+    settings: o.settings,
+    clock: o.clock,
+    logger: o.logger,
+    host: () => {
+      const name = hostname();
+      const host = resolveHostIdentity(o.env, name, homedir());
+      return host.ok ? { ok: true, hostId: host.hostId, hostname: name } : host;
+    },
+    runId: randomUUID,
+    pid: process.pid,
+    version: packageVersion(),
+    ...(o.sessionId === undefined ? {} : { sessionId: o.sessionId }),
+  });
 }
 
 /** The hook's stdin payload, or "" when stdin is a terminal or stays silent past the cap. */
@@ -216,6 +249,14 @@ async function run(
       await hc.close();
     }
   }
+  const journal = journalNotifier({
+    env,
+    dataRoot,
+    settings: () => settings,
+    clock,
+    logger,
+    sessionId,
+  });
   const store = new FileMailboxStore({
     mailboxRoot: join(dataRoot, "mailboxes"),
     peersRoot: join(dataRoot, "peers"),
@@ -225,6 +266,7 @@ async function run(
     settings: () => settings,
     clock,
     logger,
+    notices: journal.notices,
   });
   const printAlert = (text: string, level: string) => err(`[${level}] ${text}`);
   const notifier = new FirstNoticeNotifier(hook ? withoutRefusalAlerts(printAlert) : printAlert);
@@ -309,6 +351,7 @@ async function run(
               peers,
               projectTrusted,
               alert: printAlert,
+              journal,
             })
           : undefined;
         const server = createMcpServer({
@@ -346,6 +389,7 @@ async function run(
       },
     });
   } finally {
+    journal.close();
     await hc.close();
   }
 }
@@ -387,6 +431,15 @@ async function runChild(
       settings: deps.settings,
       hc: deps.hc,
       realCwd: () => nodeEndpointFs.realpath(ctx.cwd),
+      notices: (settings) =>
+        journalNotifier({
+          env: ctx.env,
+          dataRoot: ctx.dataRoot,
+          settings,
+          clock: ctx.clock,
+          logger,
+          sessionId: ctx.sessionId,
+        }).notices,
     });
   } catch (error) {
     console.error(`pelegate mcp: ${error instanceof Error ? error.message : String(error)}`);

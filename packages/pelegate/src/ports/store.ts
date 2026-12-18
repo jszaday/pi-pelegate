@@ -94,6 +94,40 @@ export interface StateReadOptions {
   cached?: boolean;
 }
 
+/** What a store write did, named as the journal's notice kinds (journal/notice.ts); a string union here because ports hold types only. */
+export type MailboxChangeKind =
+  | "created"
+  | "state"
+  | "record"
+  | "processed"
+  | "deleted"
+  | "removed"
+  | "reset";
+
+/**
+ * One durable store write, reported after the write and after the store released its locks. Peer
+ * inboxes are never reported.
+ */
+export interface MailboxChange {
+  kind: MailboxChangeKind;
+  mailbox: MailboxId;
+  /** The kind directory of a `record` change (and of a `deleted` record). */
+  recordKind?: string;
+  seq?: number;
+  /** The scope id when the store knows it, so the sink can stamp a digest of it on the notice. */
+  scopeId?: string;
+  /** `performance.now()` when the durable step finished, so the sink can measure its own gap. */
+  durableAt?: number;
+}
+
+/**
+ * Receives every announced store write (the change journal's shadow mode, #254). It must never
+ * throw into the write: the store calls it after the durable step and wraps it in a catch anyway.
+ */
+export interface MailboxChangeSink {
+  announce(change: MailboxChange): void;
+}
+
 /**
  * The durable file mailbox (design section 2.3). Kind-specific storage (directory, filename,
  * size limit) comes from the kind registry the store is constructed with, so adding a kind does

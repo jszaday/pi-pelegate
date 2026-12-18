@@ -71,6 +71,8 @@ export interface MessagingDeps extends CommonDeps {
   claimDelivery?: OwnerWatcherDeps["claimDelivery"];
   /** Called after the owner watcher saved a processed mark; the owner root passes the status refresh. */
   onMarked?: OwnerWatcherDeps["onMarked"];
+  /** The journal shadow reader (see OwnerWatcherDeps); the owner side passes it in shadow mode. */
+  shadow?: OwnerWatcherDeps["shadow"];
 }
 
 type OwnerToChildKind = "steer" | "interrupt" | "reply";

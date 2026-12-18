@@ -43,6 +43,14 @@ export interface WriterOptions {
   series: string;
   limits: WriterLimits;
   fs?: JournalFs;
+  /**
+   * After a failed rotation the writer does not try again until this many milliseconds of
+   * `monotonicNow` have passed, so a full or unwritable disk costs one attempt per window, not one
+   * per append. Without it every append retries (the writer alone has no clock).
+   */
+  rotationRetryMs?: number;
+  /** Monotonic milliseconds for `rotationRetryMs`; a wall-clock step must not pin the backoff. */
+  monotonicNow?: () => number;
   /** Called once per episode when the writer cannot rotate and keeps appending to its current segment. */
   onIssue?: (message: string) => void;
 }
@@ -63,6 +71,8 @@ export class SeriesWriter {
   #size = 0;
   #headerBytes = 0;
   #rotationFailing = false;
+  /** Monotonic time before which a failed rotation is not attempted again. */
+  #rotationRetryAt: number | undefined;
   /** A segment that is published (a reader can see it) but not yet opened by this writer. */
   #pending: { n: number; final: string; headerBytes: number } | undefined;
 
@@ -132,7 +142,8 @@ export class SeriesWriter {
     if (this.#pending) this.#finishRotation();
     else if (
       this.#size + frame.length > this.#o.limits.segmentMaxBytes &&
-      this.#size > this.#headerBytes
+      this.#size > this.#headerBytes &&
+      !this.#rotationBackedOff()
     ) {
       this.#tryRotate();
     }
@@ -169,10 +180,21 @@ export class SeriesWriter {
     if (fd >= 0) this.#fs.close(fd);
   }
 
+  #rotationBackedOff(): boolean {
+    const at = this.#rotationRetryAt;
+    const now = this.#o.monotonicNow;
+    if (at === undefined || !now) return false;
+    // A clock that went backwards must not extend the window past one full interval.
+    const t = now();
+    return t < at && at - t <= (this.#o.rotationRetryMs ?? 0);
+  }
+
   #tryRotate(): void {
     try {
       this.#pending = this.#link(this.#segment + 1);
     } catch (error) {
+      if (this.#o.monotonicNow && this.#o.rotationRetryMs !== undefined)
+        this.#rotationRetryAt = this.#o.monotonicNow() + this.#o.rotationRetryMs;
       if (this.#rotationFailing) return;
       this.#rotationFailing = true;
       const reason = error instanceof Error ? error.message : String(error);
@@ -183,6 +205,7 @@ export class SeriesWriter {
     }
     // From here the successor is visible to readers: either adopt it or fail loudly, never fall back.
     this.#rotationFailing = false;
+    this.#rotationRetryAt = undefined;
     this.#finishRotation();
     try {
       this.#compact();
