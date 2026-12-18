@@ -13,8 +13,10 @@ import { scopeDigest } from "../journal/notice.ts";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
 import { FakeClock } from "../../test/support/fake-clock.ts";
 import { readJournal, readRegistry } from "../../test/support/journal-notices.ts";
+import type { JournalBatch } from "../ports/journal-follower.ts";
 import {
   createJournalNotifier,
+  createProcessJournal,
   journalSeriesLockPath,
   type HostResolution,
   type JournalNotifierOptions,
@@ -318,4 +320,30 @@ test("the default settings write no journal file: journal.mode is scan unless sh
   assert.equal(existsSync(join(dir, "journal")), false);
   assert.equal(existsSync(join(dir, "locks")), false);
   plain.close();
+});
+
+test("closing the process journal closes its follower: a later poll delivers nothing (#276)", () => {
+  const settings = settingsWith({ journal: { mode: "shadow" } });
+  const journal = createProcessJournal({
+    dataRoot: dir,
+    settings: () => settings,
+    clock,
+    logger,
+    host: () => ({ ok: true, hostId: HOST, hostname: "alpha" }),
+    runId: () => randomUUID(),
+    pid: process.pid,
+    schedule: (fn) => fn(),
+    version: "9.9.9-test",
+  });
+  const batches: JournalBatch[] = [];
+  journal.follower.subscribe((b) => batches.push(b));
+  journal.notices.announce(change());
+  journal.follower.poll();
+  assert.equal(batches.length, 1, "the open follower delivers to its subscriber");
+  journal.close();
+  journal.notices.announce(change());
+  journal.follower.poll();
+  journal.follower.subscribe((b) => batches.push(b));
+  journal.follower.poll();
+  assert.equal(batches.length, 1, "a closed follower has no subscriber and delivers nothing");
 });
