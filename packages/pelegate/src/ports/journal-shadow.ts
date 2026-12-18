@@ -48,11 +48,8 @@ export interface ShadowStats {
 }
 
 export interface JournalShadow {
-  /**
-   * What the owner's walk just found changed. A bare mailbox name (32-hex directory name) stands
-   * for a change the walk cannot classify, which any notice of that mailbox explains. Never throws.
-   */
-  observe(changed: readonly (string | ObservedChange)[]): void;
+  /** What the owner's walk just found changed, by mailbox. Never throws. */
+  observe(changed: readonly ObservedChange[]): void;
   /** Reads new notices and settles the comparisons whose grace window ended. Never throws. */
   poll(): void;
   stats(): ShadowStats;

@@ -15,8 +15,10 @@
 //   record added to or gone from kind directory K, or other), and only a notice whose kind could
 //   have made it explains it (#289): state by state, processed by processed, a record in K by a
 //   record notice for K, a record gone from K by a deleted notice for K. A reset, removed or
-//   unknown notice (an unknown kind means "re-read") explains every class, and an `other` change,
-//   or a bare mailbox name from a caller that cannot say what changed, is explained by any notice.
+//   unknown notice (an unknown kind means "re-read") explains every class, and an `other` change
+//   (one the walk cannot classify) is explained by any notice but uses none up, so the walk's later,
+//   classified report of the same write still finds its notice; a notice that only explained
+//   `other` changes is suppressed as a trailer at settle time, never counted notice-only.
 //   So the owner's own processed notice no longer hides the record an older-build child added, yet
 //   the owner's own writes stay announced by its own series.
 // - A walk change with no notice explaining it within journal.noticeGraceMs is "unannounced"
@@ -64,8 +66,8 @@ const STATS_DIR = "stats"; // pelegate-protocol: the shadow stats directory dire
 const REGISTRY_DIR = "registry"; // pelegate-protocol: the presence registry directory directly under the journal directory
 const STATS_VERSION = 1; // pelegate-protocol: version of the shadow stats file
 const ID_BYTES = 4; // pelegate-protocol: random bytes of a stats file id
-/** What a bare mailbox name in `observe` stands for: a change any notice explains. */
-const ANY_CHANGE: readonly ContentChange[] = ["other"];
+/** A walk change the walk cannot classify: any notice explains it, and it uses none up. */
+const OTHER: ContentChange = "other";
 /** Notice kinds that explain only some walk changes; any other kind explains every one. */
 const SPECIFIC_NOTICES: ReadonlySet<string> = new Set([
   "created",
@@ -155,26 +157,25 @@ class Shadow implements JournalShadow {
     });
   }
 
-  observe(changed: readonly (string | ObservedChange)[]): void {
+  observe(changed: readonly ObservedChange[]): void {
     if (this.#closed) return;
     this.#guard("observe", () => {
       const now = this.#o.clock.now();
       const grace = this.#o.settings().journal.noticeGraceMs;
-      for (const item of changed) {
-        const mailbox = typeof item === "string" ? item : item.mailbox;
-        const changes = typeof item === "string" ? ANY_CHANGE : item.changes;
+      for (const { mailbox, changes } of changed) {
         if (changes.length === 0) continue;
         this.#observed.set(mailbox, now);
         const waiting = this.#unclaimed.get(mailbox);
         // Every notice that explains one of these changes is claimed, as one walk change may
-        // stand for several writes the walk coalesced.
+        // stand for several writes the walk coalesced. An `other` change claims none: it is
+        // explained by any notice, and the walk may report the same write again, classified.
         const claimed = new Set<string>();
         for (const change of changes) {
           let explained = false;
           if (waiting)
             for (const [notice, w] of waiting)
               if (now - w.at <= grace && explains(notice, change)) {
-                claimed.add(notice);
+                if (change !== OTHER) claimed.add(notice);
                 explained = true;
               }
           if (explained) {
@@ -257,20 +258,23 @@ class Shadow implements JournalShadow {
     this.#unclaimed.clear();
   }
 
-  /** One notice: it settles every waiting change of its mailbox it explains, or waits itself. */
+  /**
+   * One notice: it settles every waiting change of its mailbox it explains, and waits itself unless
+   * one of them was a specific change. Settling only `other` changes does not use it up (see observe).
+   */
   #notice(mailbox: string, kind: string, now: number): void {
     const open = this.#pending.get(mailbox);
-    let explained = false;
+    let claimed = false;
     if (open) {
       for (const change of open.keys())
         if (explains(kind, change)) {
           open.delete(change);
           this.#counts.matched += 1;
-          explained = true;
+          if (change !== OTHER) claimed = true;
         }
       if (open.size === 0) this.#pending.delete(mailbox);
     }
-    if (explained) return;
+    if (claimed) return;
     let waiting = this.#unclaimed.get(mailbox);
     if (!waiting) this.#unclaimed.set(mailbox, (waiting = new Map()));
     const entry = waiting.get(kind);

@@ -105,7 +105,13 @@ async function run(t: Hooks, childAnnounces: boolean) {
   await settle();
   const delivered = w.notifier.delivered.length;
   await watcher.stop();
-  return { stats: shadow.stats(), delivered };
+  // The shadow logs its first unannounced change once, naming the mailbox and the change.
+  const unannounced = w.logger
+    .at("debug")
+    .filter((l) => /found a change no notice announced/.test(l.message))
+    .map((l) => l.fields);
+  const mailbox = agent.mailbox.split(/[\\/]/).pop();
+  return { stats: shadow.stats(), delivered, unannounced, mailbox };
 }
 
 test("an older-build child's message is unannounced although the owner's processed notice names its mailbox", async (t) => {
@@ -113,6 +119,8 @@ test("an older-build child's message is unannounced although the owner's process
   assert.equal(r.delivered, 2, "the owner delivered both messages");
   assert.ok(r.stats.unannounced >= 1, JSON.stringify(r.stats));
   assert.equal(r.stats.unattributed, 0, JSON.stringify(r.stats));
+  // What was unannounced is the child's record, not a watch wake-up that changed nothing.
+  assert.deepEqual(r.unannounced, [{ mailbox: r.mailbox, change: "record:to-owner" }]);
 });
 
 test("an announcing child under the same owner traffic is matched, never unannounced (negative control)", async (t) => {
@@ -122,4 +130,5 @@ test("an announcing child under the same owner traffic is matched, never unannou
   assert.equal(r.stats.unannounced, 0, JSON.stringify(r.stats));
   assert.equal(r.stats.unattributed, 0, JSON.stringify(r.stats));
   assert.equal(r.stats.pending, 0, JSON.stringify(r.stats));
+  assert.deepEqual(r.unannounced, []);
 });

@@ -15,6 +15,8 @@ const SERIES = 32;
 const BUSY_SERIES = 8;
 const TICKS = { idle: 2000, busy: 300 };
 const SMOKE_TICKS = 5;
+/** The change class of the fixture's default notice, a `result` record. */
+const RESULT = ["record:result"];
 const SUPPORT = "packages/pelegate/test/support";
 
 export async function runShadowTicks(
@@ -52,18 +54,21 @@ export async function runShadowTicks(
     settings: () => settings,
     clock,
   });
+  // A tree whose shadow matches by change class (#289) takes what changed in each mailbox; an older
+  // one takes bare mailbox names. Either way the change is the class the fixture's notice explains.
+  const classified = typeof shadowMod.explains === "function";
   const ticks = ctx.smoke ? SMOKE_TICKS : TICKS[mode];
   let next = SERIES + 1;
   try {
     shadow.poll(); // the baseline, unmeasured
     const meter = new Meter(ctx.counters);
     for (let i = 0; i < ticks; i++) {
-      const changed: string[] = [];
+      const changed: unknown[] = [];
       if (mode === "busy") {
         for (let s = 0; s < BUSY_SERIES; s++) {
           const mailbox = fx.mailboxName(next++);
           writers[(i * BUSY_SERIES + s) % SERIES]!.append(fx.notice(mailbox));
-          changed.push(mailbox);
+          changed.push(classified ? { mailbox, changes: RESULT } : mailbox);
         }
       }
       await meter.step(async () => {

@@ -61,11 +61,9 @@ async function run(
           // reaches the walk; with `announce` the stand-in writer does that for every change.
           shadow: options.announce
             ? {
-                observe: (changed: readonly (string | ObservedChange)[]) => {
-                  for (const c of changed) {
-                    if (typeof c === "string") other.append(notice(c));
-                    else for (const change of c.changes) other.append(noticeFor(c.mailbox, change));
-                  }
+                observe: (changed: readonly ObservedChange[]) => {
+                  for (const c of changed)
+                    for (const change of c.changes) other.append(noticeFor(c.mailbox, change));
                   shadow.poll();
                   shadow.observe(changed);
                 },

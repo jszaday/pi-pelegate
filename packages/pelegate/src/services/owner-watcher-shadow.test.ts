@@ -36,11 +36,10 @@ class RecordingShadow implements JournalShadow {
   readonly changes: string[] = [];
   polls = 0;
   closes = 0;
-  observe(changed: readonly (string | ObservedChange)[]): void {
-    this.observed.push(changed.map((c) => (typeof c === "string" ? c : c.mailbox)));
+  observe(changed: readonly ObservedChange[]): void {
+    this.observed.push(changed.map((c) => c.mailbox));
     for (const c of changed)
-      if (typeof c === "string") this.changes.push(`${c}:bare`);
-      else for (const change of c.changes) this.changes.push(`${c.mailbox}:${change}`);
+      for (const change of c.changes) this.changes.push(`${c.mailbox}:${change}`);
   }
   poll(): void {
     this.polls += 1;
@@ -173,7 +172,6 @@ test("the shadow hears what changed: the child's record, then the owner's proces
     `a record in ${directory}: ${[...seen].join(" ")}`,
   );
   assert.ok(seen.has(`${name}:processed`), `the owner's processed mark: ${[...seen].join(" ")}`);
-  assert.ok(![...seen].some((c) => c.endsWith(":bare")), "the watch always says what changed");
 });
 
 test("without a shadow the watcher behaves as before", async (t) => {
