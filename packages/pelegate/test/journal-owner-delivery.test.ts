@@ -100,8 +100,17 @@ test("an announced result is delivered at the next follower poll", async (t) => 
 });
 
 // #310: on one host the follower's watch on the journal reads the notice before the poll's timer.
-// Mutations tried: the watcher takes no `wakeOnChange` hold; `nodeWatchDir` returns a watch that never
-// fires. Both fail: nothing is delivered before the watcher's timer poll.
+// The result is written once; then the agent's unchanged state is written again on each step until
+// the result is delivered. A state write is harmless (it delivers nothing itself) and announces the
+// same mailbox, so whichever notice the watch reports, the early poll it causes reads the result's
+// notice too. The repeat is needed on macOS: libuv watches every directory of a process through one
+// FSEvents stream and recreates it, from "now", whenever a directory watch starts or stops, so a
+// write made in the moment after the hold set up the watches is never reported (the review of #323
+// saw this test write once and wait 800 ms for nothing). In a session that write is read by the
+// early poll the new watches ask for, `journal.wakeMinIntervalMs` later in real time, or by the
+// timer; here the fake clock runs that early poll before the write, so only a watch event remains.
+// Mutations tried: the watcher takes no `wakeOnChange` hold; `nodeWatchDir` returns a watch that
+// never fires. Both fail: nothing is delivered before the watcher's timer poll.
 test("an announced result is delivered before the poll interval, through the same-host watch", async (t) => {
   const s = await session(t);
   const step = s.w.settings.journal.wakeMinIntervalMs;
@@ -118,6 +127,8 @@ test("an announced result is delivered before the poll interval, through the sam
     if (s.w.clock.now() - start + step > bound) break;
     s.w.clock.advance(i % 5 === 4 ? step : 0);
     await settle();
+    if (s.w.notifier.delivered.length > 0) break;
+    s.w.store.writeState(s.agent.mailbox, s.w.store.readState(s.agent.mailbox)!);
   }
   assert.deepEqual(
     s.w.notifier.delivered.map((n) => n.kind),
