@@ -37,8 +37,9 @@
 //   notification.
 // - The change journal (#280, docs/design-mailbox-journal.md section 13, slice 7): given
 //   `journal`, the tracker hears the process's journal follower instead of the store watch. Each
-//   mailbox a batch names goes to `noteMailboxChange(name)`, so a reload reads only the agents the
-//   batch named (plus those #211's rule re-reads). A batch with reconcile reasons, and every
+//   mailbox a batch names goes to `noteMailboxChange(name)`, so a reload reads only the own
+//   children the batch named (plus those #211's rule re-reads); descendants below them keep their
+//   own rule in `#loadDescendants`, which ignores names. A batch with reconcile reasons, and every
 //   reconcile scan (journal-reconcile.ts), read every mailbox: they mean the journal may have
 //   missed a change, and a missed record with no state write is found only by a full read. A batch
 //   of a journal not followed (`active` false) names nothing, so it reads nothing; the reconcile
@@ -138,8 +139,9 @@ export interface StatusTrackerDeps extends CommonDeps {
    * The change journal as the source of mailbox changes, in place of the store watch (#280): the
    * process's follower names changed mailboxes, and the session's reconcile scheduler (#278) says
    * when the journal may have missed one. `start` subscribes to both, so the root starts the
-   * scheduler after it (a scheduler with no subscriber skips its scans). Absent: the store watch,
-   * as in `scan` and `shadow` mode.
+   * scheduler after it (a scheduler with no subscriber skips its scans). The tracker never polls
+   * the follower; the owner watcher's journal path does, so pass `journal` to both. Absent: the
+   * store watch, as in `scan` and `shadow` mode.
    */
   journal?: { follower: JournalFollower; reconcile: ReconcileScheduler };
 }
@@ -789,7 +791,8 @@ export class StatusTrackerService implements StatusTracker {
 
   /**
    * The view an earlier read built for `entry`, with its fresh state, when nothing shows the mailbox
-   * changed: same mailbox and run, same state write (`updatedAt`) and lifecycle, nothing pending.
+   * changed: same mailbox and run, same state write (`updatedAt`) and lifecycle, nothing pending,
+   * and the last read of it succeeded (a view kept after a failed read is older than its mailbox).
    */
   #unchangedView(entry: MailboxEntry): MailboxView | undefined {
     const { state, mailbox } = entry;
@@ -801,7 +804,8 @@ export class StatusTrackerService implements StatusTracker {
       previous.state.updatedAt !== state.updatedAt ||
       previous.state.lifecycle !== state.lifecycle ||
       previous.facts.completionPending ||
-      previous.facts.unacknowledged !== undefined
+      previous.facts.unacknowledged !== undefined ||
+      this.#unreadable.has(`agent:${state.label}`)
     )
       return undefined;
     const { waitingForChildren: _w, ...facts } = previous.facts;

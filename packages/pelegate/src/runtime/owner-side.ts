@@ -255,7 +255,7 @@ export class OwnerSide {
       notifier,
       closeFinished: (label, runId, signal) => delegation.closeAfterResult(label, runId, signal),
       ...(input.localIdle ? { localIdle: input.localIdle } : {}),
-      // TODO(#281): in journal mode pass `journal: { follower: journal.follower, reconcile }`, with the session's reconcile scheduler started after status.start, and restore the store watch in mixed mode; scan and shadow keep the watch.
+      // TODO(#281): in journal mode pass `journal: { follower: journal.follower, reconcile }` here and to the owner watcher (which polls the follower; the tracker never does), with the session's reconcile scheduler started after messaging.start, and restore the store watch in mixed mode; scan and shadow keep the watch.
     });
     // Shadow mode: the owner's watcher compares its walk with the journal's notices; nothing acts on
     // one. The shadow subscribes to the process's one journal follower rather than reading itself.

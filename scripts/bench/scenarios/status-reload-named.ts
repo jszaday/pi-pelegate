@@ -4,6 +4,10 @@
 // checks that one agent; an older tree ignores the name and reloads every agent, as the anonymous
 // scenario does. The store watch is off, so the named call is the only trigger; a tree's journal
 // path adds one follower callback per poll to this, which is not measured here.
+// Every child is settled, as in status-reload-burst, so the saving measured is mostly the finished
+// agents' contentSignature checks (a directory listing and stats each) that a full reload makes;
+// an unfinished child's full reload costs a records and processed listing instead, which this
+// scenario does not show (status-reload-records covers one busy unfinished child).
 import type { Counters } from "../counters.ts";
 import { countReadKinds } from "../read-kinds.ts";
 import { ageStates, loadStatusWorld, Meter } from "../status-world.ts";

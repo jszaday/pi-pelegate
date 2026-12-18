@@ -6,7 +6,7 @@ import {
   type ServiceWorld,
 } from "../../test/support/service-harness.ts";
 import { FakeSessions, launchAgent, settle } from "../../test/support/status-world.ts";
-import { countReads, request, settingsWith } from "../../test/support/store-fixtures.ts";
+import { countReads, request, result, settingsWith } from "../../test/support/store-fixtures.ts";
 import { agentLabels } from "./shared/hc-labels.ts";
 import { StatusTrackerService } from "./status-tracker.ts";
 
@@ -1377,6 +1377,87 @@ test("status (#211): a view waiting on the child's acknowledgement is re-read by
   tracker.noteMailboxChange(other.mailbox);
   await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
   assert.equal(row(), "working", "the acknowledgement shows");
+});
+
+test("status (#211): a result and a settling state written unnamed are read by a burst that names another mailbox", async (t) => {
+  const { w, tracker } = setup(t);
+  const a = await launchAgent(w);
+  const other = await launchAgent(w, { label: "other" });
+  t.mock.method(w.store, "watchAll", () => () => {});
+  w.hc.setStatus(a.term!.address, { state: "working" });
+  await started(tracker);
+  const row = () => tracker.snapshot().agents.find((r) => r.label === a.label)?.state;
+  assert.equal(row(), "working");
+  // The child finishes: its result and its state write reach no name (a lost notice).
+  await w.store.append(a.mailbox, "result", { ...result(9, a.requestId!), runId: a.runId });
+  const { activeRequestId: _active, ...rest } = a.state as typeof a.state & {
+    activeRequestId?: string;
+  };
+  w.clock.advance(1);
+  w.store.writeState(a.mailbox, {
+    ...rest,
+    lifecycle: "settled",
+    completedRequestId: a.requestId!,
+    updatedAt: w.clock.now(),
+  } as typeof a.state);
+  tracker.noteMailboxChange(other.mailbox);
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  assert.equal(row(), "settling", "the undelivered result keeps the row on show");
+});
+
+test("status (#211): a new assignment written unnamed under the same lifecycle is read by its state write", async (t) => {
+  const { w, tracker } = setup(t);
+  const a = await launchAgent(w);
+  const other = await launchAgent(w, { label: "other" });
+  t.mock.method(w.store, "watchAll", () => () => {});
+  await started(tracker);
+  const task = () => tracker.snapshot().agents.find((r) => r.label === a.label)?.task;
+  assert.equal(task(), "do the thing for worker");
+  // A new request and the state that makes it active, lifecycle still running, and no name: only
+  // the state's updatedAt says the view is out of date.
+  const next = { ...request(9, "the second job"), runId: a.runId };
+  await w.store.append(a.mailbox, "request", next);
+  await w.store.markProcessed(a.mailbox, "child", next.id);
+  w.clock.advance(1);
+  w.store.writeState(a.mailbox, {
+    ...a.state,
+    activeRequestId: next.id,
+    updatedAt: w.clock.now(),
+  });
+  tracker.noteMailboxChange(other.mailbox);
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  assert.equal(task(), "the second job");
+});
+
+test("status (#211): a view kept after a failed read is not reused by a burst that names another mailbox", async (t) => {
+  const { w, tracker } = setup(t);
+  const a = await launchAgent(w);
+  const other = await launchAgent(w, { label: "other" });
+  t.mock.method(w.store, "watchAll", () => () => {});
+  w.hc.setStatus(a.term!.address, { state: "working" });
+  await started(tracker);
+  const row = () => tracker.snapshot().agents.find((r) => r.label === a.label)?.state;
+  assert.equal(row(), "working");
+  await w.store.append(a.mailbox, "steer", {
+    ...request(9),
+    runId: a.runId,
+    kind: "steer",
+    requestId: a.requestId!,
+    text: "change course",
+  });
+  // The named read of the steer fails: the row keeps its earlier view.
+  const names = w.store.recordNames.bind(w.store);
+  const failing = t.mock.method(w.store, "recordNames", (mailbox: string, kinds: never) => {
+    if (mailbox === a.mailbox) throw new Error("EIO: injected");
+    return names(mailbox, kinds);
+  });
+  tracker.noteMailboxChange(a.mailbox);
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  assert.equal(row(), "working", "the failed read keeps the earlier view");
+  failing.mock.restore();
+  tracker.noteMailboxChange(other.mailbox);
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  assert.equal(row(), "settling", "the next read retries it and finds the steer");
 });
 
 test("status: a terminal of a run with no row yet reads the launch's state at once", async (t) => {
