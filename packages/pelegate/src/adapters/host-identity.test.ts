@@ -15,7 +15,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { HOST_ID_PATTERN, resolveHostIdentity, type HostIdentityResult } from "./host-identity.ts";
+import { HOST_ID_RULE } from "../journal/format.ts";
+import { resolveHostIdentity, type HostIdentityResult } from "./host-identity.ts";
 
 const MODE_BITS = 0o777;
 const ID_RE = /^[0-9a-f]{32}$/;
@@ -262,6 +263,18 @@ test(
   }),
 );
 
+test(
+  "host identity: a 64-character override is accepted",
+  withHome((home) => {
+    const id = "a".repeat(64);
+    assert.deepEqual(resolveHostIdentity({ PELEGATE_HOST_ID: id }, "alpha", home), {
+      ok: true,
+      hostId: id,
+      source: "env",
+    });
+  }),
+);
+
 for (const bad of ["", "../x", "a/b", "a".repeat(65), "-x", ".x"]) {
   test(
     `host identity: override ${JSON.stringify(bad.length > 20 ? "65 chars" : bad)} is refused without falling back to the file`,
@@ -269,9 +282,10 @@ for (const bad of ["", "../x", "a/b", "a".repeat(65), "-x", ".x"]) {
       assert.ok(resolveHostIdentity({}, "alpha", home).ok);
       const r = failure(resolveHostIdentity({ PELEGATE_HOST_ID: bad }, "alpha", home));
       assert.ok(r.cause.includes("PELEGATE_HOST_ID"), r.cause);
+      assert.ok(r.message.includes("1 to 64 characters"), r.message);
       assert.equal(
         r.message,
-        `journal host identifier unavailable (${r.cause}); set PELEGATE_HOST_ID to a value matching ${HOST_ID_PATTERN}`,
+        `journal host identifier unavailable (${r.cause}); set PELEGATE_HOST_ID to a value that ${HOST_ID_RULE}`,
       );
     }),
   );

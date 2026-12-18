@@ -7,7 +7,15 @@
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { isFileSystemError, isNotFound, type JournalFs } from "./fs.ts";
-import { FORMAT_MAJOR, FORMAT_MINOR, isIdentifier } from "./format.ts";
+import {
+  FORMAT_MAJOR,
+  FORMAT_MINOR,
+  HOST_ID_RULE,
+  isHostId,
+  isIdentifier,
+  isRunId,
+  staleHostRecovery,
+} from "./format.ts";
 
 const STEP_READ = 2; // pelegate-protocol: hook number of the marker read, in both migrate and bump
 const STEP_WRITE_MIGRATING = 3; // pelegate-protocol: migrate hook number: write the migrating marker
@@ -20,7 +28,6 @@ const BUMP_RELEASE = 5; // pelegate-protocol: bump hook number: release the lock
 const MARKER_FILE = "format.json"; // pelegate-protocol: the marker's name directly under the journal directory
 const EPOCH_BYTES = 16; // pelegate-protocol: random bytes of an epoch identifier, rendered as 32 lowercase hex
 const GENERATED_EPOCH = /^[0-9a-f]{32}$/; // pelegate-protocol: the only epoch names this migration creates, so the only ones it deletes
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/; // pelegate-protocol: run id form, as on lock owner records
 
 export type MarkerState = "migrating" | "ready";
 
@@ -94,7 +101,7 @@ export type BumpResult = BumpDone | MigrationFailure;
 
 interface CommonOptions {
   journalDir: string;
-  /** This host's identifier; it must pass `isIdentifier` (it names a directory). */
+  /** This host's identifier; it must pass `isHostId` (it names a directory). */
   hostId: string;
   /** A fresh UUID for this attempt; it is stamped on the lock owner and the marker. */
   runId: string;
@@ -206,9 +213,8 @@ function readMarker(fs: JournalFs, journalDir: string): MarkerRead {
     (record.minor as number) < 0 ||
     (record.state !== "migrating" && record.state !== "ready") ||
     !isIdentifier(record.epoch) ||
-    typeof record.runId !== "string" ||
-    !UUID.test(record.runId) ||
-    !isIdentifier(record.hostId)
+    !isRunId(record.runId) ||
+    !isHostId(record.hostId)
   )
     return invalidMarker(path, "lacks a valid minor, state, epoch, runId or hostId");
   return {
@@ -237,11 +243,11 @@ function writeMarker(o: CommonOptions, state: MarkerState, epoch: string): void 
 }
 
 function checkHostId(hostId: string): MigrationFailure | undefined {
-  if (isIdentifier(hostId)) return undefined;
+  if (isHostId(hostId)) return undefined;
   return failure(
     "host-id-unavailable",
-    `the host identifier "${hostId}" is not usable as a directory name`,
-    "set PELEGATE_HOST_ID to letters, digits, dot, underscore or hyphen, or fix the per-host state file; the session stays in scan mode",
+    `the host identifier "${hostId}" is not usable as a directory name: a host identifier ${HOST_ID_RULE}`,
+    "set PELEGATE_HOST_ID to a value that follows that rule, or fix the per-host state file; the session stays in scan mode",
   );
 }
 
@@ -257,7 +263,7 @@ function claimFailure(claim: Exclude<MigrationClaim, { kind: "claimed" }>): Migr
       return failure(
         "held-other-host",
         `the journal migration lock is held by host ${claim.hostId}${claim.runId ? ` (run ${claim.runId})` : ""}`,
-        "ask that host's owner to finish the migration or remove the lock; this session stays in scan mode",
+        `ask that host's owner to finish the migration or remove the lock; ${staleHostRecovery(claim.hostId, "the journal-migration lock directory under the locks directory")}; this session stays in scan mode`,
         { holderHostId: claim.hostId, ...(claim.runId ? { holderRunId: claim.runId } : {}) },
       );
     case "unverifiable":
@@ -354,7 +360,7 @@ export function migrate(o: MigrateOptions): MigrationResult {
       return failure(
         "held-other-host",
         `the journal migration was started by host ${abandoned.hostId} (run ${abandoned.runId}) and not finished`,
-        "ask that host's owner to finish it, or remove that host once forget-host exists (#256); this session stays in scan mode",
+        `ask that host's owner to finish it; ${staleHostRecovery(abandoned.hostId, "the journal marker format.json")}; this session stays in scan mode`,
         { holderHostId: abandoned.hostId, holderRunId: abandoned.runId },
       );
     }
@@ -376,6 +382,12 @@ export function migrate(o: MigrateOptions): MigrationResult {
       return lostOwnership("the migration lock owner no longer names this run");
     const epoch = newEpoch();
     o.fs.mkdir(o.journalDir);
+    // No marker re-read before this first write, on purpose: every writer of format.json (migrate,
+    // bump, a recovering migrator) writes only while holding this lock, and the lock owner was
+    // re-read just above, so a displaced run stops here (it never writes after its own check
+    // fails). The one gap, a displacement between that check and this write, is the same
+    // check-then-write window every write below has, and it needs a false proof of death
+    // (for example another pid namespace sharing the data root and host id).
     writeMarker(o, "migrating", epoch);
 
     o.beforeStep?.(STEP_CREATE_EPOCH);

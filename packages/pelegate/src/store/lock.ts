@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { basename, dirname, join } from "node:path";
-import { isIdentifier } from "../journal/format.ts";
+import { HOST_ID_RULE, isHostId, isRunId, staleHostRecovery } from "../journal/format.ts";
 import { isIncidentalMetadata, PRIVATE_DIR_MODE, PRIVATE_FILE_MODE } from "./fs-atomic.ts";
 
 const CLAIM_FIELD_COUNT = 2; // pelegate-protocol: owner record fields {pid, id} on disk
@@ -40,7 +40,7 @@ export class ProcessLockHeldByOtherHostError extends ProcessLockUnverifiableErro
   readonly holder: ProcessLockHolder;
   constructor(name: string, holder: ProcessLockHolder) {
     super(
-      `Unable to verify ${name}: it is held by host ${holder.hostId} (run ${holder.runId}, pid ${holder.pid}) and only that host can show the holder is gone; ask its owner to finish or remove it`,
+      `Unable to verify ${name}: it is held by host ${holder.hostId} (run ${holder.runId}, pid ${holder.pid}) and only that host can show the holder is gone; ask its owner to finish or remove it, or ${staleHostRecovery(holder.hostId, "that lock directory")}`,
     );
     this.holder = holder;
   }
@@ -194,9 +194,8 @@ function readProcessLockOwner(
     (journal &&
       (!Object.hasOwn(record, "runId") ||
         !Object.hasOwn(record, "hostId") ||
-        typeof record.runId !== "string" ||
-        !UUID.test(record.runId) ||
-        !isIdentifier(record.hostId)))
+        !isRunId(record.runId) ||
+        !isHostId(record.hostId)))
   )
     throw new Error("invalid process lock claim");
   const journalFields = journal
@@ -276,13 +275,13 @@ function processOwnerExists(owner: LockOwner): boolean {
 
 /** A record this build could not read back would strand its own release, so refuse it before writing. */
 function assertJournalLockOwner(owner: JournalLockOwner): void {
-  if (!UUID.test(owner.runId))
+  if (!isRunId(owner.runId))
     throw new Error(
-      `Journal lock owner runId "${owner.runId}" is not a UUID; pass the run's UUID so the lock record can be read back`,
+      `Journal lock owner runId "${owner.runId}" is not a lowercase UUID (version 1 to 8); pass the run's UUID so the lock record can be read back`,
     );
-  if (!isIdentifier(owner.hostId))
+  if (!isHostId(owner.hostId))
     throw new Error(
-      `Journal lock owner hostId "${owner.hostId}" is not a valid host identifier; resolve it with the host identity before claiming the lock`,
+      `Journal lock owner hostId "${owner.hostId}" is not a valid host identifier (a host identifier ${HOST_ID_RULE}); resolve it with the host identity before claiming the lock`,
     );
 }
 

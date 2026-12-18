@@ -14,7 +14,11 @@
 // - A temporary file left by a crash between its creation and its unlink is never read (only the final
 //   name is) and is harmless; it needs no sweep.
 // - The fsyncs (file, then directory) are durability calls that no unit test can pin.
-// - Known limit: two hosts with the same hostname sharing one home share one identifier.
+// - Known limit: two hosts with the same hostname sharing one home share one identifier. Hosts
+//   that share a hostname (containers given a fixed name, machines sharing an NFS home with the same
+//   hostname) must each set PELEGATE_HOST_ID to a distinct value, or they share one state file and
+//   one id. It is an environment variable only; there is no settings entry for it.
+// - The identifier rule (length, characters) is defined once in journal/format.ts.
 // - Environment and home arrive as arguments; this module never reads `process.env`.
 
 import { createHash, randomBytes } from "node:crypto";
@@ -29,13 +33,11 @@ import {
   writeSync,
 } from "node:fs";
 import { basename, isAbsolute, join } from "node:path";
+import { HOST_ID_RULE, isHostId } from "../journal/format.ts";
 import type { Env } from "../ports/runtime.ts";
 
 /** The override variable; an operator-pinned identifier, e.g. for a fleet. */
 export const HOST_ID_ENV = "PELEGATE_HOST_ID";
-/** What an override must match: it names a journal directory, so it must be filename-safe. */
-export const HOST_ID_PATTERN = "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"; // pelegate-protocol: the identifier names a directory
-const HOST_ID_RE = new RegExp(HOST_ID_PATTERN);
 const GENERATED_ID_RE = /^[0-9a-f]{32}$/; // pelegate-protocol: shape of a generated identifier (16 bytes as hex)
 
 const ID_BYTES = 16; // pelegate-protocol: 128 random bits per generated identifier
@@ -201,10 +203,10 @@ export function resolveHostIdentity(
 ): HostIdentityResult {
   const override = env[HOST_ID_ENV];
   if (override !== undefined) {
-    if (HOST_ID_RE.test(override)) return { ok: true, hostId: override, source: "env" };
+    if (isHostId(override)) return { ok: true, hostId: override, source: "env" };
     return unavailable(
       `${HOST_ID_ENV} is invalid`,
-      `set ${HOST_ID_ENV} to a value matching ${HOST_ID_PATTERN}`,
+      `set ${HOST_ID_ENV} to a value that ${HOST_ID_RULE}`,
     );
   }
   const dir = stateDirectory(env, home);

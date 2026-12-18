@@ -142,6 +142,7 @@ test("a holder recorded for another host is never displaced, even with a dead lo
   assert.ok(error instanceof ProcessLockUnverifiableError);
   assert.deepEqual(error.holder, { hostId: OTHER_HOST, runId: holder.runId, pid });
   assert.match(error.message, new RegExp(OTHER_HOST));
+  assert.match(error.message, /pelegate journal forget-host host-b/);
   assert.deepEqual(ownerRecord(path), holder);
 });
 
@@ -181,6 +182,41 @@ test("an owner whose runId or hostId could not be read back is refused before an
     /hostId/,
   );
   assert.equal(existsSync(path), false);
+});
+
+test("a journal owner runId of any RFC 9562 version is accepted and read back; others are refused", () => {
+  const v7 = "01890a5d-ac96-774b-bcce-b302099a8057";
+  const path = lockPath();
+  const lease = acquireProcessLock(path, { owner: { runId: v7, hostId: HOST } });
+  assert.equal(ownerRecord(path).runId, v7);
+  assert.throws(
+    () => acquireProcessLock(path, { owner: { runId: randomUUID(), hostId: HOST } }),
+    ProcessLockOccupiedError,
+  );
+  lease.release();
+  for (const bad of [
+    "01890a5d-ac96-974b-bcce-b302099a8057", // version 9
+    "01890a5d-ac96-774b-7cce-b302099a8057", // variant 0xx
+    "00000000-0000-0000-0000-000000000000", // nil
+    "01890A5D-AC96-774B-BCCE-B302099A8057", // not lowercase
+  ])
+    assert.throws(
+      () => acquireProcessLock(path, { owner: { runId: bad, hostId: HOST } }),
+      /runId/,
+      bad,
+    );
+});
+
+test("a 64-character journal host id is accepted and a 65-character one is refused with the rule", () => {
+  const path = lockPath();
+  const lease = acquireProcessLock(path, {
+    owner: { runId: randomUUID(), hostId: "h".repeat(64) },
+  });
+  lease.release();
+  assert.throws(
+    () => acquireProcessLock(path, { owner: { runId: randomUUID(), hostId: "h".repeat(65) } }),
+    /1 to 64 characters/,
+  );
 });
 
 test("a stale owner replaced by a live journal owner mid-claim is contention, not unverifiable", (t) => {

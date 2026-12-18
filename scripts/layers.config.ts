@@ -194,9 +194,10 @@ export const LAYER_RULES: Record<string, LayerRule> = {
     imports: ["ports", "settings", "presentation"],
   },
   ui: { ...presentation, pi: "type", imports: ["ports", "settings", "presentation"] },
-  // pelegate's host-neutral adapters (node, clock, ids, neutral definition source): no pi.
+  // pelegate's host-neutral adapters (node, clock, ids, neutral definition source): no pi. They may
+  // import `journal` (pure, imports nothing) for the one host-identifier rule.
   adapters: {
-    imports: ["ports", "settings", "kinds"],
+    imports: ["ports", "settings", "kinds", "journal"],
     node: true,
     pi: "none",
     typebox: "any",

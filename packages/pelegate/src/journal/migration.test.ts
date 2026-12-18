@@ -129,12 +129,28 @@ test("a ready marker at this major is left untouched", () => {
 
 test("an unusable host identifier is refused before the lock is touched", () => {
   const f = fixture();
-  for (const hostId of ["", "..", "a/b", "x".repeat(256)]) {
+  for (const hostId of ["", "..", "a/b", "x".repeat(65), "x".repeat(256)]) {
     const r = migrate({ ...f.base(), hostId });
     assertFailure(r, "host-id-unavailable");
+    assert.ok(r.cause.includes("1 to 64 characters"), r.cause);
   }
   assert.equal(f.lock.claims, 0);
   assert.equal(existsSync(f.journalDir), false);
+});
+
+test("a 64-character host identifier migrates; the marker reads back under it", () => {
+  const f = fixture();
+  const hostId = "h".repeat(64);
+  assert.equal(migrate({ ...f.base(), hostId }).status, "ready");
+  assert.equal(migrate({ ...f.base(), hostId }).status, "ready");
+  assert.equal(JSON.parse(read(f)).hostId, hostId);
+});
+
+test("a ready marker whose run id is a version 7 UUID is read, not rejected", () => {
+  const f = fixture();
+  const text = putMarker(f, { runId: "01890a5d-ac96-774b-bcce-b302099a8057" });
+  assert.deepEqual(migrate(f.base()), { status: "ready", epoch: EPOCH_A, migrated: false });
+  assert.equal(read(f), text);
 });
 
 test("a newer major is held: nothing is written and the file is byte-identical", () => {
@@ -215,6 +231,8 @@ test("a migrating marker from another host is refused and left alone", () => {
   assertFailure(r, "held-other-host");
   assert.equal((r as { holderHostId: string }).holderHostId, OTHER);
   assert.equal((r as { holderRunId: string }).holderRunId, holderRun);
+  assert.match(r.action, /pelegate journal forget-host host-b/);
+  assert.match(r.action, /earlier identifier/);
   assert.equal(read(f), text);
   assert.ok(existsSync(join(f.journalDir, EPOCH_A)));
   assert.equal(f.lock.releases, 1);
@@ -314,6 +332,7 @@ test("a claim that does not succeed writes nothing and says why", () => {
     assertFailure(r, status);
     assert.equal(existsSync(f.journalDir), false);
     if (claim.kind === "held-other-host") {
+      assert.match(r.action, /pelegate journal forget-host host-b/);
       assert.equal((r as { holderHostId: string }).holderHostId, OTHER);
       assert.match((r as { cause: string }).cause, new RegExp(claim.runId!));
     }
