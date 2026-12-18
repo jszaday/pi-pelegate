@@ -117,7 +117,7 @@ async function run(t: Hooks, childAnnounces: boolean) {
 test("an older-build child's message is unannounced although the owner's processed notice names its mailbox", async (t) => {
   const r = await run(t, false);
   assert.equal(r.delivered, 2, "the owner delivered both messages");
-  assert.ok(r.stats.unannounced >= 1, JSON.stringify(r.stats));
+  assert.equal(r.stats.unannounced, 1, JSON.stringify(r.stats));
   assert.equal(r.stats.unattributed, 0, JSON.stringify(r.stats));
   // What was unannounced is the child's record, not a watch wake-up that changed nothing.
   assert.deepEqual(r.unannounced, [{ mailbox: r.mailbox, change: "record:to-owner" }]);
@@ -126,7 +126,7 @@ test("an older-build child's message is unannounced although the owner's process
 test("an announcing child under the same owner traffic is matched, never unannounced (negative control)", async (t) => {
   const r = await run(t, true);
   assert.equal(r.delivered, 2, "the owner delivered both messages");
-  assert.ok(r.stats.matched >= 4, JSON.stringify(r.stats));
+  assert.equal(r.stats.matched, 4, JSON.stringify(r.stats));
   assert.equal(r.stats.unannounced, 0, JSON.stringify(r.stats));
   assert.equal(r.stats.unattributed, 0, JSON.stringify(r.stats));
   assert.equal(r.stats.pending, 0, JSON.stringify(r.stats));

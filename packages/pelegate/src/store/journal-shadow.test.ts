@@ -792,6 +792,29 @@ for (const order of ["walk first", "notice first"] as const) {
   });
 }
 
+test("one walk change claims every waiting notice that explains it, so none is left for a later miss", (t) => {
+  // The walk coalesces: one `state` change may stand for a reset and a state write. Both notices
+  // are used, so a second `state` change nobody announced is still a miss.
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const w = openSeries(dir, "s1");
+  const { shadow, clock } = build(dir);
+  t.after(() => shadow.close());
+  shadow.poll();
+  const box = mailboxName(1);
+  w.append(notice(box, { kind: "reset", recordKind: undefined, seq: undefined }));
+  w.append(notice(box, { kind: "state", recordKind: undefined, seq: undefined }));
+  shadow.poll();
+  shadow.observe([{ mailbox: box, changes: ["state"] }]);
+  shadow.observe([{ mailbox: box, changes: ["state"] }]);
+  clock.advance(GRACE * 3);
+  shadow.poll();
+  const stats = shadow.stats();
+  assert.equal(stats.matched, 1, JSON.stringify(stats));
+  assert.equal(stats.unannounced, 1, JSON.stringify(stats));
+  assert.equal(stats.unattributed + stats.noticeOnly + stats.pending, 0);
+});
+
 test("a notice only an `other` change used is not notice-only: it trails what the walk saw", (t) => {
   const dir = journalDir(t);
   writeMarker(dir);

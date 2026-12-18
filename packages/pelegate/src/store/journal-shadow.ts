@@ -1,8 +1,9 @@
 // The owner-side shadow comparison of the change journal (docs/design-mailbox-journal.md sections
 // 7.2, 12.9 and 13 slices 6 and 6b). It subscribes to the process's journal follower
-// (store/journal-follower.ts), which reads the journal, and compares the mailboxes the notices named
-// with the mailboxes the owner's own walk found changed, counting agreement. Nothing acts on a
-// notice, so discovery is exactly what it was without it.
+// (store/journal-follower.ts), which reads the journal, and compares what the notices named (a
+// mailbox and a notice kind) with what the owner's own walk found changed (a mailbox and a class of
+// change, #289), counting agreement. Nothing acts on a notice, so discovery is exactly what it was
+// without it.
 //
 // Decisions:
 // - Inert when the follower reports the journal inactive (journal.mode "scan", or the marker absent,
@@ -26,10 +27,11 @@
 //   drops and no gap was seen since the window opened; otherwise it is "unattributed", because a
 //   dropped or lost notice explains it (plan revision, item 3). A registry that ever reported drops
 //   keeps every later miss unattributed while that series is live: the safe side of an accusation.
-// - Notices for mailboxes the walk reported nothing for count as noticeOnly (harmless: a notice is a
+// - A notice no walk change claimed within the grace window, and that trails no change the walk saw
+//   in its mailbox, counts as noticeOnly once per mailbox and notice kind (harmless: a notice is a
 //   hint). Notices of other sessions on a shared data root are counted the same way.
-// - The follower coalesces a poll's notices by mailbox and keeps their count, so every notice is
-//   still compared one by one, exactly as when the shadow read the journal itself.
+// - The follower coalesces a poll's notices by mailbox and keeps each notice's kind, so every
+//   notice is still compared one by one, by the change class it could have made.
 // - Comparing never throws into the caller: every entry point is wrapped, and a repeated failure is
 //   logged once per distinct message.
 import { randomBytes } from "node:crypto";
@@ -110,8 +112,8 @@ class Shadow implements JournalShadow {
   #unsubscribe: () => void = () => undefined;
   /** Walk changes waiting for a notice, by mailbox and change: when first observed. */
   readonly #pending = new Map<string, Map<string, number>>();
-  /** Notices no walk change claimed yet, by mailbox and notice kind: first arrival and count. */
-  readonly #unclaimed = new Map<string, Map<string, { at: number; count: number }>>();
+  /** Notices no walk change claimed yet, by mailbox and notice kind: the first one's arrival. */
+  readonly #unclaimed = new Map<string, Map<string, number>>();
   /** When the walk last reported each mailbox, so a trailing notice of a coalesced change is not "notice only". */
   readonly #observed = new Map<string, number>();
   readonly #counts = {
@@ -173,8 +175,8 @@ class Shadow implements JournalShadow {
         for (const change of changes) {
           let explained = false;
           if (waiting)
-            for (const [notice, w] of waiting)
-              if (now - w.at <= grace && explains(notice, change)) {
+            for (const [notice, at] of waiting)
+              if (now - at <= grace && explains(notice, change)) {
                 if (change !== OTHER) claimed.add(notice);
                 explained = true;
               }
@@ -277,9 +279,7 @@ class Shadow implements JournalShadow {
     if (claimed) return;
     let waiting = this.#unclaimed.get(mailbox);
     if (!waiting) this.#unclaimed.set(mailbox, (waiting = new Map()));
-    const entry = waiting.get(kind);
-    if (entry) entry.count += 1;
-    else waiting.set(kind, { at: now, count: 1 });
+    if (!waiting.has(kind)) waiting.set(kind, now);
   }
 
   #bucket(gapUs: number): void {
@@ -327,12 +327,12 @@ class Shadow implements JournalShadow {
       if (open.size === 0) this.#pending.delete(mailbox);
     }
     for (const [mailbox, waiting] of this.#unclaimed) {
-      for (const [notice, w] of waiting) {
-        if (now - w.at < grace) continue;
+      for (const [notice, at] of waiting) {
+        if (now - at < grace) continue;
         waiting.delete(notice);
         const seen = this.#observed.get(mailbox);
         // A trailing notice of a change the walk coalesced with an earlier one is not a miss.
-        if (seen !== undefined && Math.abs(seen - w.at) <= grace) continue;
+        if (seen !== undefined && Math.abs(seen - at) <= grace) continue;
         this.#counts.noticeOnly += 1;
       }
       if (waiting.size === 0) this.#unclaimed.delete(mailbox);
