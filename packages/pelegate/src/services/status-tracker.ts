@@ -37,7 +37,7 @@
 //   notification.
 // - The change journal (#280, docs/design-mailbox-journal.md section 13, slice 7): given
 //   `journal`, the tracker hears the process's journal follower instead of the store watch. Each
-//   mailbox a batch names goes to `noteMailboxChange(name)`, so a reload reads only the own
+//   mailbox a batch names goes to `noteMailboxChange` (through `MailboxStore.mailboxNamed`), so a reload reads only the own
 //   children the batch named (plus those #211's rule re-reads); descendants below them keep their
 //   own rule in `#loadDescendants`, which ignores names. A batch with reconcile reasons, and every
 //   reconcile scan (journal-reconcile.ts), read every mailbox: they mean the journal may have
@@ -146,11 +146,6 @@ export interface StatusTrackerDeps extends CommonDeps {
   journal?: { follower: JournalFollower; reconcile: ReconcileScheduler };
 }
 
-/** The directory name of a mailbox (the last path segment), as journal notices name it. */
-function mailboxName(mailbox: MailboxId): string {
-  return mailbox.slice(Math.max(mailbox.lastIndexOf("/"), mailbox.lastIndexOf("\\")) + 1);
-}
-
 interface Agent {
   status: AgentStatus;
   row: AgentViewRow;
@@ -218,10 +213,10 @@ export class StatusTrackerService implements StatusTracker {
   /** What the last `#load` read, to tell a reload that found nothing new. */
   #loadKey: string | undefined;
   /**
-   * Directory names of the mailboxes a writer named since the last read (`noteMailboxChange`);
-   * re-read even if their state is unchanged.
+   * The mailboxes a writer named since the last read (`noteMailboxChange`); re-read even if their
+   * state is unchanged.
    */
-  readonly #changed = new Set<string>();
+  readonly #changed = new Set<MailboxId>();
   /** An unnamed change (a store watch event) arrived since the last coalesced read: read everything. */
   #anonymous = false;
   #lingerTimer: { at: number; handle: TimerHandle } | undefined;
@@ -642,18 +637,22 @@ export class StatusTrackerService implements StatusTracker {
    * same coalesced path as a store watch, without depending on a file-system notification.
    */
   noteMailboxChange(mailbox?: MailboxId): void {
-    if (mailbox !== undefined) this.#changed.add(mailboxName(mailbox));
+    if (mailbox !== undefined) this.#changed.add(mailbox);
     this.#onStoreChange(mailbox !== undefined);
   }
 
   /**
    * One journal follower batch (`journal` only, see the header): its reconcile reasons ask for a
-   * full read, and each mailbox it names for a read of that agent. A notice names a mailbox of any
+   * full read, and each mailbox it names for a read of that agent. A notice names a mailbox by its
+   * directory name, which `MailboxStore.mailboxNamed` maps to the store's id, and names one of any
    * scope; one outside ours costs a reload that finds nothing to read.
    */
   #onBatch(batch: JournalBatch): void {
     if (batch.reconcile.length > 0) this.noteMailboxChange();
-    for (const { mailbox } of batch.changed) this.noteMailboxChange(mailbox);
+    for (const { mailbox: name } of batch.changed) {
+      const mailbox = this.#d.store.mailboxNamed(name);
+      if (mailbox !== undefined) this.noteMailboxChange(mailbox);
+    }
   }
 
   /**
@@ -754,9 +753,8 @@ export class StatusTrackerService implements StatusTracker {
     for (const entry of entries) {
       try {
         const view =
-          (targeted && !named.has(mailboxName(entry.mailbox))
-            ? this.#unchangedView(entry)
-            : undefined) ?? this.#readView(entry);
+          (targeted && !named.has(entry.mailbox) ? this.#unchangedView(entry) : undefined) ??
+          this.#readView(entry);
         if (waiting.has(entry.state.piSessionId)) view.facts.waitingForChildren = true;
         next.set(entry.state.label, view);
         this.#unreadable.delete(`agent:${entry.state.label}`);
