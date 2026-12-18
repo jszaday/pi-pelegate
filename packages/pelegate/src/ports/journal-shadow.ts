@@ -16,7 +16,7 @@ export interface ShadowStats {
   matched: number;
   /** Walk changes with no notice within the grace window that no dropped notice or gap explains: a writer that does not announce (an older build). */
   unannounced: number;
-  /** Walk changes with no notice within the grace window while a live writer reported drops or the reader saw a gap, so the miss is not blamed on an older build. */
+  /** Walk changes with no notice within the grace window while a writer's fresh registry record reported drops (a live writer, or one that closed within `journal.registryStaleMs` of a drop) or the reader saw a gap, so the miss is not blamed on an older build. */
   unattributed: number;
   /** Notices for mailboxes the walk reported no change for within the grace window (idempotent, harmless). */
   noticeOnly: number;

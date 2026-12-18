@@ -18,6 +18,10 @@
 //   drops and no gap was seen since the window opened; otherwise it is "unattributed", because a
 //   dropped or lost notice explains it (plan revision, item 3). A registry that ever reported drops
 //   keeps every later miss unattributed while that series is live: the safe side of an accusation.
+//   A writer that closes within journal.registryStaleMs of a drop keeps its record, marked
+//   `closedAt` and refreshed at close, so its drops still explain misses settled after it exited
+//   (#271). A writer killed outright records nothing: its last record shows the drops it had
+//   published by then, and the notices it still held count as unannounced.
 // - A torn tail is "completed" only when bytes beyond the cursor existed before the pass began (so
 //   the reader could not consume them) and a later pass moved past them without a torn-tail gap.
 //   Bytes a writer appended during a pass are not torn.
@@ -480,7 +484,6 @@ class Shadow implements JournalShadow {
     for (const [mailbox, at] of this.#pending) {
       if (now - at < grace) continue;
       this.#pending.delete(mailbox);
-      // TODO(#271): a child that drops notices and exits within journal.noticeGraceMs removes its failing registry record on close, so its misses are counted unannounced (an older build) here.
       dropsKnown ??= this.#dropsReported(now);
       const gapSeen = this.#lastGapAt !== undefined && this.#lastGapAt >= at - grace;
       if (dropsKnown || gapSeen) this.#counts.unattributed += 1;
@@ -512,7 +515,10 @@ class Shadow implements JournalShadow {
     );
   }
 
-  /** Whether a live series' registry record reports dropped notices or a failing writer. */
+  /**
+   * Whether a fresh registry record reports dropped notices or a failing writer. A closed writer's
+   * record (`closedAt`) counts too: it is kept, and refreshed at close, only to carry recent drops.
+   */
   #dropsReported(now: number): boolean {
     const { registryStaleMs } = this.#o.settings().journal;
     const root = join(this.#o.journalDir, REGISTRY_DIR);
