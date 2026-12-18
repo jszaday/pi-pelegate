@@ -4,8 +4,8 @@
 // scripts/bench/discovery-lib.ts). It runs in this test's process, which the counters instrument for
 // its whole life, and the scans are triggered as the scheduler runs them after a follower gap: the
 // clock does not move and the root's mtime is an hour old, so the root-listing cache is warm and
-// trusted, and one root listing per scan shows the listing is forced. The bench scenario
-// `discovery-reconcile-scan` measures the same scan for `npm run bench`.
+// trusted, and one root listing per scan shows the listing is forced. For `npm run bench`, the
+// scenario `discovery-scoped-scan` with pass `scan-fresh` measures the same scan.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

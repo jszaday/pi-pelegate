@@ -56,11 +56,12 @@ function world(options: Partial<ReconcileSchedulerDeps> = {}) {
   const clock = new FakeClock(1_000_000);
   const follower = new StubFollower();
   const warnings: string[] = [];
+  const errors: string[] = [];
   const logger: Logger = {
     debug() {},
     info() {},
     warn: (message: string) => void warnings.push(message),
-    error() {},
+    error: (message: string) => void errors.push(message),
   };
   const scopes: (string | undefined)[] = [];
   const store: Pick<MailboxStore, "scan"> = {
@@ -80,7 +81,7 @@ function world(options: Partial<ReconcileSchedulerDeps> = {}) {
   });
   const scans: ReconcileScan[] = [];
   scheduler.subscribe((scan) => void scans.push(scan));
-  return { clock, follower, scheduler, scans, scopes, warnings };
+  return { clock, follower, scheduler, scans, scopes, warnings, errors };
 }
 
 /** Starts the scheduler and lets its start scan run. */
@@ -208,14 +209,15 @@ test("a journal followed again after it went inactive runs one recovery scan; on
   await w.scheduler.stop();
 });
 
-test("this process's journal writer leaving its failing state runs exactly one recovery scan", async () => {
-  // Mutation: #checkWriter not comparing with the previous state -> a recovery scan on every batch.
-  let failing = true;
-  const w = await started({ writerFailing: () => failing });
+test("notices this process's journal writer dropped since the last scan run exactly one recovery scan", async () => {
+  // Mutation: #checkWriter comparing with 0 instead of the count at the last scan -> a scan on every
+  // batch once anything was dropped; never comparing -> no scan.
+  let dropped = 3; // dropped before start: the start scan covers them
+  const w = await started({ writerDropped: () => dropped });
   w.follower.emit({});
   w.clock.advance(0);
-  assert.equal(w.scans.length, 1, "still failing: nothing");
-  failing = false;
+  assert.equal(w.scans.length, 1, "nothing dropped since the start scan");
+  dropped = 5; // a full queue, or a failing writer
   w.follower.emit({});
   w.follower.emit({});
   w.clock.advance(0);
@@ -223,14 +225,17 @@ test("this process's journal writer leaving its failing state runs exactly one r
     w.scans.map((s) => s.triggers),
     [["start"], ["recovery"]],
   );
+  w.follower.emit({});
+  w.clock.advance(0);
+  assert.equal(w.scans.length, 2, "no new drop since that scan: nothing");
   await w.scheduler.stop();
 });
 
-test("a writer that recovers with no batch to tell is covered by the next interval scan", async () => {
-  // Mutation: no writer check in #run -> the interval scan does not name the recovery.
-  let failing = true;
-  const w = await started({ writerFailing: () => failing });
-  failing = false;
+test("drops with no batch to tell of them are named by the next interval scan, once", async () => {
+  // Mutation: no drop check in #run -> the interval scan does not name the recovery.
+  let dropped = 0;
+  const w = await started({ writerDropped: () => dropped });
+  dropped = 1;
   w.clock.advance(INTERVAL);
   assert.deepEqual(
     w.scans.map((s) => s.triggers),
@@ -238,8 +243,45 @@ test("a writer that recovers with no batch to tell is covered by the next interv
   );
   w.follower.emit({});
   w.clock.advance(0);
-  assert.equal(w.scans.length, 2, "the recovery is not reported twice");
+  assert.equal(w.scans.length, 2, "the drop is not reported twice");
   await w.scheduler.stop();
+});
+
+test("the first active batch that baselined existing series runs a scan after it (section 7.1)", async () => {
+  // Mutation: no baseline request in #hear -> a record announced between the start scan and the
+  // follower's baseline waits for the interval.
+  const w = await started();
+  w.clock.advance(50);
+  // The first follower poll: 4 series found, 1 of them new (read from byte 0), 3 resumed at their end.
+  w.follower.emit({ series: { found: 4, created: 1, tornCompleted: 0 } });
+  w.clock.advance(0);
+  assert.deepEqual(
+    w.scans.map((s) => s.triggers),
+    [["start"], ["baseline"]],
+  );
+  w.follower.emit({ series: { found: 2, created: 0, tornCompleted: 0 } });
+  w.clock.advance(0);
+  assert.equal(w.scans.length, 2, "only the first active batch is the baseline");
+  await w.scheduler.stop();
+});
+
+test("a baseline in the same turn as start joins the start scan; one with no existing series runs none", async () => {
+  // Mutation: requesting on every first active batch -> a scan for a journal with no series yet.
+  const w = world();
+  await w.scheduler.start();
+  w.follower.emit({ series: { found: 2, created: 0, tornCompleted: 0 } });
+  w.clock.advance(0);
+  assert.deepEqual(
+    w.scans.map((s) => s.triggers),
+    [["start", "baseline"]],
+  );
+  await w.scheduler.stop();
+  const fresh = await started();
+  fresh.follower.emit({ active: false });
+  fresh.follower.emit({ series: { found: 2, created: 2, tornCompleted: 0 } });
+  fresh.clock.advance(0);
+  assert.equal(fresh.scans.length, 1, "every series read from byte 0: nothing was skipped");
+  await fresh.scheduler.stop();
 });
 
 // -- coalescing --------------------------------------------------------------------------------
@@ -332,7 +374,7 @@ test("with no subscriber nothing is scanned", async () => {
 });
 
 test("a failing scan is logged once and the next interval retries; a throwing subscriber spares the others", async () => {
-  // Mutation: rethrowing from the scan's catch -> the guard logs every failure, not one.
+  // Mutation: rethrowing from the scan's catch -> the guard logs each failure as an error.
   let fail = true;
   const w = world({
     store: {
@@ -351,6 +393,7 @@ test("a failing scan is logged once and the next interval retries; a throwing su
   w.clock.advance(0);
   w.clock.advance(INTERVAL);
   assert.equal(w.warnings.filter((m) => m.includes("EIO")).length, 1, w.warnings.join("\n"));
+  assert.deepEqual(w.errors, [], "the failure stays inside the scheduler");
   fail = false;
   w.clock.advance(INTERVAL);
   assert.deepEqual(seen, ["interval"]);

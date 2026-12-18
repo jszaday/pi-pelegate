@@ -6,11 +6,15 @@
 //   (`mailbox.rootRelistMaxMs`), so a mailbox that a writer with no journal hook made under a
 //   timestamp the file system hides is found by the next scan, not after the cache plus a poll. A
 //   forced listing also refreshes that cache, so the watch poll sees the mailbox on its next tick.
-// - Triggers: `start`, `interval` (`journal.reconcileMs` after the last scan, whatever triggered
-//   it, so no two scans are further apart than that), `reason` (every batch of the journal
-//   follower that carries reconcile reasons) and `recovery` (a follower poll that completed after
-//   one that failed part-way, a journal followed again after it went inactive, or this process's
-//   journal writer leaving its failing state).
+// - Triggers: `start`, `baseline` (the follower's first active batch recorded the ends of series
+//   that already existed, section 7.1: a session records every series' end, then scans, then
+//   tails, so a scan must follow that baseline or a record announced between the start scan and
+//   the baseline waits for the next interval), `interval` (`journal.reconcileMs` after the last
+//   scan, whatever triggered it, so no two scans are further apart than that), `reason` (every
+//   batch of the journal follower that carries reconcile reasons) and `recovery` (a follower poll
+//   that completed after one that failed part-way, a journal followed again after it went
+//   inactive, or this process's journal writer having dropped notices since the last scan, from a
+//   full queue or while failing).
 // - Coalescing: a trigger marks the scan pending and arms one zero-delay timer; every trigger that
 //   fires before it runs joins the same scan, so a burst (a batch of several gaps arriving with
 //   the interval timer and start) costs one scan. A trigger that fires during a scan, such as a
@@ -47,8 +51,13 @@ export interface ReconcileSchedulerDeps {
   scopeId: string;
   /** The process's journal follower: its reconcile reasons and failures trigger scans. Absent: start and interval only. */
   follower?: JournalFollower;
-  /** Whether this process's journal writer is failing (`JournalNotifier.stats().state`); leaving that state triggers a scan. */
-  writerFailing?: () => boolean;
+  /**
+   * Notices this process's journal writer dropped so far (`JournalNotifier.stats().dropped`): a
+   * count above the one read at the last scan triggers a scan, read at each batch and before each
+   * scan. It covers a full queue while the writer stays open as well as a failing writer, and it
+   * fires at most once per follower poll.
+   */
+  writerDropped?: () => number;
 }
 
 const errorText = (error: unknown): string =>
@@ -72,7 +81,10 @@ class Scheduler implements ReconcileScheduler {
   /** The last batch failed part-way, or the journal went inactive after having been followed. */
   #journalFailed = false;
   #everActive = false;
-  #writerFailed = false;
+  /** The follower delivered its first active batch: the baseline is behind us. */
+  #baselineSeen = false;
+  /** `writerDropped()` as read when the last scan ran (or at start). */
+  #droppedAtScan = 0;
   readonly #reported = new Set<string>();
 
   constructor(deps: ReconcileSchedulerDeps) {
@@ -84,7 +96,7 @@ class Scheduler implements ReconcileScheduler {
     const { clock, logger, follower } = this.#deps;
     const guard = new LifecycleGuard("journal-reconcile", clock, logger);
     this.#guard = guard;
-    this.#writerFailed = this.#isWriterFailing();
+    this.#droppedAtScan = this.#writerDropped();
     if (follower) guard.own(follower.subscribe(guard.callback((b: JournalBatch) => this.#hear(b))));
     this.request("start");
   }
@@ -118,6 +130,12 @@ class Scheduler implements ReconcileScheduler {
   /** One follower batch: its reasons, and whether the journal recovered from a failure. */
   #hear(batch: JournalBatch): void {
     if (batch.reconcile.length > 0) this.request("reason", batch.reconcile);
+    if (batch.active && !this.#baselineSeen) {
+      this.#baselineSeen = true;
+      // Series found but not read from byte 0 were resumed at their recorded end (the follower's
+      // baseline): what they announced before it is never delivered, so a scan must follow it.
+      if (batch.series.found > batch.series.created) this.request("baseline");
+    }
     if (batch.active && batch.complete) {
       if (this.#journalFailed) this.request("recovery");
       this.#journalFailed = false;
@@ -129,29 +147,29 @@ class Scheduler implements ReconcileScheduler {
     this.#checkWriter();
   }
 
-  #isWriterFailing(): boolean {
+  #writerDropped(): number {
     try {
-      return this.#deps.writerFailing?.() === true;
+      const dropped = this.#deps.writerDropped?.() ?? 0;
+      return Number.isFinite(dropped) ? dropped : 0;
     } catch {
-      return false;
+      return 0;
     }
   }
 
   #checkWriter(): void {
-    const failing = this.#isWriterFailing();
-    if (this.#writerFailed && !failing) this.request("recovery");
-    this.#writerFailed = failing;
+    if (this.#writerDropped() > this.#droppedAtScan) this.request("recovery");
   }
 
   #run(): void {
     const guard = this.#guard;
     this.#soon = undefined;
     if (!guard || guard.disposed) return;
-    // The writer may have recovered without a batch to tell: this scan covers it too.
-    if (this.#writerFailed && !this.#isWriterFailing()) {
-      this.#writerFailed = false;
-      if (!this.#triggers.includes("recovery")) this.#triggers.push("recovery");
-    }
+    // Drops with no batch to tell of them: this scan covers them too. Read before the scan lists,
+    // so a drop counted here is of a write the listing already sees.
+    const dropped = this.#writerDropped();
+    if (dropped > this.#droppedAtScan && !this.#triggers.includes("recovery"))
+      this.#triggers.push("recovery");
+    this.#droppedAtScan = dropped;
     const triggers = this.#triggers;
     const reasons = this.#reasons;
     this.#triggers = [];
