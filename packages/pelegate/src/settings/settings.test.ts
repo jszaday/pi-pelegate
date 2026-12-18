@@ -10,6 +10,7 @@ import { resolveSettings, serializeSettings, settingsFromSnapshot } from "./reso
 import {
   APPROVAL_RECORD_RESERVE_BYTES,
   CONSTRAINTS,
+  constraintNeed,
   DEFAULTS,
   FIELDS,
   FIELD_BY_KEY,
@@ -47,10 +48,10 @@ test("every default satisfies its own schema and bounds, and all constraints", (
   const get = (k: string) => d[k.split(".")[0]!]![k.split(".")[1]!]!;
   for (const c of CONSTRAINTS) {
     assert.ok(
-      FIELD_BY_KEY.has(c.lesser) && FIELD_BY_KEY.has(c.greater),
+      [c.lesser, c.greater, ...(c.plusLargestOf ?? [])].every((k) => FIELD_BY_KEY.has(k)),
       `${c.lesser}/${c.greater} exist`,
     );
-    const need = get(c.lesser) * (c.factor ?? 1) + (c.reserve ?? 0);
+    const need = constraintNeed(c, get);
     assert.ok(c.strict ? need < get(c.greater) : need <= get(c.greater));
   }
   for (const schema of [SettingsSchema, ...Object.values(SettingsSchema.properties)]) {
