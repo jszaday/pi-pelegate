@@ -1,0 +1,405 @@
+// The writer side of the mailbox change journal in shadow mode (docs/design-mailbox-journal.md
+// sections 5.1, 5.2, 5.5 and 8; #254). One notifier per process receives every store write after
+// the durable step and appends one notice to this process's series. It never throws and never
+// blocks a write on a broken journal: any failure moves it to `failing`, raises one issue, and no
+// journal file-system call is made until `journal.retryMs` has passed; then it opens a NEW series
+// and abandons the old one (fd closed, lock released, registry record removed).
+//
+// The series opens lazily on the first announced write, so a process that never writes creates
+// nothing. Opening runs the migration with one non-waiting lock attempt, claims the series lock
+// (held for the life of the process, so the slice 8 sweep can rely on it) and writes the presence
+// record `<journal>/registry/<host>/<series>.json`, refreshed on a timer. `journal.mode` = `scan`
+// makes every call a no-op that never touches the disk.
+import { randomBytes } from "node:crypto";
+import { basename, join } from "node:path";
+import { isIdentifier } from "../journal/format.ts";
+import { nodeJournalFs, type JournalFs } from "../journal/fs.ts";
+import { migrate, type MigrationLock } from "../journal/migration.ts";
+import { encodeNotice, scopeDigest, type Notice } from "../journal/notice.ts";
+import { SeriesWriter } from "../journal/writer.ts";
+import type { MailboxChange, MailboxChangeSink } from "../ports/store.ts";
+import type { Clock, Logger, TimerHandle } from "../ports/runtime.ts";
+import type { Settings } from "../settings/schema.ts";
+import { createMigrationLock } from "./journal-lock.ts";
+import { claimProcessLock } from "./lock.ts";
+import { MAILBOX_DIR_PATTERN } from "./paths.ts";
+
+const JOURNAL_DIR = "journal"; // pelegate-protocol: the journal's directory name under the data root (design 5.1)
+const REGISTRY_DIR = "registry"; // pelegate-protocol: presence records live under <journal>/registry/<host>/ (design 5.1)
+const SERIES_LOCK_PREFIX = "journal-series-"; // pelegate-protocol: series lock directories under the locks directory; no other lock name starts with it
+const SERIES_RANDOM_BYTES = 4; // pelegate-protocol: random bytes in a series name, beside the start time and pid
+const SERIES_TIME_RADIX = 36; // pelegate-protocol: base of the start time in a series name (compact, directory-safe)
+const MICROSECONDS_PER_MILLISECOND = 1000; // pelegate-protocol: unit conversion of the notice gap
+
+export type NotifierState = "idle" | "open" | "failing" | "off";
+
+export interface NotifierStats {
+  /** Notices appended. */
+  written: number;
+  /** Changes not announced because the journal was failing. */
+  dropped: number;
+  /** Failure events: an open, an append or a rotation that could not complete. */
+  failures: number;
+  /** Segments started after the first. */
+  rotations: number;
+  state: NotifierState;
+}
+
+export interface JournalNotifier extends MailboxChangeSink {
+  /** Cleanly ends the series: closes it, releases its lock and removes its registry record. Idempotent; never throws. */
+  close(): void;
+  stats(): NotifierStats;
+}
+
+/** This host's identity as the composition root resolved it (`adapters/host-identity.ts`). */
+export type HostResolution =
+  | { ok: true; hostId: string; hostname: string }
+  | { ok: false; message: string };
+
+export interface JournalNotifierOptions {
+  /** The data root: the journal is `<dataRoot>/journal` and the locks `<dataRoot>/locks`. */
+  dataRoot: string;
+  /** Read on every announce, so a refreshed snapshot (a child's owner snapshot) takes effect. */
+  settings: () => Settings;
+  clock: Clock;
+  logger?: Logger;
+  /** Resolved on the first open and again after a failure, until it succeeds. */
+  host: () => HostResolution;
+  /** A fresh UUID: this process's run id on the series lock, the migration and the registry. */
+  runId: () => string;
+  pid: number;
+  sessionId?: string;
+  /** The pelegate build version, recorded on the registry record. */
+  version: string;
+  fs?: JournalFs;
+  /** Monotonic milliseconds, for the rename-to-notice gap. Default `performance.now`. */
+  monotonicNow?: () => number;
+  /** Test seams: the migration lock and the series lock. */
+  migrationLock?: (hostId: string) => MigrationLock;
+  claimSeriesLock?: (path: string, owner: { runId: string; hostId: string }) => () => void;
+  newSeriesId?: () => string;
+}
+
+/** The series lock of one series: `<locksDir>/journal-series-<host>-<series>`. */
+export function journalSeriesLockPath(locksDir: string, hostId: string, series: string): string {
+  return join(locksDir, `${SERIES_LOCK_PREFIX}${hostId}-${series}`);
+}
+
+interface Open {
+  writer: SeriesWriter;
+  hostId: string;
+  hostname: string;
+  runId: string;
+  series: string;
+  registryPath: string;
+  releaseLock: () => void;
+  timer: TimerHandle | undefined;
+  segment: number;
+}
+
+const message = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
+
+export function createJournalNotifier(options: JournalNotifierOptions): JournalNotifier {
+  return new Notifier(options);
+}
+
+class Notifier implements JournalNotifier {
+  readonly #o: JournalNotifierOptions;
+  readonly #fs: JournalFs;
+  readonly #mono: () => number;
+  readonly #journalDir: string;
+  readonly #locksDir: string;
+  #open: Open | undefined;
+  #host: { hostId: string; hostname: string } | undefined;
+  #failedAt: number | undefined;
+  /** One issue per failure episode: set when raised, cleared when a notice is written again. */
+  #issued = false;
+  /** Registry records of abandoned series whose removal failed; retried at recovery. */
+  #pendingRemoval: string[] = [];
+  #closed = false;
+  #written = 0;
+  #dropped = 0;
+  #failures = 0;
+  #rotations = 0;
+
+  constructor(options: JournalNotifierOptions) {
+    this.#o = options;
+    this.#fs = options.fs ?? nodeJournalFs;
+    this.#mono = options.monotonicNow ?? (() => performance.now());
+    this.#journalDir = join(options.dataRoot, JOURNAL_DIR);
+    this.#locksDir = join(options.dataRoot, "locks");
+  }
+
+  announce(change: MailboxChange): void {
+    try {
+      this.#announce(change);
+    } catch (error) {
+      // A defect in the journal must never reach the store write that called it.
+      this.#failures++;
+      this.#raise(
+        `journal notice write failed (${message(error)}); sessions fall back to the reconcile scan within journal.reconcileMs; report this defect, or set journal.mode to scan`,
+      );
+    }
+  }
+
+  stats(): NotifierStats {
+    return {
+      written: this.#written,
+      dropped: this.#dropped,
+      failures: this.#failures,
+      rotations: this.#rotations,
+      state: this.#state(),
+    };
+  }
+
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    const open = this.#open;
+    this.#open = undefined;
+    if (open) this.#teardown(open);
+  }
+
+  #state(): NotifierState {
+    if (this.#closed || this.#o.settings().journal.mode === "scan") return "off";
+    if (this.#open) return "open";
+    return this.#failedAt === undefined ? "idle" : "failing";
+  }
+
+  #announce(change: MailboxChange): void {
+    if (this.#closed) return;
+    const { journal } = this.#o.settings();
+    if (journal.mode === "scan") return;
+    const mailbox = basename(change.mailbox);
+    if (!MAILBOX_DIR_PATTERN.test(mailbox)) return;
+    if (!this.#open) {
+      const now = this.#o.clock.now();
+      if (this.#failedAt !== undefined && now - this.#failedAt < journal.retryMs) {
+        this.#dropped++;
+        return;
+      }
+      if (!this.#openSeries()) {
+        this.#dropped++;
+        return;
+      }
+    }
+    const open = this.#open!;
+    const notice: Notice = {
+      kind: change.kind,
+      mailbox,
+      ...(change.recordKind === undefined ? {} : { recordKind: change.recordKind }),
+      ...(change.seq === undefined ? {} : { seq: change.seq }),
+      ...(change.scopeId === undefined ? {} : { scope: scopeDigest(change.scopeId) }),
+      at: this.#o.clock.now(),
+      ...(change.durableAt === undefined
+        ? {}
+        : {
+            gapUs: Math.max(
+              0,
+              Math.round((this.#mono() - change.durableAt) * MICROSECONDS_PER_MILLISECOND),
+            ),
+          }),
+    };
+    try {
+      open.writer.append(encodeNotice(notice));
+    } catch (error) {
+      this.#dropped++;
+      this.#fail(
+        `journal notice write failed (${message(error)}); sessions fall back to the reconcile scan within journal.reconcileMs; free space under the data root or set journal.mode to scan`,
+      );
+      return;
+    }
+    this.#written++;
+    this.#issued = false;
+    if (open.writer.segment !== open.segment) {
+      this.#rotations += open.writer.segment - open.segment;
+      open.segment = open.writer.segment;
+    }
+  }
+
+  /** Opens a new series; false (and `failing`) when any step cannot complete. */
+  #openSeries(): boolean {
+    this.#retryPendingRemovals();
+    const resolved = this.#host ? { ok: true as const, ...this.#host } : this.#o.host();
+    if (!resolved.ok) {
+      this.#fail(
+        `journal unavailable (${resolved.message}); no notices are written and sessions fall back to the reconcile scan within journal.reconcileMs; fix the host identifier or set journal.mode to scan`,
+      );
+      return false;
+    }
+    this.#host = { hostId: resolved.hostId, hostname: resolved.hostname };
+    const { hostId, hostname } = resolved;
+    const settings = this.#o.settings();
+    const runId = this.#o.runId();
+    const migration = migrate({
+      journalDir: this.#journalDir,
+      hostId,
+      runId,
+      lock: this.#o.migrationLock
+        ? this.#o.migrationLock(hostId)
+        : createMigrationLock({
+            locksDir: this.#locksDir,
+            hostId,
+            ticketWaitMs: settings.lock.assignmentWaitMs,
+          }),
+      fs: this.#fs,
+    });
+    if (migration.status !== "ready") {
+      this.#fail(
+        `journal unavailable (${migration.cause}); no notices are written and sessions fall back to the reconcile scan within journal.reconcileMs; ${migration.action}; this session retries after journal.retryMs, or set journal.mode to scan to stop the attempts`,
+      );
+      return false;
+    }
+    const series = this.#o.newSeriesId?.() ?? this.#newSeriesId();
+    let releaseLock: (() => void) | undefined;
+    let writer: SeriesWriter | undefined;
+    const registryPath = join(this.#journalDir, REGISTRY_DIR, hostId, `${series}.json`);
+    try {
+      const lockPath = journalSeriesLockPath(this.#locksDir, hostId, series);
+      const owner = { runId, hostId };
+      releaseLock = this.#o.claimSeriesLock
+        ? this.#o.claimSeriesLock(lockPath, owner)
+        : claimProcessLock(lockPath, {
+            name: "journal series lock",
+            occupiedMessage: `The journal series ${series} is held by another process`,
+            owner,
+          });
+      writer = SeriesWriter.open({
+        dir: join(this.#journalDir, migration.epoch, hostId, series),
+        epoch: migration.epoch,
+        host: hostId,
+        series,
+        limits: {
+          frameMaxBytes: settings.journal.frameMaxBytes,
+          segmentMaxBytes: settings.journal.segmentMaxBytes,
+          retainedSegments: settings.journal.retainedSegments,
+          appendAttempts: settings.journal.appendAttempts,
+        },
+        fs: this.#fs,
+        onIssue: (text) => {
+          this.#failures++;
+          this.#raise(text);
+        },
+      });
+      this.#fs.mkdir(join(this.#journalDir, REGISTRY_DIR, hostId));
+      const open: Open = {
+        writer,
+        hostId,
+        hostname,
+        runId,
+        series,
+        registryPath,
+        releaseLock,
+        timer: undefined,
+        segment: writer.segment,
+      };
+      this.#open = open;
+      this.#writeRegistry(open, true);
+      open.timer = this.#o.clock.setInterval(
+        () => this.#refresh(),
+        settings.journal.registryRefreshMs,
+      );
+      this.#failedAt = undefined;
+      return true;
+    } catch (error) {
+      this.#open = undefined;
+      try {
+        writer?.close();
+      } catch {}
+      try {
+        releaseLock?.();
+      } catch {}
+      this.#removeRegistry(registryPath);
+      this.#fail(
+        `journal unavailable (${message(error)}); no notices are written and sessions fall back to the reconcile scan within journal.reconcileMs; check the permissions and free space of the data root, or set journal.mode to scan; this session retries after journal.retryMs`,
+      );
+      return false;
+    }
+  }
+
+  #newSeriesId(): string {
+    const id = `${this.#o.clock.now().toString(SERIES_TIME_RADIX)}-${this.#o.pid}-${randomBytes(SERIES_RANDOM_BYTES).toString("hex")}`;
+    if (!isIdentifier(id))
+      throw new Error(`generated series name ${id} is not a usable directory name`);
+    return id;
+  }
+
+  #writeRegistry(open: Open, strict: boolean): void {
+    const record = {
+      series: open.series,
+      hostId: open.hostId,
+      hostname: open.hostname,
+      runId: open.runId,
+      pid: this.#o.pid,
+      ...(this.#o.sessionId === undefined ? {} : { sessionId: this.#o.sessionId }),
+      version: this.#o.version,
+      refreshedAt: this.#o.clock.now(),
+      stats: this.stats(),
+    };
+    try {
+      this.#fs.writeFileAtomic(open.registryPath, new TextEncoder().encode(JSON.stringify(record)));
+    } catch (error) {
+      if (strict) throw error;
+      this.#failures++;
+      this.#raise(
+        `journal presence record could not be refreshed (${message(error)}); other sessions may count this one as gone and fall back to the reconcile scan within journal.reconcileMs; check the permissions and free space of the data root, or set journal.mode to scan`,
+      );
+    }
+  }
+
+  #refresh(): void {
+    try {
+      const open = this.#open;
+      if (open && !this.#closed) this.#writeRegistry(open, false);
+    } catch {
+      // a timer callback must not throw
+    }
+  }
+
+  /** Enters `failing`: raises the episode's one issue, abandons the open series and starts the retry window. */
+  #fail(text: string): void {
+    this.#failures++;
+    this.#failedAt = this.#o.clock.now();
+    this.#raise(text);
+    const open = this.#open;
+    this.#open = undefined;
+    if (open) this.#teardown(open);
+  }
+
+  /** Raises one issue per episode; the next one needs a successful notice in between. */
+  #raise(text: string): void {
+    if (this.#issued) return;
+    this.#issued = true;
+    try {
+      this.#o.logger?.warn(text);
+    } catch {}
+  }
+
+  #teardown(open: Open): void {
+    open.timer?.cancel();
+    try {
+      open.writer.close();
+    } catch {}
+    try {
+      open.releaseLock();
+    } catch {}
+    this.#removeRegistry(open.registryPath);
+  }
+
+  /** Best effort: a record that cannot be removed now is retried at the next open. */
+  #removeRegistry(path: string): void {
+    try {
+      this.#fs.unlink(path);
+    } catch (error) {
+      if ((error as { code?: unknown } | null)?.code === "ENOENT") return;
+      this.#pendingRemoval.push(path);
+    }
+  }
+
+  #retryPendingRemovals(): void {
+    const pending = this.#pendingRemoval;
+    this.#pendingRemoval = [];
+    for (const path of pending) this.#removeRegistry(path);
+  }
+}
