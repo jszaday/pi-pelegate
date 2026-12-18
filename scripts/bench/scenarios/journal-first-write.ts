@@ -5,7 +5,7 @@
 // journal-write-world.ts.
 import { join } from "node:path";
 import type { Counters } from "../counters.ts";
-import { openJournalWriteWorld } from "../journal-write-world.ts";
+import { drainCounted, openJournalWriteWorld } from "../journal-write-world.ts";
 import { Meter } from "../status-world.ts";
 
 export default {
@@ -22,6 +22,7 @@ export default {
         await meter.step(async () => {
           world.store.writeState(world.mailbox, state);
         });
+        await drainCounted(world, ctx.counters, meter);
         if (world.expectAnnouncing && world.written() !== 1) {
           throw new Error(
             `journal-first-write: ${world.written()} notices after the first write; the notifier did not open`,

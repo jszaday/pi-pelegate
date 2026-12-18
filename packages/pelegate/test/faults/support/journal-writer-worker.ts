@@ -91,6 +91,7 @@ const notifier = createJournalNotifier({
   pid: process.pid,
   version: "crash-test",
   fs,
+  schedule: (fn) => fn(),
 });
 
 const notice = (seq: number): MailboxChange => ({

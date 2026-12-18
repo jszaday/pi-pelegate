@@ -7,7 +7,9 @@
 //                    which the gate must show as a clear slowdown, or the gate proves nothing
 import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
+import type { Counters } from "./counters.ts";
 import { importFrom } from "./load-tree.ts";
+import { Meter } from "./status-world.ts";
 
 const SUPPORT = "packages/pelegate/test/support";
 const NOTIFIER = "packages/pelegate/src/store/journal-notifier.ts";
@@ -24,6 +26,18 @@ export function benchMode(): JournalBenchMode {
   return value;
 }
 
+/**
+ * Drains the notifier outside the timed section and adds the work it did (writes, fsyncs, links) to
+ * `meter`'s counters without touching its wall time: the timed unit is the store write as its caller
+ * sees it, the counters still show what the journal costs, so the fsync control is flagged.
+ */
+export async function drainCounted(world: JournalWriteWorld, counters: Counters, meter: Meter) {
+  const drain = new Meter(counters);
+  await drain.step(async () => world.drain());
+  for (const [name, value] of Object.entries(drain.counters))
+    meter.counters[name] = (meter.counters[name] ?? 0) + value;
+}
+
 export interface JournalWriteWorld {
   mode: JournalBenchMode;
   /** True when the notifier is in play on this tree (false on a tree that predates it, or in "none"). */
@@ -32,6 +46,8 @@ export interface JournalWriteWorld {
   expectAnnouncing: boolean;
   /** Notices the notifier appended; 0 when it is not in play. */
   written(): number;
+  /** Appends the queued notices now (the notifier otherwise drains on a later turn); a no-op without a notifier. */
+  drain(): void;
   store: any;
   mailbox: string;
   fixtures: any;
@@ -92,6 +108,8 @@ export async function openJournalWriteWorld(
         pid: process.pid,
         version: "bench",
         fs,
+        // Held until drain(), so no journal work lands inside a timed store write.
+        schedule: () => undefined,
       });
     } catch (error) {
       throw new Error(
@@ -119,6 +137,7 @@ export async function openJournalWriteWorld(
     announcing: notifier !== undefined,
     expectAnnouncing,
     written: () => notifier?.stats().written ?? 0,
+    drain: () => notifier?.flush(),
     store,
     mailbox: store.locate("bench-scope", "worker"),
     fixtures,

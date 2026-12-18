@@ -60,6 +60,7 @@ function make(patch: Partial<JournalNotifierOptions> = {}, journal: Record<strin
     host: () => host,
     runId: () => randomUUID(),
     pid: process.pid,
+    schedule: (fn) => fn(),
     sessionId: "session-1",
     version: "9.9.9-test",
     ...patch,
@@ -264,6 +265,7 @@ test("the retry window runs on the monotonic source: a wall-clock step in either
     pid: process.pid,
     version: "test",
     monotonicNow: () => mono,
+    schedule: (fn) => fn(),
   });
   n.announce(change());
   assert.equal(n.stats().state, "failing");

@@ -34,6 +34,13 @@ export const journalSection = section({
     description:
       "Times a writer appends one notice frame before giving up on it. A short write leaves a torn prefix that readers skip, and each retry appends the whole frame again.",
   }),
+  queueMaxNotices: count({
+    default: 1024,
+    minimum: 16,
+    maximum: 65536,
+    description:
+      "Notices a session holds between a store write and the journal append, which runs just after the write returns, off its path. When the queue is full new notices are dropped (counted, one warning per episode); the reconcile scan still finds the change. The default is a burst of about a thousand writes within one event-loop turn; each queued notice is a few hundred bytes.",
+  }),
   reconcileMs: ms({
     default: 60000,
     minimum: 5000,

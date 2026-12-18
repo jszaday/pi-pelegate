@@ -758,6 +758,7 @@ test("a child whose owner snapshot says shadow announces its writes in its own s
           runId: () => crypto.randomUUID(),
           pid: process.pid,
           version: TEST_VERSION,
+          schedule: (fn) => fn(),
         }),
     },
   );
@@ -792,6 +793,7 @@ test("a child whose owner snapshot says scan writes no journal file (children fo
           runId: () => crypto.randomUUID(),
           pid: process.pid,
           version: TEST_VERSION,
+          schedule: (fn) => fn(),
         });
       },
     },

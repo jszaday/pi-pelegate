@@ -118,3 +118,15 @@ test("a tree that has no notifier file is the baseline: no notifier, none expect
   assert.equal(world.expectAnnouncing, false);
   world.close();
 });
+
+test("the world's store write only enqueues: no notice is written until drain, which then writes it", async (t) => {
+  const data = mkdtempSync(join(tmpdir(), "pelegate-bench-data-"));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  const world = await openJournalWriteWorld(repo, data);
+  assert.ok(!("skipped" in world), JSON.stringify(world));
+  t.after(() => world.close());
+  world.store.writeState(world.mailbox, world.fixtures.agentState());
+  assert.equal(world.written(), 0, "the timed store write carries no journal append");
+  world.drain();
+  assert.equal(world.written(), 1, "the drain, outside the timed section, writes it");
+});

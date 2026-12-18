@@ -6,7 +6,7 @@
 // state; the open itself is journal-first-write.
 import { join } from "node:path";
 import type { Counters } from "../counters.ts";
-import { openJournalWriteWorld } from "../journal-write-world.ts";
+import { drainCounted, openJournalWriteWorld } from "../journal-write-world.ts";
 import { Meter } from "../status-world.ts";
 
 export default {
@@ -20,6 +20,7 @@ export default {
     try {
       store.writeState(mailbox, fixtures.agentState());
       await store.append(mailbox, "request", fixtures.request(0));
+      world.drain(); // opens the series, unmeasured
       const before = world.written();
       const meter = new Meter(ctx.counters);
       for (let i = 1; i <= appends; i++) {
@@ -28,6 +29,7 @@ export default {
           await store.append(mailbox, "request", record);
         });
       }
+      await drainCounted(world, ctx.counters, meter);
       if (world.expectAnnouncing && world.written() - before !== appends) {
         throw new Error(
           `journal-write-append: ${world.written() - before} notices for ${appends} appends; the scenario no longer measures the notice path`,

@@ -57,6 +57,7 @@ function build(extra: Record<string, unknown> = {}) {
     settings: () => settings,
     clock,
     monotonicNow: () => clock.now(),
+    schedule: (fn) => fn(),
     logger: logger(),
     host: () => host,
     runId: () => randomUUID(),

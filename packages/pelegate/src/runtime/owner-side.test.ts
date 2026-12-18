@@ -87,6 +87,7 @@ for (const mode of ["shadow", "scan"] as const) {
       runId: () => randomUUID(),
       pid: process.pid,
       version: "test",
+      schedule: (fn) => fn(),
     });
     t.after(() => journal.close());
     // an active journal, so the shadow has something to read and writes its counters

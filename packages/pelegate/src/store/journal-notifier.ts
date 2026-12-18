@@ -46,6 +46,8 @@ export interface NotifierStats {
 }
 
 export interface JournalNotifier extends MailboxChangeSink {
+  /** Appends every queued notice now, on the caller's stack. For a clean shutdown, a bench and tests; never throws. */
+  flush(): void;
   /** Cleanly ends the series: closes it, releases its lock and removes its registry record. Idempotent; never throws. */
   close(): void;
   stats(): NotifierStats;
@@ -72,6 +74,12 @@ export interface JournalNotifierOptions {
   /** The pelegate build version, recorded on the registry record. */
   version: string;
   fs?: JournalFs;
+  /**
+   * Runs `fn` later, off the store write's call stack: it drains the announce queue. Default
+   * `setImmediate`, so the drain runs on the next turn after the write's I/O callbacks. Tests and the
+   * bench inject a deterministic one.
+   */
+  schedule?: (fn: () => void) => void;
   /** Monotonic milliseconds, for the rename-to-notice gap. Default `performance.now`. */
   monotonicNow?: () => number;
   /** Test seams: the migration lock and the series lock. */
@@ -83,6 +91,12 @@ export interface JournalNotifierOptions {
 /** The series lock of one series: `<locksDir>/journal-series-<host>-<series>`. */
 export function journalSeriesLockPath(locksDir: string, hostId: string, series: string): string {
   return join(locksDir, `${SERIES_LOCK_PREFIX}${hostId}-${series}`);
+}
+
+/** A change with the wall-clock time it was announced at. */
+interface Queued {
+  change: MailboxChange;
+  at: number;
 }
 
 interface Open {
@@ -151,6 +165,12 @@ class Notifier implements JournalNotifier {
   /** Records of failed series, kept as `failing` until recovery or close. */
   #failedRecords: string[] = [];
   #closed = false;
+  /** Announced and not yet appended, oldest first: one FIFO, so per-mailbox order is announce order. */
+  #queue: Queued[] = [];
+  #drainScheduled = false;
+  /** The queue-full warning is raised once; it resets when a drain empties the queue. */
+  #queueFullIssued = false;
+  readonly #schedule: (fn: () => void) => void;
   #written = 0;
   #dropped = 0;
   #failures = 0;
@@ -160,13 +180,34 @@ class Notifier implements JournalNotifier {
     this.#o = options;
     this.#fs = options.fs ?? nodeJournalFs;
     this.#mono = options.monotonicNow ?? (() => performance.now());
+    this.#schedule = options.schedule ?? ((fn) => void setImmediate(fn));
     this.#journalDir = join(options.dataRoot, JOURNAL_DIR);
     this.#locksDir = join(options.dataRoot, "locks");
   }
 
+  /**
+   * Only enqueues: no file-system call and no series open on the caller's stack, so the store write
+   * pays nothing journal-related. The drain runs on a later turn (`schedule`).
+   */
   announce(change: MailboxChange): void {
     try {
-      this.#announce(change);
+      if (this.#closed) return;
+      const { journal } = this.#o.settings();
+      if (journal.mode === "scan") return;
+      if (!MAILBOX_DIR_PATTERN.test(basename(change.mailbox))) return;
+      if (this.#queue.length >= journal.queueMaxNotices) {
+        this.#dropped++;
+        this.#raiseQueueFull(journal.queueMaxNotices);
+        return;
+      }
+      this.#queue.push({ change, at: this.#o.clock.now() });
+      if (!this.#drainScheduled) {
+        this.#drainScheduled = true;
+        this.#schedule(() => {
+          this.#drainScheduled = false;
+          this.flush();
+        });
+      }
     } catch (error) {
       // A defect in the journal must never reach the store write that called it.
       this.#failures++;
@@ -174,6 +215,39 @@ class Notifier implements JournalNotifier {
         `journal notice write failed (${message(error)}); sessions fall back to the reconcile scan within journal.reconcileMs; report this defect, or set journal.mode to scan`,
       );
     }
+  }
+
+  flush(): void {
+    const batch = this.#queue;
+    this.#queue = [];
+    this.#queueFullIssued = false;
+    for (const entry of batch) {
+      try {
+        this.#announce(entry);
+      } catch (error) {
+        this.#failures++;
+        this.#raise(
+          `journal notice write failed (${message(error)}); sessions fall back to the reconcile scan within journal.reconcileMs; report this defect, or set journal.mode to scan`,
+        );
+      }
+    }
+  }
+
+  #raiseQueueFull(max: number): void {
+    if (this.#queueFullIssued) return;
+    this.#queueFullIssued = true;
+    try {
+      this.#o.logger?.warn(
+        `journal queue is full (${max} notices): new notices are dropped until it drains and sessions fall back to the reconcile scan within journal.reconcileMs; raise journal.queueMaxNotices if bursts of writes are expected, or set journal.mode to scan`,
+      );
+    } catch {}
+  }
+
+  /** Whether an announce now would be dropped without touching the disk: inside the retry window. */
+  #inRetryWindow(): boolean {
+    if (this.#open || this.#failedAt === undefined) return false;
+    const elapsed = this.#mono() - this.#failedAt;
+    return elapsed >= 0 && elapsed < this.#o.settings().journal.retryMs;
   }
 
   stats(): NotifierStats {
@@ -188,11 +262,29 @@ class Notifier implements JournalNotifier {
 
   close(): void {
     if (this.#closed) return;
+    this.#closeQueue();
     this.#closed = true;
     const open = this.#open;
     this.#open = undefined;
     if (open) this.#teardown(open);
     this.#removeFailedRecords();
+  }
+
+  /** Flushes the queue when the journal is healthy; otherwise drops it, counted and logged once. */
+  #closeQueue(): void {
+    const pending = this.#queue.length;
+    if (pending === 0) return;
+    if (!this.#inRetryWindow() && this.#o.settings().journal.mode !== "scan") {
+      this.flush();
+      return;
+    }
+    this.#queue = [];
+    this.#dropped += pending;
+    try {
+      this.#o.logger?.warn(
+        `journal closed with ${pending} pending notices that could not be written (the journal is failing or off): they are dropped and sessions fall back to the reconcile scan within journal.reconcileMs`,
+      );
+    } catch {}
   }
 
   #state(): NotifierState {
@@ -201,7 +293,7 @@ class Notifier implements JournalNotifier {
     return this.#failedAt === undefined ? "idle" : "failing";
   }
 
-  #announce(change: MailboxChange): void {
+  #announce({ change, at }: Queued): void {
     if (this.#closed) return;
     const { journal } = this.#o.settings();
     if (journal.mode === "scan") return;
@@ -227,7 +319,7 @@ class Notifier implements JournalNotifier {
       ...(change.recordKind === undefined ? {} : { recordKind: change.recordKind }),
       ...(change.seq === undefined ? {} : { seq: change.seq }),
       ...(change.scopeId === undefined ? {} : { scope: scopeDigest(change.scopeId) }),
-      at: this.#o.clock.now(),
+      at,
       ...(change.durableAt === undefined
         ? {}
         : {
