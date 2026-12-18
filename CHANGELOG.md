@@ -23,6 +23,7 @@ All notable changes to this project are documented in this file. The format foll
 ### Fixed
 
 - The mailbox fallback poll backs off again after a transient watch error: a directory whose watch failed is watched again at the next poll tick, and the poll returns to its base interval only while a watch is failing, not for the rest of the session. (#183)
+- In shadow mode, sessions that opened their journal series at the same moment could fail on each other's journal migration lock, which every series open claims, without waiting, just to read a marker that is already `ready`: the loser stopped writing notices for `journal.retryMs` (60 s by default) and, across two hosts, logged an issue asking to remove the lock or forget the other host. The shadow then counted those writes as an older build's. A claim that fails now reads the marker without the lock and opens the series when it is ready; a marker that is not ready still needs the lock. Found by the new multi-process agreement tests of the shadow counters (several writers at once, a clean close, rotation during a burst and two host identifiers on one data root). (#274)
 
 ## [0.4.0] - 2026-12-16
 

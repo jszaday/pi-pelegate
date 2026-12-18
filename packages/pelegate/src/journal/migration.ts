@@ -345,8 +345,27 @@ function underLock<T extends MigrationReady | BumpDone | MigrationFailure>(
  * (still this run) and, from step 4, the marker too; otherwise it stops with `lost-ownership`.
  * Holding the lock proves a previous claimant on this host gone, so a `migrating` marker naming
  * this host is recovered by deleting only that marker's epoch directory and restarting at step 3.
+ *
+ * When the lock cannot be claimed, a marker already ready at this major is read without it and
+ * returned as is: every series open calls this and the claim never waits, so writers opening at once
+ * on a ready journal would otherwise fail on each other's claim (`busy`, or `held-other-host` across
+ * hosts) and drop their notices for journal.retryMs (#274). The marker is replaced only by rename,
+ * so the read sees a whole marker. An uncontended claim still comes first, so a stale lock left by a
+ * crash after the commit is retired as before.
  */
 export function migrate(o: MigrateOptions): MigrationResult {
+  const result = migrateUnderLock(o);
+  if (!CLAIM_FAILURES.has(result.status)) return result;
+  const read = readMarker(o.fs, o.journalDir);
+  return read.kind === "marker" && read.marker.state === "ready"
+    ? { status: "ready", epoch: read.marker.epoch, migrated: false }
+    : result;
+}
+
+/** The outcomes of a claim that did not succeed; nothing was read or written under the lock. */
+const CLAIM_FAILURES: ReadonlySet<string> = new Set(["busy", "held-other-host", "unverifiable"]);
+
+function migrateUnderLock(o: MigrateOptions): MigrationResult {
   const newEpoch = o.newEpoch ?? defaultEpoch;
   return underLock<MigrationResult>(o, () => {
     o.beforeStep?.(STEP_READ);

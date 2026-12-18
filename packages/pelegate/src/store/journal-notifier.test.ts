@@ -19,6 +19,7 @@ import {
   type HostResolution,
   type JournalNotifierOptions,
 } from "./journal-notifier.ts";
+import { journalMigrationLockPath } from "./journal-lock.ts";
 import { claimProcessLock, ProcessLockOccupiedError } from "./lock.ts";
 
 const MAILBOX = "0123456789abcdef0123456789abcdef";
@@ -249,6 +250,26 @@ test("two notifiers (two processes) get separate series, locks and registry reco
   );
   a.close();
   b.close();
+});
+
+test("a series opens on a ready journal while another process holds the migration lock, of this host or another (#274)", () => {
+  // The journal is ready; then a second process is inside its own (lock-held) ready check.
+  const first = make();
+  first.announce(change());
+  first.close();
+  for (const holder of [HOST, "host-b"]) {
+    const release = claimProcessLock(journalMigrationLockPath(join(dir, "locks")), {
+      name: "another process's migration check",
+      owner: { runId: randomUUID(), hostId: holder },
+    });
+    const n = make();
+    n.announce(change());
+    release();
+    assert.equal(n.stats().state, "open", `lock held by ${holder}: ${warnings.join("; ")}`);
+    assert.deepEqual([n.stats().written, n.stats().dropped], [1, 0]);
+    n.close();
+  }
+  assert.deepEqual(warnings, []);
 });
 
 test("the retry window runs on the monotonic source: a wall-clock step in either direction neither ends nor extends it", () => {
