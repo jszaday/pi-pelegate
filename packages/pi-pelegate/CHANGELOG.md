@@ -23,6 +23,7 @@ All notable changes to this project are documented in this file. The format foll
 ### Fixed
 
 - The mailbox fallback poll backs off again after a transient watch error: a directory whose watch failed is watched again at the next poll tick, and the poll returns to its base interval only while a watch is failing, not for the rest of the session. (#183)
+- `npm run version:sync` keeps the Claude Code plugin manifest (`plugin.json`) in the formatter's style: it replaces only the version value in the file's text instead of re-serializing it, so the tree still passes `npm run format:check` after a sync and the manifest no longer has to be restored by hand. A manifest whose version cannot be set in place is refused with the action instead of being written wrong. (#165)
 
 ## [0.4.0] - 2026-12-16
 
