@@ -24,6 +24,7 @@ test("journal defaults and bounds are those of design section 12.8", () => {
     quietWindowMs: [7200000, 60000, 172800000],
     registryRefreshMs: [30000, 1000, 600000],
     registryStaleMs: [90000, 2000, 1800000],
+    statsRetentionMs: [604800000, 3600000, 2592000000],
     retryMs: [60000, 1000, 3600000],
     appendAttempts: [2, 1, 5],
     queueMaxNotices: [1024, 16, 65536],
@@ -35,6 +36,14 @@ test("journal defaults and bounds are those of design section 12.8", () => {
     assert.deepEqual([f.default, f.schema.minimum, f.schema.maximum], [def, min, max], f.key);
     assert.equal(f.projectOverridable, false, `${f.key} is machine-level`);
   }
+});
+
+test("a live owner's stats file can never reach journal.statsRetentionMs: its minimum is twice the largest stale age (#270)", () => {
+  const stats = FIELD_BY_KEY.get("journal.statsRetentionMs")!.schema;
+  const stale = FIELD_BY_KEY.get("journal.registryStaleMs")!.schema;
+  const refresh = FIELD_BY_KEY.get("journal.registryRefreshMs")!.schema;
+  assert.ok(stats.minimum! >= 2 * stale.maximum!);
+  assert.ok(stale.maximum! > refresh.maximum!);
 });
 
 test("journal.mode is scan or shadow, defaults to scan (#254: the timing rule did not pass) and rejects every other value", () => {

@@ -11,7 +11,8 @@ export type JournalMode = (typeof JOURNAL_MODES)[number];
 
 // Defaults, bounds and the cross-field rules are decided in docs/design-mailbox-journal.md
 // sections 10 and 12.8; the rules are CONSTRAINTS in ../schema.ts. `retryMs` and
-// `appendAttempts` are the additions of slice 6 (#254), recorded in docs/design.md.
+// `appendAttempts` are the additions of slice 6 (#254), recorded in docs/design.md;
+// `statsRetentionMs` is the addition of #270.
 export const journalSection = section({
   mode: Type.Unsafe<JournalMode>({
     type: "string",
@@ -103,6 +104,13 @@ export const journalSection = section({
     maximum: 600000,
     description:
       "How often a live journal writer refreshes its presence record. The default equals health.staleScanMs so a refresh can ride the same timer.",
+  }),
+  statsRetentionMs: ms({
+    default: 604800000,
+    minimum: 3600000,
+    maximum: 2592000000,
+    description:
+      "How long shadow mode keeps another owner's counters file under journal/stats on this host after its last rewrite; each owner in shadow mode removes this host's older ones once, after its first write. Files of other hosts are never removed. The minimum is twice the largest journal.registryStaleMs, so a live owner's file, rewritten every journal.registryRefreshMs, is never old enough.",
   }),
   registryStaleMs: ms({
     default: 90000,

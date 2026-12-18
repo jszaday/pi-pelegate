@@ -22,6 +22,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 
+- Shadow mode no longer lets `journal/stats` grow without bound (#270): each owner in shadow mode, after its first counters write, removes this host's stats files that were last rewritten more than the new setting `journal.statsRetentionMs` ago (default 604800000, seven days; minimum one hour, twice the largest `journal.registryStaleMs`, so a live owner's file is never old enough). It removes only files of its own host, never its own, never a symlink, only files whose name and content are a stats file of this host, and re-checks each file's identity right before removing it. Other hosts' files are left alone.
 - The mailbox fallback poll backs off again after a transient watch error: a directory whose watch failed is watched again at the next poll tick, and the poll returns to its base interval only while a watch is failing, not for the rest of the session. (#183)
 
 ## [0.4.0] - 2026-12-16
