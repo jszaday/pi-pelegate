@@ -132,11 +132,14 @@ export function checkTestSocketGuard(
 ): HcError | undefined {
   if (env.PELEGATE_TEST !== "1") return undefined;
   const target = realish(socketPath);
-  const roots = new Set([resolve(tempRoot), realish(tempRoot), realOrUndefined(tempRoot)]);
+  const real = realOrUndefined(tempRoot);
+  const roots = new Set([resolve(tempRoot), realish(tempRoot), real]);
   for (const root of roots) if (root !== undefined && isUnder(root, target)) return undefined;
+  const named =
+    real !== undefined && real !== resolve(tempRoot) ? `${tempRoot} (${real})` : tempRoot;
   return hcError(
     "guard",
-    `refusing to connect to ${socketPath}: PELEGATE_TEST=1 allows only sockets under ${tempRoot} so tests never reach the real herdr-core session; point hc.socketPath or HC_SOCKET at a socket in the temp directory`,
+    `refusing to connect to ${socketPath}: PELEGATE_TEST=1 allows only sockets under ${named} so tests never reach the real herdr-core session; point hc.socketPath or HC_SOCKET at a socket in the temp directory`,
   );
 }
 
