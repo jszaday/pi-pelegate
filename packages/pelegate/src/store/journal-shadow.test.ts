@@ -29,7 +29,7 @@ import { settingsWith } from "../../test/support/store-fixtures.ts";
 import type { JournalBatch } from "../ports/journal-follower.ts";
 import type { JournalShadow } from "../ports/journal-shadow.ts";
 import { createJournalFollower } from "./journal-follower.ts";
-import { GAP_BUCKET_BOUNDS_US, createJournalShadow } from "./journal-shadow.ts";
+import { GAP_BUCKET_BOUNDS_US, createJournalShadow, explains } from "./journal-shadow.ts";
 
 const GRACE = 5000;
 const REFRESH = 30000;
@@ -667,4 +667,94 @@ test("on the process's follower the shadow compares batches another caller polle
     1,
     "a closed shadow counts nothing",
   );
+});
+
+test("the owner's own processed notice does not explain a record an older-build child added (#289)", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const owner = openSeries(dir, "owner");
+  const { shadow, clock } = build(dir);
+  t.after(() => shadow.close());
+  shadow.poll();
+  const box = mailboxName(1);
+  // The child (no journal) appended a message; the owner delivered it and marked it processed.
+  shadow.observe([{ mailbox: box, changes: ["record:to-owner"] }]);
+  owner.append(notice(box, { kind: "processed", recordKind: undefined, seq: undefined }));
+  shadow.observe([{ mailbox: box, changes: ["processed"] }]);
+  shadow.poll();
+  clock.advance(GRACE * 3);
+  shadow.poll();
+  const stats = shadow.stats();
+  assert.equal(stats.matched, 1, "the processed mark is the owner's own, announced");
+  assert.equal(stats.unannounced, 1, "the child's record had no notice of its kind");
+  assert.equal(stats.unattributed + stats.noticeOnly + stats.pending, 0);
+});
+
+test("an announcing child and the owner's own processed marks and steer count nothing unannounced (#289)", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const owner = openSeries(dir, "owner");
+  const child = openSeries(dir, "child");
+  const { shadow, clock } = build(dir);
+  t.after(() => shadow.close());
+  shadow.poll();
+  const box = mailboxName(1);
+  child.append(notice(box, { kind: "record", recordKind: "to-owner" }));
+  shadow.observe([{ mailbox: box, changes: ["record:to-owner"] }]);
+  shadow.poll();
+  // The walk saw the processed mark before its notice was read, and the steer after it.
+  shadow.observe([{ mailbox: box, changes: ["processed"] }]);
+  owner.append(notice(box, { kind: "processed", recordKind: undefined, seq: undefined }));
+  owner.append(notice(box, { kind: "record", recordKind: "to-child" }));
+  shadow.poll();
+  shadow.observe([{ mailbox: box, changes: ["record:to-child"] }]);
+  child.append(notice(box, { kind: "processed", recordKind: undefined, seq: undefined }));
+  child.append(notice(box, { kind: "state", recordKind: undefined, seq: undefined }));
+  shadow.observe([{ mailbox: box, changes: ["processed", "state"] }]);
+  shadow.poll();
+  clock.advance(GRACE * 3);
+  shadow.poll();
+  const stats = shadow.stats();
+  assert.equal(stats.matched, 5);
+  assert.equal(stats.unannounced + stats.unattributed + stats.noticeOnly + stats.pending, 0);
+});
+
+test("a notice explains only the changes its kind could have made", () => {
+  const yes: [string, string][] = [
+    ["state", "state"],
+    ["processed", "processed"],
+    ["record:to-owner", "record:to-owner"],
+    ["record", "record:to-owner"],
+    ["deleted:to-child", "deleted:to-child"],
+    ["reset", "processed"],
+    ["removed", "record:to-owner"],
+    ["unknown", "state"],
+    ["later-kind", "deleted:to-child"],
+    ["created", "other"],
+    ["processed", "other"],
+    ["state", "a-later-change"],
+  ];
+  const no: [string, string][] = [
+    ["processed", "record:to-owner"],
+    ["state", "processed"],
+    ["record:to-child", "record:to-owner"],
+    ["record:to-owner", "deleted:to-owner"],
+    ["created", "state"],
+    ["deleted:to-owner", "record:to-owner"],
+  ];
+  for (const [n, c] of yes) assert.equal(explains(n, c), true, `${n} explains ${c}`);
+  for (const [n, c] of no) assert.equal(explains(n, c), false, `${n} does not explain ${c}`);
+});
+
+test("a walk change with nothing in it is ignored", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const { shadow, clock } = build(dir);
+  t.after(() => shadow.close());
+  shadow.poll();
+  shadow.observe([{ mailbox: mailboxName(1), changes: [] }]);
+  clock.advance(GRACE * 3);
+  shadow.poll();
+  const stats = shadow.stats();
+  assert.equal(stats.unannounced + stats.matched + stats.pending, 0);
 });

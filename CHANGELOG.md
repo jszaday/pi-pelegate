@@ -23,6 +23,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 
+- The journal shadow (opt-in `journal.mode` `shadow`) no longer hides an older-build child that messages its owner (#289). A walk change used to match any notice of the same mailbox, so the owner's own `processed` notice explained the child's unannounced record. The shadow now matches on what changed. The mailbox watch tells its callback which classes of change it saw (state, processed marks, a record added to or gone from a kind directory, or other), worked out from the two reads it already made with no extra file-system call. A notice explains a change only if its kind could have produced it. A sequence counter change on its own is no longer a change (#293). `MailboxStore.watch` callbacks receive a lazy `changes()` argument, `JournalShadow.observe` also accepts `{ mailbox, changes }`, and the follower's batch carries each notice's kind. Each class of change counts as one unit in the shadow's counters. Scan mode does exactly the work it did before.
 - The mailbox fallback poll backs off again after a transient watch error: a directory whose watch failed is watched again at the next poll tick, and the poll returns to its base interval only while a watch is failing, not for the rest of the session. (#183)
 
 ## [0.4.0] - 2026-12-16

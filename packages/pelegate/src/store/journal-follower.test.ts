@@ -54,7 +54,7 @@ test("a poll coalesces notices by mailbox and keeps their count and gaps", (t) =
   t.after(() => follower.close());
   follower.poll(); // the baseline
   a.append(notice(mailboxName(1), { gapUs: 10 }));
-  a.append(notice(mailboxName(2)));
+  a.append(notice(mailboxName(2), { kind: "processed", recordKind: undefined }));
   b.append(notice(mailboxName(1), { gapUs: 20 }));
   a.append({ kind: "future-kind", mailbox: mailboxName(1) }); // unknown kind: still a change, no gap
   follower.poll();
@@ -66,6 +66,13 @@ test("a poll coalesces notices by mailbox and keeps their count and gaps", (t) =
   assert.equal(byMailbox.get(mailboxName(1))?.notices, 3);
   assert.deepEqual([...byMailbox.get(mailboxName(1))!.gapsUs].sort(), [10, 20]);
   assert.equal(byMailbox.get(mailboxName(2))?.notices, 1);
+  // Each notice's kind, with its record kind, in read order, so a subscriber can tell what changed (#289).
+  assert.deepEqual([...byMailbox.get(mailboxName(1))!.kinds].sort(), [
+    "record:result",
+    "record:result",
+    "unknown",
+  ]);
+  assert.deepEqual(byMailbox.get(mailboxName(2))?.kinds, ["processed"]);
   assert.deepEqual(batch.reconcile, []);
   follower.poll();
   assert.deepEqual(last(batches).changed, [], "nothing new: an empty batch");

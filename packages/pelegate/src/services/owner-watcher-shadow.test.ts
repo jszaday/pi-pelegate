@@ -2,7 +2,7 @@
 // own walk found changed, and nothing the shadow does changes what the walk delivers.
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { JournalShadow, ShadowStats } from "../ports/journal-shadow.ts";
+import type { JournalShadow, ObservedChange, ShadowStats } from "../ports/journal-shadow.ts";
 import { serviceWorld, type ServiceWorld } from "../../test/support/service-harness.ts";
 import {
   addAgent,
@@ -12,6 +12,7 @@ import {
 } from "../../test/support/messaging-world.ts";
 import { settle } from "../../test/support/status-world.ts";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
+import { KINDS } from "../kinds/registry.ts";
 import { OwnerWatcher } from "./owner-watcher.ts";
 
 const ZERO: ShadowStats = {
@@ -29,11 +30,17 @@ const ZERO: ShadowStats = {
 };
 
 class RecordingShadow implements JournalShadow {
+  /** The mailbox names of each observe call. */
   readonly observed: string[][] = [];
+  /** Every change reported, as `<mailbox>:<change>`. */
+  readonly changes: string[] = [];
   polls = 0;
   closes = 0;
-  observe(changed: readonly string[]): void {
-    this.observed.push([...changed]);
+  observe(changed: readonly (string | ObservedChange)[]): void {
+    this.observed.push(changed.map((c) => (typeof c === "string" ? c : c.mailbox)));
+    for (const c of changed)
+      if (typeof c === "string") this.changes.push(`${c}:bare`);
+      else for (const change of c.changes) this.changes.push(`${c.mailbox}:${change}`);
   }
   poll(): void {
     this.polls += 1;
@@ -142,6 +149,31 @@ test("the shadow hears only the mailboxes the walk found changed, by directory n
   );
   await watcher.stop();
   assert.equal(shadow.closes, 1, "stop closes the shadow the watcher was given");
+});
+
+test("the shadow hears what changed: the child's record, then the owner's processed mark", async (t) => {
+  const w = world(t);
+  const shadow = new RecordingShadow();
+  const agent = await addAgent(w, "worker");
+  const watcher = new OwnerWatcher({ ...w.deps, store: w.store, notifier: w.notifier, shadow });
+  await watcher.start();
+  await settle();
+  const stored = await writeResult(w, agent, { text: "news" });
+  pollWatchers(w);
+  await settle();
+  pollWatchers(w);
+  await settle();
+  await watcher.stop();
+  assert.ok(w.store.isProcessed(agent.mailbox, "owner", stored.record.id));
+  const name = agent.mailbox.split(/[\\/]/).pop()!;
+  const seen = new Set(shadow.changes);
+  const directory = KINDS.find((k) => k.name === "result")!.storage.directory;
+  assert.ok(
+    seen.has(`${name}:record:${directory}`),
+    `a record in ${directory}: ${[...seen].join(" ")}`,
+  );
+  assert.ok(seen.has(`${name}:processed`), `the owner's processed mark: ${[...seen].join(" ")}`);
+  assert.ok(![...seen].some((c) => c.endsWith(":bare")), "the watch always says what changed");
 });
 
 test("without a shadow the watcher behaves as before", async (t) => {

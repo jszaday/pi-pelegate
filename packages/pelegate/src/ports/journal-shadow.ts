@@ -1,7 +1,19 @@
 // The owner watcher's view of the journal shadow reader (docs/design-mailbox-journal.md section 13,
-// slice 6): the watcher tells it which mailboxes its own walk found changed, the shadow compares
-// that with the notices it reads from the journal and counts agreement. Nothing acts on a notice, so
-// discovery is exactly what it was without a shadow. Types only.
+// slice 6): the watcher tells it what its own walk found changed in which mailbox, the shadow
+// compares that with the notices it reads from the journal and counts agreement. A walk change is
+// one class of change (ContentChange) in one mailbox, and only a notice whose kind could have made
+// it explains it (#289). Nothing acts on a notice, so discovery is exactly what it was without a
+// shadow. Types only.
+
+import type { ContentChange } from "./store.ts";
+
+/** What the owner's walk found changed in one mailbox. */
+export interface ObservedChange {
+  /** The 32-hex mailbox directory name. */
+  readonly mailbox: string;
+  /** The classes of change seen; empty means nothing changed, and is ignored. */
+  readonly changes: readonly ContentChange[];
+}
 
 /** Rename-to-notice gap histogram: `counts[i]` holds gaps up to `boundsUs[i]`, the last count those above every bound. */
 export interface GapHistogram {
@@ -12,13 +24,13 @@ export interface GapHistogram {
 }
 
 export interface ShadowStats {
-  /** Walk changes that had a notice for the same mailbox within the grace window. */
+  /** Walk changes that had a notice of the same mailbox within the grace window, of a kind that explains the change. */
   matched: number;
   /** Walk changes with no notice within the grace window that no dropped notice or gap explains: a writer that does not announce (an older build). */
   unannounced: number;
   /** Walk changes with no notice within the grace window while a live writer reported drops or the reader saw a gap, so the miss is not blamed on an older build. */
   unattributed: number;
-  /** Notices for mailboxes the walk reported no change for within the grace window (idempotent, harmless). */
+  /** Notices no walk change claimed within the grace window and that trail no change of their mailbox, counted once per mailbox and notice kind (idempotent, harmless). */
   noticeOnly: number;
   /** Gaps the reader reported (corrupt bytes, a torn tail given up on, a missing segment, an epoch change). */
   gaps: number;
@@ -36,8 +48,11 @@ export interface ShadowStats {
 }
 
 export interface JournalShadow {
-  /** The mailboxes (32-hex directory names) the owner's walk just found changed. Never throws. */
-  observe(changedMailboxes: readonly string[]): void;
+  /**
+   * What the owner's walk just found changed. A bare mailbox name (32-hex directory name) stands
+   * for a change the walk cannot classify, which any notice of that mailbox explains. Never throws.
+   */
+  observe(changed: readonly (string | ObservedChange)[]): void;
   /** Reads new notices and settles the comparisons whose grace window ended. Never throws. */
   poll(): void;
   stats(): ShadowStats;
