@@ -139,8 +139,13 @@ export type OwnerWatcherDeps =
 
 /** What the journal path takes from the composition root. */
 export interface OwnerWatcherJournal {
-  /** The process's journal follower; the watcher polls it and drains what each batch names. */
-  follower: Pick<JournalFollower, "subscribe" | "poll">;
+  /**
+   * The process's journal follower; the watcher polls it and drains what each batch names. It holds
+   * `wakeOnChange` while it runs, so a write on this host is read before its next poll (#310); a
+   * stand-in without it is polled on the timer alone.
+   */
+  follower: Pick<JournalFollower, "subscribe" | "poll"> &
+    Partial<Pick<JournalFollower, "wakeOnChange">>;
   /** The reconcile scan scheduler; each scan's entries are walked like the scan path's own listing. */
   reconcile: Pick<ReconcileScheduler, "subscribe">;
 }
@@ -273,6 +278,9 @@ export class OwnerWatcher implements Lifecycle {
           run.guard.callback((scan: ReconcileScan) => this.#reconciled(run, scan)),
         ),
       );
+      // Early polls on a same-host change; held before the first poll, so it sets up the watches.
+      const release = journal.follower.wakeOnChange?.();
+      if (release) run.guard.own(release);
     } else {
       // The shadow's baseline comes before the first walk, so notices of what the walk then changes are news.
       this.#shadowPolledAt = undefined;
@@ -474,7 +482,11 @@ export class OwnerWatcher implements Lifecycle {
     if (!run.poll) this.#armPoll(run);
   }
 
-  // TODO(#310): a same-host fs.watch on the journal directory that polls early (design section 5.4); until then a notice waits up to mailbox.watchFallbackPollMs, where the scan path's watch is immediate.
+  /**
+   * The timer poll, `mailbox.watchFallbackPollMs` after the last batch. A same-host write is read
+   * sooner, by the follower's early poll (`wakeOnChange`, #310), whose batch re-arms this timer;
+   * the timer stays the only detector of another host's writes and of a failed watch.
+   */
   #armPoll(run: Run): void {
     run.poll?.cancel();
     run.poll = run.guard.setTimeout(

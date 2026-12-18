@@ -99,6 +99,28 @@ test("an announced result is delivered at the next follower poll", async (t) => 
   );
 });
 
+// #310: on one host the follower's watch on the journal reads the notice before the poll's timer.
+// Mutation tried: the watcher takes no `wakeOnChange` hold. Fails: nothing is delivered before the
+// poll interval.
+test("an announced result is delivered before the poll interval, through the same-host watch", async (t) => {
+  const s = await session(t);
+  const start = s.w.clock.now();
+  await writeResult(s.w, s.agent, { text: "announced" });
+  const step = s.w.settings.journal.wakeMinIntervalMs;
+  // Real time for the watch event to arrive; owner time moves one early-poll spacing at a time.
+  for (let i = 0; i < 100 && s.w.notifier.delivered.length === 0; i++) {
+    await new Promise((r) => setTimeout(r, 20));
+    if (s.w.clock.now() - start + step >= s.poll) break;
+    s.w.clock.advance(i % 5 === 4 ? step : 0);
+    await settle();
+  }
+  assert.deepEqual(
+    s.w.notifier.delivered.map((n) => n.kind),
+    ["result"],
+  );
+  assert.ok(s.w.clock.now() - start < s.poll, "before mailbox.watchFallbackPollMs");
+});
+
 // The fault test of the done check. Mutation tried: the watcher ignores reconcile scans (#reconciled
 // returns at once). Fails: the record is still undelivered at journal.reconcileMs.
 test("a result whose notice was dropped is delivered within journal.reconcileMs", async (t) => {

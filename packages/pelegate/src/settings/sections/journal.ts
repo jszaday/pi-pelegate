@@ -12,7 +12,7 @@ export type JournalMode = (typeof JOURNAL_MODES)[number];
 // Defaults, bounds and the cross-field rules are decided in docs/design-mailbox-journal.md
 // sections 10 and 12.8; the rules are CONSTRAINTS in ../schema.ts. `retryMs` and
 // `appendAttempts` are the additions of slice 6 (#254), recorded in docs/design.md;
-// `statsRetentionMs` is the addition of #270.
+// `statsRetentionMs` is the addition of #270, `wakeMinIntervalMs` that of #310.
 export const journalSection = section({
   mode: Type.Unsafe<JournalMode>({
     type: "string",
@@ -111,6 +111,13 @@ export const journalSection = section({
     maximum: 1800000,
     description:
       "Age at which a presence record counts as absent: a writer that missed this long is treated as gone, and a series with such a record may be removed. Raised to twice journal.registryRefreshMs if lower, so one missed refresh never looks like absence. Also raised to twice journal.noticeGraceMs plus the backstop poll's interval (the larger of mailbox.watchFallbackPollMs and mailbox.watchFallbackPollMaxMs) if lower, so a writer's report of dropped notices is still fresh when shadow mode settles the miss it explains.",
+  }),
+  wakeMinIntervalMs: ms({
+    default: 50,
+    minimum: 0,
+    maximum: 1000,
+    description:
+      "Least time from one journal follower poll to the next that a file-system watch event starts early. An owner reading the journal watches its directories on this host and polls as soon as one changes, rather than at its next mailbox.watchFallbackPollMs poll, which stays the only detector for writes from another host of a network mount; a burst of changes within this window costs one poll. 0 polls on every burst at once.",
   }),
   statsRetentionMs: ms({
     default: 604800000,

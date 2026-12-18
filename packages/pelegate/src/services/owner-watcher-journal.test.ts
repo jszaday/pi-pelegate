@@ -28,7 +28,15 @@ class StubFollower {
   #subscribers: JournalSubscriber[] = [];
   readonly #queue: JournalBatch[] = [];
   polls = 0;
+  /** Open `wakeOnChange` holds, and the polls run before the first one. */
+  holds = 0;
+  pollsBeforeHold: number | undefined;
   onPoll?: () => void;
+  wakeOnChange(): () => void {
+    this.pollsBeforeHold ??= this.polls;
+    this.holds += 1;
+    return () => void (this.holds -= 1);
+  }
   subscribe(subscriber: JournalSubscriber): () => void {
     this.#subscribers.push(subscriber);
     return () => {
@@ -440,6 +448,20 @@ test("a notifier that keeps rejecting warns once per attempt up to the bound, no
   await settle();
   assert.equal(rejected(), 3, "the reconcile scans retried quietly");
   assert.equal(j.w.notifier.delivered.length, 0);
+});
+
+// Mutation tried: start() takes no `wakeOnChange` hold (the call removed): no hold while running;
+// the release not owned by the run guard: the hold outlives stop().
+test("the watcher holds the follower's early polls while it runs, from before its first poll", async (t) => {
+  const j = await journalWorld(t);
+  assert.equal(j.follower.holds, 1, "held while running");
+  assert.equal(
+    j.follower.pollsBeforeHold,
+    0,
+    "held before the first poll, which sets up the watches",
+  );
+  await j.watcher.stop();
+  assert.equal(j.follower.holds, 0, "released at stop");
 });
 
 const noShadow: JournalShadow = {
