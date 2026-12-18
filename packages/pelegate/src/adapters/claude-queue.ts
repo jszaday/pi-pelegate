@@ -9,10 +9,14 @@
 //   adapter, which reports it to the runtime as a settle.
 //
 // Decisions:
-// - Files are `<seq>-<uuid>.json`, written with the store's atomic write (temp file, fsync, rename,
-//   directory fsync) at mode 0600 in 0700 directories. The sequence is one past the highest name in
-//   the directory (and past this writer's last), so a consumer reads in write order; the uuid keeps
-//   two concurrent writers (two Stop hooks) from overwriting each other.
+// - Files are `<seq>-<uuid>.json` at mode 0600 in 0700 directories. A writer stages the whole
+//   record in a temp file (fsync), then publishes it with link(2) under the next sequence number:
+//   one past the highest number in the directory (claimed entries included) and past this
+//   writer's last. link fails with EEXIST when another process took that number first, so the
+//   writer scans again and tries the next one (#126). A number is therefore never shared, a reader
+//   never sees a partly written entry, and each writer's entries list in its write order. The
+//   uuid part is a fixed value (`SLOT`): the number alone must decide the name, or two writers
+//   could both publish it. Older builds wrote a random uuid there; the reader accepts both.
 // - The queues live inside the mailbox, so `stop_agent` removing the mailbox removes them. The
 //   mailbox path comes from the environment, so it is checked before use: a direct child of the
 //   mailbox root by real path, an existing directory, and not a symlink.
@@ -20,14 +24,15 @@
 //   retried forever and never silently dropped.
 
 import { randomUUID } from "node:crypto";
-import { lstatSync, readdirSync, renameSync, unlinkSync } from "node:fs";
+import { linkSync, lstatSync, readdirSync, renameSync, unlinkSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import type { InjectMode } from "../ports/runtime.ts";
 import {
+  fsyncDirectory,
   makeDirectoryDurable,
   readBoundedRegularFile,
   realpathAllowingMissing,
-  writeFileAtomically,
+  stageFileDurably,
 } from "../store/fs-atomic.ts";
 
 /** A request, steer or reply the runtime injected, waiting for `hook rewake` to print it. */
@@ -56,10 +61,25 @@ export const QUEUE_MAX_BYTES = 16 * 1024 * 1024; // pelegate-protocol: queue fil
 /** Digits of the sequence prefix, so names sort in write order. */
 const SEQUENCE_DIGITS = 10; // pelegate-protocol: queue file name format
 
+/**
+ * How many sequence numbers one append tries before it gives up. Each EEXIST is another writer's
+ * entry published between this writer's scan and its link, and the writer scans again after it, so
+ * reaching the bound takes that many entries from other writers landing inside one append's
+ * scan-to-link windows (a handful of processes write a queue), or a file system that reports EEXIST
+ * for a name its listing does not show.
+ */
+const PUBLISH_ATTEMPTS = 64; // pelegate-protocol: loop guard; each failed attempt is another writer's published entry
+/** The uuid part of the names this build writes: fixed, so a sequence number has one name. */
+const SLOT = "00000000-0000-4000-8000-000000000000";
+
 const NAME = new RegExp(`^[0-9]{${SEQUENCE_DIGITS}}-[0-9a-f-]{36}\\.json$`);
 const REJECTED = ".rejected";
 // TODO(#72): a claim left by a hard kill between claim and print is never restored. Current behavior: that message is lost.
 const CLAIMED = ".claimed-";
+/** A queue entry or a claimed one: both hold their sequence number. */
+const NUMBERED = new RegExp(
+  `^([0-9]{${SEQUENCE_DIGITS}})-[0-9a-f-]{36}\\.json(?:${CLAIMED}[0-9a-f-]{36})?$`,
+);
 
 const isObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
@@ -130,11 +150,53 @@ export class FileQueue<T> {
         `A record for ${this.#o.directory} is larger than ${QUEUE_MAX_BYTES} bytes and cannot be queued. Action: send a shorter text, or attach the material as a file.`,
       );
     makeDirectoryDurable(this.#o.directory, this.#o.anchor);
-    const sequence = Math.max(this.#last, this.#highest()) + 1;
-    this.#last = sequence;
-    const name = `${String(sequence).padStart(SEQUENCE_DIGITS, "0")}-${randomUUID()}.json`;
-    writeFileAtomically(join(this.#o.directory, name), content);
-    return name;
+    const staged = stageFileDurably(this.#o.directory, "entry", content);
+    let name: string | undefined;
+    try {
+      name = this.#publish(staged);
+      return name;
+    } finally {
+      this.#removeStaged(staged, name);
+    }
+  }
+
+  /**
+   * Removes the temp file of an append. Once the entry is published a failure here is only
+   * reported: failing the append would make the caller queue the same entry again.
+   */
+  #removeStaged(staged: string, published: string | undefined): void {
+    try {
+      unlinkSync(staged);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      this.#o.warn?.(
+        `pelegate: could not remove the temp file ${staged}${published === undefined ? "" : ` (its entry ${published} is queued)`}: ${error instanceof Error ? error.message : String(error)}. Action: delete that file by hand; it is never read.`,
+      );
+    }
+  }
+
+  /**
+   * Links the fully written file `source` into the queue under the next free sequence number,
+   * makes the link durable and returns the name; the caller removes `source`.
+   */
+  #publish(source: string): string {
+    let sequence = this.#last;
+    for (let attempt = 0; attempt < PUBLISH_ATTEMPTS; attempt++) {
+      sequence = Math.max(sequence, this.#highest()) + 1;
+      const name = `${String(sequence).padStart(SEQUENCE_DIGITS, "0")}-${SLOT}.json`;
+      try {
+        linkSync(source, join(this.#o.directory, name));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
+        throw error;
+      }
+      this.#last = sequence;
+      fsyncDirectory(this.#o.directory);
+      return name;
+    }
+    throw new Error(
+      `Every sequence number tried for an entry in ${this.#o.directory} was taken (${PUBLISH_ATTEMPTS} attempts), so it was not queued. Action: check that the directory holds only pelegate queue files, then send it again.`,
+    );
   }
 
   /** The queued entries in write order; a missing directory is an empty queue. */
@@ -191,8 +253,17 @@ export class FileQueue<T> {
 
   /** Finishes a claim: `delivered` deletes the entry, `restore` puts it back for the next reader. */
   release(entry: ClaimedEntry, outcome: "delivered" | "restore"): void {
-    if (outcome === "restore") renameSync(entry.claimed, entry.from);
-    else unlinkSync(entry.claimed);
+    if (outcome === "restore") {
+      // Never overwrite: a writer may have published the same number meanwhile (only if a scan
+      // missed the claimed file). Then the entry goes back under a new number, at the end.
+      try {
+        linkSync(entry.claimed, entry.from);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        this.#publish(entry.claimed);
+      }
+    }
+    unlinkSync(entry.claimed);
   }
 
   /** Removes every entry; used when a new runtime takes the queue over. */
@@ -211,9 +282,21 @@ export class FileQueue<T> {
     return names.filter((name) => NAME.test(name)).sort();
   }
 
+  /** The highest sequence number in the directory, counting claimed entries, which may come back. */
   #highest(): number {
-    const last = this.#names().at(-1);
-    return last === undefined ? 0 : Number(last.slice(0, SEQUENCE_DIGITS));
+    let names: string[];
+    try {
+      names = readdirSync(this.#o.directory);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
+      throw error;
+    }
+    let highest = 0;
+    for (const name of names) {
+      const match = NUMBERED.exec(name);
+      if (match) highest = Math.max(highest, Number(match[1]));
+    }
+    return highest;
   }
 
   #reject(name: string, path: string, cause: string): void {

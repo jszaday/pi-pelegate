@@ -22,6 +22,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 
+- The Claude Code file queues (a child's injections and settled turns, an owner's wake queue) no longer give two concurrent writers the same sequence number, which could deliver steers, replies or settles out of write order. An entry is written to a temp file and published with an exclusive link under the next free number, retried with the next number when another process took it, so a reader never sees a partly written entry and each writer's entries keep their order. Entry names keep their format with a fixed uuid part; entries written by older builds are still read. (#126)
 - The mailbox fallback poll backs off again after a transient watch error: a directory whose watch failed is watched again at the next poll tick, and the poll returns to its base interval only while a watch is failing, not for the rest of the session. (#183)
 
 ## [0.4.0] - 2026-12-16
