@@ -5,24 +5,30 @@
 //
 // Unit of work: one write by an active agent, alternating a state write and an owner message over
 // the active agents, `samples` of them. After each write the scenario waits until the owner has
-// discovered it (or `timeoutMs`, which counts it in `missed.*`), then for the owner's own follow-up
-// to finish: the notice coalescing window (mailbox.noticeCoalesceMs, after which the owner marks
-// the message processed) and the status reload (ui.statusReloadCoalesceMs), plus a margin. The
-// counters are the owner's work per write over those windows, so they show what one write costs the
-// event-driven walk at this tree size. `info.latencyMs` is write-to-discovery latency in real
-// milliseconds (no wall time is reported: the window is mostly waiting), measured from the write's return (the record or state is durable) to the owner
-// watcher handing the message to the owner's notices, or the status view showing the state.
+// discovered it (or `timeoutMs`, which counts it in `info.missed` and stops waiting for it), then
+// for the owner's own follow-up to finish: the notice coalescing window (mailbox.noticeCoalesceMs,
+// after which the owner marks the message processed) and the status reload
+// (ui.statusReloadCoalesceMs), plus a margin (`followUpMs`). The counters are the owner's work per
+// write over those windows, so they show what one write costs the event-driven walk at this tree
+// size. Work that lands later, on a journal cadence (journal.noticeGraceMs, journal.reconcileMs),
+// is not counted, so these per-write counters compare only modes whose follow-up to a write
+// finishes within `followUpMs`. Scan mode's does; in shadow mode the shadow's own journal reads,
+// on its grace and reconcile timers, fall partly outside and are undercounted. Cost across modes
+// comes from journal-sparse-poll, which counts all owner work over equal owner time. `info.latencyMs` is write-to-discovery latency in real milliseconds (no wall time is
+// reported: the window is mostly waiting), measured from the write's return (the record or state is
+// durable) to the owner watcher handing the message to the owner's notices, or the status view
+// showing the state. The counters are not deterministic: fs.watch may deliver one change as one
+// event or several, so they can differ by a call or so per write between runs.
 //
 // The fallback poll is moved out of the window (watchFallbackPollMs and its maximum set to an
 // hour), as idle-watch does, so the counters do not depend on how long the window took: the poll's
 // own cost is what journal-sparse-poll measures. The journal shadow keeps its shipped intervals;
-// its comparisons may still be pending at close (`shadow.pending`) because the grace window is real
-// time here, so the shadow's agreement counters are journal-sparse-poll's to report.
+// its comparisons may still be pending at close (`info.shadow.pending`) because the grace window is
+// real time here, so the shadow's agreement counters are journal-sparse-poll's to report.
 // Parameters: PELEGATE_BENCH_SPARSE.
 import type { Counters } from "../counters.ts";
 import { instrument, openSparseWorld, sparseParams, summarize } from "../sparse-history-world.ts";
 
-const SHADOW_KEYS = ["matched", "unannounced", "unattributed", "noticeOnly", "gaps", "pending"];
 /** Out of the window: the fallback poll must not fire while writes are measured. */
 const POLL_OUT_OF_WINDOW_MS = 3_600_000;
 /** Added to the owner's coalescing windows before the next write (timer slack on a loaded host). */
@@ -45,6 +51,10 @@ export default {
     if ("skipped" in world) return world;
     if (p.samples < 1) throw new Error("journal-sparse-watch: samples must be at least 1");
     const { settings, meter } = world;
+    // TODO(#255): the follow-up waited for after each write is scan and shadow mode's (the notice
+    // coalescing and status reload windows). Before journal mode is compared here, it must cover
+    // that mode's own follow-up (its notice grace and reconcile reads), or journal mode reads
+    // cheaper per write only because its work lands after the measured windows.
     const followUpMs =
       Math.max(settings.mailbox.noticeCoalesceMs, settings.ui.statusReloadCoalesceMs) + MARGIN_MS;
 
@@ -59,14 +69,17 @@ export default {
     for (let i = 0; i < p.samples; i++) {
       const agent = world.active[Math.floor(i / 2) % world.active.length]!;
       const kind = i % 2 === 0 ? "state" : "record";
-      const { found } = await world.write(agent, kind);
+      const { found, abandon } = await world.write(agent, kind);
       // This write alone: one still undiscovered at its timeout is missed once, and a write missed
       // earlier does not hold up or count against the later ones.
       const discovered = await Promise.race([
         found.then(() => true),
         sleep(p.timeoutMs).then(() => false),
       ]);
-      if (!discovered) missed[kind] += 1;
+      if (!discovered) {
+        missed[kind] += 1;
+        abandon();
+      }
       await sleep(followUpMs);
     }
     const counters = meter.since(mark);
@@ -77,8 +90,6 @@ export default {
         `journal-sparse-watch: mode ${p.mode} logged no journal shadow summary at close; the owner built no shadow`,
       );
     world.assertHealthy("journal-sparse-watch");
-    for (const k of ["state", "record"] as const) counters[`missed.${k}`] = missed[k];
-    if (shadow) for (const k of SHADOW_KEYS) counters[`shadow.${k}`] = shadow[k] ?? 0;
     return {
       units: p.samples,
       counters,
@@ -88,6 +99,7 @@ export default {
           state: summarize(world.latencies.state),
           record: summarize(world.latencies.record),
         },
+        missed,
         shadow,
         startup,
         problems: world.problems.slice(0, 20),

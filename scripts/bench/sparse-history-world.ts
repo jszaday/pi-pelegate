@@ -21,7 +21,9 @@
 // Parameters: JSON in PELEGATE_BENCH_SPARSE (run.ts passes the environment to its children), over
 // the scenario's defaults. Settings are the shipped defaults (`DEFAULTS`, so the poll backs off as
 // it does in a session) with `journal.mode` set; the watch scenario also moves the fallback poll
-// out of its window (see there).
+// out of its window (see there). The workload's own timing (tick, warm-up, write intervals) is fixed
+// here in milliseconds, not taken from the tree's settings, so a base and a head whose settings
+// differ still run the same workload over the same owner time.
 import fs, { mkdirSync, utimesSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
@@ -48,12 +50,15 @@ export interface SparseParams {
   // Poll scenario (fake clock):
   /** Owner time measured, in ms of the fake clock. */
   windowMs: number;
-  /** Length of one owner tick (the unit); default `mailbox.watchFallbackPollMs`. */
-  tickMs?: number;
-  /** Owner time between start and the window, with the writes already running; default `mailbox.watchFallbackPollMaxMs`. */
-  warmupMs?: number;
-  /** Interval of an active agent's state write; default `ui.presentationMinIntervalMs`. */
-  stateEveryMs?: number;
+  /** Length of one owner tick (the unit); default the shipped `mailbox.watchFallbackPollMs`. */
+  tickMs: number;
+  /**
+   * Owner time between start and the window, with the writes already running; default the shipped
+   * `mailbox.watchFallbackPollMaxMs`.
+   */
+  warmupMs: number;
+  /** Interval of an active agent's state write; default the shipped `ui.presentationMinIntervalMs`. */
+  stateEveryMs: number;
   /** Interval of an active agent's owner message (a record the owner watcher delivers). */
   messageEveryMs: number;
   // Watch scenario (real clock):
@@ -72,6 +77,12 @@ const DEFAULTS: SparseParams = {
   unannounced: 0,
   seed: 1,
   windowMs: 30_000,
+  // The shipped values of mailbox.watchFallbackPollMs, mailbox.watchFallbackPollMaxMs and
+  // ui.presentationMinIntervalMs when the scenario was written, fixed so the workload does not move
+  // with a tree's settings.
+  tickMs: 1_000,
+  warmupMs: 10_000,
+  stateEveryMs: 2_000,
   messageEveryMs: 10_000,
   samples: 8,
   timeoutMs: 5_000,
@@ -114,12 +125,12 @@ export function sparseParams(smoke: boolean | undefined): SparseParams {
     "stateEveryMs",
   ] as const) {
     const v = p[key];
-    if (v !== undefined && !(typeof v === "number" && Number.isFinite(v) && v > 0))
+    if (!(typeof v === "number" && Number.isFinite(v) && v > 0))
       throw new Error(
         `${PARAMS_ENV}: ${key} must be a number of milliseconds above 0, got ${JSON.stringify(v)} (a step of 0 would schedule writes or ticks without end). Give a positive number, or leave ${key} out for its default.`,
       );
   }
-  if (p.warmupMs !== undefined && !(Number.isFinite(p.warmupMs) && p.warmupMs >= 0))
+  if (!(typeof p.warmupMs === "number" && Number.isFinite(p.warmupMs) && p.warmupMs >= 0))
     throw new Error(
       `${PARAMS_ENV}: warmupMs must be a number of milliseconds >= 0, got ${JSON.stringify(p.warmupMs)}; give one, or leave warmupMs out for its default.`,
     );
@@ -289,6 +300,25 @@ function excludedClock(clock: any, meter: OwnerMeter): any {
   };
 }
 
+/**
+ * The text of the n-th owner message, by which the discovery hook knows it. Bracketed so no
+ * message's marker is part of another's (`sparse-message-1` is a prefix of `sparse-message-10`).
+ */
+export function messageMarker(n: number): string {
+  return `[sparse-message-${n}]`;
+}
+
+/** Removes from `waiting` every message whose marker `content` mentions, and returns them. */
+export function takeMentioned<T>(content: string, waiting: Map<string, T>): T[] {
+  const found: T[] = [];
+  for (const [marker, w] of waiting)
+    if (content.includes(marker)) {
+      waiting.delete(marker);
+      found.push(w);
+    }
+  return found;
+}
+
 export interface ActiveAgent {
   label: string;
   runId: string;
@@ -313,10 +343,15 @@ export interface SparseWorld {
   /** Starts the owner (`OwnerSide.start`); returns once its start has run. */
   start(): Promise<void>;
   /**
-   * One write by an active agent, as another process. Returns its time on `now()` and a promise
-   * that resolves when the owner discovers this write (or never; race it with a timeout).
+   * One write by an active agent, as another process. Returns its time on `now()`, a promise that
+   * resolves when the owner discovers this write (or never; race it with a timeout), and
+   * `abandon`, which stops waiting for it: a write given up as missed is then never counted as
+   * discovered by a later discovery.
    */
-  write(agent: ActiveAgent, kind: WriteKind): Promise<{ at: number; found: Promise<void> }>;
+  write(
+    agent: ActiveAgent,
+    kind: WriteKind,
+  ): Promise<{ at: number; found: Promise<void>; abandon(): void }>;
   /** Discovery so far: latency per write kind, and writes still waiting. */
   latencies: Record<WriteKind, number[]>;
   pendingOf(kind: WriteKind): number;
@@ -657,12 +692,10 @@ export async function openSparseWorld(
   };
   const deliver = side.coalescer.deliver.bind(side.coalescer);
   side.coalescer.deliver = (notice: { content: string }, ...rest: unknown[]) => {
-    for (const [marker, w] of waitingRecords)
-      if (notice.content.includes(marker)) {
-        latencies.record.push(now() - w.at);
-        waitingRecords.delete(marker);
-        w.found();
-      }
+    for (const w of takeMentioned(notice.content, waitingRecords)) {
+      latencies.record.push(now() - w.at);
+      w.found();
+    }
     return deliver(notice, ...rest);
   };
   side.status.onChange(() => {
@@ -707,12 +740,17 @@ export async function openSparseWorld(
           writerJournal?.notices.flush();
         });
         const w = waiting();
+        const entry = { ...w.entry, usage: a.usage };
         const waits = waitingStates.get(a.label) ?? [];
-        waits.push({ ...w.entry, usage: a.usage });
+        waits.push(entry);
         waitingStates.set(a.label, waits);
-        return { at: w.at, found: w.found };
+        const abandon = () => {
+          const i = waits.indexOf(entry);
+          if (i >= 0) waits.splice(i, 1);
+        };
+        return { at: w.at, found: w.found, abandon };
       }
-      const marker = `sparse-message-${++messages}`;
+      const marker = messageMarker(++messages);
       await meter.excluded(async () => {
         await writer.append(a.mailbox, "ownerMessage", {
           version: 1,
@@ -731,7 +769,7 @@ export async function openSparseWorld(
       });
       const w = waiting();
       waitingRecords.set(marker, w.entry);
-      return { at: w.at, found: w.found };
+      return { at: w.at, found: w.found, abandon: () => waitingRecords.delete(marker) };
     },
     assertHealthy(scenario) {
       const bad = problems.filter((l) => /^(alert|error):/.test(l));

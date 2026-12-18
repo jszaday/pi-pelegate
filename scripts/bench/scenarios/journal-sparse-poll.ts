@@ -5,20 +5,29 @@
 // scan, the shadow's grace window and the journal's timers run at their shipped intervals and the
 // whole run is deterministic. The owner is the tree's own OwnerSide (sparse-history-world.ts).
 //
-// Unit of work: one owner tick, a fixed slice of owner time (`tickMs`, default the base poll
-// interval, mailbox.watchFallbackPollMs). Fixed time rather than one poll firing, so modes whose
-// detectors run at different cadences (the walk backing off to watchFallbackPollMaxMs, a journal
-// read per notice grace, #255) compare over equal owner time. Counters per tick are the owner's
-// file-system calls done inside the window (every node:fs function by name, `metaOps`, `read.*`,
-// `direntsListed`), the active agents' writes and their journal excluded; `shadow.*` are the
-// journal shadow's counters at close (shadow mode only), `missed.*` the writes never discovered.
-// `info.latencyMs` is write-to-discovery latency in owner (fake-clock) milliseconds: for `record`,
-// an owner message until the owner watcher hands it to the owner's notices; for `state`, a state
-// write until the status view shows it. `info.startup` is the owner's start, not in the counters.
+// Unit of work: one owner tick, a fixed slice of owner time (`tickMs`, 1000 ms: the shipped base
+// poll interval, mailbox.watchFallbackPollMs, fixed so it does not move with a tree's settings).
+// Fixed time rather than one poll firing, so modes whose detectors run at different cadences (the
+// walk backing off to watchFallbackPollMaxMs, a journal read per notice grace, #255) compare over
+// equal owner time. Counters per tick are the owner's file-system calls done inside the window
+// (every node:fs function by name, `metaOps`, `read.*`, `direntsListed`), the active agents' writes
+// and their journal excluded. Totals that are not work per tick sit in `info`, where run.ts does not
+// divide or judge them: `info.missed` the writes never discovered, `info.shadow` the journal
+// shadow's counters at close (shadow mode only). `info.latencyMs` is write-to-discovery latency in
+// owner (fake-clock) milliseconds: for `record`, an owner message until the owner watcher hands it
+// to the owner's notices; for `state`, a state write until the status view shows it.
+// `info.startup` is the owner's start, not in the counters.
 //
 // Each active agent writes its state every `stateEveryMs` and an owner message every
-// `messageEveryMs`, at seeded offsets, from the start of the warm-up to the end of the window, so
-// the counters are the owner's steady rate under that activity (see the window below); a window
+// `messageEveryMs`, at seeded offsets, from the start of the warm-up (`warmupMs`) to the end of the
+// window, and the counters are the work done inside the window, whichever write caused it: work of
+// a warm-up write that lands in the window is counted, work of a late write that lands after it is
+// not. So the window opens on an owner already busy with the writes, not on a backed-off poll, and
+// the cost per idle mailbox per tick (the slope against `idle`, the history-proportional figure)
+// does not depend on the window's length. The absolute figure per tick does: every owner message
+// stays in its active mailbox as a retained record, so the active mailboxes, and the owner's work
+// on them, grow with elapsed owner time (warm-up plus window). Compare runs only at identical
+// `warmupMs`, `windowMs` and write intervals, and read history's cost from the slope. A window
 // shorter than `messageEveryMs` holds a message from some agents and not others, so its figure
 // depends on the seed. After the window the clock runs on, quiet, long enough for every write to
 // be found (a backed-off poll, the coalescing windows) and for the shadow to settle its
@@ -35,8 +44,6 @@ import {
   type WriteKind,
 } from "../sparse-history-world.ts";
 
-const SHADOW_KEYS = ["matched", "unannounced", "unattributed", "noticeOnly", "gaps", "pending"];
-
 export default {
   name: "journal-sparse-poll",
   unit: "owner tick",
@@ -46,9 +53,7 @@ export default {
     const world = await openSparseWorld(ctx, p, { fakeClock: true });
     if ("skipped" in world) return world;
     const { settings, clock, meter } = world;
-    const tickMs = p.tickMs ?? settings.mailbox.watchFallbackPollMs;
-    const warmupMs = p.warmupMs ?? settings.mailbox.watchFallbackPollMaxMs;
-    const stateEveryMs = p.stateEveryMs ?? settings.ui.presentationMinIntervalMs;
+    const { tickMs, warmupMs, stateEveryMs } = p;
     const ticks = Math.floor(p.windowMs / tickMs);
     if (ticks < 1) throw new Error(`journal-sparse-poll: windowMs ${p.windowMs} is under one tick`);
 
@@ -120,20 +125,19 @@ export default {
         `journal-sparse-poll: mode ${p.mode} logged no journal shadow summary at close; the owner built no shadow, so the scenario measures nothing of the journal`,
       );
     world.assertHealthy("journal-sparse-poll");
-    for (const k of ["state", "record"] as const) counters[`missed.${k}`] = missed[k];
-    if (shadow) for (const k of SHADOW_KEYS) counters[`shadow.${k}`] = shadow[k] ?? 0;
     return {
       units: ticks,
       counters,
       wallMs,
       info: {
-        params: { ...p, tickMs, warmupMs, stateEveryMs },
+        params: p,
         written,
         inWindow,
         latencyMs: {
           state: summarize(world.latencies.state),
           record: summarize(world.latencies.record),
         },
+        missed,
         shadow,
         startup,
         problems: world.problems.slice(0, 20),

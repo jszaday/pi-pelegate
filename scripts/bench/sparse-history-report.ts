@@ -74,6 +74,9 @@ interface Run {
   counters: Record<string, number>;
   wallMs?: number;
   info: {
+    params: Record<string, unknown>;
+    missed: { state: number; record: number };
+    shadow?: Record<string, number>;
     latencyMs: Record<
       string,
       { n: number; p50?: number; p90?: number; p99?: number; max?: number }
@@ -134,13 +137,11 @@ const version = spawnSync(nodeBin, ["--version"], { encoding: "utf8" }).stdout.t
 console.log(
   `# journal-sparse report: node ${version}, ${runs} runs per cell, load ${loadavg()[0]!.toFixed(2)} at start\n`,
 );
-const ms = (v: number | undefined, fallback: string): string =>
-  v === undefined ? `default (${fallback})` : `${v} ms`;
 console.log(
-  `Parameters: ${shared.records} records per finished agent, ${shared.foreignIdle} foreign finished agents, ${shared.active} active agents (${shared.unannounced} without a journal), seed ${shared.seed}. Poll: window ${shared.windowMs} ms of owner time after a warm-up of ${ms(shared.warmupMs, "mailbox.watchFallbackPollMaxMs")}, tick ${ms(shared.tickMs, "mailbox.watchFallbackPollMs")}, each active agent writing its state every ${ms(shared.stateEveryMs, "ui.presentationMinIntervalMs")} and an owner message every ${shared.messageEveryMs} ms. Watch: ${shared.samples} writes, timeout ${shared.timeoutMs} ms. Given: ${JSON.stringify(extra)}.\n`,
+  `Parameters: ${shared.records} records per finished agent, ${shared.foreignIdle} foreign finished agents, ${shared.active} active agents (${shared.unannounced} without a journal), seed ${shared.seed}. Poll: window ${shared.windowMs} ms of owner time after a warm-up of ${shared.warmupMs} ms, tick ${shared.tickMs} ms, each active agent writing its state every ${shared.stateEveryMs} ms and an owner message every ${shared.messageEveryMs} ms from the warm-up's start. Watch: ${shared.samples} writes, timeout ${shared.timeoutMs} ms. Given: ${JSON.stringify(extra)}.\n`,
 );
 console.log(
-  "Figures: median over runs, ±spread (max minus min) when runs differ. Counters are deterministic in poll mode; wall time and the watch counters are not.\n",
+  "Figures: median over runs, ±spread (max minus min) when runs differ. Poll counters are deterministic; wall time, latency in real ms and the watch counters (fs.watch may report one change as one event or several) are not. Poll counters per tick grow with elapsed owner time (the active mailboxes keep every message), so compare reports only at identical parameters; history's cost is the slope per idle mailbox below.\n",
 );
 // Every cell's runs, taken round-robin over the cells; a cell the tree cannot run is reported once.
 const cells = detectors.flatMap((detector) =>
@@ -170,6 +171,11 @@ for (const detector of detectors) {
     }
   const unit = detector === "poll" ? "owner tick" : "write";
   console.log(`\n## journal-sparse-${detector} (per ${unit})\n`);
+  const followUp = [...results.values()][0]?.[0]?.info.params.followUpMs;
+  if (detector === "watch" && followUp !== undefined)
+    console.log(
+      `Owner work counted for ${String(followUp)} ms after each write's discovery; work a mode does later is not in these counters.\n`,
+    );
   const head = ["mode", "idle", ...COUNTERS, ...(detector === "poll" ? ["wall ms"] : [])];
   console.log(`| ${head.join(" | ")} |`);
   console.log(`| ${head.map(() => "---").join(" | ")} |`);
@@ -209,18 +215,18 @@ for (const detector of detectors) {
       idle!,
       ...(["p50", "p90", "p99", "max"] as const).map((q) => lat("state", q)),
       ...(["p50", "p90", "p99", "max"] as const).map((q) => lat("record", q)),
-      cell(list.map((r) => (r.counters["missed.state"] ?? 0) + (r.counters["missed.record"] ?? 0))),
+      cell(list.map((r) => r.info.missed.state + r.info.missed.record)),
       ...SHADOW.map((s) =>
-        mode === "scan" ? "-" : cell(list.map((r) => r.counters[`shadow.${s}`])),
+        mode === "scan" ? "-" : cell(list.map((r) => r.info.shadow?.[s] ?? 0)),
       ),
     ];
     console.log(`| ${row.join(" | ")} |`);
   }
-  if (idles.length >= 3) {
+  if (idles.length >= 2) {
     const lo = Math.min(...idles);
     const hi = Math.max(...idles);
     console.log(
-      `\nScaling against idle mailboxes (line through idle=${lo} and idle=${hi}; predicted/measured at the sizes between):\n`,
+      `\nScaling against idle mailboxes: a line through idle=${lo} and idle=${hi}, as its intercept (the owner's work without history, which in poll mode grows with warm-up plus window) and its slope per idle mailbox (the history-proportional figure, independent of the window), then predicted/measured at the sizes between:\n`,
     );
     for (const mode of modes) {
       const at = (idle: number, name: string) => {
@@ -237,8 +243,9 @@ for (const detector of detectors) {
         const mids = idles
           .filter((i) => i !== lo && i !== hi)
           .map((i) => `${i}: ${fmt(a + slope * (i - lo))}/${fmt(at(i, name) ?? Number.NaN)}`);
+        const intercept = a - slope * lo;
         console.log(
-          `- ${mode} ${name}: ${fmt(a)} + ${slope.toFixed(3)} per idle mailbox; ${mids.join(", ")}`,
+          `- ${mode} ${name}: intercept ${fmt(intercept)}, slope ${slope.toFixed(3)} per idle mailbox${mids.length > 0 ? `; ${mids.join(", ")}` : ""}`,
         );
       }
     }
