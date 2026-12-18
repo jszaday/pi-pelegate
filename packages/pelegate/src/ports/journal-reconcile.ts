@@ -3,7 +3,9 @@
 // session's scoped scan (`MailboxStore.scan`), which lists the mailbox root fresh, bypassing the
 // watch poll's root-listing cache (`mailbox.rootRelistMaxMs`). The scheduler runs it at start, after the
 // follower's baseline, every `journal.reconcileMs`, right after any reconcile reason the journal
-// follower reports, and on recovery from a failing journal, coalescing triggers that fire together into one scan, and hands
+// follower reports, and when the journal may have missed changes (a follower poll that completes
+// after a failed one, the journal followed again after going inactive, or this process's writer
+// having dropped notices since the last scan), coalescing triggers that fire together into one scan, and hands
 // every subscriber the same result. Types only.
 
 import type { ReconcileReason } from "./journal-follower.ts";
