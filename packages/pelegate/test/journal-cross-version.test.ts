@@ -110,7 +110,7 @@ test(
     store.writeState(own, agentState({ label: "own" }));
     notifier.flush();
     shadow.poll();
-    shadow.observe([basename(own)]);
+    shadow.observe([{ mailbox: basename(own), changes: ["state"] }]);
     clock.advance(settings.journal.noticeGraceMs * 3);
     assert.equal(shadow.stats().matched, 1, JSON.stringify(shadow.stats()));
     assert.equal(shadow.stats().unannounced, 0, "control: an announced write is not flagged");
@@ -119,7 +119,7 @@ test(
     const theirs = written["mailbox"] as string;
     assert.equal(readJournal(dir).flatMap((s) => s.notices).length, 2, "0.4.0 added no notice");
     shadow.poll();
-    shadow.observe([basename(theirs)]);
+    shadow.observe([{ mailbox: basename(theirs), changes: ["state"] }]);
     clock.advance(settings.journal.noticeGraceMs * 3);
     const stats = shadow.stats();
     assert.equal(stats.unannounced, 1, JSON.stringify(stats));

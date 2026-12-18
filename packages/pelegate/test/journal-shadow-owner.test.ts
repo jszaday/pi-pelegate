@@ -3,6 +3,8 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import test from "node:test";
+import type { ObservedChange } from "../src/ports/journal-shadow.ts";
+import type { ContentChange } from "../src/ports/store.ts";
 import { OwnerWatcher } from "../src/services/owner-watcher.ts";
 import { createJournalShadow } from "../src/store/journal-shadow.ts";
 import { addAgent, pollWatchers, writeResult } from "./support/messaging-world.ts";
@@ -17,6 +19,16 @@ import {
 } from "./support/journal-shadow-fixtures.ts";
 
 type Hooks = { after(fn: () => unknown): void };
+
+/** The notice a store that announces would have written for one class of change (#289). */
+function noticeFor(mailbox: string, change: ContentChange): Record<string, unknown> {
+  if (change === "other") return notice(mailbox);
+  if (change === "state" || change === "processed")
+    return notice(mailbox, { kind: change, recordKind: undefined });
+  const at = change.indexOf(":");
+  const kind = change.slice(0, at) as "record" | "deleted";
+  return notice(mailbox, { kind, recordKind: change.slice(at + 1) });
+}
 
 async function run(
   t: Hooks,
@@ -49,8 +61,9 @@ async function run(
           // reaches the walk; with `announce` the stand-in writer does that for every change.
           shadow: options.announce
             ? {
-                observe: (changed: readonly string[]) => {
-                  for (const name of changed) other.append(notice(name));
+                observe: (changed: readonly ObservedChange[]) => {
+                  for (const c of changed)
+                    for (const change of c.changes) other.append(noticeFor(c.mailbox, change));
                   shadow.poll();
                   shadow.observe(changed);
                 },

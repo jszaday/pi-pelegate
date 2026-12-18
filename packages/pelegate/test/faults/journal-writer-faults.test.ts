@@ -600,7 +600,7 @@ test("a failure that outlasts journal.registryStaleMs and a failed retry: the wr
       clock.advance(failedAt + offset - clock.now());
       write();
       assert.equal(notifier.stats().state, "failing");
-      shadow.observe([mailbox]);
+      shadow.observe([{ mailbox, changes: ["state"] }]);
       clock.advance(grace);
       shadow.poll();
     }

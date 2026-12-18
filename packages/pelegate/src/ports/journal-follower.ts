@@ -1,0 +1,85 @@
+// The process's journal follower (docs/design-mailbox-journal.md sections 5.4 and 13, slice 6b): the
+// one reader of the change journal in a process. It discovers series, keeps a cursor per series in
+// memory, reads new notices, coalesces them by mailbox within a poll and hands every subscriber the
+// same batch. Subscribers decide what a batch means; the follower acts on nothing. Types only.
+
+/** One mailbox that one or more notices named in a poll. */
+export interface ChangedMailbox {
+  /** The 32-hex mailbox directory name. */
+  readonly mailbox: string;
+  /** Notices read for it in this poll, at least 1; a notice is a hint, so the count only feeds diagnostics. */
+  readonly notices: number;
+  /**
+   * What each notice named, in read order, one per notice: its kind, followed by `:<recordKind>`
+   * for a `record` or `deleted` notice that carries one, or `unknown` for a notice the reader could
+   * not trust or of a kind it does not know (which means "re-read the mailbox").
+   */
+  readonly kinds: readonly string[];
+  /** The rename-to-notice gaps, in microseconds, that its well-formed notices carried, in read order. */
+  readonly gapsUs: readonly number[];
+}
+
+/**
+ * A reason to run the reconcile scan (section 5.6): something the journal may not have announced.
+ * `series` is `<host>/<series>`.
+ */
+export type ReconcileReason =
+  /** A series reported a gap (corrupt bytes, a torn tail given up on, a missing segment, a bad header, an io error); `reason` is the reader's gap reason. */
+  | {
+      readonly kind: "gap";
+      readonly series: string;
+      readonly reason: string;
+      readonly segment: number;
+      readonly offset: number;
+    }
+  /** The journal's epoch changed under the follower: every cursor was dropped and the new epoch is read from byte 0. */
+  | { readonly kind: "epoch"; readonly previous: string; readonly epoch: string }
+  /** A series' directory disappeared while it was followed; what it held and was not yet read is lost. */
+  | { readonly kind: "vanished"; readonly series: string }
+  /** A live writer's registry record reports more dropped notices than before, or a failing state. */
+  | { readonly kind: "drops"; readonly series: string }
+  /** A frame whose body names no valid mailbox: something changed and the journal cannot say what. */
+  | { readonly kind: "unreadable-notice"; readonly series: string };
+
+/** What one poll read. Every subscriber receives the same batch; it must not be modified. */
+export interface JournalBatch {
+  /** The follower's clock when the poll began. */
+  readonly at: number;
+  /**
+   * False when the journal is not followed: journal.mode is scan, or the marker is absent,
+   * unreadable, not ready or of another major. Nothing was read and every cursor was dropped.
+   */
+  readonly active: boolean;
+  /**
+   * False when the poll failed part-way: what it had read is delivered (the cursors already moved
+   * past it), the rest waits for the next poll.
+   */
+  readonly complete: boolean;
+  /** Mailboxes notices named, each once, with what its notices said. */
+  readonly changed: readonly ChangedMailbox[];
+  readonly reconcile: readonly ReconcileReason[];
+  /** Series bookkeeping of this poll, for diagnostics. */
+  readonly series: {
+    /** Series followed for the first time, those found at the baseline included. */
+    readonly found: number;
+    /** Of those, series first seen after the baseline, read from byte 0. */
+    readonly created: number;
+    /** Torn tails that completed on this poll, so were not a gap. */
+    readonly tornCompleted: number;
+  };
+}
+
+/** Receives every batch read after it subscribed. It may throw; that affects no other subscriber. */
+export type JournalSubscriber = (batch: JournalBatch) => void;
+
+export interface JournalFollower {
+  /** Adds a subscriber; returns its unsubscribe. */
+  subscribe(subscriber: JournalSubscriber): () => void;
+  /**
+   * Reads new notices now and delivers one batch to every subscriber. Unthrottled: the callers
+   * decide the cadence. A call from inside a delivery does nothing. Never throws.
+   */
+  poll(): void;
+  /** Drops every cursor and subscriber; later calls do nothing. Never throws. */
+  close(): void;
+}

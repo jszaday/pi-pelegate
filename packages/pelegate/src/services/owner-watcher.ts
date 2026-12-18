@@ -67,7 +67,7 @@ import type { JournalShadow } from "../ports/journal-shadow.ts";
 import type { AnyRecord, KindName, StoredRecord } from "../ports/records.ts";
 import type { Notifier, OwnerNotice, TimerHandle, Unsubscribe } from "../ports/runtime.ts";
 import type { Lifecycle } from "../ports/services.ts";
-import type { MailboxId, MailboxStore, RejectedRecord } from "../ports/store.ts";
+import type { ContentChange, MailboxId, MailboxStore, RejectedRecord } from "../ports/store.ts";
 import type { CommonDeps } from "./shared/deps.ts";
 import { LifecycleGuard } from "./shared/lifecycle-guard.ts";
 import { listOwnedAgents } from "./shared/owned-agents.ts";
@@ -147,8 +147,18 @@ class Run {
   retry?: TimerHandle;
   /** The first sync ran; a mailbox found after it is a change for the shadow comparison. */
   synced = false;
-  /** Mailboxes the walk found changed since the shadow was last told (see `OwnerWatcherDeps.shadow`). */
-  readonly changed = new Set<MailboxId>();
+  /**
+   * What the walk found changed since the shadow was last told, by mailbox (see
+   * `OwnerWatcherDeps.shadow`): the classes of change its watch saw, or `other` for a mailbox found
+   * after the first sync, whose change the walk cannot classify.
+   */
+  readonly changed = new Map<MailboxId, Set<ContentChange>>();
+  note(mailbox: MailboxId, changes: readonly ContentChange[]): void {
+    if (changes.length === 0) return;
+    const seen = this.changed.get(mailbox);
+    if (seen) for (const change of changes) seen.add(change);
+    else this.changed.set(mailbox, new Set(changes));
+  }
   constructor(guard: LifecycleGuard) {
     this.guard = guard;
   }
@@ -253,14 +263,15 @@ export class OwnerWatcher implements Lifecycle {
     );
     for (const mailbox of live) {
       if (run.subscriptions.has(mailbox) || parked.has(mailbox)) continue;
-      if (run.synced) run.changed.add(mailbox);
+      if (run.synced) run.note(mailbox, ["other"]);
       run.subscriptions.set(
         mailbox,
         store.watch(
           mailbox,
-          run.guard.callback(() => {
+          run.guard.callback((changes: () => readonly ContentChange[]) => {
             this.#drain(run, mailbox);
-            run.changed.add(mailbox);
+            // Only with a shadow: the scan path does no more work than without the journal.
+            if (this.#deps.shadow) run.note(mailbox, changes());
             this.#shadowNote(run);
           }),
         ),
@@ -280,7 +291,10 @@ export class OwnerWatcher implements Lifecycle {
     const shadow = this.#deps.shadow;
     if (!shadow || run.guard.disposed) return;
     // A mailbox id is the directory's path; the journal names it by its last component.
-    const changed = [...run.changed].map((mailbox) => mailbox.split(/[\\/]/).pop() ?? mailbox);
+    const changed = [...run.changed].map(([mailbox, changes]) => ({
+      mailbox: mailbox.split(/[\\/]/).pop() ?? mailbox,
+      changes: [...changes],
+    }));
     run.changed.clear();
     try {
       if (changed.length > 0) shadow.observe(changed);

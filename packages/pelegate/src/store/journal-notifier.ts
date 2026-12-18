@@ -27,9 +27,11 @@ import { nodeJournalFs, type JournalFs } from "../journal/fs.ts";
 import { migrate, type MigrationLock } from "../journal/migration.ts";
 import { encodeNotice, scopeDigest, type Notice } from "../journal/notice.ts";
 import { SeriesWriter } from "../journal/writer.ts";
+import type { JournalFollower } from "../ports/journal-follower.ts";
 import type { MailboxChange, MailboxChangeSink } from "../ports/store.ts";
 import type { Clock, Logger, TimerHandle } from "../ports/runtime.ts";
 import type { Settings } from "../settings/schema.ts";
+import { createJournalFollower } from "./journal-follower.ts";
 import { createMigrationLock } from "./journal-lock.ts";
 import { claimProcessLock } from "./lock.ts";
 import { MAILBOX_DIR_PATTERN } from "./paths.ts";
@@ -139,12 +141,15 @@ export function createJournalNotifier(options: JournalNotifierOptions): JournalN
 }
 
 /**
- * What a composition root builds once per process: the notifier every store it builds shares, and
- * this host's identifier for the owner's shadow reader, resolved once through the same injected
- * resolver (`store/` cannot import the host-identity adapter).
+ * What a composition root builds once per process: the notifier every store it builds shares, the
+ * one follower that reads the journal for every consumer in the process, and this host's identifier
+ * for the owner's shadow reader, resolved once through the same injected resolver (`store/` cannot
+ * import the host-identity adapter).
  */
 export interface ProcessJournal {
   notices: JournalNotifier;
+  /** The process's journal reader (store/journal-follower.ts); it reads nothing until polled. */
+  follower: JournalFollower;
   /** The host identifier, or undefined when it cannot be resolved (the notifier then reports it). */
   hostId(): string | undefined;
   close(): void;
@@ -159,13 +164,24 @@ export function createProcessJournal(options: JournalNotifierOptions): ProcessJo
     return next;
   };
   const notices = new Notifier({ ...options, host });
+  const follower = createJournalFollower({
+    journalDir: join(options.dataRoot, JOURNAL_DIR),
+    settings: options.settings,
+    clock: options.clock,
+    ...(options.logger ? { logger: options.logger } : {}),
+    ...(options.fs ? { fs: options.fs } : {}),
+  });
   return {
     notices,
+    follower,
     hostId: () => {
       const result = host();
       return result.ok ? result.hostId : undefined;
     },
-    close: () => notices.close(),
+    close: () => {
+      follower.close();
+      notices.close();
+    },
   };
 }
 
