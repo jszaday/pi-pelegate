@@ -1,9 +1,39 @@
+import { Type } from "typebox";
 import { bytes, count, ms, section } from "../fields.ts";
 
+/**
+ * What the journal does in this session. `scan`: nothing, no journal file is ever created.
+ * `shadow`: every store write is announced and nothing acts on a notice. `journal` and `auto`
+ * arrive with the slices that read notices: a value with no reader would only freeze a name.
+ */
+export const JOURNAL_MODES = ["scan", "shadow"] as const;
+export type JournalMode = (typeof JOURNAL_MODES)[number];
+
 // Defaults, bounds and the cross-field rules are decided in docs/design-mailbox-journal.md
-// sections 10 and 12.8; the rules are CONSTRAINTS in ../schema.ts. `journal.mode` arrives with the
-// slice that reads it (shadow mode, #254): a mode with no reader would only freeze a name.
+// sections 10 and 12.8; the rules are CONSTRAINTS in ../schema.ts. `retryMs` and
+// `appendAttempts` are the additions of slice 6 (#254), recorded in docs/design.md.
 export const journalSection = section({
+  mode: Type.Unsafe<JournalMode>({
+    type: "string",
+    enum: [...JOURNAL_MODES],
+    default: "shadow",
+    description:
+      'Whether sessions announce store writes in the mailbox change journal. "shadow" (default): every write appends a notice and nothing reads it yet; discovery stays on the watch and poll, so behaviour is unchanged except for the journal files under the data root. "scan": no journal file is created or written, and a delegated agent follows its owner\'s value. Costs one small append per store write; set "scan" if the data root is on a slow network mount.',
+  }),
+  retryMs: ms({
+    default: 60000,
+    minimum: 1000,
+    maximum: 3600000,
+    description:
+      "After a journal failure (unwritable data root, full disk, a migration held by another host) no journal file-system call is made for this long; store writes carry on and are not announced meanwhile. Then a fresh series is opened and notices resume.",
+  }),
+  appendAttempts: count({
+    default: 2,
+    minimum: 1,
+    maximum: 5,
+    description:
+      "Times a writer appends one notice frame before giving up on it. A short write leaves a torn prefix that readers skip, and each retry appends the whole frame again.",
+  }),
   reconcileMs: ms({
     default: 60000,
     minimum: 5000,

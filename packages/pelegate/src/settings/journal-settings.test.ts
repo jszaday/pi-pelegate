@@ -24,13 +24,29 @@ test("journal defaults and bounds are those of design section 12.8", () => {
     quietWindowMs: [7200000, 60000, 172800000],
     registryRefreshMs: [30000, 1000, 600000],
     registryStaleMs: [90000, 2000, 1800000],
+    retryMs: [60000, 1000, 3600000],
+    appendAttempts: [2, 1, 5],
   };
-  const journal = FIELDS.filter((f) => f.section === "journal");
+  const journal = FIELDS.filter((f) => f.section === "journal" && f.name !== "mode");
   assert.deepEqual(journal.map((f) => f.name).sort(), Object.keys(want).sort());
   for (const f of journal) {
     const [def, min, max] = want[f.name]!;
     assert.deepEqual([f.default, f.schema.minimum, f.schema.maximum], [def, min, max], f.key);
     assert.equal(f.projectOverridable, false, `${f.key} is machine-level`);
+  }
+});
+
+test("journal.mode is scan or shadow, defaults to shadow and rejects every other value", () => {
+  assert.equal(DEFAULTS.journal.mode, "shadow");
+  assert.equal(
+    resolveSettings({ journal: { mode: "scan" } }, undefined, false).settings.journal.mode,
+    "scan",
+  );
+  assert.equal(FIELD_BY_KEY.get("journal.mode")!.projectOverridable, false);
+  for (const bad of ["journal", "auto", "", 1]) {
+    const r = resolveSettings({ journal: { mode: bad } }, undefined, false);
+    assert.equal(r.settings.journal.mode, "shadow", String(bad));
+    assert.match(msgs(r), /journal\.mode/, String(bad));
   }
 });
 
