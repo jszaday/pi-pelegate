@@ -29,7 +29,7 @@ import type { LogFields, Logger } from "../ports/runtime.ts";
 import { fileReaders, loadSettings, piSettingsPaths } from "../settings/sources.ts";
 import type { Settings } from "../settings/schema.ts";
 import { PeerServiceImpl } from "../services/peers.ts";
-import { createJournalNotifier } from "../store/journal-notifier.ts";
+import { createProcessJournal } from "../store/journal-notifier.ts";
 import { claimProcessLock, ProcessLockOccupiedError } from "../store/lock.ts";
 import { FileMailboxStore, isSessionId } from "../store/mailbox.ts";
 import { FilePeerInboxCollector } from "../store/peer-gc.ts";
@@ -88,7 +88,7 @@ function journalNotifier(o: {
   logger: Logger;
   sessionId?: string;
 }) {
-  return createJournalNotifier({
+  return createProcessJournal({
     dataRoot: o.dataRoot,
     settings: o.settings,
     clock: o.clock,
@@ -266,7 +266,7 @@ async function run(
     settings: () => settings,
     clock,
     logger,
-    notices: journal,
+    notices: journal.notices,
   });
   const printAlert = (text: string, level: string) => err(`[${level}] ${text}`);
   const notifier = new FirstNoticeNotifier(hook ? withoutRefusalAlerts(printAlert) : printAlert);
@@ -351,6 +351,7 @@ async function run(
               peers,
               projectTrusted,
               alert: printAlert,
+              journal,
             })
           : undefined;
         const server = createMcpServer({
@@ -438,7 +439,7 @@ async function runChild(
           clock: ctx.clock,
           logger,
           sessionId: ctx.sessionId,
-        }),
+        }).notices,
     });
   } catch (error) {
     console.error(`pelegate mcp: ${error instanceof Error ? error.message : String(error)}`);

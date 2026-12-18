@@ -24,7 +24,13 @@
 //   since the notifier logs when it has no context). TODO(#49): P3. No persistent log;
 //   warnings are not visible anywhere. Current behavior: only errors reach the user.
 
-import { homedir } from "node:os";
+import { randomUUID } from "node:crypto";
+import { homedir, hostname } from "node:os";
+import { resolveHostIdentity } from "@jszaday/pelegate/adapters/host-identity";
+import {
+  createProcessJournal,
+  type ProcessJournal,
+} from "@jszaday/pelegate/store/journal-notifier";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resolveHcEndpoint, type HcEndpointFs } from "@jszaday/pelegate/backend/hc-endpoint";
 import { hcError } from "@jszaday/pelegate/backend/hc-rpc";
@@ -453,15 +459,43 @@ export function stayInactive(ctx: ExtensionContext, slot: NotifierSlot): void {
 /** What an owner session built; a start that failed part way has only some of it. */
 interface OwnerParts {
   base?: SessionBase;
+  journal?: ProcessJournal;
   side?: OwnerSide;
   widget?: StatusWidgetController;
   abort?: AbortController;
   started?: Promise<void>;
 }
 
+/**
+ * The change journal this process writes to: one notifier shared by every store the root builds,
+ * announcing in shadow mode and idle in scan mode. Closed last, after the stores stop writing.
+ */
+export function openProcessJournal(
+  deps: RootDeps,
+  base: SessionBase,
+  settings: () => Settings,
+  sessionId: string,
+): ProcessJournal {
+  return createProcessJournal({
+    dataRoot: base.dataRoot,
+    settings,
+    clock: deps.clock,
+    logger: base.logger,
+    host: () => {
+      const name = hostname();
+      const host = resolveHostIdentity(deps.env, name, homedir());
+      return host.ok ? { ok: true, hostId: host.hostId, hostname: name } : host;
+    },
+    runId: randomUUID,
+    pid: process.pid,
+    sessionId,
+    version: deps.pelegateVersion,
+  });
+}
+
 /** The wiring order: background start, widget, services, coalescer, notifier, hc, claim. */
 async function closeOwner(parts: OwnerParts, key: object, logger: Logger, clock: Clock) {
-  const { base, side, widget, abort, started } = parts;
+  const { base, side, widget, abort, started, journal } = parts;
   try {
     await runSteps(logger, [
       ["abort the background start", () => abort?.abort()],
@@ -476,6 +510,7 @@ async function closeOwner(parts: OwnerParts, key: object, logger: Logger, clock:
       ["stop the notice coalescer", () => side?.coalescer.stop()],
       ["detach the pi notifier", () => base?.detachNotifier()],
       ["close the hc client", () => base?.link.hc.close()],
+      ["close the change journal", () => journal?.close()],
     ]);
   } finally {
     releaseRuntime(key);
@@ -565,6 +600,8 @@ export function installOwnerRoot(pi: PiRootHost, deps: RootDeps): void {
         identity,
         pelegateVersion: deps.pelegateVersion,
       };
+      const journal = openProcessJournal(deps, base, () => settings, sessionId);
+      parts.journal = journal;
       const stores = buildStores({
         dataRoot: base.dataRoot,
         agentDir: base.agentDir,
@@ -573,6 +610,7 @@ export function installOwnerRoot(pi: PiRootHost, deps: RootDeps): void {
         clock: deps.clock,
         ids: deps.ids,
         logger: base.logger,
+        journal,
       });
       const catalogInput: CatalogInput = {
         agentDir: base.agentDir,

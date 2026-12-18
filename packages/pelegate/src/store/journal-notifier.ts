@@ -104,6 +104,37 @@ export function createJournalNotifier(options: JournalNotifierOptions): JournalN
   return new Notifier(options);
 }
 
+/**
+ * What a composition root builds once per process: the notifier every store it builds shares, and
+ * this host's identifier for the owner's shadow reader, resolved once through the same injected
+ * resolver (`store/` cannot import the host-identity adapter).
+ */
+export interface ProcessJournal {
+  notices: JournalNotifier;
+  /** The host identifier, or undefined when it cannot be resolved (the notifier then reports it). */
+  hostId(): string | undefined;
+  close(): void;
+}
+
+export function createProcessJournal(options: JournalNotifierOptions): ProcessJournal {
+  let resolved: HostResolution | undefined;
+  const host = (): HostResolution => {
+    if (resolved?.ok) return resolved;
+    const next = options.host();
+    if (next.ok) resolved = next;
+    return next;
+  };
+  const notices = new Notifier({ ...options, host });
+  return {
+    notices,
+    hostId: () => {
+      const result = host();
+      return result.ok ? result.hostId : undefined;
+    },
+    close: () => notices.close(),
+  };
+}
+
 class Notifier implements JournalNotifier {
   readonly #o: JournalNotifierOptions;
   readonly #fs: JournalFs;
