@@ -1385,8 +1385,8 @@ export class FileMailboxStore implements MailboxStore {
       if (refuse) {
         // Refused as readState refuses it: `path` is canonical exactly when the root still is. The
         // refusal is a property of the root, not of this state file, so it is reported on every scan
-        // and never remembered in `#broken` (#356): nothing under the swapped root is even statted,
-        // and a mailbox's earlier entry there is left as it was.
+        // and never remembered in `#broken` (#356): no state file under a refused root is statted,
+        // and a mailbox's existing `#broken` entry is kept.
         const error = refuse(path);
         pushIssue(issues, issueLimit, {
           mailbox: path,
@@ -1411,7 +1411,7 @@ export class FileMailboxStore implements MailboxStore {
         if (state && (scopeId === undefined || state.scopeId === scopeId))
           entries.push({ mailbox: path, state });
       } catch (error) {
-        // TODO(#358): a transient read error (EACCES on open, EMFILE, EIO, ESTALE) is remembered here too, so it is reported without a read until the state file is rewritten.
+        // TODO(#358): a transient read error (EACCES on open, EMFILE, EIO, ESTALE) is remembered like a corrupt state, so it is reported without a read until the state file is rewritten.
         if (broken?.signature !== signature) this.#broken.set(name, { signature, error });
         pushIssue(issues, issueLimit, {
           mailbox: path,

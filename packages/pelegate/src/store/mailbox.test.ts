@@ -1354,8 +1354,7 @@ test("a scan resolves the mailbox root's real path once, not once per mailbox (#
 test("a scan refuses every mailbox once the mailbox root is swapped for a symlink (#346)", () => {
   const mailboxes = threeMailboxes();
   // Built before the swap: a store built after it would take the link's target as its root. One
-  // store for each kind of scan; since #356 a refusal is not remembered, so the split is no longer
-  // required, but it keeps each kind's report its own.
+  // store per kind of scan keeps each report its own.
   const [fresh, cached, batched, reader] = [1, 2, 3, 4].map(storeOnWorkspace);
   const moved = join(ws.dir, "moved-mailboxes");
   renameSync(ws.mailboxRoot, moved);
@@ -1410,6 +1409,10 @@ test("a scan whose mailbox root cannot be resolved reports every mailbox with th
     t.mock.restoreAll();
     syncBuiltinESMExports();
   }
+  // Once the root resolves again, the same store finds every mailbox: the refusal is not remembered.
+  const recovered = fresh!.scan("scope-session");
+  assert.deepEqual(recovered.issues, []);
+  assert.deepEqual(recovered.entries.map((e) => e.mailbox).sort(), [...mailboxes].sort());
 });
 
 test("a batched scan refuses the mailboxes it reads after the root is swapped between batches (#346)", () => {
