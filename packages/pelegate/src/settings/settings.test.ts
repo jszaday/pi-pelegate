@@ -48,7 +48,7 @@ test("every default satisfies its own schema and bounds, and all constraints", (
   const get = (k: string) => d[k.split(".")[0]!]![k.split(".")[1]!]!;
   for (const c of CONSTRAINTS) {
     assert.ok(
-      [c.lesser, c.greater, ...(c.plusLargestOf ?? [])].every((k) => FIELD_BY_KEY.has(k)),
+      [c.lesser, c.greater].every((k) => FIELD_BY_KEY.has(k)),
       `${c.lesser}/${c.greater} exist`,
     );
     const need = constraintNeed(c, get);

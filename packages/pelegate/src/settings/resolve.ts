@@ -275,22 +275,15 @@ function adjustPair(
   const reserve = c.reserve ?? 0;
   const moved = c.adjust === "greater" ? c.greater : c.lesser;
   const other = c.adjust === "greater" ? c.lesser : c.greater;
-  // Only a rule that raises the greater side can add plusLargestOf (the Constraint type), so
-  // lowering the lesser side subtracts only the reserve.
   const next = c.adjust === "greater" ? need : Math.floor((hi - reserve) / factor);
-  // Both default means the pair is valid by construction, plusLargestOf keys at their maximums
-  // included (tests check both), so layer is never "default" here.
+  // Both default means the pair is valid by construction (a test checks it), so layer is never
+  // "default" here.
   const sourceOf = (key: string) => sources.get(key) ?? "default";
   const layer: Source = sourceOf(moved) !== "default" ? sourceOf(moved) : sourceOf(other);
   values.set(moved, next);
   sources.set(moved, layer);
   const times = factor === 1 ? "" : `${factor} x `;
-  const largest = (c.plusLargestOf ?? []).map((k) => `"${k}" = ${values.get(k) as number}`);
-  const plus =
-    (reserve ? ` + ${reserve}` : "") +
-    (largest.length === 0
-      ? ""
-      : ` + ${largest.length > 1 ? "the larger of " : ""}${largest.join(" and ")}`);
+  const plus = reserve ? ` + ${reserve}` : "";
   issues.push({
     key: moved,
     layer: layer === "default" ? "global" : layer,

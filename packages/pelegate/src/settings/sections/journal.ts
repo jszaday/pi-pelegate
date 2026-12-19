@@ -124,7 +124,7 @@ export const journalSection = section({
     minimum: 2000,
     maximum: 1800000,
     description:
-      "Age at which a presence record counts as absent: a writer that missed this long is treated as gone, and a series with such a record may be removed. Raised to twice journal.registryRefreshMs if lower, so one missed refresh never looks like absence. Also raised to twice journal.noticeGraceMs plus the backstop poll's interval (the larger of mailbox.watchFallbackPollMs and mailbox.watchFallbackPollMaxMs) if lower. In journal mode a failing writer, or one of this host proven dead by its series lock, excuses a change the reconcile scan found when its record was fresh by this age at the start of the interval the change was made in.",
+      "Age at which a presence record counts as absent: a writer that missed this long is treated as gone, and a series with such a record may be removed. Raised to twice journal.registryRefreshMs if lower, so one missed refresh never looks like absence. In journal mode a failing writer, or one of this host proven dead by its series lock, excuses a change the reconcile scan found when its record was fresh by this age at the start of the interval the change was made in.",
   }),
   wakeMinIntervalMs: ms({
     default: 100,

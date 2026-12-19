@@ -94,7 +94,7 @@ export const DEFAULTS: Settings = (() => {
 
 /**
  * `lesser <= greater`, or `lesser < greater` when `strict`; `lesser + reserve <= greater` with a
- * `reserve`; in full, `lesser * factor + reserve + max(plusLargestOf) <= greater` (`constraintNeed`).
+ * `reserve`; in full, `lesser * factor + reserve <= greater` (`constraintNeed`).
  */
 interface ConstraintBase {
   lesser: string;
@@ -116,24 +116,8 @@ interface ConstraintBase {
  * A rule with `adjust` resolves a broken pair by moving one side to the nearest value that satisfies
  * it (raise the greater or lower the lesser) instead of dropping values to a lower layer. The moved
  * key's bounds must admit the result at the other key's own bounds, which a test checks.
- * `plusLargestOf` is allowed only on a rule that raises the greater side: the drop path and the
- * lowering arithmetic do not account for it, so the type keeps it off them.
  */
-export type Constraint = ConstraintBase &
-  (
-    | { adjust?: "lesser"; plusLargestOf?: never }
-    | {
-        adjust: "greater";
-        /**
-         * Keys whose largest value the lesser side also needs, such as a poll interval that delays
-         * when the lesser's clock starts. The largest, not the sum, because they are alternatives: the
-         * backstop poll's interval is the larger of its base and its maximum
-         * (`mailbox.watchFallbackPollMaxMs` is raised to `mailbox.watchFallbackPollMs` in code when
-         * lower). These keys never move.
-         */
-        plusLargestOf?: readonly string[];
-      }
-  );
+export type Constraint = ConstraintBase & { adjust?: "lesser" | "greater" };
 
 /**
  * Bytes a tool-approval request record needs besides its arguments: the envelope, ids, tool name
@@ -152,8 +136,7 @@ export const JOURNAL_FRAME_PREFIX_RESERVE_BYTES = 20;
 
 /** The value `c.greater` must reach (or exceed, when strict), given a reader of the other values. */
 export function constraintNeed(c: Constraint, value: (key: string) => number): number {
-  const plus = c.plusLargestOf ? Math.max(...c.plusLargestOf.map(value)) : 0;
-  return value(c.lesser) * (c.factor ?? 1) + (c.reserve ?? 0) + plus;
+  return value(c.lesser) * (c.factor ?? 1) + (c.reserve ?? 0);
 }
 
 export const CONSTRAINTS: readonly Constraint[] = [
@@ -187,19 +170,6 @@ export const CONSTRAINTS: readonly Constraint[] = [
     adjust: "lesser",
   },
   { lesser: "journal.noticeGraceMs", greater: "journal.reconcileMs", factor: 2, adjust: "lesser" },
-  // After the grace rule, so it sees the grace that rule may have lowered. The walk sees a change up
-  // to one backstop poll after its rename, and the shadow settles it on a poll that runs every
-  // grace, so up to two graces later; a dropping writer's registry record must still be fresh then.
-  // That covers drops up to the moment the record stops refreshing; a failing writer's record keeps
-  // refreshing until recovery or close (#303), so journal.retryMs need not be in this sum (it would
-  // not fit within the stale age's bounds).
-  {
-    lesser: "journal.noticeGraceMs",
-    greater: "journal.registryStaleMs",
-    factor: 2,
-    plusLargestOf: ["mailbox.watchFallbackPollMs", "mailbox.watchFallbackPollMaxMs"],
-    adjust: "greater",
-  },
   {
     lesser: "mailbox.gcIntervalMs",
     greater: "journal.quietWindowMs",
