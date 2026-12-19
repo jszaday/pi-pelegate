@@ -176,7 +176,6 @@ test("a batch without reasons runs no scan", async () => {
         mailbox: "a".repeat(32),
         notices: 1,
         kinds: ["state"],
-        gapsUs: [],
         scopes: [],
         unscoped: true,
       },
