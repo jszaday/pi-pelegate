@@ -35,6 +35,7 @@ export function productionDeps(): RootDeps {
     claudeMainPath: require.resolve("@jszaday/pelegate/cli/main"),
     bundledAgentsDir: BUNDLED_AGENTS_DIR,
     uid: process.getuid?.() ?? 0,
+    platform: process.platform,
     agentDir: piAgentDir,
     endpointFs: nodeEndpointFs,
     hcClient: ({ endpoint, settings, logger }) =>
