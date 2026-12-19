@@ -109,6 +109,7 @@ for (const mode of ["shadow", "scan"] as const) {
           });
         },
         poll: () => follower.poll(),
+        wakeOnChange: () => follower.wakeOnChange(),
         close: () => follower.close(),
       },
     };
@@ -179,6 +180,7 @@ for (const mode of ["shadow", "scan"] as const) {
           return follower.subscribe(fn);
         },
         poll: () => follower.poll(),
+        wakeOnChange: () => follower.wakeOnChange(),
         close: () => follower.close(),
       },
     };

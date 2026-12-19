@@ -30,6 +30,7 @@ test("journal defaults and bounds are those of design section 12.8", () => {
     retryMs: [60000, 1000, 3600000],
     appendAttempts: [2, 1, 5],
     queueMaxNotices: [1024, 16, 65536],
+    wakeMinIntervalMs: [100, 0, 1000],
   };
   const journal = FIELDS.filter((f) => f.section === "journal" && f.name !== "mode");
   assert.deepEqual(journal.map((f) => f.name).sort(), Object.keys(want).sort());

@@ -33,14 +33,34 @@
 // - A torn tail is "completed" only when bytes beyond the cursor existed before the pass began (so
 //   the reader could not consume them) and a later pass moved past them without a torn-tail gap.
 //   Bytes a writer appended during a pass are not torn.
-// - Polls are driven by the callers; there is no timer here. Every subscriber receives every batch,
-//   so two consumers polling share one read. See section 13, slice 6b, for who drives polls when
-//   consumers want different cadences.
+// - Polls are driven by the callers; the follower's only timer is the early poll below. Every
+//   subscriber receives every batch, so two consumers polling share one read. See section 13,
+//   slice 6b, for who drives polls when consumers want different cadences.
+// - Early polls (#310, section 5.4): while a caller holds `wakeOnChange`, the follower keeps one
+//   `fs.watch` per directory where a change can mean news: the journal directory (the marker: the
+//   journal created, reset or bumped), the epoch directory (a new host), each host directory (a new
+//   series) and each series directory that is not retired (an append, or the next segment). One
+//   non-recursive watch per directory, since a directory watch reports changes to the files in it
+//   and recursive watching is not portable to Linux on every supported Node version; never one per
+//   segment file, and none per mailbox. A watch event runs one poll on a zero-delay timer, at most
+//   one per `journal.wakeMinIntervalMs` after the last poll, so a burst of events, or an event
+//   that arrives while a poll is pending, costs one poll; a poll run for any other reason cancels
+//   the pending one, since it reads the same bytes. The poll is delivered like any other, so a
+//   caller that re-arms its timer on every batch (the owner watcher) does not poll again after it.
+//   The set of watches follows what each poll found; when a poll adds one, it polls early once
+//   more, so a write between the read and the watch waits for no timer.
+// - The watch is only an optimization: inotify and its peers do not report writes made on another
+//   host of a network mount, so callers keep their timer, and every behaviour above holds without
+//   it. A watch that cannot be set up (other than for a missing directory, which the next poll
+//   retries) or that fails later is closed, logged once per distinct cause, and not tried again on
+//   that directory for `mailbox.watchFallbackPollMs`; it never schedules a poll, so a failing watch
+//   cannot spin, and it pins nothing, since the next attempt after that interval may succeed.
 // - Never throws into a caller or a subscriber: every entry point is wrapped, each subscriber is
 //   called in its own catch, a repeated failure is logged once per distinct message, and a pass does
 //   one listing per host plus the new bytes per series.
-import { join } from "node:path";
-import type { Clock, Logger } from "../ports/runtime.ts";
+import { lstatSync, watch } from "node:fs";
+import { basename, join } from "node:path";
+import type { Clock, Logger, TimerHandle } from "../ports/runtime.ts";
 import type {
   ChangedMailbox,
   JournalBatch,
@@ -68,7 +88,72 @@ export interface JournalFollowerOptions {
   clock: Clock;
   logger?: Logger;
   fs?: JournalFs;
+  /** Starts a watch on one directory (`nodeWatchDir` by default); a test injects a stand-in. */
+  watchDir?: WatchDir;
 }
+
+/**
+ * A watch on one directory: `onEvent` on any change in it, `onError` when the watch fails later.
+ * The directory itself being removed or replaced must reach `onError` as a not-found error
+ * (`ENOENT`), so the follower drops the watch and sets up a new one on whatever is at the path.
+ */
+export type WatchDir = (
+  dir: string,
+  onEvent: () => void,
+  onError: (error: unknown) => void,
+) => { close(): void };
+
+/** The part of node's `fs.watch` that `watchDirWith` uses; a test injects a stand-in. */
+export type FsWatch = (
+  dir: string,
+  options: { persistent: boolean },
+  listener: (event: string, name: string | Buffer | null) => void,
+) => { on(event: "error", listener: (error: unknown) => void): unknown; close(): void };
+
+/** What makes a directory the same one: device, inode and birth time, or undefined when it is gone. */
+export const dirIdentity = (dir: string): string | undefined => {
+  const st = lstatSync(dir, { bigint: true, throwIfNoEntry: false });
+  return st ? `${st.dev}:${st.ino}:${st.birthtimeNs}` : undefined;
+};
+
+/**
+ * A directory watch on `fsWatch`, not persistent, so a watch never keeps a process alive. On Linux
+ * a watched directory that is removed reports `rename` with its own name and then nothing, not an
+ * `error`, even once a new directory is made at the same path (#310 review). On macOS FSEvents also
+ * reports `rename` with the directory's own name for a directory that is still there, for example
+ * the late report of its creation (#323), and a watch set up again rebuilds the process's shared
+ * FSEvents stream, which loses events. So an event with the directory's own name is reported as not
+ * found only when the path is gone or holds another directory than the one watched (device, inode
+ * and birth time differ). The birth time tells apart a new directory that reuses the old inode; on a
+ * file system with no birth time that also reuses it at once, the dead watch stays, and the poll
+ * still reads everything.
+ */
+export function watchDirWith(
+  fsWatch: FsWatch,
+  identify: (dir: string) => string | undefined = dirIdentity,
+): WatchDir {
+  return (dir, onEvent, onError) => {
+    const self = basename(dir);
+    // Taken before the watch: a replacement in between costs one watch set up again, never a miss.
+    const watched = identify(dir);
+    const watcher = fsWatch(dir, { persistent: false }, (event, name) => {
+      onEvent();
+      if (event !== "rename" || name === null || String(name) !== self) return;
+      if (identify(dir) !== watched)
+        onError(Object.assign(new Error(`${dir} was removed or replaced`), { code: "ENOENT" }));
+    });
+    watcher.on("error", onError);
+    return watcher;
+  };
+}
+
+/**
+ * Node's `fs.watch` through `watchDirWith`. On macOS FSEvents reports no append to a file held open,
+ * so there a series directory's watch wakes the follower for a rotation but not for an append, which
+ * waits for the caller's timer poll (docs/design-mailbox-journal.md section 5.4).
+ * TODO(#329): an early wake for appends on macOS, if its latency is reported as a problem.
+ */
+export const nodeWatchDir: WatchDir = watchDirWith(watch);
 
 const REGISTRY_DIR = "registry"; // pelegate-protocol: the presence registry directory directly under the journal directory
 /** Reasons after which a series cannot be read again until its files change. */
@@ -91,6 +176,8 @@ interface SeriesState {
   brokenReason?: string;
   /** When the series was last seen to have something new (or was found), for retiring quiet ones. */
   growthAt: number;
+  /** Its last pass found it retired: its writer is gone, so its directory is not watched. */
+  retired?: boolean;
   /** The reader must resume at the series' recorded end before it reads: the last lookup failed. */
   endPending?: boolean;
   /** The failure this series is in, already reported: the same one on a later poll is not news. */
@@ -131,10 +218,22 @@ class Follower implements JournalFollower {
   readonly #drops = new Map<string, { dropped: number; failing: boolean }>();
   /** The batch of the poll in progress. */
   #draft: Draft | undefined;
+  readonly #watchDir: WatchDir;
+  /** Open `wakeOnChange` holds; the watches exist only while there is one. */
+  #holds = 0;
+  /** Host directory names the last listing of the epoch directory found. */
+  #hosts: string[] = [];
+  readonly #watchers = new Map<string, { close(): void }>();
+  /** Directories whose watch failed (not for absence): the time before which it is not tried again. */
+  readonly #watchRetryAt = new Map<string, number>();
+  #wakeTimer: TimerHandle | undefined;
+  /** When the last poll began, so early polls keep `journal.wakeMinIntervalMs` apart. */
+  #polledAt: number | undefined;
 
   constructor(o: JournalFollowerOptions) {
     this.#o = o;
     this.#fs = o.fs ?? nodeJournalFs;
+    this.#watchDir = o.watchDir ?? nodeWatchDir;
   }
 
   subscribe(subscriber: JournalSubscriber): () => void {
@@ -149,6 +248,10 @@ class Follower implements JournalFollower {
     if (this.#closed || this.#polling) return;
     this.#polling = true;
     try {
+      // This poll reads whatever an early poll was pending for.
+      this.#wakeTimer?.cancel();
+      this.#wakeTimer = undefined;
+      this.#polledAt = this.#o.clock.now();
       let batch: JournalBatch | undefined;
       try {
         batch = this.#read();
@@ -158,6 +261,9 @@ class Follower implements JournalFollower {
         if (this.#draft) batch = this.#finish(this.#draft, true, false);
       }
       this.#draft = undefined;
+      // Before the delivery, which can take a while: a write after the read and before the watch
+      // is covered by the early poll a new watch asks for.
+      if (this.#holds > 0 && this.#attach() > 0) this.#wake();
       if (batch) this.#deliver(batch);
     } finally {
       this.#draft = undefined;
@@ -165,10 +271,25 @@ class Follower implements JournalFollower {
     }
   }
 
+  wakeOnChange(): () => void {
+    if (this.#closed) return () => undefined;
+    this.#holds += 1;
+    // What the last poll found, or the journal directory before any: the next poll adds the rest.
+    if (this.#attach() > 0) this.#wake();
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.#holds -= 1;
+      if (this.#holds === 0) this.#unwatch();
+    };
+  }
+
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
     this.#subscribers = [];
+    this.#unwatch();
     for (const state of this.#series.values()) state.reader.resume(undefined);
     this.#series.clear();
   }
@@ -259,6 +380,7 @@ class Follower implements JournalFollower {
   #goInert(): void {
     this.#sawInert = true;
     this.#epoch = undefined;
+    this.#hosts = [];
     this.#series.clear();
   }
 
@@ -287,8 +409,10 @@ class Follower implements JournalFollower {
     const root = epochPath(this.#o.journalDir, epoch);
     const found = new Set<string>();
     let complete = true;
+    const hosts: string[] = [];
     for (const host of this.#listNames(root, () => (complete = false))) {
       if (!isHostId(host)) continue;
+      hosts.push(host);
       for (const series of this.#listNames(join(root, host), () => (complete = false))) {
         if (!isIdentifier(series)) continue;
         const key = `${host}/${series}`;
@@ -297,6 +421,7 @@ class Follower implements JournalFollower {
         this.#open(join(root, host, series), epoch, host, series, draft);
       }
     }
+    this.#hosts = hosts;
     return complete ? found : undefined;
   }
 
@@ -373,9 +498,10 @@ class Follower implements JournalFollower {
     // Bound of an idle pass (the owner polls it on every watch event): a retired series costs no
     // call, a series with nothing new costs two stats (its segment's size and whether a next one
     // exists, which is exactly what the reader would look at first), and only a series with news is
-    // opened. The follower reads only in shadow mode (journal.mode), which is opt-in.
+    // opened. The follower reads in every mode but scan (journal.mode).
     const cursor = state.reader.cursor();
-    if (cursor && this.#retired(state, now, draft)) return;
+    state.retired = cursor !== undefined && this.#retired(state, now, draft);
+    if (state.retired) return;
     // Where the pass starts and how many bytes were there to read: a fresh reader starts at the lowest segment.
     const segmentBefore = cursor?.segment ?? this.#lowestSegment(state);
     const sizeBefore = segmentBefore === undefined ? undefined : this.#sizeOf(state, segmentBefore);
@@ -649,6 +775,121 @@ class Follower implements JournalFollower {
         segment: gap.segment,
         offset: gap.offset,
       });
+    } catch {}
+  }
+
+  // -- early polls (#310) ---------------------------------------------------------------------
+
+  /** The directories where a change can mean news, from what the last poll found (see the header). */
+  #watchDirs(): string[] {
+    // TODO(#320): scan mode reads no journal, so it watches none; this goes with scan mode.
+    if (this.#o.settings().journal.mode === "scan") return [];
+    const dirs = [this.#o.journalDir];
+    if (this.#epoch === undefined) return dirs;
+    const root = epochPath(this.#o.journalDir, this.#epoch);
+    dirs.push(root);
+    for (const host of this.#hosts) dirs.push(join(root, host));
+    for (const state of this.#series.values()) if (!state.retired) dirs.push(state.dir);
+    return dirs;
+  }
+
+  /** Closes the watches no longer wanted and opens the missing ones; returns how many it opened. */
+  #attach(): number {
+    let added = 0;
+    try {
+      const wanted = new Set(this.#watchDirs());
+      for (const [dir, watcher] of this.#watchers) {
+        if (wanted.has(dir)) continue;
+        this.#watchers.delete(dir);
+        this.#closeWatcher(watcher);
+      }
+      for (const dir of this.#watchRetryAt.keys())
+        if (!wanted.has(dir)) this.#watchRetryAt.delete(dir);
+      const now = this.#o.clock.now();
+      for (const dir of wanted) {
+        if (this.#watchers.has(dir)) continue;
+        const retryAt = this.#watchRetryAt.get(dir);
+        if (retryAt !== undefined && now < retryAt) continue;
+        let watcher: { close(): void } | undefined;
+        let failed = false;
+        try {
+          watcher = this.#watchDir(
+            dir,
+            () => this.#wake(),
+            (error) => {
+              failed = true;
+              this.#watchFailed(dir, watcher, error);
+            },
+          );
+        } catch (error) {
+          this.#watchFailed(dir, undefined, error);
+          continue;
+        }
+        if (failed) {
+          this.#closeWatcher(watcher);
+          continue;
+        }
+        this.#watchers.set(dir, watcher);
+        this.#watchRetryAt.delete(dir);
+        added += 1;
+      }
+    } catch (error) {
+      this.#reportOnce("watch", error);
+    }
+    return added;
+  }
+
+  /** A watch that failed: closed, left to the poll for mailbox.watchFallbackPollMs, logged once per cause. */
+  #watchFailed(dir: string, watcher: { close(): void } | undefined, error: unknown): void {
+    try {
+      if (watcher !== undefined && this.#watchers.get(dir) === watcher) this.#watchers.delete(dir);
+      this.#closeWatcher(watcher);
+      if (this.#closed || this.#holds === 0) return;
+      // Absent (not created yet, or removed under its watch) is no failure: the next poll's attach
+      // follows the listing and tries again.
+      if (isNotFound(error)) {
+        this.#watchRetryAt.delete(dir);
+        return;
+      }
+      const { watchFallbackPollMs } = this.#o.settings().mailbox;
+      this.#watchRetryAt.set(dir, this.#o.clock.now() + watchFallbackPollMs);
+      const code = (error as { code?: unknown } | null)?.code;
+      const cause = typeof code === "string" ? code : errorText(error);
+      this.#warnOnce(
+        `watch: ${cause}`,
+        `journal follower: a file-system watch on ${dir} failed (${errorText(error)}); notices written on this host are read at the next poll (every mailbox.watchFallbackPollMs) instead of at once, and the watch is tried again after that interval. On Linux, ENOSPC means the inotify watch limit (fs.inotify.max_user_watches) is reached. Another directory failing for the same cause is not logged again.`,
+      );
+    } catch {}
+  }
+
+  /** Schedules one early poll, unless one is pending; never throws, since a watch callback calls it. */
+  #wake(): void {
+    try {
+      if (this.#closed || this.#holds === 0 || this.#wakeTimer !== undefined) return;
+      const gap = this.#o.settings().journal.wakeMinIntervalMs;
+      const since = this.#polledAt === undefined ? gap : this.#o.clock.now() - this.#polledAt;
+      // A clock that stepped back waits one interval at most.
+      const delay = Math.min(gap, Math.max(0, gap - since));
+      this.#wakeTimer = this.#o.clock.setTimeout(() => {
+        this.#wakeTimer = undefined;
+        this.poll();
+      }, delay);
+    } catch (error) {
+      this.#reportOnce("wake", error);
+    }
+  }
+
+  #unwatch(): void {
+    this.#wakeTimer?.cancel();
+    this.#wakeTimer = undefined;
+    for (const watcher of this.#watchers.values()) this.#closeWatcher(watcher);
+    this.#watchers.clear();
+    this.#watchRetryAt.clear();
+  }
+
+  #closeWatcher(watcher: { close(): void } | undefined): void {
+    try {
+      watcher?.close();
     } catch {}
   }
 
