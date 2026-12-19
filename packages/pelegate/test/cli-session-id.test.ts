@@ -2,17 +2,14 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { shortRoot } from "./support/short-root.ts";
 
 const MAIN = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
 
 function run(sessionId: string, t: { after(fn: () => void): void }) {
-  const dir = mkdtempSync(join(tmpdir(), "pelegate-session-id-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = shortRoot(t);
   return spawnSync(process.execPath, [MAIN, "whoami"], {
     encoding: "utf8",
     env: {

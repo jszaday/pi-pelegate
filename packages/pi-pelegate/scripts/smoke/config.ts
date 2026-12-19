@@ -29,8 +29,6 @@ export const SMOKE = {
    * timeouts.totalMs plus teardown, so this is several times that).
    */
   pruneMinAgeMs: 900_000,
-  /** herdr-core's sun_path limit (108 bytes including the trailing NUL). */
-  socketPathMaxBytes: 107,
   prompt:
     "Spawn a child who spawns a child who spawns a child who writes a haiku, then bubbles it up, then report the great-grandchild's haiku back to me.",
   timeouts: {
