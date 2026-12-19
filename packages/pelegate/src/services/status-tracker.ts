@@ -50,8 +50,10 @@
 //   failure is never taken for a removal and the scan's failure handling applies. While the last
 //   scan failed, every reload is a full read, so the scan is retried on the next change. On NFS a
 //   cached state a named reload read can be up to `mailbox.stateCacheMaxMs` behind another host's
-//   write; the next reconcile scan reads it fresh, and a later cached read of the same run that is
-//   older than what the index holds does not replace it (see `#readNamed`).
+//   write; the next reconcile scan reads it fresh, and a later named read of the same run that is
+//   older than what the index holds does not replace it (see `#readNamed`). The tracker's own
+//   cached full reads (`#readScope`) have no such guard, so they can step a view back until the
+//   next reconcile scan.
 // - Mailbox changes come from the change journal (#280, docs/design-mailbox-journal.md section
 //   13, slice 7): the tracker hears the process's journal follower. Each mailbox a batch names goes
 //   to `noteMailboxChange` (through `MailboxStore.mailboxNamed`), unless its notices all carry
@@ -782,6 +784,9 @@ export class StatusTrackerService implements StatusTracker {
         ? this.#readNamed()
         : undefined) ?? this.#readScope();
     if (scope === undefined) return true;
+    // A full read (this pass, or a relist, a settle, the backstop) is the view pass a reconcile scan
+    // asked for: a pending one would only repeat it.
+    if (!targeted) this.#indexPass = false;
     const entries = scope.filter((e) => e.state.ownerSessionId === identity.sessionId);
     this.#usage = indexUsage(
       scope.map(({ state }) => ({
@@ -860,7 +865,8 @@ export class StatusTrackerService implements StatusTracker {
       // state another host wrote can be up to mailbox.stateCacheMaxMs late when it is read. The
       // reconcile scan reads every state fresh (#365, `#onReconcile`), so a cached state is looked
       // at afresh within journal.reconcileMs, and a named read does not step back from it (see
-      // `#readNamed`).
+      // `#readNamed`). This listing itself has no such guard: it can replace a fresher state with
+      // an older cached one until the next reconcile scan.
       scope = store.scan(identity.scopeId, { cached: true }).entries;
     } catch (error) {
       this.#stale = true;
@@ -904,7 +910,10 @@ export class StatusTrackerService implements StatusTracker {
    * always has. A failed read is never taken for a gone mailbox. A cached state of the same run that
    * is older (`updatedAt`) than the one the index holds does not replace it: on NFS the state cache
    * can serve a file older than the one a reconcile scan read fresh, and the view must not step
-   * back to it.
+   * back to it. `updatedAt` comes from several writers' clocks (the owner's and the child's, on
+   * hosts that may differ): a clock stepped back, or skew between hosts, can make a state that is
+   * truly newer look older and be refused here, until the next reconcile scan replaces the index
+   * (within `journal.reconcileMs`).
    */
   #readNamed(): MailboxEntry[] | undefined {
     const { store, identity } = this.#d;

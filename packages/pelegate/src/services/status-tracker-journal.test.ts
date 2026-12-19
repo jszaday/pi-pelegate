@@ -746,7 +746,7 @@ test("status journal (#365): a name pending when a scan arrives keeps its own re
 
 // Mutation tried: the deferred pass reading the views from the scan's entries rather than the index
 // as it stands (named reads since the scan dropped). Fails: the view steps back to the listing.
-test("status journal (#365): a named read between a scan and its view pass is kept by the pass", async (t) => {
+test("status journal (#365): a name heard between a scan and its view pass is read into the index before the pass", async (t) => {
   const { w, tracker, follower, scheduler } = setup(t);
   const { busy } = await fleet(w);
   await tracker.start();
@@ -762,6 +762,24 @@ test("status journal (#365): a named read between a scan and its view pass is ke
   await w.clock.advanceAsync(w.settings.health.staleScanMs);
   await settle();
   assert.equal(rowOf(tracker, "busy")?.contextPercent, 30, "and nothing later steps it back");
+});
+
+// Mutation tried: `#load` leaving a pending index pass in place after a full read. Fails: the
+// finished agent's content signature is taken a second time when the pending pass runs.
+test("status journal (#365): a full read while a scan's view pass is pending makes that pass unnecessary", async (t) => {
+  const { w, tracker, scheduler } = setup(t);
+  const { done } = await fleet(w);
+  await tracker.start();
+  await settle();
+  await reloaded(w);
+  const { checked } = readSpies(t, w);
+  scheduler.scan(w.clock.now()); // the view pass is pending
+  w.hc.injectMissed(); // an hc snapshot and its relist: full reads, before the pass is due
+  await settle();
+  const afterFullReads = checked(done.mailbox);
+  assert.ok(afterFullReads > 0, "the full reads passed over the views");
+  await reloaded(w);
+  assert.equal(checked(done.mailbox), afterFullReads, "the pending pass did not run again");
 });
 
 // Mutations tried: `#scan` calling `#load()` unconditionally (fails the first half: every tick
