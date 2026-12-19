@@ -14,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { resolveHcEndpoint } from "@jszaday/pelegate/backend/hc-endpoint";
 import { useShortTmpdir } from "@jszaday/pelegate/testing/short-root";
 import { SMOKE } from "../../scripts/smoke/config.ts";
 import { assertIsolated, isolatedEnv, pruneKeptRuns, socketFor } from "../../scripts/smoke/env.ts";
@@ -92,7 +93,49 @@ test("assertIsolated refuses each leak with a cause and an action", (t) => {
   const long = `${iso.dirs.base}/${"x".repeat(120)}`;
   assert.throws(
     () => assertIsolated({ ...iso.env, XDG_RUNTIME_DIR: long }, iso.dirs.base, parent, 1000),
-    /over herdr-core's 107-byte limit/,
+    /holds at most \d+; .*set TMPDIR to a shorter directory/s,
+  );
+});
+
+// #325: the guard's socket-path limit is hc-endpoint's, not a second constant. Probe the exact
+// boundary on this platform: the longest session name hc-endpoint accepts passes the guard, one
+// byte more is refused by both.
+test("assertIsolated and hc-endpoint accept and refuse the same socket path lengths", (t) => {
+  const iso = isolatedEnv(parent, 1000);
+  t.after(() => rmSync(iso.dirs.base, { recursive: true, force: true }));
+  const fs = {
+    readText: () => undefined,
+    isDir: () => false,
+    realpath: () => undefined,
+  };
+  const accepts = (socket: string): boolean => {
+    try {
+      resolveHcEndpoint(
+        {
+          env: { HC_SOCKET: socket },
+          socketPathSetting: "",
+          uid: 1000,
+          platform: process.platform,
+        },
+        fs,
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const withSession = (n: number): NodeJS.ProcessEnv => ({
+    ...iso.env,
+    HC_SESSION: `pelegate-smoke-${"x".repeat(n)}`,
+  });
+  let n = 0;
+  while (accepts(socketFor(withSession(n + 1)))) n += 1;
+  assert.ok(n > 0, "the temp base leaves room for a session name");
+  const ok = withSession(n);
+  assert.equal(assertIsolated(ok, iso.dirs.base, parent, 1000), socketFor(ok));
+  assert.throws(
+    () => assertIsolated(withSession(n + 1), iso.dirs.base, parent, 1000),
+    /holds at most \d+/,
   );
 });
 
