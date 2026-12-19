@@ -230,10 +230,14 @@ export interface MailboxStore {
   watch(mailbox: MailboxId, onChange: () => void): Unsubscribe;
 
   /**
-   * A string that differs whenever anything in the mailbox changed: its state, records and processed
-   * marks. Lists and stats files and reads none, so it is far cheaper than reading the mailbox.
+   * For each of `mailboxes`, a string that differs whenever anything in the mailbox changed: its
+   * state, records and processed marks. Lists and stats files and reads none, so it is far cheaper
+   * than reading the mailbox. Each id is checked as every managed operation checks it (directly
+   * under the mailbox or peers root, `PATH_UNMANAGED` otherwise), but the check resolves each
+   * distinct parent once per call, not once per id (#355). Never throws: an id that is refused, or
+   * whose signature cannot be taken, is absent from the map, which is keyed by the ids as given.
    */
-  contentSignature(mailbox: MailboxId): string;
+  contentSignatures(mailboxes: readonly MailboxId[]): ReadonlyMap<MailboxId, string>;
 
   /**
    * Every mailbox with a readable state, optionally only those of `scopeId`, plus problems found.

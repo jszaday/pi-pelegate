@@ -323,9 +323,18 @@ export class FileMailboxStore implements MailboxStore {
     const path = resolve(mailbox);
     // The parent is compared by real path, so a symlinked spelling of a root is still managed
     // and every caller ends up keying locks on the same canonical directory string.
-    const parent = realpathAllowingMissing(dirname(path));
-    if (parent !== this.#mailboxRoot && parent !== this.#peersRoot) throw this.#unmanaged(path);
-    return join(parent, basename(path));
+    return this.#managedUnder(path, realpathAllowingMissing(dirname(path)));
+  }
+
+  /**
+   * The rest of `#assertManaged`, given the real path of the resolved `path`'s parent: the managed
+   * path, or `PATH_UNMANAGED` when that parent is neither root. Shared with `contentSignatures`,
+   * which resolves each distinct parent once per call (#355).
+   */
+  #managedUnder(path: string, realParent: string): string {
+    if (realParent !== this.#mailboxRoot && realParent !== this.#peersRoot)
+      throw this.#unmanaged(path);
+    return join(realParent, basename(path));
   }
 
   #unmanaged(path: string): MailboxError {
@@ -1053,11 +1062,31 @@ export class FileMailboxStore implements MailboxStore {
     return this.#observe(dirs, onChange);
   }
 
-  contentSignature(mailbox: MailboxId): string {
-    const path = this.#assertManaged(mailbox);
-    return [path, ...this.#directories.map((d) => join(path, d))]
-      .map((dir) => directorySignature(dir))
-      .join("|");
+  contentSignatures(mailboxes: readonly MailboxId[]): ReadonlyMap<MailboxId, string> {
+    // The check `#assertManaged` makes, with each distinct parent (as it resolves it) resolved by
+    // real path once for this call instead of once per id (#355). A parent that fails to resolve
+    // leaves its ids out, and so does an id that is refused or whose directories cannot be listed.
+    const parents = new Map<string, string | undefined>();
+    const signatures = new Map<MailboxId, string>();
+    for (const mailbox of mailboxes) {
+      try {
+        const path = resolve(mailbox);
+        const parent = dirname(path);
+        if (!parents.has(parent)) parents.set(parent, realpathOrUndefined(parent));
+        const realParent = parents.get(parent);
+        if (realParent === undefined) continue;
+        const managed = this.#managedUnder(path, realParent);
+        signatures.set(
+          mailbox,
+          [managed, ...this.#directories.map((d) => join(managed, d))]
+            .map((dir) => directorySignature(dir))
+            .join("|"),
+        );
+      } catch {
+        // Absent: the caller reads such a mailbox in full, which reports why it cannot.
+      }
+    }
+    return signatures;
   }
 
   /** Remembers a directory's scope in memory and marks the scope index for writing if it is news. */
@@ -1684,6 +1713,15 @@ function signatureOf(info: Stats): string {
 function fileSignature(path: string): string {
   const stat = statOf(path);
   return "info" in stat ? signatureOf(stat.info) : MISSING_SIGNATURE;
+}
+
+/** `realpathAllowingMissing`, or undefined when it throws (EACCES, a symlink loop). */
+function realpathOrUndefined(path: string): string | undefined {
+  try {
+    return realpathAllowingMissing(path);
+  } catch {
+    return undefined;
+  }
 }
 
 function directorySignature(directory: string): string {
