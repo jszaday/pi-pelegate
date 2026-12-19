@@ -324,12 +324,30 @@ export class FileMailboxStore implements MailboxStore {
     // The parent is compared by real path, so a symlinked spelling of a root is still managed
     // and every caller ends up keying locks on the same canonical directory string.
     const parent = realpathAllowingMissing(dirname(path));
-    if (parent !== this.#mailboxRoot && parent !== this.#peersRoot)
-      throw new MailboxError(
-        "PATH_UNMANAGED",
-        `${path} is not a directory directly under the mailbox root ${this.#mailboxRoot} or the peers root ${this.#peersRoot}; use a path from locate() or peerInbox()`,
-      );
+    if (parent !== this.#mailboxRoot && parent !== this.#peersRoot) throw this.#unmanaged(path);
     return join(parent, basename(path));
+  }
+
+  #unmanaged(path: string): MailboxError {
+    return new MailboxError(
+      "PATH_UNMANAGED",
+      `${path} is not a directory directly under the mailbox root ${this.#mailboxRoot} or the peers root ${this.#peersRoot}; use a path from locate() or peerInbox()`,
+    );
+  }
+
+  /**
+   * The check `#assertManaged` makes, for the mailbox root itself: a scan builds every path it reads
+   * as `join(#mailboxRoot, name)`, so the real path of each one's parent is the root's (#346). It
+   * returns the error each of the scan's paths would get when the root no longer resolves to itself
+   * (it was swapped for a symlink, say), so a scan resolves the root once instead of once per mailbox.
+   */
+  #checkMailboxRoot(): ((path: string) => Error) | undefined {
+    try {
+      if (realpathAllowingMissing(this.#mailboxRoot) === this.#mailboxRoot) return undefined;
+      return (path) => this.#unmanaged(path);
+    } catch (error) {
+      return () => error as Error;
+    }
   }
 
   /**
@@ -555,15 +573,17 @@ export class FileMailboxStore implements MailboxStore {
   }
   readState(mailbox: MailboxId, options: StateReadOptions = {}): AgentState | undefined {
     const file = join(this.#assertManaged(mailbox), STATE_FILE);
-    const { mailbox: settings } = this.#o.settings();
     // Fresh by default: a caller that decides or writes on what it reads must see the file
     // (open() revalidates on NFS), never a cached parse. It neither reads nor fills the cache.
-    if (!options.cached)
-      return readValidated(file, AgentStateSchema, settings.stateLimitBytes) as
-        | AgentState
-        | undefined;
+    if (!options.cached) return this.#readFreshState(file);
     const now = this.#o.clock.now();
-    return this.#readCachedState(file, statOf(file), settings, now);
+    return this.#readCachedState(file, statOf(file), this.#o.settings().mailbox, now);
+  }
+
+  /** The fresh read of `readState`, of a `file` whose mailbox is already checked as managed. */
+  #readFreshState(file: string): AgentState | undefined {
+    const limit = this.#o.settings().mailbox.stateLimitBytes;
+    return readValidated(file, AgentStateSchema, limit) as AgentState | undefined;
   }
 
   /**
@@ -1353,8 +1373,12 @@ export class FileMailboxStore implements MailboxStore {
     // Recently touched mailboxes first, so the bounded issue list reports current failures.
     found.sort((a, b) => b.mtimeMs - a.mtimeMs);
     let read = 0;
+    // Every path here is `join(#mailboxRoot, name)`, so the root is checked in place of each one
+    // (#346): once per scan, and again after each yield, since the event loop ran in between.
+    let refuse: ((path: string) => Error) | undefined;
     for (const { path } of found) {
       if (read > 0 && read % batchSize === 0) yield;
+      if (read % batchSize === 0) refuse = this.#checkMailboxRoot();
       read += 1;
       const name = basename(path);
       const file = join(path, STATE_FILE);
@@ -1366,12 +1390,11 @@ export class FileMailboxStore implements MailboxStore {
       try {
         // A state that failed to read is not read again until its file changes; its report stands.
         if (broken?.signature === signature) throw broken.error;
-        let state: AgentState | undefined;
-        if (cached) {
-          // Checks the path as readState does; `file` is the path it checks, the root being canonical.
-          this.#assertManaged(path);
-          state = this.#readCachedState(file, stat, this.#o.settings().mailbox, now);
-        } else state = this.readState(path); // fresh: stats and opens the file anew
+        // Refused as readState refuses it: `path` is canonical exactly when the root still is.
+        if (refuse) throw refuse(path);
+        const state = cached
+          ? this.#readCachedState(file, stat, this.#o.settings().mailbox, now)
+          : this.#readFreshState(file); // fresh: stats and opens the file anew
         this.#broken.delete(name);
         if (state) this.#remember(name, state.scopeId, state.label);
         if (state && (scopeId === undefined || state.scopeId === scopeId))
