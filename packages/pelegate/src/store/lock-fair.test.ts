@@ -337,3 +337,26 @@ test("a queue directory that vanishes while it is being created is created again
     heldOther();
   }
 });
+
+test("a ticket write that macOS fails with EINVAL (directory being removed) is retried, not thrown", async (t) => {
+  const path = lockPath();
+  const held = claimProcessLock(path, OPTIONS);
+  const write = fs.writeFileSync;
+  let injected = 0;
+  t.mock.method(fs, "writeFileSync", (file: fs.PathLike, ...rest: unknown[]) => {
+    if (String(file).startsWith(`${path}.queue/`) && injected++ < 2)
+      throw Object.assign(new Error("EINVAL: injected"), { code: "EINVAL" });
+    return (write as (...a: unknown[]) => unknown)(file, ...rest);
+  });
+  syncBuiltinESMExports();
+  try {
+    const claim = claimProcessLockFair(path, OPTIONS, { waitMs: 5000, pollMs: 2, headPollMs: 1 });
+    await until(() => ticketsLeft(path).length === 1, "the waiter to take a ticket");
+    held();
+    (await claim)();
+    assert.equal(injected >= 2, true, "the injected failures were hit and retried");
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});

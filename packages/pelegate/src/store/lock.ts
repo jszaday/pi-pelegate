@@ -743,9 +743,10 @@ function joinQueue(queue: string): string {
       return name;
     } catch (error) {
       // A claimant that found the queue empty removed the directory between mkdir and the write, or
-      // while mkdir (which finds it existing, then stats it) was looking at it.
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || attempt >= JOIN_RETRIES)
-        throw error;
+      // while mkdir (which finds it existing, then stats it) was looking at it. macOS reports the
+      // create-in-a-directory-being-removed race as EINVAL (reproduced, #304); retry both.
+      const code = (error as NodeJS.ErrnoException).code;
+      if ((code !== "ENOENT" && code !== "EINVAL") || attempt >= JOIN_RETRIES) throw error;
     }
   }
 }
