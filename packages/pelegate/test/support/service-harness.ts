@@ -34,6 +34,7 @@ import type {
   Unsubscribe,
 } from "../../src/ports/runtime.ts";
 import type { Settings } from "../../src/settings/schema.ts";
+import type { MailboxChangeSink } from "../../src/ports/store.ts";
 import type { CommonDeps } from "../../src/services/shared/deps.ts";
 import { FileEvidenceStore } from "../../src/store/evidence.ts";
 import { FileMailboxStore } from "../../src/store/mailbox.ts";
@@ -269,6 +270,8 @@ export interface ServiceWorldOptions {
   identity?: SelfIdentity;
   coreId?: string;
   startTime?: number;
+  /** The store's change sink, as the journal modes give it one (test/support/journal-drive.ts). */
+  notices?: MailboxChangeSink;
 }
 
 /** Directories of every world built, removed again when the process exits (see `serviceWorld`). */
@@ -307,6 +310,7 @@ export function serviceWorld(options: ServiceWorldOptions = {}): ServiceWorld {
     settings: () => settings,
     clock,
     logger,
+    ...(options.notices ? { notices: options.notices } : {}),
   });
   const evidence = new FileEvidenceStore({
     root: join(dir, "evidence"),

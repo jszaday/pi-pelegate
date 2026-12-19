@@ -268,6 +268,33 @@ test("a child started after the last walk is adopted from its notices and delive
   );
 });
 
+// The scan path parks a finished agent's mailbox so it costs no watch (#143, owner-watcher.test.ts);
+// the journal path needs no parking: a mailbox no notice names is not read. Mutation tried:
+// #drainMailbox returns early for an exited agent once its cursor is set (as a parked mailbox would
+// without its wake-up). Fails: the late record is not delivered.
+test("an exited agent is not read between notices, and its late record is delivered from its notice", async (t) => {
+  const j = await journalWorld(t);
+  const agent = await addAgent(j.w, "worker", { lifecycle: "exited" });
+  await writeResult(j.w, agent, { text: "last words" });
+  j.follower.announce([named(agent.mailbox, "created", "state", "record:result")]);
+  await j.tick();
+  assert.equal(j.w.notifier.delivered.length, 1);
+  j.calls.length = 0;
+  for (let i = 0; i < 3; i++) await j.tick();
+  assert.deepEqual(
+    j.calls.filter((c) => c.arg === agent.mailbox),
+    [],
+    "an unchanged finished mailbox is not read",
+  );
+  await writeOwnerMessage(j.w, agent, { text: "late word" });
+  j.follower.announce([named(agent.mailbox, "record:ownerMessage")]);
+  await j.tick();
+  assert.deepEqual(
+    j.w.notifier.delivered.map((n) => n.kind),
+    ["result", "ownerMessage"],
+  );
+});
+
 // Mutation tried: #adopt without the foreign cache (no `run.foreign` check). Fails: the record
 // notice reads the other owner's state again.
 test("another owner's mailbox costs one state read, and again only after a notice that can change its owner", async (t) => {
