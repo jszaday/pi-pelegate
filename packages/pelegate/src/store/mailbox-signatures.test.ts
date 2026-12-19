@@ -97,7 +97,8 @@ test("contentSignatures leaves out an id not directly under a root, and keeps th
   const signatures = ws.store.contentSignatures([foreign, ...mailboxes, nested]);
   assert.deepEqual([...signatures.keys()], mailboxes, "only the managed ids, keyed as given");
   // A relative or symlinked spelling of a root is still managed, as for every managed operation,
-  // and signs the same directory as the canonical id.
+  // and signs the same directory as the canonical id (a signature holds the directory's content,
+  // not its path, so equality shows the same directory was listed).
   const link = join(ws.dir, "linked-mailboxes");
   symlinkSync(ws.mailboxRoot, link);
   const viaLink = join(link, relative(ws.mailboxRoot, mailboxes[1]!));
