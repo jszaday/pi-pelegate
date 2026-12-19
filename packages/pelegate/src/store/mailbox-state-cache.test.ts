@@ -15,7 +15,7 @@ import fs, {
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterEach, beforeEach, type TestContext, test } from "node:test";
 import { KINDS } from "../kinds/registry.ts";
 import { agentState, settingsWith } from "../../test/support/store-fixtures.ts";
@@ -295,4 +295,197 @@ test("a tombstone is no mailbox: cached and default scans and scanBatches skip i
   while (!step.done) step = steps.next();
   assert.deepEqual(live1(step.value.entries), [live]);
   assert.equal(reads(), 2, "only the live mailbox was parsed, by the default scan and scanBatches");
+});
+
+// One stat per state.json in a scan (#344): the scan's signature of a state, kept to skip one that
+// failed to read, and the cache's validation share it. Each test below names the mutation it catches.
+
+/** Counts stats per path (statSync is the store's only stat of these paths). */
+function countStats(t: TestContext): (path: string) => number {
+  const stat = fs.statSync as (...args: unknown[]) => unknown;
+  const counts = new Map<string, number>();
+  t.mock.method(fs, "statSync", (...args: unknown[]) => {
+    const path = String(args[0]);
+    counts.set(path, (counts.get(path) ?? 0) + 1);
+    return stat(...args);
+  });
+  syncBuiltinESMExports();
+  return (path) => counts.get(path) ?? 0;
+}
+
+/** Three aged mailboxes of OWN; returns the store and their directories. */
+function seededThree() {
+  const store = makeStore();
+  const boxes = ["a", "b", "c"].map((label) => {
+    const box = store.locate(OWN, label);
+    store.writeState(box, agentState({ scopeId: OWN, label, cwd: `/work-${label}` }));
+    age(join(box, "state.json"));
+    return box;
+  });
+  return { store, boxes };
+}
+
+test("a cached scan stats each state.json once and its directory once, on a hit and on a miss", (t) => {
+  const { store, boxes } = seededThree();
+  const stats = countStats(t);
+  const reads = countReads(t);
+  store.scan(OWN, CACHED); // misses: each state is parsed under the stat the scan took
+  for (const box of boxes) {
+    assert.equal(stats(join(box, "state.json")), 1, "one stat of the state on a miss");
+    assert.equal(stats(box), 1, "one stat of the directory");
+  }
+  assert.equal(reads(), 3);
+  store.scan(OWN, CACHED); // hits
+  for (const box of boxes) {
+    assert.equal(stats(join(box, "state.json")), 2, "one more stat of the state on a hit");
+    assert.equal(stats(box), 2);
+  }
+  assert.equal(reads(), 3, "the hits parsed nothing");
+  // Mutation caught: readState(path, { cached }) in the scan again (two stats of each state).
+});
+
+test("a fresh scan still stats and reads each state.json itself", (t) => {
+  const { store, boxes } = seededThree();
+  store.scan(OWN, CACHED);
+  const stats = countStats(t);
+  const reads = countReads(t);
+  store.scan(OWN);
+  for (const box of boxes) assert.equal(stats(join(box, "state.json")), 2, "signature and read");
+  assert.equal(reads(), 3, "every state parsed");
+  // Mutation caught: the fresh scan reading through the shared stat (one stat, or no parse).
+});
+
+test("a fresh scan sees a change stat hides from the shared stat; a cached scan may not", (t) => {
+  const { store, boxes } = seededThree();
+  const file = join(boxes[0]!, "state.json");
+  store.scan(OWN, CACHED);
+  const before = statSync(file);
+  writeFileSync(file, readFileSync(file, "utf8").replace("/work-a", "/wxyz-a"));
+  hideChanges(t, file, before);
+  const cwd = (scan: ReturnType<FileMailboxStore["scan"]>) =>
+    scan.entries.find((e) => e.mailbox === boxes[0])?.state.cwd;
+  assert.equal(cwd(store.scan(OWN, CACHED)), "/work-a", "the cached scan may be that late");
+  assert.equal(cwd(store.scan(OWN)), "/wxyz-a", "the fresh scan must see the file");
+  const steps = store.scanBatches(1, OWN);
+  let step = steps.next();
+  while (!step.done) step = steps.next();
+  assert.equal(
+    step.value.entries.find((e) => e.mailbox === boxes[0])?.state.cwd,
+    "/wxyz-a",
+    "and so must scanBatches",
+  );
+  // Mutation caught: either fresh path served from the cache.
+});
+
+test("a state rewritten between cached scans is seen, under the scan's one stat", () => {
+  const { store, boxes } = seededThree();
+  const file = join(boxes[1]!, "state.json");
+  const cwd = () => store.scan(OWN, CACHED).entries.find((e) => e.mailbox === boxes[1])?.state.cwd;
+  assert.equal(cwd(), "/work-b");
+  assert.equal(cwd(), "/work-b", "served from the cache");
+  // In place, same size, inode and mtime: only the ctime moves.
+  const before = statSync(file);
+  writeFileSync(file, readFileSync(file, "utf8").replace("/work-b", "/wxyz-b"));
+  utimesSync(file, before.atime, before.mtime);
+  assert.equal(cwd(), "/wxyz-b");
+  // An atomic rewrite with the same size and restored mtime: a new inode.
+  writeFileSync(file + ".new", readFileSync(file, "utf8").replace("/wxyz-b", "/wabc-b"));
+  renameSync(file + ".new", file);
+  utimesSync(file, before.atime, before.mtime);
+  assert.equal(cwd(), "/wabc-b");
+  // Mutation caught: validating the cache against a stat older than the scan's (one kept per file).
+});
+
+test("a cached scan drops a state that went missing, with no issue", () => {
+  const { store, boxes } = seededThree();
+  assert.equal(store.scan(OWN, CACHED).entries.length, 3);
+  rmSync(join(boxes[2]!, "state.json"));
+  const scan = store.scan(OWN, CACHED);
+  assert.deepEqual(scan.entries.map((e) => e.mailbox).sort(), boxes.slice(0, 2).sort());
+  assert.deepEqual(scan.issues, []);
+  // Mutation caught: serving the cached entry when the shared stat failed.
+});
+
+test("a cached scan reports a state.json stat error and reads it again once the stat succeeds", (t) => {
+  const { store, boxes } = seededThree();
+  const file = join(boxes[0]!, "state.json");
+  store.scan(OWN, CACHED);
+  const stat = fs.statSync as (...args: unknown[]) => unknown;
+  t.mock.method(fs, "statSync", (...args: unknown[]) => {
+    if (String(args[0]) === file)
+      throw Object.assign(new Error(`EIO: i/o error, stat '${file}'`), { code: "EIO" });
+    return stat(...args);
+  });
+  syncBuiltinESMExports();
+  for (let pass = 0; pass < 2; pass++) {
+    const scan = store.scan(OWN, CACHED);
+    assert.equal(scan.entries.length, 2, "not served from the cache");
+    assert.equal(scan.issues.length, 1);
+    assert.match(scan.issues[0]!.message, /EIO/);
+  }
+  t.mock.restoreAll();
+  syncBuiltinESMExports();
+  const healed = store.scan(OWN, CACHED);
+  assert.equal(healed.entries.length, 3);
+  assert.deepEqual(healed.issues, []);
+  // Mutation caught: the same as above (a cached entry served despite the stat error).
+});
+
+test("a broken state is not read again by a cached scan until its file changes", (t) => {
+  const { store, boxes } = seededThree();
+  const file = join(boxes[0]!, "state.json");
+  writeFileSync(file, "{not json");
+  age(file);
+  const reads = countReads(t);
+  for (let pass = 0; pass < 3; pass++) {
+    const { issues } = store.scan(OWN, CACHED);
+    assert.equal(issues.length, 1, "still reported on every pass");
+    assert.equal(issues[0]!.mailbox, boxes[0]);
+  }
+  assert.equal(reads(), 3, "the broken state was read once, the two good ones once each");
+  writeFileSync(file, "{still not json");
+  age(file);
+  assert.equal(store.scan(OWN, CACHED).issues.length, 1);
+  assert.equal(reads(), 4, "a change is read again");
+  store.writeState(boxes[0]!, agentState({ scopeId: OWN, label: "a" }));
+  const fixed = store.scan(OWN, CACHED);
+  assert.deepEqual(fixed.issues, []);
+  assert.equal(fixed.entries.length, 3);
+  // Mutation caught: a signature that ignores the shared stat (read every pass, or never again).
+});
+
+test("the bounded issue list keeps the mailbox whose directory changed last, not whose state did", () => {
+  // Why the scan keeps its directory stat (#344): the shared state.json stat would order these the
+  // other way round, and a name that is not a directory would become an issue instead of skipped.
+  const bounded = makeStore(settingsWith({ mailbox: { issueLimit: 1 } }));
+  const boxes = ["one", "two"].map((label) => {
+    const box = bounded.locate(OWN, label);
+    bounded.writeState(box, agentState({ scopeId: OWN, label }));
+    writeFileSync(join(box, "state.json"), "{not json");
+    return box;
+  });
+  const at = (ms: number) => new Date(clock.now() - ms);
+  // Both ways round, so the listing order cannot pass the test by chance.
+  for (const [older, newer] of [boxes, [...boxes].reverse()]) {
+    utimesSync(join(older!, "state.json"), at(HOUR), at(HOUR)); // its state changed last
+    utimesSync(older!, at(3 * HOUR), at(3 * HOUR));
+    utimesSync(join(newer!, "state.json"), at(2 * HOUR), at(2 * HOUR));
+    utimesSync(newer!, at(2 * HOUR), at(2 * HOUR)); // its directory changed last
+    for (const options of [CACHED, {}])
+      assert.deepEqual(
+        bounded.scan(OWN, options).issues.map((issue) => issue.mailbox),
+        [newer],
+      );
+  }
+  writeFileSync(join(root(), "f".repeat(basename(boxes[0]!).length)), "not a mailbox");
+  for (const options of [CACHED, {}])
+    assert.deepEqual(
+      makeStore()
+        .scan(OWN, options)
+        .issues.map((issue) => issue.mailbox)
+        .sort(),
+      [...boxes].sort(),
+      "a name that is not a directory is skipped",
+    );
+  // Mutations caught: ordering by the state.json stat, or dropping the directory stat.
 });
