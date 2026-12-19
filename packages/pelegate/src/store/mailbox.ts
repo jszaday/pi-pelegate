@@ -227,8 +227,8 @@ export class FileMailboxStore implements MailboxStore {
   /**
    * The filtered name list of the last root listing, for the scope index save of the same scan
    * (#saveIndex). Never reused as a listing: every scan lists the root. This process drops it when
-   * it creates or removes a mailbox, so a batched scan that a create or removal interleaved saves
-   * nothing and the next scan saves instead.
+   * it creates a mailbox, so a batched scan that a create interleaved saves nothing and the next
+   * scan saves instead.
    */
   #listedNames: string[] | undefined;
   /** Scopes learned since the scope index was last written. */
@@ -489,7 +489,6 @@ export class FileMailboxStore implements MailboxStore {
     this.#stateCache.delete(join(path, STATE_FILE));
     rmSync(path, { recursive: true, force: true });
     this.#modeVerified.delete(path);
-    this.#listedNames = undefined;
   }
 
   // -- bootstrap, startup, state -------------------------------------------------------------
@@ -1031,11 +1030,7 @@ export class FileMailboxStore implements MailboxStore {
     const path = this.#assertManaged(mailbox);
     const directories = this.#directories;
     const dirs = [path, ...directories.map((d) => join(path, d))];
-    return this.#observe(
-      dirs,
-      () => dirs.map((dir) => directorySignature(dir)).join("|"),
-      onChange,
-    );
+    return this.#observe(dirs, onChange);
   }
 
   contentSignature(mailbox: MailboxId): string {
@@ -1164,14 +1159,11 @@ export class FileMailboxStore implements MailboxStore {
   }
 
   /**
-   * Watches `dirs` with fs.watch plus a backstop poll and calls `onChange` when `signature`
-   * changes. A directory not there yet is watched once a poll tick finds it.
+   * Watches `dirs` with fs.watch plus a backstop poll and calls `onChange` when the signature of
+   * their files changes. A directory not there yet is watched once a poll tick finds it.
    */
-  #observe(
-    dirs: readonly string[],
-    signature: () => string,
-    onChange: (previous: string, next: string) => void,
-  ): Unsubscribe {
+  #observe(dirs: readonly string[], onChange: () => void): Unsubscribe {
+    const signature = () => dirs.map((dir) => directorySignature(dir)).join("|");
     const clock = this.#o.clock;
     const logger = this.#o.logger;
     const { watchFallbackPollMs, watchFallbackPollMaxMs } = this.#o.settings().mailbox;
@@ -1216,7 +1208,6 @@ export class FileMailboxStore implements MailboxStore {
       return attach() > 0 ? (read() ?? first) : first;
     };
     const deliver = (next: string) => {
-      const previous = last;
       last = next;
       // Back to the base interval; a poll already running at it keeps its schedule.
       if (delay !== watchFallbackPollMs) {
@@ -1224,7 +1215,7 @@ export class FileMailboxStore implements MailboxStore {
         armPoll();
       }
       try {
-        onChange(previous, next);
+        onChange();
       } catch (error) {
         this.#o.logger?.warn("mailbox watcher callback threw", { error: String(error) });
       }
@@ -1505,7 +1496,6 @@ export class FileMailboxStore implements MailboxStore {
       if (!isNotFound(error)) throw error;
     }
     this.#modeVerified.delete(path);
-    this.#listedNames = undefined;
     if (renamed) this.#announce(path, { kind: "removed" }, performance.now());
   }
 

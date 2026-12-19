@@ -87,8 +87,7 @@ async function session() {
   };
 }
 
-// Mutation tried: the store's scan reusing its last root listing while the root's mtime and inode
-// are unchanged. Fails: the interval scan does not find "late".
+// Until #340 a watch poll reused its root listing; a scan must not (mutation: reuse it -> missed).
 test("a mailbox a writer with no hook hides from the root's timestamp is found within journal.reconcileMs", async () => {
   const s = await session();
   try {
@@ -110,7 +109,7 @@ test("a mailbox a writer with no hook hides from the root's timestamp is found w
 
 test("a gap the follower reports runs a scan at once, right after the last listing", async () => {
   // A reason scan comes right after the start scan's listing, with the root's timestamp unchanged.
-  // (Mutation: the store's scan reusing its last listing while the root looks unchanged -> not found.)
+  // Until #340 a watch poll reused its root listing; a scan must not (mutation: reuse it -> missed).
   for (const label of ["a", "b"]) seed(label);
   age();
   const store = makeStore();

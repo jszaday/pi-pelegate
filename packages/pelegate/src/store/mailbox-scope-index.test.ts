@@ -112,9 +112,7 @@ const ownBoxes = () => ["a", "b", "c"].map((label) => join(root(), mailboxDirNam
 
 // -- every scan lists the root ----------------------------------------------------------------
 
-// Mutation tried: #listRoot reusing the last listing while the root's mtime and inode are unchanged
-// (the cache the watch poll had before #340). Fails: the second scan does not list the root and
-// misses the hidden mailbox.
+// Until #340 a watch poll reused its root listing; a scan must not (mutation: reuse it -> missed).
 test("a mailbox whose creation the root's timestamp hides is found by the next scan", (t) => {
   seedMany();
   const store = makeStore();

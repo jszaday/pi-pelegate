@@ -1688,6 +1688,39 @@ test("the poll stays at its base interval while the watch keeps failing (#183 ne
   }
 });
 
+// Mutation tried: attach keeping a degraded directory's entry when its watch fails with ENOENT.
+// Fails: the removed mailbox pins the poll at its base interval, so the recreation is found one
+// base interval later instead of at the backed-off tick.
+test("a degraded mailbox that is removed stops pinning the poll at its base interval (#183)", (t) => {
+  const store = backoffStore();
+  mkdirSync(box(), { recursive: true });
+  writeFileSync(join(box(), "state.json"), "{}"); // so its removal changes the signature
+  const original = fs.watch;
+  t.mock.method(fs, "watch", (dir: string, ...rest: unknown[]) => {
+    if (String(dir) === box() && existsSync(box()))
+      throw Object.assign(new Error("EMFILE: too many open files, watch"), { code: "EMFILE" });
+    return (original as (...a: unknown[]) => unknown)(dir, ...rest);
+  });
+  syncBuiltinESMExports();
+  let calls = 0;
+  const stop = store.watch(box(), () => calls++);
+  try {
+    rmSync(box(), { recursive: true, force: true });
+    ws.clock.advance(1000); // the removal is a change; this tick's watch attempt meets ENOENT
+    assert.equal(calls, 1);
+    ws.clock.advance(1000); // quiet: the interval doubles to 2000 once nothing pins it
+    mkdirSync(box(), { recursive: true });
+    writeFileSync(join(box(), "state.json"), "{}");
+    ws.clock.advance(1000);
+    assert.equal(calls, 1, "backed off: the next tick is not one base interval away");
+    ws.clock.advance(1000);
+    assert.equal(calls, 2, "found at the backed-off tick");
+  } finally {
+    stop();
+    restoreFs(t);
+  }
+});
+
 test("on the default settings the poll backs off to ten seconds and a change resets it", async () => {
   assert.equal(DEFAULTS.mailbox.watchFallbackPollMs, 1000);
   assert.equal(DEFAULTS.mailbox.watchFallbackPollMaxMs, 10000);
