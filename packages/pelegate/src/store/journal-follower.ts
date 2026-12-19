@@ -58,7 +58,7 @@
 // - Never throws into a caller or a subscriber: every entry point is wrapped, each subscriber is
 //   called in its own catch, a repeated failure is logged once per distinct message, and a pass does
 //   one listing per host plus the new bytes per series.
-import { watch } from "node:fs";
+import { lstatSync, watch } from "node:fs";
 import { basename, join } from "node:path";
 import type { Clock, Logger, TimerHandle } from "../ports/runtime.ts";
 import type {
@@ -103,22 +103,52 @@ export type WatchDir = (
   onError: (error: unknown) => void,
 ) => { close(): void };
 
-/**
- * Node's `fs.watch`, not persistent, so a watch never keeps a process alive. On Linux a watched
- * directory that is removed reports `rename` with its own name and then nothing, not an `error`,
- * even once a new directory is made at the same path (#310 review), so that event is reported as
- * not found. A file inside with the directory's own name costs at most a watch set up again.
- */
-export const nodeWatchDir: WatchDir = (dir, onEvent, onError) => {
-  const self = basename(dir);
-  const watcher = watch(dir, { persistent: false }, (event, name) => {
-    onEvent();
-    if (event === "rename" && name !== null && String(name) === self)
-      onError(Object.assign(new Error(`${dir} was removed or replaced`), { code: "ENOENT" }));
-  });
-  watcher.on("error", onError);
-  return watcher;
+/** The part of node's `fs.watch` that `watchDirWith` uses; a test injects a stand-in. */
+export type FsWatch = (
+  dir: string,
+  options: { persistent: boolean },
+  listener: (event: string, name: string | Buffer | null) => void,
+) => { on(event: "error", listener: (error: unknown) => void): unknown; close(): void };
+
+/** What makes a directory the same one: device, inode and birth time, or undefined when it is gone. */
+export const dirIdentity = (dir: string): string | undefined => {
+  const st = lstatSync(dir, { bigint: true, throwIfNoEntry: false });
+  return st ? `${st.dev}:${st.ino}:${st.birthtimeNs}` : undefined;
 };
+
+/**
+ * A directory watch on `fsWatch`, not persistent, so a watch never keeps a process alive. On Linux
+ * a watched directory that is removed reports `rename` with its own name and then nothing, not an
+ * `error`, even once a new directory is made at the same path (#310 review). On macOS FSEvents also
+ * reports `rename` with the directory's own name for a directory that is still there, for example
+ * the late report of its creation (#323), and a watch set up again rebuilds the process's shared
+ * FSEvents stream, which loses events. So an event with the directory's own name is reported as not
+ * found only when the path is gone or holds another directory than the one watched (device, inode
+ * and birth time differ). The birth time tells apart a new directory that reuses the old inode; on a
+ * file system with no birth time that also reuses it at once, the dead watch stays, and the poll
+ * still reads everything.
+ */
+export function watchDirWith(
+  fsWatch: FsWatch,
+  identify: (dir: string) => string | undefined = dirIdentity,
+): WatchDir {
+  return (dir, onEvent, onError) => {
+    const self = basename(dir);
+    // Taken before the watch: a replacement in between costs one watch set up again, never a miss.
+    const watched = identify(dir);
+    const watcher = fsWatch(dir, { persistent: false }, (event, name) => {
+      onEvent();
+      if (event !== "rename" || name === null || String(name) !== self) return;
+      if (identify(dir) !== watched)
+        onError(Object.assign(new Error(`${dir} was removed or replaced`), { code: "ENOENT" }));
+    });
+    watcher.on("error", onError);
+    return watcher;
+  };
+}
+
+/** Node's `fs.watch` through `watchDirWith`. */
+export const nodeWatchDir: WatchDir = watchDirWith(watch);
 
 const REGISTRY_DIR = "registry"; // pelegate-protocol: the presence registry directory directly under the journal directory
 /** Reasons after which a series cannot be read again until its files change. */

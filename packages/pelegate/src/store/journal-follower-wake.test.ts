@@ -26,7 +26,13 @@ import { CapturingLogger } from "../../test/support/service-harness.ts";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
 import type { JournalBatch } from "../ports/journal-follower.ts";
 import type { Clock } from "../ports/runtime.ts";
-import { createJournalFollower, nodeWatchDir, type WatchDir } from "./journal-follower.ts";
+import {
+  createJournalFollower,
+  type FsWatch,
+  nodeWatchDir,
+  type WatchDir,
+  watchDirWith,
+} from "./journal-follower.ts";
 
 const settings = settingsWith({ journal: { mode: "shadow" } });
 const POLL_MS = settings.mailbox.watchFallbackPollMs;
@@ -209,6 +215,57 @@ test("a host directory removed and made again at the same path is watched again"
     b ??= openSeries(dir, "b");
     b.append(notice(mailboxName(5)));
   });
+});
+
+/** A stand-in for node's fs.watch that lets a test replay another platform's events. */
+function replayWatch() {
+  const listeners = new Map<string, (event: string, name: string | null) => void>();
+  const starts = new Map<string, number>();
+  const fsWatch: FsWatch = (dir, _options, listener) => {
+    listeners.set(dir, listener);
+    starts.set(dir, (starts.get(dir) ?? 0) + 1);
+    return { on: () => undefined, close: () => void listeners.delete(dir) };
+  };
+  return {
+    fsWatch,
+    fire: (dir: string, event: string, name: string) => listeners.get(dir)?.(event, name),
+    starts: (dir: string) => starts.get(dir) ?? 0,
+  };
+}
+
+// #323: on macOS FSEvents reports `rename` with a watched directory's own name while it is still
+// there (the late report of its creation), and treating that as removed set the watch up again,
+// which rebuilds the shared FSEvents stream and loses events. Replayed here on any platform.
+// Mutations: the identity check in `watchDirWith` removed (every own-name rename is not found): the
+// live directory is watched twice. Birth time left out of `dirIdentity`: on a file system that
+// reuses the inode at once (ext4 does), the directory made again keeps the dead watch.
+test("a rename with a watched directory's own name sets the watch up again only if the directory was replaced", async (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const a = openSeries(dir, "a");
+  t.after(() => a.close());
+  const r = replayWatch();
+  const { follower, clock, logger } = build(dir, watchDirWith(r.fsWatch));
+  t.after(() => follower.close());
+  follower.wakeOnChange();
+  follower.poll();
+  clock.advance(MIN_MS);
+  const host = join(dir, EPOCH, HOST);
+  assert.equal(r.starts(host), 1);
+
+  r.fire(host, "rename", HOST);
+  runEarlyPolls(clock);
+  follower.poll();
+  assert.equal(r.starts(host), 1, "the directory is still there: the watch stays");
+
+  a.close();
+  rmSync(host, { recursive: true, force: true });
+  mkdirSync(host);
+  r.fire(host, "rename", HOST);
+  runEarlyPolls(clock);
+  follower.poll();
+  assert.equal(r.starts(host), 2, "a directory made again at the path is watched again");
+  assert.deepEqual(logger.at("warn"), [], "absent is not a warning");
 });
 
 // Mutations: the `#wakeTimer !== undefined` guard in `#wake` removed (one poll per event); the
