@@ -257,7 +257,7 @@ export class FileMailboxStore implements MailboxStore {
     string,
     { mtimeMs: number; ctimeMs: number; size: number; ino: number; at: number; state: unknown }
   >();
-  /** Mailboxes whose state.json could not be read, with its signature then: re-read only if it changes. */
+  /** Mailboxes whose state.json is invalid in content, with its signature then: re-read only if it changes. */
   readonly #broken = new Map<string, { signature: string; error: unknown }>();
 
   constructor(options: FileMailboxStoreOptions) {
@@ -1401,7 +1401,7 @@ export class FileMailboxStore implements MailboxStore {
       const signature = "info" in stat ? signatureOf(stat.info) : MISSING_SIGNATURE;
       const broken = this.#broken.get(name);
       try {
-        // A state that failed to read is not read again until its file changes; its report stands.
+        // A state invalid in content is not read again until its file changes; its report stands.
         if (broken?.signature === signature) throw broken.error;
         const state = cached
           ? this.#readCachedState(file, stat, this.#o.settings().mailbox, now)
@@ -1411,8 +1411,13 @@ export class FileMailboxStore implements MailboxStore {
         if (state && (scopeId === undefined || state.scopeId === scopeId))
           entries.push({ mailbox: path, state });
       } catch (error) {
-        // TODO(#358): a transient read error (EACCES on open, EMFILE, EIO, ESTALE) is remembered like a corrupt state, so it is reported without a read until the state file is rewritten.
-        if (broken?.signature !== signature) this.#broken.set(name, { signature, error });
+        // Only a state invalid in content is remembered: its signature tracks the bytes that made it
+        // invalid. Any other error (an I/O error that can clear without a rewrite, or a size refusal
+        // that a raised `mailbox.stateLimitBytes` lifts) is retried on the next scan (#358), and an
+        // entry left from an earlier signature is stale.
+        if (error instanceof MailboxError && error.code === "FILE_CORRUPT") {
+          if (broken?.signature !== signature) this.#broken.set(name, { signature, error });
+        } else this.#broken.delete(name);
         pushIssue(issues, issueLimit, {
           mailbox: path,
           file: error instanceof MailboxError ? undefined : file,

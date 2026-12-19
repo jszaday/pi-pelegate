@@ -298,7 +298,7 @@ test("a tombstone is no mailbox: cached and default scans and scanBatches skip i
 });
 
 // One stat per state.json in a scan (#344): the scan's signature of a state, kept to skip one that
-// failed to read, and the cache's validation share it. Each test below names the mutation it catches.
+// is invalid in content, and the cache's validation share it. Each test below names the mutation it catches.
 
 /** Counts stats per path (statSync is the store's only stat of these paths). */
 function countStats(t: TestContext): (path: string) => number {

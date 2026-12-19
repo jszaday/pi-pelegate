@@ -201,6 +201,47 @@ test("a directory made by a build without the index is read once, then indexed",
   assert.equal(s3.stateReads().filter((p) => p.startsWith(late)).length, 0, "then persisted");
 });
 
+// Mutation tried: keeping a mailbox's `#broken` entry when its read fails with an error that is not
+// remembered (#358). Fails: the stale entry keeps the name from learning its scope from the index,
+// so a scan of another scope opens its state.json.
+test("a read error after a corrupt state was rewritten drops the stale entry, so the index supplies the scope", (t) => {
+  const store = makeStore();
+  const box = store.locate("scope-a", "x");
+  const file = join(box, "state.json");
+  mkdirSync(box, { recursive: true });
+  writeFileSync(file, "{not json");
+  assert.equal(store.scan().issues.length, 1, "remembered as corrupt");
+  // Another session rewrites it validly, and indexes it.
+  const other = makeStore();
+  other.writeState(box, agentState({ scopeId: "scope-a", label: "x" }));
+  other.scan();
+  const name = mailboxDirName("scope-a", "x");
+  assert.equal(readScopeIndex(indexPath(), 1 << 20).entries.get(name)?.scopeId, "scope-a");
+  // This store's read of the rewritten file fails with a transient error.
+  const readFile = fs.readFileSync as (...args: unknown[]) => unknown;
+  let thrown = 0;
+  t.mock.method(fs, "readFileSync", (...args: unknown[]) => {
+    if (String(args[0]) === file) {
+      thrown += 1;
+      throw Object.assign(new Error(`EIO: i/o error, open '${file}'`), { code: "EIO" });
+    }
+    return readFile(...args);
+  });
+  syncBuiltinESMExports();
+  const failed = store.scan();
+  assert.equal(thrown, 1, "the rewritten file was read");
+  assert.match(failed.issues[0]!.message, /EIO/);
+  t.mock.restoreAll();
+  const s = spy(t);
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  const result = store.scan("scope-b");
+  assert.deepEqual(result.issues, []);
+  assert.deepEqual(s.stateReads(), [], "its scope came from the index, so it is not opened");
+});
+
 for (const [name, content] of [
   ["garbage", "{not json"],
   ["another version", JSON.stringify({ version: 2, scopes: [OWN], entries: {} })],
