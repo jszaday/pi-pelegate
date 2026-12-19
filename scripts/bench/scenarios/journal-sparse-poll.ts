@@ -77,11 +77,12 @@ export default {
     const { tickMs, warmupMs, stateEveryMs } = p;
     const ticks = Math.floor(p.windowMs / tickMs);
     if (ticks < 1) throw new Error(`journal-sparse-poll: windowMs ${p.windowMs} is under one tick`);
-    const readsNotices = p.mode === "journal";
+    const { mode } = world.p;
+    const readsNotices = mode === "journal";
     const reconcileMs: number = settings.journal?.reconcileMs ?? 0;
     if (readsNotices && p.windowMs % reconcileMs !== 0)
       throw new Error(
-        `journal-sparse-poll: in ${p.mode} mode windowMs (${p.windowMs}) must be a whole multiple of journal.reconcileMs (${reconcileMs}), or the window holds a phase-dependent share of the reconcile scan; give windowMs ${reconcileMs} (and the same for every mode compared).`,
+        `journal-sparse-poll: in ${mode} mode windowMs (${p.windowMs}) must be a whole multiple of journal.reconcileMs (${reconcileMs}), or the window holds a phase-dependent share of the reconcile scan; give windowMs ${reconcileMs} (and the same for every tree compared).`,
       );
 
     const startMark = meter.mark();
@@ -169,7 +170,7 @@ export default {
       throw new Error("journal-sparse-poll: the window made no write; raise windowMs");
     if (readsNotices && alerts === undefined)
       throw new Error(
-        `journal-sparse-poll: mode ${p.mode} built no journal alerts; the owner does not read notices, so the scenario measures nothing of the journal`,
+        `journal-sparse-poll: mode ${mode} built no journal alerts; the owner does not read notices, so the scenario measures nothing of the journal`,
       );
     world.assertHealthy(
       "journal-sparse-poll",
@@ -180,7 +181,7 @@ export default {
       counters,
       wallMs,
       info: {
-        params: { ...p, settleMs },
+        params: { ...world.p, settleMs },
         written,
         inWindow,
         latencyMs: {

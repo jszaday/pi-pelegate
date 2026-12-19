@@ -5,10 +5,8 @@
 //   "none"           no notifier, the baseline on any tree
 //   "fsync"          negative control: the notifier's file system also fsyncs after every notice,
 //                    which the gate must show as a clear slowdown, or the gate proves nothing
-//   "slow"           negative control of the default gate (scripts/bench/journal-default-gate.ts):
-//                    every notice write also sleeps SLOW_NOTICE_MS, a write cost sized so that at
-//                    the gate workload's write rate it exceeds any read-side saving measured, so
-//                    the gate must judge it a fail
+// (A "slow" control, every notice sleeping 100 ms, served the journal.mode default gate of #281; it
+// went with the gate when #320 removed scan mode, the gate's baseline.)
 import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Counters } from "./counters.ts";
@@ -18,20 +16,13 @@ import { Meter } from "./status-world.ts";
 const SUPPORT = "packages/pelegate/test/support";
 const NOTIFIER = "packages/pelegate/src/store/journal-notifier.ts";
 
-export type JournalBenchMode = "real" | "none" | "fsync" | "slow";
-
-/**
- * The "slow" control's added cost per notice. Bench parameter, not a product setting: at the gate
- * workload's 1.2 writes per owner second it adds 120 ms per owner second, about twice the saving
- * measured at 256 idle agents (docs/design-mailbox-journal.md section 13, slice 7).
- */
-export const SLOW_NOTICE_MS = 100;
+export type JournalBenchMode = "real" | "none" | "fsync";
 
 export function benchMode(): JournalBenchMode {
   const value = process.env.PELEGATE_BENCH_JOURNAL ?? "real";
-  if (value !== "real" && value !== "none" && value !== "fsync" && value !== "slow") {
+  if (value !== "real" && value !== "none" && value !== "fsync") {
     throw new Error(
-      `PELEGATE_BENCH_JOURNAL is "${value}"; use real, none, fsync or slow (unset means real).`,
+      `PELEGATE_BENCH_JOURNAL is "${value}"; use real, none or fsync (unset means real).`,
     );
   }
   return value;
@@ -98,7 +89,6 @@ export async function openJournalWriteWorld(
         importFrom(tree, "packages/pelegate/src/journal/fs.ts"),
       ]);
       const real = fsMod.nodeJournalFs;
-      const sleeper = new Int32Array(new SharedArrayBuffer(4));
       const fs =
         mode === "fsync"
           ? {
@@ -109,17 +99,9 @@ export async function openJournalWriteWorld(
                 return n;
               },
             }
-          : mode === "slow"
-            ? {
-                ...real,
-                write: (fd: number, data: Uint8Array) => {
-                  const n = real.write(fd, data);
-                  Atomics.wait(sleeper, 0, 0, SLOW_NOTICE_MS);
-                  return n;
-                },
-              }
-            : real;
-      // Named, not the default: a tree whose default was scan announces in any other mode.
+          : real;
+      // Named for an older tree, whose journal.mode defaulted to scan until #331; a tree without
+      // the setting (#320) reports it as an unknown key and always announces.
       const settings = fixtures.settingsWith({ journal: { mode: "journal" } });
       notifier = notifierMod.createJournalNotifier({
         dataRoot,

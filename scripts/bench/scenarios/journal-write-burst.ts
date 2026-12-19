@@ -4,9 +4,8 @@
 // notice is on disk (the drain is inside the timed section, so a deferred drain cannot hide its
 // cost). On a tree without a notifier, or with PELEGATE_BENCH_JOURNAL=none, the same burst is timed
 // with nothing to drain. PELEGATE_BENCH_JOURNAL as in journal-write-world.ts; the fsync control
-// adds an fsync per notice and so makes this scenario slower too. The slow control (the default
-// gate's) runs one burst, since each of its notices sleeps; `info.writes` is the store writes timed,
-// so a cost per write compares across burst counts.
+// adds an fsync per notice and so makes this scenario slower too. `info.writes` is the store writes
+// timed, so a cost per write compares across burst counts.
 import { join } from "node:path";
 import type { Counters } from "../counters.ts";
 import { openJournalWriteWorld, type JournalWriteWorld } from "../journal-write-world.ts";
@@ -42,7 +41,7 @@ export default {
   async run(ctx: { tree: string; counters: Counters; tmpDir: string; smoke?: boolean }) {
     const world = await openJournalWriteWorld(ctx.tree, join(ctx.tmpDir, "data"));
     if ("skipped" in world) return world;
-    const bursts = ctx.smoke || world.mode === "slow" ? 1 : 10;
+    const bursts = ctx.smoke ? 1 : 10;
     const size = ctx.smoke ? SMOKE_BURST_SIZE : BURST_SIZE;
     try {
       world.store.writeState(world.mailbox, world.fixtures.agentState());

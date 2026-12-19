@@ -1,15 +1,16 @@
 // Smoke checks of the journal-sparse-poll bench scenario (#275) and of the bench world both sparse
 // scenarios share; journal-sparse-watch's are in test/bench-sparse-history-watch.test.ts
 // (test/support/bench-sparse.ts says why). The journal smoke shard
-// (test/bench-smoke-journal.test.ts) leaves the two scenarios to these files, which run them in the
-// modes they exist to compare and assert what they measure: every write discovered with a latency
-// and the owner's counters per tick (journal mode's checks, the alert about an agent writing
-// without a journal included, are test/bench-sparse-history-journal.test.ts's). Also the parts of
+// (test/bench-smoke-journal.test.ts) leaves the two scenarios to these files, which run them in
+// this tree's own mode (journal, the only one since #320) and assert what they measure: every
+// write discovered with a latency and the owner's counters per tick (the journal's own checks, the
+// alert about an agent writing without a journal included, are
+// test/bench-sparse-history-journal.test.ts's). Also the parts of
 // the bench world a wrong run would not show: the owner's counters exclude the writers' work (the
 // meter itself, and a window in which the owner has nothing to write), a message is found only by
 // its own marker, a state write is discovered once its usage or a higher one is shown, the count of
-// undiscovered writes is live, latency stays within the poll schedule, and bad parameters are
-// refused. The grid over tree sizes is scripts/bench/sparse-history-report.ts's job.
+// undiscovered writes is live, latency stays within the poll schedule, a mode the tree lacks is
+// skipped, and bad parameters are refused. The grid over tree sizes is scripts/bench/sparse-history-report.ts's job.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -34,34 +35,37 @@ import { repo, runSparse, TOTAL_COUNTER } from "./support/bench-sparse.ts";
 const STATE_ONLY = { messageEveryMs: 1_000_000_000 };
 
 test("journal-sparse-poll: every write discovered or missed, latency within the poll schedule, the owner's work alone", async () => {
-  const [scan, quiet] = await Promise.all([
-    runSparse("journal-sparse-poll", { mode: "scan" }),
-    runSparse("journal-sparse-poll", { mode: "scan", active: 2, ...STATE_ONLY }),
+  const [run, quiet] = await Promise.all([
+    runSparse("journal-sparse-poll", {}),
+    runSparse("journal-sparse-poll", { active: 2, ...STATE_ONLY }),
   ]);
 
-  // Scan mode: both kinds of write made, every one found, with its latency; the walk's metadata
-  // calls counted per tick.
-  assert.ok(scan.units > 0);
-  const written = scan.info.written!;
+  // Both kinds of write made, every one found, with its latency; the owner's metadata calls
+  // counted per tick.
+  assert.ok(run.units > 0);
+  const written = run.info.written!;
   assert.ok(written.state > 0 && written.record > 0, JSON.stringify(written));
-  assert.equal(scan.info.latencyMs.state.n, written.state);
-  assert.equal(scan.info.latencyMs.record.n, written.record);
-  assert.deepEqual(scan.info.missed, { state: 0, record: 0 });
-  // Latency is the poll schedule in owner time: above 0, and at most a backed-off poll plus the
-  // status reload's coalescing (a record is handed over before any coalescing).
+  assert.equal(run.info.latencyMs.state.n, written.state);
+  assert.equal(run.info.latencyMs.record.n, written.record);
+  assert.deepEqual(run.info.missed, { state: 0, record: 0 });
+  // Latency is the follower's poll schedule in owner time: above 0, and at most a backed-off poll
+  // plus the status reload's coalescing (a record is handed over before any coalescing).
   const bound = SETTINGS.mailbox.watchFallbackPollMaxMs + SETTINGS.ui.statusReloadCoalesceMs;
   for (const kind of ["state", "record"] as const) {
-    const l = scan.info.latencyMs[kind];
+    const l = run.info.latencyMs[kind];
     assert.ok((l.p50 ?? 0) > 0 && (l.max ?? Infinity) <= bound, `${kind}: ${JSON.stringify(l)}`);
   }
   // When the window closes, the writes of its last moments are not yet discovered: the count of
-  // undiscovered writes is live, so the settle's zero above is a finding, not a constant.
-  const backlog = scan.info.pendingAtWindowEnd!;
+  // undiscovered writes is live, so the settle's zero above is a finding, not a constant. The
+  // follower finds a write within one base poll, so a backlog needs a write in the window's last
+  // poll interval: the state-only run has one at its seeded offsets, and the fake clock repeats it.
+  const backlog = quiet.info.pendingAtWindowEnd!;
+  assert.deepEqual(quiet.info.missed, { state: 0, record: 0 });
   assert.ok(backlog.state + backlog.record > 0, JSON.stringify(backlog));
   for (const name of ["metaOps", "readdirSync", "statSync"])
-    assert.ok((scan.counters[name] ?? 0) > 0, `${name} counted`);
+    assert.ok((run.counters[name] ?? 0) > 0, `${name} counted`);
   // Totals that are not work per tick stay out of the counters, which run.ts divides and judges.
-  for (const r of [scan, quiet])
+  for (const r of [run, quiet])
     for (const name of Object.keys(r.counters))
       assert.doesNotMatch(name, TOTAL_COUNTER, `${name} is a total, not work per unit`);
 
@@ -81,17 +85,25 @@ test("journal-sparse-poll: every write discovered or missed, latency within the 
     assert.equal(quiet.counters[name], undefined, `the owner made ${name} calls`);
 });
 
-test("a mode this tree's journal.mode does not accept is skipped, never run as another mode", async (t) => {
+test("a mode this tree lacks is skipped, never run as another mode; by default the tree's own", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "pelegate-bench-sparse-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const counters = { add() {}, snapshot: () => ({}), reset() {}, wrapMethod: () => false };
-  const world = await openSparseWorld(
-    { tree: repo, counters, tmpDir: dir },
-    { ...sparseParams(true), mode: "not-a-mode" },
-    { fakeClock: true },
-  );
-  assert.ok("skipped" in world, "skipped");
-  assert.match(world.skipped, /does not accept "not-a-mode"/);
+  const open = (mode?: string) =>
+    openSparseWorld(
+      { tree: repo, counters, tmpDir: dir },
+      { ...sparseParams(true), ...(mode === undefined ? {} : { mode }) },
+      { fakeClock: true },
+    );
+  for (const mode of ["scan", "not-a-mode"]) {
+    const world = await open(mode);
+    assert.ok("skipped" in world, `${mode} skipped`);
+    assert.match(world.skipped, new RegExp(`journal only .*#320.* no mode "${mode}"`));
+  }
+  const world = await open();
+  assert.ok(!("skipped" in world), "the tree's own mode runs");
+  assert.equal(world.p.mode, "journal");
+  await world.stop();
 });
 
 test("latency percentiles are nearest-rank", () => {

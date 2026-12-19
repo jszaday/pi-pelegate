@@ -4,7 +4,10 @@
 // the cells (every cell's first run, then every cell's second, ...), so a drift in the host's load
 // spreads over all cells instead of biasing the ones run last.
 //   node scripts/bench/sparse-history-report.ts --tree DIR [--node BIN] [--idle 0,256,1024]
-//     [--modes scan,journal] [--detectors poll,watch] [--runs 5] [--params JSON] [--out FILE]
+//     [--modes own] [--detectors poll,watch] [--runs 5] [--params JSON] [--out FILE]
+// --modes: `own` (the default) runs the tree's own discovery mode; `scan` or `journal` runs that
+// mode where the tree has it and reports n/a where it does not (sparse-history-world.ts; this tree
+// has only journal since #320).
 // --params is merged into every cell's PELEGATE_BENCH_SPARSE (for example
 // {"records":50,"active":4}); --out appends one JSON line per run. The scaling lines fit each
 // counter against the idle mailbox count with the smallest and largest sizes and show what that
@@ -36,7 +39,7 @@ if (new Set(idles).size !== idles.length)
   throw new Error(
     `sparse-history-report.ts: --idle ${idleFlag} names a size twice; give each size once, such as 0,256,1024`,
   );
-const modes = flag("modes", "scan,journal").split(",");
+const modes = flag("modes", "own").split(",");
 const detectors = flag("detectors", "poll,watch").split(",");
 const runsFlag = flag("runs", "5");
 const runs = Number(runsFlag);
@@ -93,7 +96,7 @@ interface Run {
 }
 
 function runOnce(detector: string, mode: string, idle: number): Run | { skipped: string } {
-  const params = { ...extra, mode, idle };
+  const params = { ...extra, ...(mode === "own" ? {} : { mode }), idle };
   const child = spawnSync(
     nodeBin,
     [
@@ -179,10 +182,9 @@ for (const detector of detectors) {
     }
   const unit = detector === "poll" ? "owner tick" : "write";
   console.log(`\n## journal-sparse-${detector} (per ${unit})\n`);
-  const followUp = [...results.values()][0]?.[0]?.info.params.followUpMs;
-  if (detector === "watch" && followUp !== undefined)
+  if (detector === "watch")
     console.log(
-      `Counters: the owner's work over one span, from the first write to the end of the last follow-up (each write's discovery plus ${String(followUp)} ms), divided by the writes. In scan mode that is the event-driven walk per write; in journal mode it includes the follower polls that found each write.\n`,
+      `Counters: the owner's work over one span, from the first write to the end of the last follow-up (each write's discovery, then the processed mark or the shown state and the status reload it arms), divided by the writes. In scan mode that is the event-driven walk per write; in journal mode it includes the follower polls that found each write.\n`,
     );
   const head = ["mode", "idle", ...COUNTERS, ...(detector === "poll" ? ["wall ms"] : [])];
   console.log(`| ${head.join(" | ")} |`);

@@ -67,19 +67,29 @@ export interface ShardOptions {
    * own, so the pass does not run them twice. Each must be a scenario of the shard.
    */
   coveredElsewhere?: readonly string[];
+  /**
+   * Scenarios of the shard that this tree has nothing to measure for, each with the reason its run
+   * must report as skipped: the scenario stays for comparisons of older trees, and a run here that
+   * measured anything, or skipped for another reason, fails.
+   */
+  skippedHere?: Readonly<Record<string, RegExp>>;
 }
 
 /** Defines one test per scenario of `shard`, run at most one per available core at a time. */
 export function smokeShard(
   shard: Shard,
-  { check, env, coveredElsewhere = [] }: ShardOptions = {},
+  { check, env, coveredElsewhere = [], skippedHere = {} }: ShardOptions = {},
 ): void {
   const all = shardScenarios(shard);
-  for (const name of coveredElsewhere)
-    if (!all.includes(name))
-      throw new Error(
-        `bench smoke shard ${shard}: ${name} is listed as covered elsewhere but is not one of its scenarios; remove it from coveredElsewhere`,
-      );
+  for (const [list, names] of [
+    ["coveredElsewhere", coveredElsewhere],
+    ["skippedHere", Object.keys(skippedHere)],
+  ] as const)
+    for (const name of names)
+      if (!all.includes(name))
+        throw new Error(
+          `bench smoke shard ${shard}: ${name} is listed in ${list} but is not one of its scenarios; remove it from ${list}`,
+        );
   const names = all.filter((name) => !coveredElsewhere.includes(name));
   test(
     `every ${shard} bench scenario runs to completion on this tree (smoke sizes)`,
@@ -104,6 +114,11 @@ export function smokeShard(
             const out = JSON.parse(line.slice("BENCH_RESULT ".length));
             assert.equal(out.ok, true, `${name} failed:\n${out.error}`);
             const result = out.result as SmokeResult;
+            const skips = skippedHere[name];
+            if (skips !== undefined) {
+              assert.match(result.skipped ?? "", skips, `${name} ran or skipped otherwise`);
+              return;
+            }
             assert.equal(result.skipped, undefined, `${name} skipped: ${result.skipped}`);
             assert.ok(result.units > 0, `${name} measured no units`);
             check?.(name, result, line);
