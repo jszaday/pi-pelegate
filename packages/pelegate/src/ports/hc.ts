@@ -254,7 +254,7 @@ export type HcErrorKind =
   | "protocol"
   /** PELEGATE_TEST=1 and the socket is outside os.tmpdir(). */
   | "guard"
-  /** The resolved socket path, or its `.holder.<8hex>.sock` sibling, exceeds 108 bytes. */
+  /** The resolved socket path, or its `.holder.<8hex>.sock` sibling, exceeds the platform's `sun_path` limit (104 bytes on macOS and the BSDs, 108 elsewhere, each counting the NUL). */
   | "path_too_long"
   | "closed";
 
