@@ -13,6 +13,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -1274,6 +1275,155 @@ test("a mailbox reached through a symlinked root is the same mailbox as through 
   assert.equal((await viaLink.append(join(link, basename(box())), "request", request(2))).seq, 2);
 });
 
+/** Three mailboxes of one scope, written through `ws.store`. */
+function threeMailboxes(): string[] {
+  return ["a", "b", "c"].map((label) => {
+    const mailbox = ws.store.locate("scope-session", label);
+    ws.store.writeState(mailbox, agentState({ scopeId: "scope-session", label }));
+    return mailbox;
+  });
+}
+
+/** A second store on `ws`'s roots: its own caches, so nothing it reports is an earlier store's. */
+function storeOnWorkspace(): FileMailboxStore {
+  return new FileMailboxStore({
+    mailboxRoot: ws.mailboxRoot,
+    peersRoot: ws.peersRoot,
+    locksDir: ws.locksDir,
+    kinds: KINDS,
+    settings: () => ws.settings,
+    clock: ws.clock,
+  });
+}
+
+function drain<T>(steps: Generator<void, T, void>): T {
+  for (;;) {
+    const step = steps.next();
+    if (step.done) return step.value;
+  }
+}
+
+test("a scan resolves the mailbox root's real path once, not once per mailbox (#346)", (t) => {
+  threeMailboxes();
+  const store = storeOnWorkspace();
+  let calls = 0;
+  const original = fs.realpathSync;
+  t.mock.method(fs, "realpathSync", (...args: Parameters<typeof fs.realpathSync>) => {
+    calls += 1;
+    return original(...args);
+  });
+  syncBuiltinESMExports();
+  const count = (run: () => { entries: unknown[] }): number => {
+    calls = 0;
+    assert.equal(run().entries.length, 3);
+    return calls;
+  };
+  try {
+    assert.equal(
+      count(() => store.scan("scope-session")),
+      1,
+      "fresh scan",
+    );
+    assert.equal(
+      count(() => store.scan("scope-session", { cached: true })),
+      1,
+      "cached scan",
+    );
+    assert.equal(
+      count(() => store.scan("scope-session", { cached: true })),
+      1,
+      "cache hits",
+    );
+    assert.equal(
+      count(() => drain(store.scanBatches(10))),
+      1,
+      "one batch",
+    );
+    // A batched scan checks the root again after each yield: the event loop ran in between.
+    assert.equal(
+      count(() => drain(store.scanBatches(1))),
+      3,
+      "one per batch",
+    );
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
+test("a scan refuses every mailbox once the mailbox root is swapped for a symlink (#346)", () => {
+  const mailboxes = threeMailboxes();
+  // Built before the swap: a store built after it would take the link's target as its root.
+  // One store for each kind of scan, so none reports another's remembered failure.
+  const [fresh, cached, batched, reader] = [1, 2, 3, 4].map(storeOnWorkspace);
+  const moved = join(ws.dir, "moved-mailboxes");
+  renameSync(ws.mailboxRoot, moved);
+  symlinkSync(moved, ws.mailboxRoot);
+  const refused = (result: {
+    entries: unknown[];
+    issues: { mailbox: string; message: string }[];
+  }) => {
+    assert.deepEqual(result.entries, []);
+    assert.deepEqual(result.issues.map((issue) => issue.mailbox).sort(), [...mailboxes].sort());
+    for (const issue of result.issues)
+      assert.match(issue.message, /directly under the mailbox root/);
+  };
+  refused(fresh!.scan("scope-session"));
+  refused(cached!.scan("scope-session", { cached: true }));
+  refused(drain(batched!.scanBatches(10)));
+  // A caller-supplied id under the swapped root is refused as before.
+  assertMailboxError(() => reader!.readState(mailboxes[0]!), "PATH_UNMANAGED");
+});
+
+test("a scan whose mailbox root cannot be resolved reports every mailbox with the cause (#346)", (t) => {
+  const mailboxes = threeMailboxes();
+  const root = dirname(mailboxes[0]!);
+  // Built before the mock: a store resolves its roots when it is built.
+  const [fresh, cached, batched] = [1, 2, 3].map(storeOnWorkspace);
+  const original = fs.realpathSync;
+  t.mock.method(fs, "realpathSync", (...args: Parameters<typeof fs.realpathSync>) => {
+    if (String(args[0]) === root)
+      throw Object.assign(new Error(`EACCES: permission denied, realpath '${root}'`), {
+        code: "EACCES",
+      });
+    return original(...args);
+  });
+  syncBuiltinESMExports();
+  const refused = (result: {
+    entries: unknown[];
+    issues: { mailbox: string; message: string }[];
+  }) => {
+    assert.deepEqual(result.entries, []);
+    assert.deepEqual(result.issues.map((issue) => issue.mailbox).sort(), [...mailboxes].sort());
+    for (const issue of result.issues) assert.match(issue.message, /EACCES/);
+  };
+  try {
+    refused(fresh!.scan("scope-session"));
+    refused(cached!.scan("scope-session", { cached: true }));
+    refused(drain(batched!.scanBatches(10)));
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
+test("a batched scan refuses the mailboxes it reads after the root is swapped between batches (#346)", () => {
+  threeMailboxes();
+  const store = storeOnWorkspace();
+  const steps = store.scanBatches(1);
+  // The listing pass yields before the second and third name; the first read follows the second
+  // yield, and the next yield comes before the second read.
+  for (let n = 0; n < 2; n++) assert.equal(steps.next().done, false, "listing");
+  assert.equal(steps.next().done, false, "first mailbox read");
+  const moved = join(ws.dir, "moved-mailboxes");
+  renameSync(ws.mailboxRoot, moved);
+  symlinkSync(moved, ws.mailboxRoot);
+  const result = drain(steps);
+  assert.equal(result.entries.length, 1, "read before the swap");
+  assert.equal(result.issues.length, 2, "refused after it");
+  for (const issue of result.issues) assert.match(issue.message, /directly under the mailbox root/);
+});
+
 test("sweepTemporaryFiles removes stale temp files but never a fresh one, a link or a real record", async () => {
   const mb = box();
   ws.store.writeState(mb, agentState({ lifecycle: "running", updatedAt: ws.clock.now() }));
@@ -1528,21 +1678,36 @@ test("a mailbox that exists with a wrong mode is corrected once, then left alone
   }
 });
 
+/**
+ * The mailboxes whose `state.json` was read, in order: a scan reads states internally (#346), so
+ * the file read, not a `readState` call, is what shows which mailboxes it opened.
+ */
+function recordStateReads(t: import("node:test").TestContext): string[] {
+  const read = fs.readFileSync as (...args: unknown[]) => unknown;
+  const mailboxes: string[] = [];
+  t.mock.method(fs, "readFileSync", (...args: unknown[]) => {
+    if (basename(String(args[0])) === "state.json") mailboxes.push(dirname(String(args[0])));
+    return read(...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  return mailboxes;
+}
+
 test("a scoped scan does not open a mailbox it already knows belongs to another scope", (t) => {
   const mine = scopedBox("scope-a", "one");
   const theirs = scopedBox("scope-b", "two");
   assert.equal(ws.store.scan().entries.length, 2, "an all-scope scan learns both");
-  const read = t.mock.method(ws.store, "readState");
+  const read = recordStateReads(t);
   const scoped = ws.store.scan("scope-a");
   assert.deepEqual(
     scoped.entries.map((e) => e.mailbox),
     [mine],
   );
-  assert.deepEqual(
-    read.mock.calls.map((call) => call.arguments[0]),
-    [mine],
-    "only the mailbox in scope was read",
-  );
+  assert.deepEqual(read, [mine], "only the mailbox in scope was read");
   // Negative control: the other scope's breakage is still found by an all-scope scan.
   writeFileSync(join(theirs, "state.json"), "{not json");
   assert.deepEqual(ws.store.scan("scope-a").issues, [], "its breakage is not this scope's report");
@@ -1560,27 +1725,27 @@ test("a scoped scan learns an unseen mailbox's scope by reading it once", (t) =>
     settings: () => ws.settings,
     clock: ws.clock,
   });
-  const read = t.mock.method(fresh, "readState");
+  const read = recordStateReads(t);
   fresh.scan("scope-a");
-  assert.equal(read.mock.calls.length, 2, "both read the first time");
+  assert.equal(read.length, 2, "both read the first time");
   fresh.scan("scope-a");
-  assert.equal(read.mock.calls.length, 3, "then only the one in scope");
+  assert.equal(read.length, 3, "then only the one in scope");
   rmSync(theirs, { recursive: true });
   fresh.scan("scope-a");
-  assert.equal(read.mock.calls.length, 4, "a removed directory is forgotten, not an error");
+  assert.equal(read.length, 4, "a removed directory is forgotten, not an error");
 });
 
 test("a mailbox whose state cannot be read is not read again until its file changes", (t) => {
   const broken = ws.store.locate("scope-a", "broken");
   mkdirSync(broken, { recursive: true });
   writeFileSync(join(broken, "state.json"), "{not json");
-  const read = t.mock.method(ws.store, "readState");
+  const read = recordStateReads(t);
   for (let pass = 0; pass < 3; pass++) {
     const { issues } = ws.store.scan("scope-a");
     assert.equal(issues.length, 1, "still reported on every pass");
     assert.equal(issues[0]!.mailbox, broken);
   }
-  assert.equal(read.mock.calls.length, 1, "read once");
+  assert.equal(read.length, 1, "read once");
   // Negative control: a rewrite is read, and a good one clears the issue.
   ws.store.writeState(broken, agentState({ scopeId: "scope-a", label: "broken" }));
   const fixed = ws.store.scan("scope-a");

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import fs, { existsSync, mkdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { basename, join } from "node:path";
 import test from "node:test";
 import { serviceWorld, type ServiceWorld } from "../../test/support/service-harness.ts";
 import { FakeSessions, launchAgent } from "../../test/support/status-world.ts";
@@ -1044,11 +1045,17 @@ test("gc (#204): an abort between mailboxes ends the scan with the abort", async
   const { w, recovery } = setup(t, { mailbox: { gcBatchSize: 1 } });
   await runningStore(w, 6);
   const controller = new AbortController();
-  const readState = w.store.readState.bind(w.store);
+  // The scan reads states inside the store (#346), so the state file read is the probe.
+  const readFile = fs.readFileSync as (...args: unknown[]) => unknown;
   let reads = 0;
-  t.mock.method(w.store, "readState", (...args: Parameters<typeof readState>) => {
-    if (++reads === 2) controller.abort();
-    return readState(...args);
+  t.mock.method(fs, "readFileSync", (...args: unknown[]) => {
+    if (basename(String(args[0])) === "state.json" && ++reads === 2) controller.abort();
+    return readFile(...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
   });
   let finished = false;
   const rejected = assert.rejects(
