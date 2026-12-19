@@ -20,7 +20,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, type TestContext, test } from "node:test";
 import { KINDS } from "../kinds/registry.ts";
 import type { Logger } from "../ports/runtime.ts";
-import { agentState, settingsWith } from "../../test/support/store-fixtures.ts";
+import { agentState, failReads, settingsWith } from "../../test/support/store-fixtures.ts";
 import { FakeClock } from "../../test/support/fake-clock.ts";
 import type { Settings } from "../settings/schema.ts";
 import { FileMailboxStore } from "./mailbox.ts";
@@ -218,25 +218,12 @@ test("a read error after a corrupt state was rewritten drops the stale entry, so
   const name = mailboxDirName("scope-a", "x");
   assert.equal(readScopeIndex(indexPath(), 1 << 20).entries.get(name)?.scopeId, "scope-a");
   // This store's read of the rewritten file fails with a transient error.
-  const readFile = fs.readFileSync as (...args: unknown[]) => unknown;
-  let thrown = 0;
-  t.mock.method(fs, "readFileSync", (...args: unknown[]) => {
-    if (String(args[0]) === file) {
-      thrown += 1;
-      throw Object.assign(new Error(`EIO: i/o error, open '${file}'`), { code: "EIO" });
-    }
-    return readFile(...args);
-  });
-  syncBuiltinESMExports();
+  const reads = failReads(t, file);
   const failed = store.scan();
-  assert.equal(thrown, 1, "the rewritten file was read");
+  assert.equal(reads.thrown(), 1, "the rewritten file was read");
   assert.match(failed.issues[0]!.message, /EIO/);
-  t.mock.restoreAll();
+  reads.stop();
   const s = spy(t);
-  t.after(() => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  });
   const result = store.scan("scope-b");
   assert.deepEqual(result.issues, []);
   assert.deepEqual(s.stateReads(), [], "its scope came from the index, so it is not opened");

@@ -32,6 +32,7 @@ import { createNodeClock } from "../adapters/node-clock.ts";
 import {
   agentState,
   bootstrap,
+  failReads,
   request,
   result,
   settingsWith,
@@ -1822,25 +1823,6 @@ test("a mailbox whose state is invalid is not read again until its file changes"
   assert.equal(fixed.entries.length, 1);
 });
 
-/** Makes `readFileSync` throw EIO for `file` while `failing()`; returns how often it threw. */
-function failReads(t: import("node:test").TestContext, file: string, failing: () => boolean) {
-  const read = fs.readFileSync as (...args: unknown[]) => unknown;
-  let thrown = 0;
-  t.mock.method(fs, "readFileSync", (...args: unknown[]) => {
-    if (String(args[0]) === file && failing()) {
-      thrown += 1;
-      throw Object.assign(new Error(`EIO: i/o error, open '${file}'`), { code: "EIO" });
-    }
-    return read(...args);
-  });
-  syncBuiltinESMExports();
-  t.after(() => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  });
-  return () => thrown;
-}
-
 // Mutation tried: remembering every read error in `#broken` again. Fails: the second scan of each
 // store replays the EIO, since the state file's signature did not change.
 for (const cached of [false, true]) {
@@ -1850,7 +1832,7 @@ for (const cached of [false, true]) {
     // A store that has not read the file, so a cached scan also opens it.
     const store = storeOnWorkspace();
     let failing = true;
-    const thrown = failReads(t, file, () => failing);
+    const { thrown } = failReads(t, file, () => failing);
     const failed = store.scan("scope-a", { cached });
     assert.equal(thrown(), 1, "the failing read was attempted");
     assert.equal(failed.entries.length, 0);

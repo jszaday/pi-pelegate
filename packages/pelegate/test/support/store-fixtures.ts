@@ -164,3 +164,30 @@ export function countReads(t: TestContext, suffix: string): { reads: string[]; s
     },
   };
 }
+
+/**
+ * Makes `fs.readFileSync` throw `EIO` for `file` while `failing()` holds, until `stop()` or the end
+ * of the test. `thrown()` says how often it threw, so a test can prove the read was attempted.
+ */
+export function failReads(
+  t: TestContext,
+  file: string,
+  failing: () => boolean = () => true,
+): { thrown(): number; stop(): void } {
+  const stop = () => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  };
+  t.after(stop);
+  const original = fs.readFileSync as (...args: unknown[]) => unknown;
+  let thrown = 0;
+  t.mock.method(fs, "readFileSync", (...args: unknown[]) => {
+    if (String(args[0]) === file && failing()) {
+      thrown += 1;
+      throw Object.assign(new Error(`EIO: i/o error, open '${file}'`), { code: "EIO" });
+    }
+    return original(...args);
+  });
+  syncBuiltinESMExports();
+  return { thrown: () => thrown, stop };
+}
