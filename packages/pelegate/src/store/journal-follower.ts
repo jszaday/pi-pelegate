@@ -192,7 +192,6 @@ interface SeriesState {
 interface Coalesced {
   notices: number;
   kinds: string[];
-  gapsUs: number[];
   scopes: string[];
   unscoped: boolean;
 }
@@ -374,7 +373,6 @@ class Follower implements JournalFollower {
                 mailbox,
                 notices: c.notices,
                 kinds: Object.freeze(c.kinds),
-                gapsUs: Object.freeze(c.gapsUs),
                 scopes: c.scopes.length === 0 ? NO_SCOPES : Object.freeze(c.scopes),
                 unscoped: c.unscoped,
               }),
@@ -776,7 +774,7 @@ class Follower implements JournalFollower {
     }
     let entry = draft.changed.get(mailbox);
     if (!entry) {
-      entry = { notices: 0, kinds: [], gapsUs: [], scopes: [], unscoped: false };
+      entry = { notices: 0, kinds: [], scopes: [], unscoped: false };
       draft.changed.set(mailbox, entry);
     }
     entry.notices += 1;
@@ -785,12 +783,6 @@ class Follower implements JournalFollower {
         ? `${notice.kind}:${notice.recordKind}`
         : notice.kind,
     );
-    if (notice.kind !== "unknown") {
-      const gap = notice.gapUs;
-      // TODO(#338): nothing reads gapsUs since #320; keep the notice field, decide whether the
-      // follower should still collect it.
-      if (typeof gap === "number" && Number.isFinite(gap) && gap >= 0) entry.gapsUs.push(gap);
-    }
     // A mailbox's directory name hashes its scope, so its notices carry one digest at most and the
     // list stays that short; a notice without one, or one not trusted, may be any scope's (#343).
     const scope = notice.kind === "unknown" ? undefined : notice.scope;

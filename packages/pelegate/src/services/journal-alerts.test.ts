@@ -63,7 +63,6 @@ function setup(t: test.TestContext, options: { attribution?: MissAttribution } =
         mailbox,
         notices: kinds.length,
         kinds,
-        gapsUs: [],
         scopes: [],
         unscoped: true,
       })),

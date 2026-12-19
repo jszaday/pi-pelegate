@@ -47,7 +47,7 @@ const last = (batches: JournalBatch[]): JournalBatch => {
 
 const kinds = (b: JournalBatch) => b.reconcile.map((r) => r.kind);
 
-test("a poll coalesces notices by mailbox and keeps their count and gaps", (t) => {
+test("a poll coalesces notices by mailbox and keeps their count and kinds", (t) => {
   const dir = journalDir(t);
   writeMarker(dir);
   const a = openSeries(dir, "a");
@@ -66,7 +66,6 @@ test("a poll coalesces notices by mailbox and keeps their count and gaps", (t) =
   const byMailbox = new Map(batch.changed.map((c) => [c.mailbox, c]));
   assert.equal(batch.changed.length, 2, "each mailbox once");
   assert.equal(byMailbox.get(mailboxName(1))?.notices, 3);
-  assert.deepEqual([...byMailbox.get(mailboxName(1))!.gapsUs].sort(), [10, 20]);
   assert.equal(byMailbox.get(mailboxName(2))?.notices, 1);
   // Each notice's kind, with its record kind, in read order, so a subscriber can tell what changed (#289).
   assert.deepEqual([...byMailbox.get(mailboxName(1))!.kinds].sort(), [
@@ -78,6 +77,30 @@ test("a poll coalesces notices by mailbox and keeps their count and gaps", (t) =
   assert.deepEqual(batch.reconcile, []);
   follower.poll();
   assert.deepEqual(last(batches).changed, [], "nothing new: an empty batch");
+});
+
+// The follower no longer collects gaps (#338), but a notice's `gapUs` is still validated on read:
+// a well-formed gap leaves the notice trusted, a malformed one makes it `unknown`. Mutation tried:
+// `parseNotice` stops checking `gapUs`; the malformed one then reads as a trusted record.
+test("a notice's gap is still validated on read, though the follower no longer collects it", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const a = openSeries(dir, "a");
+  const { follower, batches } = build(dir);
+  t.after(() => follower.close());
+  follower.poll(); // the baseline
+  a.append(notice(mailboxName(1), { gapUs: 10 }));
+  a.append(notice(mailboxName(2), { gapUs: -1 }));
+  follower.poll();
+  const byMailbox = new Map(last(batches).changed.map((c) => [c.mailbox, c]));
+  assert.deepEqual(byMailbox.get(mailboxName(1))?.kinds, ["record:result"]);
+  assert.deepEqual(byMailbox.get(mailboxName(2))?.kinds, ["unknown"]);
+  assert.equal(
+    byMailbox.get(mailboxName(2))?.unscoped,
+    true,
+    "an untrusted notice may be any scope's",
+  );
+  assert.equal("gapsUs" in byMailbox.get(mailboxName(1))!, false, "no gap collection");
 });
 
 // Mutations tried (#343): the follower never records a digest (`scopes` always empty); it never
