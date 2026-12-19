@@ -557,20 +557,34 @@ export class FileMailboxStore implements MailboxStore {
   readState(mailbox: MailboxId, options: StateReadOptions = {}): AgentState | undefined {
     const file = join(this.#assertManaged(mailbox), STATE_FILE);
     const { mailbox: settings } = this.#o.settings();
-    const limit = settings.stateLimitBytes;
     // Fresh by default: a caller that decides or writes on what it reads must see the file
     // (open() revalidates on NFS), never a cached parse. It neither reads nor fills the cache.
     if (!options.cached)
-      return readValidated(file, AgentStateSchema, limit) as AgentState | undefined;
+      return readValidated(file, AgentStateSchema, settings.stateLimitBytes) as
+        | AgentState
+        | undefined;
     const now = this.#o.clock.now();
-    let info: Stats;
-    try {
-      info = statSync(file);
-    } catch (error) {
+    return this.#readCachedState(file, statOf(file), settings, now);
+  }
+
+  /**
+   * The cached read of `readState`, validated against `stat`: a stat of `file` taken at or just
+   * after `now`, by this read or by a scan that also needs the file's signature, so the scan stats
+   * the file once (#344). A missing file or a stat error is handled as if this read had taken it.
+   */
+  #readCachedState(
+    file: string,
+    stat: StatOutcome,
+    settings: Settings["mailbox"],
+    now: number,
+  ): AgentState | undefined {
+    const limit = settings.stateLimitBytes;
+    if (!("info" in stat)) {
       this.#stateCache.delete(file);
-      if (isNotFound(error)) return undefined;
-      throw error;
+      if (isNotFound(stat.error)) return undefined;
+      throw stat.error;
     }
+    const { info } = stat;
     const cached = this.#stateCache.get(file);
     if (
       cached &&
@@ -1466,12 +1480,21 @@ export class FileMailboxStore implements MailboxStore {
       if (read > 0 && read % batchSize === 0) yield;
       read += 1;
       const name = basename(path);
-      const signature = fileSignature(join(path, STATE_FILE));
+      const file = join(path, STATE_FILE);
+      const now = cached ? this.#o.clock.now() : 0;
+      // One stat serves the signature and, in a cached scan, the cache's validation (#344).
+      const stat = statOf(file);
+      const signature = "info" in stat ? signatureOf(stat.info) : MISSING_SIGNATURE;
       const broken = this.#broken.get(name);
       try {
         // A state that failed to read is not read again until its file changes; its report stands.
         if (broken?.signature === signature) throw broken.error;
-        const state = this.readState(path, { cached });
+        let state: AgentState | undefined;
+        if (cached) {
+          // Checks the path as readState does; `file` is the path it checks, the root being canonical.
+          this.#assertManaged(path);
+          state = this.#readCachedState(file, stat, this.#o.settings().mailbox, now);
+        } else state = this.readState(path); // fresh: stats and opens the file anew
         this.#broken.delete(name);
         if (state) this.#remember(name, state.scopeId, state.label);
         if (state && (scopeId === undefined || state.scopeId === scopeId))
@@ -1480,7 +1503,7 @@ export class FileMailboxStore implements MailboxStore {
         if (broken?.signature !== signature) this.#broken.set(name, { signature, error });
         pushIssue(issues, issueLimit, {
           mailbox: path,
-          file: error instanceof MailboxError ? undefined : join(path, STATE_FILE),
+          file: error instanceof MailboxError ? undefined : file,
           message: describe(path, error),
         });
       }
@@ -1740,14 +1763,28 @@ function rejectionCause(error: MailboxError, def: AnyKindDef): string {
   return `${reason} (the ${def.storage.sizeLimitKey} limit); a record over it is quarantined permanently, because it would otherwise block the mailbox forever. If the limit was lowered, raise ${def.storage.sizeLimitKey} and move the file back from rejected/, then restart pi (or /reload), because the watcher's position is kept in memory.`;
 }
 
-function fileSignature(path: string): string {
+/** A stat taken once and handed on: the file's stats, or the error stat threw. */
+type StatOutcome = { info: Stats } | { error: unknown };
+
+function statOf(path: string): StatOutcome {
   try {
-    const info = statSync(path);
-    // The inode distinguishes two atomic rewrites that share a coarse mtime and a size.
-    return `${info.mtimeMs}/${info.size}/${info.ino}`;
-  } catch {
-    return "-";
+    return { info: statSync(path) };
+  } catch (error) {
+    return { error };
   }
+}
+
+/** The signature of a file that could not be stat'ed, missing or not. */
+const MISSING_SIGNATURE = "-";
+
+function signatureOf(info: Stats): string {
+  // The inode distinguishes two atomic rewrites that share a coarse mtime and a size.
+  return `${info.mtimeMs}/${info.size}/${info.ino}`;
+}
+
+function fileSignature(path: string): string {
+  const stat = statOf(path);
+  return "info" in stat ? signatureOf(stat.info) : MISSING_SIGNATURE;
 }
 
 function directorySignature(directory: string): string {
