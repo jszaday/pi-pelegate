@@ -122,6 +122,26 @@ const BREAKS: [string, Record<string, unknown>, string, number, Record<string, u
     { journal: { registryRefreshMs: 45000 } }, // 90000 default stale = 2 x 45000
   ],
   [
+    "registry stale at least twice the journal poll (stale raised)",
+    { mailbox: { watchFallbackPollMs: 60000 } },
+    "journal.registryStaleMs",
+    120000,
+    { mailbox: { watchFallbackPollMs: 45000 } }, // 90000 default stale = 2 x 45000
+  ],
+  [
+    "stale below twice a custom poll",
+    {
+      journal: { registryRefreshMs: 1000, registryStaleMs: 2000 },
+      mailbox: { watchFallbackPollMs: 1001 },
+    },
+    "journal.registryStaleMs",
+    2002,
+    {
+      journal: { registryRefreshMs: 1000, registryStaleMs: 2002 },
+      mailbox: { watchFallbackPollMs: 1001 },
+    },
+  ],
+  [
     "a foreign series is kept at least as long as a dead series of this host (foreign retention raised)",
     { journal: { segmentRetentionMs: 604800000 } },
     "journal.foreignSeriesRetentionMs",
@@ -161,6 +181,7 @@ test("every rule is a registered constraint with the factor and reserve the desi
       ["journal.noticeGraceMs", "journal.reconcileMs", 2, 0, "lesser"],
       ["mailbox.gcIntervalMs", "journal.quietWindowMs", 2, 0, "greater"],
       ["journal.registryRefreshMs", "journal.registryStaleMs", 2, 0, "greater"],
+      ["mailbox.watchFallbackPollMs", "journal.registryStaleMs", 2, 0, "greater"],
       ["journal.segmentRetentionMs", "journal.foreignSeriesRetentionMs", undefined, 0, "greater"],
     ],
   );
@@ -183,6 +204,27 @@ test("every rule can be met inside the moved key's own bounds, at the other key'
         `${c.lesser} can be lowered to fit ${c.greater} at its minimum`,
       );
     }
+  }
+});
+
+test("a closed writer's last record stays fresh for a registry read and a journal poll after it", () => {
+  // A writer that drops notices or fails and then closes leaves one record that is never refreshed.
+  // The follower reads the registry at most once per registryRefreshMs, on polls every
+  // watchFallbackPollMs, and reads a record's drops or failure only while it is younger than
+  // registryStaleMs; so stale must cover refresh + poll, or those changes raise the update alert.
+  for (const raw of [
+    {
+      journal: { registryRefreshMs: 1000, registryStaleMs: 2000 },
+      mailbox: { watchFallbackPollMs: 60000 },
+    },
+    { journal: { registryRefreshMs: 600000 }, mailbox: { watchFallbackPollMs: 60000 } },
+    { journal: { registryStaleMs: 2000 }, mailbox: { watchFallbackPollMs: 50 } },
+  ]) {
+    const { journal, mailbox } = resolveSettings(raw, undefined, false).settings;
+    assert.ok(
+      journal.registryStaleMs >= journal.registryRefreshMs + mailbox.watchFallbackPollMs,
+      `${JSON.stringify(raw)}: stale ${journal.registryStaleMs} covers refresh ${journal.registryRefreshMs} + poll ${mailbox.watchFallbackPollMs}`,
+    );
   }
 });
 

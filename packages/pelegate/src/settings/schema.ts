@@ -182,6 +182,16 @@ export const CONSTRAINTS: readonly Constraint[] = [
     factor: 2,
     adjust: "greater",
   },
+  // A writer's last record (closed, or about to be) is never refreshed again, and the follower reads
+  // the registry at most once per journal.registryRefreshMs on polls every
+  // mailbox.watchFallbackPollMs, so the record must stay fresh for about refresh + poll for its
+  // drops or failure to be read at all. With the rule above, stale >= 2 x poll implies that.
+  {
+    lesser: "mailbox.watchFallbackPollMs",
+    greater: "journal.registryStaleMs",
+    factor: 2,
+    adjust: "greater",
+  },
   // A foreign series is never kept for less time than a dead series of this host (#256).
   {
     lesser: "journal.segmentRetentionMs",
