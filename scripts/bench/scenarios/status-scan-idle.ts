@@ -1,7 +1,8 @@
 // The owner's periodic status scan with many idle children. Unit of work: one scan (the clock moves
-// by `health.staleScanMs`, which fires the tracker's interval; nothing in the store changes, and
-// nothing else runs on the same clock). It shows what an unchanged fleet costs per scan: each
-// child's state.json is read and parsed again unless the tree skips unchanged files (#212). The children are settled, so their records are
+// by `health.staleScanMs`, which fires the tracker's interval; nothing in the store changes, and an
+// older tree's store watch is off so its poll ticks do not run on the same clock). It
+// shows what an unchanged fleet costs per scan: each child's state.json is read and parsed again
+// unless the tree skips unchanged files (#212). The children are settled, so their records are
 // cached by the tracker already and the state files are the whole cost.
 import type { Counters } from "../counters.ts";
 import { countReadKinds } from "../read-kinds.ts";
@@ -16,7 +17,7 @@ export default {
   async run(ctx: { tree: string; counters: Counters; tmpDir: string; smoke?: boolean }) {
     let world: Awaited<ReturnType<typeof loadStatusWorld>>;
     try {
-      world = await loadStatusWorld(ctx.tree);
+      world = await loadStatusWorld(ctx.tree, { watch: false });
     } catch (error) {
       return { skipped: `modules not loadable from this tree: ${String(error).split("\n")[0]}` };
     }

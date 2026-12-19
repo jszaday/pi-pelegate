@@ -9,11 +9,15 @@ import { importFrom } from "./load-tree.ts";
 
 const SUPPORT = "packages/pelegate/test/support";
 /**
- * The tracker is given the world's journal, whose follower nothing polls and whose reconcile
- * scheduler is not started, so it reports nothing by itself: the reloads are the ones the scenario
- * asks for (a named change, the clock-driven periodic scan). It opens no store watch.
+ * `watch: false` hands the tracker a store whose `watchAll` never reports anything and holds no
+ * watcher, so on an older tree that still opens a store watch the fake clock's poll ticks do not
+ * run: only the tracker's own periodic scan does. Trees since #340 have no `watchAll`, so the
+ * option changes nothing there; it stays so a comparison against an older tree stays fair.
+ * A tree whose tracker discovers by the change journal alone (#320) is given the world's journal,
+ * whose follower nothing polls and whose reconcile scheduler is not started, so it reports nothing
+ * with or without `watch`: the reloads are the ones the scenario asks for.
  */
-export async function loadStatusWorld(tree: string) {
+export async function loadStatusWorld(tree: string, options: { watch?: boolean } = {}) {
   const [harness, world, fixtures, tracker, schema] = await Promise.all([
     importFrom(tree, `${SUPPORT}/service-harness.ts`),
     importFrom(tree, `${SUPPORT}/status-world.ts`),
@@ -29,7 +33,17 @@ export async function loadStatusWorld(tree: string) {
   const status = new tracker.StatusTrackerService({
     ...w.deps,
     hc: w.hc,
-    store: w.store,
+    store:
+      options.watch === false
+        ? new Proxy(w.store, {
+            get: (target, key) => {
+              if (key === "watchAll") return () => () => undefined;
+              const value = (target as unknown as Record<PropertyKey, unknown>)[key];
+              // Private fields need the real instance as `this`.
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          })
+        : w.store,
     sessions: new world.FakeSessions(),
     notifier: w.notifier,
     ...(w.journal === undefined ? {} : { journal: w.journal }),
