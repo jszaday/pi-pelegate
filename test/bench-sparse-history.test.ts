@@ -27,7 +27,6 @@ import {
   summarize,
   takeMentioned,
   takeShown,
-  watchFollowUpMs,
 } from "../scripts/bench/sparse-history-world.ts";
 import { repo, runSparse, TOTAL_COUNTER } from "./support/bench-sparse.ts";
 
@@ -210,17 +209,4 @@ test("a state write is shown once the status view shows its usage or a higher on
   assert.deepEqual(waits, [{ usage: 3 }]);
   assert.deepEqual(takeShown(5, waits), [{ usage: 3 }]);
   assert.deepEqual(waits, []);
-});
-
-test("watchFollowUpMs: covers the notice window and the status reload it arms, in sequence (#326)", () => {
-  const { noticeCoalesceMs, statusReloadCoalesceMs } = {
-    noticeCoalesceMs: SETTINGS.mailbox.noticeCoalesceMs,
-    statusReloadCoalesceMs: SETTINGS.ui.statusReloadCoalesceMs,
-  };
-  const followUp = watchFollowUpMs(SETTINGS, 7);
-  // The owner marks a missed record processed after the notice window, which arms a status
-  // reload; a write made before that reload ran finds its timer armed and is shown early. With
-  // the windows only maximised, the next write landed inside the reload window.
-  assert.equal(followUp, noticeCoalesceMs + statusReloadCoalesceMs + 7);
-  assert.ok(followUp > Math.max(noticeCoalesceMs, statusReloadCoalesceMs) + 7);
 });

@@ -73,6 +73,13 @@ export interface SparseParams {
   samples: number;
   /** Longest real wait for one write to be discovered before it counts as missed (`info.missed`). */
   timeoutMs: number;
+  /**
+   * Testing seams of journal-sparse-watch, to force a late timer on any platform: override
+   * `ui.statusReloadCoalesceMs`, and block the event loop for this long after each state write returns
+   * (before its timeout starts), as a loaded host stalls it. Both default to off.
+   */
+  statusReloadMs?: number;
+  stallMs?: number;
 }
 
 const DEFAULTS: SparseParams = {
@@ -154,6 +161,14 @@ export function sparseParams(smoke: boolean | undefined): SparseParams {
     throw new Error(
       `${PARAMS_ENV}: warmupMs must be a number of milliseconds >= 0, got ${JSON.stringify(p.warmupMs)}; give one, or leave warmupMs out for its default.`,
     );
+  for (const key of ["statusReloadMs", "stallMs"] as const)
+    if (
+      p[key] !== undefined &&
+      !(typeof p[key] === "number" && Number.isFinite(p[key]) && p[key]! >= 0)
+    )
+      throw new Error(
+        `${PARAMS_ENV}: ${key} must be a number of milliseconds >= 0, got ${JSON.stringify(p[key])}; give one, or leave ${key} out.`,
+      );
   if (p.active < 1) throw new Error(`${PARAMS_ENV}: active must be at least 1, or nothing changes`);
   if (p.unannounced > p.active)
     throw new Error(`${PARAMS_ENV}: unannounced (${p.unannounced}) exceeds active (${p.active})`);
@@ -161,6 +176,12 @@ export function sparseParams(smoke: boolean | undefined): SparseParams {
 }
 
 const HOUR_MS = 3_600_000;
+/**
+ * The longest `followedUp` waits for the owner's follow-up to one write before it fails the run.
+ * It is a bound on a hang, not a pace: the wait ends when the follow-up does.
+ */
+const FOLLOW_UP_CEILING_MS = 30_000; // pelegate-protocol: a ceiling on a stuck wait, never reached by a healthy owner
+
 const uuid = (n: number): string => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 const OWNER = "bench-owner";
 const HOST = { ok: true as const, hostId: "bench-host", hostname: "bench" };
@@ -232,7 +253,12 @@ export function instrument(counters: Counters, stubWatch: boolean): void {
   if (stubWatch) {
     (fs as any).watch = () => {
       counters.add("watch");
-      const stub: any = { on: () => stub, close() {}, ref: () => stub, unref: () => stub };
+      const stub: any = {
+        on: () => stub,
+        close() {},
+        ref: () => stub,
+        unref: () => stub,
+      };
       return stub;
     };
   }
@@ -291,7 +317,11 @@ export class OwnerMeter {
     }
   }
   /** A mark to measure from: the counters now and what was excluded so far. */
-  mark(): { counters: Record<string, number>; excluded: Record<string, number>; ms: number } {
+  mark(): {
+    counters: Record<string, number>;
+    excluded: Record<string, number>;
+    ms: number;
+  } {
     return {
       counters: this.#source.snapshot(),
       excluded: { ...this.#excluded },
@@ -306,6 +336,70 @@ export class OwnerMeter {
       if (d !== 0) out[k] = d;
     }
     return out;
+  }
+}
+
+/**
+ * Tracks the pending timers of one delay on a clock (the owner's status reload window), and wakes
+ * the waiters registered with `until` whenever one is set, fires or is cancelled.
+ */
+class PendingTimers {
+  pending = 0;
+  readonly #waiters = new Set<() => void>();
+  readonly delayMs: number;
+  constructor(delayMs: number) {
+    this.delayMs = delayMs;
+  }
+  /** The clock with `setTimeout` calls of this delay tracked; its other members are untouched. */
+  observe(clock: any): any {
+    return {
+      ...clock,
+      setTimeout: (fn: () => void, ms: number) => {
+        if (ms !== this.delayMs) return clock.setTimeout(fn, ms);
+        this.pending += 1;
+        let live = true;
+        const end = (): void => {
+          if (!live) return;
+          live = false;
+          this.pending -= 1;
+          this.wake();
+        };
+        const handle = clock.setTimeout(() => {
+          try {
+            fn();
+          } finally {
+            end();
+          }
+        }, ms);
+        return {
+          cancel: () => {
+            handle.cancel();
+            end();
+          },
+        };
+      },
+    };
+  }
+  /** Re-checks the waiters; call it when anything they wait on may have changed. */
+  wake(): void {
+    for (const w of this.#waiters) w();
+  }
+  /** Resolves once `ready()` holds; rejects with `describe()` after `ceilingMs`. */
+  until(ready: () => boolean, ceilingMs: number, describe: () => string): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const check = (): void => {
+        if (!ready()) return;
+        this.#waiters.delete(check);
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        this.#waiters.delete(check);
+        reject(new Error(describe()));
+      }, ceilingMs);
+      this.#waiters.add(check);
+      check();
+    });
   }
 }
 
@@ -350,20 +444,6 @@ export function takeShown<T extends { usage: number }>(shown: number, waits: T[]
   return taken;
 }
 
-/**
- * How long the owner's own follow-up to one write takes in scan and shadow mode, plus `marginMs`.
- * The windows run in sequence, not side by side: the notice coalescing window ends with the owner
- * marking the message processed, and that mark arms the status reload's window (#141), so a state
- * write made while the follow-up of the previous record is still running finds a reload timer
- * already armed and is shown early, whatever its timeout (#326).
- */
-export function watchFollowUpMs(
-  settings: { mailbox: { noticeCoalesceMs: number }; ui: { statusReloadCoalesceMs: number } },
-  marginMs: number,
-): number {
-  return settings.mailbox.noticeCoalesceMs + settings.ui.statusReloadCoalesceMs + marginMs;
-}
-
 export interface ActiveAgent {
   label: string;
   runId: string;
@@ -396,7 +476,20 @@ export interface SparseWorld {
   write(
     agent: ActiveAgent,
     kind: WriteKind,
-  ): Promise<{ at: number; found: Promise<void>; abandon(): void }>;
+  ): Promise<{
+    at: number;
+    found: Promise<void>;
+    abandon(): void;
+    /**
+     * Resolves when the owner has finished its own follow-up to this write (real clock only): a
+     * record's processed mark has been saved, a state write has been shown, and in both cases
+     * the status reload they arm has run, so no reload timer is pending. It rejects, naming what
+     * never finished, after `FOLLOW_UP_CEILING_MS`; it is neither a find nor a miss.
+     */
+    followedUp(): Promise<void>;
+  }>;
+  /** Resolves once the owner has no status reload pending (real clock only); fails like `followedUp`. */
+  quiet(): Promise<void>;
   /** Discovery so far: latency per write kind, and writes still waiting. */
   latencies: Record<WriteKind, number[]>;
   pendingOf(kind: WriteKind): number;
@@ -413,7 +506,13 @@ function writeHistory(
   m: { naming: any; kinds: any },
   store: any,
   root: string,
-  o: { count: number; scope: (n: number) => string; records: number; now: number; first: number },
+  o: {
+    count: number;
+    scope: (n: number) => string;
+    records: number;
+    now: number;
+    first: number;
+  },
 ): void {
   const old = new Date(o.now - HOUR_MS);
   const def = (name: string) => (m.kinds.KINDS as any[]).find((k) => k.name === name).storage;
@@ -430,7 +529,10 @@ function writeHistory(
     const base = { version: 1, runId, ownerSessionId: owner, scopeId, label };
     mkdirSync(box, { recursive: true, mode: 0o700 });
     for (const d of dirs) mkdirSync(join(box, d), { mode: 0o700 });
-    const processed: Record<"owner" | "child", string[]> = { owner: [], child: [] };
+    const processed: Record<"owner" | "child", string[]> = {
+      owner: [],
+      child: [],
+    };
     const seqs = new Map<string, number>();
     const put = (kind: string, record: Record<string, unknown>, side: "owner" | "child") => {
       const storage = def(kind);
@@ -439,7 +541,11 @@ function writeHistory(
       const id = record.id as string;
       writeFileSync(
         join(box, storage.directory, m.naming.recordFileName(storage.prefix, seq, id)),
-        JSON.stringify({ ...base, createdAt: o.now - HOUR_MS + seq, ...record }),
+        JSON.stringify({
+          ...base,
+          createdAt: o.now - HOUR_MS + seq,
+          ...record,
+        }),
         { mode: 0o600 },
       );
       processed[side].push(id);
@@ -466,7 +572,13 @@ function writeHistory(
       else
         put(
           "ownerMessage",
-          { id, kind: "ownerMessage", requestId, piSessionId, text: `note ${r}` },
+          {
+            id,
+            kind: "ownerMessage",
+            requestId,
+            piSessionId,
+            text: `note ${r}`,
+          },
           "owner",
         );
     }
@@ -528,18 +640,35 @@ export async function openSparseWorld(
         imp(`${support}/fake-ids.ts`),
         import("typebox/value"),
       ]);
-    m = { ownerSide, schema, kinds, naming, nodeClock, labels, fakeHc, fakeClock, fakeIds, value };
+    m = {
+      ownerSide,
+      schema,
+      kinds,
+      naming,
+      nodeClock,
+      labels,
+      fakeHc,
+      fakeClock,
+      fakeIds,
+      value,
+    };
   } catch (error) {
-    return { skipped: `modules not loadable from this tree: ${String(error).split("\n")[0]}` };
+    return {
+      skipped: `modules not loadable from this tree: ${String(error).split("\n")[0]}`,
+    };
   }
   const notifierFile = join(ctx.tree, `${src}/store/journal-notifier.ts`);
   const hasJournal = fs.existsSync(notifierFile);
   const modeField = m.schema.FIELD_BY_KEY.get("journal.mode");
   if (p.mode !== "scan") {
     if (modeField === undefined || !hasJournal)
-      return { skipped: `journal.mode ${p.mode} needs the change journal, which this tree lacks` };
+      return {
+        skipped: `journal.mode ${p.mode} needs the change journal, which this tree lacks`,
+      };
     if (!m.value.Value.Check(modeField.schema, p.mode))
-      return { skipped: `this tree's journal.mode does not accept ${JSON.stringify(p.mode)}` };
+      return {
+        skipped: `this tree's journal.mode does not accept ${JSON.stringify(p.mode)}`,
+      };
   }
   const journalMod = hasJournal ? await imp(`${src}/store/journal-notifier.ts`) : undefined;
 
@@ -547,9 +676,15 @@ export async function openSparseWorld(
   options.settingsPatch?.(settings);
   if (modeField !== undefined) settings.journal.mode = p.mode;
   const now0 = Date.now();
-  const clock = options.fakeClock ? new m.fakeClock.FakeClock(now0) : m.nodeClock.createNodeClock();
+  const baseClock = options.fakeClock
+    ? new m.fakeClock.FakeClock(now0)
+    : m.nodeClock.createNodeClock();
+  // On the real clock the owner's status reload timers are observed, to know when a write's
+  // follow-up is over (`followedUp`); the writers' clock is not.
+  const reloads = new PendingTimers(settings.ui.statusReloadCoalesceMs);
+  const clock = options.fakeClock ? baseClock : reloads.observe(baseClock);
   const meter = new OwnerMeter(ctx.counters);
-  const writerClock = excludedClock(clock, meter);
+  const writerClock = excludedClock(baseClock, meter);
   const dataRoot = join(ctx.tmpDir, "data");
   const agentDir = join(ctx.tmpDir, "agent");
   mkdirSync(agentDir, { recursive: true });
@@ -642,7 +777,10 @@ export async function openSparseWorld(
     now: clock.now(),
     first: p.idle,
   });
-  const hc = new m.fakeHc.FakeHc({ now: () => clock.now(), coreId: "bench-core" });
+  const hc = new m.fakeHc.FakeHc({
+    now: () => clock.now(),
+    coreId: "bench-core",
+  });
   const active: ActiveAgent[] = [];
   for (let i = 0; i < p.active; i++) {
     const label = `live-${i}`;
@@ -651,7 +789,13 @@ export async function openSparseWorld(
     const piSessionId = `pi-live-${i}`;
     const writer = i < p.unannounced ? silent : announcing;
     const mailbox = writer.locate(OWNER, label);
-    const base = { version: 1, runId, ownerSessionId: OWNER, scopeId: OWNER, label };
+    const base = {
+      version: 1,
+      runId,
+      ownerSessionId: OWNER,
+      scopeId: OWNER,
+      label,
+    };
     await meter.excluded(async () => {
       writer.claim(mailbox)();
       await writer.append(mailbox, "request", {
@@ -667,7 +811,12 @@ export async function openSparseWorld(
       argv: ["pi"],
       cwd: "/work",
       env: {},
-      labels: m.labels.agentLabels({ runId, ownerSessionId: OWNER, scopeId: OWNER, label }),
+      labels: m.labels.agentLabels({
+        runId,
+        ownerSessionId: OWNER,
+        scopeId: OWNER,
+        label,
+      }),
       outlive_parent: true,
       no_notify: true,
     });
@@ -752,7 +901,23 @@ export async function openSparseWorld(
         w.found();
       }
     }
+    reloads.wake();
   });
+  // The owner saves a processed mark and then re-reads the status (owner-side's `onMarked`).
+  let marks = 0;
+  const noteMailboxChange = side.status.noteMailboxChange.bind(side.status);
+  side.status.noteMailboxChange = (...args: unknown[]) => {
+    marks += 1;
+    noteMailboxChange(...args);
+    reloads.wake();
+  };
+  const followUp = (agent: ActiveAgent, kind: WriteKind, ready: () => boolean) => () =>
+    reloads.until(
+      () => ready() && reloads.pending === 0,
+      FOLLOW_UP_CEILING_MS,
+      () =>
+        `sparse-history-world: the owner did not finish its follow-up to a ${kind} write by ${agent.label} within ${FOLLOW_UP_CEILING_MS} ms (${ready() ? `the status reload window of ${settings.ui.statusReloadCoalesceMs} ms never ended` : kind === "record" ? "no processed mark was saved" : "the status view never showed the write"}); the run cannot tell a late discovery from a missed one. Check that the owner is running and its status reload and notice windows (ui.statusReloadCoalesceMs, mailbox.noticeCoalesceMs) are not stuck, then rerun.`,
+    );
 
   let messages = 0;
   const abort = new AbortController();
@@ -765,6 +930,13 @@ export async function openSparseWorld(
     hasJournal,
     problems,
     latencies,
+    quiet: () =>
+      reloads.until(
+        () => reloads.pending === 0,
+        FOLLOW_UP_CEILING_MS,
+        () =>
+          `sparse-history-world: the owner still had a status reload pending ${FOLLOW_UP_CEILING_MS} ms after it started (ui.statusReloadCoalesceMs ${settings.ui.statusReloadCoalesceMs} ms); the run cannot start from a quiet owner. Check that the owner is running and its status reload is not stuck, then rerun.`,
+      ),
     async start() {
       await side.start(abort.signal);
       // Every generated agent must be one the owner recognises as its own, or the run measures
@@ -792,7 +964,17 @@ export async function openSparseWorld(
           const i = waits.indexOf(entry);
           if (i >= 0) waits.splice(i, 1);
         };
-        return { at: w.at, found: w.found, abandon };
+        const usage = a.usage;
+        return {
+          at: w.at,
+          found: w.found,
+          abandon,
+          followedUp: followUp(
+            a,
+            kind,
+            () => (side.status.status(a.label)?.usage?.input ?? -1) >= usage,
+          ),
+        };
       }
       const marker = messageMarker(++messages);
       await meter.excluded(async () => {
@@ -813,7 +995,13 @@ export async function openSparseWorld(
       });
       const w = waiting();
       waitingRecords.set(marker, w.entry);
-      return { at: w.at, found: w.found, abandon: () => waitingRecords.delete(marker) };
+      const marksBefore = marks;
+      return {
+        at: w.at,
+        found: w.found,
+        abandon: () => waitingRecords.delete(marker),
+        followedUp: followUp(a, kind, () => marks > marksBefore),
+      };
     },
     assertHealthy(scenario) {
       const bad = problems.filter((l) => /^(alert|error):/.test(l));

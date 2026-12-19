@@ -7,19 +7,22 @@
 // the active agents, `samples` of them. After each write the scenario waits until the owner has
 // discovered it, or for `timeoutMs`: a write not discovered within `timeoutMs` of its return
 // counts in `info.missed` (not discovered in time, not "never discovered") and is no longer waited
-// for. Then it waits for the owner's own follow-up to finish: the notice coalescing window
-// (mailbox.noticeCoalesceMs, after which the owner marks the message processed) and then the status
-// reload that mark arms (ui.statusReloadCoalesceMs), in sequence, plus a margin (`followUpMs`).
+// for. Then it waits for the owner's own follow-up to finish, by event, not by time: a record's
+// notice window (mailbox.noticeCoalesceMs) ends with the owner saving the processed mark, which
+// arms a status reload (ui.statusReloadCoalesceMs); a state write's follow-up is the reload that
+// shows it. The next write starts only when no reload timer is pending, so a write is never made
+// into a timer an earlier one armed, which a stalled event loop would run before the write's own
+// timeout (#326). A follow-up that never ends fails the run (world.followedUp).
 //
 // The counters cover one contiguous span, from the first write to the end of the last follow-up
-// (about `samples` x (discovery + `followUpMs`), plus any timeouts), divided by the writes. In scan
+// (about `samples` x (discovery + follow-up), plus any timeouts), divided by the writes. In scan
 // mode that is the event-driven walk per write at this tree size. Work paced by time rather than
 // by writes is counted as the share of it that falls in the span: in shadow mode the shadow's
 // journal reads (every journal.noticeGraceMs) and its stats (every journal.registryRefreshMs), so
 // the shadow row is the event-driven walk plus a time-paced share of the shadow's reads, not the
 // shadow's cost per write. The shadow's cost per tick comes from journal-sparse-poll. The scenario
-// measures scan and shadow mode; journal mode (#255) needs its follow-up first (the TODO(#255) at
-// `followUpMs`).
+// measures scan and shadow mode; journal mode (#255) needs its follow-up first (the TODO(#255) at the
+// follow-up wait).
 //
 // `info.latencyMs` is write-to-discovery latency in real milliseconds over the discovered writes
 // only (`n` per kind; no wall time is reported: the span is mostly waiting), measured from the
@@ -36,19 +39,13 @@
 // real time here, so the shadow's agreement counters are journal-sparse-poll's to report.
 // Parameters: PELEGATE_BENCH_SPARSE.
 import type { Counters } from "../counters.ts";
-import {
-  instrument,
-  openSparseWorld,
-  sparseParams,
-  summarize,
-  watchFollowUpMs,
-} from "../sparse-history-world.ts";
+import { instrument, openSparseWorld, sparseParams, summarize } from "../sparse-history-world.ts";
 
 /** Out of the window: the fallback poll must not fire while writes are measured. */
 const POLL_OUT_OF_WINDOW_MS = 3_600_000;
-/** Added to the owner's coalescing windows before the next write (timer slack on a loaded host). */
-const MARGIN_MS = 100;
-const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+/** Blocks this thread, as a stalled event loop on a loaded host does (`stallMs`, testing only). */
+const stall = (ms: number): void =>
+  void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
 export default {
   name: "journal-sparse-watch",
@@ -61,29 +58,32 @@ export default {
       settingsPatch: (s) => {
         s.mailbox.watchFallbackPollMs = POLL_OUT_OF_WINDOW_MS;
         s.mailbox.watchFallbackPollMaxMs = POLL_OUT_OF_WINDOW_MS;
+        if (p.statusReloadMs !== undefined) s.ui.statusReloadCoalesceMs = p.statusReloadMs;
       },
     });
     if ("skipped" in world) return world;
     if (p.samples < 1) throw new Error("journal-sparse-watch: samples must be at least 1");
-    const { settings, meter } = world;
+    const { meter } = world;
     // TODO(#255): the follow-up waited for after each write is scan and shadow mode's (the notice
     // coalescing and status reload windows). Before journal mode is compared here, it must cover
     // that mode's own follow-up (its notice grace and reconcile reads), or journal mode reads
     // cheaper per write only because its work lands after the measured windows.
-    const followUpMs = watchFollowUpMs(settings, MARGIN_MS);
-
     const startMark = meter.mark();
     const startedAt = performance.now();
     await world.start();
-    await sleep(followUpMs);
-    const startup = { counters: meter.since(startMark), wallMs: performance.now() - startedAt };
+    await world.quiet();
+    const startup = {
+      counters: meter.since(startMark),
+      wallMs: performance.now() - startedAt,
+    };
 
     const mark = meter.mark();
     const missed = { state: 0, record: 0 };
     for (let i = 0; i < p.samples; i++) {
       const agent = world.active[Math.floor(i / 2) % world.active.length]!;
       const kind = i % 2 === 0 ? "state" : "record";
-      const { found, abandon } = await world.write(agent, kind);
+      const { found, abandon, followedUp } = await world.write(agent, kind);
+      if (p.stallMs && kind === "state") stall(p.stallMs);
       // This write alone: one still undiscovered at its timeout is missed once, and a write missed
       // earlier does not hold up or count against the later ones.
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -96,7 +96,7 @@ export default {
         missed[kind] += 1;
         abandon();
       }
-      await sleep(followUpMs);
+      await followedUp();
     }
     const counters = meter.since(mark);
     const shadow = await world.stop();
@@ -110,7 +110,7 @@ export default {
       units: p.samples,
       counters,
       info: {
-        params: { ...p, followUpMs },
+        params: p,
         latencyMs: {
           state: summarize(world.latencies.state),
           record: summarize(world.latencies.record),
