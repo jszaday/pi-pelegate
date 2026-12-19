@@ -83,7 +83,6 @@ export class AnnouncingFollower implements JournalFollower {
         mailbox,
         notices: kinds.length,
         kinds,
-        gapsUs: [],
         scopes,
         unscoped,
       })),

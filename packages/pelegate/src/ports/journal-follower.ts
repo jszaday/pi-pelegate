@@ -16,8 +16,6 @@ export interface ChangedMailbox {
    * not trust or of a kind it does not know (which means "re-read the mailbox").
    */
   readonly kinds: readonly string[];
-  /** The rename-to-notice gaps, in microseconds, that its well-formed notices carried, in read order. */
-  readonly gapsUs: readonly number[];
   /**
    * The distinct scope digests its well-formed notices carried (`JournalFollower.scopeDigest`), in
    * first-seen order (#343). A consumer of one scope skips a mailbox whose notices all name another

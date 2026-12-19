@@ -83,7 +83,6 @@ function batch(
         mailbox: basename(mailbox),
         notices,
         kinds: Array.from({ length: notices }, () => "state"),
-        gapsUs: [],
         scopes: scopes.map(scopeDigest),
         unscoped: unscoped === true,
       };

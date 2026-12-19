@@ -47,7 +47,7 @@ const last = (batches: JournalBatch[]): JournalBatch => {
 
 const kinds = (b: JournalBatch) => b.reconcile.map((r) => r.kind);
 
-test("a poll coalesces notices by mailbox and keeps their count and gaps", (t) => {
+test("a poll coalesces notices by mailbox and keeps their count and kinds", (t) => {
   const dir = journalDir(t);
   writeMarker(dir);
   const a = openSeries(dir, "a");
@@ -55,10 +55,10 @@ test("a poll coalesces notices by mailbox and keeps their count and gaps", (t) =
   const { follower, batches } = build(dir);
   t.after(() => follower.close());
   follower.poll(); // the baseline
-  a.append(notice(mailboxName(1), { gapUs: 10 }));
+  a.append(notice(mailboxName(1)));
   a.append(notice(mailboxName(2), { kind: "processed", recordKind: undefined }));
-  b.append(notice(mailboxName(1), { gapUs: 20 }));
-  a.append({ kind: "future-kind", mailbox: mailboxName(1) }); // unknown kind: still a change, no gap
+  b.append(notice(mailboxName(1)));
+  a.append({ kind: "future-kind", mailbox: mailboxName(1) }); // unknown kind: still a change
   follower.poll();
   const batch = last(batches);
   assert.equal(batch.active, true);
@@ -66,8 +66,16 @@ test("a poll coalesces notices by mailbox and keeps their count and gaps", (t) =
   const byMailbox = new Map(batch.changed.map((c) => [c.mailbox, c]));
   assert.equal(batch.changed.length, 2, "each mailbox once");
   assert.equal(byMailbox.get(mailboxName(1))?.notices, 3);
-  assert.deepEqual([...byMailbox.get(mailboxName(1))!.gapsUs].sort(), [10, 20]);
   assert.equal(byMailbox.get(mailboxName(2))?.notices, 1);
+  // The entry's shape is pinned: gaps are no longer collected (#338), and the type alone would not
+  // catch a field put back, since the follower builds the entry through `Object.freeze`.
+  assert.deepEqual(Object.keys(byMailbox.get(mailboxName(1))!).sort(), [
+    "kinds",
+    "mailbox",
+    "notices",
+    "scopes",
+    "unscoped",
+  ]);
   // Each notice's kind, with its record kind, in read order, so a subscriber can tell what changed (#289).
   assert.deepEqual([...byMailbox.get(mailboxName(1))!.kinds].sort(), [
     "record:result",

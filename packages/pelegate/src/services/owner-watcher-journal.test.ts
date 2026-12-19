@@ -79,7 +79,6 @@ const named = (mailbox: string, ...kinds: string[]): ChangedMailbox => ({
   mailbox: basename(mailbox),
   notices: Math.max(kinds.length, 1),
   kinds: kinds.length > 0 ? kinds : ["record:result"],
-  gapsUs: [],
   scopes: [],
   unscoped: true,
 });
@@ -254,7 +253,6 @@ test("a notice for a vanished, unknown or malformed mailbox is a no-op", async (
       mailbox: "not-a-mailbox-name",
       notices: 1,
       kinds: ["unknown"],
-      gapsUs: [],
       scopes: [],
       unscoped: true,
     },
