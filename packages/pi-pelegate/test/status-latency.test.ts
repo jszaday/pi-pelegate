@@ -2,7 +2,8 @@
 // fake hc and the real mailbox store announcing through a real process journal, feeding the real
 // owner widget. Each test drives one event and counts the fake milliseconds until the rendered lines
 // reflect it. The follower's early polls are held, as the owner watcher holds them while it has an
-// unsettled child (#310), so a mailbox change is read at the follower's next early poll.
+// unsettled child (#310), so a mailbox change is read at the follower's next early poll where an
+// append wakes it early (Linux), and at its timer poll elsewhere.
 
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -23,6 +24,7 @@ import {
   type Launched,
   settle,
 } from "@jszaday/pelegate/testing/status-world";
+import { appendWakesEarly } from "@jszaday/pelegate/testing/journal-series-fixtures";
 import { agentState, settingsWith } from "@jszaday/pelegate/testing/store-fixtures";
 
 const plainTheme: UiTheme = { fg: (_color, text) => text, bold: (text) => text };
@@ -191,12 +193,15 @@ async function launchLikeDelegation(w: ServiceWorld): Promise<Launched> {
 test("latency: each event renders within its window, spinners animate, idle leaves no timer", async (t) => {
   const { w, host } = await world(t);
   const ui = w.settings.ui;
-  // An hc event is applied at once; a mailbox change is read at the follower's next early poll, at
-  // most journal.wakeMinIntervalMs after the last, then after the reload window, and the journal's
+  // An hc event is applied at once. A mailbox change is read at the follower's next early poll, at
+  // most journal.wakeMinIntervalMs after the last, where an append wakes the follower early; else
+  // at the next timer poll (macOS, TODO(#329)). Then comes the reload window, and the journal's
   // fs.watch gets one step of real time to report it.
   const hcBound = ui.redrawCoalesceMs;
   const mailboxBound =
-    w.settings.journal.wakeMinIntervalMs +
+    (appendWakesEarly
+      ? w.settings.journal.wakeMinIntervalMs
+      : w.settings.mailbox.watchFallbackPollMs) +
     ui.statusReloadCoalesceMs +
     ui.redrawCoalesceMs +
     STEP_MS;
