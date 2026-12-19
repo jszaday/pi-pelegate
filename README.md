@@ -69,19 +69,20 @@ pi install npm:@jszaday/pi-pelegate
 | Child tools       | `await_owner`, `notify_owner` and `attach_handoff` let a child ask, notify and hand files back ([tools](docs/tools.md))                |
 | Peer messaging    | `list_peers`, `message_peer` and the `pelegate` command between sessions in one `hc` core ([usage](docs/usage.md), [CLI](docs/cli.md)) |
 | File mailbox      | the only transport between agents; at-least-once delivery with receipts ([design](docs/design.md))                                     |
+| Change journal    | between periodic scans, owners read only the mailboxes a write names ([design](docs/design-mailbox-journal.md))                        |
 | Run limits        | depth, concurrent children and live agents per tree are settings ([settings](docs/settings.md))                                        |
 | Agent definitions | markdown files with YAML frontmatter, layered global and per project ([usage](docs/usage.md#agent-definitions))                        |
 
 ## Metrics
 
-Counts of file system work (calls and directory entries), not timings, so they do not depend on the machine. Each comes from a merged pull request, which describes the workload; unreleased, planned for 0.4.0. `npm run bench` reproduces the method; see [CONTRIBUTING.md](CONTRIBUTING.md#performance-regression-check).
+Counts of file system work (calls and directory entries), not timings, so they do not depend on the machine. Each comes from a merged pull request, which describes the workload. The change journal is unreleased; the others shipped in 0.4.0. `npm run bench` reproduces the method; see [CONTRIBUTING.md](CONTRIBUTING.md#performance-regression-check).
 
-| Change                                                                           | Before to after                                                                         | Scope                                                                                         |
-| -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| Idle mailbox poll ([#208](https://github.com/jszaday/pi-pelegate/pull/208))      | 1,048 to 48 directory entries per tick; 1,548 to 548 at session start                   | 500 mailboxes in 8 scopes (a scope is one root session and its delegated children)            |
-| Burst of peer messages ([#193](https://github.com/jszaday/pi-pelegate/pull/193)) | 20 records parsed and at most 3 listings, where each receipt re-listed the inbox        | burst of 20 after 60 retained                                                                 |
-| Retention sweep ([#186](https://github.com/jszaday/pi-pelegate/pull/186))        | 298 to 100 fsyncs                                                                       | 100 expired mailboxes                                                                         |
-| Retention pass ([#222](https://github.com/jszaday/pi-pelegate/pull/222))         | 109,977 to 59,825 synchronous fs calls per pass; asynchronous calls unchanged at 12,135 | synthetic store of 500 mailboxes x 16 records and 4,000 evidence snapshots, steady-state pass |
+| Change                                                                                          | Before to after                                                                         | Scope                                                                                                     |
+| ----------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| Owner discovery on the change journal ([#331](https://github.com/jszaday/pi-pelegate/pull/331)) | 14,840 to 936 metadata calls per owner tick, against walking the store                  | 256 finished agents with 8 records each and 2 writing agents, polling alone (as on a network file system) |
+| Burst of peer messages ([#193](https://github.com/jszaday/pi-pelegate/pull/193))                | 20 records parsed and at most 3 listings, where each receipt re-listed the inbox        | burst of 20 after 60 retained                                                                             |
+| Retention sweep ([#186](https://github.com/jszaday/pi-pelegate/pull/186))                       | 298 to 100 fsyncs                                                                       | 100 expired mailboxes                                                                                     |
+| Retention pass ([#222](https://github.com/jszaday/pi-pelegate/pull/222))                        | 109,977 to 59,825 synchronous fs calls per pass; asynchronous calls unchanged at 12,135 | synthetic store of 500 mailboxes x 16 records and 4,000 evidence snapshots, steady-state pass             |
 
 ## Documentation
 
