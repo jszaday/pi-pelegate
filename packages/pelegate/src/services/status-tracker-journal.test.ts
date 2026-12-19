@@ -3,7 +3,8 @@
 // reconcile scheduler are stubs that serve the shapes of their ports, so these tests drive the
 // tracker's discovery directly; the real follower and scheduler have their own tests.
 import assert from "node:assert/strict";
-import { basename } from "node:path";
+import { writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import test from "node:test";
 import { scopeDigest } from "../journal/notice.ts";
 import type {
@@ -474,45 +475,52 @@ test("status index (#211): a removed mailbox leaves when named or at the next fu
   );
 });
 
-// Mutation tried: `#readNamed` keeping the earlier entry when the state read throws. Fails: the
-// row stays where the full read drops it.
-test("status index (#211): an unreadable named state is left out, as the full read leaves it out", async (t) => {
-  const { w, tracker, follower, scheduler } = setup(t);
+// Mutation tried: `#readNamed` dropping the entry when the state read throws (no fall back to the
+// full read). Fails: the row vanishes with no stale flag and no warning, and no scan runs.
+test("status index (#211): a named state read that throws makes the reload a full read", async (t) => {
+  const { w, tracker, follower } = setup(t);
   const { idle } = await fleet(w);
   await tracker.start();
   await settle();
   await reloaded(w);
   const readState = w.store.readState.bind(w.store);
-  const failIdle = () =>
-    t.mock.method(w.store, "readState", (mailbox: string, options?: { cached?: boolean }) => {
-      if (mailbox === idle.mailbox) throw new Error("EIO: injected");
+  const failing = t.mock.method(
+    w.store,
+    "readState",
+    (mailbox: string, options?: { cached?: boolean }) => {
+      if (mailbox === idle.mailbox) throw new Error("EACCES: injected");
       return readState(mailbox, options);
-    });
-  const warnings = w.logger.at("warn").length;
-  const failing = failIdle();
-  const scans = t.mock.method(w.store, "scan");
+    },
+  );
+  // A store-wide failure (the mailbox root unreadable): the scan throws as well.
+  const scan = w.store.scan.bind(w.store);
+  const scans = t.mock.method(w.store, "scan", () => {
+    throw new Error("EACCES: injected, scandir");
+  });
+  const warns = () => w.logger.at("warn").filter((l) => /could not scan mailboxes/.test(l.message));
   follower.deliver(batch([idle.mailbox]));
   await reloaded(w);
-  assert.equal(scans.mock.callCount(), 0);
-  assert.equal(tracker.status("idle"), undefined, "the named read leaves it out");
+  assert.equal(scans.mock.callCount(), 1, "the reload fell back to the full read");
+  assert.equal(tracker.status("idle")?.lifecycle, "running", "the row keeps its last view");
+  assert.equal(tracker.snapshot().stale, true, "flagged stale");
+  assert.equal(warns().length, 1, "with the scan's warning");
+  // One state unreadable while the scope lists (a file that no longer parses): the named read
+  // throws, and the full read leaves it out, as it always has.
   failing.mock.restore();
-  scheduler.scan(w.clock.now());
+  writeFileSync(join(idle.mailbox, "state.json"), "{ not json");
+  scans.mock.mockImplementation((...args: Parameters<typeof scan>) => scan(...args));
+  follower.deliver(batch([idle.mailbox]));
   await reloaded(w);
-  assert.equal(
-    tracker.status("idle")?.lifecycle,
-    "running",
-    "readable again, the full read has it",
-  );
-  // The same failure under a full read: the scan reports it as an issue and leaves it out too. The
-  // state is written first, so the scan has not seen this file fail before.
+  assert.equal(scans.mock.callCount(), 2, "a full read again");
+  assert.equal(tracker.status("idle"), undefined, "the full read leaves it out");
+  assert.equal(tracker.status("busy")?.lifecycle, "running");
+  // Readable again and named: the next named reload has it without a listing.
   w.clock.advance(1);
   w.store.writeState(idle.mailbox, { ...idle.state, updatedAt: w.clock.now() });
-  failIdle();
-  scheduler.scan(w.clock.now());
+  follower.deliver(batch([idle.mailbox]));
   await reloaded(w);
-  assert.equal(tracker.status("idle"), undefined, "the full read leaves it out too");
-  assert.equal(w.logger.at("warn").length, warnings, "neither logs (the scan's issue is not)");
-  assert.equal(tracker.status("busy")?.lifecycle, "running");
+  assert.equal(scans.mock.callCount(), 2, "a named read again");
+  assert.equal(tracker.status("idle")?.lifecycle, "running");
 });
 
 // Mutation tried: `#readNamed` reading the named mailboxes only, not the in-flight views'. Fails:

@@ -36,13 +36,17 @@
 //   the index: start, an anonymous change (a reconcile scan or reason, a terminal that may be a new
 //   launch), the periodic scan, an hc snapshot or relist, and a settle. A targeted reload lists
 //   nothing: it reads the state of each named mailbox from the state cache, and adds, updates or
-//   drops that entry (dropped when the state is gone, unreadable, or of another scope, as a full
-//   read leaves it out), plus the state of each agent whose view waits on a write that leaves its
-//   state alone (the rule of `#load`). Descendants, the `waiting` set and the usage index are
-//   rebuilt from the index on every read, targeted or full. So a state write is seen at once when
-//   its mailbox is named, and otherwise at the next full read: a write whose notice was lost waits
-//   for the reconcile scan or the periodic scan, which are the backstops either way. While the
-//   last scan failed, every reload is a full read, so the scan is retried on the next change.
+//   drops that entry (dropped only when the state is gone or of another scope), plus the state of
+//   each agent whose view waits on a write that leaves its state alone (the rule of `#load`).
+//   Descendants, the `waiting` set and the usage index are rebuilt from the index on every read,
+//   targeted or full. So a state write is seen at once when its mailbox is named, and otherwise at
+//   the next full read: a write whose notice was lost waits for the reconcile scan or the periodic
+//   scan, which are the backstops either way. A state read that throws makes that reload a full
+//   read, so a failure is never taken for a removal and the scan's failure handling applies. While
+//   the last scan failed, every reload is a full read, so the scan is retried on the next change.
+//   A cached state a named reload read is not looked at again until it is named again or the next
+//   full read, so on NFS it can be up to about `mailbox.stateCacheMaxMs` plus `health.staleScanMs`
+//   behind another host's write.
 // - Mailbox changes come from the change journal (#280, docs/design-mailbox-journal.md section
 //   13, slice 7): the tracker hears the process's journal follower. Each mailbox a batch names goes
 //   to `noteMailboxChange` (through `MailboxStore.mailboxNamed`), unless its notices all carry
@@ -711,7 +715,7 @@ export class StatusTrackerService implements StatusTracker {
    * A full read lists the scope's state files (`store.scan`, served from the store's stat-validated
    * cache) and replaces the index. `targeted` (every change in the burst named its mailbox, #211)
    * lists nothing: it reads only the named mailboxes' states into the index (`#readNamed`), unless
-   * the last scan failed, which makes it a full read. A targeted reload re-reads the records of an
+   * the last scan failed or a state read throws, either of which makes it a full read. A targeted reload re-reads the records of an
    * agent only when something shows it changed: its state differs from the one its view was built
    * on, a writer named it, it is new, or its view waits on a write that leaves its state alone (a
    * result the owner has not marked processed, a record the child has not acknowledged). The
@@ -722,8 +726,11 @@ export class StatusTrackerService implements StatusTracker {
    */
   #load(targeted = false): boolean {
     const { identity } = this.#d;
+    // A named read that cannot read a state falls back to the full read, whose failure handling
+    // (warning, `#stale`, the retry) then applies.
     const scope =
-      targeted && this.#scanFailure === undefined ? this.#readNamed() : this.#readScope();
+      (targeted && this.#scanFailure === undefined ? this.#readNamed() : undefined) ??
+      this.#readScope();
     if (scope === undefined) return true;
     const entries = scope.filter((e) => e.state.ownerSessionId === identity.sessionId);
     this.#usage = indexUsage(
@@ -790,7 +797,9 @@ export class StatusTrackerService implements StatusTracker {
       // #reconcile (settleDeadAgent re-reads fresh and checks run, core and lifecycle), and the
       // health and blocked notices (a stale view can only delay or add a notice). The spend
       // ceiling in #attendSpend re-reads the file before it interrupts. On NFS a state another host
-      // wrote can be up to mailbox.stateCacheMaxMs late.
+      // wrote can be up to mailbox.stateCacheMaxMs late when it is read; one a named reload read
+      // (`#readNamed`) is not looked at again until it is named again or the next full read, so
+      // there it can be up to about mailbox.stateCacheMaxMs plus health.staleScanMs late.
       scope = store.scan(identity.scopeId, { cached: true }).entries;
     } catch (error) {
       this.#stale = true;
@@ -816,23 +825,23 @@ export class StatusTrackerService implements StatusTracker {
   /**
    * The targeted read: the named mailboxes' states, and those of the agents whose view waits on a
    * write that leaves the state alone (own agents and descendants, see `#load`), from the state
-   * cache into the index; every other entry stays as the last read found it. A state that is gone,
-   * unreadable or of another scope leaves the index, as a full read leaves it out (`scan` reports an
-   * unreadable state as an issue, which the tracker does not log).
+   * cache into the index; every other entry stays as the last read found it. A state that is gone
+   * or of another scope leaves the index. Undefined when a state read throws (EACCES, EIO, ESTALE,
+   * an invalid file): the caller then makes this reload a full read, which keeps the last view and
+   * flags it stale when the scan fails too, and otherwise leaves out what it cannot read, as it
+   * always has. A failed read is never taken for a gone mailbox.
    */
-  #readNamed(): MailboxEntry[] {
+  #readNamed(): MailboxEntry[] | undefined {
     const { store, identity } = this.#d;
     const reread = new Set(this.#changed);
-    for (const view of this.#views.values())
-      if (inFlight(view) || this.#unreadable.has(`agent:${view.state.label}`))
-        reread.add(view.mailbox);
-    for (const view of this.#descViews.values()) if (inFlight(view)) reread.add(view.mailbox);
+    for (const view of [...this.#views.values(), ...this.#descViews.values()])
+      if (inFlight(view)) reread.add(view.mailbox);
     for (const mailbox of reread) {
       let state: AgentState | undefined;
       try {
         state = store.readState(mailbox, { cached: true });
       } catch {
-        state = undefined;
+        return undefined;
       }
       if (state === undefined || state.scopeId !== identity.scopeId) this.#index.delete(mailbox);
       else this.#index.set(mailbox, state);
