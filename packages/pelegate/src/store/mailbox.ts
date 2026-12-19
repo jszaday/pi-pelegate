@@ -1382,6 +1382,19 @@ export class FileMailboxStore implements MailboxStore {
       read += 1;
       const name = basename(path);
       const file = join(path, STATE_FILE);
+      if (refuse) {
+        // Refused as readState refuses it: `path` is canonical exactly when the root still is. The
+        // refusal is a property of the root, not of this state file, so it is reported on every scan
+        // and never remembered in `#broken` (#356): nothing under the swapped root is even statted,
+        // and a mailbox's earlier entry there is left as it was.
+        const error = refuse(path);
+        pushIssue(issues, issueLimit, {
+          mailbox: path,
+          file: error instanceof MailboxError ? undefined : file,
+          message: describe(path, error),
+        });
+        continue;
+      }
       const now = cached ? this.#o.clock.now() : 0;
       // One stat serves the signature and, in a cached scan, the cache's validation (#344).
       const stat = statOf(file);
@@ -1390,8 +1403,6 @@ export class FileMailboxStore implements MailboxStore {
       try {
         // A state that failed to read is not read again until its file changes; its report stands.
         if (broken?.signature === signature) throw broken.error;
-        // Refused as readState refuses it: `path` is canonical exactly when the root still is.
-        if (refuse) throw refuse(path);
         const state = cached
           ? this.#readCachedState(file, stat, this.#o.settings().mailbox, now)
           : this.#readFreshState(file); // fresh: stats and opens the file anew
@@ -1400,6 +1411,7 @@ export class FileMailboxStore implements MailboxStore {
         if (state && (scopeId === undefined || state.scopeId === scopeId))
           entries.push({ mailbox: path, state });
       } catch (error) {
+        // TODO(#358): a transient read error (EACCES on open, EMFILE, EIO, ESTALE) is remembered here too, so it is reported without a read until the state file is rewritten.
         if (broken?.signature !== signature) this.#broken.set(name, { signature, error });
         pushIssue(issues, issueLimit, {
           mailbox: path,

@@ -1353,8 +1353,9 @@ test("a scan resolves the mailbox root's real path once, not once per mailbox (#
 
 test("a scan refuses every mailbox once the mailbox root is swapped for a symlink (#346)", () => {
   const mailboxes = threeMailboxes();
-  // Built before the swap: a store built after it would take the link's target as its root.
-  // One store for each kind of scan, so none reports another's remembered failure.
+  // Built before the swap: a store built after it would take the link's target as its root. One
+  // store for each kind of scan; since #356 a refusal is not remembered, so the split is no longer
+  // required, but it keeps each kind's report its own.
   const [fresh, cached, batched, reader] = [1, 2, 3, 4].map(storeOnWorkspace);
   const moved = join(ws.dir, "moved-mailboxes");
   renameSync(ws.mailboxRoot, moved);
@@ -1391,11 +1392,15 @@ test("a scan whose mailbox root cannot be resolved reports every mailbox with th
   syncBuiltinESMExports();
   const refused = (result: {
     entries: unknown[];
-    issues: { mailbox: string; message: string }[];
+    issues: { mailbox: string; file?: string; message: string }[];
   }) => {
     assert.deepEqual(result.entries, []);
     assert.deepEqual(result.issues.map((issue) => issue.mailbox).sort(), [...mailboxes].sort());
-    for (const issue of result.issues) assert.match(issue.message, /EACCES/);
+    for (const issue of result.issues) {
+      assert.match(issue.message, /EACCES/);
+      // Not a MailboxError, so the issue names the state file it stood in front of.
+      assert.equal(issue.file, join(issue.mailbox, "state.json"));
+    }
   };
   try {
     refused(fresh!.scan("scope-session"));
@@ -1422,6 +1427,67 @@ test("a batched scan refuses the mailboxes it reads after the root is swapped be
   assert.equal(result.entries.length, 1, "read before the swap");
   assert.equal(result.issues.length, 2, "refused after it");
   for (const issue of result.issues) assert.match(issue.message, /directly under the mailbox root/);
+});
+
+/** Swaps the mailbox root for a symlink to the moved directory; the returned function undoes it. */
+function swapMailboxRoot(): () => void {
+  const moved = join(ws.dir, "moved-mailboxes");
+  renameSync(ws.mailboxRoot, moved);
+  symlinkSync(moved, ws.mailboxRoot);
+  return () => {
+    // A rename back, not a copy: each state file keeps its signature, as after a real recovery.
+    rmSync(ws.mailboxRoot);
+    renameSync(moved, ws.mailboxRoot);
+  };
+}
+
+test("a store's scans find its mailboxes again once a swapped root is restored (#356)", () => {
+  const mailboxes = threeMailboxes();
+  // One store for every scan: the refusal must not be remembered per mailbox.
+  const store = storeOnWorkspace();
+  const scans = {
+    fresh: () => store.scan("scope-session"),
+    cached: () => store.scan("scope-session", { cached: true }),
+  };
+  const restore = swapMailboxRoot();
+  for (const [kind, scan] of Object.entries(scans)) {
+    const refused = scan();
+    assert.deepEqual(refused.entries, [], kind);
+    assert.equal(refused.issues.length, 3, kind);
+    for (const issue of refused.issues) {
+      assert.match(issue.message, /directly under the mailbox root/, kind);
+      assert.equal(issue.file, undefined, `${kind}: a refusal names no file`);
+    }
+  }
+  restore();
+  for (const [kind, scan] of Object.entries(scans)) {
+    const found = scan();
+    assert.deepEqual(found.issues, [], kind);
+    assert.deepEqual(found.entries.map((e) => e.mailbox).sort(), [...mailboxes].sort(), kind);
+  }
+});
+
+test("a state that failed to read before a root outage is still reported unread after it (#356)", (t) => {
+  threeMailboxes();
+  const store = storeOnWorkspace();
+  const broken = ws.store.locate("scope-session", "broken");
+  mkdirSync(broken, { recursive: true });
+  writeFileSync(join(broken, "state.json"), "{not json");
+  const before = store.scan("scope-session").issues;
+  assert.deepEqual(
+    before.map((issue) => issue.mailbox),
+    [broken],
+  );
+  const restore = swapMailboxRoot();
+  const during = store.scan("scope-session").issues;
+  assert.equal(during.length, 4, "every mailbox is refused");
+  for (const issue of during) assert.match(issue.message, /directly under the mailbox root/);
+  restore();
+  const read = recordStateReads(t);
+  const after = store.scan("scope-session");
+  assert.equal(after.entries.length, 3);
+  assert.deepEqual(after.issues, before, "the earlier report stands");
+  assert.equal(read.includes(broken), false, "and the unchanged file is not read again");
 });
 
 test("sweepTemporaryFiles removes stale temp files but never a fresh one, a link or a real record", async () => {
