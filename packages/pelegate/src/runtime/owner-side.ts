@@ -15,6 +15,12 @@ import type { Outcome, PeerService } from "../ports/services.ts";
 import type { MailboxChangeSink } from "../ports/store.ts";
 import type { JournalShadow } from "../ports/journal-shadow.ts";
 import { createJournalShadow } from "../store/journal-shadow.ts";
+import { RegistryAttribution } from "../store/journal-attribution.ts";
+import type { JournalFollower } from "../ports/journal-follower.ts";
+import type { ReconcileScheduler } from "../ports/journal-reconcile.ts";
+import { createReconcileScheduler } from "../services/journal-reconcile.ts";
+import { createJournalAlerts, type JournalAlerts } from "../services/journal-alerts.ts";
+import { readsNotices } from "../settings/sections/journal.ts";
 import type { ProcessJournal } from "../store/journal-notifier.ts";
 import type { OwnerServices } from "../ports/tool.ts";
 import type { Settings } from "../settings/schema.ts";
@@ -214,6 +220,14 @@ export class OwnerSide {
   readonly #notifier: Notifier;
   readonly #logger: Logger;
   readonly #shadow: JournalShadow | undefined;
+  /** `journal` mode: the session's reconcile scheduler and its journal alerts (#281). */
+  readonly #reconcile: ReconcileScheduler | undefined;
+  readonly #alerts: JournalAlerts | undefined;
+
+  /** The journal alerts in `journal` mode (#281), for diagnostics and the bench; else undefined. */
+  get journalAlerts(): JournalAlerts | undefined {
+    return this.#alerts;
+  }
 
   constructor(input: OwnerSideInput) {
     const { common, hc, stores, deps } = input;
@@ -247,6 +261,51 @@ export class OwnerSide {
       ownerModel: input.ownerModel,
     });
     const delegation = this.delegation;
+    // Journal mode (#281, docs/design-mailbox-journal.md sections 5.6 and 7.2): both consumers
+    // read the process's follower and share one reconcile scheduler; the journal alerts tell the
+    // user when that scan finds changes nothing announced. No shadow then: the journal path makes no
+    // walk changes to compare (#312).
+    const journal = stores.journal;
+    const mode = common.settings.journal.mode;
+    let reading: { follower: JournalFollower; reconcile: ReconcileScheduler } | undefined;
+    let alerts: JournalAlerts | undefined;
+    if (journal !== undefined && readsNotices(mode)) {
+      const reconcile = createReconcileScheduler({
+        clock: common.clock,
+        logger: common.logger,
+        settings: common.settings,
+        store,
+        scopeId: common.identity.scopeId,
+        follower: journal.follower,
+        writerDropped: () => journal.notices.stats().dropped,
+      });
+      const hostId = journal.hostId();
+      alerts = createJournalAlerts({
+        clock: common.clock,
+        logger: common.logger,
+        settings: common.settings,
+        notifier,
+        follower: journal.follower,
+        reconcile,
+        ...(hostId === undefined
+          ? {}
+          : {
+              attribution: new RegistryAttribution({
+                journalDir: join(stores.dataRoot, "journal"),
+                locksDir: journal.locksDir,
+                hostId,
+                settings: () => common.settings,
+                report: (what, error) =>
+                  common.logger.debug(`journal: reading the ${what} failed`, {
+                    error: errorText(error),
+                  }),
+              }),
+            }),
+      });
+      reading = { follower: journal.follower, reconcile };
+    }
+    this.#reconcile = reading?.reconcile;
+    this.#alerts = alerts;
     this.status = new StatusTrackerService({
       ...common,
       hc,
@@ -255,14 +314,14 @@ export class OwnerSide {
       notifier,
       closeFinished: (label, runId, signal) => delegation.closeAfterResult(label, runId, signal),
       ...(input.localIdle ? { localIdle: input.localIdle } : {}),
-      // TODO(#281): journal and auto modes pass the same `journal: { follower, reconcile }` here as
-      // to the owner watcher below (see the wiring there); the tracker never polls the follower.
-      // Mixed mode keeps the store watch, as scan and shadow do.
+      // The tracker never polls the follower; the owner watcher's journal path does.
+      ...(reading ? { journal: reading } : {}),
     });
     // Shadow mode: the owner's watcher compares its walk with the journal's notices; nothing acts on
     // one. The shadow subscribes to the process's one journal follower rather than reading itself.
-    const journal = stores.journal;
-    const hostId = common.settings.journal.mode === "scan" ? undefined : journal?.hostId();
+    // TODO(#320): the shadow, and the scan path the watcher and the tracker take without `journal`
+    // (scan and shadow mode), are transition escape hatches; remove them with those modes.
+    const hostId = mode === "shadow" ? journal?.hostId() : undefined;
     const shadow =
       hostId === undefined || journal === undefined
         ? undefined
@@ -277,25 +336,15 @@ export class OwnerSide {
           });
     // The watcher closes it when it ran; stopServices closes it when the watcher never started.
     this.#shadow = shadow;
-    // TODO(#281): journal and auto modes turn on the watcher's journal path (#279) here, and the
-    // status tracker's (#280) above: build one
-    // `createReconcileScheduler({ clock, logger, settings, store, scopeId, follower:
-    // journal.follower, writerDropped: () => journal.notices.stats().dropped })` shared with the
-    // status tracker, pass `journal: { follower: journal.follower, reconcile }` below (and no
-    // shadow), start the scheduler after `messaging.start` so the watcher has subscribed, and stop
-    // it with the other services. With this order the watcher's own start polls the follower first,
-    // so the scheduler never hears the first active batch and its baseline trigger does not fire;
-    // its start scan still runs after that baseline, as section 7.1 requires. Until then no root
-    // passes it, so scan and shadow are unchanged.
     this.messaging = new MessagingServiceImpl({
       ...common,
-      ...(shadow ? { shadow } : {}),
+      ...(shadow ? { shadow } : reading ? { journal: reading } : {}),
       store,
       evidence,
       hc,
       notifier,
       claimDelivery: deliveryClaimer(join(stores.dataRoot, "locks")),
-      onMarked: () => this.status.noteMailboxChange(),
+      onMarked: (mailbox) => this.status.noteMailboxChange(mailbox),
     });
     this.recovery = new RecoveryService({
       ...common,
@@ -357,9 +406,17 @@ export class OwnerSide {
     const report = await this.recovery.recover(signal);
     for (const issue of report.issues) this.#notifier.alert(issue, "warning");
     if (signal.aborted) return;
+    // Journal mode: the alerts subscribe before anything polls the follower, so they hear its first
+    // batch; the watcher's start polls it before its first walk (section 7.1); the scheduler starts
+    // after both consumers. Its start scan runs on a timer a turn later, so a scheduler started
+    // first would still reach them; the order only states the intent.
+    await this.#alerts?.start(signal);
+    if (signal.aborted) return;
     await this.status.start(signal);
     if (signal.aborted) return;
     await this.messaging.start(signal);
+    if (signal.aborted) return;
+    await this.#reconcile?.start(signal);
     if (signal.aborted) return;
     await this.retention?.start(signal);
     if (signal.aborted) return;
@@ -373,6 +430,8 @@ export class OwnerSide {
       ["dispose the delegation", () => this.delegation.dispose()],
       ["stop retention", () => this.retention?.stop()],
       ["stop messaging", () => this.messaging.stop()],
+      ["stop the reconcile scan", () => this.#reconcile?.stop()],
+      ["stop the journal alerts", () => this.#alerts?.stop()],
       ["close the journal shadow", () => this.#shadow?.close()],
       ["stop the status tracker", () => this.status.stop()],
     ]);

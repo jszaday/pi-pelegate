@@ -21,8 +21,8 @@ import { settingsWith } from "./support/store-fixtures.ts";
 type Hooks = { after(fn: () => unknown): void };
 
 async function session(t: Hooks) {
-  // The follower reads nothing in scan mode; journal and auto do not exist yet (#281).
-  const settings = settingsWith({ journal: { mode: "shadow" } });
+  // The follower reads nothing in scan mode; this is journal mode's path (#281).
+  const settings = settingsWith({ journal: { mode: "journal" } });
   const base = serviceWorld({ settings });
   t.after(base.cleanup);
   const journal = createProcessJournal({

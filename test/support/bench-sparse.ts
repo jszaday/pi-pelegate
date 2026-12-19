@@ -1,8 +1,10 @@
 // The bench child runner of the journal-sparse-* smoke tests (#275):
-// test/bench-sparse-history.test.ts (the poll scenario and the bench world) and
-// test/bench-sparse-history-watch.test.ts (the watch scenario). Two files, so each stays well
-// inside the per-file timeout under a loaded suite: each child costs most of a second of CPU
-// loading the production modules, and the watch children wait on real time.
+// test/bench-sparse-history.test.ts (the poll scenario and the bench world),
+// test/bench-sparse-history-watch.test.ts (the watch scenario) and
+// test/bench-sparse-history-journal.test.ts and test/bench-sparse-history-journal-watch.test.ts
+// (the poll and the watch scenario in journal mode, #281). Several files,
+// so each stays well inside the per-file timeout under a loaded suite: each child costs most of a
+// second of CPU loading the production modules, and the watch children wait on real time.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { join } from "node:path";

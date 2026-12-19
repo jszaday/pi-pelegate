@@ -13,8 +13,9 @@
 // arms a status reload (ui.statusReloadCoalesceMs); a state write's follow-up is the reload that
 // shows it. The next write starts only when no reload timer is pending, so a write is never made
 // into a timer an earlier one armed, which a stalled event loop would run before the write's own
-// timeout (#326). A follow-up that never ends fails the run (world.followedUp): with the fallback
-// poll out of the window, a write the owner never discovers is a broken watcher, not a miss.
+// timeout (#326). A follow-up that never ends fails the run (world.followedUp): in scan and shadow
+// mode, with the fallback poll out of the window, a write the owner never discovers is a broken
+// watcher, not a miss.
 // `world.quiet()` before the first write only waits out reloads already armed by the start; the
 // startup span ends there, not after a fixed sleep, so `startup.wallMs` no longer includes one.
 //
@@ -24,9 +25,12 @@
 // by writes is counted as the share of it that falls in the span: in shadow mode the shadow's
 // journal reads (every journal.noticeGraceMs) and its stats (every journal.registryRefreshMs), so
 // the shadow row is the event-driven walk plus a time-paced share of the shadow's reads, not the
-// shadow's cost per write. The shadow's cost per tick comes from journal-sparse-poll. The scenario
-// measures scan and shadow mode; journal mode (#255) needs its follow-up first (the TODO(#255) at the
-// follow-up wait).
+// shadow's cost per write. The shadow's cost per tick comes from journal-sparse-poll. In journal
+// mode the follower poll keeps its shipped interval (mailbox.watchFallbackPollMs): it is journal
+// mode's detector wherever #310's early wake does not fire (macOS appends, other hosts), and on
+// Linux the early wake usually finds the write first. The same event wait covers it: a write's
+// follow-up ends only once the owner has read its notice, saved the mark or shown the state, and
+// run the reload, so the span counts the polls that found it (#281).
 //
 // `info.latencyMs` is write-to-discovery latency in real milliseconds over the discovered writes
 // only (`n` per kind; no wall time is reported: the span is mostly waiting), measured from the
@@ -36,9 +40,9 @@
 // not deterministic: fs.watch may deliver one change as one event or several, so they can differ
 // by a call or so per write between runs.
 //
-// The fallback poll is moved out of the window (watchFallbackPollMs and its maximum set to an
-// hour), as idle-watch does, so the counters do not depend on how long the window took: the poll's
-// own cost is what journal-sparse-poll measures. The journal shadow keeps its shipped intervals;
+// In scan and shadow mode the fallback poll is moved out of the window (watchFallbackPollMs and
+// its maximum set to an hour), as idle-watch does, so the counters do not depend on how long the
+// window took: the poll's own cost is what journal-sparse-poll measures. The journal shadow keeps its shipped intervals;
 // its comparisons may still be pending at close (`info.shadow.pending`) because the grace window is
 // real time here, so the shadow's agreement counters are journal-sparse-poll's to report.
 // Parameters: PELEGATE_BENCH_SPARSE.
@@ -57,21 +61,19 @@ export default {
   async run(ctx: { tree: string; counters: Counters; tmpDir: string; smoke?: boolean }) {
     const p = sparseParams(ctx.smoke);
     instrument(ctx.counters, false);
+    const readsNotices = p.mode === "journal";
     const world = await openSparseWorld(ctx, p, {
       fakeClock: false,
       settingsPatch: (s) => {
+        if (p.statusReloadMs !== undefined) s.ui.statusReloadCoalesceMs = p.statusReloadMs;
+        if (readsNotices) return; // the follower poll is journal mode's detector
         s.mailbox.watchFallbackPollMs = POLL_OUT_OF_WINDOW_MS;
         s.mailbox.watchFallbackPollMaxMs = POLL_OUT_OF_WINDOW_MS;
-        if (p.statusReloadMs !== undefined) s.ui.statusReloadCoalesceMs = p.statusReloadMs;
       },
     });
     if ("skipped" in world) return world;
     if (p.samples < 1) throw new Error("journal-sparse-watch: samples must be at least 1");
     const { meter } = world;
-    // TODO(#255): the follow-up waited for after each write is scan and shadow mode's (the notice
-    // coalescing and status reload windows). Before journal mode is compared here, it must cover
-    // that mode's own follow-up (its notice grace and reconcile reads), or journal mode reads
-    // cheaper per write only because its work lands after the measured windows.
     const startMark = meter.mark();
     const startedAt = performance.now();
     await world.start();
@@ -102,7 +104,7 @@ export default {
     const counters = meter.since(mark);
     const shadow = await world.stop();
 
-    if (p.mode !== "scan" && shadow === undefined)
+    if (p.mode === "shadow" && shadow === undefined)
       throw new Error(
         `journal-sparse-watch: mode ${p.mode} logged no journal shadow summary at close; the owner built no shadow`,
       );

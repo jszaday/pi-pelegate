@@ -22,7 +22,7 @@ import { settingsWith } from "../../test/support/store-fixtures.ts";
 import type { JournalBatch } from "../ports/journal-follower.ts";
 import { createJournalFollower } from "./journal-follower.ts";
 
-function build(dir: string, over: { fs?: JournalFs; mode?: "scan" | "shadow" } = {}) {
+function build(dir: string, over: { fs?: JournalFs; mode?: "scan" | "shadow" | "journal" } = {}) {
   const clock = new FakeClock(1700000000000);
   const logger = new CapturingLogger();
   const settings = settingsWith({ journal: { mode: over.mode ?? "shadow" } });
@@ -262,6 +262,29 @@ test("a live writer whose registry reports new drops is a reason to reconcile, o
   writeRegistry(dir, "quiet", { refreshedAt: clock.now(), dropped: 3 });
   follower.poll();
   assert.deepEqual(kinds(last(batches)), ["drops"]);
+});
+
+// #281: journal mode acts on a drops reason (a reconcile scan follows), so the registry is
+// read every journal.registryRefreshMs, not only while a series is quiet. Mutation tried: the
+// per-poll registry read removed. Fails: no drops reason while the series is busy.
+test("in journal mode a live writer's new drops are a reason even while its series is busy", (t) => {
+  for (const mode of ["journal", "shadow"] as const) {
+    const dir = journalDir(t);
+    writeMarker(dir);
+    const busy = openSeries(dir, "busy");
+    const { follower, batches, clock, settings } = build(dir, { mode });
+    t.after(() => follower.close());
+    follower.poll();
+    clock.advance(settings.journal.registryRefreshMs);
+    busy.append(notice(mailboxName(1)));
+    writeRegistry(dir, "busy", { refreshedAt: clock.now(), dropped: 1 });
+    follower.poll();
+    assert.deepEqual(
+      kinds(last(batches)),
+      mode === "shadow" ? [] : ["drops"],
+      `${mode}: ${mode === "shadow" ? "shadow reads the registry only for quiet series" : "read every refresh"}`,
+    );
+  }
 });
 
 test("scan mode and an absent journal are inert batches that read nothing", (t) => {

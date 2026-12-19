@@ -76,8 +76,8 @@ interface MessagingCommonDeps extends CommonDeps {
 
 /**
  * The watcher's scan path with an optional shadow, or its journal path, never both (see
- * OwnerWatcherDeps): the owner side passes the shadow in shadow mode; no root passes the journal
- * path yet (#281).
+ * OwnerWatcherDeps): the owner side passes the shadow in shadow mode and the journal path in
+ * journal mode (#281).
  */
 export type MessagingDeps = MessagingCommonDeps &
   ({ shadow?: JournalShadow; journal?: never } | { shadow?: never; journal: OwnerWatcherJournal });

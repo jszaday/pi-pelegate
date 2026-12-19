@@ -9,9 +9,10 @@
 // Unit of work: one owner tick, a fixed slice of owner time (`tickMs`, 1000 ms: the shipped base
 // poll interval, mailbox.watchFallbackPollMs, fixed so it does not move with a tree's settings).
 // Fixed time rather than one poll firing, so scan and shadow mode (the walk backing off to
-// watchFallbackPollMaxMs, the shadow's reads per notice grace) compare over equal owner time. The
-// scenario measures those two modes; journal mode (#255) needs a longer window first (see the
-// TODO(#255) at the defaults in sparse-history-world.ts).
+// watchFallbackPollMaxMs, the shadow's reads per notice grace, journal mode's follower poll and its
+// reconcile scan) compare over equal owner time. In journal mode the window must be a whole
+// multiple of journal.reconcileMs, so it holds the same share of the reconcile scan whatever its
+// phase; the scenario refuses another window in that mode (#281).
 //
 // Counters per tick are the owner's file-system calls done inside the window (every node:fs
 // function by name, `metaOps`, `read.*`, `direntsListed`), the active agents' writes and their
@@ -44,8 +45,15 @@
 // coalescing windows) and for the shadow to settle its comparisons (two notice grace windows). That
 // settle is not counted; a write still undiscovered at its end is in `info.missed`, and
 // `info.pendingAtWindowEnd` holds those undiscovered when the window closed (the owner's backlog
-// then). `settleMs` overrides the settle. A write found only by journal mode's reconcile scan would
-// be found or missed here depending on its phase (the TODO(#255) at the defaults). Parameters:
+// then). `settleMs` overrides the settle. In journal mode the default settle adds one
+// journal.reconcileMs, so a write found only by the reconcile scan (an older build's, `unannounced`)
+// is found within it whatever its phase, and with `unannounced` writers the owner's wait before it
+// counts a change as unannounced (two journal.registryRefreshMs plus mailbox.watchFallbackPollMs,
+// unannouncedWaitMs in services/journal-alerts.ts), so the alert about their writes is due within
+// it; `info.alerts` holds the journal alerts' counters there. At the shipped settings that wait
+// (61 s) already covers the reconcile interval (60 s), so a run with `unannounced` writers cannot
+// tell the reconcile term's absence; the term is kept for settings where it would not. The
+// older-version alert is the one alert a run with `unannounced` writers may raise. Parameters:
 // PELEGATE_BENCH_SPARSE.
 import type { Counters } from "../counters.ts";
 import {
@@ -70,6 +78,12 @@ export default {
     const { tickMs, warmupMs, stateEveryMs } = p;
     const ticks = Math.floor(p.windowMs / tickMs);
     if (ticks < 1) throw new Error(`journal-sparse-poll: windowMs ${p.windowMs} is under one tick`);
+    const readsNotices = p.mode === "journal";
+    const reconcileMs: number = settings.journal?.reconcileMs ?? 0;
+    if (readsNotices && p.windowMs % reconcileMs !== 0)
+      throw new Error(
+        `journal-sparse-poll: in ${p.mode} mode windowMs (${p.windowMs}) must be a whole multiple of journal.reconcileMs (${reconcileMs}), or the window holds a phase-dependent share of the reconcile scan; give windowMs ${reconcileMs} (and the same for every mode compared).`,
+      );
 
     const startMark = meter.mark();
     const startedAt = performance.now();
@@ -136,18 +150,39 @@ export default {
         settings.ui.statusReloadCoalesceMs +
         // The shadow's comparisons settle within two grace windows. At the shipped settings the
         // poll's backoff already covers them; the term keeps them covered where it would not.
-        2 * (settings.journal?.noticeGraceMs ?? 0);
+        2 * (settings.journal?.noticeGraceMs ?? 0) +
+        // Journal mode: one reconcile scan, the bound for a write no notice announced, and with
+        // unannounced writers the wait before the owner alerts about them.
+        (readsNotices
+          ? reconcileMs +
+            // unannouncedWaitMs in services/journal-alerts.ts, read off this tree's settings.
+            (p.unannounced > 0
+              ? Math.max(
+                  settings.journal?.noticeGraceMs ?? 0,
+                  2 * (settings.journal?.registryRefreshMs ?? 0) +
+                    settings.mailbox.watchFallbackPollMs,
+                )
+              : 0)
+          : 0);
     await clock.advanceAsync(settleMs);
     const missed = { state: world.pendingOf("state"), record: world.pendingOf("record") };
+    const alerts = world.journalAlerts();
     const shadow = await world.stop();
 
     if (inWindow.state + inWindow.record === 0)
       throw new Error("journal-sparse-poll: the window made no write; raise windowMs");
-    if (p.mode !== "scan" && shadow === undefined)
+    if (p.mode === "shadow" && shadow === undefined)
       throw new Error(
         `journal-sparse-poll: mode ${p.mode} logged no journal shadow summary at close; the owner built no shadow, so the scenario measures nothing of the journal`,
       );
-    world.assertHealthy("journal-sparse-poll");
+    if (readsNotices && alerts === undefined)
+      throw new Error(
+        `journal-sparse-poll: mode ${p.mode} built no journal alerts; the owner does not read notices, so the scenario measures nothing of the journal`,
+      );
+    world.assertHealthy(
+      "journal-sparse-poll",
+      p.unannounced > 0 ? /does not announce its writes/ : undefined,
+    );
     return {
       units: ticks,
       counters,
@@ -163,6 +198,7 @@ export default {
         pendingAtWindowEnd,
         missed,
         shadow,
+        alerts,
         startup,
         problems: world.problems.slice(0, 20),
       },

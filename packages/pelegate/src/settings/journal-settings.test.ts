@@ -47,16 +47,17 @@ test("a live owner's stats file can never reach journal.statsRetentionMs: its mi
   assert.ok(stats.minimum! >= 2 * refresh.maximum!);
 });
 
-test("journal.mode is scan or shadow, defaults to scan (#254: the timing rule did not pass) and rejects every other value", () => {
-  assert.equal(DEFAULTS.journal.mode, "scan");
-  assert.equal(
-    resolveSettings({ journal: { mode: "shadow" } }, undefined, false).settings.journal.mode,
-    "shadow",
-  );
+test("journal.mode is scan, shadow or journal, defaults to journal (#281: the hard cut of design section 12.6) and rejects every other value", () => {
+  assert.equal(DEFAULTS.journal.mode, "journal");
+  for (const mode of ["scan", "shadow", "journal"])
+    assert.equal(
+      resolveSettings({ journal: { mode } }, undefined, false).settings.journal.mode,
+      mode,
+    );
   assert.equal(FIELD_BY_KEY.get("journal.mode")!.projectOverridable, false);
-  for (const bad of ["journal", "auto", "", 1]) {
+  for (const bad of ["auto", "mixed", "Journal", "", 1]) {
     const r = resolveSettings({ journal: { mode: bad } }, undefined, false);
-    assert.equal(r.settings.journal.mode, "scan", String(bad));
+    assert.equal(r.settings.journal.mode, DEFAULTS.journal.mode, String(bad));
     assert.match(msgs(r), /journal\.mode/, String(bad));
   }
 });

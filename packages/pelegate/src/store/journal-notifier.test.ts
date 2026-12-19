@@ -301,8 +301,8 @@ test("the retry window runs on the monotonic source: a wall-clock step in either
   n.close();
 });
 
-test("the default settings write no journal file: journal.mode is scan unless shadow is chosen (#254)", () => {
-  const settings = settingsWith();
+test("scan mode writes no journal file (#254); the default, journal since #281, announces", () => {
+  const settings = settingsWith({ journal: { mode: "scan" } });
   const plain = createJournalNotifier({
     dataRoot: dir,
     settings: () => settings,
@@ -320,6 +320,24 @@ test("the default settings write no journal file: journal.mode is scan unless sh
   assert.equal(existsSync(join(dir, "journal")), false);
   assert.equal(existsSync(join(dir, "locks")), false);
   plain.close();
+
+  const defaults = settingsWith();
+  assert.equal(defaults.journal.mode, "journal");
+  const announcing = createJournalNotifier({
+    dataRoot: dir,
+    settings: () => defaults,
+    clock,
+    logger,
+    host: () => ({ ok: true, hostId: HOST, hostname: "alpha" }),
+    runId: () => randomUUID(),
+    pid: process.pid,
+    version: "test",
+    schedule: (fn) => fn(),
+  });
+  announcing.announce(change());
+  assert.equal(announcing.stats().state, "open");
+  assert.equal(existsSync(join(dir, "journal")), true);
+  announcing.close();
 });
 
 test("closing the process journal closes its follower: a later poll delivers nothing (#276)", () => {
