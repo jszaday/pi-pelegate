@@ -1424,7 +1424,9 @@ export class StatusTrackerService implements StatusTracker {
       );
       if (outcome.marked && dead.reason != null && HOLDER_LOSS_REASONS.includes(dead.reason))
         this.#addToLossBatch(state, dead.reason);
-      return settleChanged(outcome);
+      // A view that was not finished for good but whose fresh read was is stale (its state write
+      // has not been read yet): read again, or a normal finish shows as a crash until then.
+      return settleChanged(outcome) || !finishedForGood(state);
     } finally {
       this.#settling.delete(state.runId);
     }

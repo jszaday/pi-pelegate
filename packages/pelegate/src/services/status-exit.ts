@@ -240,9 +240,10 @@ export async function settleDeadAgent(
 
 /**
  * Whether a settle may have changed what a reader of the mailbox sees: it wrote (a state marked
- * exited, a synthetic result, cleared leftovers), or its fresh read found the state other than the
- * caller's view (gone, another run's, another core's). Only an agent that was already settled or
- * exited with nothing to clear, or a call with no core, leaves both alone.
+ * exited, a synthetic result, cleared leftovers), or its fresh read found the mailbox gone, another
+ * run's or another core's. Only an agent that was already settled or exited with nothing to clear,
+ * or a call with no core, leaves the mailbox alone; whether the caller's view was stale is the
+ * caller's to judge.
  */
 export function settleChanged(outcome: SettleResult): boolean {
   if (outcome.marked || outcome.syntheticRecordId !== undefined || outcome.cleared) return true;

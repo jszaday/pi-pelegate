@@ -601,6 +601,41 @@ test("status (#364): agents that died together are settled by one pass and one r
   );
 });
 
+// Mutation tried: `#settle` returning `settleChanged(outcome)` alone. Fails: the hc event comes
+// before the state write is read, settlement finds the agent already settled and nothing reads the
+// view again, so a normal finish shows as exited with its request still active.
+test("status (#364): an hc event that finds an agent already settled reads its stale view again", async (t) => {
+  const { w, tracker } = setup(t);
+  manualDiscovery(w); // no journal batch names the state write: only the settle can read it
+  const a = await launchAgent(w);
+  await started(tracker);
+  assert.equal(tracker.status("worker")?.lifecycle, "running");
+  const now = w.clock.now();
+  await w.store.append(a.mailbox, "result", {
+    version: 1,
+    id: w.ids.uuid(),
+    runId: a.runId,
+    ownerSessionId: w.identity.sessionId,
+    scopeId: w.identity.scopeId,
+    label: "worker",
+    createdAt: now,
+    kind: "result",
+    requestId: a.requestId!,
+    piSessionId: "child-worker",
+    outcome: "completed",
+    text: "done",
+    completedAt: now,
+  });
+  const { activeRequestId: _r, ...rest } = w.store.readState(a.mailbox)!;
+  w.store.writeState(a.mailbox, { ...rest, lifecycle: "settled", updatedAt: now });
+  w.hc.exit(a.term!.address);
+  await settle();
+  const status = tracker.status("worker");
+  assert.equal(status?.lifecycle, "settled");
+  assert.equal(status?.activeRequestId, undefined);
+  assert.equal(kinds(w, a.mailbox).length, 1, "no synthetic result");
+});
+
 test("status (R17): another hc core makes liveness unknown, alerts once, and touches nothing", async (t) => {
   const { w, tracker } = setup(t, undefined, { coreId: "core-2" });
   const a = await launchAgent(w, { coreId: "core-1" });
