@@ -57,10 +57,9 @@ const GIVE_UP_MS = 40_000;
 const realPause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /**
- * `clock`, counting the timers its user holds: scheduled, not yet fired, not cancelled (#348). The
- * process journal runs on the test's fake clock, and its follower schedules a wake timer when an
- * fs.watch event arrives, in real time; on macOS FSEvents can report the setup's write after the
- * grace, so the journal's timers are left out of the widget's and tracker's idle count.
+ * `clock`, counting the timers its user holds: scheduled, not yet fired, not cancelled. The
+ * journal's real-time watch events can schedule a wake timer at any point (#348), so the idle
+ * count leaves the journal's timers out.
  */
 function countingTimers(clock: Clock): { clock: Clock; held: () => number } {
   const held = new Set<TimerHandle>();
@@ -119,7 +118,8 @@ async function world(t: test.TestContext, patch: Parameters<typeof settingsWith>
   const poll = w.clock.setInterval(() => follower.poll(), w.settings.mailbox.watchFallbackPollMs);
   t.after(() => poll.cancel());
   t.after(follower.wakeOnChange());
-  // The primer's own early poll, if its watch event came late, runs before anything is measured.
+  // The primer's own early poll, if its watch event came late, runs before anything is measured
+  // (for the latencies; the idle timer count leaves the journal's timers out).
   await realPause(FS_GRACE_MS);
   await w.clock.advanceAsync(w.settings.journal.wakeMinIntervalMs);
   const tracker = new StatusTrackerService({
