@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { basename } from "node:path";
 import test from "node:test";
+import { scopeDigest } from "../journal/notice.ts";
 import type { ChangedMailbox, JournalBatch, JournalSubscriber } from "../ports/journal-follower.ts";
 import type { MailboxStore } from "../ports/store.ts";
 import {
@@ -32,6 +33,9 @@ class StubFollower {
   onPoll?: () => void;
   /** `wakeOnChange` calls ever made. */
   taken = 0;
+  scopeDigest(scopeId: string): string {
+    return scopeDigest(scopeId);
+  }
   wakeOnChange(): () => void {
     this.taken += 1;
     this.holds += 1;
@@ -70,11 +74,21 @@ function batch(changed: readonly ChangedMailbox[], over: Partial<JournalBatch> =
   };
 }
 
+/** A mailbox its notices named, none of them with a scope digest (see `scoped`). */
 const named = (mailbox: string, ...kinds: string[]): ChangedMailbox => ({
   mailbox: basename(mailbox),
   notices: Math.max(kinds.length, 1),
   kinds: kinds.length > 0 ? kinds : ["record:result"],
   gapsUs: [],
+  scopes: [],
+  unscoped: true,
+});
+
+/** The same, its notices carrying these scopes' digests and none without one. */
+const scoped = (changed: ChangedMailbox, ...scopeIds: string[]): ChangedMailbox => ({
+  ...changed,
+  scopes: scopeIds.map(scopeDigest),
+  unscoped: false,
 });
 
 /** Every store call the watcher makes, with its first argument when that is a string. */
@@ -236,7 +250,14 @@ test("a notice for a vanished, unknown or malformed mailbox is a no-op", async (
   j.follower.announce([
     named(gone!.mailbox, "removed"),
     named(never, "created", "state"),
-    { mailbox: "not-a-mailbox-name", notices: 1, kinds: ["unknown"], gapsUs: [] },
+    {
+      mailbox: "not-a-mailbox-name",
+      notices: 1,
+      kinds: ["unknown"],
+      gapsUs: [],
+      scopes: [],
+      unscoped: true,
+    },
     named(kept!.mailbox),
   ]);
   await j.tick();
@@ -407,6 +428,48 @@ test("a mailbox of another scope naming this session as owner is not adopted", a
   j.follower.announce([named(mailbox, "created", "state", "record:result")]);
   await j.tick();
   assert.equal(j.w.notifier.delivered.length, 0);
+});
+
+// Mutation tried (#343): #adopt without the `mayConcernScope` check. Fails: the foreign-digest
+// notices read the state. The control (no digest) reads it once, as before #343.
+test("an unknown mailbox named only with another scope's digest costs no state read", async (t) => {
+  const j = await journalWorld(t);
+  const scopeId = "another-scope";
+  const mailbox = j.w.store.locate(scopeId, "elsewhere");
+  j.w.store.claim(mailbox)();
+  j.w.store.writeState(
+    mailbox,
+    agentState({ label: "elsewhere", scopeId, ownerSessionId: j.w.identity.sessionId }),
+  );
+  const reads = () => j.calls.filter((c) => c.arg === mailbox).length;
+  j.follower.announce([scoped(named(mailbox, "created", "state", "record:result"), scopeId)]);
+  await j.tick();
+  assert.equal(reads(), 0, "not read at all");
+  j.follower.announce([named(mailbox, "state")]);
+  await j.tick();
+  assert.equal(reads(), 1, "control: a notice with no digest is read once");
+  assert.equal(j.w.notifier.delivered.length, 0);
+});
+
+// Mutation tried (#343): a filter that needs every digest to be ours. Fails: the second child is
+// not adopted. (Children adopted from notices with no digest are the tests above.)
+test("a child named with our digest, alone or beside another scope's, is adopted", async (t) => {
+  const j = await journalWorld(t);
+  const own = j.w.identity.scopeId;
+  const first = await addAgent(j.w, "first");
+  await writeResult(j.w, first, { text: "ours" });
+  j.follower.announce([scoped(named(first.mailbox, "created", "state", "record:result"), own)]);
+  await j.tick();
+  const second = await addAgent(j.w, "second");
+  await writeResult(j.w, second, { text: "ours, beside a colliding digest" });
+  j.follower.announce([
+    scoped(named(second.mailbox, "created", "state", "record:result"), "another-scope", own),
+  ]);
+  await j.tick();
+  assert.deepEqual(
+    j.w.notifier.delivered.map((n) => n.from),
+    ["first", "second"],
+  );
 });
 
 // The reconcile scan forgets a mailbox it no longer lists (#forget): its delivery lock is released

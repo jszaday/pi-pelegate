@@ -159,9 +159,6 @@ test("a gap the follower reports runs the forced scan at once, with the poll's c
     scopeId: OWN,
     follower: {
       subscribe: (fn) => ((deliver = fn as never), () => undefined),
-      poll() {},
-      wakeOnChange: () => () => undefined,
-      close() {},
     },
   });
   const found: string[][] = [];

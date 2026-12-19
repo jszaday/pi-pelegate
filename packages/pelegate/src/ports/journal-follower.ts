@@ -18,6 +18,18 @@ export interface ChangedMailbox {
   readonly kinds: readonly string[];
   /** The rename-to-notice gaps, in microseconds, that its well-formed notices carried, in read order. */
   readonly gapsUs: readonly number[];
+  /**
+   * The distinct scope digests its well-formed notices carried (`JournalFollower.scopeDigest`), in
+   * first-seen order (#343). A consumer of one scope skips a mailbox whose notices all name another
+   * scope's digest; `services/shared/journal-scope.ts` is that test.
+   */
+  readonly scopes: readonly string[];
+  /**
+   * True when at least one of its notices carried no scope digest: the writer did not know the
+   * scope, or the reader could not trust the notice (`unknown`). Such a mailbox may be any
+   * scope's, so every consumer reads it.
+   */
+  readonly unscoped: boolean;
 }
 
 /**
@@ -105,6 +117,12 @@ export interface JournalFollower {
    * the release; releasing every hold closes the watches. Never throws.
    */
   wakeOnChange(): () => void;
+  /**
+   * The digest notices carry for this scope id (`ChangedMailbox.scopes`). Pure and deterministic,
+   * so a consumer computes its own once. Two scopes may share a digest, which only costs a read of
+   * a foreign mailbox.
+   */
+  scopeDigest(scopeId: string): string;
   /** Drops every cursor, subscriber and watch; later calls do nothing. Never throws. */
   close(): void;
 }
