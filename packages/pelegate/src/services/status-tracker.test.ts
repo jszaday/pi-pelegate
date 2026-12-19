@@ -502,7 +502,7 @@ function countStoreReads(t: test.TestContext, w: ServiceWorld) {
 // state and the scope once per agent.
 test("status (#364): the periodic scan passes by settled agents whose terminals finished", async (t) => {
   const { w, tracker } = setup(t);
-  manualDiscovery(w); // no journal batches: only the periodic scan reads
+  manualDiscovery(w); // no journal batches and no reconcile scan in the window
   const labels = ["a", "b", "c", "d"];
   for (const label of labels) {
     const agent = await launchAgent(w, { label, withRequest: false, lifecycle: "settled" });
@@ -519,7 +519,11 @@ test("status (#364): the periodic scan passes by settled agents whose terminals 
   const reads = countStoreReads(t, w);
   await w.clock.advanceAsync(w.settings.health.staleScanMs);
   await settle();
-  assert.equal(reads.scans(), 1, "the scan's own read of the scope, and no reload after it");
+  assert.equal(
+    reads.scans(),
+    0,
+    "the periodic scan lists nothing (#365); the reconcile scan is the full read",
+  );
   assert.equal(reads.states(), 0, "no settlement re-read a state");
   for (const label of labels) assert.equal(tracker.status(label)?.lifecycle, "settled");
 });
@@ -1045,6 +1049,8 @@ test("spend (R9): turn ceiling interrupts through hc, alerts, never kills, inter
 test("spend (R9): a cached view that still shows the over-ceiling request does not interrupt once the file moved on", async (t) => {
   for (const change of ["settled", "other request", "other run"] as const) {
     const { w, tracker } = setup(t, { delegation: { maxTurnsPerAssignment: 3 } });
+    // No notice of the write below reaches the tracker, so its view stays the cached one.
+    manualDiscovery(w);
     const a = await launchAgent(w, { lifecycle: "accepted" });
     w.hc.setStatus(a.term!.address, { state: "working" });
     await started(tracker);

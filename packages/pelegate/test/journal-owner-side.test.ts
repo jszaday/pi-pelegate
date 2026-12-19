@@ -50,8 +50,12 @@ test("owner side: a child's journal notice reaches its status row at the next fo
   assert.deepEqual(s.opened, [], "with no store watch");
 });
 
-test("control: the same state write with no notice waits for the reconcile scan", async (t) => {
+// The reconcile scan is the status tracker's full read (#365). Mutations tried: the tracker
+// subscribing with `noteMailboxChange()` again (it lists the scope after each scan), and its
+// periodic scan listing on every tick. Both fail the listing count.
+test("control: the same state write with no notice waits for the reconcile scan, which is the tracker's full read", async (t) => {
   const s = await ownerSide(t);
+  const listed = s.trackerListings.length;
   s.older.writeState(s.agent.mailbox, {
     ...s.agent.state,
     contextPercent: 40,
@@ -60,8 +64,11 @@ test("control: the same state write with no notice waits for the reconcile scan"
   await s.tick();
   await s.tick(s.settings.ui.statusReloadCoalesceMs);
   assert.equal(s.row()?.contextPercent, 5, "no notice, no store watch: nothing yet");
+  const scans = s.scans.length;
   await s.tick(s.settings.journal.reconcileMs);
   assert.equal(s.row()?.contextPercent, 40, "the reconcile scan finds it");
+  assert.equal(s.scans.length, scans + 1, "one reconcile scan in the interval");
+  assert.equal(s.trackerListings.length, listed, "and no listing of the tracker's own");
 });
 
 // The unannounced-writer test of the done check, end to end: an older build's write is found by
