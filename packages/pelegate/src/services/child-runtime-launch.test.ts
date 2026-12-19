@@ -339,3 +339,72 @@ test("#367: the launch turn's settle is the assignment's even while its state wr
   assert.equal(fx.results().length, 1);
   assert.equal(fx.results()[0]!.requestId, fx.firstRequest);
 });
+
+test("#367: a host that hands the taken text back gets the request sent with sendUserMessage", async (t) => {
+  // A run started while the runtime answered: pi would refuse the initial message.
+  const session = new LaunchSession();
+  const fx = await ownerFixture(t, session);
+  const text = await session.ask();
+  assertEnvelope(text!, "request");
+  session.idle = false;
+  session.decline();
+  session.started(); // a late report for the handed-back text is ignored
+  session.idle = false;
+  await fx.rt.poll();
+  assert.equal(session.injections.length, 0, "a request waits for pi to be idle, as always");
+  assert.equal(fx.w.store.isProcessed(fx.mailbox, "child", fx.firstRequest), false);
+  session.settle({ aborted: false, finalText: "another extension's run" });
+  session.idle = false;
+  await fx.rt.whenIdle();
+  assert.equal(fx.results().length, 0, "that run's settle is not the assignment's result");
+  session.idle = true;
+  await fx.rt.poll();
+  await settleUntil(() => fx.w.store.isProcessed(fx.mailbox, "child", fx.firstRequest));
+  assert.equal(session.injections.length, 1);
+  assertEnvelope(session.injections[0]!.text, "request");
+  assert.equal(fx.state().lifecycle, "accepted");
+});
+
+test("#367: a launch turn whose run starts slowly while pi is busy is not sent a second time", async (t) => {
+  // pi compacts before the run (or a before_agent_start handler waits on a dialog) past the bound.
+  const session = new LaunchSession();
+  const fx = await fixture(t, { session });
+  await session.ask();
+  session.idle = false;
+  await fx.w.clock.advanceAsync(STARTUP_MS * 3);
+  await settle();
+  assert.equal(session.injections.length, 0, "the wait is renewed while pi is busy");
+  session.started();
+  await settleUntil(() => fx.w.store.isProcessed(fx.mailbox, "child", fx.firstRequest));
+  assert.equal(session.injections.length, 0, "the request reached the session once");
+  // A refused launch turn: pi idle once the bound has passed since the last renewal.
+  const other = new LaunchSession();
+  const fy = await fixture(t, { session: other });
+  await other.ask();
+  other.idle = false;
+  await fy.w.clock.advanceAsync(STARTUP_MS);
+  await settle();
+  other.idle = true;
+  await fy.w.clock.advanceAsync(STARTUP_MS - 1);
+  await settle();
+  assert.equal(other.injections.length, 0);
+  await fy.w.clock.advanceAsync(1);
+  await settleUntil(() => other.injections.length > 0);
+  assertEnvelope(other.injections[0]!.text, "request");
+});
+
+test("#367: once the launch turn's run started, the slot no longer holds deliveries back", async (t) => {
+  const session = new LaunchSession();
+  const fx = await fixture(t, { session });
+  await session.ask();
+  session.started();
+  await settleUntil(() => fx.w.store.isProcessed(fx.mailbox, "child", fx.firstRequest));
+  await fx.send.steer(fx.firstRequest, "first");
+  await fx.send.steer(fx.firstRequest, "second");
+  await fx.rt.poll();
+  assert.deepEqual(
+    session.injections.map((i) => i.mode),
+    ["steer", "steer"],
+    "both in one pass",
+  );
+});

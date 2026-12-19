@@ -246,10 +246,11 @@ interface LiveInterrupt {
  * - `open`: no record is held yet; `take` is set while the host waits for one;
  * - `held`: `record` waits for the host to take its text;
  * - `taken`: the host has the text. Nothing else is delivered, and `record` stays unmarked, until
- *   the host reports that text's run `started`: then the pass writes its state and mark, and later
- *   records follow it (sent earlier, one could start a run of its own first). Without `started`
- *   within `launch.startupTimeoutMs`, `record` is sent as usual instead, so a launch turn that never
- *   ran (pi refused it) costs a redelivery, never the record;
+ *   the host reports that text's run `started`: then `record` counts as injected, the pass writes
+ *   its state and mark, and later records follow it (sent earlier, one could start a run of its own
+ *   first). A host that hands the text back (`decline`), or no `started` by the time the session is
+ *   idle after `launch.startupTimeoutMs`, sends `record` as usual instead, so a launch turn that
+ *   never ran (pi refused it) costs a redelivery, never the record;
  * - `closed`: every record is injected with `sendUserMessage`.
  */
 interface LaunchSlot {
@@ -494,16 +495,32 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     slot.state = "taken";
     slot.take = undefined;
     slot.timer?.cancel();
-    // A host that never reports the run is not waited for longer: the record is sent as usual.
+    this.#awaitLaunchRun(slot, record);
+    return slot.text;
+  }
+
+  /**
+   * A host that never reports the run is not waited for longer: once `launch.startupTimeoutMs` has
+   * passed and the session is idle, the record is sent as usual. While the session is busy (the
+   * launch turn's own run may be starting slowly, say compacting first) the wait is renewed, so a
+   * run that started is not sent a second time.
+   */
+  #awaitLaunchRun(slot: LaunchSlot, record: OwnerToChildRecord): void {
     slot.timer = this.#guard.setTimeout(() => {
       if (slot.state !== "taken" || slot.started) return;
+      let idle = true;
+      try {
+        idle = this.#deps.session.isIdle();
+      } catch {
+        idle = true;
+      }
+      if (!idle) return this.#awaitLaunchRun(slot, record);
       this.#deps.logger.warn("child-runtime: the launch turn's run was not reported started", {
         id: record.id,
       });
       this.#untake(slot);
       return this.#tick();
     }, this.#settings.launch.startupTimeoutMs);
-    return slot.text;
   }
 
   /** The host reports the launch turn's run started: later records may follow it. */
@@ -517,11 +534,15 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     void this.#tick();
   }
 
-  /** The host starts no launch turn after all: a held record is sent as usual. */
+  /**
+   * The host starts no launch turn after all: a held record, or a taken one whose run has not
+   * started (the host hands it back), is sent as usual.
+   */
   #declineLaunch(): void {
     const slot = this.#launch;
-    if (slot?.state !== "open" && slot?.state !== "held") return;
-    this.#closeLaunch();
+    if (slot?.state === "taken" && !slot.started) this.#untake(slot);
+    else if (slot?.state === "open" || slot?.state === "held") this.#closeLaunch();
+    else return;
     void this.#tick();
   }
 
@@ -1299,25 +1320,9 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     if (slot?.state === "held") return;
     if (slot?.state === "taken") {
       if (!slot.started) return;
-      const record = slot.record;
-      if (record) {
-        try {
-          if (!this.#isProcessed(record.id)) await this.#deliver(record);
-          slot.record = undefined;
-        } catch (error) {
-          // Retried by the ordinary pass (an injected request, above); the others must not wait on
-          // the launch turn for it.
-          slot.record = undefined;
-          slot.state = "closed";
-          slot.timer?.cancel();
-          slot.timer = undefined;
-          await this.#deliveryFailed({ seq: 0, record }, error);
-          return;
-        }
-      }
+      // Its record is now an injected request: the loop below writes its state and mark first.
+      slot.record = undefined;
       slot.state = "closed";
-      slot.timer?.cancel();
-      slot.timer = undefined;
     }
     const state = this.#readState();
     if (!state) return;

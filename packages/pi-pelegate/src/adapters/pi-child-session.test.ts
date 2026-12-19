@@ -722,6 +722,43 @@ test("child session #367: a run that starts before the marker declines the turn"
   assert.equal(early.session.onLaunchTurn(new Turn()), false);
 });
 
+test("child session #367: a run that starts while the runtime answers hands the text back", async () => {
+  // child-root starts the runtime unawaited, so take() can resolve after another run began.
+  for (const [marker, answer] of [
+    [MARKER, { action: "handled" }],
+    [`<file>\n${MARKER}`, { action: "transform", text: "<file>\n" }],
+  ] as const) {
+    const { session, input, state, pi, ctx, run } = launchSetup();
+    let resolve!: (text: string | undefined) => void;
+    const turn = new Turn(() => new Promise((r) => (resolve = r)));
+    session.onLaunchTurn(turn);
+    const result = input(marker);
+    state.idle = false;
+    pi.emit("agent_start", {}, ctx);
+    resolve("the request");
+    assert.deepEqual(await result, answer);
+    assert.deepEqual(turn.calls, ["take", "decline"]);
+    state.idle = true;
+    run();
+    assert.deepEqual(
+      turn.calls,
+      ["take", "decline"],
+      "nothing is reported for the handed-back text",
+    );
+  }
+  // A run that started and ended while the runtime answered leaves pi idle: the turn goes ahead.
+  const { session, input, state } = launchSetup();
+  let resolve!: (text: string | undefined) => void;
+  const turn = new Turn(() => new Promise((r) => (resolve = r)));
+  session.onLaunchTurn(turn);
+  const result = input(MARKER);
+  state.idle = false;
+  state.idle = true;
+  resolve("the request");
+  assert.deepEqual(await result, { action: "transform", text: "the request" });
+  assert.deepEqual(turn.calls, ["take"]);
+});
+
 test("child session #367: a run another extension starts after the take is not the launch turn's", async () => {
   // pi may still run its initial message after that run, so the turn is not declined either: the
   // runtime resends the record if its run never starts.

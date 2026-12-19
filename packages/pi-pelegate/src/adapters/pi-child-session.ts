@@ -29,8 +29,9 @@
 //   the marker counts, and only in the session pi started the process with (`session_start`
 //   reason `startup`): a `/reload` gets no initial message. Text before the marker (pi's `@file`
 //   arguments) is kept in front. pi refuses its initial message while a run streams, so the launch
-//   turn is declined, and the runtime injects as usual, when pi is busy as the marker arrives or a
-//   run starts before it (another extension's); the marker is still answered. After the take, only
+//   turn is declined, and the runtime injects as usual, when pi is busy as the marker arrives, when
+//   a run starts before it (another extension's), or when one started while the runtime answered
+//   (the text is handed back); the marker is still answered. After the take, only
 //   a run whose `before_agent_start` prompt carries the runtime's text is the launch turn's, and its
 //   `agent_start` is reported (`started`). A run another extension starts in between is not: pi
 //   then either refuses the initial message (still streaming when it gets there) or runs it after,
@@ -161,6 +162,15 @@ const NUDGE_TYPE = "pelegate-background-tasks";
 /** Shown at the child's terminal when a switch or fork is cancelled: cause, then action. */
 const SESSION_LOCKED =
   "pelegate cancelled this session change: this agent is bound to the session the owner started, and switching or forking would leave its run state pointing at another session. Stay in this session, or ask the owner to stop this agent and delegate again.";
+
+/** `ctx.isIdle()`, read as busy when the context is no longer usable. */
+function isIdle(ctx: ExtensionContext): boolean {
+  try {
+    return ctx.isIdle();
+  } catch {
+    return false;
+  }
+}
 
 const NO_CONTEXT =
   "pi has not delivered a session event to pelegate yet, so the child session is not available";
@@ -389,22 +399,22 @@ export class PiChildSession implements ChildSession {
     const before = event.text.slice(0, event.text.length - launch.marker.length);
     let text: string | undefined;
     if (launch.turn === "open") {
-      let idle = false;
-      try {
-        idle = ctx.isIdle();
-      } catch {
-        idle = false;
-      }
-      if (idle && !this.#disposed && launch.listener) {
+      if (isIdle(ctx) && !this.#disposed && launch.listener) {
         launch.turn = "taken";
         try {
           text = await launch.listener.take();
         } catch {
           text = undefined;
         }
+        // A run that started while the runtime answered (startup runs unawaited) would make pi
+        // refuse the initial message: the text goes back to the runtime, to send once pi is idle.
+        if (text !== undefined && !isIdle(ctx)) {
+          text = undefined;
+          this.#declineLaunch(launch);
+        }
       } else this.#declineLaunch(launch);
     }
-    // Text the runtime gave is in the session from here on, whatever happened meanwhile.
+    // Text the runtime gave and did not get back goes to pi, even if the adapter was disposed meanwhile.
     const combined = before + (text ?? "");
     if (combined === "") return { action: "handled" };
     if (text !== undefined) launch.pending = text;
