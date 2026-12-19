@@ -21,7 +21,7 @@ import {
   notice,
   openSeries,
   writeMarker,
-} from "../../test/support/journal-shadow-fixtures.ts";
+} from "../../test/support/journal-series-fixtures.ts";
 import { CapturingLogger } from "../../test/support/service-harness.ts";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
 import type { JournalBatch } from "../ports/journal-follower.ts";
@@ -34,7 +34,7 @@ import {
   watchDirWith,
 } from "./journal-follower.ts";
 
-const settings = settingsWith({ journal: { mode: "shadow" } });
+const settings = settingsWith();
 const POLL_MS = settings.mailbox.watchFallbackPollMs;
 const MIN_MS = settings.journal.wakeMinIntervalMs;
 
@@ -424,7 +424,7 @@ test("a directory that does not exist yet is watched as soon as a poll finds it,
 });
 
 // Mutation: the hold check in `poll` removed (`this.#holds > 0 &&`): watches are set up for a
-// follower nobody asked to wake, the shadow's and any other's.
+// follower nobody asked to wake.
 test("without a hold there is no watch and the poll alone delivers; with a watch that never fires too", (t) => {
   const dir = journalDir(t);
   writeMarker(dir);

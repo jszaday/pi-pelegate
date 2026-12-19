@@ -12,7 +12,7 @@
 //   with the previous scan's and finds, per mailbox, a new state (`state`), a mailbox that appeared
 //   (`created`) or one that disappeared (`removed`). A change is explained by a notice of its
 //   mailbox heard since the previous scan ran or within journal.noticeGraceMs after this one, whose
-//   kind could have made it (as the shadow matches, #289): `state` by a state notice, `removed` by a
+//   kind could have made it (#289): `state` by a state notice, `removed` by a
 //   removed or reset notice, `created` by any notice; a reset, removed, unknown or later kind
 //   explains every change. The notices heard are pruned at each scan, so "since the previous scan"
 //   needs no time test.

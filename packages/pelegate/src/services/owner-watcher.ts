@@ -71,7 +71,6 @@
 //   The follower is polled `mailbox.watchFallbackPollMs` after the last batch any subscriber caused,
 //   the bound a missed file-system event has on the scan path. A notice for a mailbox that is gone,
 //   not yet written, unreadable or another owner's is a no-op; the reconcile scan finds removals.
-//   There is no walk change to compare, so a shadow is refused with it (OwnerWatcherDeps).
 
 import { correlate } from "../core/correlation.ts";
 import { inSequence, kindIndex, planDelivery } from "../core/delivery.ts";
@@ -79,17 +78,10 @@ import { KINDS } from "../kinds/registry.ts";
 import type { AnyKindDef } from "../kinds/contract.ts";
 import type { JournalBatch, JournalFollower } from "../ports/journal-follower.ts";
 import type { ReconcileScan, ReconcileScheduler } from "../ports/journal-reconcile.ts";
-import type { JournalShadow } from "../ports/journal-shadow.ts";
 import type { AnyRecord, KindName, StoredRecord } from "../ports/records.ts";
 import type { Notifier, OwnerNotice, TimerHandle, Unsubscribe } from "../ports/runtime.ts";
 import type { Lifecycle } from "../ports/services.ts";
-import type {
-  ContentChange,
-  MailboxEntry,
-  MailboxId,
-  MailboxStore,
-  RejectedRecord,
-} from "../ports/store.ts";
+import type { MailboxEntry, MailboxId, MailboxStore, RejectedRecord } from "../ports/store.ts";
 import type { CommonDeps } from "./shared/deps.ts";
 import { LifecycleGuard } from "./shared/lifecycle-guard.ts";
 import { listOwnedAgents } from "./shared/owned-agents.ts";
@@ -113,25 +105,13 @@ interface OwnerWatcherScanDeps extends CommonDeps {
    * that agent only (#211, #281).
    */
   onMarked?: (mailbox: MailboxId) => void;
-  /**
-   * The journal shadow reader (docs/design-mailbox-journal.md, slice 6). The watcher tells it which
-   * mailboxes its own walk found changed and lets it poll the journal; nothing here reads a notice
-   * back, so discovery is the same with or without it. The watcher owns it: stop() closes it.
-   * Absent: exactly the behaviour without a journal.
-   */
-  shadow?: JournalShadow;
   journal?: never;
 }
 
-/**
- * The scan path (`shadow` optional) or the journal path (`journal`), never both: the journal path
- * makes no walk changes, so a shadow given with it would poll and write counters of notices alone,
- * which would read as disagreement in the cutover review.
- */
+/** The scan path, or the journal path (`journal`). */
 export type OwnerWatcherDeps =
   | OwnerWatcherScanDeps
-  | (Omit<OwnerWatcherScanDeps, "shadow" | "journal"> & {
-      shadow?: never;
+  | (Omit<OwnerWatcherScanDeps, "journal"> & {
       /**
        * The journal path (see the header): present, the watcher drains what the journal's notices
        * name and walks at every reconcile scan, and it watches no mailbox. The root owns both; the
@@ -230,20 +210,6 @@ class Run {
    */
   readonly dormant = new Map<MailboxId, string>();
   retry?: TimerHandle;
-  /** The first sync ran; a mailbox found after it is a change for the shadow comparison. */
-  synced = false;
-  /**
-   * What the walk found changed since the shadow was last told, by mailbox (see
-   * `OwnerWatcherDeps.shadow`): the classes of change its watch saw, or `other` for a mailbox found
-   * after the first sync, whose change the walk cannot classify.
-   */
-  readonly changed = new Map<MailboxId, Set<ContentChange>>();
-  note(mailbox: MailboxId, changes: readonly ContentChange[]): void {
-    if (changes.length === 0) return;
-    const seen = this.changed.get(mailbox);
-    if (seen) for (const change of changes) seen.add(change);
-    else this.changed.set(mailbox, new Set(changes));
-  }
   constructor(guard: LifecycleGuard) {
     this.guard = guard;
   }
@@ -261,15 +227,8 @@ export class OwnerWatcher implements Lifecycle {
    * async, this must be a counter per mailbox.
    */
   #reports = 0;
-  /** When the shadow was last polled from here (see #shadowNote). */
-  #shadowPolledAt: number | undefined;
 
   constructor(deps: OwnerWatcherDeps) {
-    // For callers the types do not reach (JavaScript, casts): see OwnerWatcherDeps.
-    if (deps.journal && deps.shadow)
-      throw new Error(
-        "owner watcher: a journal shadow and the journal path were both given; pass the shadow only in shadow mode.",
-      );
     this.#deps = deps;
     this.#kinds = deps.kinds ?? KINDS;
     this.#ownerKinds = this.#kinds
@@ -296,9 +255,6 @@ export class OwnerWatcher implements Lifecycle {
       );
       run.guard.own(() => this.#releaseWake(run));
     } else {
-      // The shadow's baseline comes before the first walk, so notices of what the walk then changes are news.
-      this.#shadowPolledAt = undefined;
-      this.#shadowNote(run);
       run.guard.own(
         store.watchAll(
           run.guard.callback(() => this.#sync(run)),
@@ -335,7 +291,6 @@ export class OwnerWatcher implements Lifecycle {
     // the record again.
     if (run) await Promise.all(run.flushes);
     run?.guard.dispose();
-    if (run) this.#closeShadow();
   }
 
   /**
@@ -351,8 +306,8 @@ export class OwnerWatcher implements Lifecycle {
       this.#walkJournal(run, live);
       return;
     }
-    // TODO(#320): the scan path below runs only in scan and shadow mode, the transition's escape
-    // hatches; remove it with them.
+    // TODO(#320): the scan path below runs only in scan mode, the transition's escape hatch; remove
+    // it with that mode.
     for (const [mailbox, unsubscribe] of run.subscriptions) {
       if (live.has(mailbox)) continue;
       unsubscribe();
@@ -374,24 +329,16 @@ export class OwnerWatcher implements Lifecycle {
     );
     for (const mailbox of live) {
       if (run.subscriptions.has(mailbox) || parked.has(mailbox)) continue;
-      if (run.synced) run.note(mailbox, ["other"]);
       run.subscriptions.set(
         mailbox,
         store.watch(
           mailbox,
-          run.guard.callback((changes: () => readonly ContentChange[]) => {
-            this.#drain(run, mailbox);
-            // Only with a shadow: the scan path does no more work than without the journal.
-            if (this.#deps.shadow) run.note(mailbox, changes());
-            this.#shadowNote(run);
-          }),
+          run.guard.callback(() => this.#drain(run, mailbox)),
         ),
       );
     }
     for (const mailbox of live) if (!parked.has(mailbox)) this.#drain(run, mailbox);
     for (const [mailbox, signature] of before) this.#park(run, mailbox, signature);
-    run.synced = true;
-    this.#shadowNote(run);
   }
 
   /** When a pass that failed is tried again, for the owner's alert. */
@@ -556,51 +503,6 @@ export class OwnerWatcher implements Lifecycle {
       () => this.#pollJournal(run),
       this.#deps.settings.mailbox.watchFallbackPollMs,
     );
-  }
-
-  /**
-   * Tells the shadow which mailboxes the walk found changed, then lets it read the journal. It runs
-   * after the walk's own work and swallows every failure, so it cannot delay or alter discovery.
-   */
-  #shadowNote(run: Run): void {
-    const shadow = this.#deps.shadow;
-    if (!shadow || run.guard.disposed) return;
-    // A mailbox id is the directory's path; the journal names it by its last component.
-    const changed = [...run.changed].map(([mailbox, changes]) => ({
-      mailbox: mailbox.split(/[\\/]/).pop() ?? mailbox,
-      changes: [...changes],
-    }));
-    run.changed.clear();
-    try {
-      if (changed.length > 0) shadow.observe(changed);
-      // Polled at most once per journal.noticeGraceMs: the shadow's own timer polls at that
-      // interval too, so no notice waits longer than a grace window to be read, and a burst of
-      // watch events costs one pass over the journal, not one each.
-      const now = this.#deps.clock.now();
-      const every = this.#deps.settings.journal.noticeGraceMs;
-      if (this.#shadowPolledAt === undefined || now - this.#shadowPolledAt >= every) {
-        this.#shadowPolledAt = now;
-        shadow.poll();
-      }
-    } catch (error) {
-      this.#shadowFailed("compare", error);
-    }
-  }
-
-  #closeShadow(): void {
-    try {
-      this.#deps.shadow?.close();
-    } catch (error) {
-      this.#shadowFailed("close", error);
-    }
-  }
-
-  #shadowFailed(what: string, error: unknown): void {
-    try {
-      this.#deps.logger.warn(
-        `owner watcher: the journal shadow failed to ${what} (${errorText(error)}); discovery is unaffected. Set journal.mode to scan to turn the shadow off.`,
-      );
-    } catch {}
   }
 
   #signatureOf(mailbox: MailboxId): string | undefined {

@@ -44,7 +44,6 @@ import { findOwnedAgent } from "./shared/owned-agents.ts";
 import { fail, ok } from "./shared/outcome.ts";
 import { traced } from "./shared/trace.ts";
 import { OwnerWatcher, type OwnerWatcherDeps, type OwnerWatcherJournal } from "./owner-watcher.ts";
-import type { JournalShadow } from "../ports/journal-shadow.ts";
 
 /** Owner messages may cite any agent's result in scope, store embedded files inline, and fail on abort. */
 const OWNER_ATTACHMENTS: AttachmentOptions = {
@@ -75,12 +74,10 @@ interface MessagingCommonDeps extends CommonDeps {
 }
 
 /**
- * The watcher's scan path with an optional shadow, or its journal path, never both (see
- * OwnerWatcherDeps): the owner side passes the shadow in shadow mode and the journal path in
- * journal mode (#281).
+ * The watcher's scan path, or its journal path (see OwnerWatcherDeps): the owner side passes the
+ * journal path in journal mode (#281).
  */
-export type MessagingDeps = MessagingCommonDeps &
-  ({ shadow?: JournalShadow; journal?: never } | { shadow?: never; journal: OwnerWatcherJournal });
+export type MessagingDeps = MessagingCommonDeps & { journal?: OwnerWatcherJournal };
 
 type OwnerToChildKind = "steer" | "interrupt" | "reply";
 

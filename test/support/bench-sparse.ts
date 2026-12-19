@@ -21,7 +21,7 @@ export interface SparseResult {
     written?: { state: number; record: number };
     missed: { state: number; record: number };
     pendingAtWindowEnd?: { state: number; record: number };
-    shadow?: Record<string, number>;
+    alerts?: Record<string, number>;
     latencyMs: Record<"state" | "record", { n: number; p50?: number; max?: number }>;
   };
 }
@@ -50,4 +50,4 @@ export async function runSparse(
 }
 
 /** Counter names that are totals, not work per unit; run.ts would divide and judge them. */
-export const TOTAL_COUNTER = /^(missed|shadow)\./;
+export const TOTAL_COUNTER = /^(missed|alerts)\./;

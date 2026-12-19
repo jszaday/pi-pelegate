@@ -79,7 +79,7 @@ const fs: JournalFs = {
 };
 
 const settings = settingsWith({
-  journal: { mode: "shadow", segmentMaxBytes: 65536, retainedSegments: 64 } as never,
+  journal: { mode: "journal", segmentMaxBytes: 65536, retainedSegments: 64 } as never,
 });
 const clock = createNodeClock();
 const notifier = createJournalNotifier({

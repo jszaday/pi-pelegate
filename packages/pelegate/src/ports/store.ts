@@ -72,21 +72,6 @@ export interface MailboxGcReport {
   issues: MailboxIssue[];
 }
 
-/**
- * One class of change a mailbox watch saw between two of its reads, for the journal shadow
- * (docs/design-mailbox-journal.md section 13, slice 6): `state` (state.json, bootstrap.json or
- * startup.json), `processed` (a processed-marks file), `record:<directory>` (a record file added
- * to that kind directory), `deleted:<directory>` (one gone from it), or `other` (anything else, such
- * as a startup claim or a record rewritten in place). The sequence counter of a kind directory is
- * not a change of its own: an append's record rename is (#293).
- */
-export type ContentChange =
-  | "state"
-  | "processed"
-  | "other"
-  | `record:${string}`
-  | `deleted:${string}`;
-
 /** What `MailboxStore.watchAll` watches. */
 export interface WatchAllOptions {
   /** Only the mailboxes of this scope; every scope when omitted. */
@@ -136,7 +121,7 @@ export interface MailboxChange {
 }
 
 /**
- * Receives every announced store write (the change journal's shadow mode, #254). It must never
+ * Receives every announced store write (the change journal's notifier, #254). It must never
  * throw into the write: the store calls it after the durable step and wraps it in a catch anyway.
  */
 export interface MailboxChangeSink {
@@ -251,14 +236,9 @@ export interface MailboxStore {
   /**
    * Call `onChange` after any file in the mailbox changes, using fs.watch plus a backstop poll
    * (`mailbox.watchFallbackPollMs`, backing off to `mailbox.watchFallbackPollMaxMs` while idle).
-   * Coalesces bursts. `changes` lists what changed since the previous call (since the subscription,
-   * for the first), worked out from the two reads the watch already made, only when called; it is
-   * empty when a wake-up found nothing changed.
+   * Coalesces bursts.
    */
-  watch(
-    mailbox: MailboxId,
-    onChange: (changes: () => readonly ContentChange[]) => void,
-  ): Unsubscribe;
+  watch(mailbox: MailboxId, onChange: () => void): Unsubscribe;
   /**
    * Call `onChange` when a mailbox is created or removed or its state changes. Another scope's
    * mailboxes are not read or watched, and a wake-up in which nothing in scope changed is not

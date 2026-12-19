@@ -742,15 +742,15 @@ test("hook rewake puts back the entries it already claimed when a later claim fa
   assert.equal(source.list().length, 2, "the first entry is back in the queue, not stranded");
 });
 
-// -- journal shadow mode in a child (#254) ---------------------------------------------------------
+// -- the journal in a child (#254) ----------------------------------------------------------------
 
-test("a child whose owner snapshot says shadow announces its writes in its own series", async (t) => {
+test("a child whose owner snapshot says journal announces its writes in its own series", async (t) => {
   const f = await fixture(t);
-  const shadowOwner = structuredClone(f.w.settings);
-  shadowOwner.journal.mode = "shadow";
+  const journalOwner = structuredClone(f.w.settings);
+  journalOwner.journal.mode = "journal";
   f.store.writeBootstrap(f.mailbox, {
     ...f.store.readBootstrap(f.mailbox)!,
-    settings: serializeSettings(shadowOwner),
+    settings: serializeSettings(journalOwner),
   });
   const child = f.open(
     {},

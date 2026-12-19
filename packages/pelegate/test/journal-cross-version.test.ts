@@ -1,25 +1,31 @@
-// Cross-version check of the change journal's shadow mode (#254): a store from the published 0.4.0
+// Cross-version check of the change journal (#254): a store from the published 0.4.0
 // build next to this branch's. Opt in with PELEGATE_V040_TREE=<an installed @jszaday/pelegate@0.4.0
 // directory>, for example after `npm install --prefix <dir> @jszaday/pelegate@0.4.0` and then
 // <dir>/node_modules/@jszaday/pelegate. Without it the tests skip with a reason; when CI is set they
 // fail instead, so a missing or wrong tree cannot pass silently (the validate jobs install 0.4.0).
 //
 // Direction 1: a 0.4.0 writer (it has no notice hook) writes in a child process while this branch's
-// shadow reader watches; its writes must count as unannounced, and this branch's own write, as a
-// negative control, as matched.
+// owner reads the journal (the real follower, reconcile scheduler and alerts, as OwnerSide wires
+// them); its writes must be found by the reconcile scan and alerted as unannounced, and this
+// branch's own write, as a negative control, must not. Until #320 this compared notices with the
+// walk in the removed shadow mode.
 // Direction 2: this branch's store announces its writes into a journal; a 0.4.0 store must list,
 // read, scan and sweep the same mailboxes unaffected, and leave the journal files untouched.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { KINDS } from "../src/kinds/registry.ts";
 import { createJournalNotifier } from "../src/store/journal-notifier.ts";
-import { createJournalShadow } from "../src/store/journal-shadow.ts";
+import { createJournalAlerts, unannouncedWaitMs } from "../src/services/journal-alerts.ts";
+import { createReconcileScheduler } from "../src/services/journal-reconcile.ts";
+import { RegistryAttribution } from "../src/store/journal-attribution.ts";
+import { createJournalFollower } from "../src/store/journal-follower.ts";
 import { FileMailboxStore } from "../src/store/mailbox.ts";
 import { FakeClock } from "./support/fake-clock.ts";
+import { CapturingLogger, RecordingNotifier } from "./support/service-harness.ts";
 import { readJournal } from "./support/journal-notices.ts";
 import { agentState, request, settingsWith, uuid } from "./support/store-fixtures.ts";
 
@@ -37,8 +43,7 @@ test("CI has the 0.4.0 tree the cross-version tests need", { skip: !inCi }, () =
 });
 
 const CHILD = new URL("./support/journal-v040-child.fixture.ts", import.meta.url).pathname;
-// Shadow is opt-in (the default is scan), and this test is about shadow mode.
-const settings = settingsWith({ journal: { mode: "shadow" } as never });
+const settings = settingsWith();
 
 function child(dir: string, mode: "write" | "read", mailbox = ""): Record<string, unknown> {
   const out = execFileSync(process.execPath, [CHILD, tree as string, dir, mode, mailbox], {
@@ -90,42 +95,100 @@ function world(t: TestContext) {
   return { dir, clock, notifier, store };
 }
 
-test(
-  "a 0.4.0 writer's unannounced writes are flagged by this branch's shadow reader",
-  { skip },
-  async (t) => {
-    const { dir, clock, notifier, store } = world(t);
-    // This branch's own write opens the journal and, as the negative control, must be matched.
-    const own = store.locate("scope-session", "own");
-    store.claim(own)();
-    notifier.flush();
-    const shadow = createJournalShadow({
+/** This branch's owner reading the journal: follower, reconcile scheduler and alerts. */
+async function journalOwner(
+  t: TestContext,
+  dir: string,
+  clock: FakeClock,
+  store: FileMailboxStore,
+) {
+  const logger = new CapturingLogger();
+  const user = new RecordingNotifier();
+  const follower = createJournalFollower({
+    journalDir: join(dir, "journal"),
+    settings: () => settings,
+    clock,
+  });
+  const reconcile = createReconcileScheduler({
+    clock,
+    logger,
+    settings,
+    store,
+    scopeId: "scope-session",
+    follower,
+  });
+  const alerts = createJournalAlerts({
+    clock,
+    logger,
+    settings,
+    notifier: user,
+    follower,
+    reconcile,
+    attribution: new RegistryAttribution({
       journalDir: join(dir, "journal"),
       locksDir: join(dir, "locks"),
       hostId: "owner-host",
       settings: () => settings,
-      clock,
-    });
-    t.after(() => shadow.close());
-    shadow.poll();
-    store.writeState(own, agentState({ label: "own" }));
-    notifier.flush();
-    shadow.poll();
-    shadow.observe([{ mailbox: basename(own), changes: ["state"] }]);
-    clock.advance(settings.journal.noticeGraceMs * 3);
-    assert.equal(shadow.stats().matched, 1, JSON.stringify(shadow.stats()));
-    assert.equal(shadow.stats().unannounced, 0, "control: an announced write is not flagged");
+    }),
+  });
+  t.after(async () => {
+    await reconcile.stop();
+    await alerts.stop();
+    follower.close();
+  });
+  await alerts.start();
+  await reconcile.start();
+  /** Owner time passing: the follower polls at its fallback interval, as the owner watcher does. */
+  const pass = async (ms: number) => {
+    const step = settings.mailbox.watchFallbackPollMs;
+    for (let left = ms; left > 0; left -= step) {
+      await clock.advanceAsync(Math.min(step, left));
+      follower.poll();
+      await clock.advanceAsync(0);
+    }
+  };
+  /** One reconcile interval, then the wait after which a change it found is judged. */
+  const judge = () =>
+    pass(
+      settings.journal.reconcileMs +
+        unannouncedWaitMs(settings) +
+        settings.mailbox.watchFallbackPollMs,
+    );
+  const older = () => user.alerts.filter((a) => /does not announce/.test(a.text));
+  return { alerts, pass, judge, older };
+}
 
-    const written = child(dir, "write");
-    const theirs = written["mailbox"] as string;
-    assert.equal(readJournal(dir).flatMap((s) => s.notices).length, 2, "0.4.0 added no notice");
-    shadow.poll();
-    shadow.observe([{ mailbox: basename(theirs), changes: ["state"] }]);
-    clock.advance(settings.journal.noticeGraceMs * 3);
-    const stats = shadow.stats();
+test(
+  "a 0.4.0 writer's unannounced writes are found and alerted by this branch's journal owner",
+  { skip },
+  async (t) => {
+    const { dir, clock, notifier, store } = world(t);
+    // This branch's own write opens the journal before the owner starts.
+    const own = store.locate("scope-session", "own");
+    store.claim(own)();
+    store.writeState(own, agentState({ label: "own", updatedAt: clock.now() }));
+    notifier.flush();
+    const o = await journalOwner(t, dir, clock, store);
+    await o.pass(settings.mailbox.watchFallbackPollMs); // the baseline and its scan
+    // The negative control: an announced write is not flagged.
+    store.writeState(own, agentState({ label: "own", contextPercent: 7, updatedAt: clock.now() }));
+    notifier.flush();
+    await o.judge();
+    assert.equal(o.alerts.stats().unannounced, 0, JSON.stringify(o.alerts.stats()));
+    assert.deepEqual(o.older(), []);
+
+    const announced = readJournal(dir).flatMap((s) => s.notices).length;
+    child(dir, "write");
+    assert.equal(
+      readJournal(dir).flatMap((s) => s.notices).length,
+      announced,
+      "0.4.0 added no notice",
+    );
+    await o.judge();
+    const stats = o.alerts.stats();
     assert.equal(stats.unannounced, 1, JSON.stringify(stats));
-    assert.equal(stats.matched, 1, "the 0.4.0 write matched nothing");
     assert.equal(stats.unattributed, 0);
+    assert.equal(o.older().length, 1, "the user is told once");
   },
 );
 

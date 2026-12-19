@@ -2,15 +2,14 @@
 // scenarios share; journal-sparse-watch's are in test/bench-sparse-history-watch.test.ts
 // (test/support/bench-sparse.ts says why). The journal smoke shard
 // (test/bench-smoke-journal.test.ts) leaves the two scenarios to these files, which run them in the
-// modes they exist to compare and assert what they measure: every write discovered with a latency,
-// the owner's counters per tick, and the shadow's agreement counters, which must be able to move
-// (an agent writing without a journal is counted unannounced) and must stay at zero when every
-// writer announces. Also the parts of the bench world a wrong run would not show: the owner's
-// counters exclude the writers' work (the meter itself, and a window in which the owner has nothing
-// to write), a message is found only by its own marker, a state write is discovered once its usage
-// or a higher one is shown, the count of undiscovered writes is live, latency stays within the poll
-// schedule, and bad parameters are refused. The grid over tree sizes is
-// scripts/bench/sparse-history-report.ts's job.
+// modes they exist to compare and assert what they measure: every write discovered with a latency
+// and the owner's counters per tick (journal mode's checks, the alert about an agent writing
+// without a journal included, are test/bench-sparse-history-journal.test.ts's). Also the parts of
+// the bench world a wrong run would not show: the owner's counters exclude the writers' work (the
+// meter itself, and a window in which the owner has nothing to write), a message is found only by
+// its own marker, a state write is discovered once its usage or a higher one is shown, the count of
+// undiscovered writes is live, latency stays within the poll schedule, and bad parameters are
+// refused. The grid over tree sizes is scripts/bench/sparse-history-report.ts's job.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -30,19 +29,18 @@ import {
 } from "../scripts/bench/sparse-history-world.ts";
 import { repo, runSparse, TOTAL_COUNTER } from "./support/bench-sparse.ts";
 
-// A state-only workload: an owner message would be marked processed by the owner, whose own notice
-// for that mailbox then matches the walk's change, so an unannounced writer could hide behind it.
+// A state-only workload: an owner message would be marked processed by the owner, a write of its
+// own.
 const STATE_ONLY = { messageEveryMs: 1_000_000_000 };
 
 test("journal-sparse-poll: every write discovered or missed, latency within the poll schedule, the owner's work alone", async () => {
-  const [scan, shadow, silent] = await Promise.all([
+  const [scan, quiet] = await Promise.all([
     runSparse("journal-sparse-poll", { mode: "scan" }),
-    runSparse("journal-sparse-poll", { mode: "shadow", active: 2, ...STATE_ONLY }),
-    runSparse("journal-sparse-poll", { mode: "shadow", active: 2, unannounced: 1, ...STATE_ONLY }),
+    runSparse("journal-sparse-poll", { mode: "scan", active: 2, ...STATE_ONLY }),
   ]);
 
   // Scan mode: both kinds of write made, every one found, with its latency; the walk's metadata
-  // calls counted per tick; no shadow.
+  // calls counted per tick.
   assert.ok(scan.units > 0);
   const written = scan.info.written!;
   assert.ok(written.state > 0 && written.record > 0, JSON.stringify(written));
@@ -62,17 +60,15 @@ test("journal-sparse-poll: every write discovered or missed, latency within the 
   assert.ok(backlog.state + backlog.record > 0, JSON.stringify(backlog));
   for (const name of ["metaOps", "readdirSync", "statSync"])
     assert.ok((scan.counters[name] ?? 0) > 0, `${name} counted`);
-  assert.equal(scan.info.shadow, undefined, "scan mode builds no shadow");
   // Totals that are not work per tick stay out of the counters, which run.ts divides and judges.
-  for (const r of [scan, shadow])
+  for (const r of [scan, quiet])
     for (const name of Object.keys(r.counters))
       assert.doesNotMatch(name, TOTAL_COUNTER, `${name} is a total, not work per unit`);
 
   // The writers' work is not the owner's: with state writes only, the owner writes nothing back
-  // in the window (no message to mark processed; the shadow only reads the journal there, and
-  // writes its stats at longer intervals and at close), so no write-side call may show, though
-  // the active agents wrote state files and journal notices throughout the window.
-  assert.ok(shadow.info.written!.state > 0 && shadow.info.written!.record === 0);
+  // in the window (no message to mark processed), so no write-side call may show, though the
+  // active agents wrote state files throughout the window.
+  assert.ok(quiet.info.written!.state > 0 && quiet.info.written!.record === 0);
   for (const name of [
     "writeSync",
     "writeFileSync",
@@ -82,14 +78,7 @@ test("journal-sparse-poll: every write discovered or missed, latency within the 
     "unlinkSync",
     "linkSync",
   ])
-    assert.equal(shadow.counters[name], undefined, `the owner made ${name} calls`);
-
-  // Shadow mode, every writer announcing: walk changes are matched and none is blamed.
-  assert.ok((shadow.info.shadow?.matched ?? 0) > 0, JSON.stringify(shadow.info.shadow));
-  assert.equal(shadow.info.shadow?.unannounced, 0, JSON.stringify(shadow.info.shadow));
-  assert.equal(shadow.info.shadow?.pending, 0, "no shadow comparison is still pending at close");
-  // Negative control: one agent writing without a journal (an older build) is counted.
-  assert.ok((silent.info.shadow?.unannounced ?? 0) > 0, JSON.stringify(silent.info.shadow));
+    assert.equal(quiet.counters[name], undefined, `the owner made ${name} calls`);
 });
 
 test("a mode this tree's journal.mode does not accept is skipped, never run as another mode", async (t) => {

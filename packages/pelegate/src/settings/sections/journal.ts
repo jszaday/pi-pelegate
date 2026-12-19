@@ -5,12 +5,12 @@ import { bytes, count, ms, section } from "../fields.ts";
  * What the journal does in this session. `journal` (the default): the owner discovers changes from
  * notices, with the reconcile scan as the backstop, and alerts its user when a process that does not
  * announce (an older build) writes to the data root (docs/design-mailbox-journal.md section 7.2).
- * `scan` and `shadow` are temporary escape hatches: `scan` creates no journal file and discovers by
- * the store watch and poll; `shadow` announces and compares notices with that walk.
+ * `scan` is a temporary escape hatch: it creates no journal file and discovers by the store watch
+ * and poll.
  */
-// TODO(#320): `scan` and `shadow` are escape hatches for the transition to the journal; remove them,
-// and the code paths they keep, a version or two after `journal` ships.
-export const JOURNAL_MODES = ["scan", "shadow", "journal"] as const;
+// TODO(#320): `scan` is an escape hatch for the transition to the journal; it, the setting and the
+// code path it keeps are removed in #320's next step.
+export const JOURNAL_MODES = ["scan", "journal"] as const;
 /** The modes in which the owner discovers changes from notices. */
 export const readsNotices = (mode: JournalMode): boolean => mode === "journal";
 export type JournalMode = (typeof JOURNAL_MODES)[number];
@@ -18,15 +18,14 @@ export type JournalMode = (typeof JOURNAL_MODES)[number];
 // Defaults, bounds and the cross-field rules are decided in docs/design-mailbox-journal.md
 // sections 10 and 12.8; the rules are CONSTRAINTS in ../schema.ts. `retryMs` and
 // `appendAttempts` are the additions of slice 6 (#254), recorded in docs/design.md;
-// `statsRetentionMs` is the addition of #270, `wakeMinIntervalMs` that of #310 and
-// `foreignSeriesRetentionMs` that of #256.
+// `wakeMinIntervalMs` is the addition of #310 and `foreignSeriesRetentionMs` that of #256.
 export const journalSection = section({
   mode: Type.Unsafe<JournalMode>({
     type: "string",
     enum: [...JOURNAL_MODES],
     default: "journal",
     description:
-      'How sessions use the mailbox change journal. "journal" (default): every store write is announced by a notice appended just after the write returns, and an owner discovers changes from the notices, re-reading only the mailboxes they name, with a reconcile scan every journal.reconcileMs as the backstop. Older pelegate versions, which do not announce, are not supported on a shared data root: their writes are found only by the reconcile scan, and an owner that sees one alerts its user, naming the agent, once until journal.quietWindowMs passes with none. While the journal cannot be followed (its marker unreadable, not ready or of another major version) an owner discovers by the reconcile scan alone, and alerts once the stretch lasts journal.reconcileMs. "scan" and "shadow" are temporary escape hatches, to be removed: "scan" creates and writes no journal file and discovers by the store watch and poll; "shadow" announces every write and the owner compares notices with that walk, recording agreement counters, and acts on none. In every mode a delegated agent follows its owner\'s value.',
+      'How sessions use the mailbox change journal. "journal" (default): every store write is announced by a notice appended just after the write returns, and an owner discovers changes from the notices, re-reading only the mailboxes they name, with a reconcile scan every journal.reconcileMs as the backstop. Older pelegate versions, which do not announce, are not supported on a shared data root: their writes are found only by the reconcile scan, and an owner that sees one alerts its user, naming the agent, once until journal.quietWindowMs passes with none. While the journal cannot be followed (its marker unreadable, not ready or of another major version) an owner discovers by the reconcile scan alone, and alerts once the stretch lasts journal.reconcileMs. "scan" is a temporary escape hatch, to be removed: it creates and writes no journal file and discovers by the store watch and poll. In every mode a delegated agent follows its owner\'s value.',
   }),
   retryMs: ms({
     default: 60000,
@@ -103,7 +102,7 @@ export const journalSection = section({
     minimum: 500,
     maximum: 300000,
     description:
-      "Provisional (design #245, section 12.9). How long after a record's rename shadow mode waits for its notice before counting the change as unannounced. In journal mode, how long after a reconcile scan finds a change the owner waits for a notice that explains it before asking the presence registry whether a failing or dead writer excuses it; a change still unexplained then waits for the writer's reported drops (see journal.registryRefreshMs) before it counts as unannounced and raises the older-version alert. Lowered to half of journal.reconcileMs if higher, since raising the interval to fit a grace would loosen the staleness bound.",
+      "Provisional (design #245, section 12.9). How long after a reconcile scan finds a change the owner waits for a notice that explains it before asking the presence registry whether a failing or dead writer excuses it; a change still unexplained then waits for the writer's reported drops (see journal.registryRefreshMs) before it counts as unannounced and raises the older-version alert. Lowered to half of journal.reconcileMs if higher, since raising the interval to fit a grace would loosen the staleness bound.",
   }),
   quietWindowMs: ms({
     default: 7200000,
@@ -124,7 +123,7 @@ export const journalSection = section({
     minimum: 2000,
     maximum: 1800000,
     description:
-      "Age at which a presence record counts as absent: a writer that missed this long is treated as gone, and a series with such a record may be removed. Raised to twice journal.registryRefreshMs if lower, so one missed refresh never looks like absence. Also raised to twice journal.noticeGraceMs plus the backstop poll's interval (the larger of mailbox.watchFallbackPollMs and mailbox.watchFallbackPollMaxMs) if lower, so a writer's report of dropped notices is still fresh when shadow mode settles the miss it explains. In journal mode a failing writer, or one of this host proven dead by its series lock, excuses a change the reconcile scan found when its record was fresh by this age at the start of the interval the change was made in.",
+      "Age at which a presence record counts as absent: a writer that missed this long is treated as gone, and a series with such a record may be removed. Raised to twice journal.registryRefreshMs if lower, so one missed refresh never looks like absence, and to twice mailbox.watchFallbackPollMs if lower, so a closed writer's last record is still fresh when the owner next reads the registry. In journal mode a failing writer, or one of this host proven dead by its series lock, excuses a change the reconcile scan found when its record was fresh by this age at the start of the interval the change was made in.",
   }),
   wakeMinIntervalMs: ms({
     default: 100,
@@ -132,12 +131,5 @@ export const journalSection = section({
     maximum: 1000,
     description:
       "Least time from one journal follower poll to the next that a file-system watch event starts early. An owner reading the journal watches its directories on this host and polls as soon as one changes, rather than at its next mailbox.watchFallbackPollMs poll, which stays the only detector for writes from another host of a network mount; a burst of changes within this window costs one poll. 0 polls on every burst at once.",
-  }),
-  statsRetentionMs: ms({
-    default: 604800000,
-    minimum: 3600000,
-    maximum: 2592000000,
-    description:
-      "How long shadow mode keeps another owner's counters file under journal/stats on this host after its last rewrite; each owner in shadow mode removes this host's older ones once, after its first stats write attempt. Files of other hosts are never removed. The minimum is six times the largest journal.registryRefreshMs, the cadence at which a live owner rewrites its file, so a live owner's file is never old enough.",
   }),
 });

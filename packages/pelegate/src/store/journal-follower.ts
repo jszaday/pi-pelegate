@@ -2,9 +2,8 @@
 // slice 6b): the one reader of the change journal in a process. It reads every series of the
 // journal's current epoch with one SeriesReader each, coalesces the notices of a poll by mailbox and
 // hands every subscriber the same batch: the changed mailboxes and the reasons to reconcile. It acts
-// on nothing; its subscribers are the shadow comparison (store/journal-shadow.ts) in shadow mode,
-// and the owner watcher, the status tracker, the reconcile scheduler and the unannounced-writer
-// alert in journal mode (#281).
+// on nothing; its subscribers are the owner watcher, the status tracker, the reconcile scheduler
+// and the unannounced-writer alert in journal mode (#281).
 //
 // Decisions:
 // - One per process, built by the composition root with the process's journal (ProcessJournal), so
@@ -71,7 +70,6 @@ import type {
   ReconcileReason,
 } from "../ports/journal-follower.ts";
 import type { Settings } from "../settings/schema.ts";
-import { readsNotices } from "../settings/sections/journal.ts";
 import {
   FORMAT_MAJOR,
   isHostId,
@@ -344,7 +342,7 @@ class Follower implements JournalFollower {
     }
     // Journal mode acts on a `drops` reason (a reconcile scan follows it), so the registry
     // is read every journal.registryRefreshMs, not only while some series is quiet (#281).
-    if (readsNotices(this.#o.settings().journal.mode)) this.#liveSeries(now, draft);
+    this.#liveSeries(now, draft);
     return this.#finish(draft, true, true);
   }
 
@@ -670,9 +668,8 @@ class Follower implements JournalFollower {
 
   /**
    * The series with a fresh registry record, read at most once per journal.registryRefreshMs; each
-   * read reports a `drops` reason for a record that newly reports drops or a failing writer. In
-   * shadow mode it runs only while some series is quiet past journal.registryStaleMs, in journal
-   * mode on every poll (#281).
+   * read reports a `drops` reason for a record that newly reports drops or a failing writer. It
+   * runs on every active poll (#281).
    */
   #liveSeries(now: number, draft: Draft): Set<string> | undefined {
     const { registryStaleMs, registryRefreshMs } = this.#o.settings().journal;
@@ -774,6 +771,8 @@ class Follower implements JournalFollower {
     );
     if (notice.kind !== "unknown") {
       const gap = notice.gapUs;
+      // TODO(#338): nothing reads gapsUs since #320; keep the notice field, decide whether the
+      // follower should still collect it.
       if (typeof gap === "number" && Number.isFinite(gap) && gap >= 0) entry.gapsUs.push(gap);
     }
   }
@@ -924,7 +923,7 @@ class Follower implements JournalFollower {
     const cause = errorText(error);
     this.#warnOnce(
       `${what}: ${cause}`,
-      `journal follower: ${what} failed (${cause}); notices read from the journal may be incomplete and discovery is unaffected. Check the journal directory's permissions, or set journal.mode to scan.`,
+      `journal follower: ${what} failed (${cause}); notices read from the journal may be incomplete, so a change they miss is found by the reconcile scan within journal.reconcileMs. Check the journal directory's permissions, or set journal.mode to scan.`,
     );
   }
 

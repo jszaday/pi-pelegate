@@ -1,5 +1,5 @@
-// Shared setup for the journal shadow reader tests: a ready journal marker, series written with the
-// real SeriesWriter, hand-made notices and presence records.
+// Shared setup for tests that read the change journal: a ready journal marker, series written with
+// the real SeriesWriter, hand-made notices and presence records.
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,7 +23,7 @@ export const appendWakesEarly = APPEND_WAKES_EARLY.includes(process.platform);
 
 /** A fresh journal directory under the test temp root, removed after the test. */
 export function journalDir(t: TestContext): string {
-  const root = mkdtempSync(join(tmpdir(), "pelegate-shadow-"));
+  const root = mkdtempSync(join(tmpdir(), "pelegate-journal-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   return join(root, "journal");
 }

@@ -1,10 +1,14 @@
-// A writer process of this branch for journal-shadow-drops.test.ts (#271): its store announces into
-// the journal in shadow mode on the real clock and the default drain scheduler, drops notices one
-// of three ways and ends. Usage: node journal-drop-child.fixture.ts <dataRoot> <mode>, where mode is
+// A writer process of this branch for journal-owner-side.test.ts (#271, #320): its store announces
+// into the journal on the real clock and the default drain scheduler, writes the state of new
+// mailboxes in the owner's scope, drops notices one of three ways and ends. Usage:
+// node journal-drop-child.fixture.ts <dataRoot> <scopeId> <ownerSessionId> <hostId> <mode>, where mode is
 //   overflow-close  a burst larger than journal.queueMaxNotices in one turn, then close() at once;
 //   failing-close   appends fail (ENOSPC) so the journal is failing and drops, then close() at once;
 //   kill            a burst the queue holds, then SIGKILL before the drain: nothing is recorded.
-// It prints one JSON line before it ends: the mailbox names it wrote (32-hex) and the notifier stats.
+// After its first write has opened its series it prints `ready` and waits for a line on stdin,
+// so the owner can see the series before the burst. It prints one JSON line before it ends: the mailbox names it wrote (32-hex) and the notifier stats.
+// Its host identifier is the caller's: on the owner's host a killed child is proven dead by its
+// series lock (#291), on another it cannot be (#315).
 import { writeSync } from "node:fs";
 import { basename, join } from "node:path";
 import { KINDS } from "../../src/kinds/registry.ts";
@@ -13,13 +17,21 @@ import { FileMailboxStore } from "../../src/store/mailbox.ts";
 import { errno, faultyFs } from "./journal-notices.ts";
 import { agentState, settingsWith } from "./store-fixtures.ts";
 
-const [dataRoot, mode] = process.argv.slice(2);
-if (!dataRoot || !["overflow-close", "failing-close", "kill"].includes(mode ?? "")) {
-  throw new Error("usage: <dataRoot> overflow-close|failing-close|kill");
+const [dataRoot, scopeId, ownerSessionId, hostId, mode] = process.argv.slice(2);
+if (
+  !dataRoot ||
+  !scopeId ||
+  !ownerSessionId ||
+  !hostId ||
+  !["overflow-close", "failing-close", "kill"].includes(mode ?? "")
+) {
+  throw new Error(
+    "usage: <dataRoot> <scopeId> <ownerSessionId> <hostId> overflow-close|failing-close|kill",
+  );
 }
 const QUEUE_MAX = 16; // the schema's minimum, so a burst overflows it cheaply
 const BURST = mode === "overflow-close" ? QUEUE_MAX + 24 : 5;
-const settings = settingsWith({ journal: { mode: "shadow", queueMaxNotices: QUEUE_MAX } as never });
+const settings = settingsWith({ journal: { mode: "journal", queueMaxNotices: QUEUE_MAX } });
 const clock = {
   now: () => Date.now(),
   setTimeout: (fn: () => void, ms: number) => {
@@ -38,7 +50,7 @@ const notifier = createJournalNotifier({
   dataRoot,
   settings: () => settings,
   clock,
-  host: () => ({ ok: true, hostId: "host-a", hostname: "alpha" }),
+  host: () => ({ ok: true, hostId, hostname: hostId }),
   runId: () => crypto.randomUUID(),
   pid: process.pid,
   version: "test",
@@ -56,8 +68,8 @@ const store = new FileMailboxStore({
 
 const written: string[] = [];
 const write = (label: string) => {
-  const box = store.locate("scope-session", label);
-  store.writeState(box, agentState({ label }));
+  const box = store.locate(scopeId, label);
+  store.writeState(box, agentState({ label, scopeId, ownerSessionId, lifecycle: "exited" }));
   written.push(basename(box));
 };
 const report = () =>
@@ -66,6 +78,9 @@ const report = () =>
 // The first write opens the series on the drain of a later turn, so the owner sees a healthy writer.
 write("first");
 await new Promise((r) => setImmediate(r));
+writeSync(1, "ready\n");
+await new Promise((r) => process.stdin.once("data", r));
+process.stdin.pause();
 if (mode === "failing-close") fs.fail("write", errno("ENOSPC"));
 for (let i = 0; i < BURST; i++) write(`burst-${i}`);
 if (mode === "kill") {

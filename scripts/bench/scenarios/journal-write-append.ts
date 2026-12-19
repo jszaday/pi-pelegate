@@ -1,9 +1,9 @@
-// Cost of one mailbox append with the change journal announcing it (design 12.6: the gate that decides
-// whether `shadow` can be the default). Unit of work: one store.append, which fsyncs the counter,
-// renames the record and fsyncs the directory; the notice is one more write. PELEGATE_BENCH_JOURNAL
-// picks real (default), none (baseline on any tree) or fsync (the negative control); see
-// journal-write-world.ts. The series opens on a first, unmeasured append, so the run times the steady
-// state; the open itself is journal-first-write.
+// Cost of one mailbox append with the change journal announcing it (design 12.6: the gate that
+// decided whether announcing, then the removed `shadow` mode, could be the default). Unit of work:
+// one store.append, which fsyncs the counter, renames the record and fsyncs the directory; the
+// notice is one more write. PELEGATE_BENCH_JOURNAL picks real (default), none (baseline on any
+// tree) or fsync (the negative control); see journal-write-world.ts. The series opens on a first,
+// unmeasured append, so the run times the steady state; the open itself is journal-first-write.
 import { join } from "node:path";
 import type { Counters } from "../counters.ts";
 import { drainCounted, openJournalWriteWorld } from "../journal-write-world.ts";

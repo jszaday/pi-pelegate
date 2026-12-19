@@ -475,7 +475,7 @@ interface OwnerParts {
 
 /**
  * The change journal this process writes to: one notifier shared by every store the root builds,
- * announcing in shadow mode and idle in scan mode. Closed last, after the stores stop writing.
+ * announcing in journal mode and idle in scan mode. Closed last, after the stores stop writing.
  */
 export function openProcessJournal(
   deps: RootDeps,

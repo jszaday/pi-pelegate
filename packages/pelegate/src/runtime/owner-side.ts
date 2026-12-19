@@ -13,8 +13,6 @@ import type { HcBackend } from "../ports/hc.ts";
 import type { Clock, Env, IdGen, Logger, Notifier, SignalProcess } from "../ports/runtime.ts";
 import type { Outcome, PeerService } from "../ports/services.ts";
 import type { MailboxChangeSink } from "../ports/store.ts";
-import type { JournalShadow } from "../ports/journal-shadow.ts";
-import { createJournalShadow } from "../store/journal-shadow.ts";
 import { RegistryAttribution } from "../store/journal-attribution.ts";
 import type { JournalFollower } from "../ports/journal-follower.ts";
 import type { ReconcileScheduler } from "../ports/journal-reconcile.ts";
@@ -86,7 +84,7 @@ export function buildStores(input: {
    * composition root and shared by every store it builds. Absent: the stores announce nothing.
    */
   notices?: MailboxChangeSink;
-  /** The process's journal: its notifier is the stores' sink, its follower feeds the owner's shadow, and its host id names the shadow's stats. */
+  /** The process's journal: its notifier is the stores' sink, and its follower feeds the owner's journal path. */
   journal?: ProcessJournal;
 }): Stores {
   const { dataRoot } = input;
@@ -219,7 +217,6 @@ export class OwnerSide {
   readonly services: OwnerServices;
   readonly #notifier: Notifier;
   readonly #logger: Logger;
-  readonly #shadow: JournalShadow | undefined;
   /** `journal` mode: the session's reconcile scheduler and its journal alerts (#281). */
   readonly #reconcile: ReconcileScheduler | undefined;
   readonly #alerts: JournalAlerts | undefined;
@@ -263,8 +260,7 @@ export class OwnerSide {
     const delegation = this.delegation;
     // Journal mode (#281, docs/design-mailbox-journal.md sections 5.6 and 7.2): both consumers
     // read the process's follower and share one reconcile scheduler; the journal alerts tell the
-    // user when that scan finds changes nothing announced. No shadow then: the journal path makes no
-    // walk changes to compare (#312).
+    // user when that scan finds changes nothing announced.
     const journal = stores.journal;
     const mode = common.settings.journal.mode;
     let reading: { follower: JournalFollower; reconcile: ReconcileScheduler } | undefined;
@@ -317,28 +313,11 @@ export class OwnerSide {
       // The tracker never polls the follower; the owner watcher's journal path does.
       ...(reading ? { journal: reading } : {}),
     });
-    // Shadow mode: the owner's watcher compares its walk with the journal's notices; nothing acts on
-    // one. The shadow subscribes to the process's one journal follower rather than reading itself.
-    // TODO(#320): the shadow, and the scan path the watcher and the tracker take without `journal`
-    // (scan and shadow mode), are transition escape hatches; remove them with those modes.
-    const hostId = mode === "shadow" ? journal?.hostId() : undefined;
-    const shadow =
-      hostId === undefined || journal === undefined
-        ? undefined
-        : createJournalShadow({
-            journalDir: join(stores.dataRoot, "journal"),
-            locksDir: journal.locksDir,
-            hostId,
-            settings: () => common.settings,
-            clock: common.clock,
-            logger: common.logger,
-            follower: journal.follower,
-          });
-    // The watcher closes it when it ran; stopServices closes it when the watcher never started.
-    this.#shadow = shadow;
+    // TODO(#320): the scan path the watcher and the tracker take without `journal` (scan mode) is a
+    // transition escape hatch; remove it with that mode.
     this.messaging = new MessagingServiceImpl({
       ...common,
-      ...(shadow ? { shadow } : reading ? { journal: reading } : {}),
+      ...(reading ? { journal: reading } : {}),
       store,
       evidence,
       hc,
@@ -432,7 +411,6 @@ export class OwnerSide {
       ["stop messaging", () => this.messaging.stop()],
       ["stop the reconcile scan", () => this.#reconcile?.stop()],
       ["stop the journal alerts", () => this.#alerts?.stop()],
-      ["close the journal shadow", () => this.#shadow?.close()],
       ["stop the status tracker", () => this.status.stop()],
     ]);
   }

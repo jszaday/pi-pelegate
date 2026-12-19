@@ -3,7 +3,6 @@ import { test } from "node:test";
 import { FRAME_PREFIX_BYTES } from "../journal/format.ts";
 import { resolveSettings, serializeSettings, settingsFromSnapshot } from "./resolve.ts";
 import {
-  type Constraint,
   CONSTRAINTS,
   DEFAULTS,
   FIELDS,
@@ -25,7 +24,6 @@ test("journal defaults and bounds are those of design section 12.8", () => {
     quietWindowMs: [7200000, 60000, 172800000],
     registryRefreshMs: [30000, 1000, 600000],
     registryStaleMs: [90000, 2000, 1800000],
-    statsRetentionMs: [604800000, 3600000, 2592000000],
     foreignSeriesRetentionMs: [86400000, 3600000, 7776000000],
     retryMs: [60000, 1000, 3600000],
     appendAttempts: [2, 1, 5],
@@ -41,21 +39,15 @@ test("journal defaults and bounds are those of design section 12.8", () => {
   }
 });
 
-test("a live owner's stats file can never reach journal.statsRetentionMs: its minimum is at least twice the largest rewrite interval, journal.registryRefreshMs (#270)", () => {
-  const stats = FIELD_BY_KEY.get("journal.statsRetentionMs")!.schema;
-  const refresh = FIELD_BY_KEY.get("journal.registryRefreshMs")!.schema;
-  assert.ok(stats.minimum! >= 2 * refresh.maximum!);
-});
-
-test("journal.mode is scan, shadow or journal, defaults to journal (#281: the hard cut of design section 12.6) and rejects every other value", () => {
+test("journal.mode is scan or journal, defaults to journal (#281: the hard cut of design section 12.6) and rejects every other value", () => {
   assert.equal(DEFAULTS.journal.mode, "journal");
-  for (const mode of ["scan", "shadow", "journal"])
+  for (const mode of ["scan", "journal"])
     assert.equal(
       resolveSettings({ journal: { mode } }, undefined, false).settings.journal.mode,
       mode,
     );
   assert.equal(FIELD_BY_KEY.get("journal.mode")!.projectOverridable, false);
-  for (const bad of ["auto", "mixed", "Journal", "", 1]) {
+  for (const bad of ["auto", "shadow", "mixed", "Journal", "", 1]) {
     const r = resolveSettings({ journal: { mode: bad } }, undefined, false);
     assert.equal(r.settings.journal.mode, DEFAULTS.journal.mode, String(bad));
     assert.match(msgs(r), /journal\.mode/, String(bad));
@@ -130,55 +122,23 @@ const BREAKS: [string, Record<string, unknown>, string, number, Record<string, u
     { journal: { registryRefreshMs: 45000 } }, // 90000 default stale = 2 x 45000
   ],
   [
-    "registry stale at least twice grace plus a walk poll (stale raised)",
-    { journal: { registryRefreshMs: 1000, registryStaleMs: 19999 } },
+    "registry stale at least twice the journal poll (stale raised)",
+    { mailbox: { watchFallbackPollMs: 60000 } },
     "journal.registryStaleMs",
-    20000, // 2 x 5000 + 10000
-    { journal: { registryRefreshMs: 1000, registryStaleMs: 20000 } },
+    120000,
+    { mailbox: { watchFallbackPollMs: 45000 } }, // 90000 default stale = 2 x 45000
   ],
   [
-    "stale follows a longer grace",
+    "stale below twice a custom poll",
     {
-      journal: {
-        reconcileMs: 600000,
-        segmentRetentionMs: 1200000,
-        noticeGraceMs: 300000,
-      },
-    },
-    "journal.registryStaleMs",
-    610000,
-    {
-      journal: {
-        reconcileMs: 600000,
-        segmentRetentionMs: 1200000,
-        noticeGraceMs: 40000,
-      },
-    },
-  ],
-  [
-    "stale follows a longer walk poll maximum",
-    {
-      mailbox: { watchFallbackPollMaxMs: 60000 },
-      journal: { registryRefreshMs: 1000, registryStaleMs: 60000 },
-    },
-    "journal.registryStaleMs",
-    70000,
-    {
-      mailbox: { watchFallbackPollMaxMs: 60000 },
-      journal: { registryRefreshMs: 1000, registryStaleMs: 70000 },
-    },
-  ],
-  [
-    "stale follows a base walk poll above its maximum, the interval the poll runs at",
-    {
-      mailbox: { watchFallbackPollMs: 60000, watchFallbackPollMaxMs: 50 },
       journal: { registryRefreshMs: 1000, registryStaleMs: 2000 },
+      mailbox: { watchFallbackPollMs: 1001 },
     },
     "journal.registryStaleMs",
-    70000,
+    2002,
     {
-      mailbox: { watchFallbackPollMs: 60000, watchFallbackPollMaxMs: 50 },
-      journal: { registryRefreshMs: 1000, registryStaleMs: 70000 },
+      journal: { registryRefreshMs: 1000, registryStaleMs: 2002 },
+      mailbox: { watchFallbackPollMs: 1001 },
     },
   ],
   [
@@ -209,103 +169,22 @@ test("each cross-field rule fails on a value that breaks it and holds on the bou
   }
 });
 
-test("the stale rule names the walk poll it added and applies to the grace after the grace rule lowered it", () => {
-  const r = resolveSettings(
-    {
-      mailbox: { watchFallbackPollMaxMs: 60000 },
-      journal: { registryStaleMs: 60000 },
-    },
-    undefined,
-    false,
-  );
-  assert.match(
-    msgs(r),
-    /at least 2 x "journal\.noticeGraceMs" \+ the larger of "mailbox\.watchFallbackPollMs" = 1000 and "mailbox\.watchFallbackPollMaxMs" = 60000: "journal\.registryStaleMs" was raised to 70000/,
-  );
-  // A 300000 grace is lowered to half the 60000 reconcile first, so the stale age needs only
-  // 2 x 30000 + 10000: had the rule run on the configured grace it would have raised it to 610000.
-  const lowered = resolveSettings(
-    { journal: { noticeGraceMs: 300000, registryStaleMs: 70000 } },
-    undefined,
-    false,
-  );
-  assert.equal(lowered.settings.journal.noticeGraceMs, 30000);
-  assert.equal(lowered.settings.journal.registryStaleMs, 70000);
-  assert.deepEqual(
-    lowered.issues.map((i) => i.key),
-    ["journal.noticeGraceMs"],
-  );
-});
-
 test("every rule is a registered constraint with the factor and reserve the design gives", () => {
   const rules = CONSTRAINTS.filter(
     (c) => c.greater.startsWith("journal.") || c.lesser.startsWith("journal."),
   );
   assert.deepEqual(
-    rules.map((c) => [c.lesser, c.greater, c.factor, c.reserve ?? 0, c.plusLargestOf, c.adjust]),
+    rules.map((c) => [c.lesser, c.greater, c.factor, c.reserve ?? 0, c.adjust]),
     [
-      ["journal.reconcileMs", "journal.segmentRetentionMs", 2, 0, undefined, "greater"],
-      ["journal.frameMaxBytes", "journal.segmentMaxBytes", 2, 20, undefined, "lesser"],
-      ["journal.noticeGraceMs", "journal.reconcileMs", 2, 0, undefined, "lesser"],
-      [
-        "journal.noticeGraceMs",
-        "journal.registryStaleMs",
-        2,
-        0,
-        ["mailbox.watchFallbackPollMs", "mailbox.watchFallbackPollMaxMs"],
-        "greater",
-      ],
-      ["mailbox.gcIntervalMs", "journal.quietWindowMs", 2, 0, undefined, "greater"],
-      ["journal.registryRefreshMs", "journal.registryStaleMs", 2, 0, undefined, "greater"],
-      [
-        "journal.segmentRetentionMs",
-        "journal.foreignSeriesRetentionMs",
-        undefined,
-        0,
-        undefined,
-        "greater",
-      ],
+      ["journal.reconcileMs", "journal.segmentRetentionMs", 2, 0, "greater"],
+      ["journal.frameMaxBytes", "journal.segmentMaxBytes", 2, 20, "lesser"],
+      ["journal.noticeGraceMs", "journal.reconcileMs", 2, 0, "lesser"],
+      ["mailbox.gcIntervalMs", "journal.quietWindowMs", 2, 0, "greater"],
+      ["journal.registryRefreshMs", "journal.registryStaleMs", 2, 0, "greater"],
+      ["mailbox.watchFallbackPollMs", "journal.registryStaleMs", 2, 0, "greater"],
+      ["journal.segmentRetentionMs", "journal.foreignSeriesRetentionMs", undefined, 0, "greater"],
     ],
   );
-});
-
-test("only a rule that raises its greater side adds plusLargestOf, which the drop path and lowering ignore", () => {
-  for (const c of CONSTRAINTS)
-    if (c.plusLargestOf) assert.equal(c.adjust, "greater", `${c.lesser}/${c.greater}`);
-  // The Constraint type refuses it elsewhere; these lines fail typecheck if that ever loosens.
-  const refused: Constraint[] = [
-    // @ts-expect-error plusLargestOf with a lowered lesser side
-    { lesser: "a", greater: "b", adjust: "lesser", plusLargestOf: ["c"] },
-    // @ts-expect-error plusLargestOf on a rule that drops values
-    { lesser: "a", greater: "b", plusLargestOf: ["c"] },
-  ];
-  assert.equal(refused.length, 2);
-});
-
-test("a rule with plusLargestOf holds at both defaults with the added keys at their maximums", () => {
-  // adjustPair files a moved value under the layer that set either side, so a pair whose two sides
-  // are defaults must never break, whatever a user sets the added keys to.
-  const def = (k: string) => FIELD_BY_KEY.get(k)!.default as number;
-  const rules = CONSTRAINTS.filter((c) => c.plusLargestOf);
-  assert.ok(rules.length > 0);
-  for (const c of rules) {
-    const plus = c.plusLargestOf!;
-    const need =
-      def(c.lesser) * (c.factor ?? 1) +
-      (c.reserve ?? 0) +
-      Math.max(...plus.map((k) => FIELD_BY_KEY.get(k)!.schema.maximum!));
-    assert.ok(
-      need <= def(c.greater),
-      `${c.greater} default fits ${c.lesser} default + ${plus.join("/")} maximums`,
-    );
-  }
-  const atMax = resolveSettings(
-    { mailbox: { watchFallbackPollMs: 60000, watchFallbackPollMaxMs: 60000 } },
-    undefined,
-    false,
-  );
-  assert.deepEqual(atMax.issues, []);
-  assert.equal(atMax.settings.journal.registryStaleMs, DEFAULTS.journal.registryStaleMs);
 });
 
 test("every rule can be met inside the moved key's own bounds, at the other key's extremes", () => {
@@ -313,12 +192,7 @@ test("every rule can be met inside the moved key's own bounds, at the other key'
     const lesser = FIELD_BY_KEY.get(c.lesser)!.schema;
     const greater = FIELD_BY_KEY.get(c.greater)!.schema;
     const factor = c.factor ?? 1;
-    // A key the rule adds never moves, so the moved key must fit it at its own extreme too.
-    const plusMax = Math.max(
-      0,
-      ...(c.plusLargestOf ?? []).map((k) => FIELD_BY_KEY.get(k)!.schema.maximum!),
-    );
-    const reserve = (c.reserve ?? 0) + plusMax;
+    const reserve = c.reserve ?? 0;
     if (c.adjust === "greater") {
       assert.ok(
         lesser.maximum! * factor + reserve <= greater.maximum!,
@@ -330,6 +204,27 @@ test("every rule can be met inside the moved key's own bounds, at the other key'
         `${c.lesser} can be lowered to fit ${c.greater} at its minimum`,
       );
     }
+  }
+});
+
+test("a closed writer's last record stays fresh for a registry read and a journal poll after it", () => {
+  // A writer that drops notices or fails and then closes leaves one record that is never refreshed.
+  // The follower reads the registry at most once per registryRefreshMs, on polls every
+  // watchFallbackPollMs, and reads a record's drops or failure only while it is younger than
+  // registryStaleMs; so stale must cover refresh + poll, or those changes raise the update alert.
+  for (const raw of [
+    {
+      journal: { registryRefreshMs: 1000, registryStaleMs: 2000 },
+      mailbox: { watchFallbackPollMs: 60000 },
+    },
+    { journal: { registryRefreshMs: 600000 }, mailbox: { watchFallbackPollMs: 60000 } },
+    { journal: { registryStaleMs: 2000 }, mailbox: { watchFallbackPollMs: 50 } },
+  ]) {
+    const { journal, mailbox } = resolveSettings(raw, undefined, false).settings;
+    assert.ok(
+      journal.registryStaleMs >= journal.registryRefreshMs + mailbox.watchFallbackPollMs,
+      `${JSON.stringify(raw)}: stale ${journal.registryStaleMs} covers refresh ${journal.registryRefreshMs} + poll ${mailbox.watchFallbackPollMs}`,
+    );
   }
 });
 

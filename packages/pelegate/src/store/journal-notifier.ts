@@ -15,7 +15,7 @@
 // leaves an open series open and does not stop either refresh (the open series' and a failed one's):
 // both continue until close, with state `off` on the record, so a switch back resumes the series.
 //
-// Dropped notices are evidence for the owner's shadow (#271): a miss a drop explains must not be
+// Dropped notices are evidence for the owner's alerts (#271): a miss a drop explains must not be
 // blamed on an older build. The registry record carries the drop count; the first drop of a healthy
 // series is published at the drain that follows it, not at the next refresh, and a process that
 // closes within journal.registryStaleMs of its last drop keeps its record, marked `closedAt`, so the
@@ -112,7 +112,7 @@ export interface JournalNotifierOptions {
 
 /**
  * The data root's locks directory, where each writer holds its series lock: the one place the
- * notifier and the owner's shadow (which proves a writer dead by that lock, #291) both take it from.
+ * notifier and the owner's alerts (which prove a writer dead by that lock, #291) both take it from.
  */
 export function journalLocksDir(dataRoot: string): string {
   return join(dataRoot, LOCKS_DIR);
@@ -154,7 +154,7 @@ export function createJournalNotifier(options: JournalNotifierOptions): JournalN
 /**
  * What a composition root builds once per process: the notifier every store it builds shares, the
  * one follower that reads the journal for every consumer in the process, and this host's identifier
- * for the owner's shadow reader, resolved once through the same injected resolver (`store/` cannot
+ * for the owner's journal alerts, resolved once through the same injected resolver (`store/` cannot
  * import the host-identity adapter).
  */
 export interface ProcessJournal {
@@ -163,7 +163,7 @@ export interface ProcessJournal {
   follower: JournalFollower;
   /** The host identifier, or undefined when it cannot be resolved (the notifier then reports it). */
   hostId(): string | undefined;
-  /** Where the notifier holds its series locks (journalLocksDir), for the owner's shadow. */
+  /** Where the notifier holds its series locks (journalLocksDir), for the owner's alerts. */
   locksDir: string;
   /**
    * One pass of dead-series removal (store/journal-sweep.ts, #256), run by the retention lifecycle.
@@ -685,8 +685,8 @@ class Notifier implements JournalNotifier {
 
   /**
    * Ends a series. A failed one keeps its presence record, written once more with state `failing`
-   * and its drops and then refreshed every journal.registryRefreshMs (#303), so the owner's shadow
-   * does not blame the miss on an older build; it is removed when a new series opens or the notifier
+   * and its drops and then refreshed every journal.registryRefreshMs (#303), so the owner's alerts
+   * do not blame the miss on an older build; it is removed when a new series opens or the notifier
    * closes. A clean close removes it at once; a close with recent drops (`evidence`) rewrites it
    * with `closedAt` and keeps it (#271), and removes it only when that write fails, so no record of
    * a closed process is left looking like a live writer.
@@ -718,7 +718,7 @@ class Notifier implements JournalNotifier {
       this.#writeRegistry(open, true);
     } catch {}
     // Then one write per refresh until recovery or close, so the record stays fresh for the owner's
-    // shadow however long the failure lasts (#303). The timer survives failed retries: it is the
+    // alerts however long the failure lasts (#303). The timer survives failed retries: it is the
     // notifier's, not the series'. A refresh that fails is counted and waits for the next tick.
     try {
       this.#failedTimer ??= this.#o.clock.setInterval(
