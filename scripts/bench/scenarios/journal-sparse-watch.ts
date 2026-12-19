@@ -8,8 +8,8 @@
 // discovered it, or for `timeoutMs`: a write not discovered within `timeoutMs` of its return
 // counts in `info.missed` (not discovered in time, not "never discovered") and is no longer waited
 // for. Then it waits for the owner's own follow-up to finish: the notice coalescing window
-// (mailbox.noticeCoalesceMs, after which the owner marks the message processed) and the status
-// reload (ui.statusReloadCoalesceMs), plus a margin (`followUpMs`).
+// (mailbox.noticeCoalesceMs, after which the owner marks the message processed) and then the status
+// reload that mark arms (ui.statusReloadCoalesceMs), in sequence, plus a margin (`followUpMs`).
 //
 // The counters cover one contiguous span, from the first write to the end of the last follow-up
 // (about `samples` x (discovery + `followUpMs`), plus any timeouts), divided by the writes. In scan
@@ -36,7 +36,13 @@
 // real time here, so the shadow's agreement counters are journal-sparse-poll's to report.
 // Parameters: PELEGATE_BENCH_SPARSE.
 import type { Counters } from "../counters.ts";
-import { instrument, openSparseWorld, sparseParams, summarize } from "../sparse-history-world.ts";
+import {
+  instrument,
+  openSparseWorld,
+  sparseParams,
+  summarize,
+  watchFollowUpMs,
+} from "../sparse-history-world.ts";
 
 /** Out of the window: the fallback poll must not fire while writes are measured. */
 const POLL_OUT_OF_WINDOW_MS = 3_600_000;
@@ -64,8 +70,7 @@ export default {
     // coalescing and status reload windows). Before journal mode is compared here, it must cover
     // that mode's own follow-up (its notice grace and reconcile reads), or journal mode reads
     // cheaper per write only because its work lands after the measured windows.
-    const followUpMs =
-      Math.max(settings.mailbox.noticeCoalesceMs, settings.ui.statusReloadCoalesceMs) + MARGIN_MS;
+    const followUpMs = watchFollowUpMs(settings, MARGIN_MS);
 
     const startMark = meter.mark();
     const startedAt = performance.now();

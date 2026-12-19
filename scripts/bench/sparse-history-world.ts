@@ -350,6 +350,20 @@ export function takeShown<T extends { usage: number }>(shown: number, waits: T[]
   return taken;
 }
 
+/**
+ * How long the owner's own follow-up to one write takes in scan and shadow mode, plus `marginMs`.
+ * The windows run in sequence, not side by side: the notice coalescing window ends with the owner
+ * marking the message processed, and that mark arms the status reload's window (#141), so a state
+ * write made while the follow-up of the previous record is still running finds a reload timer
+ * already armed and is shown early, whatever its timeout (#326).
+ */
+export function watchFollowUpMs(
+  settings: { mailbox: { noticeCoalesceMs: number }; ui: { statusReloadCoalesceMs: number } },
+  marginMs: number,
+): number {
+  return settings.mailbox.noticeCoalesceMs + settings.ui.statusReloadCoalesceMs + marginMs;
+}
+
 export interface ActiveAgent {
   label: string;
   runId: string;

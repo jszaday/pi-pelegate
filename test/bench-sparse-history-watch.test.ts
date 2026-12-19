@@ -10,7 +10,9 @@ test("journal-sparse-watch: one discovery per write, and a write not found in ti
   const [watch, hurried] = await Promise.all([
     runSparse("journal-sparse-watch", { mode: "shadow" }),
     // A state write is shown only after the status reload's coalescing window (50 ms), whose
-    // timer starts after this 1 ms timeout's, so every state write is missed, whatever the load.
+    // timer starts after this 1 ms timeout's, so every state write is missed, whatever the load,
+    // provided no reload timer is already armed when it is written: the previous record's
+    // follow-up must be over (watchFollowUpMs, #326).
     // Three writes: state, record, state, so the second state write's display would also find the
     // first if a missed write were still waited for.
     runSparse("journal-sparse-watch", { mode: "scan", timeoutMs: 1, samples: 3 }),
