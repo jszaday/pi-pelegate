@@ -1,5 +1,5 @@
 // Endpoint resolution (design section 4.1, amendments F8, C1, S5). A pure function of the injected
-// env record, the `hc.socketPath` setting, the uid and a small file-system reader: it reads no
+// env record, the `hc.socketPath` setting, the uid, the platform and a small file-system reader: it reads no
 // process.env and touches no disk by itself. It mirrors hc's own `Paths::from_env`, with the
 // setting and HC_TERMINAL_SOCKET placed first.
 
@@ -16,7 +16,15 @@ export interface HcEndpointFs {
   realpath(path: string): string | undefined;
 }
 
-const SUN_PATH_BYTES = 108; // pelegate-protocol: sockaddr_un.sun_path on Linux; hc allows one less (NUL)
+const SUN_PATH_BYTES = 108; // pelegate-protocol: sockaddr_un.sun_path on Linux (and the default); hc allows one less (NUL)
+const SUN_PATH_BYTES_BSD = 104; // pelegate-protocol: sockaddr_un.sun_path on macOS and the BSDs, NUL included
+/** Platforms whose `sun_path` is 104 bytes; every other platform keeps the 108-byte limit. */
+const BSD_SUN_PATH_PLATFORMS: ReadonlySet<NodeJS.Platform> = new Set([
+  "darwin",
+  "freebsd",
+  "netbsd",
+  "openbsd",
+]);
 const HOLDER_ID_CHARS = 8; // pelegate-protocol: hex digits in a holder socket name (hc paths.rs HOLDER_ID)
 const FORBIDDEN_SESSION_CHARS = '/\\:*?"<>|'; // pelegate-protocol: characters hc refuses in HC_SESSION
 
@@ -67,15 +75,20 @@ function holderSocket(socketPath: string): string {
   return join(posix.dirname(socketPath), `${stem}.holder.sock`);
 }
 
-function checkLength(socketPath: string): void {
-  const max = SUN_PATH_BYTES - 1;
+/** The `sockaddr_un.sun_path` size on `platform`, its terminating NUL included. */
+function sunPathBytes(platform: NodeJS.Platform): number {
+  return BSD_SUN_PATH_PLATFORMS.has(platform) ? SUN_PATH_BYTES_BSD : SUN_PATH_BYTES;
+}
+
+function checkLength(socketPath: string, platform: NodeJS.Platform): void {
+  const max = sunPathBytes(platform) - 1;
   const socketBytes = Buffer.byteLength(socketPath);
   const holderBytes = Buffer.byteLength(holderSocket(socketPath)) + 1 + HOLDER_ID_CHARS;
   const longest = Math.max(socketBytes, holderBytes);
   if (longest > max) {
     throw hcError(
       "path_too_long",
-      `the hc socket path ${socketPath} needs ${longest} bytes (its .holder.<8hex>.sock sibling included) but a Unix socket path holds at most ${max}; use a shorter HC_SESSION or XDG_RUNTIME_DIR, or set hc.socketPath to a shorter path`,
+      `the hc socket path ${socketPath} needs ${longest} bytes (its .holder.<8hex>.sock sibling included) but a Unix socket path on ${platform} holds at most ${max}; use a shorter HC_SESSION or XDG_RUNTIME_DIR, or set hc.socketPath to a shorter path`,
     );
   }
 }
@@ -109,7 +122,7 @@ export function resolveHcEndpoint(input: HcEndpointInput, fs: HcEndpointFs): HcE
       socketPath = defaultSocket(env, input.uid, fs);
     }
   }
-  checkLength(socketPath);
+  checkLength(socketPath, input.platform);
 
   const endpoint: HcEndpoint = { socketPath, source };
   const terminalId = nonEmpty(env.HC_TERMINAL_ID);

@@ -18,7 +18,8 @@ export type JournalMode = (typeof JOURNAL_MODES)[number];
 // Defaults, bounds and the cross-field rules are decided in docs/design-mailbox-journal.md
 // sections 10 and 12.8; the rules are CONSTRAINTS in ../schema.ts. `retryMs` and
 // `appendAttempts` are the additions of slice 6 (#254), recorded in docs/design.md;
-// `statsRetentionMs` is the addition of #270.
+// `statsRetentionMs` is the addition of #270, `wakeMinIntervalMs` that of #310 and
+// `foreignSeriesRetentionMs` that of #256.
 export const journalSection = section({
   mode: Type.Unsafe<JournalMode>({
     type: "string",
@@ -76,6 +77,13 @@ export const journalSection = section({
     description:
       "How long a dead series' newest segment is kept before the retention sweep removes the series. Raised to twice journal.reconcileMs if lower, so a reader that lagged by a whole reconcile interval still finds its segment.",
   }),
+  foreignSeriesRetentionMs: ms({
+    default: 86400000,
+    minimum: 3600000,
+    maximum: 7776000000,
+    description:
+      "How long a series of another host identifier is kept, after its presence record was last refreshed and its newest segment last written, before the retention sweep removes it. A writer on another host cannot be proven dead from here, so its series only ages out: a live writer refreshes its record every journal.registryRefreshMs, and one that comes back after this long opens a new series at its next refresh or rotation; the notices it wrote meanwhile reach no reader, and the periodic reconcile scan (journal.reconcileMs) finds their changes. Until then every reader lists each dead host's directory on every poll. Raised to journal.segmentRetentionMs if lower.",
+  }),
   frameMaxBytes: bytes({
     default: 4096,
     minimum: 1024,
@@ -117,6 +125,13 @@ export const journalSection = section({
     maximum: 1800000,
     description:
       "Age at which a presence record counts as absent: a writer that missed this long is treated as gone, and a series with such a record may be removed. Raised to twice journal.registryRefreshMs if lower, so one missed refresh never looks like absence. Also raised to twice journal.noticeGraceMs plus the backstop poll's interval (the larger of mailbox.watchFallbackPollMs and mailbox.watchFallbackPollMaxMs) if lower, so a writer's report of dropped notices is still fresh when shadow mode settles the miss it explains. In journal mode a failing writer, or one of this host proven dead by its series lock, excuses a change the reconcile scan found when its record was fresh by this age at the start of the interval the change was made in.",
+  }),
+  wakeMinIntervalMs: ms({
+    default: 100,
+    minimum: 0,
+    maximum: 1000,
+    description:
+      "Least time from one journal follower poll to the next that a file-system watch event starts early. An owner reading the journal watches its directories on this host and polls as soon as one changes, rather than at its next mailbox.watchFallbackPollMs poll, which stays the only detector for writes from another host of a network mount; a burst of changes within this window costs one poll. 0 polls on every burst at once.",
   }),
   statsRetentionMs: ms({
     default: 604800000,

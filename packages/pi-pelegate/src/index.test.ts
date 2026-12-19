@@ -77,7 +77,7 @@ test("problems found while the session starts reach the user as alerts", async (
     texts.join("\n"),
   );
   assert.ok(
-    texts.some((x) => /cannot reach herdr-core: .*Unix socket path holds at most/.test(x)),
+    texts.some((x) => /cannot reach herdr-core: .*Unix socket path on \w+ holds at most/.test(x)),
     texts.join("\n"),
   );
   const out = await pi.callTool("list_agents", {});

@@ -11,6 +11,16 @@ import { LIMITS } from "./journal-fixtures.ts";
 export const EPOCH = "0123456789abcdef0123456789abcdef";
 export const HOST = "host-a";
 
+/**
+ * Platforms where an append to a series wakes a same-host follower before its poll, which the tests
+ * assert only there (docs/design-mailbox-journal.md section 5.4). FSEvents on macOS reports changes
+ * to a directory's entries but not appends to a file held open, so there an append is read at the
+ * caller's poll; a new series and a rotation wake early on both. Linux only by choice: #329 tracks
+ * an early wake for appends on macOS.
+ */
+export const APPEND_WAKES_EARLY: readonly NodeJS.Platform[] = ["linux"];
+export const appendWakesEarly = APPEND_WAKES_EARLY.includes(process.platform);
+
 /** A fresh journal directory under the test temp root, removed after the test. */
 export function journalDir(t: TestContext): string {
   const root = mkdtempSync(join(tmpdir(), "pelegate-shadow-"));

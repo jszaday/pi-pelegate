@@ -29,6 +29,9 @@ class StubFollower implements JournalFollower {
     };
   }
   poll(): void {}
+  wakeOnChange(): () => void {
+    return () => undefined;
+  }
   close(): void {}
   emit(batch: Partial<JournalBatch>): void {
     const full: JournalBatch = {

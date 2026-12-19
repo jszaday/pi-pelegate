@@ -25,6 +25,13 @@ import { serviceWorld, type ServiceWorld } from "./support/service-harness.ts";
 import { FakeSessions, launchAgent, settle } from "./support/status-world.ts";
 import { settingsWith } from "./support/store-fixtures.ts";
 
+/**
+ * Owner time until a change a reconcile scan found is judged: the alerts' wait, then the follower
+ * batch that runs the judgement, up to one poll later (#310's early polls move the poll's phase).
+ */
+const judged = (settings: Settings): number =>
+  unannouncedWaitMs(settings) + settings.mailbox.watchFallbackPollMs;
+
 type Hooks = { after(fn: () => unknown): void; mock: test.TestContext["mock"] };
 
 function processJournal(
@@ -104,6 +111,7 @@ async function ownerSide(
         };
       },
       poll: () => follower.poll(),
+      wakeOnChange: () => follower.wakeOnChange(),
       close: () => follower.close(),
     },
   };
@@ -251,7 +259,7 @@ test("owner side: an older-build writer is found by the reconcile scan and alert
       });
       await s.tick(reconcileMs);
     }
-    await s.tick(unannouncedWaitMs(s.settings));
+    await s.tick(judged(s.settings));
     assert.equal(s.row()?.contextPercent, 12, "every write found");
     const alerts = s.w.notifier.alerts.filter((a) => /does not announce/.test(a.text));
     assert.equal(alerts.length, older ? 1 : 0, `older: ${older}`);
@@ -368,7 +376,7 @@ test("owner side: a same-host writer proven dead by its series lock excuses an u
       updatedAt: s.w.clock.now(),
     });
     await s.tick(s.settings.journal.reconcileMs);
-    await s.tick(unannouncedWaitMs(s.settings));
+    await s.tick(judged(s.settings));
     assert.equal(s.row()?.contextPercent, 40, "found by the reconcile scan either way");
     const stats = s.side.journalAlerts?.stats();
     assert.deepEqual(
@@ -398,7 +406,7 @@ test("owner side: on a data root with no journal at start, a child's result is d
     true,
     "delivered well before journal.reconcileMs",
   );
-  await s.tick(s.settings.journal.reconcileMs * 3 + unannouncedWaitMs(s.settings));
+  await s.tick(s.settings.journal.reconcileMs * 3 + judged(s.settings));
   assert.deepEqual(s.w.notifier.alerts, []);
 });
 
@@ -434,7 +442,7 @@ test("owner side: announced traffic of every kind alerts nothing", async (t) => 
   restarted.reset(s.agent.mailbox);
   await s.tick(reconcileMs);
   restarted.writeState(s.agent.mailbox, state(11));
-  await s.tick(reconcileMs + unannouncedWaitMs(s.settings));
+  await s.tick(reconcileMs + judged(s.settings));
   await s.tick(reconcileMs);
   assert.equal(s.side.journalAlerts?.stats().unannounced, 0);
   assert.deepEqual(s.w.notifier.alerts, []);

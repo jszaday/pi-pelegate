@@ -375,6 +375,16 @@ test("journal alerts (#281): a scan after a reason, a failed or inactive poll, o
           reconcile: [{ kind: "gap", series: "h/s", reason: "crc", segment: 0, offset: 0 }],
         },
       },
+      // A series the retention sweep removed (#256) with notices not yet read: lost, so not counted.
+      { name: "a vanished series", between: { reconcile: [{ kind: "vanished", series: "h/s" }] } },
+      {
+        name: "a missing segment",
+        between: {
+          reconcile: [
+            { kind: "gap", series: "h/s", reason: "missing-segment", segment: 1, offset: 0 },
+          ],
+        },
+      },
       { name: "a poll that failed part-way", between: { complete: false } },
       { name: "an inactive poll", between: { active: false } },
       { name: "a recovery scan (own drops)", triggers: ["recovery"] },

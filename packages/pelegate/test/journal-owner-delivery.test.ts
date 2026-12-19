@@ -12,6 +12,7 @@ import { createReconcileScheduler } from "../src/services/journal-reconcile.ts";
 import { OwnerWatcher } from "../src/services/owner-watcher.ts";
 import { createProcessJournal } from "../src/store/journal-notifier.ts";
 import { FileMailboxStore } from "../src/store/mailbox.ts";
+import { appendWakesEarly } from "./support/journal-shadow-fixtures.ts";
 import { addAgent, writeResult } from "./support/messaging-world.ts";
 import { serviceWorld, type ServiceWorld } from "./support/service-harness.ts";
 import { settle } from "./support/status-world.ts";
@@ -97,6 +98,44 @@ test("an announced result is delivered at the next follower poll", async (t) => 
     s.w.notifier.delivered.map((n) => n.kind),
     ["result"],
   );
+});
+
+// #310: on one host the follower's watch on the journal reads the notice before the poll's timer,
+// where an append wakes it (Linux, `APPEND_WAKES_EARLY`; docs/design-mailbox-journal.md section 5.4).
+// FSEvents on macOS does not report an append to the open segment, so there the notice is read at
+// the watcher's timer poll, and this checks only that it is delivered once by then. In a session a
+// write made just before the hold set up the watches is read by the early poll the new watches ask
+// for; here the fake clock runs that early poll before the write, so only a watch event remains.
+// Mutations tried: the watcher takes no `wakeOnChange` hold; `nodeWatchDir` returns a watch that
+// never fires. Both fail on Linux: nothing is delivered before the watcher's timer poll.
+test("an announced result is delivered before the poll interval, through the same-host watch", async (t) => {
+  const s = await session(t);
+  const step = s.w.settings.journal.wakeMinIntervalMs;
+  // The early poll that setting up the watches asks for runs first, so it cannot be what reads the
+  // notice; the watcher's timer then polls next at `start - step + poll`.
+  s.w.clock.advance(step);
+  await settle();
+  const start = s.w.clock.now();
+  const bound = s.poll - 2 * step;
+  await writeResult(s.w, s.agent, { text: "announced" });
+  if (appendWakesEarly) {
+    // Real time for the watch event to arrive; owner time moves one early-poll spacing at a time.
+    for (let i = 0; i < 100 && s.w.notifier.delivered.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+      if (s.w.clock.now() - start + step > bound) break;
+      s.w.clock.advance(i % 5 === 4 ? step : 0);
+      await settle();
+    }
+  } else {
+    await s.tick();
+  }
+  assert.deepEqual(
+    s.w.notifier.delivered.map((n) => n.kind),
+    ["result"],
+  );
+  if (appendWakesEarly)
+    assert.ok(s.w.clock.now() - start <= bound, "before the watcher's timer poll");
+  else assert.ok(s.w.clock.now() - start <= s.poll, "by the watcher's timer poll");
 });
 
 // The fault test of the done check. Mutation tried: the watcher ignores reconcile scans (#reconciled
