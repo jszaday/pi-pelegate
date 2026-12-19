@@ -15,6 +15,7 @@ import {
   createProcessJournal,
   type ProcessJournal,
 } from "@jszaday/pelegate/store/journal-notifier";
+import type { Clock, TimerHandle } from "@jszaday/pelegate/ports/runtime";
 import type { UiTheme } from "../src/ui/herdsman-presentation.ts";
 import { createOwnerStatusWidget, type WidgetHost } from "../src/ui/status-widget.ts";
 import { serviceWorld, type ServiceWorld } from "@jszaday/pelegate/testing/service-harness";
@@ -55,6 +56,38 @@ const GIVE_UP_MS = 40_000;
 
 const realPause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+/**
+ * `clock`, counting the timers its user holds: scheduled, not yet fired, not cancelled. The
+ * journal's real-time watch events can schedule a wake timer at any point (#348), so the idle
+ * count leaves the journal's timers out.
+ */
+function countingTimers(clock: Clock): { clock: Clock; held: () => number } {
+  const held = new Set<TimerHandle>();
+  const track = (schedule: (fn: () => void) => TimerHandle, fn: () => void, once: boolean) => {
+    const handle: TimerHandle = {
+      cancel: () => {
+        held.delete(handle);
+        inner.cancel();
+      },
+    };
+    const inner = schedule(() => {
+      if (once) held.delete(handle);
+      fn();
+    });
+    held.add(handle);
+    return handle;
+  };
+  return {
+    clock: {
+      now: () => clock.now(),
+      setTimeout: (fn, ms) => track((f) => clock.setTimeout(f, ms), fn, true),
+      setInterval: (fn, ms) => track((f) => clock.setInterval(f, ms), fn, false),
+      sleep: (ms, signal) => clock.sleep(ms, signal),
+    },
+    held: () => held.size,
+  };
+}
+
 async function world(t: test.TestContext, patch: Parameters<typeof settingsWith>[0] = {}) {
   let journal: ProcessJournal | undefined;
   const w = serviceWorld({
@@ -62,10 +95,11 @@ async function world(t: test.TestContext, patch: Parameters<typeof settingsWith>
     notices: { announce: (change) => journal?.notices.announce(change) },
   });
   t.after(w.cleanup);
+  const journalClock = countingTimers(w.clock);
   journal = createProcessJournal({
     dataRoot: w.dir,
     settings: () => w.settings,
-    clock: w.clock,
+    clock: journalClock.clock,
     host: () => ({ ok: true, hostId: "host-a", hostname: "alpha" }),
     runId: () => randomUUID(),
     pid: process.pid,
@@ -84,7 +118,8 @@ async function world(t: test.TestContext, patch: Parameters<typeof settingsWith>
   const poll = w.clock.setInterval(() => follower.poll(), w.settings.mailbox.watchFallbackPollMs);
   t.after(() => poll.cancel());
   t.after(follower.wakeOnChange());
-  // The primer's own early poll, if its watch event came late, runs before anything is measured.
+  // The primer's own early poll, if its watch event came late, runs before anything is measured
+  // (for the latencies; the idle timer count leaves the journal's timers out).
   await realPause(FS_GRACE_MS);
   await w.clock.advanceAsync(w.settings.journal.wakeMinIntervalMs);
   const tracker = new StatusTrackerService({
@@ -107,7 +142,7 @@ async function world(t: test.TestContext, patch: Parameters<typeof settingsWith>
   });
   t.after(() => widget.dispose());
   widget.start();
-  return { w, tracker, host, widget };
+  return { w, tracker, host, widget, journalTimers: journalClock.held };
 }
 
 /** Fake ms from now until the rendered lines satisfy `shown`. */
@@ -191,7 +226,7 @@ async function launchLikeDelegation(w: ServiceWorld): Promise<Launched> {
 }
 
 test("latency: each event renders within its window, spinners animate, idle leaves no timer", async (t) => {
-  const { w, host } = await world(t);
+  const { w, host, journalTimers } = await world(t);
   const ui = w.settings.ui;
   // An hc event is applied at once. A mailbox change is read at the follower's next early poll, at
   // most journal.wakeMinIntervalMs after the last, where an append wakes the follower early; else
@@ -205,7 +240,9 @@ test("latency: each event renders within its window, spinners animate, idle leav
     ui.statusReloadCoalesceMs +
     ui.redrawCoalesceMs +
     STEP_MS;
-  const idleTimers = w.clock.pending;
+  /** Pending timers other than the journal's. */
+  const ownTimers = () => w.clock.pending - journalTimers();
+  const idleTimers = ownTimers();
   const took: Record<string, number> = {};
 
   const a = await launchLikeDelegation(w);
@@ -239,5 +276,5 @@ test("latency: each event renders within its window, spinners animate, idle leav
     frames >= Math.floor(SECOND_MS / ui.spinnerFrameMs) - 1,
     `${frames} spinner frames in a second at ${ui.spinnerFrameMs} ms per frame`,
   );
-  assert.equal(w.clock.pending, idleTimers, "no widget or watch timer left with no agent shown");
+  assert.equal(ownTimers(), idleTimers, "no widget or tracker timer left with no agent shown");
 });
