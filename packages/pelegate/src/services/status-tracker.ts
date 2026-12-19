@@ -31,12 +31,25 @@
 //   the last fallback. With no agent shown, neither timer exists. The owner watcher's processed
 //   marks do not wait for any of these: it calls `noteMailboxChange` after saving one (#141),
 //   through the same coalesced read, so a row settling on that mark is not left to its notice.
+// - The scope index (#211): the tracker keeps every mailbox of the scope (any owner) with the state
+//   its last read found (`#index`). Only a full read lists the scope (`store.scan`) and replaces
+//   the index: start, an anonymous change (a reconcile scan or reason, a terminal that may be a new
+//   launch), the periodic scan, an hc snapshot or relist, and a settle. A targeted reload lists
+//   nothing: it reads the state of each named mailbox from the state cache, and adds, updates or
+//   drops that entry (dropped when the state is gone, unreadable, or of another scope, as a full
+//   read leaves it out), plus the state of each agent whose view waits on a write that leaves its
+//   state alone (the rule of `#load`). Descendants, the `waiting` set and the usage index are
+//   rebuilt from the index on every read, targeted or full. So a state write is seen at once when
+//   its mailbox is named, and otherwise at the next full read: a write whose notice was lost waits
+//   for the reconcile scan or the periodic scan, which are the backstops either way. While the
+//   last scan failed, every reload is a full read, so the scan is retried on the next change.
 // - Mailbox changes come from the change journal (#280, docs/design-mailbox-journal.md section
 //   13, slice 7): the tracker hears the process's journal follower. Each mailbox a batch names goes
 //   to `noteMailboxChange` (through `MailboxStore.mailboxNamed`), unless its notices all carry
-//   another scope's digest (#343, `shared/journal-scope.ts`), so a reload reads only the own
-//   children the batch named (plus those #211's rule re-reads); descendants below them keep their
-//   own rule in `#loadDescendants`, which ignores names. A batch with reconcile reasons, and every
+//   another scope's digest (#343, `shared/journal-scope.ts`), so a reload reads only the states the
+//   batch named and the records of the own children among them (plus those #211's rule re-reads);
+//   descendants below them keep their own rule in `#loadDescendants`, which ignores names but sees
+//   a named descendant's new state through the index. A batch with reconcile reasons, and every
 //   reconcile scan (journal-reconcile.ts), read every mailbox: they mean the journal may have
 //   missed a change, and a missed record with no state write is found only by a full read. A batch
 //   of a journal not followed (`active` false) names nothing, so it reads nothing; the reconcile
@@ -162,7 +175,12 @@ export class StatusTrackerService implements StatusTracker {
   #descendants = new Map<string, Agent>();
   /** Terminals of this scope that this owner did not start. */
   #scopeTerms = new Map<TerminalId, HcTerminal>();
-  /** Tree usage of every mailbox of the scope, indexed once per scan. */
+  /**
+   * Every mailbox of the scope (any owner) with the state its last read found: replaced by each
+   * full read, and updated entry by entry by a targeted reload (see the header, #211).
+   */
+  #index = new Map<MailboxId, AgentState>();
+  /** Tree usage of every mailbox of the scope, indexed once per read. */
   #usage: UsageIndex = indexUsage([]);
   /** Runs of the descendants shown here; hc events of other runs in the scope are ignored. */
   #descRuns = new Set<string>();
@@ -259,6 +277,7 @@ export class StatusTrackerService implements StatusTracker {
     this.#loadKey = undefined;
     this.#changed.clear();
     this.#anonymous = false;
+    this.#index = new Map();
     this.#viewSignatures.clear();
     this.#recordCaches.clear();
     this.#snapshotSeq = undefined;
@@ -689,41 +708,23 @@ export class StatusTrackerService implements StatusTracker {
   /**
    * Re-reads the scope's mailboxes; false when what was read is exactly what the last read found.
    *
-   * `targeted` (every change in the burst named its mailbox, #211) lists the scope's state files,
-   * which the store serves from its stat-validated cache, but re-reads the records of an agent only
-   * when something shows it changed: its state differs from the one its view was built on, a writer
-   * named it, it is new, or its view waits on a write that leaves its state alone (a result the
-   * owner has not marked processed, a record the child has not acknowledged). A record written
-   * with no state write and no name is missed by that read and found by the next full one. Every
-   * other caller (an anonymous change, the periodic scan, an hc snapshot, a settle) reads everything.
+   * A full read lists the scope's state files (`store.scan`, served from the store's stat-validated
+   * cache) and replaces the index. `targeted` (every change in the burst named its mailbox, #211)
+   * lists nothing: it reads only the named mailboxes' states into the index (`#readNamed`), unless
+   * the last scan failed, which makes it a full read. A targeted reload re-reads the records of an
+   * agent only when something shows it changed: its state differs from the one its view was built
+   * on, a writer named it, it is new, or its view waits on a write that leaves its state alone (a
+   * result the owner has not marked processed, a record the child has not acknowledged). The
+   * journal names those writes too; the rule keeps them from waiting on a lost notice, and its
+   * agents are few and short-lived. A write with no name (a lost notice) is found by the next full
+   * read. Every other caller (an anonymous change, the periodic scan, an hc snapshot, a settle)
+   * reads everything.
    */
   #load(targeted = false): boolean {
-    const { store, identity, logger } = this.#d;
-    let scope;
-    try {
-      // Cached (#212). Downstream, the cached state feeds the display, the dead-agent skip filter in
-      // #reconcile (settleDeadAgent re-reads fresh and checks run, core and lifecycle), and the
-      // health and blocked notices (a stale view can only delay or add a notice). The spend
-      // ceiling in #attendSpend re-reads the file before it interrupts. On NFS a state another host
-      // wrote can be up to mailbox.stateCacheMaxMs late.
-      scope = store.scan(identity.scopeId, { cached: true }).entries;
-    } catch (error) {
-      this.#stale = true;
-      // Once when it starts failing (and again if the cause changes), not on every reload.
-      const cause = describe(error);
-      if (this.#scanFailure !== cause) {
-        this.#scanFailure = cause;
-        logger.warn(
-          `could not scan mailboxes (${cause}); the agent list keeps its last state and the scan retries on the next change or periodic scan`,
-          { error: cause },
-        );
-      }
-      return true;
-    }
-    if (this.#scanFailure !== undefined) {
-      this.#scanFailure = undefined;
-      logger.info("mailbox scan works again");
-    }
+    const { identity } = this.#d;
+    const scope =
+      targeted && this.#scanFailure === undefined ? this.#readNamed() : this.#readScope();
+    if (scope === undefined) return true;
     const entries = scope.filter((e) => e.state.ownerSessionId === identity.sessionId);
     this.#usage = indexUsage(
       scope.map(({ state }) => ({
@@ -778,6 +779,68 @@ export class StatusTrackerService implements StatusTracker {
   }
 
   /**
+   * The full read: lists the scope and replaces the index. Undefined when the scan failed; the index
+   * and the view keep their last state, and the names wait for the next read.
+   */
+  #readScope(): MailboxEntry[] | undefined {
+    const { store, identity, logger } = this.#d;
+    let scope;
+    try {
+      // Cached (#212). Downstream, the cached state feeds the display, the dead-agent skip filter in
+      // #reconcile (settleDeadAgent re-reads fresh and checks run, core and lifecycle), and the
+      // health and blocked notices (a stale view can only delay or add a notice). The spend
+      // ceiling in #attendSpend re-reads the file before it interrupts. On NFS a state another host
+      // wrote can be up to mailbox.stateCacheMaxMs late.
+      scope = store.scan(identity.scopeId, { cached: true }).entries;
+    } catch (error) {
+      this.#stale = true;
+      // Once when it starts failing (and again if the cause changes), not on every reload.
+      const cause = describe(error);
+      if (this.#scanFailure !== cause) {
+        this.#scanFailure = cause;
+        logger.warn(
+          `could not scan mailboxes (${cause}); the agent list keeps its last state and the scan retries on the next change or periodic scan`,
+          { error: cause },
+        );
+      }
+      return undefined;
+    }
+    if (this.#scanFailure !== undefined) {
+      this.#scanFailure = undefined;
+      logger.info("mailbox scan works again");
+    }
+    this.#index = new Map(scope.map((e) => [e.mailbox, e.state]));
+    return scope;
+  }
+
+  /**
+   * The targeted read: the named mailboxes' states, and those of the agents whose view waits on a
+   * write that leaves the state alone (own agents and descendants, see `#load`), from the state
+   * cache into the index; every other entry stays as the last read found it. A state that is gone,
+   * unreadable or of another scope leaves the index, as a full read leaves it out (`scan` reports an
+   * unreadable state as an issue, which the tracker does not log).
+   */
+  #readNamed(): MailboxEntry[] {
+    const { store, identity } = this.#d;
+    const reread = new Set(this.#changed);
+    for (const view of this.#views.values())
+      if (inFlight(view) || this.#unreadable.has(`agent:${view.state.label}`))
+        reread.add(view.mailbox);
+    for (const view of this.#descViews.values()) if (inFlight(view)) reread.add(view.mailbox);
+    for (const mailbox of reread) {
+      let state: AgentState | undefined;
+      try {
+        state = store.readState(mailbox, { cached: true });
+      } catch {
+        state = undefined;
+      }
+      if (state === undefined || state.scopeId !== identity.scopeId) this.#index.delete(mailbox);
+      else this.#index.set(mailbox, state);
+    }
+    return [...this.#index].map(([mailbox, state]) => ({ mailbox, state }));
+  }
+
+  /**
    * The view an earlier read built for `entry`, with its fresh state, when nothing shows the mailbox
    * changed: same mailbox and run, same state write (`updatedAt`) and lifecycle, nothing pending,
    * and the last read of it succeeded (a view kept after a failed read is older than its mailbox).
@@ -791,8 +854,7 @@ export class StatusTrackerService implements StatusTracker {
       previous.state.runId !== state.runId ||
       previous.state.updatedAt !== state.updatedAt ||
       previous.state.lifecycle !== state.lifecycle ||
-      previous.facts.completionPending ||
-      previous.facts.unacknowledged !== undefined ||
+      inFlight(previous) ||
       this.#unreadable.has(`agent:${state.label}`)
     )
       return undefined;
@@ -888,8 +950,7 @@ export class StatusTrackerService implements StatusTracker {
           previous !== undefined &&
           previous.state.runId === target.state.runId &&
           previous.state.updatedAt === target.state.updatedAt &&
-          !previous.facts.completionPending &&
-          previous.facts.unacknowledged === undefined
+          !inFlight(previous)
             ? previous
             : readMailboxView(store, settings, target.mailbox, target.state);
         const { parentLabel: _p, waitingForChildren: _w, ...facts } = base.facts;
@@ -1677,6 +1738,15 @@ function attachToShown(shown: readonly Agent[], all: readonly Agent[]): AgentVie
     else delete next.parentLabel;
     return next;
   });
+}
+
+/**
+ * A view that waits on a write that leaves the state alone: a result the owner has not marked
+ * processed, or a record the child has not acknowledged (#211). Such a view is read again on every
+ * reload, so the mark shows even when nothing names its mailbox.
+ */
+function inFlight(view: MailboxView): boolean {
+  return view.facts.completionPending || view.facts.unacknowledged !== undefined;
 }
 
 function describe(error: unknown): string {

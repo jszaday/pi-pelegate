@@ -17,6 +17,7 @@ import type { ReconcileScheduler, ReconcileSubscriber } from "../ports/journal-r
 import { serviceWorld } from "../../test/support/service-harness.ts";
 import { FakeSessions, launchAgent, settle } from "../../test/support/status-world.ts";
 import { request, settingsWith } from "../../test/support/store-fixtures.ts";
+import type { UsageTotals } from "../ports/records.ts";
 import { StatusTrackerService } from "./status-tracker.ts";
 
 /** A follower that delivers what the test hands it, as the process's follower delivers a poll. */
@@ -157,7 +158,7 @@ test("status journal (#280): a mailbox the follower names is the only one re-rea
   await reloaded(w);
   const busyRow = tracker.snapshot().agents.find((row) => row.label === "busy");
   assert.equal(busyRow?.contextPercent, 30, "the named change shows");
-  assert.equal(scans.mock.callCount(), 1, "one coalesced reload");
+  assert.equal(scans.mock.callCount(), 0, "a named reload lists nothing (#211)");
   assert.ok(listed(busy.mailbox) > 0, "the named mailbox is read");
   assert.equal(listed(idle.mailbox), 0, "an unnamed, unchanged agent is not read");
   assert.equal(listed(done.mailbox) + checked(done.mailbox), 0, "nor is a finished one checked");
@@ -178,6 +179,7 @@ test("status journal (#343): a mailbox named only with another scope's digest ca
   await settle();
   await reloaded(w);
   const scans = t.mock.method(w.store, "scan");
+  const states = t.mock.method(w.store, "readState");
   const { listed } = readSpies(t, w);
   const elsewhere = w.store.locate("another-scope", "worker");
   follower.deliver(
@@ -187,7 +189,11 @@ test("status journal (#343): a mailbox named only with another scope's digest ca
     ]),
   );
   await reloaded(w);
-  assert.equal(scans.mock.callCount(), 0, "no reload for foreign notices");
+  assert.equal(
+    scans.mock.callCount() + states.mock.callCount(),
+    0,
+    "no reload for foreign notices",
+  );
   assert.equal(listed(busy.mailbox), 0);
   // Positive control: the same batch with our mailbox named with our digest reloads once.
   follower.deliver(
@@ -197,7 +203,11 @@ test("status journal (#343): a mailbox named only with another scope's digest ca
     ]),
   );
   await reloaded(w);
-  assert.equal(scans.mock.callCount(), 1);
+  assert.deepEqual(
+    states.mock.calls.map((c) => c.arguments[0]),
+    [busy.mailbox],
+    "one reload, of our mailbox alone",
+  );
   assert.ok(listed(busy.mailbox) > 0);
 });
 
@@ -209,7 +219,7 @@ test("status journal (#343): our digest, no digest, or ours beside a foreign one
   await tracker.start();
   await settle();
   await reloaded(w);
-  const scans = t.mock.method(w.store, "scan");
+  const states = t.mock.method(w.store, "readState");
   const { listed } = readSpies(t, w);
   const own = w.identity.scopeId;
   const cases: { name: string; named: Named }[] = [
@@ -222,7 +232,7 @@ test("status journal (#343): our digest, no digest, or ours beside a foreign one
     const before = listed(idle.mailbox);
     follower.deliver(batch([named]));
     await reloaded(w);
-    assert.equal(scans.mock.callCount(), i + 1, `${name}: one reload`);
+    assert.equal(states.mock.callCount(), i + 1, `${name}: one reload`);
     assert.ok(listed(idle.mailbox) > before, `${name}: the mailbox is read`);
   }
 });
@@ -276,4 +286,317 @@ test("status journal (#280): a reconcile scan finds a record whose notice was lo
   scheduler.scan(w.clock.now());
   await reloaded(w);
   assert.equal(row(), "settling", "the reconcile scan's full read shows the waiting steer");
+});
+
+// -- the scope index (#211) ---------------------------------------------------------------------
+
+/** Spies on the scope listing and on each state read; `stateReads()` lists the mailboxes read. */
+function readCounters(t: test.TestContext, w: ReturnType<typeof setup>["w"]) {
+  const scans = t.mock.method(w.store, "scan");
+  const states = t.mock.method(w.store, "readState");
+  return {
+    scans: () => scans.mock.callCount(),
+    stateReads: () => states.mock.calls.map((c) => c.arguments[0]),
+    reset() {
+      scans.mock.resetCalls();
+      states.mock.resetCalls();
+    },
+  };
+}
+
+const usage = (n: number): UsageTotals => ({
+  input: n,
+  output: 0,
+  cacheRead: 0,
+  cacheWrite: 0,
+  cost: 0,
+});
+
+const rowOf = (tracker: StatusTrackerService, label: string) =>
+  tracker.snapshot().agents.find((row) => row.label === label);
+
+// Mutation tried: `#load` ignoring `targeted` (always the full read). Fails: the named reload scans.
+test("status index (#211): a named reload lists nothing and reads only the named states; every full read lists the scope", async (t) => {
+  const { w, tracker, follower, scheduler } = setup(t);
+  const { idle, busy } = await fleet(w);
+  await tracker.start();
+  await settle();
+  await reloaded(w);
+  const reads = readCounters(t, w);
+  w.clock.advance(1);
+  w.store.writeState(busy.mailbox, { ...busy.state, contextPercent: 30, updatedAt: w.clock.now() });
+  follower.deliver(batch([busy.mailbox]));
+  await reloaded(w);
+  assert.equal(rowOf(tracker, "busy")?.contextPercent, 30);
+  assert.equal(reads.scans(), 0, "no listing");
+  assert.deepEqual(reads.stateReads(), [busy.mailbox], "the named state alone");
+  // Every full read lists the scope.
+  const gap: ReconcileReason = {
+    kind: "gap",
+    series: "host-a/series-1",
+    reason: "crc",
+    segment: 0,
+    offset: 0,
+  };
+  const full: [string, () => Promise<void>][] = [
+    ["a reconcile scan", async () => scheduler.scan(w.clock.now())],
+    ["a batch with a reconcile reason", async () => follower.deliver(batch([busy.mailbox], [gap]))],
+    ["the periodic scan", () => w.clock.advanceAsync(w.settings.health.staleScanMs)],
+    ["an hc snapshot", async () => w.hc.injectMissed()],
+    ["a settle", async () => w.hc.exit(idle.term!.address, { exit_code: 1 })],
+  ];
+  for (const [name, cause] of full) {
+    reads.reset();
+    await cause();
+    await settle();
+    await reloaded(w);
+    assert.ok(reads.scans() > 0, `${name} lists the scope`);
+  }
+  assert.equal(tracker.status("idle")?.lifecycle, "exited", "the settle ran");
+});
+
+// Mutation tried: `#readNamed` skipping a mailbox absent from the index (updates only). Fails: the
+// new child and the grandchild never show.
+test("status index (#211): a new child and a new grandchild a notice names appear without a listing", async (t) => {
+  const { w, tracker, follower } = setup(t);
+  const lead = await launchAgent(w, { label: "lead", state: { usage: usage(1) } });
+  w.hc.setStatus(lead.term!.address, { state: "idle" });
+  await tracker.start();
+  await settle();
+  await reloaded(w);
+  const reads = readCounters(t, w);
+  // No terminal: an hc terminal of a new run triggers a full read of its own. Settled, so that a
+  // child with no terminal is not settled as dead (which reads everything too).
+  const fresh = await launchAgent(w, {
+    label: "fresh",
+    lifecycle: "settled",
+    withRequest: false,
+    withTerminal: false,
+  });
+  const sub = await launchAgent(w, {
+    label: "sub",
+    ownerSessionId: lead.state.piSessionId,
+    withTerminal: false,
+    state: { depth: 2, usage: usage(10) },
+  });
+  follower.deliver(batch([fresh.mailbox, sub.mailbox]));
+  await reloaded(w);
+  assert.equal(reads.scans(), 0, "no listing");
+  assert.equal(tracker.status("fresh")?.lifecycle, "settled", "the new child is tracked");
+  assert.equal(rowOf(tracker, "sub")?.parentLabel, "lead", "the grandchild shows under its parent");
+  assert.equal(rowOf(tracker, "lead")?.state, "blocked", "its parent waits on it");
+  assert.equal(rowOf(tracker, "lead")?.usage?.input, 11, "and counts its usage");
+});
+
+// Mutations tried: `#load` building `waiting` from the own entries only, not the whole index.
+// Fails: the lead never waits. And `#load` indexing usage on a full read only (a named reload
+// keeping the last full read's totals): fails the usage totals.
+test("status index (#211): a named descendant's change updates its parent's waiting fact and the usage totals", async (t) => {
+  const { w, tracker, follower } = setup(t);
+  const lead = await launchAgent(w, { label: "lead", state: { usage: usage(1) } });
+  w.hc.setStatus(lead.term!.address, { state: "idle" });
+  const sub = await launchAgent(w, {
+    label: "sub",
+    ownerSessionId: lead.state.piSessionId,
+    lifecycle: "settled",
+    withRequest: false,
+    withTerminal: false,
+    state: { depth: 2, usage: usage(10) },
+  });
+  await tracker.start();
+  await settle();
+  await reloaded(w);
+  assert.notEqual(
+    rowOf(tracker, "lead")?.state,
+    "blocked",
+    "a settled grandchild keeps no one waiting",
+  );
+  const reads = readCounters(t, w);
+  // The grandchild takes a new assignment and spends more.
+  w.clock.advance(1);
+  w.store.writeState(sub.mailbox, {
+    ...sub.state,
+    lifecycle: "running",
+    usage: usage(100),
+    updatedAt: w.clock.now(),
+  });
+  follower.deliver(batch([sub.mailbox]));
+  await reloaded(w);
+  assert.equal(reads.scans(), 0, "no listing");
+  assert.equal(rowOf(tracker, "lead")?.state, "blocked", "the lead waits on it");
+  assert.equal(tracker.status("lead")?.treeUsage?.input, 101, "the lead's tree usage");
+  assert.equal(tracker.snapshot().usage?.input, 101, "the total below this session");
+  // And back: settled again, named.
+  w.clock.advance(1);
+  w.store.writeState(sub.mailbox, { ...sub.state, usage: usage(200), updatedAt: w.clock.now() });
+  follower.deliver(batch([sub.mailbox]));
+  await reloaded(w);
+  assert.notEqual(rowOf(tracker, "lead")?.state, "blocked");
+  assert.equal(tracker.snapshot().usage?.input, 201);
+  assert.equal(reads.scans(), 0);
+});
+
+// Mutations tried: `#readNamed` keeping the entry when the state is gone. Fails: the removed child
+// stays. And keeping a state of another scope: fails the foreign mailbox's row.
+test("status index (#211): a removed mailbox leaves when named or at the next full read, and another scope's stays out", async (t) => {
+  const { w, tracker, follower, scheduler } = setup(t);
+  const { idle, busy, done } = await fleet(w);
+  await tracker.start();
+  await settle();
+  await reloaded(w);
+  const reads = readCounters(t, w);
+  w.store.remove(idle.mailbox);
+  follower.deliver(batch([idle.mailbox]));
+  await reloaded(w);
+  assert.equal(tracker.status("idle"), undefined, "named, it leaves at once");
+  assert.equal(reads.scans(), 0);
+  w.store.remove(done.mailbox);
+  follower.deliver(batch([busy.mailbox]));
+  await reloaded(w);
+  assert.equal(tracker.status("done")?.lifecycle, "settled", "unnamed, the index keeps it");
+  scheduler.scan(w.clock.now());
+  await reloaded(w);
+  assert.equal(tracker.status("done"), undefined, "the full read drops it");
+  // A notice with no digest may name a mailbox of another scope: it is read and left out.
+  const foreign = await launchAgent(w, {
+    label: "foreign",
+    scopeId: "another-scope",
+    withTerminal: false,
+  });
+  reads.reset();
+  follower.deliver(batch([foreign.mailbox]));
+  await reloaded(w);
+  assert.deepEqual(reads.stateReads(), [foreign.mailbox], "read");
+  assert.equal(tracker.status("foreign"), undefined, "and left out");
+  assert.deepEqual(
+    tracker.all().map((s) => s.label),
+    ["busy"],
+  );
+});
+
+// Mutation tried: `#readNamed` keeping the earlier entry when the state read throws. Fails: the
+// row stays where the full read drops it.
+test("status index (#211): an unreadable named state is left out, as the full read leaves it out", async (t) => {
+  const { w, tracker, follower, scheduler } = setup(t);
+  const { idle } = await fleet(w);
+  await tracker.start();
+  await settle();
+  await reloaded(w);
+  const readState = w.store.readState.bind(w.store);
+  const failIdle = () =>
+    t.mock.method(w.store, "readState", (mailbox: string, options?: { cached?: boolean }) => {
+      if (mailbox === idle.mailbox) throw new Error("EIO: injected");
+      return readState(mailbox, options);
+    });
+  const warnings = w.logger.at("warn").length;
+  const failing = failIdle();
+  const scans = t.mock.method(w.store, "scan");
+  follower.deliver(batch([idle.mailbox]));
+  await reloaded(w);
+  assert.equal(scans.mock.callCount(), 0);
+  assert.equal(tracker.status("idle"), undefined, "the named read leaves it out");
+  failing.mock.restore();
+  scheduler.scan(w.clock.now());
+  await reloaded(w);
+  assert.equal(
+    tracker.status("idle")?.lifecycle,
+    "running",
+    "readable again, the full read has it",
+  );
+  // The same failure under a full read: the scan reports it as an issue and leaves it out too. The
+  // state is written first, so the scan has not seen this file fail before.
+  w.clock.advance(1);
+  w.store.writeState(idle.mailbox, { ...idle.state, updatedAt: w.clock.now() });
+  failIdle();
+  scheduler.scan(w.clock.now());
+  await reloaded(w);
+  assert.equal(tracker.status("idle"), undefined, "the full read leaves it out too");
+  assert.equal(w.logger.at("warn").length, warnings, "neither logs (the scan's issue is not)");
+  assert.equal(tracker.status("busy")?.lifecycle, "running");
+});
+
+// Mutation tried: `#readNamed` reading the named mailboxes only, not the in-flight views'. Fails:
+// the state written with the acknowledgement does not show.
+test("status index (#211): an agent whose view waits on the child's acknowledgement has its state read too", async (t) => {
+  const { w, tracker, follower } = setup(t);
+  const { idle, busy } = await fleet(w);
+  w.hc.setStatus(idle.term!.address, { state: "working" });
+  await tracker.start();
+  await settle();
+  await reloaded(w);
+  const steer = { ...request(9), runId: idle.runId, kind: "steer" as const };
+  await w.store.append(idle.mailbox, "steer", {
+    ...steer,
+    requestId: idle.requestId!,
+    text: "change course",
+  });
+  follower.deliver(batch([idle.mailbox]));
+  await reloaded(w);
+  assert.equal(rowOf(tracker, "idle")?.state, "settling", "the steer waits for the child");
+  const reads = readCounters(t, w);
+  // The child acknowledges and writes its state; neither notice arrives.
+  await w.store.markProcessed(idle.mailbox, "child", steer.id);
+  w.clock.advance(1);
+  w.store.writeState(idle.mailbox, { ...idle.state, contextPercent: 40, updatedAt: w.clock.now() });
+  follower.deliver(batch([busy.mailbox]));
+  await reloaded(w);
+  assert.equal(reads.scans(), 0);
+  assert.deepEqual(new Set(reads.stateReads()), new Set([busy.mailbox, idle.mailbox]));
+  assert.equal(rowOf(tracker, "idle")?.state, "working", "the acknowledgement shows");
+  assert.equal(rowOf(tracker, "idle")?.contextPercent, 40, "and so does the state");
+});
+
+// Mutation tried: `#readNamed` reading the in-flight views of own agents only, not descendants'.
+// Fails: the grandchild's state written with its acknowledgement does not show.
+test("status index (#211): a descendant whose view waits on an acknowledgement has its state read too", async (t) => {
+  const { w, tracker, follower } = setup(t);
+  const lead = await launchAgent(w, { label: "lead", state: { usage: usage(1) } });
+  const sub = await launchAgent(w, {
+    label: "sub",
+    ownerSessionId: lead.state.piSessionId,
+    withTerminal: false,
+    state: { depth: 2, usage: usage(10) },
+  });
+  // The lead steers its child; the child has not acknowledged it yet.
+  const steer = { ...request(9), runId: sub.runId, kind: "steer" as const };
+  await w.store.append(sub.mailbox, "steer", {
+    ...steer,
+    requestId: sub.requestId!,
+    text: "change course",
+  });
+  await tracker.start();
+  await settle();
+  await reloaded(w);
+  assert.equal(tracker.status("lead")?.treeUsage?.input, 11);
+  const reads = readCounters(t, w);
+  await w.store.markProcessed(sub.mailbox, "child", steer.id);
+  w.clock.advance(1);
+  w.store.writeState(sub.mailbox, { ...sub.state, usage: usage(100), updatedAt: w.clock.now() });
+  follower.deliver(batch([lead.mailbox]));
+  await reloaded(w);
+  assert.equal(reads.scans(), 0);
+  assert.ok(reads.stateReads().includes(sub.mailbox), "the in-flight descendant's state is read");
+  assert.equal(tracker.status("lead")?.treeUsage?.input, 101);
+});
+
+// Mutation tried: `#load` making a named reload targeted while the last scan failed. Fails: the
+// named reload does not retry the scan.
+test("status index (#211): while the scan fails, a named reload retries the full read", async (t) => {
+  const { w, tracker, follower } = setup(t);
+  const { busy } = await fleet(w);
+  const failing = t.mock.method(w.store, "scan", () => {
+    throw new Error("EACCES: injected");
+  });
+  await tracker.start();
+  await settle();
+  assert.equal(tracker.all().length, 0, "nothing listed");
+  assert.equal(tracker.snapshot().stale, true);
+  const before = failing.mock.callCount();
+  follower.deliver(batch([busy.mailbox]));
+  await reloaded(w);
+  assert.equal(failing.mock.callCount(), before + 1, "the named reload scans again");
+  failing.mock.restore();
+  follower.deliver(batch([busy.mailbox]));
+  await reloaded(w);
+  assert.equal(tracker.all().length, 3, "the next one lists the whole scope");
 });

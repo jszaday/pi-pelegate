@@ -2,7 +2,8 @@
 // state write among many, reported through noteMailboxChange(mailbox), then the coalesce window
 // passes. Unit of work: one reload. A tree that re-reads only the named mailbox (#211) lists and
 // checks that one agent; an older tree ignores the name and reloads every agent, as the anonymous
-// scenario does. The store watch is off, so the named call is the only trigger; a tree's journal
+// scenario does. A tree with the scope index (#211, second half) does not list the scope either:
+// it reads the named state alone. The store watch is off, so the named call is the only trigger; a tree's journal
 // path adds one follower callback per poll to this, which is not measured here.
 // Every child is settled, as in status-reload-burst, so the saving measured is mostly the finished
 // agents' contentSignature checks (a directory listing and stats each) that a full reload makes;
