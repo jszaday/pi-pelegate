@@ -47,7 +47,7 @@ const reps = Number(flag("reps", "7"));
 const LIVE = 8;
 const EPOCH = "0123456789abcdef0123456789abcdef";
 const HOST = "bench-host";
-const settings = settingsWith({ journal: { mode: "journal" } });
+const settings = settingsWith({});
 const { frameMaxBytes, registryStaleMs, segmentRetentionMs } = settings.journal;
 
 function writeSeries(dir: string, series: string): void {

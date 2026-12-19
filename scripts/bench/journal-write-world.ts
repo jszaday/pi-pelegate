@@ -101,7 +101,7 @@ export async function openJournalWriteWorld(
             }
           : real;
       // Named for an older tree, whose journal.mode defaulted to scan until #331; a tree without
-      // the setting (#320) reports it as an unknown key and always announces.
+      // the setting (#320) ignores the key and always announces.
       const settings = fixtures.settingsWith({ journal: { mode: "journal" } });
       notifier = notifierMod.createJournalNotifier({
         dataRoot,

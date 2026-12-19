@@ -1,9 +1,9 @@
 // One-time initialisation of the journal and the epoch bump (docs/design-mailbox-journal.md 7.3,
 // 7.4, 7.6). Pure over two ports: the migration lock (`MigrationLock`, implemented in `store/`) and
-// the journal file system. Nothing in a running session calls it yet (slice 6 wires it).
+// the journal file system.
 //
 // A newer major is reported as `newer-major` and nothing is written (7.3). Raising the one issue
-// that names the cause and action, and writing no notices, is the caller's job in slice 6.
+// that names the cause and action, and writing no notices, is the caller's job.
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { isFileSystemError, isNotFound, type JournalFs } from "./fs.ts";

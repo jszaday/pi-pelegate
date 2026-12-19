@@ -338,8 +338,8 @@ export class OwnerWatcher implements Lifecycle {
     }
     // A cancelled stop lifts our fence with a write to our own state, which names none of the
     // children whose records the fence held (#335): walk them all once. Only while something is
-    // held, and only once the fence is gone,
-    // so an own-state write while fenced, or with nothing held, costs no walk.
+    // held, and only once the fence is gone, so an own-state write while fenced, or with nothing
+    // held, costs no walk.
     if (ownNamed && run.heldByFence && !isFenced(store, identity)) this.#sync(run);
     this.#holdWake(run);
   }
