@@ -76,13 +76,6 @@ export const mailboxSection = section({
     description:
       "Longest interval the backstop poll backs off to while nothing changes (raised to mailbox.watchFallbackPollMs if lower). The poll keeps its base interval while filesystem watching is unavailable or has failed, and backs off again once a poll tick watches the directory again.",
   }),
-  rootRelistMaxMs: ms({
-    default: 60000,
-    minimum: 0,
-    maximum: 3600000,
-    description:
-      "Longest time the watch poll reuses its list of the mailbox root while the root's modification time and inode are unchanged and older than the timestamp granularity. A directory entry added or removed without a visible timestamp change (a file system or an attribute cache that hides it, such as NFS) is seen at the latest after this long plus one poll interval. 0 lists the root on every poll.",
-  }),
   stateCacheMaxMs: ms({
     default: 60000,
     minimum: 0,

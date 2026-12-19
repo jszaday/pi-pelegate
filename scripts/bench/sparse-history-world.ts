@@ -30,10 +30,9 @@
 import fs, { mkdirSync, utimesSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
-import type { Counters } from "./counters.ts";
+import { countDirents, type Counters } from "./counters.ts";
 import { importFrom } from "./load-tree.ts";
 import { countReadKinds } from "./read-kinds.ts";
-import { countDirents } from "./scoped-store.ts";
 
 export interface SparseParams {
   /**

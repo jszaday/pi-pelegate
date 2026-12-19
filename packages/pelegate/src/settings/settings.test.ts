@@ -340,6 +340,21 @@ test("prototype names are unknown sections or keys, not misreported", () => {
   }
 });
 
+// #340 removed `mailbox.rootRelistMaxMs`, which v0.4.0 shipped: a settings file that still sets it
+// gets the unknown-key warning, and the rest of the section still applies.
+test("a leftover mailbox.rootRelistMaxMs is an unknown key, reported and ignored", () => {
+  const r = resolveSettings(
+    { mailbox: { rootRelistMaxMs: 0, stateCacheMaxMs: 5000 } },
+    undefined,
+    false,
+  );
+  assert.equal(r.issues.length, 1);
+  assert.match(r.issues[0]!.message, /unknown key "mailbox\.rootRelistMaxMs" ignored/);
+  assert.equal("rootRelistMaxMs" in r.settings.mailbox, false);
+  assert.equal(r.settings.mailbox.stateCacheMaxMs, 5000);
+  assert.equal(FIELD_BY_KEY.get("mailbox.rootRelistMaxMs"), undefined);
+});
+
 test("a violated pair falls back per layer: a valid global value survives a bad project value", () => {
   const field = FIELD_BY_KEY.get("hc.eventReconnectMs")!;
   const saved = field.projectOverridable;

@@ -9,13 +9,11 @@ import { importFrom } from "./load-tree.ts";
 
 const SUPPORT = "packages/pelegate/test/support";
 /**
- * `watch: false` hands the tracker a store whose `watchAll` never reports anything and holds no
- * watcher, so the fake clock's poll ticks do not run: only the tracker's own periodic scan does.
- * A tree whose tracker discovers by the change journal alone (#320) is given the world's journal,
- * whose follower nothing polls and whose reconcile scheduler is not started, so it reports nothing
- * with or without `watch`: the reloads are the ones the scenario asks for.
+ * The tracker is given the world's journal, whose follower nothing polls and whose reconcile
+ * scheduler is not started, so it reports nothing by itself: the reloads are the ones the scenario
+ * asks for (a named change, the clock-driven periodic scan). It opens no store watch.
  */
-export async function loadStatusWorld(tree: string, options: { watch?: boolean } = {}) {
+export async function loadStatusWorld(tree: string) {
   const [harness, world, fixtures, tracker, schema] = await Promise.all([
     importFrom(tree, `${SUPPORT}/service-harness.ts`),
     importFrom(tree, `${SUPPORT}/status-world.ts`),
@@ -31,17 +29,7 @@ export async function loadStatusWorld(tree: string, options: { watch?: boolean }
   const status = new tracker.StatusTrackerService({
     ...w.deps,
     hc: w.hc,
-    store:
-      options.watch === false
-        ? new Proxy(w.store, {
-            get: (target, key) => {
-              if (key === "watchAll") return () => () => undefined;
-              const value = (target as unknown as Record<PropertyKey, unknown>)[key];
-              // Private fields need the real instance as `this`.
-              return typeof value === "function" ? value.bind(target) : value;
-            },
-          })
-        : w.store,
+    store: w.store,
     sessions: new world.FakeSessions(),
     notifier: w.notifier,
     ...(w.journal === undefined ? {} : { journal: w.journal }),

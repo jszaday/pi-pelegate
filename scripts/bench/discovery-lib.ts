@@ -3,16 +3,15 @@
 // scope, the rest in foreign scopes) with R retained records each is written straight to disk (record
 // files bypass append, which fsyncs), then one pass is repeated and measured: counters (calls per
 // fs function, JSON parses, files read by kind), CPU and wall time. An optional synchronous delay on
-// metadata calls stands in for a network file system, and fs.watch is stubbed so the fallback poll is
-// the only detector. Parameters come from a JSON `--discovery` argument (child.ts ignores unknown
+// metadata calls stands in for a network file system, and fs.watch is stubbed (and counted) so a pass
+// that opened a watch would show it. Parameters come from a JSON `--discovery` argument (child.ts ignores unknown
 // arguments); without it the scenario's own defaults apply.
 import fs, { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
-import type { Counters } from "./counters.ts";
+import { countDirents, type Counters } from "./counters.ts";
 import { importFrom } from "./load-tree.ts";
 import { countReadKinds } from "./read-kinds.ts";
-import { countDirents } from "./scoped-store.ts";
 
 export const OWN_SCOPE = "bench-own";
 export const OWN_OWNER = "bench-own-owner";
@@ -72,29 +71,14 @@ export async function loadModules(tree: string): Promise<Imports | { skipped: st
   }
 }
 
-/** A clock whose timers a scenario fires itself (the poll tick); now() is `now`. */
+/** A clock whose timers never fire, so nothing runs between measured passes; now() is `now`. */
 export function manualClock(real: any, now: () => number) {
-  const timers: { fn: () => void; ms: number; live: boolean }[] = [];
   const clock = {
     ...real,
     now,
-    setTimeout: (fn: () => void, ms: number) => {
-      const timer = { fn, ms, live: true };
-      timers.push(timer);
-      return {
-        cancel() {
-          timer.live = false;
-        },
-      };
-    },
+    setTimeout: () => ({ cancel() {} }),
   };
-  const tick = (): void => {
-    const timer = [...timers].reverse().find((t) => t.live && t.ms > 0);
-    if (!timer) throw new Error("the poll armed no timer; the watcher did not start");
-    timer.live = false;
-    timer.fn();
-  };
-  return { clock, tick };
+  return { clock };
 }
 
 export function makeStore(m: Imports, root: string, clock: unknown, scopeIndex = true) {

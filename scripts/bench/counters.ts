@@ -69,3 +69,17 @@ export function installCounters(): Counters {
     },
   };
 }
+
+/** Counts the entries every readdirSync returns, as `direntsListed`: the cost of listing a big directory. */
+export function countDirents(counters: Counters): void {
+  const original = fs.readdirSync as (...args: unknown[]) => unknown;
+  (fs as unknown as Record<string, unknown>).readdirSync = function (
+    this: unknown,
+    ...args: unknown[]
+  ) {
+    const out = original.apply(this, args);
+    if (Array.isArray(out)) counters.add("direntsListed", out.length);
+    return out;
+  };
+  syncBuiltinESMExports();
+}

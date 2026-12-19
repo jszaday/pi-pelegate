@@ -28,8 +28,6 @@ import { Type } from "typebox";
 import type { AnyKindDef } from "../kinds/contract.ts";
 import { KINDS } from "../kinds/registry.ts";
 import { createNodeClock } from "../adapters/node-clock.ts";
-import type { Clock } from "../ports/runtime.ts";
-import type { FakeClock } from "../../test/support/fake-clock.ts";
 import {
   agentState,
   bootstrap,
@@ -1399,29 +1397,6 @@ test("watch falls back to polling every mailbox.watchFallbackPollMs and reports 
 });
 
 /**
- * A clock for tests of real fs events: polls (positive delays) run on `fake` and so fire only when
- * the test advances it, while the watcher's zero-delay debounce of an fs event runs for real.
- * `debounces()` counts the debounces that have run.
- */
-function pollOnFakeClock(fake: FakeClock) {
-  let debounced = 0;
-  const clock: Clock = {
-    now: () => fake.now(),
-    setTimeout(fn, delayMs) {
-      if (delayMs > 0) return fake.setTimeout(fn, delayMs);
-      const handle = setTimeout(() => {
-        fn();
-        debounced += 1;
-      }, 0);
-      return { cancel: () => clearTimeout(handle) };
-    },
-    setInterval: (fn, intervalMs) => fake.setInterval(fn, intervalMs),
-    sleep: (delayMs, signal) => fake.sleep(delayMs, signal),
-  };
-  return { clock, debounces: () => debounced };
-}
-
-/**
  * Repeats `action` (if any) every few real ms until `done()` holds, and fails after five real
  * seconds. FSEvents (macOS) starts a watch on a thread of its own, so a change made within a few
  * ms of `fs.watch` returning can go unreported (the store's fallback poll covers that gap, within
@@ -1504,22 +1479,7 @@ test("watch logs an unreadable directory once, with the directory and the action
   }
 });
 
-test("watchAll reports a new mailbox and a changed state across mailboxes", () => {
-  let calls = 0;
-  const stop = ws.store.watchAll(() => calls++);
-  ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
-  assert.equal(calls, 0);
-  ws.store.writeState(box(), agentState());
-  ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
-  const afterCreate = calls;
-  assert.ok(afterCreate >= 1);
-  ws.store.writeState(box(), agentState({ lifecycle: "settled", cwd: "/elsewhere" }));
-  ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
-  assert.ok(calls > afterCreate);
-  stop();
-});
-
-// -- scoped watching and scanning (#142) ---------------------------------------------------
+// -- scoped scanning (#142) ------------------------------------------------------------------
 
 /** A mailbox of `scope` with a state, as a session of that scope would create it. */
 function scopedBox(scope: string, label: string, patch = {}) {
@@ -1565,92 +1525,6 @@ test("a mailbox that exists with a wrong mode is corrected once, then left alone
   } finally {
     t.mock.restoreAll();
     syncBuiltinESMExports();
-  }
-});
-
-test("watchAll(scope) reports its own mailboxes' state, not another scope's", () => {
-  const mine = scopedBox("scope-a", "one");
-  const theirs = scopedBox("scope-b", "two");
-  let calls = 0;
-  const stop = ws.store.watchAll(() => calls++, { scopeId: "scope-a" });
-  try {
-    ws.store.writeState(theirs, agentState({ scopeId: "scope-b", label: "two", cwd: "/x" }));
-    ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
-    assert.equal(calls, 0, "another scope's write is not a change here");
-    ws.store.writeState(mine, agentState({ scopeId: "scope-a", label: "one", cwd: "/y" }));
-    ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
-    assert.equal(calls, 1, "its own write is");
-    scopedBox("scope-b", "three");
-    ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
-    assert.equal(calls, 1, "a new mailbox of another scope is not");
-    scopedBox("scope-a", "four");
-    ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
-    assert.equal(calls, 2, "a new mailbox of its own is");
-  } finally {
-    stop();
-  }
-});
-
-test("watchAll does not call back when a wake-up changed nothing in scope", async () => {
-  const { clock, debounces } = pollOnFakeClock(ws.clock);
-  const store = new FileMailboxStore({
-    mailboxRoot: ws.mailboxRoot,
-    peersRoot: ws.peersRoot,
-    locksDir: ws.locksDir,
-    kinds: KINDS,
-    settings: () => ws.settings,
-    clock,
-  });
-  const mine = scopedBox("scope-a", "one");
-  let calls = 0;
-  const stop = store.watchAll(() => calls++, { scopeId: "scope-a" });
-  try {
-    // The directory event is real, the signature is unchanged: no callback.
-    const before = debounces();
-    await eventually(
-      "a touch of the mailbox",
-      () => debounces() > before,
-      () => {
-        chmodSync(mine, 0o700);
-        utimesSync(mine, new Date(), new Date());
-      },
-    );
-    assert.equal(calls, 0, "an event with no change in scope is not reported");
-    let n = 0;
-    await eventually(
-      "a state write",
-      () => calls > 0,
-      () =>
-        store.writeState(mine, agentState({ scopeId: "scope-a", label: "one", cwd: `/z${n++}` })),
-    );
-    assert.ok(calls >= 1, "a real change is, through the mailbox's own watch");
-  } finally {
-    stop();
-  }
-});
-
-test("watchAll with content reports a record or a processed mark that no state write accompanies", async () => {
-  const mine = scopedBox("scope-a", "one");
-  let calls = 0;
-  const stop = ws.store.watchAll(() => calls++, { scopeId: "scope-a", content: true });
-  try {
-    await ws.store.append(mine, "request", request(1));
-    ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
-    assert.equal(calls, 1, "a record");
-    await ws.store.markProcessed(mine, "owner", uuid(1));
-    ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
-    assert.equal(calls, 2, "a processed mark");
-  } finally {
-    stop();
-  }
-  let stateOnly = 0;
-  const stopState = ws.store.watchAll(() => stateOnly++, { scopeId: "scope-a" });
-  try {
-    await ws.store.append(mine, "request", request(2));
-    ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
-    assert.equal(stateOnly, 0, "without content only state and existence count");
-  } finally {
-    stopState();
   }
 });
 
@@ -1814,35 +1688,6 @@ test("the poll stays at its base interval while the watch keeps failing (#183 ne
   }
 });
 
-for (const removed of [true, false]) {
-  test(`a degraded directory that ${removed ? "is removed" : "stays"} ${removed ? "stops pinning" : "keeps pinning"} the poll at its base interval (#183)`, (t) => {
-    const store = backoffStore();
-    const mine = scopedBox("scope-a", "one");
-    store.writeState(mine, agentState({ scopeId: "scope-a", label: "one" }));
-    const watchers = fakeWatch(t, (dir) => dir === mine);
-    let calls = 0;
-    const stop = store.watchAll(() => calls++, { scopeId: "scope-a" });
-    try {
-      assert.ok(watchers.length > 0, "the root is watched; only the mailbox's watch throws");
-      if (removed) rmSync(mine, { recursive: true, force: true });
-      ws.clock.advance(1000); // the poll notices the change and returns to the base interval
-      calls = 0;
-      for (const wait of [1000, 2000]) ws.clock.advance(wait);
-      mkdirSync(ws.mailboxRoot, { recursive: true });
-      scopedBox("scope-a", "two");
-      ws.clock.advance(1000);
-      assert.equal(
-        calls,
-        removed ? 0 : 1,
-        removed ? "backed off: the next tick is not one base interval away" : "pinned at the base",
-      );
-    } finally {
-      stop();
-      restoreFs(t);
-    }
-  });
-}
-
 test("on the default settings the poll backs off to ten seconds and a change resets it", async () => {
   assert.equal(DEFAULTS.mailbox.watchFallbackPollMs, 1000);
   assert.equal(DEFAULTS.mailbox.watchFallbackPollMaxMs, 10000);
@@ -1921,172 +1766,6 @@ test("processedIds is a snapshot of the marked ids and fails like isProcessed on
   writeFileSync(join(box(), "processed-owner.json"), "{not json");
   assertMailboxError(() => ws.store.processedIds(box(), "owner"), "FILE_CORRUPT");
   assertMailboxError(() => ws.store.isProcessed(box(), "owner", uuid(1)), "FILE_CORRUPT");
-});
-
-test("watchAll sees a state written into a mailbox claimed by another process, long before the backed-off poll", async (t) => {
-  const settings = settingsWith({
-    mailbox: { watchFallbackPollMs: 50, watchFallbackPollMaxMs: 60000 },
-  });
-  // The poll runs on the fake clock, so it fires only when advanced: a callback after the state
-  // write can come only from fs.watch, however long the poll has backed off.
-  const { clock } = pollOnFakeClock(ws.clock);
-  const options = {
-    mailboxRoot: ws.mailboxRoot,
-    peersRoot: ws.peersRoot,
-    locksDir: ws.locksDir,
-    kinds: KINDS,
-    settings: () => settings,
-    clock,
-  };
-  const watcher = new FileMailboxStore(options);
-  const writer = new FileMailboxStore(options);
-  mkdirSync(ws.mailboxRoot, { recursive: true });
-  // The claim comes before the watch: a directory created within moments of a watch starting can
-  // go unreported by FSEvents (macOS) for good, and only its being claimed matters here. Its scope
-  // is unknown until a state is written, which is what makes watchAll watch it.
-  const mailbox = writer.locate("scope-a", "late");
-  const release = writer.claim(mailbox);
-  let seen = 0;
-  const stop = watcher.watchAll(() => seen++, { scopeId: "scope-a" });
-  // Raw watches, only to log which event drove the callback.
-  const events: string[] = [];
-  const spy = (dir: string, name: string) => {
-    try {
-      return fs.watch(dir, { persistent: false }, (type, file) =>
-        events.push(`${name} ${type} ${file}`),
-      );
-    } catch {
-      return undefined;
-    }
-  };
-  const rootSpy = spy(ws.mailboxRoot, "root");
-  const mailboxSpy = spy(mailbox, "mailbox");
-  try {
-    // Let the poll back off: ticks at 50, 150, 350 and 750 ms leave the next one at about 1550 ms.
-    ws.clock.advance(900);
-    assert.equal(seen, 0, "nothing changed yet");
-    // A claim is held while the child starts, long enough for the poll to back off again.
-    ws.clock.advance(1000);
-    release();
-    const seenBeforeWrite = seen;
-    // Written until the mailbox's new watch reports one: the first can land before it is live.
-    let n = 0;
-    await eventually(
-      "the state write",
-      () => seen > seenBeforeWrite,
-      () =>
-        writer.writeState(
-          mailbox,
-          agentState({ scopeId: "scope-a", label: "late", cwd: `/w${n++}` }),
-        ),
-    );
-    t.diagnostic(`events: ${events.join("; ")}`);
-    assert.ok(
-      seen > seenBeforeWrite,
-      "the state write was reported by fs.watch, with no poll tick",
-    );
-  } finally {
-    rootSpy?.close();
-    mailboxSpy?.close();
-    stop();
-  }
-});
-
-test("watchAll finds a mailbox claimed after the watch started through the root's fs event, then sees its state write", async () => {
-  const settings = settingsWith({
-    mailbox: { watchFallbackPollMs: 50, watchFallbackPollMaxMs: 60000 },
-  });
-  // The poll runs on the fake clock and the test never advances it past a tick after the watch
-  // starts, so discovery and the write can only be reported through fs.watch.
-  const { clock, debounces } = pollOnFakeClock(ws.clock);
-  const options = {
-    mailboxRoot: ws.mailboxRoot,
-    peersRoot: ws.peersRoot,
-    locksDir: ws.locksDir,
-    kinds: KINDS,
-    settings: () => settings,
-    clock,
-  };
-  const watcher = new FileMailboxStore(options);
-  const writer = new FileMailboxStore(options);
-  mkdirSync(ws.mailboxRoot, { recursive: true });
-  let seen = 0;
-  const stop = watcher.watchAll(() => seen++, { scopeId: "scope-a" });
-  try {
-    // Let the poll back off: ticks at 50, 150, 350 and 750 ms leave the next one at about 1550 ms.
-    ws.clock.advance(900);
-    assert.equal(seen, 0, "nothing changed yet");
-    // Claimed until the root's watch reports one: a directory created within moments of the watch
-    // starting can go unreported by FSEvents (macOS), so each repeat claims a fresh mailbox.
-    const before = debounces();
-    let mailbox = "";
-    let label = "";
-    let n = 0;
-    await eventually(
-      "a mailbox claimed after the watch started",
-      () => debounces() > before,
-      () => {
-        label = `late${n++}`;
-        mailbox = writer.locate("scope-a", label);
-        writer.claim(mailbox)();
-      },
-    );
-    const seenBeforeWrite = seen;
-    // The root event made watchAll watch the new mailbox; written until that watch reports one.
-    let m = 0;
-    await eventually(
-      "the state write",
-      () => seen > seenBeforeWrite,
-      () => writer.writeState(mailbox, agentState({ scopeId: "scope-a", label, cwd: `/w${m++}` })),
-    );
-    assert.ok(
-      seen > seenBeforeWrite,
-      "the state write was reported by fs.watch, with no poll tick",
-    );
-  } finally {
-    stop();
-  }
-});
-
-test("watchAll polls at the base interval once it has found a new mailbox, however far the poll had backed off", () => {
-  const settings = settingsWith({
-    mailbox: { watchFallbackPollMs: 50, watchFallbackPollMaxMs: 60000 },
-  });
-  // fs events are dropped (a zero-delay debounce never runs), as when a watch that has just started
-  // misses a change (FSEvents on macOS): only the poll, on the fake clock, can report anything.
-  const clock: Clock = {
-    now: () => ws.clock.now(),
-    setTimeout: (fn, delayMs) =>
-      delayMs > 0 ? ws.clock.setTimeout(fn, delayMs) : { cancel: () => {} },
-    setInterval: (fn, intervalMs) => ws.clock.setInterval(fn, intervalMs),
-    sleep: (delayMs, signal) => ws.clock.sleep(delayMs, signal),
-  };
-  const store = new FileMailboxStore({
-    mailboxRoot: ws.mailboxRoot,
-    peersRoot: ws.peersRoot,
-    locksDir: ws.locksDir,
-    kinds: KINDS,
-    settings: () => settings,
-    clock,
-  });
-  mkdirSync(ws.mailboxRoot, { recursive: true });
-  let seen = 0;
-  const stop = store.watchAll(() => seen++, { scopeId: "scope-a" });
-  try {
-    // Ticks at 50, 150, 350 and 750 ms leave the next one at about 1550 ms.
-    ws.clock.advance(900);
-    assert.equal(seen, 0, "nothing changed yet");
-    const mailbox = store.locate("scope-a", "late");
-    store.claim(mailbox)();
-    ws.clock.advance(650);
-    assert.equal(seen, 1, "the backed-off poll found the mailbox");
-    // Its watch was added by that poll: a write it misses is found one base interval later.
-    store.writeState(mailbox, agentState({ scopeId: "scope-a", label: "late" }));
-    ws.clock.advance(settings.mailbox.watchFallbackPollMs);
-    assert.equal(seen, 2, "the state write, one base interval after the mailbox was found");
-  } finally {
-    stop();
-  }
 });
 
 test("files written atomically leave no temp files behind", async () => {
@@ -2367,33 +2046,27 @@ test("collectBatches (#220): a mailbox claimed during a yield is kept, with no t
   }
 });
 
-test("a tombstone is no mailbox to the watch poll, and a retired mailbox's records are unreachable (pins the name filter)", async () => {
+// Mutation tried: the root listing without its name filter (MAILBOX_DIR_PATTERN). Fails: the scan
+// opens the tombstone and reports its broken state.json as an issue.
+test("a tombstone is no mailbox to a scan, and a retired mailbox's records are unreachable (pins the name filter)", async () => {
   const live = scopedBox("scope-a", "live");
   const dead = scopedBox("scope-a", "dead");
   await ws.store.append(dead, "request", request(1, uuid(7)));
-  let calls = 0;
-  const stop = ws.store.watchAll(() => calls++, {
-    scopeId: "scope-a",
-    content: true,
-  });
-  ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
-  assert.equal(calls, 0);
   ws.store.retire(dead);
-  ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
-  const afterRetire = calls;
-  assert.ok(afterRetire >= 1, "the poll noticed the mailbox leaving the root");
   const [tomb] = tombstones() as [string];
   writeFileSync(join(ws.mailboxRoot, tomb, "state.json"), "{ not json");
   mkdirSync(join(ws.mailboxRoot, tomb, "requests"), { recursive: true });
-  ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs);
-  assert.equal(calls, afterRetire, "a change inside the tombstone is not watched");
-  stop();
   assert.deepEqual(ws.store.recordNames(dead, ["request"]), [], "the retired id has no records");
   assert.equal(ws.store.readState(dead), undefined);
-  assert.deepEqual(
-    ws.store.scan().entries.map((e) => e.mailbox),
-    [live],
-  );
+  for (const scope of [undefined, "scope-a"]) {
+    const { entries, issues } = ws.store.scan(scope);
+    assert.deepEqual(
+      entries.map((e) => e.mailbox),
+      [live],
+      String(scope),
+    );
+    assert.deepEqual(issues, [], `the tombstone is not opened (${String(scope)})`);
+  }
 });
 
 test("a store whose roots sit under a symlinked directory (macOS /tmp) works on its real path end to end", async () => {

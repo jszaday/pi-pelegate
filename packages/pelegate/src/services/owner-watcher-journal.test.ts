@@ -203,7 +203,7 @@ test("a changed set drains only the mailbox it names", async (t) => {
     0,
     "no walk: one batch costs no listing of the scope",
   );
-  assert.equal(j.calls.filter((c) => c.method === "watch" || c.method === "watchAll").length, 0);
+  assert.equal(j.calls.filter((c) => c.method === "watch").length, 0);
 });
 
 // Mutation tried: start() subscribes to the reconcile scheduler but #reconciled returns at once
@@ -339,11 +339,10 @@ test("another owner's mailbox costs one state read, and again only after a notic
   assert.equal(j.w.notifier.delivered.length, 0);
 });
 
-// Mutation tried: start() opens `store.watchAll` (or a per-mailbox watch). Fails: the count below
-// is not zero.
+// Mutation tried: start() opens a per-mailbox watch. Fails: the count below is not zero.
 test("the watcher watches no mailbox", async (t) => {
   const j = await journalWorld(t, { agents: ["a", "b"] });
-  const watches = j.calls.filter((c) => c.method === "watch" || c.method === "watchAll");
+  const watches = j.calls.filter((c) => c.method === "watch");
   assert.equal(watches.length, 0);
 });
 

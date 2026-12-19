@@ -1,11 +1,9 @@
 // The reconcile scan's scheduler (docs/design-mailbox-journal.md section 5.6, slice 7 #278).
 //
 // Decisions:
-// - The scan is the session's scoped scan, `MailboxStore.scan(scopeId)` with fresh state reads. Its
-//   root listing is always forced: it bypasses the watch poll's root-listing cache
-//   (`mailbox.rootRelistMaxMs`), so a mailbox that a writer with no journal hook made under a
-//   timestamp the file system hides is found by the next scan, not after the cache plus a poll. A
-//   forced listing also refreshes that cache, so the watch poll sees the mailbox on its next tick.
+// - The scan is the session's scoped scan, `MailboxStore.scan(scopeId)` with fresh state reads. It
+//   lists the mailbox root afresh every time, so a mailbox that a writer with no journal hook made
+//   under a timestamp the file system hides is found by the next scan.
 // - Triggers: `start`, `baseline` (the follower's first active batch recorded the ends of series
 //   that already existed, section 7.1: a session records every series' end, then scans, then
 //   tails, so a scan must follow that baseline or a record announced between the start scan and

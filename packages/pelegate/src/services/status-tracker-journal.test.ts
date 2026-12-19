@@ -98,7 +98,7 @@ function setup(t: test.TestContext) {
   t.after(w.cleanup);
   const follower = stubFollower();
   const scheduler = stubScheduler();
-  const watch = t.mock.method(w.store, "watchAll", () => () => {});
+  const watch = t.mock.method(w.store, "watch", () => () => {});
   const tracker = new StatusTrackerService({
     ...w.deps,
     hc: w.hc,

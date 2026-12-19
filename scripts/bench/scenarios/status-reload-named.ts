@@ -3,7 +3,7 @@
 // passes. Unit of work: one reload. A tree that re-reads only the named mailbox (#211) lists and
 // checks that one agent; an older tree ignores the name and reloads every agent, as the anonymous
 // scenario does. A tree with the scope index (#211, second half) does not list the scope either:
-// it reads the named state alone. The store watch is off, so the named call is the only trigger;
+// it reads the named state alone. Nothing polls the journal, so the named call is the only trigger;
 // a tree's journal path adds one follower callback per poll to this, which is not measured here.
 // Every child is settled, as in status-reload-burst, so the saving measured is mostly the finished
 // agents' contentSignature checks (a directory listing and stats each) that a full reload makes;
@@ -22,7 +22,7 @@ export default {
   async run(ctx: { tree: string; counters: Counters; tmpDir: string; smoke?: boolean }) {
     let world: Awaited<ReturnType<typeof loadStatusWorld>>;
     try {
-      world = await loadStatusWorld(ctx.tree, { watch: false });
+      world = await loadStatusWorld(ctx.tree);
     } catch (error) {
       return { skipped: `modules not loadable from this tree: ${String(error).split("\n")[0]}` };
     }

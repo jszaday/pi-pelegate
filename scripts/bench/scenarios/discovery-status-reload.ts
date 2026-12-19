@@ -1,7 +1,7 @@
 // One status reload of an owner with O finished own-scope agents (R retained records each) among M
 // mailboxes: what the tracker does after any store event (issue #211). Unit of work: one reload.
 // `pass: "reload-idle"` (default): nothing changed since the last reload. `"reload-1change"`: one agent
-// wrote its state first. The watch is off, so only the reload itself is measured.
+// wrote its state first. Nothing else triggers a reload, so only the reload itself is measured.
 import type { Counters } from "../counters.ts";
 import { loadModules, measure, params, populate, instrument, runSweeps } from "../discovery-lib.ts";
 import { loadStatusWorld } from "../status-world.ts";
@@ -16,7 +16,7 @@ export default {
     const inst = instrument(ctx.counters);
     let world: Awaited<ReturnType<typeof loadStatusWorld>>;
     try {
-      world = await loadStatusWorld(ctx.tree, { watch: false });
+      world = await loadStatusWorld(ctx.tree);
     } catch (error) {
       return { skipped: `modules not loadable from this tree: ${String(error).split("\n")[0]}` };
     }

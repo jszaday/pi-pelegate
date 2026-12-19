@@ -12,8 +12,8 @@ import { HOST, writeRegistry } from "./support/journal-series-fixtures.ts";
 import { judged, ownerSide, processJournal, storeOf } from "./support/journal-owner-world.ts";
 
 // The wiring of the checklist on #281: one scheduler, the journal to both consumers, the start
-// order and the stop. `opened` guards against a store watch coming back. Mutations tried: the
-// scheduler not started (no start scan: `scans` fails); the scheduler not stopped in stopServices
+// order and the stop. `opened` guards against a per-mailbox store watch on the owner side. Mutations
+// tried: the scheduler not started (no start scan: `scans` fails); the scheduler not stopped in stopServices
 // (the interval still scans after stop).
 {
   test("owner side: both consumers are wired to the follower and one reconcile scheduler", async (t) => {

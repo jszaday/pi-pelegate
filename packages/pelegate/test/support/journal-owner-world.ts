@@ -112,14 +112,15 @@ export async function ownerSide(
       close: () => follower.close(),
     },
   };
+  /** Mailboxes a per-mailbox store watch was opened on, and closed on: the journal path opens none. */
   const opened: string[] = [];
   const closed: string[] = [];
-  const realWatchAll = w.store.watchAll.bind(w.store);
-  w.store.watchAll = (fn, options) => {
-    opened.push("watchAll");
-    const off = realWatchAll(fn, options);
+  const realWatch = w.store.watch.bind(w.store);
+  w.store.watch = (mailbox, fn) => {
+    opened.push(mailbox);
+    const off = realWatch(mailbox, fn);
     return () => {
-      closed.push("watchAll");
+      closed.push(mailbox);
       off();
     };
   };

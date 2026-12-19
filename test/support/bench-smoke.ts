@@ -30,7 +30,6 @@ const scenarioDir = join(repo, "scripts/bench/scenarios");
 export const SMOKE_SHARDS = {
   discovery: "discovery-",
   journal: "journal-",
-  scoped: "scoped-",
   status: "status-",
   other: undefined,
 } as const;
