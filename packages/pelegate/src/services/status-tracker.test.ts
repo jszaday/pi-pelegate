@@ -1341,11 +1341,11 @@ test("status (#211): a view waiting on the child's acknowledgement is re-read by
   assert.equal(row(), "working", "the acknowledgement shows");
 });
 
-test("status (#211): a result and a settling state written unnamed are read by a burst that names another mailbox", async (t) => {
+test("status (#211): a result and a settling state written unnamed wait for the next full read", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   const other = await launchAgent(w, { label: "other" });
-  manualDiscovery(w);
+  const discovery = manualDiscovery(w);
   w.hc.setStatus(a.term!.address, { state: "working" });
   await started(tracker);
   const row = () => tracker.snapshot().agents.find((r) => r.label === a.label)?.state;
@@ -1362,12 +1362,18 @@ test("status (#211): a result and a settling state written unnamed are read by a
     completedRequestId: a.requestId!,
     updatedAt: w.clock.now(),
   } as typeof a.state);
+  // A burst that names another mailbox reads that one state and lists nothing, so the lost
+  // notice's state write is not seen there (the scope index keeps the last read's state).
   tracker.noteMailboxChange(other.mailbox);
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  assert.equal(row(), "working", "a named burst does not look at an unnamed state");
+  // The backstop: the reconcile scan's full read lists the scope and finds it.
+  discovery.announceAll();
   await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
   assert.equal(row(), "settling", "the undelivered result keeps the row on show");
 });
 
-test("status (#211): a new assignment written unnamed under the same lifecycle is read by its state write", async (t) => {
+test("status (#211): a new assignment written under the same lifecycle is read when its mailbox is named, or at the periodic scan", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   const other = await launchAgent(w, { label: "other" });
@@ -1388,7 +1394,22 @@ test("status (#211): a new assignment written unnamed under the same lifecycle i
   });
   tracker.noteMailboxChange(other.mailbox);
   await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
-  assert.equal(task(), "the second job");
+  assert.equal(task(), "do the thing for worker", "unnamed, it waits for a full read");
+  await w.clock.advanceAsync(w.settings.health.staleScanMs);
+  assert.equal(task(), "the second job", "the periodic scan's full read finds it");
+  // Named, the next one shows at the coalesced read.
+  const third = { ...request(10, "the third job"), runId: a.runId };
+  await w.store.append(a.mailbox, "request", third);
+  await w.store.markProcessed(a.mailbox, "child", third.id);
+  w.clock.advance(1);
+  w.store.writeState(a.mailbox, {
+    ...a.state,
+    activeRequestId: third.id,
+    updatedAt: w.clock.now(),
+  });
+  tracker.noteMailboxChange(a.mailbox);
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  assert.equal(task(), "the third job");
 });
 
 test("status (#211): a view kept after a failed read is not reused by a burst that names another mailbox", async (t) => {
