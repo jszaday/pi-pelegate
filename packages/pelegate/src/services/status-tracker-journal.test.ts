@@ -121,12 +121,14 @@ async function fleet(w: ReturnType<typeof setup>["w"]) {
 /** Per-mailbox read counters: record listings and the finished agent's content check. */
 function readSpies(t: test.TestContext, w: ReturnType<typeof setup>["w"]) {
   const names = t.mock.method(w.store, "recordNames");
-  const signature = t.mock.method(w.store, "contentSignature");
-  const count =
-    (spy: typeof names | typeof signature) =>
-    (mailbox: string): number =>
-      spy.mock.calls.filter((c) => c.arguments[0] === mailbox).length;
-  return { listed: count(names), checked: count(signature) };
+  const signatures = t.mock.method(w.store, "contentSignatures");
+  return {
+    listed: (mailbox: string): number =>
+      names.mock.calls.filter((c) => c.arguments[0] === mailbox).length,
+    // A batched check (#355) counts for each mailbox it names.
+    checked: (mailbox: string): number =>
+      signatures.mock.calls.filter((c) => c.arguments[0].includes(mailbox)).length,
+  };
 }
 
 const reloaded = (w: ReturnType<typeof setup>["w"]) =>

@@ -1232,7 +1232,7 @@ test("status (#211): a change that names its mailbox re-reads only that mailbox"
   const list = t.mock.method(w.store, "list");
   const names = t.mock.method(w.store, "recordNames");
   const processed = t.mock.method(w.store, "processedIds");
-  const signature = t.mock.method(w.store, "contentSignature");
+  const signatures = t.mock.method(w.store, "contentSignatures");
   const touched = () =>
     new Set(
       [list, names, processed].flatMap((spy) =>
@@ -1257,13 +1257,60 @@ test("status (#211): a change that names its mailbox re-reads only that mailbox"
   await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
   assert.ok(touched().has(idle.mailbox), "a named mailbox is read");
   assert.ok(!touched().has(done.mailbox), "an unnamed, unchanged one still is not");
-  const checked = () => signature.mock.calls.filter((c) => c.arguments[0] === done.mailbox).length;
+  const checked = () =>
+    signatures.mock.calls.filter((c) => c.arguments[0].includes(done.mailbox)).length;
   assert.equal(checked(), 0, "a named burst does not even check the finished agent");
   // Negative control: an anonymous change in the same burst reads everything.
   tracker.noteMailboxChange(busy.mailbox);
   tracker.noteMailboxChange();
   await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
   assert.ok(checked() > 0, "a burst with an anonymous change checks every mailbox");
+});
+
+// Mutations tried (#355): a `contentSignatures` call per finished agent fails the first count; a
+// batch of every finished agent on a targeted reload fails the second and third (and the #211
+// test above); a reload that lets the call's throw escape fails the last part.
+test("status (#355): one reload takes the finished agents' signatures in one store call, and only those it reads", async (t) => {
+  const { w, tracker } = setup(t);
+  const done = await launchAgent(w, { label: "done", lifecycle: "settled", withRequest: false });
+  const gone = await launchAgent(w, { label: "gone", lifecycle: "exited", withRequest: false });
+  const busy = await launchAgent(w, { label: "busy", state: { contextPercent: 5 } });
+  const discovery = manualDiscovery(w);
+  await started(tracker);
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  const signatures = t.mock.method(w.store, "contentSignatures");
+  const calls = () => signatures.mock.calls.map((c) => [...c.arguments[0]].sort());
+  discovery.announceAll();
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  assert.deepEqual(
+    calls(),
+    [[done.mailbox, gone.mailbox].sort()],
+    "one call, finished agents only",
+  );
+  // A named reload of an unfinished agent reads no finished one, so it makes no call at all.
+  signatures.mock.resetCalls();
+  w.clock.advance(1);
+  w.store.writeState(busy.mailbox, { ...busy.state, contextPercent: 10, updatedAt: w.clock.now() });
+  tracker.noteMailboxChange(busy.mailbox);
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  assert.equal(tracker.snapshot().agents.find((row) => row.label === "busy")?.contextPercent, 10);
+  assert.deepEqual(calls(), [], "no store call when no finished agent is read");
+  // Naming one finished agent checks that one, not the other.
+  tracker.noteMailboxChange(done.mailbox);
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  assert.deepEqual(calls(), [[done.mailbox]]);
+  // A store that throws anyway costs the cache, not the reload: both are read in full.
+  signatures.mock.mockImplementation(() => {
+    throw new Error("boom");
+  });
+  const list = t.mock.method(w.store, "list");
+  await w.store.append(done.mailbox, "request", request(7));
+  discovery.announceAll();
+  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  const listed = new Set(list.mock.calls.map((c) => c.arguments[0]));
+  assert.ok(listed.has(done.mailbox) && listed.has(gone.mailbox), "read in full");
+  assert.equal(tracker.status("done")?.lifecycle, "settled");
+  assert.equal(tracker.status("gone")?.lifecycle, "exited");
 });
 
 test("status (#211): a record only an anonymous change or the periodic scan announces", async (t) => {

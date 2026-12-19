@@ -168,7 +168,7 @@ export class StatusTrackerService implements StatusTracker {
   readonly #d: StatusTrackerDeps;
   #guard: LifecycleGuard | undefined;
   #views = new Map<string, MailboxView>();
-  /** The `contentSignature` each finished agent's view in `#views` was read at. */
+  /** The `contentSignatures` entry each finished agent's view in `#views` was read at. */
   readonly #viewSignatures = new Map<string, string>();
   /** The parsed records of each unfinished agent's mailbox, by label (rule: status-records.ts). */
   readonly #recordCaches = new Map<string, MailboxRecordCache>();
@@ -748,11 +748,20 @@ export class StatusTrackerService implements StatusTracker {
       scope.filter((e) => UNSETTLED.includes(e.state.lifecycle)).map((e) => e.state.ownerSessionId),
     );
     this.#loadDescendants(scope, entries, waiting);
-    for (const entry of entries) {
+    // The views an earlier read built that still hold, first, so that only the finished agents
+    // that are read again take a content signature: all of them in one store call (#355), before
+    // any of them is read, so a change in between only costs one more read next time.
+    const unchanged = entries.map((entry) =>
+      targeted && !named.has(entry.mailbox) ? this.#unchangedView(entry) : undefined,
+    );
+    const signatures = this.#signaturesOf(
+      entries
+        .filter((entry, i) => unchanged[i] === undefined && isFinished(entry.state))
+        .map((entry) => entry.mailbox),
+    );
+    for (const [i, entry] of entries.entries()) {
       try {
-        const view =
-          (targeted && !named.has(entry.mailbox) ? this.#unchangedView(entry) : undefined) ??
-          this.#readView(entry);
+        const view = unchanged[i] ?? this.#readView(entry, signatures.get(entry.mailbox));
         if (waiting.has(entry.state.piSessionId)) view.facts.waitingForChildren = true;
         next.set(entry.state.label, view);
         this.#unreadable.delete(`agent:${entry.state.label}`);
@@ -875,14 +884,14 @@ export class StatusTrackerService implements StatusTracker {
    * The view of one of our own mailboxes. A finished agent (settled or exited) whose state and
    * mailbox contents are exactly what the last read saw gets that view again, because reading it
    * means listing and validating every record it ever had. Anything that could change what the
-   * view shows (a record, a processed mark, a state write) changes `contentSignature`.
+   * view shows (a record, a processed mark, a state write) changes its content signature, which
+   * `#load` takes for every finished agent it reads (`signature`; undefined for an unfinished agent,
+   * or when the store could not take one, and then the mailbox is read in full).
    */
-  #readView(entry: MailboxEntry): MailboxView {
+  #readView(entry: MailboxEntry, signature: string | undefined): MailboxView {
     const { store, settings } = this.#d;
     const { state, mailbox } = entry;
-    const finished = state.lifecycle === "settled" || state.lifecycle === "exited";
-    // Taken before the read: a change in between only costs one more read next time.
-    const signature = finished ? this.#signatureOf(mailbox) : undefined;
+    const finished = isFinished(state);
     const previous = this.#views.get(state.label);
     if (
       signature !== undefined &&
@@ -910,11 +919,17 @@ export class StatusTrackerService implements StatusTracker {
     return view;
   }
 
-  #signatureOf(mailbox: MailboxId): string | undefined {
+  /**
+   * The content signatures of `mailboxes`, in one store call and none for an empty list. The port
+   * does not throw; a throw anyway leaves every mailbox without one, so each is read in full and a
+   * read that fails is reported per agent, as it would be without the cache.
+   */
+  #signaturesOf(mailboxes: readonly MailboxId[]): ReadonlyMap<MailboxId, string> {
+    if (mailboxes.length === 0) return new Map();
     try {
-      return this.#d.store.contentSignature(mailbox);
+      return this.#d.store.contentSignatures(mailboxes);
     } catch {
-      return undefined;
+      return new Map();
     }
   }
 
@@ -1747,6 +1762,11 @@ function attachToShown(shown: readonly Agent[], all: readonly Agent[]): AgentVie
     else delete next.parentLabel;
     return next;
   });
+}
+
+/** Settled or exited: a finished agent's view is reused whole while its content signature holds. */
+function isFinished(state: AgentState): boolean {
+  return state.lifecycle === "settled" || state.lifecycle === "exited";
 }
 
 /**
