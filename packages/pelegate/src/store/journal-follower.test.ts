@@ -264,6 +264,32 @@ test("a live writer whose registry reports new drops is a reason to reconcile, o
   assert.deepEqual(kinds(last(batches)), ["drops"]);
 });
 
+// A writer that newly reports `failing` is a reason even when its drop count did not rise: a record
+// may turn failing before it counts the notice it lost (this build counts it first, so only this
+// crafted record shows it; the end-to-end failing child in test/journal-owner-side.test.ts cannot).
+// Mutation tried: the `failing && !before.failing` term removed. Fails: no reason at the second read.
+test("a live writer that newly reports failing is a reason to reconcile, once per episode", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  openSeries(dir, "quiet");
+  const { follower, batches, clock, settings } = build(dir);
+  t.after(() => follower.close());
+  const { registryStaleMs, registryRefreshMs } = settings.journal;
+  follower.poll();
+  clock.advance(registryStaleMs);
+  writeRegistry(dir, "quiet", { refreshedAt: clock.now(), dropped: 0, state: "open" });
+  follower.poll();
+  assert.deepEqual(last(batches).reconcile, [], "a healthy record is no news");
+  clock.advance(registryRefreshMs);
+  writeRegistry(dir, "quiet", { refreshedAt: clock.now(), dropped: 0, state: "failing" });
+  follower.poll();
+  assert.deepEqual(last(batches).reconcile, [{ kind: "drops", series: `${HOST}/quiet` }]);
+  clock.advance(registryRefreshMs);
+  writeRegistry(dir, "quiet", { refreshedAt: clock.now(), dropped: 0, state: "failing" });
+  follower.poll();
+  assert.deepEqual(last(batches).reconcile, [], "still failing is not news");
+});
+
 // #281: journal mode acts on a drops reason (a reconcile scan follows), so the registry is
 // read every journal.registryRefreshMs, not only while a series is quiet. Mutation tried: the
 // per-poll registry read removed. Fails: no drops reason while the series is busy.
