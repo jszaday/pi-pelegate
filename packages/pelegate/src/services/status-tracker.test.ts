@@ -483,6 +483,159 @@ test("status: an exited agent that already has its result still names the reques
   assert.equal(kinds(w, a.mailbox).length, 1, "no second result");
 });
 
+/** Counts the scope listings (`store.scan`) and the state reads (`store.readState`) from now on. */
+function countStoreReads(t: test.TestContext, w: ServiceWorld) {
+  const scans = t.mock.method(w.store, "scan");
+  const states = t.mock.method(w.store, "readState");
+  return {
+    scans: () => scans.mock.callCount(),
+    states: () => states.mock.callCount(),
+    reset(): void {
+      scans.mock.resetCalls();
+      states.mock.resetCalls();
+    },
+  };
+}
+
+// Mutation tried: `#reconcile` skipping only exited agents again (`finishedForGood` checking
+// `lifecycle === "exited"`). Fails: every settled agent is settled again, so the scan reads each
+// state and the scope once per agent.
+test("status (#364): the periodic scan passes by settled agents whose terminals finished", async (t) => {
+  const { w, tracker } = setup(t);
+  manualDiscovery(w); // no journal batches: only the periodic scan reads
+  const labels = ["a", "b", "c", "d"];
+  for (const label of labels) {
+    const agent = await launchAgent(w, { label, withRequest: false, lifecycle: "settled" });
+    w.hc.exit(agent.term!.address);
+  }
+  await started(tracker);
+  assert.deepEqual(
+    tracker
+      .all()
+      .map((s) => [s.label, s.lifecycle, s.liveness])
+      .sort(),
+    labels.map((label) => [label, "settled", "finished"]),
+  );
+  const reads = countStoreReads(t, w);
+  await w.clock.advanceAsync(w.settings.health.staleScanMs);
+  await settle();
+  assert.equal(reads.scans(), 1, "the scan's own read of the scope, and no reload after it");
+  assert.equal(reads.states(), 0, "no settlement re-read a state");
+  for (const label of labels) assert.equal(tracker.status(label)?.lifecycle, "settled");
+});
+
+// Mutation tried: `finishedForGood` ignoring the active request (`isFinished(state)` alone). Fails:
+// the settled agent that still names an unanswered request is never settled, so its owner is
+// never told.
+test("status (#364): a settled agent that still names an unanswered request is settled", async (t) => {
+  const { w, tracker } = setup(t);
+  const a = await launchAgent(w, { lifecycle: "settled" });
+  w.hc.exit(a.term!.address);
+  w.hc.disconnect(); // no hc event: only the full reconciles (start, periodic scan) see it
+  await started(tracker);
+  await w.clock.advanceAsync(w.settings.health.staleScanMs);
+  await settle();
+  const results = kinds(w, a.mailbox);
+  assert.equal(results.length, 1, "one synthetic result");
+  assert.equal(results[0]?.outcome, "exited");
+  assert.equal(results[0]?.requestId, a.requestId);
+  const state = w.store.readState(a.mailbox)!;
+  assert.equal(state.lifecycle, "exited");
+  assert.equal(state.activeRequestId, undefined);
+  assert.equal(tracker.status("worker")?.lifecycle, "exited", "the view was read again");
+});
+
+// Mutation tried: `settleChanged` ignoring `cleared` (or `clearExitedLeftovers` not reporting its
+// write). Fails: the state is repaired on disk, but the view keeps the stale request until some
+// later reload.
+test("status (#364): clearing an exited agent's leftovers reads the view again", async (t) => {
+  const { w, tracker } = setup(t);
+  const discovery = manualDiscovery(w);
+  const a = await launchAgent(w);
+  await w.store.append(a.mailbox, "result", {
+    ...result(1, a.requestId!),
+    runId: a.runId,
+    ownerSessionId: w.identity.sessionId,
+    scopeId: w.identity.scopeId,
+  });
+  await started(tracker);
+  assert.ok(discovery.listening);
+  // What delegation's stop leaves behind once the result is in: exited, the request still named.
+  // Neither the write nor the finish is heard: the relist below finds both.
+  w.hc.disconnect();
+  w.store.writeState(a.mailbox, { ...w.store.readState(a.mailbox)!, lifecycle: "exited" });
+  w.hc.exit(a.term!.address);
+  w.hc.connected = true;
+  await tracker.refresh();
+  await settle();
+  assert.equal(w.store.readState(a.mailbox)?.activeRequestId, undefined, "cleared on disk");
+  assert.equal(kinds(w, a.mailbox).length, 1, "no synthetic result: the request was answered");
+  assert.equal(tracker.status("worker")?.lifecycle, "exited");
+  assert.equal(tracker.status("worker")?.activeRequestId, undefined, "and in the view");
+});
+
+// Mutation tried: `#settle` reading the scope after each settlement again (`#load` + `#project`
+// before it returns). Fails: the pass reads the scope once per agent that died.
+test("status (#364): agents that died together are settled by one pass and one reload", async (t) => {
+  const { w, tracker } = setup(t);
+  const discovery = manualDiscovery(w);
+  const labels = ["a", "b", "c"];
+  const agents = [];
+  for (const label of labels) agents.push(await launchAgent(w, { label }));
+  await started(tracker);
+  assert.ok(discovery.listening);
+  w.hc.disconnect(); // their finished events are lost: the relist below finds them
+  for (const agent of agents) w.hc.exit(agent.term!.address);
+  w.hc.connected = true;
+  const reads = countStoreReads(t, w);
+  await tracker.refresh();
+  await settle();
+  for (const agent of agents) {
+    assert.equal(w.store.readState(agent.mailbox)?.lifecycle, "exited");
+    assert.equal(kinds(w, agent.mailbox).length, 1);
+  }
+  assert.equal(reads.scans(), 2, "the relist's read, and one reload after its settlements");
+  assert.deepEqual(
+    tracker.all().map((s) => s.lifecycle),
+    labels.map(() => "exited"),
+  );
+});
+
+// Mutation tried: `#settle` returning `settleChanged(outcome)` alone. Fails: the hc event comes
+// before the state write is read, settlement finds the agent already settled and nothing reads the
+// view again, so a normal finish shows as exited with its request still active.
+test("status (#364): an hc event that finds an agent already settled reads its stale view again", async (t) => {
+  const { w, tracker } = setup(t);
+  manualDiscovery(w); // no journal batch names the state write: only the settle can read it
+  const a = await launchAgent(w);
+  await started(tracker);
+  assert.equal(tracker.status("worker")?.lifecycle, "running");
+  const now = w.clock.now();
+  await w.store.append(a.mailbox, "result", {
+    version: 1,
+    id: w.ids.uuid(),
+    runId: a.runId,
+    ownerSessionId: w.identity.sessionId,
+    scopeId: w.identity.scopeId,
+    label: "worker",
+    createdAt: now,
+    kind: "result",
+    requestId: a.requestId!,
+    piSessionId: "child-worker",
+    outcome: "completed",
+    text: "done",
+    completedAt: now,
+  });
+  const { activeRequestId: _r, ...rest } = w.store.readState(a.mailbox)!;
+  w.store.writeState(a.mailbox, { ...rest, lifecycle: "settled", updatedAt: now });
+  w.hc.exit(a.term!.address);
+  await settle();
+  const status = tracker.status("worker");
+  assert.equal(status?.lifecycle, "settled");
+  assert.equal(status?.activeRequestId, undefined);
+  assert.equal(kinds(w, a.mailbox).length, 1, "no synthetic result");
+});
+
 test("status (R17): another hc core makes liveness unknown, alerts once, and touches nothing", async (t) => {
   const { w, tracker } = setup(t, undefined, { coreId: "core-2" });
   const a = await launchAgent(w, { coreId: "core-1" });

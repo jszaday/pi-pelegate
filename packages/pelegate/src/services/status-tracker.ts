@@ -34,10 +34,12 @@
 // - The scope index (#211): the tracker keeps every mailbox of the scope (any owner) with the state
 //   its last read found (`#index`). Only a full read lists the scope (`store.scan`) and replaces
 //   the index: start, an anonymous change (a reconcile scan or reason, a terminal that may be a new
-//   launch), the periodic scan, an hc snapshot or relist, and a settle. A targeted reload lists
-//   nothing: it reads the state of each named mailbox from the state cache, and adds, updates or
-//   drops that entry (dropped only when the state is gone or of another scope), plus the state of
-//   each agent whose view waits on a write that leaves its state alone (the rule of `#load`).
+//   launch), the periodic scan, an hc snapshot or relist, and a reconcile pass that settled a dead
+//   agent (once at its end, and only when a settlement may have changed a mailbox, #364; see
+//   `#reconcile`). A targeted reload lists nothing: it reads the state of each named mailbox from
+//   the state cache, and adds, updates or drops that entry (dropped only when the state is gone or
+//   of another scope), plus the state of each agent whose view waits on a write that leaves its
+//   state alone (the rule of `#load`).
 //   Descendants, the `waiting` set and the usage index are rebuilt from the index on every read,
 //   targeted or full. So a state write is seen at once when its mailbox is named, and otherwise at
 //   the next full read: a write whose notice was lost waits for the reconcile scan or the periodic
@@ -106,7 +108,7 @@ import {
   type ResumableAgent,
   spendNotice,
 } from "./status-attention.ts";
-import { type DeadFacts, settleDeadAgent } from "./status-exit.ts";
+import { type DeadFacts, settleChanged, settleDeadAgent } from "./status-exit.ts";
 import { type MailboxView, readMailboxView } from "./status-facts.ts";
 import { MailboxRecordCache } from "./status-records.ts";
 
@@ -721,8 +723,8 @@ export class StatusTrackerService implements StatusTracker {
    * result the owner has not marked processed, a record the child has not acknowledged). The
    * journal names those writes too; the rule keeps them from waiting on a lost notice, and its
    * agents are few and short-lived. A write with no name (a lost notice) is found by the next full
-   * read. Every other caller (an anonymous change, the periodic scan, an hc snapshot, a settle)
-   * reads everything.
+   * read. Every other caller (an anonymous change, the periodic scan, an hc snapshot, the end of a
+   * reconcile pass that settled an agent) reads everything.
    */
   #load(targeted = false): boolean {
     const { identity } = this.#d;
@@ -803,12 +805,13 @@ export class StatusTrackerService implements StatusTracker {
     let scope;
     try {
       // Cached (#212). Downstream, the cached state feeds the display, the dead-agent skip filter in
-      // #reconcile (settleDeadAgent re-reads fresh and checks run, core and lifecycle), and the
-      // health and blocked notices (a stale view can only delay or add a notice). The spend
-      // ceiling in #attendSpend re-reads the file before it interrupts. On NFS a state another host
-      // wrote can be up to mailbox.stateCacheMaxMs late when it is read; one a named reload read
-      // (`#readNamed`) is not looked at again until it is named again or the next full read, so
-      // there it can be up to about mailbox.stateCacheMaxMs plus health.staleScanMs late.
+      // #reconcile (`finishedForGood`; settleDeadAgent re-reads fresh and checks run, core and
+      // lifecycle), and the health and blocked notices (a stale view can only delay or add a
+      // notice). The spend ceiling in #attendSpend re-reads the file before it interrupts. On NFS a
+      // state another host wrote can be up to mailbox.stateCacheMaxMs late when it is read; one a
+      // named reload read (`#readNamed`) is not looked at again until it is named again or the
+      // next full read, so there it can be up to about mailbox.stateCacheMaxMs plus
+      // health.staleScanMs late.
       scope = store.scan(identity.scopeId, { cached: true }).entries;
     } catch (error) {
       this.#stale = true;
@@ -1318,41 +1321,50 @@ export class StatusTrackerService implements StatusTracker {
 
   // -- dead terminals -------------------------------------------------------------------------
 
-  /** Settles every agent (or those of `runs`) whose terminal is provably dead. */
+  /**
+   * Settles every agent (or those of `runs`) whose terminal is provably dead, then reads the scope
+   * once if any settlement may have changed it (#364): one read per pass, not one per agent, and
+   * none when every agent was already finished.
+   */
   async #reconcile(runs?: ReadonlySet<string>): Promise<void> {
     if (!this.#listed || this.#unavailable || this.#coreId === undefined) return;
     const byRun = this.#byRun();
-    // #views is replaced, never mutated, so this iteration is stable across awaits.
-    for (const view of this.#views.values()) {
-      const { state } = view;
-      if (runs !== undefined && !runs.has(state.runId)) continue;
-      if (this.#guard?.disposed) return;
-      if (this.#coreMismatch(state) || this.#launching(state)) continue;
-      // An exited state with no leftover active request is settled; one that still names a request
-      // is a crash between the synthetic result and the state write, which settleDeadAgent repairs.
-      if (state.lifecycle === "exited" && state.activeRequestId === undefined && runs === undefined)
-        continue;
-      const term = byRun.get(state.runId);
-      let dead: DeadFacts | undefined;
-      if (term !== undefined) {
-        if (term.state === "finished")
+    let changed = false;
+    try {
+      // #views is replaced, never mutated, so this iteration is stable across awaits.
+      for (const view of this.#views.values()) {
+        const { state } = view;
+        if (runs !== undefined && !runs.has(state.runId)) continue;
+        if (this.#guard?.disposed) return;
+        if (this.#coreMismatch(state) || this.#launching(state)) continue;
+        if (runs === undefined && finishedForGood(state)) continue;
+        const term = byRun.get(state.runId);
+        let dead: DeadFacts | undefined;
+        if (term !== undefined) {
+          if (term.state === "finished")
+            dead = {
+              terminalId: term.address,
+              reason: term.reason ?? null,
+              exitCode: term.exit_code ?? null,
+              signal: term.signal ?? null,
+              gone: false,
+              coreId: this.#coreId,
+            };
+        } else if (this.#goneRuns.has(state.runId)) {
+          // hc said `removed`: no need to ask again.
           dead = {
-            terminalId: term.address,
-            reason: term.reason ?? null,
-            exitCode: term.exit_code ?? null,
-            signal: term.signal ?? null,
-            gone: false,
+            ...(state.terminalId !== undefined ? { terminalId: state.terminalId } : {}),
+            gone: true,
             coreId: this.#coreId,
           };
-      } else if (this.#goneRuns.has(state.runId)) {
-        // hc said `removed`: no need to ask again.
-        dead = {
-          ...(state.terminalId !== undefined ? { terminalId: state.terminalId } : {}),
-          gone: true,
-          coreId: this.#coreId,
-        };
-      } else dead = await this.#verifyAbsent(state);
-      if (dead !== undefined) await this.#settle(view, dead);
+        } else dead = await this.#verifyAbsent(state);
+        if (dead !== undefined && (await this.#settle(view, dead))) changed = true;
+      }
+    } finally {
+      if (changed && !this.#guard?.disposed) {
+        this.#load();
+        this.#project();
+      }
     }
   }
 
@@ -1393,9 +1405,14 @@ export class StatusTrackerService implements StatusTracker {
     }
   }
 
-  async #settle(view: MailboxView, dead: DeadFacts): Promise<void> {
+  /**
+   * Settles one dead agent; true when that may have changed its mailbox (`settleChanged`), which
+   * the caller then reads once for the whole pass. A run another call is settling is left to it,
+   * and so is the read: that call's pass reads after it.
+   */
+  async #settle(view: MailboxView, dead: DeadFacts): Promise<boolean> {
     const { state } = view;
-    if (this.#settling.has(state.runId)) return;
+    if (this.#settling.has(state.runId)) return false;
     this.#settling.add(state.runId);
     try {
       const outcome = await settleDeadAgent(
@@ -1405,10 +1422,11 @@ export class StatusTrackerService implements StatusTracker {
         dead,
         this.#guard?.signal,
       );
-      this.#load();
-      this.#project();
       if (outcome.marked && dead.reason != null && HOLDER_LOSS_REASONS.includes(dead.reason))
         this.#addToLossBatch(state, dead.reason);
+      // A view that was not finished for good but whose fresh read was is stale (its state write
+      // has not been read yet): read again, or a normal finish shows as a crash until then.
+      return settleChanged(outcome) || !finishedForGood(state);
     } finally {
       this.#settling.delete(state.runId);
     }
@@ -1767,6 +1785,19 @@ function attachToShown(shown: readonly Agent[], all: readonly Agent[]): AgentVie
 /** Settled or exited: a finished agent's view is reused whole while its content signature holds. */
 function isFinished(state: AgentState): boolean {
   return state.lifecycle === "settled" || state.lifecycle === "exited";
+}
+
+/**
+ * Settled or exited with no active request: what settling would find (`already_settled`, or
+ * `already_exited` with nothing to clear), so the periodic reconcile passes it by (#364). Only an
+ * active request makes `settleDeadAgent` look at a finished agent's records (`unansweredRequestId`
+ * takes the latest request only of a running lifecycle), and every writer that marks an agent
+ * settled clears it. An exited state that still names one is a crash between the synthetic result
+ * and the state write, or a stop that left it, which settling repairs. Other leftovers of an exited
+ * state (a pending ask, approval or interrupt) are cleared only on an hc event's per-run reconcile.
+ */
+function finishedForGood(state: AgentState): boolean {
+  return isFinished(state) && state.activeRequestId === undefined;
 }
 
 /**

@@ -44,6 +44,11 @@ export interface SettleResult {
   syntheticRecordId?: string;
   /** The request the synthetic result answers. */
   requestId?: string;
+  /**
+   * An exited state's leftovers (active request, pending ask, approval or interrupt) were cleared
+   * by this call: a state write that `marked` does not report.
+   */
+  cleared?: true;
   /** Why nothing was done: another run owns the mailbox, or the agent was already settled. */
   skipped?:
     | "superseded"
@@ -108,18 +113,18 @@ async function lastScreen(
 /**
  * An exited agent keeps no active request, pending ask or interrupt: delegation's stop marks it
  * exited without clearing them, which would make every scan revisit it. The request becomes the
- * completed one. Re-reads the state; leaves another run's mailbox alone.
+ * completed one. Re-reads the state; leaves another run's mailbox alone. True when it wrote.
  */
-function clearExitedLeftovers(deps: SettleDeps, mailbox: MailboxId, runId: string): void {
+function clearExitedLeftovers(deps: SettleDeps, mailbox: MailboxId, runId: string): boolean {
   const state = deps.store.readState(mailbox);
-  if (!state || state.runId !== runId || state.lifecycle !== "exited") return;
+  if (!state || state.runId !== runId || state.lifecycle !== "exited") return false;
   if (
     state.activeRequestId === undefined &&
     state.pendingAskId === undefined &&
     state.pendingApproval === undefined &&
     state.pendingInterrupt === undefined
   )
-    return;
+    return false;
   const next: AgentState = { ...state, updatedAt: deps.clock.now() };
   if (state.activeRequestId !== undefined) next.completedRequestId = state.activeRequestId;
   delete next.activeRequestId;
@@ -127,6 +132,7 @@ function clearExitedLeftovers(deps: SettleDeps, mailbox: MailboxId, runId: strin
   delete next.pendingApproval;
   delete next.pendingInterrupt;
   deps.store.writeState(mailbox, next);
+  return true;
 }
 
 /**
@@ -150,8 +156,8 @@ export async function settleDeadAgent(
     before.lifecycle === "exited" &&
     unansweredRequestId(deps.store, mailbox, before) === undefined
   ) {
-    clearExitedLeftovers(deps, mailbox, runId);
-    return { marked: false, skipped: "already_exited" };
+    const cleared = clearExitedLeftovers(deps, mailbox, runId);
+    return { marked: false, skipped: "already_exited", ...(cleared ? { cleared } : {}) };
   }
   // A settled agent whose terminal closed (close on result, or a stop after it settled) finished
   // normally: it stays settled, so it reads as done rather than as an exit.
@@ -208,8 +214,12 @@ export async function settleDeadAgent(
   if (state.lifecycle === "exited") {
     // A crash between the append and the state write, or a stop that marked it exited and left
     // the request active: the state is exited already, only its leftovers need clearing.
-    clearExitedLeftovers(deps, mailbox, runId);
-    return { marked: false, ...optional({ syntheticRecordId, requestId }) };
+    const cleared = clearExitedLeftovers(deps, mailbox, runId);
+    return {
+      marked: false,
+      ...optional({ syntheticRecordId, requestId }),
+      ...(cleared ? { cleared } : {}),
+    };
   }
   const next: AgentState = { ...state, lifecycle: "exited", updatedAt: now };
   if (facts.terminalId !== undefined && next.terminalId === undefined)
@@ -226,6 +236,22 @@ export async function settleDeadAgent(
     ...(requestId !== undefined ? { requestId } : {}),
   });
   return { marked: true, ...optional({ syntheticRecordId, requestId }) };
+}
+
+/**
+ * Whether a settle may have changed what a reader of the mailbox sees: it wrote (a state marked
+ * exited, a synthetic result, cleared leftovers), or its fresh read found the mailbox gone, another
+ * run's or another core's. Only an agent that was already settled or exited with nothing to clear,
+ * or a call with no core, leaves the mailbox alone; whether the caller's view was stale is the
+ * caller's to judge.
+ */
+export function settleChanged(outcome: SettleResult): boolean {
+  if (outcome.marked || outcome.syntheticRecordId !== undefined || outcome.cleared) return true;
+  return (
+    outcome.skipped !== "already_settled" &&
+    outcome.skipped !== "already_exited" &&
+    outcome.skipped !== "core_unknown"
+  );
 }
 
 function optional(values: {
