@@ -596,3 +596,155 @@ test("child session: a failing notice does not stop the cancel, and dispose deta
     undefined,
   );
 });
+
+// ---- launch turn (#367) ----------------------------------------------------------------------
+
+const MARKER = "[launch marker]";
+
+const launchSetup = (reason = "startup") => {
+  const pi = new FakePi();
+  const state: CtxState = { idle: true, aborts: 0, usage: undefined };
+  const ctx = fakeCtx(state);
+  const session = new PiChildSession(pi as unknown as PiChildHost, { launchMarker: MARKER });
+  pi.emit("session_start", { reason }, ctx);
+  const input = (text: string, source = "interactive"): Promise<unknown> => {
+    const handlers = [...(pi.handlers.get("input") ?? [])];
+    assert.equal(handlers.length, 1, "one input handler");
+    return Promise.resolve(
+      (handlers[0] as (e: unknown, c: ExtensionContext) => unknown)(
+        { type: "input", text, source },
+        ctx,
+      ),
+    );
+  };
+  return { pi, state, ctx, session, input };
+};
+
+test("child session #367: the launch marker becomes the runtime's first record", async () => {
+  const { session, input, pi } = launchSetup();
+  let asked = 0;
+  assert.equal(
+    session.onLaunchTurn(async () => {
+      asked += 1;
+      return "the request";
+    }),
+    true,
+  );
+  assert.equal(
+    session.onLaunchTurn(async () => "x"),
+    false,
+    "one provider",
+  );
+  assert.deepEqual(await input(MARKER), { action: "transform", text: "the request" });
+  assert.equal(asked, 1);
+  assert.deepEqual(pi.sent, [], "nothing went through sendUserMessage");
+  // A marker typed later is ordinary input, and the provider is not asked again.
+  assert.deepEqual(await input(MARKER), { action: "continue" });
+  assert.equal(asked, 1);
+});
+
+test("child session #367: text before the marker (pi's @file arguments) is kept in front", async () => {
+  const { session, input } = launchSetup();
+  session.onLaunchTurn(async () => "the request");
+  assert.deepEqual(await input(`<file>\n${MARKER}`), {
+    action: "transform",
+    text: "<file>\nthe request",
+  });
+});
+
+test("child session #367: with nothing to deliver the marker is handled, so no turn starts", async () => {
+  for (const provider of [
+    async () => undefined,
+    async () => {
+      throw new Error("runtime broke");
+    },
+    undefined,
+  ]) {
+    const { session, input } = launchSetup();
+    if (provider) session.onLaunchTurn(provider);
+    assert.deepEqual(await input(MARKER), { action: "handled" });
+  }
+  const { session, input } = launchSetup();
+  session.onLaunchTurn(async () => undefined);
+  assert.deepEqual(await input(`<file>\n${MARKER}`), { action: "transform", text: "<file>\n" });
+});
+
+test("child session #367: other input continues untouched, and is not taken for the marker", async () => {
+  const { session, input } = launchSetup();
+  let asked = 0;
+  session.onLaunchTurn(async () => {
+    asked += 1;
+    return "the request";
+  });
+  assert.deepEqual(await input("hello"), { action: "continue" });
+  assert.deepEqual(await input(MARKER, "extension"), { action: "continue" });
+  assert.equal(asked, 0);
+  assert.deepEqual(await input(MARKER), { action: "transform", text: "the request" });
+});
+
+test("child session #367: no launch turn after a reload, without a marker, or once disposed", async () => {
+  const reload = launchSetup("reload");
+  assert.equal(
+    reload.session.onLaunchTurn(async () => "x"),
+    false,
+  );
+  assert.deepEqual(await reload.input(MARKER), { action: "continue" });
+
+  const pi = new FakePi();
+  const plain = new PiChildSession(pi as unknown as PiChildHost);
+  pi.emit(
+    "session_start",
+    { reason: "startup" },
+    fakeCtx({ idle: true, aborts: 0, usage: undefined }),
+  );
+  assert.equal(
+    plain.onLaunchTurn(async () => "x"),
+    false,
+  );
+  assert.equal(pi.handlers.get("input")?.size ?? 0, 0, "no input handler without a marker");
+
+  const disposed = launchSetup();
+  let asked = 0;
+  disposed.session.onLaunchTurn(async () => {
+    asked += 1;
+    return "x";
+  });
+  const handler = [...disposed.pi.handlers.get("input")!][0]! as (
+    e: unknown,
+    c: ExtensionContext,
+  ) => unknown;
+  const marker = { type: "input", text: MARKER, source: "interactive" };
+  disposed.session.dispose();
+  assert.deepEqual(
+    await handler(marker, disposed.ctx),
+    { action: "continue" },
+    "a handler still called after dispose lets the input through",
+  );
+  assert.equal(asked, 0, "and does not ask the runtime");
+});
+
+test("child session #367: an adapter disposed while the runtime answers lets the input through", async () => {
+  const { session, input } = launchSetup();
+  let answer!: (text: string | undefined) => void;
+  session.onLaunchTurn(() => new Promise((resolve) => (answer = resolve)));
+  const result = input(MARKER);
+  session.dispose();
+  answer("the request");
+  assert.deepEqual(await result, { action: "continue" });
+});
+
+test("child session #367: until the launch turn starts, injections queue behind it with deliverAs", async () => {
+  const { session, input, pi, ctx } = launchSetup();
+  session.onLaunchTurn(async () => "the request");
+  await input(MARKER);
+  session.sendUserMessage("early steer", "steer");
+  session.sendUserMessage("early prompt", "prompt");
+  pi.emit("agent_start", {}, ctx);
+  pi.emit("agent_settled", { aborted: false }, ctx);
+  session.sendUserMessage("idle prompt", "prompt");
+  assert.deepEqual(pi.sent, [
+    { text: "early steer", options: { deliverAs: "steer" } },
+    { text: "early prompt", options: { deliverAs: "followUp" } },
+    { text: "idle prompt", options: undefined },
+  ]);
+});

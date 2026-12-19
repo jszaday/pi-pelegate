@@ -248,6 +248,15 @@ export interface ChildSession {
   model(): { id: string; thinking?: string } | undefined;
   /** Appends a custom entry to the child's own pi session (used for the context-retired marker). */
   appendEntry(customType: string, data: unknown): void;
+  /**
+   * Optional (#367): the host starts this session's first turn itself, once it can report that turn,
+   * and asks `provider` for its text. `provider` resolves with the text of the first owner record to
+   * inject, or undefined when there is none, and then the host starts no turn. Returns true when
+   * the host will ask (at most once); false when no such turn comes in this session, so nothing
+   * calls `provider` and every record is injected with `sendUserMessage`. A host without it is
+   * treated as returning false.
+   */
+  onLaunchTurn?(provider: () => Promise<string | undefined>): boolean;
 }
 
 /** A background task running in this process, as the child runtime reports it (pi-bg, if present). */

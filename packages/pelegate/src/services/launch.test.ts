@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
 import { approvalToolsFromEnv, APPROVAL_TOOLS_ENV as READER_ENV } from "../adapters/env-reader.ts";
 import { CLAUDE_CHILD_PREAMBLE } from "../core/claude-launch.ts";
+import { hasLaunchMarker, launchModel, PI_LAUNCH_MARKER } from "../core/launch-args.ts";
 import {
   buildLaunch,
   childEnv,
@@ -65,7 +66,39 @@ test("fresh launch argv follows design 4.3 in order, with clean env off", () => 
     "--thinking",
     "high",
     "--verbose",
+    "--",
+    PI_LAUNCH_MARKER,
   ]);
+});
+
+test("#367: a pi launch ends with the launch marker once, after --, and argv carries no request text", () => {
+  for (const session of [
+    { mode: "fresh", sessionId: "child-session" },
+    { mode: "resume", file: "/agent/sessions/x/1_abc.jsonl" },
+  ] as const)
+    for (const cleanEnv of [false, true]) {
+      const argv = buildLaunch(input({ session }, { cleanEnv })).params.argv;
+      assert.deepEqual(argv.slice(-2), ["--", PI_LAUNCH_MARKER], `${session.mode} ${cleanEnv}`);
+      assert.equal(argv.filter((a) => a === PI_LAUNCH_MARKER).length, 1);
+      assert.equal(argv.filter((a) => a === "--").length, 1);
+      assert.ok(hasLaunchMarker(argv));
+    }
+  // The builder has no request input at all: argv is the same whatever the mailbox holds.
+  assert.ok(!PI_LAUNCH_MARKER.startsWith("-") && !PI_LAUNCH_MARKER.startsWith("@"));
+});
+
+test("#367: extra args that already end options keep one --, and a positional prompt there stays first", () => {
+  const argv = buildLaunch(
+    input({}, { cleanEnv: false, extraArgs: ["--verbose", "--", "a prompt"] }),
+  ).params.argv;
+  assert.deepEqual(argv.slice(-4), ["--verbose", "--", "a prompt", PI_LAUNCH_MARKER]);
+  assert.equal(argv.filter((a) => a === "--").length, 1);
+  // A trailing flag pi does not know cannot take the marker as its value: -- comes between.
+  const flag = buildLaunch(input({}, { cleanEnv: false, extraArgs: ["--unknown-flag"] })).params
+    .argv;
+  assert.deepEqual(flag.slice(-3), ["--unknown-flag", "--", PI_LAUNCH_MARKER]);
+  const model = buildLaunch(input({ ownerModel: "a/b" }, { cleanEnv: false })).params.argv;
+  assert.equal(launchModel(model), "a/b", "the child's model check reads the same argv");
 });
 
 test("resume launches with --session <file> and never --session-id (F6)", () => {
@@ -311,6 +344,12 @@ const claudeInput = (patch: Partial<LaunchInput> = {}, launch: Record<string, un
     },
     launch,
   );
+
+test("#367: a claude launch carries no pi launch marker", () => {
+  const argv = buildLaunch(claudeInput({}, { cleanEnv: false })).params.argv;
+  assert.ok(!hasLaunchMarker(argv));
+  assert.ok(!argv.includes("--"));
+});
 
 test("a claude launch builds the frozen argv, with inline JSON that parses back to the contract", () => {
   const { params } = buildLaunch(
