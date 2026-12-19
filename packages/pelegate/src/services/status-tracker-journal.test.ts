@@ -132,7 +132,7 @@ test("status journal (#280): without the journal the store watch drives reloads 
   const { tracker, follower, scheduler, watch } = setup(t, { journal: false });
   await tracker.start();
   await settle();
-  assert.equal(watch.mock.callCount(), 1, "scan and shadow mode keep the store watch");
+  assert.equal(watch.mock.callCount(), 1, "scan mode keeps the store watch");
   assert.equal(follower.subscribers.size, 0);
   assert.equal(scheduler.subscribers.size, 0);
 });

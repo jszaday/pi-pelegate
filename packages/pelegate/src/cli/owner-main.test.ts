@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
@@ -47,7 +47,7 @@ function fixture(
   mkdirSync(agentDir, { recursive: true });
   const clock = new FakeClock(1700000000000);
   const logger = new CapturingLogger();
-  const settings = settingsWith(options.journal ? { journal: { mode: "shadow" } as never } : {});
+  const settings = settingsWith(options.journal ? { journal: { mode: "journal" } } : {});
   const hc = new FakeHc({ now: () => clock.now(), coreId: "core-1" });
   const store = new FileMailboxStore({
     mailboxRoot: join(agentDir, "pelegate", "mailboxes"),
@@ -407,8 +407,8 @@ test("close stops the services once and is idempotent", async (t) => {
 });
 
 // #254: cli/main.ts builds one journal per process and passes it as `journal`; the owner's stores must
-// announce through it, and the owner side builds its shadow from its host id.
-test("the owner's stores announce their writes through the journal dep, and the shadow reads it", async (t) => {
+// announce through it.
+test("the owner's stores announce their writes through the journal dep", async (t) => {
   const x = fixture(t, { journal: true });
   await x.owner.started;
   const out = await x.call("delegate_agent", {
@@ -422,11 +422,6 @@ test("the owner's stores announce their writes through the journal dep, and the 
   assert.equal(series.length, 1, "one series for the owner process");
   assert.ok(series[0]!.notices.length > 0);
   await x.owner.close();
-  assert.equal(
-    readdirSync(join(x.agentDir, "pelegate", "journal", "stats")).length > 0,
-    true,
-    "the shadow built from the journal's host id wrote its counters at close",
-  );
 });
 
 test("without a journal dep the owner writes no journal (negative control)", async (t) => {

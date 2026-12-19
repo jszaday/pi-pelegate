@@ -1,16 +1,15 @@
 // What explains a change no notice announced (docs/design-mailbox-journal.md sections 7.2 and 13,
-// slices 6 and 7). Shared by the shadow comparison (store/journal-shadow.ts) and the owner's
-// unannounced-writer alert (services/journal-alerts.ts, through the MissAttribution port).
+// slices 6 and 7), for the owner's unannounced-writer alert (services/journal-alerts.ts, through
+// the MissAttribution port).
 //
 // Decisions:
-// - The shadow's rule (explainsMiss): a miss is explained, so not blamed on an older build, by a
-//   fresh presence record that reports dropped notices or a failing writer (a closed writer's record
-//   kept as evidence included, #271), or by a fresh record of this host whose writer is proven dead
-//   by its series lock (#291). The rule and its residuals are the shadow's (section 13, slice 6);
-//   it moved here unchanged, so the shadow's counters stay comparable with slice 6a's.
-// - The alert's rule (writerFailedOrDied) leaves the reported drops out: the count is cumulative
-//   for a writer's life, so one old drop would excuse every later miss on the data root; the
-//   follower reports a rise in it as a `drops` reason, which the alert reads instead. A record
+// - A miss is explained, so not blamed on an older build, by a fresh presence record of a failing
+//   writer (a closed writer's record kept as evidence included, #271), or by a fresh record of this
+//   host whose writer is proven dead by its series lock (#291). The rule and its residuals were
+//   first the removed shadow comparison's (section 13, slice 6).
+// - The reported drops are left out: the count is cumulative for a writer's life, so one old drop
+//   would excuse every later miss on the data root; the follower reports a rise in it as a `drops`
+//   reason, which the alert reads instead. A record
 //   counts when it was fresh at the start of the interval the change was made in, or later, so a
 //   writer that died early in a reconcile interval is still judged by its series lock when the
 //   change is judged, up to journal.reconcileMs plus journal.noticeGraceMs later.
@@ -70,36 +69,26 @@ export class RegistryAttribution implements MissAttribution {
     this.#fs = options.fs ?? nodeJournalFs;
   }
 
-  /**
-   * The shadow's rule: whether a fresh registry record explains a miss. It reports dropped notices
-   * or a failing writer, or it is this host's and its writer is proven dead (#291).
-   */
-  explainsMiss(now: number): boolean {
-    return this.#explains(now, true);
-  }
-
   // TODO(#315): a writer on another host killed between a store write and its notice cannot be
   // proven dead from here, so its lost notices raise the owner's "update pelegate" alert (once per
   // journal.quietWindowMs) although nothing older is running; the miss itself is found by the
   // reconcile scan and nothing is lost.
   writerFailedOrDied(since: number): boolean {
-    return this.#explains(since, false);
+    return this.#explains(since);
   }
 
   /**
-   * A record fresh at `asOf` (or later) whose writer is failing, reports drops (`drops`), or is
-   * proven dead. The reported state is read first; a death is proven only when none explains the
-   * miss, since the proof costs a lock read per record.
+   * A record fresh at `asOf` (or later) whose writer is failing or proven dead. The reported state
+   * is read first; a death is proven only when none explains the miss, since the proof costs a lock
+   * read per record.
    */
-  #explains(asOf: number, drops: boolean): boolean {
+  #explains(asOf: number): boolean {
     try {
       const { records, listed, complete } = this.#fresh(asOf);
       const unexplained: { key: string; host: string; record: RegistryRecord; at: number }[] = [];
       for (const entry of records) {
-        const dropped = entry.record.stats?.dropped;
         // A writer in state failing explains a miss before it has counted anything.
         if (entry.record.stats?.state === "failing") return true;
-        if (drops && typeof dropped === "number" && dropped > 0) return true;
         unexplained.push(entry);
       }
       // A record gone from a complete listing needs no memory of its proof.

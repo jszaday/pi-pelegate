@@ -119,8 +119,8 @@ export async function openJournalWriteWorld(
                 },
               }
             : real;
-      // The default is scan; the notifier under test is the shadow-mode one.
-      const settings = fixtures.settingsWith({ journal: { mode: "shadow" } });
+      // Named, not the default: a tree whose default was scan announces in any other mode.
+      const settings = fixtures.settingsWith({ journal: { mode: "journal" } });
       notifier = notifierMod.createJournalNotifier({
         dataRoot,
         settings: () => settings,

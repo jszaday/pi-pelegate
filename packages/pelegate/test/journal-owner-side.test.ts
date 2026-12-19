@@ -183,12 +183,12 @@ async function ownerSide(
   };
 }
 
-// The wiring of the checklist on #281: one scheduler, the journal to both consumers with no
-// shadow, the start order and the stop. Mutations tried: the status tracker built without
+// The wiring of the checklist on #281: one scheduler, the journal to both consumers, the start
+// order and the stop. Mutations tried: the status tracker built without
 // `journal` (it opens the store watch: `opened` fails); the scheduler not started (no start scan:
 // `scans` fails); the scheduler not stopped in stopServices (the interval still scans after stop).
 {
-  test("owner side: journal mode wires both consumers to the follower and one reconcile scheduler, with no shadow", async (t) => {
+  test("owner side: journal mode wires both consumers to the follower and one reconcile scheduler", async (t) => {
     const s = await ownerSide(t);
     assert.equal(
       s.subscribers.size,
@@ -203,12 +203,6 @@ async function ownerSide(
     assert.equal(s.subscribers.size, 0, "stopServices unsubscribes every one");
     await s.tick(s.settings.journal.reconcileMs * 2);
     assert.equal(s.scans.length, 2, "and stops the scheduler");
-    assert.equal(existsSync(join(s.w.dir, "journal", "stats")), false, "no shadow wrote counters");
-    assert.equal(
-      s.w.logger.at("info").some((l) => /journal shadow: summary/.test(l.message)),
-      false,
-      "and none logged a summary",
-    );
   });
 }
 

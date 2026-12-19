@@ -91,7 +91,7 @@ function listTree(dir: string, prefix = ""): string[] {
 
 async function delegateOnce(
   t: Parameters<typeof rootWorld>[0],
-  mode: "shadow" | "scan",
+  mode: "journal" | "scan",
 ): Promise<string[]> {
   const world = rootWorld(t);
   world.writeSettings({ journal: { mode } });
@@ -105,23 +105,19 @@ async function delegateOnce(
   return listTree(join(world.agentDir, "pelegate", "journal"));
 }
 
-test("owner and child roots each give their stores a journal notifier: one series each, shadow stats at close (#254)", async (t) => {
-  const files = await delegateOnce(t, "shadow");
+test("owner and child roots each give their stores a journal notifier: one series each (#254)", async (t) => {
+  const files = await delegateOnce(t, "journal");
   assert.equal(
     files.filter((f) => f.endsWith(".seg")).length,
     2,
     `owner and child series: ${files}`,
   );
-  assert.ok(
-    files.some((f) => f.startsWith("stats/")),
-    `the owner side's shadow wrote its counters: ${files}`,
-  );
 });
 
-test("owner and child roots in scan mode write no journal series and no shadow stats (negative control)", async (t) => {
+test("owner and child roots in scan mode write no journal series (negative control)", async (t) => {
   const files = await delegateOnce(t, "scan");
   assert.deepEqual(
-    files.filter((f) => f.endsWith(".seg") || f.startsWith("stats/")),
+    files.filter((f) => f.endsWith(".seg")),
     [],
   );
 });

@@ -23,7 +23,7 @@ export const appendWakesEarly = APPEND_WAKES_EARLY.includes(process.platform);
 
 /** A fresh journal directory under the test temp root, removed after the test. */
 export function journalDir(t: TestContext): string {
-  const root = mkdtempSync(join(tmpdir(), "pelegate-shadow-"));
+  const root = mkdtempSync(join(tmpdir(), "pelegate-journal-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   return join(root, "journal");
 }

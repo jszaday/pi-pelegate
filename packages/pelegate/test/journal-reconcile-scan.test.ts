@@ -2,7 +2,7 @@
 // that a writer with no journal hook creates under a root timestamp the file system hides (an NFS
 // attribute cache) is found by the scheduler's scan within journal.reconcileMs, while the watch poll's
 // cached root listing still hides it, and the watch poll sees it on its next tick after the scan. In
-// scan and shadow modes the ordinary poll finds such a mailbox too, after mailbox.rootRelistMaxMs; the
+// scan mode the ordinary poll finds such a mailbox too, after mailbox.rootRelistMaxMs; the
 // settings here put that bound far past the reconcile interval, so only the reconcile path can find it
 // in time.
 import assert from "node:assert/strict";

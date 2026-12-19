@@ -44,7 +44,7 @@
 //   missed a change, and a missed record with no state write is found only by a full read. A batch
 //   of a journal not followed (`active` false) names nothing, so it reads nothing; the reconcile
 //   scheduler's recovery scan covers the return, and the periodic scan stays the last fallback.
-//   Without `journal` (scan and shadow modes) the store watch drives reloads as before.
+//   Without `journal` (scan mode) the store watch drives reloads as before.
 // - hc events carry a sequence number. An event at or below the last snapshot's, or at or below
 //   the last event applied for its terminal, is already reflected and is dropped: replayed after a
 //   reconnect, a stale `finished` would otherwise settle a live agent.
@@ -141,7 +141,7 @@ export interface StatusTrackerDeps extends CommonDeps {
    * when the journal may have missed one. `start` subscribes to both, so the root starts the
    * scheduler after it (a scheduler with no subscriber skips its scans). The tracker never polls
    * the follower; the owner watcher's journal path does, so pass `journal` to both. Absent: the
-   * store watch, as in `scan` and `shadow` mode.
+   * store watch, as in `scan` mode.
    */
   journal?: { follower: JournalFollower; reconcile: ReconcileScheduler };
 }
@@ -269,8 +269,8 @@ export class StatusTrackerService implements StatusTracker {
     this.#project();
     const { journal } = this.#d;
     if (journal === undefined) {
-      // TODO(#320): the store watch drives reloads only in scan and shadow mode, the transition's
-      // escape hatches; remove it with them.
+      // TODO(#320): the store watch drives reloads only in scan mode, the transition's escape
+      // hatch; remove it with that mode.
       guard.own(
         store.watchAll(
           guard.callback(() => this.#onStoreChange()),

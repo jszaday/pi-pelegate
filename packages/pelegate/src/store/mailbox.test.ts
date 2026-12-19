@@ -44,12 +44,7 @@ import {
 import type { RejectedRecord } from "../ports/store.ts";
 import { DEFAULTS } from "../settings/schema.ts";
 import { claimProcessLock, lockQueuePath } from "./lock.ts";
-import {
-  FileMailboxStore,
-  MailboxError,
-  contentChanges,
-  mailboxSequenceLockPath,
-} from "./mailbox.ts";
+import { FileMailboxStore, MailboxError, mailboxSequenceLockPath } from "./mailbox.ts";
 import { CapturingLogger } from "../../test/support/service-harness.ts";
 import { MAILBOX_DIR_LENGTH } from "./paths.ts";
 
@@ -2434,46 +2429,4 @@ test("a store whose roots sit under a symlinked directory (macOS /tmp) works on 
     rmSync(holder, { recursive: true, force: true });
     rmSync(real, { recursive: true, force: true });
   }
-});
-
-test("watch says what changed: state, a record added and gone, processed marks; the counter alone is nothing (#289, #293)", async () => {
-  ws.store.writeState(box(), agentState());
-  const seen: (readonly string[])[] = [];
-  const stop = ws.store.watch(box(), (changes) => seen.push(changes()));
-  const tick = () => ws.clock.advance(ws.settings.mailbox.watchFallbackPollMs * 3);
-  const last = () => [...(seen.at(-1) ?? [])].sort();
-  try {
-    const stored = await ws.store.append(box(), "request", request(1));
-    tick();
-    assert.deepEqual(last(), ["record:to-child"]);
-    await ws.store.markProcessed(box(), "child", stored.record.id);
-    tick();
-    assert.deepEqual(last(), ["processed"]);
-    ws.store.writeState(box(), agentState({ lifecycle: "settled" }));
-    tick();
-    assert.deepEqual(last(), ["state"]);
-    ws.store.delete(box(), "request", stored.record.id);
-    tick();
-    assert.deepEqual(last(), ["deleted:to-child"]);
-    // An append's counter moves before its record is renamed in: that step alone is no change, so
-    // a notice matched to it cannot leave the rename after it without one.
-    const calls = seen.length;
-    writeFileSync(join(box(), "to-child", ".seq"), "99");
-    tick();
-    assert.ok(
-      seen.slice(calls).every((c) => c.length === 0),
-      JSON.stringify(seen.slice(calls)),
-    );
-    writeFileSync(join(box(), "stray.txt"), "x");
-    tick();
-    assert.deepEqual(last(), ["other"]);
-  } finally {
-    stop();
-  }
-});
-
-test("contentChanges reads a signature of another shape as other", () => {
-  assert.deepEqual(contentChanges("a:1/1/1|.seq:1/1/1", "a:1/1/1|.seq:2/1/1", ["to-child"]), []);
-  assert.deepEqual(contentChanges("x", "y", ["to-child"]), ["other"]);
-  assert.deepEqual(contentChanges("same|same", "same|same", ["to-child"]), []);
 });

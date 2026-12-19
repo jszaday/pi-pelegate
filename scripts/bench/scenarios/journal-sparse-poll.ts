@@ -2,15 +2,15 @@
 // fs.watch watches nothing, as on a network file system where inotify never sees another host's
 // write, so every change is found by the owner's poll (design section 3), and time is a fake clock
 // that the scenario advances, so the poll's backoff, the status tracker's coalescing and periodic
-// scan, the shadow's grace window and the journal's timers run at their shipped intervals and the
+// scan and the journal's timers run at their shipped intervals and the
 // whole run repeats, apart from a few extra state reads per run on large trees (at most 6 in
 // 1.88 million metadata calls at 1024 idle mailboxes; the cause is not pinned down). The owner is the tree's own OwnerSide (sparse-history-world.ts).
 //
 // Unit of work: one owner tick, a fixed slice of owner time (`tickMs`, 1000 ms: the shipped base
 // poll interval, mailbox.watchFallbackPollMs, fixed so it does not move with a tree's settings).
-// Fixed time rather than one poll firing, so scan and shadow mode (the walk backing off to
-// watchFallbackPollMaxMs, the shadow's reads per notice grace, journal mode's follower poll and its
-// reconcile scan) compare over equal owner time. In journal mode the window must be a whole
+// Fixed time rather than one poll firing, so scan and journal mode (the walk backing off to
+// watchFallbackPollMaxMs, journal mode's follower poll and its reconcile scan) compare over equal
+// owner time. In journal mode the window must be a whole
 // multiple of journal.reconcileMs, so it holds the same share of the reconcile scan whatever its
 // phase; the scenario refuses another window in that mode (#281).
 //
@@ -18,7 +18,7 @@
 // function by name, `metaOps`, `read.*`, `direntsListed`), the active agents' writes and their
 // journal excluded. Totals that are not work per tick sit in `info`, where run.ts does not divide
 // or judge them: `info.missed` the writes not discovered by the end of the settle (below; not
-// "never discovered"), `info.shadow` the journal shadow's counters at close (shadow mode only).
+// "never discovered").
 // `info.latencyMs` is write-to-discovery latency in owner (fake-clock) milliseconds, over the
 // discovered writes only (`n` per kind): for `record`, an owner message until the owner watcher
 // hands it to the owner's notices; for `state`, a state write until the status view shows its
@@ -40,10 +40,9 @@
 // and read history's cost from the slope. A window shorter than `messageEveryMs` holds a message
 // from some agents and not others, so its figure depends on the seed. After the window the clock
 // runs on, quiet, for the settle: by default mailbox.watchFallbackPollMaxMs +
-// mailbox.noticeCoalesceMs + ui.statusReloadCoalesceMs + 2 x journal.noticeGraceMs of owner time,
-// long enough for a scan- or shadow-mode owner to find every write (a backed-off poll, the
-// coalescing windows) and for the shadow to settle its comparisons (two notice grace windows). That
-// settle is not counted; a write still undiscovered at its end is in `info.missed`, and
+// mailbox.noticeCoalesceMs + ui.statusReloadCoalesceMs of owner time, long enough for a scan-mode
+// owner to find every write (a backed-off poll, the coalescing windows). That settle is not
+// counted; a write still undiscovered at its end is in `info.missed`, and
 // `info.pendingAtWindowEnd` holds those undiscovered when the window closed (the owner's backlog
 // then). `settleMs` overrides the settle. In journal mode the default settle adds one
 // journal.reconcileMs, so a write found only by the reconcile scan (an older build's, `unannounced`)
@@ -148,9 +147,6 @@ export default {
       settings.mailbox.watchFallbackPollMaxMs +
         settings.mailbox.noticeCoalesceMs +
         settings.ui.statusReloadCoalesceMs +
-        // The shadow's comparisons settle within two grace windows. At the shipped settings the
-        // poll's backoff already covers them; the term keeps them covered where it would not.
-        2 * (settings.journal?.noticeGraceMs ?? 0) +
         // Journal mode: one reconcile scan, the bound for a write no notice announced, and with
         // unannounced writers the wait before the owner alerts about them.
         (readsNotices
@@ -167,14 +163,10 @@ export default {
     await clock.advanceAsync(settleMs);
     const missed = { state: world.pendingOf("state"), record: world.pendingOf("record") };
     const alerts = world.journalAlerts();
-    const shadow = await world.stop();
+    await world.stop();
 
     if (inWindow.state + inWindow.record === 0)
       throw new Error("journal-sparse-poll: the window made no write; raise windowMs");
-    if (p.mode === "shadow" && shadow === undefined)
-      throw new Error(
-        `journal-sparse-poll: mode ${p.mode} logged no journal shadow summary at close; the owner built no shadow, so the scenario measures nothing of the journal`,
-      );
     if (readsNotices && alerts === undefined)
       throw new Error(
         `journal-sparse-poll: mode ${p.mode} built no journal alerts; the owner does not read notices, so the scenario measures nothing of the journal`,
@@ -197,7 +189,6 @@ export default {
         },
         pendingAtWindowEnd,
         missed,
-        shadow,
         alerts,
         startup,
         problems: world.problems.slice(0, 20),

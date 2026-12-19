@@ -6,7 +6,7 @@
 // The owner is built by the tree's own composition code, unchanged: `buildStores` and `OwnerSide`
 // from runtime/owner-side.ts, with the process journal from store/journal-notifier.ts, started with
 // `OwnerSide.start` as the pi and Claude Code owner roots start it. So the store's watch and poll,
-// the owner watcher (and its journal shadow) and the status tracker's reload are measured as they
+// the owner watcher and the status tracker's reload are measured as they
 // ship, and a later tree whose owner reads the journal (#255) is measured by the same scenario with
 // `mode: "journal"`: the mode is only the `journal.mode` setting handed to that code.
 //
@@ -15,8 +15,8 @@
 // `foreignIdle` more in other scopes); plus `active` running agents with hc terminals. The active
 // agents are other processes: they write through a store of their own, with a journal of their own
 // (a second series, as a child process has), and the first `unannounced` of them through a store
-// with no journal at all, standing in for an older build (the shadow must count those as
-// unannounced: the negative control for its agreement counters). Their writes, and every timer of
+// with no journal at all, standing in for an older build (journal mode's alerts must count those
+// as unannounced). Their writes, and every timer of
 // their journal, run inside `excluded`, so the counters hold the owner's work only.
 //
 // Parameters: JSON in PELEGATE_BENCH_SPARSE (run.ts passes the environment to its children), over
@@ -95,7 +95,7 @@ const DEFAULTS: SparseParams = {
   // ui.presentationMinIntervalMs when the scenario was written, fixed so the workload does not move
   // with a tree's settings.
   tickMs: 1_000,
-  // The defaults suit scan and shadow mode. Journal mode's reconcile scan runs at its start
+  // The defaults suit scan mode. Journal mode's reconcile scan runs at its start
   // (counted as startup) and then every journal.reconcileMs (60 s), so a window that is not a whole
   // multiple of journal.reconcileMs would hold a phase-dependent share of it: the poll scenario
   // refuses such a window in that mode (give windowMs, e.g. 60000, for every mode compared), and
@@ -127,7 +127,7 @@ export function sparseParams(smoke: boolean | undefined): SparseParams {
       given = JSON.parse(raw) as Partial<SparseParams>;
     } catch (error) {
       throw new Error(
-        `${PARAMS_ENV} is not JSON (${(error as Error).message}); pass an object such as {"mode":"shadow","idle":1024}.`,
+        `${PARAMS_ENV} is not JSON (${(error as Error).message}); pass an object such as {"mode":"journal","idle":1024}.`,
       );
     }
   }
@@ -185,8 +185,6 @@ const FOLLOW_UP_CEILING_MS = 30_000;
 const uuid = (n: number): string => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 const OWNER = "bench-owner";
 const HOST = { ok: true as const, hostId: "bench-host", hostname: "bench" };
-/** The info line the journal shadow logs at close; its fields are the shadow's counters. */
-const SHADOW_SUMMARY = /journal shadow: summary at close/;
 
 /** Deterministic offsets in [0, 1): mulberry32. */
 export function random(seed: number): () => number {
@@ -490,10 +488,10 @@ export interface SparseWorld {
   /** Discovery so far: latency per write kind, and writes still waiting. */
   latencies: Record<WriteKind, number[]>;
   pendingOf(kind: WriteKind): number;
-  /** Stops the owner and the writers; returns the shadow's counters (undefined without a shadow). */
-  stop(): Promise<Record<string, number> | undefined>;
+  /** Stops the owner and the writers. */
+  stop(): Promise<void>;
   /**
-   * The owner's journal alerts' counters in journal mode (#281); undefined in scan and shadow mode,
+   * The owner's journal alerts' counters in journal mode (#281); undefined in scan mode,
    * or on a tree without them.
    */
   journalAlerts(): Record<string, number> | undefined;
@@ -664,12 +662,9 @@ export async function openSparseWorld(
   const agentDir = join(ctx.tmpDir, "agent");
   mkdirSync(agentDir, { recursive: true });
   const problems: string[] = [];
-  let shadowSummary: Record<string, number> | undefined;
   const logger = {
     debug() {},
-    info(message: string, fields?: Record<string, unknown>) {
-      if (SHADOW_SUMMARY.test(message)) shadowSummary = { ...(fields as Record<string, number>) };
-    },
+    info() {},
     warn(message: string) {
       problems.push(`warn: ${message}`);
     },
@@ -996,7 +991,6 @@ export async function openSparseWorld(
       await side.coalescer.stop();
       meter.excludedSync(() => writerJournal?.close());
       ownerJournal?.close();
-      return shadowSummary;
     },
   };
 }

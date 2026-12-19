@@ -1,6 +1,5 @@
-// What explains a missing notice (#281). The shadow's rule (`explainsMiss`) moved here from the
-// shadow unchanged and is covered by the shadow's tests, the death proof (#291) included; these
-// cover where the alert's rule (`writerFailedOrDied`) differs from it.
+// What explains a missing notice (#281): the alert's rule (`writerFailedOrDied`), the death proof
+// (#291) included.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -30,12 +29,11 @@ function setup(t: test.TestContext) {
 const AT = 1_700_000_000_000;
 
 // The #281 review: the drop count is cumulative for a writer's life, so one old drop would excuse
-// every later miss. Mutation: writerFailedOrDied reading drops as explainsMiss does. Fails below.
-test("a writer's reported drops excuse no miss for the alert; they still do for the shadow", (t) => {
+// every later miss. Mutation: writerFailedOrDied reading a reported drop as an excuse. Fails below.
+test("a writer's reported drops excuse no miss", (t) => {
   const { dir, attribution } = setup(t);
   writeRegistry(dir, "busy", { refreshedAt: AT, dropped: 1, pid: 31 }, "host-b");
   assert.equal(attribution.writerFailedOrDied(AT), false);
-  assert.equal(attribution.explainsMiss(AT), true, "the shadow's cumulative rule");
 });
 
 // Mutation: the failing state not read. Fails below.
@@ -87,7 +85,6 @@ test("an absent registry reads as nothing, and nothing throws", (t) => {
     hostId: HOST,
     settings: () => settings,
   });
-  assert.equal(attribution.explainsMiss(0), false);
   assert.equal(attribution.writerFailedOrDied(0), false);
 });
 

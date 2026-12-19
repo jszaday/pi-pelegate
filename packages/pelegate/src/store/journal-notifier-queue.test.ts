@@ -56,7 +56,7 @@ afterEach(() => {
 
 function make(journal: Record<string, unknown> = {}, patch: Partial<JournalNotifierOptions> = {}) {
   const settings = settingsWith({
-    journal: { mode: "shadow", retryMs: RETRY_MS, ...journal } as never,
+    journal: { mode: "journal", retryMs: RETRY_MS, ...journal } as never,
   });
   const logger: Logger = {
     debug() {},
@@ -256,7 +256,7 @@ test("close in an episode that already warned does not warn again, and still cou
   assert.equal(infos.filter((m) => /4 pending notices/.test(m)).length, 1);
 });
 
-// Dropped notices as evidence for the owner's shadow (#271).
+// Dropped notices as evidence for the owner's journal alerts and reconcile scan (#271).
 type Rec = { closedAt?: number; refreshedAt: number; stats: { dropped: number; state: string } };
 const records = () => readRegistry(dir) as unknown as Rec[];
 /** Opens the series with one notice, then overflows the queue by `over` in one turn. */

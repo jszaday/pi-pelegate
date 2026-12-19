@@ -32,7 +32,6 @@ import type {
 } from "../ports/records.ts";
 import type { Clock, Logger, TimerHandle, Unsubscribe } from "../ports/runtime.ts";
 import type {
-  ContentChange,
   MailboxChange,
   MailboxChangeSink,
   MailboxEntry,
@@ -1014,18 +1013,14 @@ export class FileMailboxStore implements MailboxStore {
 
   // -- watching ------------------------------------------------------------------------------
 
-  watch(
-    mailbox: MailboxId,
-    onChange: (changes: () => readonly ContentChange[]) => void,
-  ): Unsubscribe {
+  watch(mailbox: MailboxId, onChange: () => void): Unsubscribe {
     const path = this.#assertManaged(mailbox);
     const directories = this.#directories;
     const dirs = [path, ...directories.map((d) => join(path, d))];
     return this.#observe(
       () => dirs,
       () => dirs.map((dir) => directorySignature(dir)).join("|"),
-      // The diff is pure string work on the two reads already made, and runs only if asked for.
-      (previous, next) => onChange(() => contentChanges(previous, next, directories)),
+      onChange,
     );
   }
 
@@ -1760,62 +1755,6 @@ function directorySignature(directory: string): string {
     .sort()
     .map((name) => `${name}:${fileSignature(join(directory, name))}`)
     .join(",");
-}
-
-const STATE_FILES: ReadonlySet<string> = new Set([STATE_FILE, BOOTSTRAP_FILE, STARTUP_FILE]);
-const PROCESSED_FILES: ReadonlySet<string> = new Set(SIDES.map(processedFile));
-
-/** A directory signature's entries, by name; a name never holds ',' and a file signature never ':'. */
-function signatureEntries(directory: string): Map<string, string> {
-  const entries = new Map<string, string>();
-  if (directory === "") return entries;
-  for (const entry of directory.split(",")) {
-    const at = entry.lastIndexOf(":");
-    entries.set(entry.slice(0, at), entry.slice(at + 1));
-  }
-  return entries;
-}
-
-/**
- * What changed between two signatures of one mailbox that `watch` read: the mailbox directory's
- * signature, then each kind directory's, joined by '|'. Signatures of another shape (a file name
- * holding a separator) come back as `other`, which every notice explains.
- */
-export function contentChanges(
-  previous: string,
-  next: string,
-  directories: readonly string[],
-): ContentChange[] {
-  if (previous === next) return [];
-  const before = previous.split("|");
-  const after = next.split("|");
-  const parts = directories.length + 1;
-  if (before.length !== parts || after.length !== parts) return ["other"];
-  const found = new Set<ContentChange>();
-  for (let i = 0; i < parts; i++) {
-    if (before[i] === after[i]) continue;
-    const old = signatureEntries(before[i]!);
-    const now = signatureEntries(after[i]!);
-    const directory = i === 0 ? undefined : directories[i - 1]!;
-    const classify = (name: string, was: string | undefined, is: string | undefined): void => {
-      if (was === is) return;
-      if (directory === undefined) {
-        // A kind directory's own entry moves with its content, which its own part reports.
-        if (directories.includes(name)) return;
-        found.add(
-          STATE_FILES.has(name) ? "state" : PROCESSED_FILES.has(name) ? "processed" : "other",
-        );
-        return;
-      }
-      // The counter moves before the record is renamed in: the rename is the change (#293).
-      if (name === SEQ_FILE) return;
-      if (!parseRecordFileName(name) || (was !== undefined && is !== undefined)) found.add("other");
-      else found.add(is === undefined ? `deleted:${directory}` : `record:${directory}`);
-    };
-    for (const [name, is] of now) classify(name, old.get(name), is);
-    for (const [name, was] of old) if (!now.has(name)) classify(name, was, undefined);
-  }
-  return [...found];
 }
 
 function assertValid(schema: TSchema, value: unknown, what: string): void {

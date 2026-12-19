@@ -52,7 +52,7 @@ const logger = (): Logger => ({
 });
 
 function build(extra: Record<string, unknown> = {}) {
-  journal = { mode: "shadow", retryMs: RETRY_MS, ...extra };
+  journal = { mode: "journal", retryMs: RETRY_MS, ...extra };
   const settings = settingsWith({ journal: journal as never });
   notifier = createJournalNotifier({
     dataRoot: dir,

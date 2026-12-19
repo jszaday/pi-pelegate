@@ -7,7 +7,6 @@ import assert from "node:assert/strict";
 import { basename } from "node:path";
 import test from "node:test";
 import type { ChangedMailbox, JournalBatch, JournalSubscriber } from "../ports/journal-follower.ts";
-import type { JournalShadow } from "../ports/journal-shadow.ts";
 import type { MailboxStore } from "../ports/store.ts";
 import {
   addAgent,
@@ -492,40 +491,6 @@ test("an owner with no child, or only settled ones, holds nothing", async (t) =>
   await settle();
   await settled.tick();
   assert.equal(settled.follower.taken, 0, "settled and exited children need no early poll");
-});
-
-const noShadow: JournalShadow = {
-  observe: () => undefined,
-  poll: () => undefined,
-  stats: () => {
-    throw new Error("not read here");
-  },
-  close: () => undefined,
-};
-
-// Shadow is a different mode: it compares the walk's changes with notices, and the journal path makes
-// none, so a shadow given with it would only poll and write counters of notices alone. Mutation
-// tried: `shadow?: JournalShadow` on the journal arm of OwnerWatcherDeps (the expect-error goes
-// unused and typecheck fails); the constructor's check removed (no throw).
-test("a shadow with the journal path is refused by the types and at run time", (t) => {
-  const w = serviceWorld({ settings: settingsWith() });
-  t.after(w.cleanup);
-  const journal = {
-    follower: new StubFollower(),
-    reconcile: { subscribe: () => () => undefined },
-  };
-  assert.throws(
-    () =>
-      // @ts-expect-error -- the journal path takes no shadow
-      new OwnerWatcher({
-        ...w.deps,
-        store: w.store,
-        notifier: w.notifier,
-        journal,
-        shadow: noShadow,
-      }),
-    /both given/,
-  );
 });
 
 // Section 7.1: record the series' ends, then walk, then tail. Mutation tried: #pollJournal moved

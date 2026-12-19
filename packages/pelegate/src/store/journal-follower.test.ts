@@ -22,10 +22,10 @@ import { settingsWith } from "../../test/support/store-fixtures.ts";
 import type { JournalBatch, JournalFollower } from "../ports/journal-follower.ts";
 import { createJournalFollower } from "./journal-follower.ts";
 
-function build(dir: string, over: { fs?: JournalFs; mode?: "scan" | "shadow" | "journal" } = {}) {
+function build(dir: string, over: { fs?: JournalFs; mode?: "scan" | "journal" } = {}) {
   const clock = new FakeClock(1700000000000);
   const logger = new CapturingLogger();
-  const settings = settingsWith({ journal: { mode: over.mode ?? "shadow" } });
+  const settings = settingsWith({ journal: { mode: over.mode ?? "journal" } });
   const follower = createJournalFollower({
     journalDir: dir,
     settings: () => settings,
@@ -162,7 +162,7 @@ test("a subscriber that throws affects neither the others nor the follower", (t)
   const w = openSeries(dir, "s1");
   const clock = new FakeClock(1700000000000);
   const logger = new CapturingLogger();
-  const settings = settingsWith({ journal: { mode: "shadow" } });
+  const settings = settingsWith({ journal: { mode: "journal" } });
   const follower = createJournalFollower({
     journalDir: dir,
     settings: () => settings,
@@ -267,24 +267,18 @@ test("a live writer whose registry reports new drops is a reason to reconcile, o
 // #281: journal mode acts on a drops reason (a reconcile scan follows), so the registry is
 // read every journal.registryRefreshMs, not only while a series is quiet. Mutation tried: the
 // per-poll registry read removed. Fails: no drops reason while the series is busy.
-test("in journal mode a live writer's new drops are a reason even while its series is busy", (t) => {
-  for (const mode of ["journal", "shadow"] as const) {
-    const dir = journalDir(t);
-    writeMarker(dir);
-    const busy = openSeries(dir, "busy");
-    const { follower, batches, clock, settings } = build(dir, { mode });
-    t.after(() => follower.close());
-    follower.poll();
-    clock.advance(settings.journal.registryRefreshMs);
-    busy.append(notice(mailboxName(1)));
-    writeRegistry(dir, "busy", { refreshedAt: clock.now(), dropped: 1 });
-    follower.poll();
-    assert.deepEqual(
-      kinds(last(batches)),
-      mode === "shadow" ? [] : ["drops"],
-      `${mode}: ${mode === "shadow" ? "shadow reads the registry only for quiet series" : "read every refresh"}`,
-    );
-  }
+test("a live writer's new drops are a reason even while its series is busy", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const busy = openSeries(dir, "busy");
+  const { follower, batches, clock, settings } = build(dir);
+  t.after(() => follower.close());
+  follower.poll();
+  clock.advance(settings.journal.registryRefreshMs);
+  busy.append(notice(mailboxName(1)));
+  writeRegistry(dir, "busy", { refreshedAt: clock.now(), dropped: 1 });
+  follower.poll();
+  assert.deepEqual(kinds(last(batches)), ["drops"]);
 });
 
 test("scan mode and an absent journal are inert batches that read nothing", (t) => {
@@ -326,7 +320,7 @@ test("a poll that fails part-way delivers what it read, marked incomplete, and t
   openSeries(dir, "s2");
   // A failure outside any one series (here reading the settings that open a series) ends the pass;
   // a series that cannot be read no longer does (#309, below).
-  const base = settingsWith({ journal: { mode: "shadow" } });
+  const base = settingsWith({ journal: { mode: "journal" } });
   let broken = true;
   const journal = { ...base.journal };
   Object.defineProperty(journal, "tailReopenAttempts", {
@@ -798,7 +792,7 @@ test("a series that existed at the first poll is history; one created later is r
   writeMarker(dir);
   const old = openSeries(dir, "old");
   for (let n = 1; n <= 3; n++) old.append(notice(mailboxName(n)));
-  const { follower, batches } = build(dir, { mode: "journal" });
+  const { follower, batches } = build(dir);
   t.after(() => follower.close());
   follower.poll();
   assert.deepEqual(mailboxes(last(batches)), [], "history is skipped, not replayed");
@@ -814,7 +808,7 @@ test("a torn tail that later completes is counted as completed, not as a gap", (
   const dir = journalDir(t);
   writeMarker(dir);
   const w = openSeries(dir, "s1");
-  const { follower, batches } = build(dir, { mode: "journal" });
+  const { follower, batches } = build(dir);
   t.after(() => follower.close());
   follower.poll();
   w.append(notice(mailboxName(1)));
@@ -841,7 +835,7 @@ test("a torn tail that never completes becomes a gap, not a completion", (t) => 
   const dir = journalDir(t);
   writeMarker(dir);
   const w = openSeries(dir, "s1");
-  const { follower, batches, settings } = build(dir, { mode: "journal" });
+  const { follower, batches, settings } = build(dir);
   t.after(() => follower.close());
   follower.poll();
   w.append(notice(mailboxName(1)));
@@ -858,7 +852,7 @@ test("a torn tail that never completes becomes a gap, not a completion", (t) => 
 test("a damaged series header is reported once, not once per pass", (t) => {
   const dir = journalDir(t);
   writeMarker(dir);
-  const { follower, batches } = build(dir, { mode: "journal" });
+  const { follower, batches } = build(dir);
   t.after(() => follower.close());
   follower.poll();
   mkdirSync(join(dir, EPOCH, HOST, "bad"), { recursive: true });
@@ -885,14 +879,14 @@ test("a corrupt or unreadable journal never throws and is logged once", (t) => {
       return nodeJournalFs.list(p);
     },
   });
-  const { follower, logger } = build(dir, { fs, mode: "journal" });
+  const { follower, logger } = build(dir, { fs });
   assert.doesNotThrow(() => {
     for (let i = 0; i < 5; i++) follower.poll();
     follower.close();
   });
   assert.equal(logger.at("warn").length, 1, "the same failure is logged once, not once per pass");
   // The real file system with the same damaged files: nothing throws.
-  const real = build(dir, { mode: "journal" });
+  const real = build(dir);
   assert.doesNotThrow(() => {
     real.follower.poll();
     real.follower.poll();
@@ -908,13 +902,13 @@ test("a marker that cannot be read (EIO) never throws and is logged once, even b
       throw Object.assign(new Error("EIO: input/output error"), { code: "EIO" });
     },
   });
-  const { follower, logger } = build(dir, { fs, mode: "journal" });
+  const { follower, logger } = build(dir, { fs });
   assert.doesNotThrow(() => {
     for (let i = 0; i < 4; i++) follower.poll();
     follower.close();
   });
   assert.equal(logger.at("warn").length, 1);
-  const throwing = build(dir, { fs, mode: "journal" });
+  const throwing = build(dir, { fs });
   for (const level of ["debug", "info", "warn", "error"] as const)
     throwing.logger[level] = () => {
       throw new Error("logger broke");
@@ -936,7 +930,7 @@ function callsDuring(
 ): void {
   let names: string[] = [];
   const fs = observedFs((name) => names.push(name));
-  const { follower, clock } = build(dir, { fs, mode: "journal" });
+  const { follower, clock } = build(dir, { fs });
   try {
     during(follower, clock, { reset: () => (names = []), names: () => names });
   } finally {
@@ -990,7 +984,7 @@ test("a retired series that writes again is read within one registry refresh", (
   const dir = journalDir(t);
   writeMarker(dir);
   const w = openSeries(dir, "sleeper");
-  const { follower, clock, batches, settings } = build(dir, { mode: "journal" });
+  const { follower, clock, batches, settings } = build(dir);
   t.after(() => follower.close());
   const { registryStaleMs, registryRefreshMs } = settings.journal;
   follower.poll();

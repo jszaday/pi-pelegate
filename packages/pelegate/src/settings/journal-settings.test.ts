@@ -25,7 +25,6 @@ test("journal defaults and bounds are those of design section 12.8", () => {
     quietWindowMs: [7200000, 60000, 172800000],
     registryRefreshMs: [30000, 1000, 600000],
     registryStaleMs: [90000, 2000, 1800000],
-    statsRetentionMs: [604800000, 3600000, 2592000000],
     foreignSeriesRetentionMs: [86400000, 3600000, 7776000000],
     retryMs: [60000, 1000, 3600000],
     appendAttempts: [2, 1, 5],
@@ -41,21 +40,15 @@ test("journal defaults and bounds are those of design section 12.8", () => {
   }
 });
 
-test("a live owner's stats file can never reach journal.statsRetentionMs: its minimum is at least twice the largest rewrite interval, journal.registryRefreshMs (#270)", () => {
-  const stats = FIELD_BY_KEY.get("journal.statsRetentionMs")!.schema;
-  const refresh = FIELD_BY_KEY.get("journal.registryRefreshMs")!.schema;
-  assert.ok(stats.minimum! >= 2 * refresh.maximum!);
-});
-
-test("journal.mode is scan, shadow or journal, defaults to journal (#281: the hard cut of design section 12.6) and rejects every other value", () => {
+test("journal.mode is scan or journal, defaults to journal (#281: the hard cut of design section 12.6) and rejects every other value", () => {
   assert.equal(DEFAULTS.journal.mode, "journal");
-  for (const mode of ["scan", "shadow", "journal"])
+  for (const mode of ["scan", "journal"])
     assert.equal(
       resolveSettings({ journal: { mode } }, undefined, false).settings.journal.mode,
       mode,
     );
   assert.equal(FIELD_BY_KEY.get("journal.mode")!.projectOverridable, false);
-  for (const bad of ["auto", "mixed", "Journal", "", 1]) {
+  for (const bad of ["auto", "shadow", "mixed", "Journal", "", 1]) {
     const r = resolveSettings({ journal: { mode: bad } }, undefined, false);
     assert.equal(r.settings.journal.mode, DEFAULTS.journal.mode, String(bad));
     assert.match(msgs(r), /journal\.mode/, String(bad));

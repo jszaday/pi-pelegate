@@ -40,7 +40,7 @@
 //   (`missing-segment`), both reasons to reconcile, so the cost is a scan, never a lost change. A
 //   follower that had read a series to its end and retired it does not report its removal.
 // - Leftovers: abandoned temporary files of the atomic writes (`<name>.<pid>.<hex>.tmp`) in this
-//   host's registry and stats directories once older than `journal.segmentRetentionMs` and their pid
+//   host's registry directory once older than `journal.segmentRetentionMs` and their pid
 //   is not alive here (a live pid, even a reused one, keeps the file); another host's, and the
 //   marker's in the journal directory (whose host is unknown), once older than
 //   `journal.foreignSeriesRetentionMs`. Series locks of this host with no series left and a dead
@@ -80,7 +80,6 @@ import {
 } from "./lock.ts";
 
 const REGISTRY_DIR = "registry"; // pelegate-protocol: presence records live under <journal>/registry/<host>/ (design 5.1)
-const STATS_DIR = "stats"; // pelegate-protocol: the shadow stats directory directly under the journal directory
 const RECORD_SUFFIX = ".json"; // pelegate-protocol: a registry record is <series>.json
 const EPOCH_NAME = /^[0-9a-f]{32}$/; // pelegate-protocol: an epoch directory name (32 lowercase hex, design 5.1)
 const TEMP_NAME = /^.+\.([1-9][0-9]*)\.[0-9a-f]+\.tmp$/; // pelegate-protocol: writeFileAtomic's temporary <name>.<pid>.<hex>.tmp (journal/fs.ts)
@@ -656,10 +655,8 @@ class Sweep {
   async #temporaries(journalDir: string, registry: string): Promise<void> {
     const { segmentRetentionMs, foreignSeriesRetentionMs } = this.#settings.journal;
     const dirs: { dir: string; own: boolean }[] = [{ dir: journalDir, own: false }];
-    // TODO(#320): the stats directory is shadow mode's; its temporaries go with shadow mode.
-    for (const parent of [registry, join(journalDir, STATS_DIR)])
-      for (const host of this.#hostDirs(parent))
-        dirs.push({ dir: join(parent, host), own: host === this.#o.hostId });
+    for (const host of this.#hostDirs(registry))
+      dirs.push({ dir: join(registry, host), own: host === this.#o.hostId });
     for (const { dir, own } of dirs) {
       for (const name of this.#names(dir)) {
         const pid = TEMP_NAME.exec(name)?.[1];

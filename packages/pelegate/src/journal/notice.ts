@@ -34,7 +34,11 @@ export interface Notice {
   scope?: string;
   /** Writer wall-clock milliseconds; diagnostic only, ordering comes from position in the file. */
   at: number;
-  /** Microseconds from the durable step to the append, for the shadow comparison's gap histogram. */
+  /**
+   * Microseconds from the durable step to the append. A diagnostic: the follower passes it on in
+   * `ChangedMailbox.gapsUs`, and no consumer reads it since the shadow comparison's gap histogram
+   * was removed (#320).
+   */
   gapUs?: number;
 }
 

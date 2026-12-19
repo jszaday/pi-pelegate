@@ -4,7 +4,7 @@
 // the cells (every cell's first run, then every cell's second, ...), so a drift in the host's load
 // spreads over all cells instead of biasing the ones run last.
 //   node scripts/bench/sparse-history-report.ts --tree DIR [--node BIN] [--idle 0,256,1024]
-//     [--modes scan,shadow] [--detectors poll,watch] [--runs 5] [--params JSON] [--out FILE]
+//     [--modes scan,journal] [--detectors poll,watch] [--runs 5] [--params JSON] [--out FILE]
 // --params is merged into every cell's PELEGATE_BENCH_SPARSE (for example
 // {"records":50,"active":4}); --out appends one JSON line per run. The scaling lines fit each
 // counter against the idle mailbox count with the smallest and largest sizes and show what that
@@ -36,7 +36,7 @@ if (new Set(idles).size !== idles.length)
   throw new Error(
     `sparse-history-report.ts: --idle ${idleFlag} names a size twice; give each size once, such as 0,256,1024`,
   );
-const modes = flag("modes", "scan,shadow").split(",");
+const modes = flag("modes", "scan,journal").split(",");
 const detectors = flag("detectors", "poll,watch").split(",");
 const runsFlag = flag("runs", "5");
 const runs = Number(runsFlag);
@@ -74,7 +74,8 @@ const COUNTERS = [
 ];
 /** Fewest discovered writes for which a 99th percentile is more than the maximum under another name. */
 const P99_MIN_N = 100;
-const SHADOW = ["matched", "unannounced", "unattributed", "noticeOnly", "gaps", "pending"];
+/** The journal alerts' counters (journal-sparse-poll in journal mode). */
+const ALERTS = ["unannounced", "unattributed", "alerts", "inactive"];
 
 interface Run {
   units: number;
@@ -83,7 +84,7 @@ interface Run {
   info: {
     params: Record<string, unknown>;
     missed: { state: number; record: number };
-    shadow?: Record<string, number>;
+    alerts?: Record<string, number>;
     latencyMs: Record<
       string,
       { n: number; p50?: number; p90?: number; p99?: number; max?: number }
@@ -181,7 +182,7 @@ for (const detector of detectors) {
   const followUp = [...results.values()][0]?.[0]?.info.params.followUpMs;
   if (detector === "watch" && followUp !== undefined)
     console.log(
-      `Counters: the owner's work over one span, from the first write to the end of the last follow-up (each write's discovery plus ${String(followUp)} ms), divided by the writes. In scan mode that is the event-driven walk per write; in shadow mode it adds the share of the shadow's time-paced journal reads (every journal.noticeGraceMs) that falls in the span, not the shadow's cost per write, which comes per tick from journal-sparse-poll.\n`,
+      `Counters: the owner's work over one span, from the first write to the end of the last follow-up (each write's discovery plus ${String(followUp)} ms), divided by the writes. In scan mode that is the event-driven walk per write; in journal mode it includes the follower polls that found each write.\n`,
     );
   const head = ["mode", "idle", ...COUNTERS, ...(detector === "poll" ? ["wall ms"] : [])];
   console.log(`| ${head.join(" | ")} |`);
@@ -196,10 +197,10 @@ for (const detector of detectors) {
   const unitWord = detector === "poll" ? "owner ms (fake clock)" : "ms (real clock)";
   const bound =
     detector === "poll"
-      ? `within the settle after the window (${shared.settleMs === undefined ? "mailbox.watchFallbackPollMaxMs + mailbox.noticeCoalesceMs + ui.statusReloadCoalesceMs + 2 x journal.noticeGraceMs" : `${shared.settleMs} ms`} of owner time)`
+      ? `within the settle after the window (${shared.settleMs === undefined ? "mailbox.watchFallbackPollMaxMs + mailbox.noticeCoalesceMs + ui.statusReloadCoalesceMs" : `${shared.settleMs} ms`} of owner time)`
       : `within timeoutMs (${shared.timeoutMs} ms) of its write`;
   console.log(
-    `\nWrite-to-discovery latency, ${unitWord}, over the writes discovered (n per kind); p99 is shown only when n >= ${P99_MIN_N}, max always. A state write counts as discovered when the status view shows its usage or a higher one, so a superseded write takes the later write's latency. missed: writes not discovered ${bound}, not writes never discovered. Shadow counters are totals per run.\n`,
+    `\nWrite-to-discovery latency, ${unitWord}, over the writes discovered (n per kind); p99 is shown only when n >= ${P99_MIN_N}, max always. A state write counts as discovered when the status view shows its usage or a higher one, so a superseded write takes the later write's latency. missed: writes not discovered ${bound}, not writes never discovered. Journal alert counters (journal-sparse-poll in journal mode) are totals per run.\n`,
   );
   const lhead = [
     "mode",
@@ -215,7 +216,7 @@ for (const detector of detectors) {
     "p99",
     "max",
     "missed",
-    ...SHADOW,
+    ...ALERTS,
   ];
   console.log(`| ${lhead.join(" | ")} |`);
   console.log(`| ${lhead.map(() => "---").join(" | ")} |`);
@@ -233,8 +234,10 @@ for (const detector of detectors) {
       ...lat("state"),
       ...lat("record"),
       cell(list.map((r) => r.info.missed.state + r.info.missed.record)),
-      ...SHADOW.map((s) =>
-        mode === "scan" ? "-" : cell(list.map((r) => r.info.shadow?.[s] ?? 0)),
+      ...ALERTS.map((s) =>
+        list.some((r) => r.info.alerts === undefined)
+          ? "-"
+          : cell(list.map((r) => r.info.alerts?.[s] ?? 0)),
       ),
     ];
     console.log(`| ${row.join(" | ")} |`);

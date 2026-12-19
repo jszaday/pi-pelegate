@@ -1,4 +1,4 @@
-// The notifier of the change journal's shadow mode: lazy series, presence registry, series lock,
+// The notifier of the change journal: lazy series, presence registry, series lock,
 // counters and the scan mode that never touches the disk. Fault and crash behaviour is in
 // test/faults/journal-writer-faults.test.ts and journal-writer-crash.test.ts.
 import assert from "node:assert/strict";
@@ -53,7 +53,7 @@ const change = (patch: Partial<MailboxChange> = {}): MailboxChange => ({
 });
 
 function make(patch: Partial<JournalNotifierOptions> = {}, journal: Record<string, unknown> = {}) {
-  const settings = settingsWith({ journal: { mode: "shadow", ...journal } as never });
+  const settings = settingsWith({ journal: { mode: "journal", ...journal } as never });
   const host: HostResolution = { ok: true, hostId: HOST, hostname: "alpha" };
   return createJournalNotifier({
     dataRoot: dir,
@@ -191,7 +191,7 @@ test("journal.mode scan creates no journal directory, no lock and no registry, a
 });
 
 test("the mode is read on every announce: a snapshot that turns the journal off stops writing", () => {
-  let mode: "shadow" | "scan" = "shadow";
+  let mode: "journal" | "scan" = "journal";
   const n = make({ settings: () => settingsWith({ journal: { mode } as never }) });
   n.announce(change());
   mode = "scan";
@@ -277,7 +277,7 @@ test("a series opens on a ready journal while another process holds the migratio
 test("the retry window runs on the monotonic source: a wall-clock step in either direction neither ends nor extends it", () => {
   let mono = 5000;
   const host: HostResolution = { ok: false, message: "no host id" };
-  const settings = settingsWith({ journal: { mode: "shadow", retryMs: 1000 } as never });
+  const settings = settingsWith({ journal: { mode: "journal", retryMs: 1000 } as never });
   const n = createJournalNotifier({
     dataRoot: dir,
     settings: () => settings,
@@ -341,7 +341,7 @@ test("scan mode writes no journal file (#254); the default, journal since #281, 
 });
 
 test("closing the process journal closes its follower: a later poll delivers nothing (#276)", () => {
-  const settings = settingsWith({ journal: { mode: "shadow" } });
+  const settings = settingsWith({ journal: { mode: "journal" } });
   const journal = createProcessJournal({
     dataRoot: dir,
     settings: () => settings,
