@@ -250,6 +250,11 @@ export class StatusTrackerService implements StatusTracker {
   readonly #changed = new Set<MailboxId>();
   /** An unnamed change (a reconcile reason or scan) arrived since the last coalesced read: read everything. */
   #anonymous = false;
+  /**
+   * A reconcile scan replaced the index since the last coalesced read (#365): the next one passes
+   * over every agent of the index (the full read's rules) without listing the scope.
+   */
+  #indexPass = false;
   /** This scope's digest as notices carry it (#343), computed once per start. */
   #scopeDigest = "";
   #lingerTimer: { at: number; handle: TimerHandle } | undefined;
@@ -295,6 +300,7 @@ export class StatusTrackerService implements StatusTracker {
     this.#loadKey = undefined;
     this.#changed.clear();
     this.#anonymous = false;
+    this.#indexPass = false;
     this.#index = new Map();
     this.#viewSignatures.clear();
     this.#recordCaches.clear();
@@ -667,17 +673,23 @@ export class StatusTrackerService implements StatusTracker {
    */
   noteMailboxChange(mailbox?: MailboxId): void {
     if (mailbox !== undefined) this.#changed.add(mailbox);
-    this.#onStoreChange(mailbox !== undefined);
+    this.#onStoreChange(mailbox !== undefined ? "named" : "anonymous");
   }
 
   /**
    * A reconcile scan ran (#365): its entries are a fresh listing of the scope, so they are this
-   * tracker's full read, taken at once and with no listing of its own. Synchronous, inside the
-   * scheduler's dispatch: a deferred adoption could replace the index after a newer named read.
-   * Names pending when it runs keep their own read (see `#load`).
+   * tracker's full read, with no listing of its own. It is taken in two steps. In the scan's own
+   * turn, the index is replaced from the entries (`#adoptScope`): the listing and the replacement
+   * share one turn, so no named read can fall between them and be overwritten, and any later named
+   * read updates the index on top. The pass over the views, the costly part, runs in a turn of its
+   * own, the next coalesced read (`ui.statusReloadCoalesceMs`), over the index as it then stands
+   * (`#load`'s `overIndex`): every agent is read by the full read's rules, so a record with no
+   * state write is still found, and names pending or heard meanwhile are read into the index
+   * first, so the pass never shows an older state than a named read found.
    */
   #onReconcile(scan: ReconcileScan): void {
-    if (this.#load(false, scan.entries)) this.#project();
+    this.#adoptScope(scan.entries);
+    this.#onStoreChange("index");
   }
 
   /**
@@ -701,19 +713,24 @@ export class StatusTrackerService implements StatusTracker {
    * A mailbox changed: re-read once the burst is over (`ui.statusReloadCoalesceMs`). A change that
    * names its mailbox (`named`) reads only that one (#211, see `#load`); an anonymous one (an hc
    * terminal that may be a new launch or descendant) reads every mailbox, and so does a burst that
-   * holds any anonymous one.
+   * holds any anonymous one. A reconcile scan's (`index`, #365) passes over every agent of the
+   * index it replaced, listing nothing; a burst that holds one and names reads those names into the
+   * index first.
    */
-  #onStoreChange(named = false): void {
+  #onStoreChange(change: "named" | "anonymous" | "index" = "anonymous"): void {
     const guard = this.#guard;
     if (guard === undefined || guard.disposed) return;
-    if (!named) this.#anonymous = true;
+    if (change === "anonymous") this.#anonymous = true;
+    if (change === "index") this.#indexPass = true;
     if (this.#reloadTimer !== undefined) return;
     this.#reloadTimer = guard.setTimeout(() => {
       this.#reloadTimer = undefined;
-      const targeted = !this.#anonymous;
+      const overIndex = this.#indexPass && !this.#anonymous;
+      const targeted = !this.#anonymous && !this.#indexPass;
       this.#anonymous = false;
+      this.#indexPass = false;
       // A wake-up that found the same mailboxes redraws nothing.
-      if (this.#load(targeted)) this.#project();
+      if (this.#load(targeted, overIndex)) this.#project();
     }, this.#d.settings.ui.statusReloadCoalesceMs);
   }
 
@@ -742,33 +759,28 @@ export class StatusTrackerService implements StatusTracker {
    * Re-reads the scope's mailboxes; false when what was read is exactly what the last read found.
    *
    * A full read lists the scope's state files (`store.scan`, served from the store's stat-validated
-   * cache) and replaces the index; `listed` is a listing already made (a reconcile scan's entries,
-   * #365), taken as the full read in its place. `targeted` (every change in the burst named its
-   * mailbox, #211)
-   * lists nothing: it reads only the named mailboxes' states into the index (`#readNamed`), unless
+   * cache) and replaces the index. `overIndex` (a reconcile scan replaced the index, #365) takes
+   * the index as that listing: it reads the named states into it as a targeted reload does, then
+   * reads every agent as a full read does. `targeted` (every change in the burst named its
+   * mailbox, #211) lists nothing: it reads only the named mailboxes' states into the index (`#readNamed`), unless
    * the last scan failed or a state read throws, either of which makes it a full read. A targeted reload re-reads the records of an
    * agent only when something shows it changed: its state differs from the one its view was built
    * on, a writer named it, it is new, or its view waits on a write that leaves its state alone (a
    * result the owner has not marked processed, a record the child has not acknowledged). The
    * journal names those writes too; the rule keeps them from waiting on a lost notice, and its
    * agents are few and short-lived. A write with no name (a lost notice) is found by the next full
-   * read. Every other caller (start, a reconcile scan, an anonymous change, an hc snapshot, the end
+   * read. Every other caller (start, an anonymous change, an hc snapshot, the end
    * of a reconcile pass that settled an agent, the periodic scan when no listing is recent) reads
    * everything.
-   *
-   * A listing handed in leaves the names that arrived since the last read pending (`#changed`, and
-   * the reload timer that is then armed): a name can be newer than the listing (one heard while
-   * the scan's subscribers run), so it keeps its own targeted read.
    */
-  #load(targeted = false, listed?: readonly MailboxEntry[]): boolean {
+  #load(targeted = false, overIndex = false): boolean {
     const { identity } = this.#d;
     // A named read that cannot read a state falls back to the full read, whose failure handling
     // (warning, `#stale`, the retry) then applies.
     const scope =
-      listed !== undefined
-        ? this.#adoptScope(listed)
-        : ((targeted && this.#scanFailure === undefined ? this.#readNamed() : undefined) ??
-          this.#readScope());
+      ((targeted || overIndex) && this.#scanFailure === undefined
+        ? this.#readNamed()
+        : undefined) ?? this.#readScope();
     if (scope === undefined) return true;
     const entries = scope.filter((e) => e.state.ownerSessionId === identity.sessionId);
     this.#usage = indexUsage(
@@ -779,7 +791,7 @@ export class StatusTrackerService implements StatusTracker {
       })),
     );
     const named = new Set(this.#changed);
-    if (listed === undefined) this.#changed.clear();
+    this.#changed.clear();
     const next = new Map<string, MailboxView>();
     // A child of ours with an assignment of its own in progress is waiting on its children.
     const waiting = new Set(

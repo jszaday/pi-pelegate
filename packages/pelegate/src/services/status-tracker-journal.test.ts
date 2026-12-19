@@ -678,10 +678,12 @@ const scope = (w: ReturnType<typeof setup>["w"]) => ({
 });
 
 // Mutations tried: (a) the old subscriber, `noteMailboxChange()`. Fails: the tracker lists the scope
-// again and nothing shows at once. (b) `#onReconcile` calling `#load()` without the entries.
-// Fails: one listing. (c) `#adoptScope` not replacing the index. Fails: the removed mailbox comes
-// back at the next named read. (d) adopting with `#load(true, ...)`. Fails: the unnamed agent's
-// records are not read, so its waiting steer does not show.
+// again. (b) `#onReconcile` calling `#load()`, or the deferred pass listing the scope (`#readScope`
+// in place of the index). Fails: one listing. (c) `#adoptScope` not replacing the index. Fails: the
+// removed mailbox stays. (d) the deferred pass targeted (`#load(true)`). Fails: the unnamed agent's
+// records are not read, so its waiting steer does not show. (e) the view pass run in the scan's
+// turn again (`#load(false, true)` in `#onReconcile`). Fails: that turn reads records and
+// signatures.
 test("status journal (#365): a reconcile scan is the tracker's full read, with no listing or state read of its own", async (t) => {
   const { w, tracker, follower, scheduler } = setup(t);
   const { done, idle, busy } = await fleet(w);
@@ -703,12 +705,18 @@ test("status journal (#365): a reconcile scan is the tracker's full read, with n
   });
   const entries = scheduler.entries();
   const reads = readCounters(t, w);
+  const { listed, checked } = readSpies(t, w);
+  const viewReads = () => listed(idle.mailbox) + listed(busy.mailbox) + checked(done.mailbox);
   scheduler.scan(w.clock.now(), entries);
-  // Taken at once, inside the scan's dispatch.
+  // The scan's own turn only takes the listing into the index: no view is read in it.
+  assert.equal(viewReads(), 0, "no record listing or content signature in the scan's turn");
+  assert.deepEqual(reads.stateReads(), [], "nor a state read");
+  assert.equal(rowOf(tracker, "busy")?.contextPercent, 5, "the views wait for their own pass");
+  // The pass over the views runs in a turn of its own, over the index the scan left.
+  await reloaded(w);
   assert.equal(rowOf(tracker, "busy")?.contextPercent, 30, "the state write shows");
   assert.equal(tracker.status("done"), undefined, "the removed mailbox is gone");
   assert.equal(rowOf(tracker, "idle")?.state, "settling", "the unnamed agent's records are read");
-  await reloaded(w);
   assert.equal(reads.scans(), 0, "no listing of the tracker's own");
   assert.deepEqual(reads.stateReads(), [], "and no state read");
   // The index was replaced: a later named read does not bring the removed mailbox back.
@@ -734,6 +742,26 @@ test("status journal (#365): a name pending when a scan arrives keeps its own re
   assert.equal(rowOf(tracker, "busy")?.contextPercent, 5, "the scan's listing predates the write");
   await reloaded(w);
   assert.equal(rowOf(tracker, "busy")?.contextPercent, 30, "the named read still runs");
+});
+
+// Mutation tried: the deferred pass reading the views from the scan's entries rather than the index
+// as it stands (named reads since the scan dropped). Fails: the view steps back to the listing.
+test("status journal (#365): a named read between a scan and its view pass is kept by the pass", async (t) => {
+  const { w, tracker, follower, scheduler } = setup(t);
+  const { busy } = await fleet(w);
+  await tracker.start();
+  await settle();
+  await reloaded(w);
+  const older = scheduler.entries(); // listed before the write below
+  w.clock.advance(1);
+  w.store.writeState(busy.mailbox, { ...busy.state, contextPercent: 30, updatedAt: w.clock.now() });
+  scheduler.scan(w.clock.now(), older);
+  follower.deliver(batch([busy.mailbox])); // named after the scan, before its pass
+  await reloaded(w);
+  assert.equal(rowOf(tracker, "busy")?.contextPercent, 30, "the pass keeps the named write");
+  await w.clock.advanceAsync(w.settings.health.staleScanMs);
+  await settle();
+  assert.equal(rowOf(tracker, "busy")?.contextPercent, 30, "and nothing later steps it back");
 });
 
 // Mutations tried: `#scan` calling `#load()` unconditionally (fails the first half: every tick
@@ -884,6 +912,7 @@ test("status journal (#365): a cached named read older than the scan's state of 
   w.clock.advance(1);
   w.store.writeState(busy.mailbox, { ...busy.state, contextPercent: 30, updatedAt: w.clock.now() });
   scheduler.scan(w.clock.now());
+  await reloaded(w);
   assert.equal(rowOf(tracker, "busy")?.contextPercent, 30);
   // The state cache serves the file as it was (an attribute cache on NFS).
   let served: AgentState = older;
