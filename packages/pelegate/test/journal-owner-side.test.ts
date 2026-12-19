@@ -1,6 +1,6 @@
 // The owner side's discovery, end to end, in one process (#281, docs/design-mailbox-journal.md
 // sections 5.6 and 7.2), over `ownerSide` in support/journal-owner-world.ts. The tests with real
-// writer processes are in journal-owner-processes.test.ts.
+// writer processes are in journal-owner-drops.test.ts and journal-owner-processes.test.ts.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
