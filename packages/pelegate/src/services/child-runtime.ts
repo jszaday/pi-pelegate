@@ -18,10 +18,13 @@
 //   sent). An interrupt record normally continues the same assignment with its text instead.
 // - The launch turn (#367): when the session says its host starts the first turn itself
 //   (`onLaunchTurn`), the first record to inject is held for that turn instead of sent, and nothing
-//   else is delivered until the host has taken it. The record is marked, and the state written,
-//   only once the host took its text, so a process that ends while it is held delivers it again. The
-//   host waiting with nothing to take is answered undefined when startup ends without a delivery;
-//   a held record the host does not take within `launch.startupTimeoutMs` is sent as usual.
+//   else is delivered until the host has taken it and reported its run started. The record is
+//   marked, and the state written, only once the host took its text, so a process that ends while it
+//   is held delivers it again. The host waiting with nothing to take is answered undefined when
+//   startup ends without a delivery. A host that declines (it was busy, or another run started
+//   first) closes the slot, and the held record is sent as usual; so is one the host does not
+//   take within `launch.startupTimeoutMs`, and later records stop waiting for a run start reported
+//   no later than that.
 // - `lastActivityAt` is refreshed while the pi session is not idle; ChildSession has no finer
 //   activity signal. The pulse rewrites it only when the stored value is older than
 //   `health.inactivityMs / health.activityRefreshDivisor`; every settle,
@@ -50,7 +53,13 @@ import type {
 } from "../ports/records.ts";
 import type { ApprovalVerdict, ToolApprovalGate, ToolCallToApprove } from "../ports/approval.ts";
 import type { HcBackend } from "../ports/hc.ts";
-import type { BackgroundTasks, ChildSession, TimerHandle, Unsubscribe } from "../ports/runtime.ts";
+import type {
+  BackgroundTasks,
+  ChildSession,
+  LaunchTurn,
+  TimerHandle,
+  Unsubscribe,
+} from "../ports/runtime.ts";
 import type {
   AgentView,
   AgentViewSnapshot,
@@ -237,7 +246,8 @@ interface LiveInterrupt {
  * - `open`: no record is held yet; `take` is set while the host waits for one;
  * - `held`: `record` waits for the host to take its text;
  * - `taken`: the host has the text; `record` is marked and its state written by the next pass, and
- *   other records wait `mailbox.childRetryMs` so the launch turn starts first;
+ *   other records wait until the host reports the run `started`, so a record sent as a follow-up
+ *   cannot start a run of its own first;
  * - `closed`: every record is injected with `sendUserMessage`.
  */
 interface LaunchSlot {
@@ -245,6 +255,8 @@ interface LaunchSlot {
   record?: OwnerToChildRecord;
   text?: string;
   take?: (text: string | undefined) => void;
+  /** Taken: the launch turn's run started (or the wait for it ran out). */
+  started?: boolean;
   timer?: TimerHandle;
 }
 
@@ -404,8 +416,12 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     if (this.#startPromise) return this.#startPromise;
     // TODO(#367): remove the launch turn once pi subscribes to the agent before binding extensions.
     // Registered before the first await, so a host that asks early finds it.
-    if (this.#deps.session.onLaunchTurn?.(() => this.#launchText()))
-      this.#launch = { state: "open" };
+    const turn: LaunchTurn = {
+      take: () => this.#launchText(),
+      decline: () => this.#declineLaunch(),
+      started: () => this.#launchStarted(),
+    };
+    if (this.#deps.session.onLaunchTurn?.(turn)) this.#launch = { state: "open" };
     this.#startPromise = traced(
       this.#deps,
       "child-runtime",
@@ -474,20 +490,36 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     slot.take = undefined;
     slot.timer?.cancel();
     this.#injected.add(record.id);
-    // Other records wait one retry delay, so the launch turn has started when they are sent, and
-    // until the taken record's state and mark are written.
-    const close = (): Promise<void> | undefined => {
-      if (slot.record) {
-        slot.timer = this.#guard.setTimeout(close, this.#settings.mailbox.childRetryMs);
-        return undefined;
-      }
-      slot.state = "closed";
+    // Other records wait for the run to start; a host that never reports it is not waited for longer.
+    slot.timer = this.#guard.setTimeout(() => {
+      if (slot.state !== "taken" || slot.started) return;
+      this.#deps.logger.warn("child-runtime: the launch turn's run was not reported started", {
+        id: record.id,
+      });
+      slot.started = true;
       slot.timer = undefined;
       return this.#tick();
-    };
-    slot.timer = this.#guard.setTimeout(close, this.#settings.mailbox.childRetryMs);
+    }, this.#settings.launch.startupTimeoutMs);
     void this.#tick();
     return slot.text;
+  }
+
+  /** The host reports the launch turn's run started: later records may follow it. */
+  #launchStarted(): void {
+    const slot = this.#launch;
+    if (slot?.state !== "taken" || slot.started) return;
+    slot.started = true;
+    slot.timer?.cancel();
+    slot.timer = undefined;
+    void this.#tick();
+  }
+
+  /** The host starts no launch turn after all: a held record is sent as usual. */
+  #declineLaunch(): void {
+    const slot = this.#launch;
+    if (slot?.state !== "open" && slot?.state !== "held") return;
+    this.#closeLaunch();
+    void this.#tick();
   }
 
   /** No launch turn from here on; a host still waiting starts none. */
@@ -1255,9 +1287,25 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     if (slot?.state === "held") return;
     if (slot?.state === "taken") {
       const record = slot.record;
-      if (record && !this.#isProcessed(record.id)) await this.#deliver(record);
-      slot.record = undefined;
-      return;
+      if (record) {
+        try {
+          if (!this.#isProcessed(record.id)) await this.#deliver(record);
+          slot.record = undefined;
+        } catch (error) {
+          // Retried by the ordinary pass (an injected request, above); the others must not wait on
+          // the launch turn for it.
+          slot.record = undefined;
+          slot.state = "closed";
+          slot.timer?.cancel();
+          slot.timer = undefined;
+          await this.#deliveryFailed({ seq: 0, record }, error);
+          return;
+        }
+      }
+      if (!slot.started) return;
+      slot.state = "closed";
+      slot.timer?.cancel();
+      slot.timer = undefined;
     }
     const state = this.#readState();
     if (!state) return;
@@ -1276,6 +1324,18 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     const starting = state.lifecycle === "starting";
     for (const stored of records) {
       const id = stored.record.id;
+      // A request whose text is already in the session (the launch turn took it, or its state write
+      // failed after the injection): only its state and mark are left, whether or not pi is idle.
+      if (stored.record.kind === "request" && this.#injected.has(id)) {
+        try {
+          await this.#deliver(stored.record as OwnerToChildRecord);
+        } catch (error) {
+          await this.#deliveryFailed(stored, error);
+        }
+        // The others are judged against the state it wrote.
+        this.#tickAgain = true;
+        return;
+      }
       // Accepted by an earlier pass whose mark did not land: the state already names it. The owner's
       // initial state (lifecycle starting) also names the request it just appended, and that one still
       // has to be injected.
@@ -1533,6 +1593,8 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
             ? { ...s, pendingInterrupt: { ...s.pendingInterrupt, settledAt: now } }
             : s,
         );
+        // #367: the slot is open only during start, which closes it once its first pass ends, so
+        // this send never overtakes a launch turn.
         this.#deps.session.sendUserMessage(live.text, "prompt");
         live.sent = true;
       } catch (error) {
@@ -1598,6 +1660,16 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
       this.#pulse();
     } catch (error) {
       this.#deps.logger.warn("child-runtime: metadata write failed", { error: errorText(error) });
+    }
+    if (
+      state.lifecycle === "starting" &&
+      state.activeRequestId !== undefined &&
+      !this.#injected.has(state.activeRequestId)
+    ) {
+      // #367: a run before the first request reached the session (another extension's, which also
+      // declines the launch turn) is not the assignment's; the request goes in once pi is idle.
+      await this.#tick();
+      return;
     }
     if (!state.activeRequestId) {
       // A turn after the hand-back (pi-bg waking the child when a task it left running ends) has no

@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ScriptedChildSession } from "../../test/support/service-harness.ts";
+import type { LaunchTurn } from "../ports/runtime.ts";
 import { settle, settleUntil } from "../../test/support/status-world.ts";
 import { assertEnvelope, fixture, ready } from "../../test/support/child-runtime-fixture.ts";
 
@@ -10,22 +11,41 @@ import { assertEnvelope, fixture, ready } from "../../test/support/child-runtime
 class LaunchSession extends ScriptedChildSession {
   accept = true;
   registrations = 0;
-  provider: (() => Promise<string | undefined>) | undefined;
-  onLaunchTurn(provider: () => Promise<string | undefined>): boolean {
+  turn: LaunchTurn | undefined;
+  onLaunchTurn(turn: LaunchTurn): boolean {
     this.registrations += 1;
     if (!this.accept) return false;
-    this.provider = provider;
+    this.turn = turn;
     return true;
   }
-  /** What pi's `input` handler does when the launch marker arrives. */
+  #registered(): LaunchTurn {
+    assert.ok(this.turn, "the runtime registered for the launch turn");
+    return this.turn;
+  }
+  /** What pi's `input` handler does when the launch marker arrives on an idle pi. */
   ask(): Promise<string | undefined> {
-    assert.ok(this.provider, "the runtime registered for the launch turn");
-    return this.provider();
+    return this.#registered().take();
+  }
+  /** pi was busy at the marker, or another run started first. */
+  decline(): void {
+    this.#registered().decline();
+  }
+  /** The launch turn's run started (pi's `agent_start`). */
+  started(): void {
+    this.idle = false;
+    this.#registered().started();
   }
 }
 
-const RETRY_MS = 250; // the default mailbox.childRetryMs
 const STARTUP_MS = 300000; // the default launch.startupTimeoutMs
+
+/** A fixture whose starting state names its request, as the owner writes it, then started. */
+async function ownerFixture(t: Parameters<typeof fixture>[0], session: LaunchSession) {
+  const fx = await fixture(t, { session, start: false });
+  fx.w.store.writeState(fx.mailbox, { ...fx.state(), activeRequestId: fx.firstRequest });
+  ready(await fx.rt.start());
+  return fx;
+}
 
 test("#367: the first request waits for the launch turn, unmarked, and is never sent with sendUserMessage", async (t) => {
   const session = new LaunchSession();
@@ -70,11 +90,11 @@ test("#367: records that arrive while the first is held follow it through sendUs
   assert.equal(fx.w.store.isProcessed(fx.mailbox, "child", steer.id), false);
 
   await session.ask();
-  session.idle = false; // the launch turn started
   await settleUntil(() => fx.w.store.isProcessed(fx.mailbox, "child", fx.firstRequest));
+  await fx.w.clock.advanceAsync(STARTUP_MS - 1);
   await settle();
-  assert.equal(session.injections.length, 0, "later records wait one retry delay after the take");
-  await fx.w.clock.advanceAsync(RETRY_MS);
+  assert.equal(session.injections.length, 0, "later records wait for the launch turn's run");
+  session.started();
   await settleUntil(() => session.injections.length > 0);
   assert.equal(session.injections.length, 1);
   assert.equal(session.injections[0]!.mode, "steer");
@@ -86,7 +106,7 @@ test("#367: a later request after the first settles goes through sendUserMessage
   const fx = await fixture(t, { session });
   await session.ask();
   await settleUntil(() => fx.w.store.isProcessed(fx.mailbox, "child", fx.firstRequest));
-  await fx.w.clock.advanceAsync(RETRY_MS);
+  session.started();
   await fx.settle();
   assert.equal(fx.results().length, 1);
   const second = await fx.send.request("the next thing");
@@ -179,4 +199,107 @@ test("#367: a session that starts no launch turn gets the request through sendUs
   assert.equal(session.injections.length, 1);
   assertEnvelope(session.injections[0]!.text, "request");
   assert.equal(fx.state().lifecycle, "accepted");
+});
+
+test("#367: a launch turn whose run is never reported releases later records after launch.startupTimeoutMs", async (t) => {
+  const session = new LaunchSession();
+  const fx = await fixture(t, { session });
+  await fx.send.steer(fx.firstRequest, "also this");
+  await session.ask();
+  await settleUntil(() => fx.w.store.isProcessed(fx.mailbox, "child", fx.firstRequest));
+  await fx.w.clock.advanceAsync(STARTUP_MS - 1);
+  await settle();
+  assert.equal(session.injections.length, 0);
+  await fx.w.clock.advanceAsync(1);
+  await settleUntil(() => session.injections.length > 0);
+  assert.equal(session.injections[0]!.mode, "steer");
+});
+
+test("#367: a host that declines while the request is held gets it sent with sendUserMessage", async (t) => {
+  const session = new LaunchSession();
+  const fx = await ownerFixture(t, session);
+  session.idle = false; // another run started first
+  session.decline();
+  await fx.rt.poll();
+  assert.equal(session.injections.length, 0, "a request waits for pi to be idle, as always");
+  // That run settles; pi stays busy a moment (say, a queued message of its own).
+  session.settle({ aborted: false, finalText: "another extension's run" });
+  session.idle = false;
+  await fx.rt.whenIdle();
+  assert.equal(fx.results().length, 0, "that run's settle is not the assignment's result");
+  assert.equal(fx.state().lifecycle, "starting");
+  session.idle = true;
+  await fx.rt.poll();
+  await settleUntil(() => session.injections.length > 0);
+  assert.equal(session.injections.length, 1);
+  assertEnvelope(session.injections[0]!.text, "request");
+  await settleUntil(() => fx.w.store.isProcessed(fx.mailbox, "child", fx.firstRequest));
+  assert.equal(await session.ask(), undefined, "the marker that follows starts nothing");
+  assert.equal(session.injections.length, 1);
+});
+
+test("#367: a host that declines before startup holds anything leaves every record to sendUserMessage", async (t) => {
+  const session = new LaunchSession();
+  const fx = await fixture(t, { session, start: false });
+  const startup = fx.rt.start();
+  session.decline();
+  ready(await startup);
+  assert.equal(session.injections.length, 1);
+  assertEnvelope(session.injections[0]!.text, "request");
+});
+
+test("#367: an interrupt continued at startup leaves the host no launch turn", async (t) => {
+  // A restart whose interrupt is continued at once: the continuation is sent with sendUserMessage.
+  const session = new LaunchSession();
+  const fx = await fixture(t, { session, start: false });
+  fx.w.store.writeState(fx.mailbox, {
+    ...fx.state(),
+    lifecycle: "running",
+    activeRequestId: fx.firstRequest,
+    piSessionId: "child-session",
+  });
+  await fx.send.interrupt(fx.firstRequest, "stop and summarise");
+  const startup = fx.rt.start();
+  const asked = session.ask();
+  ready(await startup);
+  assert.equal(await asked, undefined, "the host starts no turn of its own");
+  assert.equal(session.injections.length, 1);
+  assert.ok(session.injections[0]!.text.includes("stop and summarise"));
+});
+
+test("#367: a taken record whose state cannot be written does not hold the others", async (t) => {
+  const session = new LaunchSession();
+  const fx = await fixture(t, { session });
+  await fx.send.steer(fx.firstRequest, "also this");
+  fx.faults.writeState = 1000;
+  await session.ask();
+  session.idle = false; // the run started, but its start is not reported
+  await settle();
+  fx.faults.writeState = 0;
+  await fx.w.clock.advanceAsync(250);
+  await settleUntil(() => session.injections.length > 0);
+  assert.equal(session.injections[0]!.mode, "steer");
+  await settleUntil(() => fx.w.store.isProcessed(fx.mailbox, "child", fx.firstRequest));
+  assert.equal(
+    session.injections.filter((i) => i.text.includes("do the thing")).length,
+    0,
+    "the taken request is never sent again",
+  );
+});
+
+test("#367: the launch turn's settle is the assignment's even while its state write is failing", async (t) => {
+  const session = new LaunchSession();
+  const fx = await ownerFixture(t, session);
+  fx.faults.writeState = 1000;
+  await session.ask();
+  session.started();
+  await settle();
+  await fx.settle({ aborted: false, finalText: "done" });
+  fx.faults.writeState = 0;
+  for (let i = 0; i < 20 && fx.results().length === 0; i++) {
+    await fx.w.clock.advanceAsync(250);
+    await settle();
+  }
+  assert.equal(fx.results().length, 1);
+  assert.equal(fx.results()[0]!.requestId, fx.firstRequest);
 });

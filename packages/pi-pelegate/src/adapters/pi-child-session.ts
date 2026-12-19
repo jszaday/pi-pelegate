@@ -25,13 +25,16 @@
 //   which reports `idle` for the whole turn. pi sends its CLI initial message after it subscribed,
 //   so a child is launched with a constant marker as that message (`launchMarker`), and the
 //   `input` handler replaces it with the runtime's first record (`onLaunchTurn`), or answers
-//   `handled` when there is nothing to deliver, so the marker never reaches the model. Only the
-//   first interactive input that ends with the marker counts, and only in the session pi started
-//   the process with (`session_start` reason `startup`): a `/reload` gets no initial message. Text
-//   before the marker (pi's `@file` arguments) is kept in front. Until that turn has started,
-//   injections pass `deliverAs`, which pi applies only if a run is streaming by then, so a record
-//   sent meanwhile queues behind the launch turn instead of failing as "already processing".
-//   A disposed adapter lets the input through: another live instance may own the launch turn.
+//   `handled` when there is nothing to deliver. Only the first interactive input that ends with
+//   the marker counts, and only in the session pi started the process with (`session_start`
+//   reason `startup`): a `/reload` gets no initial message. Text before the marker (pi's `@file`
+//   arguments) is kept in front. pi refuses its initial message while a run streams, so the launch
+//   turn is declined, and the runtime injects as usual, when pi is busy as the marker arrives or a
+//   run starts before it (another extension's); the marker is still answered. The run that starts
+//   after the take is reported as the launch turn's (`started`), and until then injections pass
+//   `deliverAs`, which pi applies only if a run is streaming by then. A disposed adapter keeps
+//   answering the marker (`handled`, or the text the runtime already gave, which stays unmarked and
+//   may come again), unless it yields to another live copy (`dispose({ yieldLaunch: true })`).
 //   TODO(#367): remove once pi subscribes to the agent before binding extensions at startup.
 // - The model is reported as `provider/id`, as pi's `--model` flag spells it.
 // - Usage is summed over every entry of the session file the way pi's footer and `/session` sum
@@ -60,6 +63,7 @@ import type {
   ChildSession,
   ContextUsage,
   InjectMode,
+  LaunchTurn,
   SettledInfo,
   Unsubscribe,
 } from "@jszaday/pelegate/ports/runtime";
@@ -165,20 +169,21 @@ export interface PiChildSessionOptions {
   launchMarker?: string;
 }
 
-interface LaunchTurn {
+interface LaunchState {
   marker: string;
-  /** The first `session_start` said `startup`, so pi's initial message is still to come. */
+  /** pi's initial message (the marker) is still to come: the first `session_start` was `startup`. */
   expected: boolean;
-  /** The marker arrived (or cannot any more): later input is ordinary input. */
-  seen: boolean;
-  provider?: () => Promise<string | undefined>;
+  /** `open` until the runtime's text was taken or the turn declined. */
+  turn: "open" | "taken" | "declined";
+  listener?: LaunchTurn;
   /** The launch turn's text was handed to pi and its run has not started yet. */
   pending: boolean;
 }
 
 export class PiChildSession implements ChildSession {
   readonly #pi: PiChildHost;
-  readonly #launch: LaunchTurn | undefined;
+  readonly #launch: LaunchState | undefined;
+  #offInput: Unsubscribe | undefined;
   readonly #listeners = new Set<(info: SettledInfo) => void>();
   readonly #beforeSettle = new Set<() => string | undefined>();
   readonly #compaction = new Set<
@@ -197,7 +202,7 @@ export class PiChildSession implements ChildSession {
     this.#launch =
       options.launchMarker === undefined || options.launchMarker === ""
         ? undefined
-        : { marker: options.launchMarker, expected: false, seen: false, pending: false };
+        : { marker: options.launchMarker, expected: false, turn: "open", pending: false };
     const capture =
       <E, R = void>(handler?: (event: E, ctx: ExtensionContext) => R) =>
       (event: E, ctx: ExtensionContext): R | undefined => {
@@ -210,15 +215,13 @@ export class PiChildSession implements ChildSession {
         "session_start",
         capture((event: { reason?: string }) => {
           const launch = this.#launch;
-          // Only the session pi started with gets the initial message, and only once.
-          if (launch && !launch.seen) {
-            launch.expected = event.reason === "startup";
-            if (!launch.expected) launch.seen = true;
-          }
+          // Only the session pi started with gets the initial message.
+          if (launch && launch.turn === "open") launch.expected = event.reason === "startup";
         }),
       ),
     );
-    if (this.#launch) this.#off.push(pi.on("input", (event) => this.#onInput(event)));
+    // Kept after dispose (see the header), so not in #off.
+    if (this.#launch) this.#offInput = pi.on("input", (event, ctx) => this.#onInput(event, ctx));
     // Events that only refresh the context.
     for (const name of [
       "turn_start",
@@ -232,7 +235,7 @@ export class PiChildSession implements ChildSession {
         "agent_start",
         capture(() => {
           this.#observation = {};
-          if (this.#launch) this.#launch.pending = false;
+          this.#onAgentStart();
         }),
       ),
       pi.on(
@@ -362,38 +365,67 @@ export class PiChildSession implements ChildSession {
     );
   }
 
-  /** pi's `input` event while a launch marker is expected (#367). Never throws. */
-  async #onInput(event: InputEvent): Promise<InputEventResult> {
+  /** pi's `input` event while a launch marker may come (#367). Never throws. */
+  async #onInput(event: InputEvent, ctx: ExtensionContext): Promise<InputEventResult> {
     const launch = this.#launch!;
-    if (
-      this.#disposed ||
-      launch.seen ||
-      !launch.expected ||
-      event.source !== "interactive" ||
-      !event.text.endsWith(launch.marker)
-    )
+    if (!launch.expected || event.source !== "interactive" || !event.text.endsWith(launch.marker))
       return { action: "continue" };
-    launch.seen = true;
+    // The marker comes once: later input is ordinary input, even the same text typed by hand.
+    launch.expected = false;
     const before = event.text.slice(0, event.text.length - launch.marker.length);
     let text: string | undefined;
-    try {
-      text = await launch.provider?.();
-    } catch {
-      text = undefined;
+    if (launch.turn === "open") {
+      let idle = false;
+      try {
+        idle = ctx.isIdle();
+      } catch {
+        idle = false;
+      }
+      if (idle && !this.#disposed && launch.listener) {
+        launch.turn = "taken";
+        try {
+          text = await launch.listener.take();
+        } catch {
+          text = undefined;
+        }
+      } else this.#declineLaunch(launch);
     }
-    if (this.#disposed) return { action: "continue" };
+    // Text the runtime gave is in the session from here on, whatever happened meanwhile.
     const combined = before + (text ?? "");
     if (combined === "") return { action: "handled" };
     if (text !== undefined) launch.pending = true;
     return { action: "transform", text: combined };
   }
 
-  /** See `ChildSession.onLaunchTurn`: true while pi's initial message is still to come. */
-  onLaunchTurn(provider: () => Promise<string | undefined>): boolean {
+  /** A run started: the launch turn's own, or one that came first and so declines it. */
+  #onAgentStart(): void {
     const launch = this.#launch;
-    if (!launch || this.#disposed || launch.seen || !launch.expected || launch.provider)
+    if (!launch) return;
+    if (launch.pending) {
+      launch.pending = false;
+      try {
+        launch.listener?.started();
+      } catch {
+        // The runtime's own bound releases later records.
+      }
+    } else if (launch.expected && launch.turn === "open") this.#declineLaunch(launch);
+  }
+
+  #declineLaunch(launch: LaunchState): void {
+    launch.turn = "declined";
+    try {
+      launch.listener?.decline();
+    } catch {
+      // The runtime's own bound sends a held record.
+    }
+  }
+
+  /** See `ChildSession.onLaunchTurn`: true while pi's initial message is still to come. */
+  onLaunchTurn(turn: LaunchTurn): boolean {
+    const launch = this.#launch;
+    if (!launch || this.#disposed || !launch.expected || launch.turn !== "open" || launch.listener)
       return false;
-    launch.provider = provider;
+    launch.listener = turn;
     return true;
   }
 
@@ -406,8 +438,16 @@ export class PiChildSession implements ChildSession {
     return { cancel: true };
   }
 
-  /** Detaches every pi subscription. Idempotent; call from `session_shutdown`. */
-  dispose(): void {
+  /**
+   * Detaches every pi subscription but the launch marker's (#367), which stays to answer the marker
+   * unless `yieldLaunch` hands it to another live copy of the extension. Idempotent; call from
+   * `session_shutdown`.
+   */
+  dispose(options: { yieldLaunch?: boolean } = {}): void {
+    if (options.yieldLaunch) {
+      this.#offInput?.();
+      this.#offInput = undefined;
+    }
     if (this.#disposed) return;
     this.#disposed = true;
     for (const off of this.#off.splice(0)) off();

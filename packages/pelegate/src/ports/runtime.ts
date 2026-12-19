@@ -250,13 +250,27 @@ export interface ChildSession {
   appendEntry(customType: string, data: unknown): void;
   /**
    * Optional (#367): the host starts this session's first turn itself, once it can report that turn,
-   * and asks `provider` for its text. `provider` resolves with the text of the first owner record to
-   * inject, or undefined when there is none, and then the host starts no turn. Returns true when
-   * the host will ask (at most once); false when no such turn comes in this session, so nothing
-   * calls `provider` and every record is injected with `sendUserMessage`. A host without it is
-   * treated as returning false.
+   * and takes its text from `turn`. Returns true when the host will call `turn` (see
+   * `LaunchTurn`); false when no such turn comes in this session, so every record is injected with
+   * `sendUserMessage`. A host without it is treated as returning false.
    */
-  onLaunchTurn?(provider: () => Promise<string | undefined>): boolean;
+  onLaunchTurn?(turn: LaunchTurn): boolean;
+}
+
+/**
+ * The runtime's side of a host's launch turn (#367). The host calls at most one of `take` and
+ * `decline` for the turn, and `started` only after `take` resolved with text.
+ */
+export interface LaunchTurn {
+  /**
+   * The host is idle and ready to start the launch turn: resolves with the text of the first owner
+   * record to inject, or undefined when there is none (the host then starts no turn). Never rejects.
+   */
+  take(): Promise<string | undefined>;
+  /** No launch turn will come (the host was busy, or another run started first): inject as usual. */
+  decline(): void;
+  /** The run of the launch turn started: later records may be injected. */
+  started(): void;
 }
 
 /** A background task running in this process, as the child runtime reports it (pi-bg, if present). */

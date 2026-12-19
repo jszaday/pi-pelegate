@@ -95,7 +95,11 @@ import {
 
 /** The child's pi session as the root needs it: the port plus teardown and pre-compaction events. */
 export interface ChildSessionHandle extends ChildSession {
-  dispose(): void;
+  /**
+   * Detaches the session. `yieldLaunch` (#367): another live copy of the extension answers the
+   * launch marker, so this one lets it through instead of answering it.
+   */
+  dispose(options?: { yieldLaunch?: boolean }): void;
   /** The pi events and calls the retirement policy uses; absent disables retirement. */
   retirement?: RetirementHost;
 }
@@ -244,7 +248,7 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
     const key = (deps.runtimeKey ?? defaultRuntimeKey)(ctx);
     if (!claimRuntime(key)) {
       stayInactive(ctx, slot);
-      childSession?.dispose();
+      childSession?.dispose({ yieldLaunch: true });
       childSession = undefined;
       return;
     }
