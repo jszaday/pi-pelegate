@@ -9,6 +9,11 @@ import { FakeSessions, launchAgent, settle } from "../../test/support/status-wor
 import { countReads, request, result, settingsWith } from "../../test/support/store-fixtures.ts";
 import { agentLabels } from "./shared/hc-labels.ts";
 import { StatusTrackerService } from "./status-tracker.ts";
+import { bothPaths, driveOf, drivenWorld, journalOf } from "../../test/support/journal-drive.ts";
+
+// `it` runs a test once per discovery path, scan and journal (test/support/journal-drive.ts, #320);
+// `test` runs it on the scan path only.
+const it = bothPaths;
 
 type Patch = Parameters<typeof settingsWith>[0];
 
@@ -17,11 +22,12 @@ function setup(
   patch?: Patch,
   worldOptions: Parameters<typeof serviceWorld>[0] = {},
 ) {
-  const w = serviceWorld({ settings: settingsWith(patch), ...worldOptions });
-  t.after(w.cleanup);
+  const w = drivenWorld(t, { settings: settingsWith(patch), ...worldOptions, selfPoll: true });
   const sessions = new FakeSessions();
   const tracker = new StatusTrackerService({
     ...w.deps,
+    ...journalOf(w),
+    ...journalOf(w),
     hc: w.hc,
     store: w.store,
     sessions,
@@ -36,10 +42,43 @@ async function started(tracker: StatusTrackerService): Promise<void> {
   await settle();
 }
 
+/**
+ * Takes over discovery before the tracker starts: nothing reaches it but what the test announces.
+ * `announce` is one change to a mailbox: on the scan path the store watch's event, which names
+ * nothing; on the journal path a follower batch naming the mailbox. `announceAll` is what reads
+ * every mailbox: the store watch's event, or a reconcile scan.
+ */
+function manualDiscovery(t: test.TestContext, w: ServiceWorld) {
+  const drive = driveOf(w);
+  let notifyChange: (() => void) | undefined;
+  if (drive) drive.follower.muted = true;
+  else
+    t.mock.method(w.store, "watchAll", (onChange: () => void) => {
+      notifyChange = onChange;
+      return () => {
+        notifyChange = undefined;
+      };
+    });
+  return {
+    announce(mailbox: string): void {
+      if (drive) drive.follower.deliver([mailbox]);
+      else notifyChange!();
+    },
+    announceAll(): void {
+      if (drive) drive.reconcile.request("interval");
+      else notifyChange!();
+    },
+    /** Whether the tracker is listening (the store watch is open, or the follower subscribed). */
+    get listening(): boolean {
+      return drive ? drive.follower.subscribed > 0 : notifyChange !== undefined;
+    },
+  };
+}
+
 const kinds = (w: ServiceWorld, mailbox: string) =>
   w.store.list(mailbox, ["result"]).map((r) => r.record);
 
-test("status: merges mailbox and hc into AgentStatus and a widget row with P5 fields", async (t) => {
+it("status: merges mailbox and hc into AgentStatus and a widget row with P5 fields", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w, {
     state: { model: "m-1", thinking: "high", contextPercent: 42, piSessionFile: "/s/a.jsonl" },
@@ -65,7 +104,7 @@ test("status: merges mailbox and hc into AgentStatus and a widget row with P5 fi
   );
 });
 
-test("status: hc status and turn events update the view and notify listeners", async (t) => {
+it("status: hc status and turn events update the view and notify listeners", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   await started(tracker);
@@ -82,7 +121,7 @@ test("status: hc status and turn events update the view and notify listeners", a
   assert.equal(changes, afterStatus, "an unsubscribed listener hears nothing");
 });
 
-test("status: a throwing listener does not stop the others (negative control for isolation)", async (t) => {
+it("status: a throwing listener does not stop the others (negative control for isolation)", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   await started(tracker);
@@ -96,7 +135,7 @@ test("status: a throwing listener does not stop the others (negative control for
   assert.ok(w.logger.at("warn").some((l) => /listener threw/.test(l.message)));
 });
 
-test("status (FM-25): a child that never reports OSC 7501 stays running; no completion is derived", async (t) => {
+it("status (FM-25): a child that never reports OSC 7501 stays running; no completion is derived", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   await started(tracker);
@@ -110,7 +149,7 @@ test("status (FM-25): a child that never reports OSC 7501 stays running; no comp
   assert.equal(w.notifier.delivered.length, 0);
 });
 
-test("status (FM-26): hc idle before the request is acknowledged is not completion", async (t) => {
+it("status (FM-26): hc idle before the request is acknowledged is not completion", async (t) => {
   const { w, tracker } = setup(t);
   const starting = await launchAgent(w, {
     label: "boot",
@@ -128,10 +167,13 @@ test("status (FM-26): hc idle before the request is acknowledged is not completi
   assert.deepEqual(kinds(w, starting.mailbox), []);
 });
 
-test("status: hc unreachable gives snapshot.unavailable and unknown liveness, then recovers", async (t) => {
+it("status: hc unreachable gives snapshot.unavailable and unknown liveness, then recovers", async (t) => {
   const { w, tracker } = setup(t);
   await launchAgent(w);
-  w.hc.failAlways("server.status", { kind: "connect", message: "no socket; run hc server start" });
+  w.hc.failAlways("server.status", {
+    kind: "connect",
+    message: "no socket; run hc server start",
+  });
   w.hc.failAlways("terminal.list", { kind: "connect" });
   await tracker.start();
   await settle();
@@ -145,7 +187,7 @@ test("status: hc unreachable gives snapshot.unavailable and unknown liveness, th
   assert.equal(tracker.status("worker")?.liveness, "live");
 });
 
-test("status: a dropped event connection marks unavailable until the reconnect snapshot", async (t) => {
+it("status: a dropped event connection marks unavailable until the reconnect snapshot", async (t) => {
   const { w, tracker } = setup(t);
   await launchAgent(w);
   await started(tracker);
@@ -158,7 +200,7 @@ test("status: a dropped event connection marks unavailable until the reconnect s
   assert.equal(tracker.status("worker")?.liveness, "live");
 });
 
-test("status: `missed` triggers a fresh terminal.list with all: true", async (t) => {
+it("status: `missed` triggers a fresh terminal.list with all: true", async (t) => {
   const { w, tracker } = setup(t);
   await launchAgent(w);
   await started(tracker);
@@ -171,7 +213,7 @@ test("status: `missed` triggers a fresh terminal.list with all: true", async (t)
   assert.deepEqual(lists.at(-1)?.params.labels, { "pelegate.scope": w.identity.scopeId });
 });
 
-test("status (#42): an agent missing from a partial snapshot is unknown, not removed, until the relist lands", async (t) => {
+it("status (#42): an agent missing from a partial snapshot is unknown, not removed, until the relist lands", async (t) => {
   const { w, tracker } = setup(t);
   await launchAgent(w);
   const subscribe = w.hc.subscribe.bind(w.hc);
@@ -189,7 +231,7 @@ test("status (#42): an agent missing from a partial snapshot is unknown, not rem
   assert.equal(tracker.status("worker")?.liveness, "live", "the authoritative relist restores it");
 });
 
-test("status (#46): a mailbox that stays unreadable warns once, and again after it recovers", async (t) => {
+it("status (#46): a mailbox that stays unreadable warns once, and again after it recovers", async (t) => {
   const { w, tracker } = setup(t);
   await launchAgent(w);
   await started(tracker);
@@ -217,7 +259,7 @@ test("status (#46): a mailbox that stays unreadable warns once, and again after 
   assert.equal(warnings(), 3, "a recovered mailbox that fails again logs again");
 });
 
-test("status (R5): finished with an active request and no result appends one synthetic exited result", async (t) => {
+it("status (R5): finished with an active request and no result appends one synthetic exited result", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w, { state: { piSessionFile: "/s/a.jsonl" } });
   w.hc.setReadText(a.term!.address, "last words on screen");
@@ -251,11 +293,11 @@ test("status (R5): finished with an active request and no result appends one syn
   assert.equal(tracker.snapshot().agents[0]?.state, "lost");
 });
 
-test("status (#141): noteMailboxChange settles a row on a processed mark that no watch reported", async (t) => {
+it("status (#141): noteMailboxChange settles a row on a processed mark that no watch reported", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
-  // The store's watch never reports anything: only the direct call and the periodic scan can.
-  t.mock.method(w.store, "watchAll", () => () => {});
+  // Discovery never reports anything: only the direct call and the periodic scan can.
+  manualDiscovery(t, w);
   await started(tracker);
   w.hc.exit(a.term!.address, { exit_code: 3 });
   await settle();
@@ -275,7 +317,7 @@ test("status (#141): noteMailboxChange settles a row on a processed mark that no
   assert.equal(tracker.snapshot().hiddenFinished, 1);
 });
 
-test("status (#210): a reload re-reads only the records an unfinished agent gained", async (t) => {
+it("status (#210): a reload re-reads only the records an unfinished agent gained", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   await started(tracker);
@@ -298,7 +340,7 @@ test("status (#210): a reload re-reads only the records an unfinished agent gain
   assert.equal(tracker.status("worker")?.task, "do the thing for worker");
 });
 
-test("status (R5): duplicate finished events and a restarted tracker append the result once", async (t) => {
+it("status (R5): duplicate finished events and a restarted tracker append the result once", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   await started(tracker);
@@ -310,6 +352,7 @@ test("status (R5): duplicate finished events and a restarted tracker append the 
   await tracker.stop();
   const again = new StatusTrackerService({
     ...w.deps,
+    ...journalOf(w),
     hc: w.hc,
     store: w.store,
     sessions: new FakeSessions(),
@@ -322,7 +365,7 @@ test("status (R5): duplicate finished events and a restarted tracker append the 
   assert.equal(again.status("worker")?.lifecycle, "exited");
 });
 
-test("status (R5): a result the child already wrote suppresses the synthetic one", async (t) => {
+it("status (R5): a result the child already wrote suppresses the synthetic one", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   const now = w.clock.now();
@@ -350,7 +393,7 @@ test("status (R5): a result the child already wrote suppresses the synthetic one
   assert.equal(w.store.readState(a.mailbox)?.lifecycle, "exited");
 });
 
-test("status (R5): hc removed after a kill settles through the same path", async (t) => {
+it("status (R5): hc removed after a kill settles through the same path", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   await started(tracker);
@@ -362,7 +405,7 @@ test("status (R5): hc removed after a kill settles through the same path", async
   assert.equal(w.store.readState(a.mailbox)?.lifecycle, "exited");
 });
 
-test("status (FM-18): a finished event of a superseded run does not touch the new run", async (t) => {
+it("status (FM-18): a finished event of a superseded run does not touch the new run", async (t) => {
   const { w, tracker } = setup(t);
   const old = await launchAgent(w);
   await started(tracker);
@@ -380,7 +423,7 @@ test("status (FM-18): a finished event of a superseded run does not touch the ne
   );
 });
 
-test("status: a launch inside the startup window is left to its launcher; later it is settled", async (t) => {
+it("status: a launch inside the startup window is left to its launcher; later it is settled", async (t) => {
   const { w, tracker } = setup(t, { health: { staleScanMs: 1000 } });
   const a = await launchAgent(w, {
     lifecycle: "starting",
@@ -405,7 +448,7 @@ test("status: a launch inside the startup window is left to its launcher; later 
   assert.equal(kinds(w, a.mailbox).length, 1);
 });
 
-test("status: a stopped agent (exited, request still active) is told to the owner once and its request closed", async (t) => {
+it("status: a stopped agent (exited, request still active) is told to the owner once and its request closed", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   // What delegation's stop leaves behind: exited, the active request not cleared.
@@ -423,7 +466,7 @@ test("status: a stopped agent (exited, request still active) is told to the owne
   assert.equal(kinds(w, a.mailbox).length, 1, "not revisited");
 });
 
-test("status: an exited agent that already has its result still names the request; a scan closes it", async (t) => {
+it("status: an exited agent that already has its result still names the request; a scan closes it", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   await w.store.append(a.mailbox, "result", {
@@ -456,7 +499,7 @@ test("status: an exited agent that already has its result still names the reques
   assert.equal(kinds(w, a.mailbox).length, 1, "no second result");
 });
 
-test("status (R17): another hc core makes liveness unknown, alerts once, and touches nothing", async (t) => {
+it("status (R17): another hc core makes liveness unknown, alerts once, and touches nothing", async (t) => {
   const { w, tracker } = setup(t, undefined, { coreId: "core-2" });
   const a = await launchAgent(w, { coreId: "core-1" });
   await started(tracker);
@@ -477,7 +520,7 @@ test("status (R17): another hc core makes liveness unknown, alerts once, and tou
   assert.equal(w.notifier.alerts.length, 1, "one alert, not one per refresh");
 });
 
-test("status (R17): a failed first core check never lets a snapshot from another core settle anything", async (t) => {
+it("status (R17): a failed first core check never lets a snapshot from another core settle anything", async (t) => {
   const { w, tracker } = setup(t, undefined, { coreId: "core-2" });
   const a = await launchAgent(w, { coreId: "core-1" });
   w.hc.failAlways("server.status", { kind: "connect", message: "no socket" });
@@ -498,7 +541,7 @@ test("status (R17): a failed first core check never lets a snapshot from another
   assert.equal(w.store.readState(a.mailbox)?.lifecycle, "running");
 });
 
-test("status: start after stop on the same instance forgets the old core and reminders", async (t) => {
+it("status: start after stop on the same instance forgets the old core and reminders", async (t) => {
   const { w, tracker } = setup(t, { delegation: { maxTurnsPerAssignment: 1 } });
   const a = await launchAgent(w, { lifecycle: "accepted" });
   w.hc.setStatus(a.term!.address, { state: "working" });
@@ -518,7 +561,7 @@ test("status: start after stop on the same instance forgets the old core and rem
   assert.equal(tracker.snapshot().unavailable, true);
 });
 
-test("status (R17 negative control): a matching core id raises no alert", async (t) => {
+it("status (R17 negative control): a matching core id raises no alert", async (t) => {
   const { w, tracker } = setup(t, undefined, { coreId: "core-1" });
   await launchAgent(w, { coreId: "core-1" });
   await started(tracker);
@@ -526,7 +569,7 @@ test("status (R17 negative control): a matching core id raises no alert", async 
   assert.equal(w.notifier.alerts.length, 0);
 });
 
-test("status (R13): children of another owner session are not listed", async (t) => {
+it("status (R13): children of another owner session are not listed", async (t) => {
   const { w, tracker } = setup(t);
   await launchAgent(w, { label: "mine" });
   await launchAgent(w, { label: "theirs", ownerSessionId: "previous-session" });
@@ -537,9 +580,10 @@ test("status (R13): children of another owner session are not listed", async (t)
   );
 });
 
-test("status: start is idempotent and stop is idempotent and silences everything (R1)", async (t) => {
+it("status: start is idempotent and stop is idempotent and silences everything (R1)", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
+  const timers = w.clock.pending; // the harness's own: the journal's poll and reconcile scheduler
   await started(tracker);
   await tracker.start();
   assert.equal(w.hc.callsTo("events.subscribe").length, 1);
@@ -552,12 +596,12 @@ test("status: start is idempotent and stop is idempotent and silences everything
   await w.clock.advanceAsync(w.settings.health.staleScanMs * 2);
   await settle();
   assert.equal(changes, 0, "no callback after dispose");
-  assert.equal(w.clock.pending, 0, "no timer left");
+  assert.equal(w.clock.pending, timers, "no timer left");
   assert.equal(w.store.readState(a.mailbox)?.lifecycle, "running", "nothing written after stop");
   assert.equal(w.logger.at("error").length, 0);
 });
 
-test("status (R1): /reload while a finished terminal is being settled loses no work and throws nothing", async (t) => {
+it("status (R1): /reload while a finished terminal is being settled loses no work and throws nothing", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   await started(tracker);
@@ -566,6 +610,7 @@ test("status (R1): /reload while a finished terminal is being settled loses no w
   await settle();
   const again = new StatusTrackerService({
     ...w.deps,
+    ...journalOf(w),
     hc: w.hc,
     store: w.store,
     sessions: new FakeSessions(),
@@ -579,7 +624,7 @@ test("status (R1): /reload while a finished terminal is being settled loses no w
 
 // -- attention ---------------------------------------------------------------------------------
 
-test("attention: stale agent raises one notice, repeats on schedule, and clears on progress", async (t) => {
+it("attention: stale agent raises one notice, repeats on schedule, and clears on progress", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   w.hc.setStatus(a.term!.address, { state: "working" });
@@ -607,7 +652,7 @@ test("attention: stale agent raises one notice, repeats on schedule, and clears 
   assert.equal(w.notifier.delivered.length, 2);
 });
 
-test("attention: a notifier that rejects notices is logged once, and once when it recovers", async (t) => {
+it("attention: a notifier that rejects notices is logged once, and once when it recovers", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   w.hc.setStatus(a.term!.address, { state: "working" });
@@ -633,7 +678,7 @@ test("attention: a notifier that rejects notices is logged once, and once when i
   );
 });
 
-test("status: a mailbox scan that fails is logged once, and once when it works again", async (t) => {
+it("status: a mailbox scan that fails is logged once, and once when it works again", async (t) => {
   const { w, tracker } = setup(t);
   await launchAgent(w);
   await started(tracker);
@@ -654,7 +699,7 @@ test("status: a mailbox scan that fails is logged once, and once when it works a
   assert.equal(again().length, 1, "once");
 });
 
-test("attention: an agent with a pending await_owner question is not reported stale", async (t) => {
+it("attention: an agent with a pending await_owner question is not reported stale", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w, {
     lifecycle: "awaiting-owner",
@@ -666,7 +711,7 @@ test("attention: an agent with a pending await_owner question is not reported st
   assert.equal(w.notifier.delivered.length, 0);
 });
 
-test("attention: an unacknowledged record becomes a handoff notice after handoffAttentionAfterMs", async (t) => {
+it("attention: an unacknowledged record becomes a handoff notice after handoffAttentionAfterMs", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   w.hc.setStatus(a.term!.address, { state: "working" });
@@ -693,7 +738,7 @@ test("attention: an unacknowledged record becomes a handoff notice after handoff
   assert.match(handoff[0]!.content, /steer record/);
 });
 
-test("attention (negative control): an acknowledged record raises no handoff notice", async (t) => {
+it("attention (negative control): an acknowledged record raises no handoff notice", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   const id = w.ids.uuid();
@@ -719,7 +764,7 @@ test("attention (negative control): an acknowledged record raises no handoff not
   assert.equal(w.notifier.delivered.filter((n) => n.details?.reason === "handoff").length, 0);
 });
 
-test("attention: an overdue interrupt recovery is reported", async (t) => {
+it("attention: an overdue interrupt recovery is reported", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w, {
     state: {
@@ -740,7 +785,7 @@ test("attention: an overdue interrupt recovery is reported", async (t) => {
   assert.match(notices[0]!.content, /awaiting_settlement/);
 });
 
-test("attention (R10): blocked longer than blockedAttentionMs sends a bounded screen excerpt once per episode", async (t) => {
+it("attention (R10): blocked longer than blockedAttentionMs sends a bounded screen excerpt once per episode", async (t) => {
   const { w, tracker } = setup(t, { inspect: { maxBytes: 1024, lines: 10 } });
   const a = await launchAgent(w);
   const screen = `${`old line ${"x".repeat(190)}\n`.repeat(400)}Allow rm -rf? [y/N]`;
@@ -769,7 +814,7 @@ test("attention (R10): blocked longer than blockedAttentionMs sends a bounded sc
   assert.equal(w.notifier.delivered.filter((n) => n.details?.reason === "blocked").length, 1);
 });
 
-test("attention (R10 negative control): a blocked agent that asked via await_owner is not reported", async (t) => {
+it("attention (R10 negative control): a blocked agent that asked via await_owner is not reported", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w, {
     lifecycle: "awaiting-owner",
@@ -782,7 +827,7 @@ test("attention (R10 negative control): a blocked agent that asked via await_own
   assert.equal(w.hc.callsTo("terminal.read").length, 0);
 });
 
-test("attention (R10): an unreadable screen still produces the notice, saying so", async (t) => {
+it("attention (R10): an unreadable screen still produces the notice, saying so", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   w.hc.setStatus(a.term!.address, { state: "blocked", kind: "auth" });
@@ -795,7 +840,7 @@ test("attention (R10): an unreadable screen still produces the notice, saying so
   assert.match(blocked[0]!.content, /could not be read; use inspect_agent/);
 });
 
-test("attention (FM-27): a prompt answered while its screen is being read is not announced", async (t) => {
+it("attention (FM-27): a prompt answered while its screen is being read is not announced", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   w.hc.setStatus(a.term!.address, { state: "blocked", kind: "permission" });
@@ -812,7 +857,7 @@ test("attention (FM-27): a prompt answered while its screen is being read is not
   assert.equal(w.notifier.delivered.filter((n) => n.details?.reason === "blocked").length, 0);
 });
 
-test("attention: scans are single flight; a scan stuck on a slow read is not stacked", async (t) => {
+it("attention: scans are single flight; a scan stuck on a slow read is not stacked", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   w.hc.setStatus(a.term!.address, { state: "blocked", kind: "permission" });
@@ -834,7 +879,7 @@ test("attention: scans are single flight; a scan stuck on a slow read is not sta
   assert.equal(w.notifier.delivered.filter((n) => n.details?.reason === "blocked").length, 1);
 });
 
-test("spend (R9): turn ceiling interrupts through hc, alerts, never kills, interrupts once", async (t) => {
+it("spend (R9): turn ceiling interrupts through hc, alerts, never kills, interrupts once", async (t) => {
   const { w, tracker } = setup(t, { delegation: { maxTurnsPerAssignment: 3 } });
   const a = await launchAgent(w, { lifecycle: "accepted" });
   w.hc.setStatus(a.term!.address, { state: "working" });
@@ -860,7 +905,7 @@ test("spend (R9): turn ceiling interrupts through hc, alerts, never kills, inter
   assert.equal(w.hc.callsTo("terminal.interrupt").length, 1);
 });
 
-test("spend (R9): a cached view that still shows the over-ceiling request does not interrupt once the file moved on", async (t) => {
+it("spend (R9): a cached view that still shows the over-ceiling request does not interrupt once the file moved on", async (t) => {
   for (const change of ["settled", "other request", "other run"] as const) {
     const { w, tracker } = setup(t, { delegation: { maxTurnsPerAssignment: 3 } });
     const a = await launchAgent(w, { lifecycle: "accepted" });
@@ -890,7 +935,7 @@ test("spend (R9): a cached view that still shows the over-ceiling request does n
   }
 });
 
-test("spend (R9): wall-clock ceiling interrupts and alerts", async (t) => {
+it("spend (R9): wall-clock ceiling interrupts and alerts", async (t) => {
   const { w, tracker } = setup(t, { delegation: { maxAssignmentWallClockMs: 120000 } });
   const a = await launchAgent(w);
   w.hc.setStatus(a.term!.address, { state: "working" });
@@ -907,7 +952,7 @@ test("spend (R9): wall-clock ceiling interrupts and alerts", async (t) => {
   assert.equal(w.hc.callsTo("terminal.kill").length, 0);
 });
 
-test("spend (R9 negative control): 0 disables both ceilings", async (t) => {
+it("spend (R9 negative control): 0 disables both ceilings", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   w.hc.setStatus(a.term!.address, { state: "working" });
@@ -919,7 +964,7 @@ test("spend (R9 negative control): 0 disables both ceilings", async (t) => {
   assert.equal(w.notifier.delivered.length, 0);
 });
 
-test("spend (R9): a failed interrupt is reported in the notice and retried at the next due time", async (t) => {
+it("spend (R9): a failed interrupt is reported in the notice and retried at the next due time", async (t) => {
   const { w, tracker } = setup(t, { delegation: { maxTurnsPerAssignment: 1 } });
   const a = await launchAgent(w, { lifecycle: "accepted" });
   w.hc.setStatus(a.term!.address, { state: "working" });
@@ -934,7 +979,7 @@ test("spend (R9): a failed interrupt is reported in the notice and retried at th
   assert.equal(w.hc.callsTo("terminal.kill").length, 0);
 });
 
-test("attention: a Notifier that rejects is retried at the next scan, not dropped", async (t) => {
+it("attention: a Notifier that rejects is retried at the next scan, not dropped", async (t) => {
   const { w, tracker } = setup(t, { delegation: { maxTurnsPerAssignment: 1 } });
   const a = await launchAgent(w, { lifecycle: "accepted" });
   w.hc.setStatus(a.term!.address, { state: "working" });
@@ -952,7 +997,7 @@ test("attention: a Notifier that rejects is retried at the next scan, not droppe
 
 // -- holder loss (FM-22) -----------------------------------------------------------------------
 
-test("holder loss (FM-22): a burst of finished events is one notice listing children and session files", async (t) => {
+it("holder loss (FM-22): a burst of finished events is one notice listing children and session files", async (t) => {
   const { w, sessions, tracker } = setup(t);
   const a = await launchAgent(w, { label: "alpha", state: { piSessionFile: "/s/alpha.jsonl" } });
   const b = await launchAgent(w, { label: "beta", state: { piSessionFile: "/s/beta.jsonl" } });
@@ -981,7 +1026,7 @@ test("holder loss (FM-22): a burst of finished events is one notice listing chil
   for (const x of [a, b, c]) assert.equal(kinds(w, x.mailbox).length, 1);
 });
 
-test("holder loss (negative control): ordinary exits do not raise the holder-loss notice", async (t) => {
+it("holder loss (negative control): ordinary exits do not raise the holder-loss notice", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w, { label: "alpha" });
   const b = await launchAgent(w, { label: "beta" });
@@ -996,9 +1041,8 @@ test("holder loss (negative control): ordinary exits do not raise the holder-los
 
 // -- local activity and tracing ----------------------------------------------------------------
 
-test("localActivity follows this session's own terminal status", async (t) => {
-  const w0 = serviceWorld({ settings: settingsWith() });
-  t.after(w0.cleanup);
+it("localActivity follows this session's own terminal status", async (t) => {
+  const w0 = drivenWorld(t, { settings: settingsWith(), selfPoll: true });
   const own = await w0.hc.run({
     argv: ["pi"],
     cwd: "/work",
@@ -1010,6 +1054,7 @@ test("localActivity follows this session's own terminal status", async (t) => {
   const { tracker } = (() => {
     const tracker = new StatusTrackerService({
       ...w0.deps,
+      ...journalOf(w0),
       identity: ownerIdentity({ agentDir: w0.dir, terminalId: own.address }),
       hc: w0.hc,
       store: w0.store,
@@ -1030,7 +1075,7 @@ test("localActivity follows this session's own terminal status", async (t) => {
   assert.equal(tracker.localActivity(), "idle");
 });
 
-test("status (FM-69): refresh and scans are traced; a refresh failure is an unavailable state, not a throw", async (t) => {
+it("status (FM-69): refresh and scans are traced; a refresh failure is an unavailable state, not a throw", async (t) => {
   const { w, tracker } = setup(t);
   await launchAgent(w);
   await started(tracker);
@@ -1045,7 +1090,7 @@ test("status (FM-69): refresh and scans are traced; a refresh failure is an unav
   assert.ok(w.logger.at("warn").some((l) => /hc unreachable/.test(l.message)));
 });
 
-test("status: a removed mailbox state disappears from the view on the next store change", async (t) => {
+it("status: a removed mailbox state disappears from the view on the next store change", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   await started(tracker);
@@ -1058,7 +1103,7 @@ test("status: a removed mailbox state disappears from the view on the next store
 
 // -- freshness: hc event order, mailbox watches, linger timer ---------------------------------
 
-test("status: a stale hc finished event at or below the snapshot seq does not settle a live agent", async (t) => {
+it("status: a stale hc finished event at or below the snapshot seq does not settle a live agent", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   const last = w.hc.emit({
@@ -1081,7 +1126,7 @@ test("status: a stale hc finished event at or below the snapshot seq does not se
   assert.ok(w.logger.at("debug").some((l) => /already reflected/.test(l.message)));
 });
 
-test("status: an hc event older than the terminal's last applied one is dropped; a newer one applies", async (t) => {
+it("status: an hc event older than the terminal's last applied one is dropped; a newer one applies", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   const last = w.hc.emit({
@@ -1150,25 +1195,19 @@ test("status: a shown agent's state write reaches the view before the fallback p
   );
 });
 
-test("status: a burst of mailbox writes is read once, after statusReloadCoalesceMs", async (t) => {
+it("status: a burst of mailbox writes is read once, after statusReloadCoalesceMs", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w, { state: { contextPercent: 10 } });
-  let notifyChange: (() => void) | undefined;
-  t.mock.method(w.store, "watchAll", (onChange: () => void) => {
-    notifyChange = onChange;
-    return () => {
-      notifyChange = undefined;
-    };
-  });
+  const discovery = manualDiscovery(t, w);
   await started(tracker);
-  assert.ok(notifyChange);
+  assert.ok(discovery.listening);
   // Two writes, both well inside one window.
   const gap = Math.floor(w.settings.ui.statusReloadCoalesceMs / 4);
   let changes = 0;
   tracker.onChange(() => (changes += 1));
   for (const contextPercent of [20, 30]) {
     w.store.writeState(a.mailbox, { ...a.state, contextPercent, updatedAt: w.clock.now() });
-    notifyChange();
+    discovery.announce(a.mailbox);
     await w.clock.advanceAsync(gap);
   }
   assert.equal(changes, 0, "nothing read inside the window");
@@ -1177,45 +1216,33 @@ test("status: a burst of mailbox writes is read once, after statusReloadCoalesce
   assert.equal(tracker.snapshot().agents[0]?.contextPercent, 30);
 });
 
-test("status: a wake-up that finds no change reads the mailboxes but does not redraw", async (t) => {
+it("status: a wake-up that finds no change reads the mailboxes but does not redraw", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w, { state: { contextPercent: 10 } });
-  let notifyChange: (() => void) | undefined;
-  t.mock.method(w.store, "watchAll", (onChange: () => void) => {
-    notifyChange = onChange;
-    return () => {
-      notifyChange = undefined;
-    };
-  });
+  const discovery = manualDiscovery(t, w);
   await started(tracker);
-  assert.ok(notifyChange);
+  assert.ok(discovery.listening);
   await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
   let changes = 0;
   tracker.onChange(() => (changes += 1));
-  notifyChange();
+  discovery.announce(a.mailbox);
   await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
   assert.equal(changes, 0, "nothing changed, nothing drawn");
   // Negative control: the same wake-up after a write does redraw.
   w.store.writeState(a.mailbox, { ...a.state, contextPercent: 40, updatedAt: w.clock.now() });
-  notifyChange();
+  discovery.announce(a.mailbox);
   await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
   assert.equal(changes, 1);
   assert.equal(tracker.snapshot().agents[0]?.contextPercent, 40);
 });
 
-test("status: a finished agent's view is reused while its mailbox is unchanged, and read again when it changes", async (t) => {
+it("status: a finished agent's view is reused while its mailbox is unchanged, and read again when it changes", async (t) => {
   const { w, tracker } = setup(t);
   const done = await launchAgent(w, { label: "done", lifecycle: "settled", withRequest: false });
   const working = await launchAgent(w, { label: "busy", state: { contextPercent: 5 } });
-  let notifyChange: (() => void) | undefined;
-  t.mock.method(w.store, "watchAll", (onChange: () => void) => {
-    notifyChange = onChange;
-    return () => {
-      notifyChange = undefined;
-    };
-  });
+  const discovery = manualDiscovery(t, w);
   await started(tracker);
-  assert.ok(notifyChange);
+  assert.ok(discovery.listening);
   await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
   // A read lists the mailbox: `recordNames` for an unfinished agent (its parsed records are
   // cached, #210), `list` for a finished one whose signature changed.
@@ -1227,7 +1254,7 @@ test("status: a finished agent's view is reused while its mailbox is unchanged, 
   const list = t.mock.method(w.store, "list");
   const names = t.mock.method(w.store, "recordNames");
   const reload = async () => {
-    notifyChange!();
+    discovery.announceAll();
     await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
   };
   // The working agent changes on every write, so it is read each time; the finished one is not.
@@ -1252,13 +1279,13 @@ test("status: a finished agent's view is reused while its mailbox is unchanged, 
   assert.equal(reads(done.mailbox), 2);
 });
 
-test("status (#211): a change that names its mailbox re-reads only that mailbox", async (t) => {
+it("status (#211): a change that names its mailbox re-reads only that mailbox", async (t) => {
   const { w, tracker } = setup(t);
   const done = await launchAgent(w, { label: "done", lifecycle: "settled", withRequest: false });
   const idle = await launchAgent(w, { label: "idle" });
   const busy = await launchAgent(w, { label: "busy", state: { contextPercent: 5 } });
-  // No store watch, so only the named changes below trigger a read.
-  t.mock.method(w.store, "watchAll", () => () => {});
+  // No discovery, so only the named changes below trigger a read.
+  manualDiscovery(t, w);
   await started(tracker);
   await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
   const list = t.mock.method(w.store, "list");
@@ -1298,17 +1325,11 @@ test("status (#211): a change that names its mailbox re-reads only that mailbox"
   assert.ok(checked() > 0, "a burst with an anonymous change checks every mailbox");
 });
 
-test("status (#211): a record only an anonymous change or the periodic scan announces", async (t) => {
+it("status (#211): a record only an anonymous change or the periodic scan announces", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   const other = await launchAgent(w, { label: "other" });
-  let notifyChange: (() => void) | undefined;
-  t.mock.method(w.store, "watchAll", (onChange: () => void) => {
-    notifyChange = onChange;
-    return () => {
-      notifyChange = undefined;
-    };
-  });
+  const discovery = manualDiscovery(t, w);
   await started(tracker);
   await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
   const names = t.mock.method(w.store, "recordNames");
@@ -1328,16 +1349,16 @@ test("status (#211): a record only an anonymous change or the periodic scan anno
   assert.ok(reads() > 0, "the periodic full reload reads every mailbox again");
   const before = reads();
   await steer(3);
-  notifyChange!();
+  discovery.announceAll();
   await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
   assert.ok(reads() > before, "an anonymous watch event reads it at once");
 });
 
-test("status (#211): a view waiting on a processed mark is re-read by a burst that names another mailbox", async (t) => {
+it("status (#211): a view waiting on a processed mark is re-read by a burst that names another mailbox", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   const other = await launchAgent(w, { label: "other" });
-  t.mock.method(w.store, "watchAll", () => () => {});
+  manualDiscovery(t, w);
   await started(tracker);
   w.hc.exit(a.term!.address, { exit_code: 3 });
   await settle();
@@ -1352,11 +1373,11 @@ test("status (#211): a view waiting on a processed mark is re-read by a burst th
   assert.equal(row(), undefined, "the mark settled the row");
 });
 
-test("status (#211): a view waiting on the child's acknowledgement is re-read by a burst that names another mailbox", async (t) => {
+it("status (#211): a view waiting on the child's acknowledgement is re-read by a burst that names another mailbox", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   const other = await launchAgent(w, { label: "other" });
-  t.mock.method(w.store, "watchAll", () => () => {});
+  manualDiscovery(t, w);
   w.hc.setStatus(a.term!.address, { state: "working" });
   await started(tracker);
   const row = () => tracker.snapshot().agents.find((r) => r.label === a.label)?.state;
@@ -1379,11 +1400,11 @@ test("status (#211): a view waiting on the child's acknowledgement is re-read by
   assert.equal(row(), "working", "the acknowledgement shows");
 });
 
-test("status (#211): a result and a settling state written unnamed are read by a burst that names another mailbox", async (t) => {
+it("status (#211): a result and a settling state written unnamed are read by a burst that names another mailbox", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   const other = await launchAgent(w, { label: "other" });
-  t.mock.method(w.store, "watchAll", () => () => {});
+  manualDiscovery(t, w);
   w.hc.setStatus(a.term!.address, { state: "working" });
   await started(tracker);
   const row = () => tracker.snapshot().agents.find((r) => r.label === a.label)?.state;
@@ -1405,11 +1426,11 @@ test("status (#211): a result and a settling state written unnamed are read by a
   assert.equal(row(), "settling", "the undelivered result keeps the row on show");
 });
 
-test("status (#211): a new assignment written unnamed under the same lifecycle is read by its state write", async (t) => {
+it("status (#211): a new assignment written unnamed under the same lifecycle is read by its state write", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   const other = await launchAgent(w, { label: "other" });
-  t.mock.method(w.store, "watchAll", () => () => {});
+  manualDiscovery(t, w);
   await started(tracker);
   const task = () => tracker.snapshot().agents.find((r) => r.label === a.label)?.task;
   assert.equal(task(), "do the thing for worker");
@@ -1429,11 +1450,11 @@ test("status (#211): a new assignment written unnamed under the same lifecycle i
   assert.equal(task(), "the second job");
 });
 
-test("status (#211): a view kept after a failed read is not reused by a burst that names another mailbox", async (t) => {
+it("status (#211): a view kept after a failed read is not reused by a burst that names another mailbox", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
   const other = await launchAgent(w, { label: "other" });
-  t.mock.method(w.store, "watchAll", () => () => {});
+  manualDiscovery(t, w);
   w.hc.setStatus(a.term!.address, { state: "working" });
   await started(tracker);
   const row = () => tracker.snapshot().agents.find((r) => r.label === a.label)?.state;
@@ -1460,7 +1481,7 @@ test("status (#211): a view kept after a failed read is not reused by a burst th
   assert.equal(row(), "settling", "the next read retries it and finds the steer");
 });
 
-test("status: a terminal of a run with no row yet reads the launch's state at once", async (t) => {
+it("status: a terminal of a run with no row yet reads the launch's state at once", async (t) => {
   const { w, tracker } = setup(t);
   // Started before any mailbox exists, as on a first launch: watchAll has only its poll.
   await started(tracker);
@@ -1503,7 +1524,7 @@ test("status: a terminal of a run with no row yet reads the launch's state at on
   assert.equal(tracker.status(label)?.runId, runId, "no wait for the fallback poll");
 });
 
-test("status: a lingering finished row leaves the view at its linger end, with a change event", async (t) => {
+it("status: a lingering finished row leaves the view at its linger end, with a change event", async (t) => {
   const lingerMs = 5000;
   const { w, tracker } = setup(t, { ui: { finishedRowLingerMs: lingerMs } });
   await launchAgent(w, { lifecycle: "settled", withRequest: false });
