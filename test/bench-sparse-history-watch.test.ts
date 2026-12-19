@@ -12,14 +12,10 @@ test("journal-sparse-watch: one discovery per write, and a write not found in ti
     // A state write is shown only after the status reload's coalescing window (50 ms), whose
     // timer starts after this 1 ms timeout's, so every state write is missed, whatever the load,
     // provided no reload timer is already armed when it is written: the previous record's
-    // follow-up must be over (watchFollowUpMs, #326).
+    // follow-up must be over (world.followedUp, #326).
     // Three writes: state, record, state, so the second state write's display would also find the
     // first if a missed write were still waited for.
-    runSparse("journal-sparse-watch", {
-      mode: "scan",
-      timeoutMs: 1,
-      samples: 3,
-    }),
+    runSparse("journal-sparse-watch", { mode: "scan", timeoutMs: 1, samples: 3 }),
   ]);
   assert.equal(watch.units, watch.info.latencyMs.state.n + watch.info.latencyMs.record.n);
   assert.deepEqual(watch.info.missed, { state: 0, record: 0 });

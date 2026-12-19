@@ -6,13 +6,17 @@
 // Unit of work: one write by an active agent, alternating a state write and an owner message over
 // the active agents, `samples` of them. After each write the scenario waits until the owner has
 // discovered it, or for `timeoutMs`: a write not discovered within `timeoutMs` of its return
-// counts in `info.missed` (not discovered in time, not "never discovered") and is no longer waited
-// for. Then it waits for the owner's own follow-up to finish, by event, not by time: a record's
+// counts in `info.missed` (not discovered in time) and its discovery no longer counts. Then it
+// waits for the owner's own follow-up to finish, by event, not by time, a missed write's included
+// (its late discovery is part of that follow-up): a record's
 // notice window (mailbox.noticeCoalesceMs) ends with the owner saving the processed mark, which
 // arms a status reload (ui.statusReloadCoalesceMs); a state write's follow-up is the reload that
 // shows it. The next write starts only when no reload timer is pending, so a write is never made
 // into a timer an earlier one armed, which a stalled event loop would run before the write's own
-// timeout (#326). A follow-up that never ends fails the run (world.followedUp).
+// timeout (#326). A follow-up that never ends fails the run (world.followedUp): with the fallback
+// poll out of the window, a write the owner never discovers is a broken watcher, not a miss.
+// `world.quiet()` before the first write only waits out reloads already armed by the start; the
+// startup span ends there, not after a fixed sleep, so `startup.wallMs` no longer includes one.
 //
 // The counters cover one contiguous span, from the first write to the end of the last follow-up
 // (about `samples` x (discovery + follow-up), plus any timeouts), divided by the writes. In scan
@@ -72,10 +76,7 @@ export default {
     const startedAt = performance.now();
     await world.start();
     await world.quiet();
-    const startup = {
-      counters: meter.since(startMark),
-      wallMs: performance.now() - startedAt,
-    };
+    const startup = { counters: meter.since(startMark), wallMs: performance.now() - startedAt };
 
     const mark = meter.mark();
     const missed = { state: 0, record: 0 };
