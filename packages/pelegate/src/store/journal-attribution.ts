@@ -32,7 +32,7 @@ type RegistryRecord = {
   runId?: unknown;
   pid?: unknown;
   refreshedAt?: unknown;
-  stats?: { dropped?: unknown; state?: unknown };
+  stats?: { state?: unknown };
 };
 
 export interface JournalAttributionOptions {
@@ -73,18 +73,13 @@ export class RegistryAttribution implements MissAttribution {
   // proven dead from here, so its lost notices raise the owner's "update pelegate" alert (once per
   // journal.quietWindowMs) although nothing older is running; the miss itself is found by the
   // reconcile scan and nothing is lost.
+  //
+  // A record fresh at `since` (or later) whose writer is failing or proven dead. The reported state
+  // is read first; a death is proven only when none explains the miss, since the proof costs a lock
+  // read per record.
   writerFailedOrDied(since: number): boolean {
-    return this.#explains(since);
-  }
-
-  /**
-   * A record fresh at `asOf` (or later) whose writer is failing or proven dead. The reported state
-   * is read first; a death is proven only when none explains the miss, since the proof costs a lock
-   * read per record.
-   */
-  #explains(asOf: number): boolean {
     try {
-      const { records, listed, complete } = this.#fresh(asOf);
+      const { records, listed, complete } = this.#fresh(since);
       const unexplained: { key: string; host: string; record: RegistryRecord; at: number }[] = [];
       for (const entry of records) {
         // A writer in state failing explains a miss before it has counted anything.
