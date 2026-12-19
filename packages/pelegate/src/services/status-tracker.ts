@@ -33,7 +33,8 @@
 //   through the same coalesced read, so a row settling on that mark is not left to its notice.
 // - Mailbox changes come from the change journal (#280, docs/design-mailbox-journal.md section
 //   13, slice 7): the tracker hears the process's journal follower. Each mailbox a batch names goes
-//   to `noteMailboxChange` (through `MailboxStore.mailboxNamed`), so a reload reads only the own
+//   to `noteMailboxChange` (through `MailboxStore.mailboxNamed`), unless its notices all carry
+//   another scope's digest (#343, `shared/journal-scope.ts`), so a reload reads only the own
 //   children the batch named (plus those #211's rule re-reads); descendants below them keep their
 //   own rule in `#loadDescendants`, which ignores names. A batch with reconcile reasons, and every
 //   reconcile scan (journal-reconcile.ts), read every mailbox: they mean the journal may have
@@ -75,6 +76,7 @@ import { isAbortError } from "./shared/abort.ts";
 import type { CommonDeps } from "./shared/deps.ts";
 import { isHcError } from "./shared/hc-errors.ts";
 import { LABEL_OWNER, LABEL_RUN, LABEL_SCOPE } from "./shared/hc-labels.ts";
+import { mayConcernScope } from "./shared/journal-scope.ts";
 import { LifecycleGuard } from "./shared/lifecycle-guard.ts";
 import { targetOf, walkSubtree, type ScopeWorld } from "./shared/reap.ts";
 import { isFenced } from "./shared/stop-fence.ts";
@@ -213,6 +215,8 @@ export class StatusTrackerService implements StatusTracker {
   readonly #changed = new Set<MailboxId>();
   /** An unnamed change (a reconcile reason or scan) arrived since the last coalesced read: read everything. */
   #anonymous = false;
+  /** This scope's digest as notices carry it (#343), computed once per start. */
+  #scopeDigest = "";
   #lingerTimer: { at: number; handle: TimerHandle } | undefined;
   /** Seq of the last hc snapshot; events at or below it are already in it. */
   #snapshotSeq: number | undefined;
@@ -262,6 +266,7 @@ export class StatusTrackerService implements StatusTracker {
     this.#load();
     this.#project();
     const { journal } = this.#d;
+    this.#scopeDigest = journal.follower.scopeDigest(identity.scopeId);
     guard.own(
       journal.follower.subscribe(guard.callback((batch: JournalBatch) => this.#onBatch(batch))),
     );
@@ -629,12 +634,14 @@ export class StatusTrackerService implements StatusTracker {
    * One journal follower batch (see the header): its reconcile reasons ask for a
    * full read, and each mailbox it names for a read of that agent. A notice names a mailbox by its
    * directory name, which `MailboxStore.mailboxNamed` maps to the store's id, and names one of any
-   * scope; one outside ours costs a reload that finds nothing to read.
+   * scope. A mailbox whose notices all carry another scope's digest is skipped, since a reload
+   * would find nothing of it to read (#343); one a notice named without a digest is read.
    */
   #onBatch(batch: JournalBatch): void {
     if (batch.reconcile.length > 0) this.noteMailboxChange();
-    for (const { mailbox: name } of batch.changed) {
-      const mailbox = this.#d.store.mailboxNamed(name);
+    for (const changed of batch.changed) {
+      if (!mayConcernScope(changed, this.#scopeDigest)) continue;
+      const mailbox = this.#d.store.mailboxNamed(changed.mailbox);
       if (mailbox !== undefined) this.noteMailboxChange(mailbox);
     }
   }

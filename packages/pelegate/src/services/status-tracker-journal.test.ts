@@ -5,7 +5,9 @@
 import assert from "node:assert/strict";
 import { basename } from "node:path";
 import test from "node:test";
+import { scopeDigest } from "../journal/notice.ts";
 import type {
+  ChangedMailbox,
   JournalBatch,
   JournalFollower,
   JournalSubscriber,
@@ -27,6 +29,7 @@ function stubFollower() {
     },
     poll() {},
     wakeOnChange: () => () => undefined,
+    scopeDigest,
     close() {},
   };
   const deliver = (batch: JournalBatch) => {
@@ -54,21 +57,35 @@ function stubScheduler() {
   return { reconcile, scan, subscribers };
 }
 
-/** A batch as the follower builds it: notices name a mailbox by its directory name. */
+/** One mailbox a batch names: by path alone (one notice with no scope digest), or with digests. */
+type Named = string | { mailbox: string; scopes: string[]; unscoped?: boolean };
+
+/**
+ * A batch as the follower builds it: notices name a mailbox by its directory name. A `{ mailbox,
+ * scopes }` entry is one notice per scope id, carrying its digest, plus one with none when
+ * `unscoped`.
+ */
 function batch(
-  mailboxes: readonly string[],
+  mailboxes: readonly Named[],
   reconcile: readonly ReconcileReason[] = [],
 ): JournalBatch {
   return {
     at: 0,
     active: true,
     complete: true,
-    changed: mailboxes.map((m) => ({
-      mailbox: basename(m),
-      notices: 1,
-      kinds: ["state"],
-      gapsUs: [],
-    })),
+    changed: mailboxes.map((m): ChangedMailbox => {
+      const { mailbox, scopes, unscoped } =
+        typeof m === "string" ? { mailbox: m, scopes: [], unscoped: true } : m;
+      const notices = scopes.length + (unscoped ? 1 : 0);
+      return {
+        mailbox: basename(mailbox),
+        notices,
+        kinds: Array.from({ length: notices }, () => "state"),
+        gapsUs: [],
+        scopes: scopes.map(scopeDigest),
+        unscoped: unscoped === true,
+      };
+    }),
     reconcile,
     series: { found: 0, created: 0, tornCompleted: 0 },
   };
@@ -150,6 +167,64 @@ test("status journal (#280): a mailbox the follower names is the only one re-rea
   await reloaded(w);
   assert.ok(listed(idle.mailbox) > 0, "a named mailbox is read even with its state unchanged");
   assert.equal(listed(done.mailbox) + checked(done.mailbox), 0);
+});
+
+// Mutation tried (#343): `#onBatch` without the `mayConcernScope` check. Fails: the foreign batch
+// reloads.
+test("status journal (#343): a mailbox named only with another scope's digest causes no reload", async (t) => {
+  const { w, tracker, follower } = setup(t);
+  const { busy } = await fleet(w);
+  await tracker.start();
+  await settle();
+  await reloaded(w);
+  const scans = t.mock.method(w.store, "scan");
+  const { listed } = readSpies(t, w);
+  const elsewhere = w.store.locate("another-scope", "worker");
+  follower.deliver(
+    batch([
+      { mailbox: elsewhere, scopes: ["another-scope"] },
+      { mailbox: busy.mailbox, scopes: ["a-third-scope"] },
+    ]),
+  );
+  await reloaded(w);
+  assert.equal(scans.mock.callCount(), 0, "no reload for foreign notices");
+  assert.equal(listed(busy.mailbox), 0);
+  // Positive control: the same batch with our mailbox named with our digest reloads once.
+  follower.deliver(
+    batch([
+      { mailbox: elsewhere, scopes: ["another-scope"] },
+      { mailbox: busy.mailbox, scopes: [w.identity.scopeId] },
+    ]),
+  );
+  await reloaded(w);
+  assert.equal(scans.mock.callCount(), 1);
+  assert.ok(listed(busy.mailbox) > 0);
+});
+
+// Mutations tried (#343): a filter that ignores `unscoped` fails the no-digest cases; one that
+// needs every digest to be ours fails the last case.
+test("status journal (#343): our digest, no digest, or ours beside a foreign one each reload", async (t) => {
+  const { w, tracker, follower } = setup(t);
+  const { idle } = await fleet(w);
+  await tracker.start();
+  await settle();
+  await reloaded(w);
+  const scans = t.mock.method(w.store, "scan");
+  const { listed } = readSpies(t, w);
+  const own = w.identity.scopeId;
+  const cases: { name: string; named: Named }[] = [
+    { name: "our digest", named: { mailbox: idle.mailbox, scopes: [own] } },
+    { name: "no digest", named: { mailbox: idle.mailbox, scopes: [], unscoped: true } },
+    { name: "foreign and none", named: { mailbox: idle.mailbox, scopes: ["x"], unscoped: true } },
+    { name: "foreign and ours", named: { mailbox: idle.mailbox, scopes: ["x", own] } },
+  ];
+  for (const [i, { name, named }] of cases.entries()) {
+    const before = listed(idle.mailbox);
+    follower.deliver(batch([named]));
+    await reloaded(w);
+    assert.equal(scans.mock.callCount(), i + 1, `${name}: one reload`);
+    assert.ok(listed(idle.mailbox) > before, `${name}: the mailbox is read`);
+  }
 });
 
 test("status journal (#280): a batch with a reconcile reason reads every mailbox", async (t) => {

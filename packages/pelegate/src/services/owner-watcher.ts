@@ -28,7 +28,8 @@
 //   nothing. The follower records the end of every series before the first walk, so a record
 //   written in between is announced after it. The follower is polled `mailbox.watchFallbackPollMs`
 //   after the last batch any subscriber caused. A notice for a mailbox that is gone, not yet
-//   written, unreadable or another owner's is a no-op; the reconcile scan finds removals.
+//   written, unreadable or another owner's is a no-op; the reconcile scan finds removals. A mailbox
+//   no walk listed whose notices all carry another scope's digest is not even read (#343).
 // - An `ask` that was answered, or whose request already has a result, is not delivered: the
 //   child no longer waits for it. It is marked processed so it is not looked at again. The absence
 //   of `pendingAskId` in the state is deliberately not used: a child may write the record before
@@ -70,13 +71,14 @@ import { correlate } from "../core/correlation.ts";
 import { inSequence, kindIndex, planDelivery } from "../core/delivery.ts";
 import { KINDS } from "../kinds/registry.ts";
 import type { AnyKindDef } from "../kinds/contract.ts";
-import type { JournalBatch, JournalFollower } from "../ports/journal-follower.ts";
+import type { ChangedMailbox, JournalBatch, JournalFollower } from "../ports/journal-follower.ts";
 import type { ReconcileScan, ReconcileScheduler } from "../ports/journal-reconcile.ts";
 import type { AnyRecord, KindName, StoredRecord } from "../ports/records.ts";
 import type { Notifier, OwnerNotice, TimerHandle } from "../ports/runtime.ts";
 import type { Lifecycle } from "../ports/services.ts";
 import type { MailboxEntry, MailboxId, MailboxStore, RejectedRecord } from "../ports/store.ts";
 import type { CommonDeps } from "./shared/deps.ts";
+import { mayConcernScope } from "./shared/journal-scope.ts";
 import { LifecycleGuard } from "./shared/lifecycle-guard.ts";
 import { listOwnedAgents } from "./shared/owned-agents.ts";
 import { isFenced } from "./shared/stop-fence.ts";
@@ -114,7 +116,7 @@ export interface OwnerWatcherJournal {
    * `wakeOnChange` while it owns an unsettled child, so a write on this host is read before its
    * next poll (#310).
    */
-  follower: Pick<JournalFollower, "subscribe" | "poll" | "wakeOnChange">;
+  follower: Pick<JournalFollower, "subscribe" | "poll" | "wakeOnChange" | "scopeDigest">;
   /** The reconcile scan scheduler; each scan's entries are walked like the watcher's own listing. */
   reconcile: Pick<ReconcileScheduler, "subscribe">;
 }
@@ -141,6 +143,8 @@ interface Pending {
 /** One started run of the watcher; a restart builds a new one, so stale callbacks stay dead. */
 class Run {
   readonly guard: LifecycleGuard;
+  /** This scope's digest as notices carry it (#343): a mailbox named only with another is not adopted. */
+  readonly scopeDigest: string;
   /**
    * Highest sequence number fully handled per mailbox. Listing after it is safe only because the
    * store allocates a sequence number and publishes that record's file under one lock
@@ -190,8 +194,9 @@ class Run {
   /** The release of the follower's `wakeOnChange` hold, while held (#310). */
   wake?: () => void;
   retry?: TimerHandle;
-  constructor(guard: LifecycleGuard) {
+  constructor(guard: LifecycleGuard, scopeDigest: string) {
     this.guard = guard;
+    this.scopeDigest = scopeDigest;
   }
 }
 
@@ -218,8 +223,11 @@ export class OwnerWatcher implements Lifecycle {
 
   async start(signal?: AbortSignal): Promise<void> {
     if (this.#run || signal?.aborted) return;
-    const { clock, logger, journal } = this.#deps;
-    const run = new Run(new LifecycleGuard("owner-watcher", clock, logger));
+    const { clock, logger, journal, identity } = this.#deps;
+    const run = new Run(
+      new LifecycleGuard("owner-watcher", clock, logger),
+      journal.follower.scopeDigest(identity.scopeId),
+    );
     this.#run = run;
     run.guard.own(
       journal.follower.subscribe(
@@ -333,7 +341,7 @@ export class OwnerWatcher implements Lifecycle {
       const mailbox = store.mailboxNamed(changed.mailbox);
       if (mailbox === undefined) continue;
       if (mailbox === identity.child?.mailbox) ownNamed = true;
-      if (!run.known.has(mailbox) && !this.#adopt(run, mailbox, changed.kinds)) continue;
+      if (!run.known.has(mailbox) && !this.#adopt(run, mailbox, changed)) continue;
       this.#drain(run, mailbox);
     }
     // A cancelled stop lifts our fence with a write to our own state, which names none of the
@@ -347,10 +355,12 @@ export class OwnerWatcher implements Lifecycle {
   /**
    * Whether a mailbox a notice named and no walk listed is this owner's (a child
    * started since the last walk). One fresh state read; a mailbox that is gone, has no state yet or
-   * cannot be read is a no-op, and the reconcile scan settles it.
+   * cannot be read is a no-op, and the reconcile scan settles it. A mailbox whose notices all carry
+   * another scope's digest costs no read (#343): it could not pass the scope check below.
    */
-  #adopt(run: Run, mailbox: MailboxId, kinds: readonly string[]): boolean {
-    if (run.foreign.has(mailbox) && !kinds.some(mayChangeOwner)) return false;
+  #adopt(run: Run, mailbox: MailboxId, changed: ChangedMailbox): boolean {
+    if (!mayConcernScope(changed, run.scopeDigest)) return false;
+    if (run.foreign.has(mailbox) && !changed.kinds.some(mayChangeOwner)) return false;
     const { store, identity } = this.#deps;
     let state;
     try {
