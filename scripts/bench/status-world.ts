@@ -10,7 +10,9 @@ import { importFrom } from "./load-tree.ts";
 const SUPPORT = "packages/pelegate/test/support";
 /**
  * `watch: false` hands the tracker a store whose `watchAll` never reports anything and holds no
- * watcher, so the fake clock's poll ticks do not run: only the tracker's own periodic scan does.
+ * watcher, so on an older tree that still opens a store watch the fake clock's poll ticks do not
+ * run: only the tracker's own periodic scan does. Trees since #340 have no `watchAll`, so the
+ * option changes nothing there; it stays so a comparison against an older tree stays fair.
  * A tree whose tracker discovers by the change journal alone (#320) is given the world's journal,
  * whose follower nothing polls and whose reconcile scheduler is not started, so it reports nothing
  * with or without `watch`: the reloads are the ones the scenario asks for.

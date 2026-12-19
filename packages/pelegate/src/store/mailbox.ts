@@ -45,7 +45,6 @@ import type {
   Release,
   SweepLeaseOutcome,
   StateReadOptions,
-  WatchAllOptions,
 } from "../ports/store.ts";
 import type { Settings } from "../settings/schema.ts";
 import {
@@ -187,11 +186,11 @@ export interface FileMailboxStoreOptions {
 }
 
 /**
- * The coarsest timestamp granularity of a file system the store runs on (FAT: 2 s). A root listing
- * is reused only if the root's mtime was older than this when it was listed, so any later change
+ * The coarsest timestamp granularity of a file system the store runs on (FAT: 2 s). A cached state
+ * is stored only if its file's mtime was older than this when it was read, so any later change
  * carries a different mtime.
  */
-const ROOT_MTIME_GRANULARITY_MS = 2000; // pelegate-protocol: coarsest supported file system timestamp granularity (FAT, 2 s)
+const MTIME_GRANULARITY_MS = 2000; // pelegate-protocol: coarsest supported file system timestamp granularity (FAT, 2 s)
 
 /** Scope index problems already logged by this process, so one cause is reported once. */
 const reportedIndexProblems = new Set<string>();
@@ -219,17 +218,19 @@ export class FileMailboxStore implements MailboxStore {
   readonly #modeVerified = new Set<string>();
   /**
    * Scope of each mailbox directory whose state was read, by directory name. A directory's scope
-   * never changes (its name is a hash of scope and label), so a scoped scan or watch skips another
-   * scope's directories without opening them. Entries go when their directory disappears.
+   * never changes (its name is a hash of scope and label), so a scoped scan skips another scope's
+   * directories without opening them. Entries go when their directory disappears.
    */
   readonly #scopes = new Map<string, string>();
   /** The label of each directory in #scopes, kept so the scope index can verify what it writes. */
   readonly #labels = new Map<string, string>();
   /**
-   * The filtered name list of the last root listing, with the root's mtime and inode and the clock
-   * time of the listing. Reused by the watch poll while all three allow it (#listRoot).
+   * The filtered name list of the last root listing, for the scope index save of the same scan
+   * (#saveIndex). Never reused as a listing: every scan lists the root. This process drops it when
+   * it creates a mailbox, so a batched scan that a create interleaved saves nothing and the next
+   * scan saves instead.
    */
-  #rootListing: { names: string[]; mtimeMs: number; ino: number; at: number } | undefined;
+  #listedNames: string[] | undefined;
   /** Scopes learned since the scope index was last written. */
   #indexDirty = false;
   #indexWriteFailed = false;
@@ -239,7 +240,7 @@ export class FileMailboxStore implements MailboxStore {
    * The parsed state.json of each mailbox read lately, by file path, with the stat it was read under
    * and the clock time of that read. Invalidation rule (#212): an entry serves a read only if (1)
    * the file's mtime, ctime, size and inode are all what the entry was read under (ctime moves on any write, including one that restores the mtime), (2) the mtime was more
-   * than ROOT_MTIME_GRANULARITY_MS behind the clock when it was read (else it is never stored, so a
+   * than MTIME_GRANULARITY_MS behind the clock when it was read (else it is never stored, so a
    * rewrite in the same tick with the same size cannot share the key; an atomic rename changes the
    * inode too), (3) the entry is younger than `mailbox.stateCacheMaxMs`, and (4) the size is
    * within the current limit. This process's own writes and removals drop the entry. On a local file
@@ -247,10 +248,9 @@ export class FileMailboxStore implements MailboxStore {
    * display-only owner status scan and child presentation pulse do, and every reader that decides
    * or writes on what it reads stays fresh. Where stat can be served from an attribute cache while
    * open() revalidates (NFS), a write by another host that stat does not show is seen at the latest
-   * when (3) expires, the same bound and the same trust as the root listing (#listRoot). As with
-   * the listing, the host clock is compared with the file system's mtime, so a server clock behind
-   * this host's can make a fresh mtime look old enough to trust; (1) still holds, and (3) bounds
-   * the rest. Entries hold a private copy: every read returns a fresh clone, so no caller can
+   * when (3) expires. The host clock is compared with the file system's mtime, so a server clock
+   * behind this host's can make a fresh mtime look old enough to trust; (1) still holds, and (3)
+   * bounds the rest. Entries hold a private copy: every read returns a fresh clone, so no caller can
    * change what a later read sees.
    */
   readonly #stateCache = new Map<
@@ -339,11 +339,11 @@ export class FileMailboxStore implements MailboxStore {
   #ensureDirectory(path: string): boolean {
     const root = path.startsWith(`${this.#peersRoot}${sep}`) ? this.#peersRoot : this.#mailboxRoot;
     const created = makeDirectoryDurable(path, dirname(root), PRIVATE_DIR_MODE);
-    if (created) this.#rootListing = undefined;
+    if (created) this.#listedNames = undefined;
     // The mode is set when the directory is created (the umask may have narrowed it) and checked
     // once per store instance for one that already existed. A chmod on every write would be an
-    // attribute change that inotify reports to the watch on the parent, waking every watcher of
-    // the mailbox root for every state write of every session.
+    // attribute change that inotify reports to a watch of the directory or its parent, a wake-up
+    // for every state write (#142).
     if (!created && this.#modeVerified.has(path)) return created;
     if (created || (statSync(path).mode & MODE_BITS) !== PRIVATE_DIR_MODE)
       chmodSync(path, PRIVATE_DIR_MODE);
@@ -489,7 +489,6 @@ export class FileMailboxStore implements MailboxStore {
     this.#stateCache.delete(join(path, STATE_FILE));
     rmSync(path, { recursive: true, force: true });
     this.#modeVerified.delete(path);
-    this.#rootListing = undefined;
   }
 
   // -- bootstrap, startup, state -------------------------------------------------------------
@@ -607,7 +606,7 @@ export class FileMailboxStore implements MailboxStore {
     if (
       state !== undefined &&
       settings.stateCacheMaxMs > 0 &&
-      now - info.mtimeMs > ROOT_MTIME_GRANULARITY_MS
+      now - info.mtimeMs > MTIME_GRANULARITY_MS
     )
       this.#stateCache.set(file, {
         mtimeMs: info.mtimeMs,
@@ -1031,11 +1030,7 @@ export class FileMailboxStore implements MailboxStore {
     const path = this.#assertManaged(mailbox);
     const directories = this.#directories;
     const dirs = [path, ...directories.map((d) => join(path, d))];
-    return this.#observe(
-      () => dirs,
-      () => dirs.map((dir) => directorySignature(dir)).join("|"),
-      onChange,
-    );
+    return this.#observe(dirs, onChange);
   }
 
   contentSignature(mailbox: MailboxId): string {
@@ -1043,86 +1038,6 @@ export class FileMailboxStore implements MailboxStore {
     return [path, ...this.#directories.map((d) => join(path, d))]
       .map((dir) => directorySignature(dir))
       .join("|");
-  }
-
-  // TODO(#340): no product path calls this since scan mode was removed; only tests and benches do.
-  watchAll(onChange: () => void, options: WatchAllOptions = {}): Unsubscribe {
-    const root = this.#mailboxRoot;
-    const { scopeId, content = false } = options;
-    // The root reports a mailbox created or removed. A state write does not reach it (the
-    // directory's mode is no longer re-set on every write), so each mailbox in scope gets watches
-    // of its own, attached as it is discovered.
-    return this.#observe(
-      () => [
-        root,
-        ...this.#watchedNames(scopeId).flatMap((name) => {
-          const path = join(root, name);
-          return content ? [path, ...this.#directories.map((d) => join(path, d))] : [path];
-        }),
-      ],
-      () => this.#scopedSignature(scopeId, content),
-      onChange,
-      { skipUnchanged: true },
-    );
-  }
-
-  /**
-   * The mailbox directories `watchAll` keeps a watch on: those of `scopeId` (all when undefined)
-   * and those whose scope is not known yet (claimed but no state written, or unreadable). A
-   * directory in the second group is watched so that the state written into it later is seen by
-   * an event; once its scope is learned as another one, it drops out here.
-   */
-  #watchedNames(scopeId: string | undefined): string[] {
-    try {
-      return this.#listRoot(false).filter((name) => {
-        const scope = this.#scopes.get(name);
-        return scopeId === undefined || scope === undefined || scope === scopeId;
-      });
-    } catch {
-      // The root cannot be listed: the signature read reports it, and the poll retries.
-      return [];
-    }
-  }
-
-  /**
-   * One part per mailbox of `scopeId` (all when undefined): its state file's signature, or with
-   * `content` the signature of everything in it. Learns the scope of a directory it has not seen
-   * by reading its state once; another scope's known directories are not touched.
-   */
-  #scopedSignature(scopeId: string | undefined, content: boolean): string {
-    const root = this.#mailboxRoot;
-    const names = this.#listRoot(false);
-    const parts: string[] = [];
-    for (const name of names) {
-      const known = this.#scopes.get(name);
-      if (scopeId !== undefined && known !== undefined && known !== scopeId) continue;
-      const path = join(root, name);
-      const signature = fileSignature(join(path, STATE_FILE));
-      if (known === undefined) {
-        this.#learn(name, signature);
-        const learned = this.#scopes.get(name);
-        if (scopeId !== undefined && learned !== undefined && learned !== scopeId) continue;
-      }
-      parts.push(
-        content
-          ? `${name}:${[path, ...this.#directories.map((d) => join(path, d))].map((dir) => directorySignature(dir)).join("|")}`
-          : `${name}:${signature}`,
-      );
-    }
-    this.#saveIndex();
-    return parts.join("|");
-  }
-
-  /** Remembers the scope of a mailbox whose state is readable, or that it is not (until it changes). */
-  #learn(name: string, signature: string): void {
-    if (this.#broken.get(name)?.signature === signature) return;
-    try {
-      const state = this.readState(join(this.#mailboxRoot, name));
-      this.#broken.delete(name);
-      if (state) this.#remember(name, state.scopeId, state.label);
-    } catch (error) {
-      this.#broken.set(name, { signature, error });
-    }
   }
 
   /** Remembers a directory's scope in memory and marks the scope index for writing if it is news. */
@@ -1138,43 +1053,16 @@ export class FileMailboxStore implements MailboxStore {
   }
 
   /**
-   * The mailbox directory names in the root. The watch poll (`force` false) reuses the last
-   * listing while the root's mtime and inode are unchanged, the mtime was older than the timestamp
-   * granularity when it was listed (so a later change cannot share it), and the listing is younger
-   * than `mailbox.rootRelistMaxMs`. That last bound is the worst case for a change a file system
-   * or an attribute cache hides from stat (NFS). This process invalidates the listing itself when
-   * it creates or removes a mailbox. Scans pass `force`: they act on what they find. A relisting
-   * takes the scope of names it has not met from the scope index, so only a name no session has
-   * indexed costs a read of its state.json.
+   * The mailbox directory names in the root, listed afresh on every call: a scan acts on what it
+   * finds, and a mailbox whose creation a file system or an attribute cache hides from the root's
+   * timestamp (NFS) is found by the next scan. A listing takes the scope of names it has not met
+   * from the scope index, so only a name no session has indexed costs a read of its state.json.
    */
-  #listRoot(force: boolean): string[] {
-    const maxAge = this.#o.settings().mailbox.rootRelistMaxMs;
-    const cached = this.#rootListing;
-    let info: { mtimeMs: number; ino: number } | undefined;
-    try {
-      info = statSync(this.#mailboxRoot);
-    } catch {
-      // Missing or unreadable: the listing below reports it.
-    }
-    const now = this.#o.clock.now();
-    if (
-      !force &&
-      cached &&
-      info &&
-      info.mtimeMs === cached.mtimeMs &&
-      info.ino === cached.ino &&
-      // The listing's clock time is this host's, the mtime is the file system's (an NFS server's):
-      // a server clock behind this one can make a fresh mtime look old enough to trust, and one
-      // ahead of it delays trusting a listing. A change is then still seen at rootRelistMaxMs.
-      cached.at - cached.mtimeMs > ROOT_MTIME_GRANULARITY_MS &&
-      now - cached.at >= 0 &&
-      now - cached.at < maxAge
-    )
-      return cached.names;
+  #listRoot(): string[] {
     const names = listNames(this.#mailboxRoot).filter((name) => MAILBOX_DIR_PATTERN.test(name));
     this.#forget(names);
     this.#indexRead = undefined;
-    this.#rootListing = info ? { names, mtimeMs: info.mtimeMs, ino: info.ino, at: now } : undefined;
+    this.#listedNames = names;
     this.#learnFromIndex(names);
     return names;
   }
@@ -1212,7 +1100,7 @@ export class FileMailboxStore implements MailboxStore {
   #saveIndex(): void {
     const path = this.#o.scopeIndexPath;
     if (!path || !this.#indexDirty) return;
-    const names = this.#rootListing?.names;
+    const names = this.#listedNames;
     if (!names) return;
     this.#indexDirty = false;
     try {
@@ -1270,12 +1158,12 @@ export class FileMailboxStore implements MailboxStore {
       for (const name of map.keys()) if (!present.has(name)) map.delete(name);
   }
 
-  #observe(
-    dirs: () => string[],
-    signature: () => string,
-    onChange: (previous: string, next: string) => void,
-    options: { skipUnchanged?: boolean } = {},
-  ): Unsubscribe {
+  /**
+   * Watches `dirs` with fs.watch plus a backstop poll and calls `onChange` when the signature of
+   * their files changes. A directory not there yet is watched once a poll tick finds it.
+   */
+  #observe(dirs: readonly string[], onChange: () => void): Unsubscribe {
+    const signature = () => dirs.map((dir) => directorySignature(dir)).join("|");
     const clock = this.#o.clock;
     const logger = this.#o.logger;
     const { watchFallbackPollMs, watchFallbackPollMaxMs } = this.#o.settings().mailbox;
@@ -1288,7 +1176,8 @@ export class FileMailboxStore implements MailboxStore {
     let delay = watchFallbackPollMs;
     // Directories whose watch failed for a reason other than a missing directory: the poll is then
     // the only detector for them, so it keeps its base interval. A directory leaves the set when
-    // attach watches it again, so one transient error does not pin the base interval for good.
+    // attach watches it again (or finds it gone), so one transient error does not pin the base
+    // interval for good.
     const degradedDirs = new Set<string>();
     let last = signature();
     // Logged once when reading starts failing and once when it recovers, not on every poll tick.
@@ -1298,17 +1187,15 @@ export class FileMailboxStore implements MailboxStore {
         const value = signature();
         if (unreadable) {
           unreadable = false;
-          this.#o.logger?.info("mailbox watcher can read its directories again", {
-            dirs: dirs(),
-          });
+          this.#o.logger?.info("mailbox watcher can read its directories again", { dirs });
         }
         return value;
       } catch (error) {
         if (!unreadable) {
           unreadable = true;
           this.#o.logger?.warn(
-            `mailbox watcher cannot read ${dirs().join(", ")} (${String(error)}); it retries every poll tick and logs again once readable. Fix the directory permissions or remove the mailbox.`,
-            { dirs: dirs(), error: String(error) },
+            `mailbox watcher cannot read ${dirs.join(", ")} (${String(error)}); it retries every poll tick and logs again once readable. Fix the directory permissions or remove the mailbox.`,
+            { dirs, error: String(error) },
           );
         }
         return undefined;
@@ -1321,7 +1208,6 @@ export class FileMailboxStore implements MailboxStore {
       return attach() > 0 ? (read() ?? first) : first;
     };
     const deliver = (next: string) => {
-      const previous = last;
       last = next;
       // Back to the base interval; a poll already running at it keeps its schedule.
       if (delay !== watchFallbackPollMs) {
@@ -1329,7 +1215,7 @@ export class FileMailboxStore implements MailboxStore {
         armPoll();
       }
       try {
-        onChange(previous, next);
+        onChange();
       } catch (error) {
         this.#o.logger?.warn("mailbox watcher callback threw", { error: String(error) });
       }
@@ -1339,7 +1225,6 @@ export class FileMailboxStore implements MailboxStore {
       if (stopped) return;
       const next = check();
       if (next === undefined) return;
-      if (options.skipUnchanged && next === last) return;
       deliver(next);
     };
     const schedule = () => {
@@ -1350,18 +1235,10 @@ export class FileMailboxStore implements MailboxStore {
         fire();
       }, 0);
     };
-    /** Watches every directory not yet watched, drops the watch of one no longer wanted; returns how many were added. */
+    /** Watches every directory not yet watched; returns how many were added. */
     function attach(): number {
-      const wanted = new Set(dirs());
-      for (const [dir, watcher] of watchers) {
-        if (wanted.has(dir)) continue;
-        watcher.close();
-        watchers.delete(dir);
-      }
-      // A degraded directory has no watcher to find above, so drop its entry here once unwanted.
-      for (const dir of degradedDirs) if (!wanted.has(dir)) degradedDirs.delete(dir);
       let added = 0;
-      for (const dir of wanted) {
+      for (const dir of dirs) {
         if (watchers.has(dir)) continue;
         try {
           const watcher = watch(dir, { persistent: false }, schedule);
@@ -1456,7 +1333,7 @@ export class FileMailboxStore implements MailboxStore {
     const issues: MailboxIssue[] = [];
     const issueLimit = this.#o.settings().mailbox.issueLimit;
     const found: { path: string; mtimeMs: number }[] = [];
-    const names = this.#listRoot(true);
+    const names = this.#listRoot();
     let listed = 0;
     for (const name of names) {
       if (listed > 0 && listed % batchSize === 0) yield;
@@ -1609,7 +1486,7 @@ export class FileMailboxStore implements MailboxStore {
     const path = this.#assertManaged(mailbox);
     // Like `remove`: nothing may serve this state after the rename. A cached read stats first and
     // would miss anyway, but the entry must not outlive the mailbox. The scope and label maps are
-    // left to #forget, as `remove` leaves them: the root relisting this resets prunes them.
+    // left to #forget, as `remove` leaves them: the next root listing prunes them.
     this.#stateCache.delete(join(path, STATE_FILE));
     let renamed = false;
     try {
@@ -1619,7 +1496,6 @@ export class FileMailboxStore implements MailboxStore {
       if (!isNotFound(error)) throw error;
     }
     this.#modeVerified.delete(path);
-    this.#rootListing = undefined;
     if (renamed) this.#announce(path, { kind: "removed" }, performance.now());
   }
 

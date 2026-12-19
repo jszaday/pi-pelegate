@@ -1087,7 +1087,7 @@ test("receipt: a notice pi keeps rejecting after accepting it alerts once when t
   // counted here (#261). The timed retry is the only trigger left, so the count is deterministic.
   const quietStore = new Proxy(w.store, {
     get(target, prop) {
-      if (prop === "watch" || prop === "watchAll") return () => () => {};
+      if (prop === "watch") return () => () => {};
       const value: unknown = Reflect.get(target, prop, target);
       return typeof value === "function" ? value.bind(target) : value;
     },

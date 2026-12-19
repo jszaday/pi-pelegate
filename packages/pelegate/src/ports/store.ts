@@ -72,17 +72,6 @@ export interface MailboxGcReport {
   issues: MailboxIssue[];
 }
 
-/** What `MailboxStore.watchAll` watches. */
-export interface WatchAllOptions {
-  /** Only the mailboxes of this scope; every scope when omitted. */
-  scopeId?: string;
-  /**
-   * Also report a change to a mailbox's records and processed marks, not only to its state and its
-   * existence. Costs a listing of each watched mailbox per poll tick.
-   */
-  content?: boolean;
-}
-
 /** What `MailboxStore.readState` and `MailboxStore.scan` accept. */
 export interface StateReadOptions {
   /**
@@ -239,12 +228,6 @@ export interface MailboxStore {
    * Coalesces bursts.
    */
   watch(mailbox: MailboxId, onChange: () => void): Unsubscribe;
-  /**
-   * Call `onChange` when a mailbox is created or removed or its state changes. Another scope's
-   * mailboxes are not read or watched, and a wake-up in which nothing in scope changed is not
-   * reported.
-   */
-  watchAll(onChange: () => void, options?: WatchAllOptions): Unsubscribe;
 
   /**
    * A string that differs whenever anything in the mailbox changed: its state, records and processed
@@ -254,9 +237,9 @@ export interface MailboxStore {
 
   /**
    * Every mailbox with a readable state, optionally only those of `scopeId`, plus problems found.
-   * Lists the mailbox root afresh on every call, never from the watch poll's cached listing
-   * (`mailbox.rootRelistMaxMs`), and refreshes that cache: this is the journal's reconcile scan
-   * (docs/design-mailbox-journal.md section 5.6, services/journal-reconcile.ts).
+   * Lists the mailbox root afresh on every call, so a mailbox created where the root's timestamp
+   * hides it (an NFS attribute cache) is found by the next scan: this is the journal's reconcile
+   * scan (docs/design-mailbox-journal.md section 5.6, services/journal-reconcile.ts).
    */
   scan(
     scopeId?: string,

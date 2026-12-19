@@ -1,6 +1,7 @@
-// The scope index and the root-listing reuse of the watch poll. Both are caches: every test that
-// gives the cache a wrong or missing value checks that the store still acts on the mailbox's own
-// state.json. Controls (marked) pass without the feature; the rest fail without it.
+// The scope index and the root listing of a scan. The index is a cache: every test that gives it a
+// wrong or missing value checks that the store still acts on the mailbox's own state.json. The
+// listing is not cached: every scan lists the root. Controls (marked) pass without the feature; the
+// rest fail without it.
 
 import assert from "node:assert/strict";
 import fs, {
@@ -38,7 +39,7 @@ const indexPath = () => join(dir, "mailbox-scope-index.json");
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "pelegate-scope-index-"));
   warnings = [];
-  // An hour past every file's real mtime, so the root's mtime is older than the granularity guard.
+  // An hour past every file's real mtime, as a store that has been idle a while.
   clock = new FakeClock(Date.now() + HOUR);
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
@@ -109,127 +110,43 @@ function spy(t: TestContext): Spy {
 
 const ownBoxes = () => ["a", "b", "c"].map((label) => join(root(), mailboxDirName(OWN, label)));
 
-// -- the watch poll reuses the root listing -------------------------------------------------
+// -- every scan lists the root ----------------------------------------------------------------
 
-test("an idle poll lists the root once, not on every tick", (t) => {
+// Until #340 a watch poll reused its root listing; a scan must not (mutation: reuse it -> missed).
+test("a mailbox whose creation the root's timestamp hides is found by the next scan", (t) => {
   seedMany();
   const store = makeStore();
+  assert.equal(store.scan(OWN).entries.length, 3);
+  const before = statSync(root());
+  seed(OWN, "hidden");
+  utimesSync(root(), before.atime, before.mtime); // a cache that hides the change from stat
+  assert.equal(statSync(root()).ino, before.ino);
   const s = spy(t);
-  const stop = store.watchAll(() => {}, { scopeId: OWN });
-  try {
-    const after = s.rootListings();
-    clock.advance(10_000);
-    assert.equal(s.rootListings() - after, 0, "ticks with an unchanged root list nothing");
-  } finally {
-    stop();
-  }
+  const entries = store.scan(OWN).entries.map((e) => e.state.label);
+  assert.equal(s.rootListings(), 1, "the scan listed the root");
+  assert.deepEqual(entries.sort(), ["a", "b", "c", "hidden"]);
 });
 
-test("control: rootRelistMaxMs 0 lists the root on every tick", (t) => {
-  seedMany();
-  const store = makeStore({ settings: settingsWith({ mailbox: { rootRelistMaxMs: 0 } }) });
-  const s = spy(t);
-  const stop = store.watchAll(() => {}, { scopeId: OWN });
-  try {
-    const after = s.rootListings();
-    clock.advance(10_000);
-    assert.ok(s.rootListings() - after >= 10, "one listing per tick or more");
-  } finally {
-    stop();
-  }
-});
-
-test("control: a root whose mtime is not behind the clock is listed on every tick", (t) => {
-  seedMany();
-  // The mtime is ahead of the fake clock for every tick below, however long the real test takes.
-  clock = new FakeClock(Date.now());
-  const ahead = new Date(clock.now() + HOUR);
-  utimesSync(root(), ahead, ahead);
-  const store = makeStore();
-  const s = spy(t);
-  const stop = store.watchAll(() => {}, { scopeId: OWN });
-  try {
-    const after = s.rootListings();
-    clock.advance(5000);
-    assert.ok(s.rootListings() - after >= 5, "a root changed this recently is not trusted");
-  } finally {
-    stop();
-  }
-});
-
-test("a listing is reused only if the root's mtime was more than the granularity behind the clock", (t) => {
-  // The fake clock does not move while the watcher starts, so what is listed there depends on
-  // the mtime alone: a listing the poll cannot trust is taken again by the watch attach, a
-  // trusted one is reused by it.
-  const listingsAtStart = (mtimeBehindMs: number): number => {
-    rmSync(dir, { recursive: true, force: true });
-    seedMany();
-    clock = new FakeClock(Date.now() + HOUR);
-    const behind = new Date(clock.now() - mtimeBehindMs);
-    utimesSync(root(), behind, behind);
-    const s = spy(t);
-    makeStore().watchAll(() => {}, { scopeId: OWN })();
-    const listings = s.rootListings();
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-    return listings;
-  };
-  assert.equal(listingsAtStart(100), 2, "100 ms behind: listed again by the attach");
-  assert.equal(listingsAtStart(HOUR), 1, "an hour behind: the listing is reused");
-});
-
-test("a mailbox another process adds to the scope is seen on the next tick", () => {
+// Mutation tried: #ensureDirectory not dropping the last listing's names when it creates a mailbox.
+// Fails: the batched scan saves from its listing, which lacks the new mailbox, and clears the
+// pending write, so the next scan writes nothing and the index never learns the mailbox.
+test("a batched scan that a mailbox creation interleaves leaves the index write to the next scan", () => {
   seedMany();
   const store = makeStore();
-  let calls = 0;
-  const stop = store.watchAll(() => (calls += 1), { scopeId: OWN });
-  try {
-    clock.advance(2000);
-    assert.equal(calls, 0);
-    seed(OWN, "late"); // root mtime moves: the listing is stale and is taken again
-    clock.advance(2000);
-    assert.ok(calls >= 1, "the new own-scope mailbox changed the signature");
-  } finally {
-    stop();
-  }
-});
-
-test("a change the root's timestamp hides is found by the forced relist, and not before", () => {
-  seedMany();
-  const store = makeStore();
-  let calls = 0;
-  const stop = store.watchAll(() => (calls += 1), { scopeId: OWN });
-  try {
-    clock.advance(2000);
-    const before = statSync(root());
-    seed(OWN, "hidden");
-    utimesSync(root(), before.atime, before.mtime); // a cache that hides the change from stat
-    assert.equal(statSync(root()).ino, before.ino);
-    clock.advance(30_000);
-    assert.equal(calls, 0, "within rootRelistMaxMs the stale listing stands");
-    clock.advance(40_000);
-    assert.ok(calls >= 1, "past rootRelistMaxMs the root is listed again");
-  } finally {
-    stop();
-  }
-});
-
-test("control: a mailbox this process creates is seen at once even if the root's mtime is hidden", () => {
-  seedMany();
-  const store = makeStore();
-  let calls = 0;
-  const stop = store.watchAll(() => (calls += 1), { scopeId: OWN });
-  try {
-    clock.advance(2000);
-    const before = statSync(root());
-    const box = store.locate(OWN, "mine");
-    store.writeState(box, agentState({ scopeId: OWN, label: "mine" }));
-    utimesSync(root(), before.atime, before.mtime);
-    clock.advance(2000);
-    assert.ok(calls >= 1);
-  } finally {
-    stop();
-  }
+  store.scan(OWN); // writes the index
+  const steps = store.scanBatches(1, OWN);
+  steps.next(); // the listing is taken; the scan yields
+  const box = store.locate(OWN, "mid-scan");
+  store.writeState(box, agentState({ scopeId: OWN, label: "mid-scan" }));
+  while (!steps.next().done);
+  const name = mailboxDirName(OWN, "mid-scan");
+  assert.equal(readScopeIndex(indexPath(), 1 << 20).entries.has(name), false, "not listed yet");
+  store.scan(OWN);
+  assert.equal(
+    readScopeIndex(indexPath(), 1 << 20).entries.get(name)?.scopeId,
+    OWN,
+    "the next scan writes what the creation taught",
+  );
 });
 
 // -- the scope index -------------------------------------------------------------------------
@@ -244,8 +161,6 @@ test("a session that starts after another reads no foreign state.json, and none 
   const second = makeStore();
   const s = spy(t);
   const result = second.scan(OWN);
-  const stop = second.watchAll(() => {}, { scopeId: OWN, content: true });
-  stop();
   assert.equal(result.entries.length, 3);
   assert.deepEqual(
     [...new Set(s.stateReads())].sort(),
@@ -347,18 +262,14 @@ for (const [name, scopes, label] of [
       JSON.stringify({ version: 1, scopes, entries: { [mailboxDirName(OWN, "a")]: [0, label] } }),
     );
     const first = makeStore();
-    let calls = 0;
-    const stop = first.watchAll(() => (calls += 1), { scopeId: OWN });
-    try {
-      assert.equal(first.scan(OWN).entries.length, 3, "own mailbox a is listed");
-      clock.advance(2000);
-      const state = agentState({ scopeId: OWN, label: "a", lifecycle: "settled" });
-      makeStore({ index: false }).writeState(join(root(), mailboxDirName(OWN, "a")), state);
-      clock.advance(2000);
-      assert.ok(calls >= 1, "the poll sees a state change of that mailbox");
-    } finally {
-      stop();
-    }
+    assert.equal(first.scan(OWN).entries.length, 3, "own mailbox a is listed");
+    const state = agentState({ scopeId: OWN, label: "a", lifecycle: "settled" });
+    makeStore({ index: false }).writeState(join(root(), mailboxDirName(OWN, "a")), state);
+    assert.equal(
+      first.scan(OWN).entries.find((e) => e.state.label === "a")?.state.lifecycle,
+      "settled",
+      "a later scan reads a state change of that mailbox",
+    );
     assert.equal(makeStore().scan(OWN).entries.length, 3, "a later session lists it too");
     const text = readFileSync(indexPath(), "utf8");
     assert.equal(text.includes("someone-else"), false, "the wrong scope is not persisted");
@@ -436,12 +347,11 @@ test("writing the index does not fsync, and a session that meets one new directo
   syncBuiltinESMExports();
   const session = makeStore();
   session.scan(OWN); // one session start: learns every directory from the index
-  const stop = session.watchAll(() => {}, { scopeId: OWN });
   try {
-    seed("scope-x", "spawned"); // the root changes: the next tick lists it and meets one new directory
+    seed("scope-x", "spawned"); // the next scan lists the root and meets one new directory
     syncs = 0;
     hashes = 0;
-    clock.advance(2000);
+    session.scan(OWN);
     assert.equal(syncs, 0, "the index is a cache and is written without a sync");
     assert.ok(hashes <= 10, `one new directory is verified, not the whole file (${hashes} hashes)`);
     assert.equal(
@@ -449,7 +359,6 @@ test("writing the index does not fsync, and a session that meets one new directo
       true,
     );
   } finally {
-    stop();
     t.mock.restoreAll();
     syncBuiltinESMExports();
   }

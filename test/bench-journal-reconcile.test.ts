@@ -1,10 +1,11 @@
 // The reconcile scan's cost against docs/design-mailbox-journal.md section 5.6: the scoped scan is 34
 // file-system calls fresh at every store size from 8 to 1024 mailboxes (8 of them the session's own),
+// and 33 since #340 removed the root-listing cache, whose stat of the root every scan paid,
 // counted with the bench's counters (`metaOps`: stat, lstat, readdir, open, readFile, exists, access;
 // scripts/bench/discovery-lib.ts). It runs in this test's process, which the counters instrument for
 // its whole life, and the scans are triggered as the scheduler runs them after a follower gap: the
-// clock does not move and the root's mtime is an hour old, so the root-listing cache is warm and
-// trusted, and one root listing per scan shows the listing is forced. The bench scenario
+// clock does not move and the root's mtime is an hour old, as a store whose root nothing changed,
+// and one root listing per scan shows that every scan lists the root. The bench scenario
 // `discovery-scoped-scan` with pass `scan-fresh` measures the same scan; `npm run bench` does not
 // forward `--discovery` (#305), so reach that pass through `scripts/bench/discovery-grid.ts` or
 // `node scripts/bench/child.ts --scenario discovery-scoped-scan --discovery '{"pass":"scan-fresh"}'`.
@@ -111,7 +112,7 @@ async function scanCost(mailboxes: number): Promise<Record<string, number>> {
   const found: number[] = [];
   scheduler.subscribe((scan) => void found.push(scan.entries.length));
   await scheduler.start();
-  runDue(); // the start scan: learns every scope and warms the root-listing cache
+  runDue(); // the start scan: learns every scope
   const gap = {
     at: now,
     active: true,
@@ -133,10 +134,10 @@ async function scanCost(mailboxes: number): Promise<Record<string, number>> {
 }
 
 for (const mailboxes of [256, 1024]) {
-  test(`a reconcile scan over ${mailboxes} mailboxes costs section 5.6's 34 calls and lists the root once`, async () => {
+  test(`a reconcile scan over ${mailboxes} mailboxes costs 33 calls (section 5.6, less the root stat of #340) and lists the root once`, async () => {
     const unit = await scanCost(mailboxes);
-    assert.equal(unit.metaOps, 34, "section 5.6: the fresh scoped scan is 34 calls at every size");
-    assert.equal(unit.readdirSync, 1, "one forced root listing per scan, with the cache warm");
+    assert.equal(unit.metaOps, 33, "the fresh scoped scan is 33 calls at every size");
+    assert.equal(unit.readdirSync, 1, "one root listing per scan, with the root unchanged");
     assert.equal(unit.direntsListed, mailboxes, "the listing names every mailbox in the root");
     assert.equal(unit.readFileSync, OWN, "only the session's own states are read");
   });

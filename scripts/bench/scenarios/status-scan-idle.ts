@@ -1,6 +1,6 @@
 // The owner's periodic status scan with many idle children. Unit of work: one scan (the clock moves
-// by `health.staleScanMs`, which fires the tracker's interval; nothing in the store changes, and the
-// store watch is off so its poll ticks do not run on the same clock). It
+// by `health.staleScanMs`, which fires the tracker's interval; nothing in the store changes, and an
+// older tree's store watch is off so its poll ticks do not run on the same clock). It
 // shows what an unchanged fleet costs per scan: each child's state.json is read and parsed again
 // unless the tree skips unchanged files (#212). The children are settled, so their records are
 // cached by the tracker already and the state files are the whole cost.

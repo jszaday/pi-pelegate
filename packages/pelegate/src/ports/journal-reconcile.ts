@@ -1,9 +1,8 @@
 // The reconcile scan and its scheduler (docs/design-mailbox-journal.md section 5.6, slice 7 #278):
 // the safety net that makes the journal a hint and not the source of truth. The scan is the
-// session's scoped scan (`MailboxStore.scan`), which lists the mailbox root fresh, bypassing the
-// watch poll's root-listing cache (`mailbox.rootRelistMaxMs`). The scheduler runs it at start, after the
-// follower's baseline, every `journal.reconcileMs`, right after any reconcile reason the journal
-// follower reports, and when the journal may have missed changes (a follower poll that completes
+// session's scoped scan (`MailboxStore.scan`), which lists the mailbox root afresh. The scheduler
+// runs it at start, after the follower's baseline, every `journal.reconcileMs`, right after any
+// reconcile reason the journal follower reports, and when the journal may have missed changes (a follower poll that completes
 // after a failed one, the journal followed again after going inactive, or this process's writer
 // having dropped notices since the last scan), coalescing triggers that fire together into one scan, and hands
 // every subscriber the same result. Types only.

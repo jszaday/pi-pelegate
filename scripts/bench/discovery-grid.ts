@@ -32,8 +32,6 @@ const MAX_FILES = 130_000;
 const here = import.meta.dirname;
 
 const PASSES: { scenario: string; pass: string; rooted: boolean }[] = [
-  { scenario: "discovery-poll-tick", pass: "poll", rooted: true },
-  { scenario: "discovery-poll-tick", pass: "poll-relist", rooted: true },
   { scenario: "discovery-scoped-scan", pass: "scan-cached", rooted: true },
   { scenario: "discovery-scoped-scan", pass: "scan-fresh", rooted: true },
   { scenario: "discovery-cold-learn", pass: "cold-index", rooted: true },

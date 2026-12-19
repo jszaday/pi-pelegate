@@ -36,8 +36,8 @@
 // by a call or so per write between runs.
 //
 // In scan mode the fallback poll is moved out of the window (watchFallbackPollMs and its maximum
-// set to an hour), as idle-watch does, so the counters do not depend on how long the window took:
-// the poll's own cost is what journal-sparse-poll measures.
+// set to an hour), so the counters do not depend on how long the window took: the poll's own cost
+// is what journal-sparse-poll measures.
 // Parameters: PELEGATE_BENCH_SPARSE.
 import type { Counters } from "../counters.ts";
 import { instrument, openSparseWorld, sparseParams, summarize } from "../sparse-history-world.ts";
