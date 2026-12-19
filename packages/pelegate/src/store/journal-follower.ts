@@ -147,7 +147,12 @@ export function watchDirWith(
   };
 }
 
-/** Node's `fs.watch` through `watchDirWith`. */
+/**
+ * Node's `fs.watch` through `watchDirWith`. On macOS FSEvents reports no append to a file held open,
+ * so there a series directory's watch wakes the follower for a rotation but not for an append, which
+ * waits for the caller's timer poll (docs/design-mailbox-journal.md section 5.4).
+ * TODO(#329): an early wake for appends on macOS, if its latency is reported as a problem.
+ */
 export const nodeWatchDir: WatchDir = watchDirWith(watch);
 
 const REGISTRY_DIR = "registry"; // pelegate-protocol: the presence registry directory directly under the journal directory
