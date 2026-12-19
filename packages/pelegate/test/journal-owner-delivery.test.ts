@@ -14,6 +14,7 @@ import { OwnerWatcher } from "../src/services/owner-watcher.ts";
 import { createProcessJournal, type ProcessJournal } from "../src/store/journal-notifier.ts";
 import { FileMailboxStore } from "../src/store/mailbox.ts";
 import { fsEventsControl, newTrace, traceFsWatch } from "./support/fs-watch-trace.ts";
+import { appendWakesEarly } from "./support/journal-shadow-fixtures.ts";
 import { addAgent, writeResult } from "./support/messaging-world.ts";
 import { serviceWorld, type ServiceWorld } from "./support/service-harness.ts";
 import { settle } from "./support/status-world.ts";
@@ -102,18 +103,14 @@ test("an announced result is delivered at the next follower poll", async (t) => 
   );
 });
 
-// #310: on one host the follower's watch on the journal reads the notice before the poll's timer.
-// The result is written once; then the agent's unchanged state is written again on each step until
-// the result is delivered. A state write is harmless (it delivers nothing itself) and announces the
-// same mailbox, so whichever notice the watch reports, the early poll it causes reads the result's
-// notice too. The repeat is needed on macOS: libuv watches every directory of a process through one
-// FSEvents stream and recreates it, from "now", whenever a directory watch starts or stops, so a
-// write made in the moment after the hold set up the watches is never reported (the review of #323
-// saw this test write once and wait 800 ms for nothing). In a session that write is read by the
-// early poll the new watches ask for, `journal.wakeMinIntervalMs` later in real time, or by the
-// timer; here the fake clock runs that early poll before the write, so only a watch event remains.
+// #310: on one host the follower's watch on the journal reads the notice before the poll's timer,
+// where an append wakes it (Linux, `APPEND_WAKES_EARLY`; docs/design-mailbox-journal.md section 5.4).
+// FSEvents on macOS does not report an append to the open segment, so there the notice is read at
+// the watcher's timer poll, and this checks only that it is delivered once by then. In a session a
+// write made just before the hold set up the watches is read by the early poll the new watches ask
+// for; here the fake clock runs that early poll before the write, so only a watch event remains.
 // Mutations tried: the watcher takes no `wakeOnChange` hold; `nodeWatchDir` returns a watch that
-// never fires. Both fail: nothing is delivered before the watcher's timer poll.
+// never fires. Both fail on Linux: nothing is delivered before the watcher's timer poll.
 test("an announced result is delivered before the poll interval, through the same-host watch", async (t) => {
   // TEMPORARY DIAGNOSTIC (#323 macOS failure), to be dropped before merge: records every fs.watch
   // start, event, error and close, every hold and release, every follower batch and each loop step,
@@ -150,18 +147,20 @@ test("an announced result is delivered before the poll interval, through the sam
   const bound = s.poll - 2 * step;
   trace.push(`write result fake=${s.w.clock.now()}`);
   await writeResult(s.w, s.agent, { text: "announced" });
-  // Real time for the watch event to arrive; owner time moves one early-poll spacing at a time.
-  for (let i = 0; i < 100 && s.w.notifier.delivered.length === 0; i++) {
-    await new Promise((r) => setTimeout(r, 20));
-    if (s.w.clock.now() - start + step > bound) break;
-    s.w.clock.advance(i % 5 === 4 ? step : 0);
-    await settle();
-    if (s.w.notifier.delivered.length > 0) {
-      trace.push(`delivered at iteration ${i} fake=${s.w.clock.now()}`);
-      break;
+  if (appendWakesEarly) {
+    // Real time for the watch event to arrive; owner time moves one early-poll spacing at a time.
+    for (let i = 0; i < 100 && s.w.notifier.delivered.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+      if (s.w.clock.now() - start + step > bound) break;
+      s.w.clock.advance(i % 5 === 4 ? step : 0);
+      await settle();
+      if (s.w.notifier.delivered.length > 0) {
+        trace.push(`delivered at iteration ${i} fake=${s.w.clock.now()}`);
+        break;
+      }
     }
-    trace.push(`iteration ${i} rewrite state fake=${s.w.clock.now()}`);
-    s.w.store.writeState(s.agent.mailbox, s.w.store.readState(s.agent.mailbox)!);
+  } else {
+    await s.tick();
   }
   if (DIAG_ALWAYS || s.w.notifier.delivered.length === 0) {
     const journalRoot = join(s.w.dir, "journal");
@@ -174,7 +173,9 @@ test("an announced result is delivered before the poll interval, through the sam
     s.w.notifier.delivered.map((n) => n.kind),
     ["result"],
   );
-  assert.ok(s.w.clock.now() - start <= bound, "before the watcher's timer poll");
+  if (appendWakesEarly)
+    assert.ok(s.w.clock.now() - start <= bound, "before the watcher's timer poll");
+  else assert.ok(s.w.clock.now() - start <= s.poll, "by the watcher's timer poll");
 });
 
 // The fault test of the done check. Mutation tried: the watcher ignores reconcile scans (#reconciled

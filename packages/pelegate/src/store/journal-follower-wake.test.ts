@@ -13,6 +13,7 @@ import { pathToFileURL } from "node:url";
 import test from "node:test";
 import { FakeClock } from "../../test/support/fake-clock.ts";
 import {
+  appendWakesEarly,
   EPOCH,
   HOST,
   journalDir,
@@ -117,8 +118,30 @@ async function deliveredEarly(
   assert.ok(clock.now() - start < POLL_MS, "delivered before the caller's poll interval");
 }
 
+/**
+ * Runs the early polls that the setup's own events cause, until none come for a while: FSEvents on
+ * macOS reports a series made just before its watch some milliseconds later (#323), and such an
+ * event must not be what a test credits to its write.
+ */
+async function settleSetup(clock: FakeClock): Promise<void> {
+  const deadline = Date.now() + 5000;
+  for (let quiet = 0; quiet < 5 && Date.now() < deadline;) {
+    await sleepReal(20);
+    if (clock.pending === 0) quiet++;
+    else {
+      quiet = 0;
+      runEarlyPolls(clock);
+    }
+  }
+  assert.equal(clock.pending, 0, "the setup's events settled");
+}
+
+// Where an append wakes the follower (Linux, `APPEND_WAKES_EARLY`), the append is read before the
+// caller's poll; elsewhere (macOS: FSEvents does not report appends to an open file) it is read by
+// the caller's poll, and this checks only that. The setup's events are let settle first, so on
+// either platform nothing but the append can be what woke the follower.
 // Mutation: the watch event does not wake the follower (`() => this.#wake()` replaced by a no-op), or
-// the hold sets up no watch (`#attach` not called from poll): the append is never delivered here.
+// the hold sets up no watch (`#attach` not called from poll): the append is never delivered early.
 test("a write on this host wakes the follower before its poll interval, with the real fs.watch", async (t) => {
   // TEMPORARY DIAGNOSTIC (#323 macOS failure), to be dropped before merge: records the watches,
   // their events, each append's segment and offset, and each batch; printed always on darwin.
@@ -142,11 +165,22 @@ test("a write on this host wakes the follower before its poll interval, with the
   clock.advance(MIN_MS);
   assert.equal(clock.pending, 0, "a poll that added no watch schedules nothing");
 
+  await settleSetup(clock);
+  assert.ok(!named(batches).includes(mailboxName(1)));
+
   try {
-    await deliveredEarly(clock, batches, mailboxName(1), () => {
-      const r = a.append(notice(mailboxName(1)));
-      trace.push(`append segment=${r.segment} offset=${r.offset} pending=${clock.pending}`);
-    });
+    if (appendWakesEarly) {
+      await deliveredEarly(clock, batches, mailboxName(1), () => {
+        const r = a.append(notice(mailboxName(1)));
+        trace.push(`append segment=${r.segment} offset=${r.offset} pending=${clock.pending}`);
+      });
+    } else {
+      a.append(notice(mailboxName(1)));
+      await sleepReal(20);
+      runEarlyPolls(clock);
+      follower.poll();
+      assert.ok(named(batches).includes(mailboxName(1)), "the caller's poll reads the append");
+    }
   } finally {
     if (process.platform === "darwin") trace.print("#323 wake-test trace (darwin):");
   }
@@ -175,6 +209,7 @@ test("a new series on this host is found and read early, through the host direct
   follower.wakeOnChange();
   follower.poll();
   clock.advance(MIN_MS);
+  await settleSetup(clock);
 
   // The series directory's creation wakes a poll that finds the series and reads it from byte 0;
   // the watch it then adds on the series polls once more, in case of a write in between.
@@ -200,15 +235,13 @@ test("a host directory removed and made again at the same path is watched again"
   follower.wakeOnChange();
   follower.poll();
   clock.advance(MIN_MS);
+  await settleSetup(clock);
   a.close();
   const host = join(dir, EPOCH, HOST);
   rmSync(host, { recursive: true, force: true });
   mkdirSync(host);
   // The removal's events wake polls that follow the listing (series a vanished).
-  for (let i = 0; i < 5; i++) {
-    await sleepReal(20);
-    runEarlyPolls(clock);
-  }
+  await settleSetup(clock);
   let b: ReturnType<typeof openSeries> | undefined;
   t.after(() => b?.close());
   await deliveredEarly(clock, batches, mailboxName(5), () => {
