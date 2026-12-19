@@ -212,4 +212,10 @@ export const CONSTRAINTS: readonly Constraint[] = [
     factor: 2,
     adjust: "greater",
   },
+  // A foreign series is never kept for less time than a dead series of this host (#256).
+  {
+    lesser: "journal.segmentRetentionMs",
+    greater: "journal.foreignSeriesRetentionMs",
+    adjust: "greater",
+  },
 ];

@@ -60,6 +60,10 @@ export interface JournalFs {
   fsyncDir(path: string): void;
   /** The canonical path; throws ENOENT when absent. */
   realpath(path: string): string;
+  /** Device and inode of the file behind the descriptor, as one comparable string. */
+  fileId(fd: number): string;
+  /** Device and inode of the file at `path` (following a symlink, as `open` does); throws ENOENT when absent. */
+  pathId(path: string): string;
 }
 
 function fsyncDirectory(path: string): void {
@@ -94,7 +98,7 @@ export const nodeJournalFs: JournalFs = {
   link: (from, to) => linkSync(from, to),
   unlink: (path) => unlinkSync(path),
   readFile: (path) => readFileSync(path),
-  // TODO(#256): a crash between creating the temporary and the rename leaves `<name>.<pid>.<hex>.tmp`; the slice 8 sweep removes such temporaries by name and pid.
+  // A crash between creating the temporary and the rename leaves `<name>.<pid>.<hex>.tmp`; the retention sweep removes it by age and pid (store/journal-sweep.ts, #256).
   writeFileAtomic: (path, data) => {
     const temporary = `${path}.${process.pid}.${randomBytes(TEMP_SUFFIX_BYTES).toString("hex")}.tmp`;
     try {
@@ -117,6 +121,14 @@ export const nodeJournalFs: JournalFs = {
   removeDir: (path) => rmSync(path, { recursive: true }),
   fsyncDir: fsyncDirectory,
   realpath: (path) => realpathSync(path),
+  fileId: (fd) => {
+    const s = fstatSync(fd);
+    return `${s.dev}:${s.ino}`;
+  },
+  pathId: (path) => {
+    const s = statSync(path);
+    return `${s.dev}:${s.ino}`;
+  },
 };
 
 /** A Node file-system error: its code is a POSIX name such as EMFILE, not an ERR_* internal code. */
