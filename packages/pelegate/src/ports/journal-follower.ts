@@ -1,7 +1,8 @@
 // The process's journal follower (docs/design-mailbox-journal.md sections 5.4 and 13, slice 6b): the
 // one reader of the change journal in a process. It discovers series, keeps a cursor per series in
 // memory, reads new notices, coalesces them by mailbox within a poll and hands every subscriber the
-// same batch. Subscribers decide what a batch means; the follower acts on nothing. Types only.
+// same batch. Subscribers decide what a batch means; the follower acts on nothing. On request it
+// watches the journal's directories on this host and polls early on a change (#310). Types only.
 
 /** One mailbox that one or more notices named in a poll. */
 export interface ChangedMailbox {
@@ -95,6 +96,15 @@ export interface JournalFollower {
    * decide the cadence. A call from inside a delivery does nothing. Never throws.
    */
   poll(): void;
-  /** Drops every cursor and subscriber; later calls do nothing. Never throws. */
+  /**
+   * Asks for early polls (#310, design section 5.4): while at least one hold is open, the follower
+   * keeps a same-host file-system watch on the journal's directories, and a change there runs a
+   * poll soon after (at most one per `journal.wakeMinIntervalMs`), delivered to every subscriber
+   * like any other. It is only an optimization: the caller still polls on its own timer, which is
+   * the only detector for writes from another host and whenever the watch is unavailable. Returns
+   * the release; releasing every hold closes the watches. Never throws.
+   */
+  wakeOnChange(): () => void;
+  /** Drops every cursor, subscriber and watch; later calls do nothing. Never throws. */
   close(): void;
 }

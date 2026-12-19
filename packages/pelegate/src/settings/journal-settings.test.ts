@@ -26,9 +26,11 @@ test("journal defaults and bounds are those of design section 12.8", () => {
     registryRefreshMs: [30000, 1000, 600000],
     registryStaleMs: [90000, 2000, 1800000],
     statsRetentionMs: [604800000, 3600000, 2592000000],
+    foreignSeriesRetentionMs: [86400000, 3600000, 7776000000],
     retryMs: [60000, 1000, 3600000],
     appendAttempts: [2, 1, 5],
     queueMaxNotices: [1024, 16, 65536],
+    wakeMinIntervalMs: [100, 0, 1000],
   };
   const journal = FIELDS.filter((f) => f.section === "journal" && f.name !== "mode");
   assert.deepEqual(journal.map((f) => f.name).sort(), Object.keys(want).sort());
@@ -178,6 +180,13 @@ const BREAKS: [string, Record<string, unknown>, string, number, Record<string, u
       journal: { registryRefreshMs: 1000, registryStaleMs: 70000 },
     },
   ],
+  [
+    "a foreign series is kept at least as long as a dead series of this host (foreign retention raised)",
+    { journal: { segmentRetentionMs: 604800000 } },
+    "journal.foreignSeriesRetentionMs",
+    604800000,
+    { journal: { segmentRetentionMs: 86400000 } }, // equal to the default foreign retention is fine
+  ],
 ];
 
 test("each cross-field rule fails on a value that breaks it and holds on the boundary", () => {
@@ -247,6 +256,14 @@ test("every rule is a registered constraint with the factor and reserve the desi
       ],
       ["mailbox.gcIntervalMs", "journal.quietWindowMs", 2, 0, undefined, "greater"],
       ["journal.registryRefreshMs", "journal.registryStaleMs", 2, 0, undefined, "greater"],
+      [
+        "journal.segmentRetentionMs",
+        "journal.foreignSeriesRetentionMs",
+        undefined,
+        0,
+        undefined,
+        "greater",
+      ],
     ],
   );
 });

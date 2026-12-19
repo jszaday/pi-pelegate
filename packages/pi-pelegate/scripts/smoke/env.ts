@@ -16,6 +16,7 @@ import { randomBytes } from "node:crypto";
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, isAbsolute } from "node:path";
+import { resolveHcEndpoint } from "@jszaday/pelegate/backend/hc-endpoint";
 import { SMOKE } from "./config.ts";
 
 export const REMOVED_VARS = ["HC_SOCKET", "HC_TERMINAL_SOCKET", "HC_TERMINAL_ID", "HC_SCOPE"];
@@ -118,11 +119,27 @@ export function assertIsolated(
       throw new Error(
         `smoke refused: socket ${socket} equals the inherited socket of the parent env; use a fresh HC_SESSION and XDG_RUNTIME_DIR`,
       );
-  const longest = `${socket}.holder.00000000.sock`;
-  if (Buffer.byteLength(longest) > SMOKE.socketPathMaxBytes)
-    throw new Error(
-      `smoke refused: socket path ${longest} is ${Buffer.byteLength(longest)} bytes, over herdr-core's ${SMOKE.socketPathMaxBytes}-byte limit; set TMPDIR to a shorter directory`,
+  // One definition of the socket-path limit: hc-endpoint's own length check (platform-dependent,
+  // holder sibling included), so the guard cannot accept a path the product then refuses (#325).
+  try {
+    resolveHcEndpoint(
+      {
+        env: { HC_SOCKET: socket },
+        socketPathSetting: "",
+        uid,
+        platform: process.platform,
+      },
+      {
+        readText: () => undefined,
+        isDir: () => false,
+        realpath: () => undefined,
+      },
     );
+  } catch (err) {
+    throw new Error(
+      `smoke refused: ${err instanceof Error ? err.message : String(err)}; set TMPDIR to a shorter directory`,
+    );
+  }
   return socket;
 }
 

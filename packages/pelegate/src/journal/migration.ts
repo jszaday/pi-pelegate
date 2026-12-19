@@ -91,7 +91,7 @@ export interface MigrationReady {
 export interface BumpDone {
   status: "bumped" | "already-bumped";
   epoch: string;
-  /** bumped: the epoch left behind (its directory stays for the slice 8 sweep). */
+  /** bumped: the epoch left behind (its directory stays for the retention sweep, store/journal-sweep.ts). */
   previousEpoch?: string;
   releaseWarning?: string;
 }
@@ -473,7 +473,7 @@ function removeAbandonedEpoch(o: CommonOptions, epoch: string): MigrationFailure
  * directory and rewrite the marker `ready` with it (the commit point; the marker never passes
  * through `migrating`, so other sessions stay out of scan mode). A marker already on another epoch
  * than `expectedEpoch` means a concurrent bump won: `already-bumped`, nothing written. The old and
- * any stray epoch directories are left for the slice 8 sweep. Steps for `beforeStep`: 1 claim,
+ * any stray epoch directories are left for the retention sweep (store/journal-sweep.ts). Steps for `beforeStep`: 1 claim,
  * 2 read the marker, 3 create the directory, 4 rewrite the marker, 5 release.
  */
 export function bump(o: BumpOptions): BumpResult {

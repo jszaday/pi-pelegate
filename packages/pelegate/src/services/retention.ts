@@ -1,7 +1,9 @@
-// The periodic retention sweep (design section 4.6): runs `Recovery.collectGarbage` every
+// The periodic retention sweep (design section 4.6): runs `Recovery.collectGarbage`, then the
+// journal's dead-series removal when the root passes the process journal, every
 // `mailbox.gcIntervalMs`, once soon after start so a short-lived session still cleans up, and
 // reports issues to the owner. Single flight: a sweep still running skips the next tick.
 
+import type { JournalSweeper } from "../ports/journal-sweep.ts";
 import type { Notifier } from "../ports/runtime.ts";
 import type { Lifecycle, Recovery } from "../ports/services.ts";
 import type { CommonDeps } from "./shared/deps.ts";
@@ -13,6 +15,12 @@ import { traced } from "./shared/trace.ts";
 export interface RetentionDeps extends CommonDeps {
   recovery: Pick<Recovery, "collectGarbage">;
   notifier: Notifier;
+  /**
+   * The process journal's dead-series removal (#256, docs/design-mailbox-journal.md section 5.5),
+   * run after each garbage collection in every session: only the host that owns a series can prove
+   * its writer dead, so it is not behind the store-wide lease that one session of any host takes.
+   */
+  journal?: Pick<JournalSweeper, "sweep">;
 }
 
 export class RetentionLifecycle implements Lifecycle {
@@ -67,6 +75,8 @@ export class RetentionLifecycle implements Lifecycle {
       );
       if (guard.disposed) return;
       const current = new Set(report.issues);
+      for (const issue of await this.#sweepJournal(guard)) current.add(issue);
+      if (guard.disposed) return;
       for (const issue of current)
         if (!this.#reported.has(issue)) this.#d.notifier.alert(issue, "warning");
       this.#reported = current;
@@ -77,6 +87,30 @@ export class RetentionLifecycle implements Lifecycle {
       });
     } finally {
       this.#running = false;
+    }
+  }
+
+  /** The journal's issues, or one issue when the pass itself failed; an abort propagates. */
+  async #sweepJournal(guard: LifecycleGuard): Promise<string[]> {
+    const journal = this.#d.journal;
+    if (journal === undefined) return [];
+    try {
+      const report = await traced(this.#d, "retention", "journal-sweep", () =>
+        journal.sweep(guard.signal),
+      );
+      if (report.removedSeries + report.removedRecords > 0)
+        this.#d.logger.info("journal sweep removed dead series", {
+          removedSeries: report.removedSeries,
+          removedRecords: report.removedRecords,
+          keptLive: report.keptLive,
+          keptUnverifiable: report.keptUnverifiable,
+        });
+      return report.issues;
+    } catch (error) {
+      if (isAbortError(error) || guard.disposed) throw error;
+      return [
+        `The journal sweep failed (${error instanceof Error ? error.message : String(error)}); dead journal series stay until the next sweep. Check the journal directory under the data root.`,
+      ];
     }
   }
 }

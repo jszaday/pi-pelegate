@@ -26,6 +26,7 @@ function stubFollower() {
       return () => subscribers.delete(subscriber);
     },
     poll() {},
+    wakeOnChange: () => () => undefined,
     close() {},
   };
   const deliver = (batch: JournalBatch) => {
