@@ -79,7 +79,7 @@ import {
 } from "../journal/format.ts";
 import { isFileSystemError, isNotFound, nodeJournalFs, type JournalFs } from "../journal/fs.ts";
 import { markerPath, epochPath } from "../journal/migration.ts";
-import { parseNotice } from "../journal/notice.ts";
+import { parseNotice, scopeDigest } from "../journal/notice.ts";
 import { SeriesReader, type Cursor, type Gap } from "../journal/reader.ts";
 
 export interface JournalFollowerOptions {
@@ -161,6 +161,7 @@ const REGISTRY_DIR = "registry"; // pelegate-protocol: the presence registry dir
 const BROKEN = new Set(["epoch", "identity", "header", "version"]);
 const NO_CHANGES: readonly ChangedMailbox[] = Object.freeze([]);
 const NO_REASONS: readonly ReconcileReason[] = Object.freeze([]);
+const NO_SCOPES: readonly string[] = Object.freeze([]);
 const errorText = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
@@ -187,10 +188,19 @@ interface SeriesState {
   drained?: boolean;
 }
 
+/** What the notices of one mailbox said so far in a poll (`ChangedMailbox`). */
+interface Coalesced {
+  notices: number;
+  kinds: string[];
+  gapsUs: number[];
+  scopes: string[];
+  unscoped: boolean;
+}
+
 /** A batch being read: notices coalesced by mailbox, in first-seen order. */
 interface Draft {
   at: number;
-  changed: Map<string, { notices: number; kinds: string[]; gapsUs: number[] }>;
+  changed: Map<string, Coalesced>;
   reconcile: ReconcileReason[];
   found: number;
   created: number;
@@ -286,6 +296,10 @@ class Follower implements JournalFollower {
     };
   }
 
+  scopeDigest(scopeId: string): string {
+    return scopeDigest(scopeId);
+  }
+
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
@@ -361,6 +375,8 @@ class Follower implements JournalFollower {
                 notices: c.notices,
                 kinds: Object.freeze(c.kinds),
                 gapsUs: Object.freeze(c.gapsUs),
+                scopes: c.scopes.length === 0 ? NO_SCOPES : Object.freeze(c.scopes),
+                unscoped: c.unscoped,
               }),
             ),
           );
@@ -760,7 +776,7 @@ class Follower implements JournalFollower {
     }
     let entry = draft.changed.get(mailbox);
     if (!entry) {
-      entry = { notices: 0, kinds: [], gapsUs: [] };
+      entry = { notices: 0, kinds: [], gapsUs: [], scopes: [], unscoped: false };
       draft.changed.set(mailbox, entry);
     }
     entry.notices += 1;
@@ -775,6 +791,11 @@ class Follower implements JournalFollower {
       // follower should still collect it.
       if (typeof gap === "number" && Number.isFinite(gap) && gap >= 0) entry.gapsUs.push(gap);
     }
+    // A mailbox's directory name hashes its scope, so its notices carry one digest at most and the
+    // list stays that short; a notice without one, or one not trusted, may be any scope's (#343).
+    const scope = notice.kind === "unknown" ? undefined : notice.scope;
+    if (scope === undefined) entry.unscoped = true;
+    else if (!entry.scopes.includes(scope)) entry.scopes.push(scope);
   }
 
   #logGap(series: string, gap: Gap): void {

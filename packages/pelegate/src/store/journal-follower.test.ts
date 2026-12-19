@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { encodeFrame, encodeJsonBody, segmentName } from "../journal/format.ts";
 import { nodeJournalFs, type JournalFs } from "../journal/fs.ts";
+import { scopeDigest } from "../journal/notice.ts";
 import { FakeClock } from "../../test/support/fake-clock.ts";
 import { LIMITS, observedFs, wrapFs } from "../../test/support/journal-fixtures.ts";
 import { SeriesWriter } from "../journal/writer.ts";
@@ -77,6 +78,37 @@ test("a poll coalesces notices by mailbox and keeps their count and gaps", (t) =
   assert.deepEqual(batch.reconcile, []);
   follower.poll();
   assert.deepEqual(last(batches).changed, [], "nothing new: an empty batch");
+});
+
+// Mutations tried (#343): the follower never records a digest (`scopes` always empty); it never
+// sets `unscoped`; it takes an untrusted notice's digest. Each fails below.
+test("a poll passes on the scope digests of each mailbox's notices, and whether any had none", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const a = openSeries(dir, "a");
+  const { follower, batches } = build(dir);
+  t.after(() => follower.close());
+  follower.poll(); // the baseline
+  const own = follower.scopeDigest("scope-own");
+  const other = follower.scopeDigest("scope-other");
+  assert.equal(own, scopeDigest("scope-own"), "the digest the writer stamps");
+  a.append(notice(mailboxName(1), { scope: own }));
+  a.append(notice(mailboxName(1), { scope: other }));
+  a.append(notice(mailboxName(1), { scope: own }));
+  a.append(notice(mailboxName(2), { scope: own }));
+  a.append(notice(mailboxName(2)));
+  // Not a well-formed notice (no `at`), so its digest is not trusted.
+  a.append({ kind: "record", mailbox: mailboxName(3), scope: own });
+  follower.poll();
+  const byMailbox = new Map(last(batches).changed.map((c) => [c.mailbox, c]));
+  const scopes = (n: number) => {
+    const c = byMailbox.get(mailboxName(n));
+    return { scopes: c?.scopes, unscoped: c?.unscoped };
+  };
+  assert.deepEqual(scopes(1), { scopes: [own, other], unscoped: false }, "each digest once");
+  assert.deepEqual(scopes(2), { scopes: [own], unscoped: true });
+  assert.deepEqual(scopes(3), { scopes: [], unscoped: true });
+  assert.ok(Object.isFrozen(byMailbox.get(mailboxName(1))?.scopes));
 });
 
 test("two subscribers see the same batch from one read", (t) => {

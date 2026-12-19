@@ -32,6 +32,9 @@ class StubFollower implements JournalFollower {
   wakeOnChange(): () => void {
     return () => undefined;
   }
+  scopeDigest(scopeId: string): string {
+    return scopeId;
+  }
   close(): void {}
   emit(batch: Partial<JournalBatch>): void {
     const full: JournalBatch = {
@@ -168,7 +171,16 @@ test("a batch without reasons runs no scan", async () => {
   // Mutation: requesting a scan on every batch -> 2 scans.
   const w = await started();
   w.follower.emit({
-    changed: [{ mailbox: "a".repeat(32), notices: 1, kinds: ["state"], gapsUs: [] }],
+    changed: [
+      {
+        mailbox: "a".repeat(32),
+        notices: 1,
+        kinds: ["state"],
+        gapsUs: [],
+        scopes: [],
+        unscoped: true,
+      },
+    ],
   });
   w.clock.advance(0);
   assert.equal(w.scans.length, 1);

@@ -13,6 +13,7 @@ import type {
   JournalFollower,
   JournalSubscriber,
 } from "../../src/ports/journal-follower.ts";
+import { scopeDigest } from "../../src/journal/notice.ts";
 import type { MailboxChange, MailboxChangeSink } from "../../src/ports/store.ts";
 
 /** A follower whose notices are the store's own announcements, delivered at the next poll. */
@@ -42,7 +43,7 @@ export class AnnouncingFollower implements JournalFollower {
     this.#deliver(this.#take());
   }
 
-  /** Hands every subscriber, now, a batch naming these mailboxes (one `state` notice each). */
+  /** Hands every subscriber, now, a batch naming these mailboxes (one `state` notice each, no scope digest). */
   deliver(mailboxes: readonly string[]): void {
     this.#deliver(mailboxes.map((mailbox) => ({ kind: "state", mailbox })));
   }
@@ -59,24 +60,32 @@ export class AnnouncingFollower implements JournalFollower {
   }
 
   #deliver(changes: readonly MailboxChange[]): void {
-    const changed = new Map<string, { kinds: string[] }>();
+    const changed = new Map<string, { kinds: string[]; scopes: string[]; unscoped: boolean }>();
     for (const change of changes) {
       const name = basename(change.mailbox);
-      const entry = changed.get(name) ?? { kinds: [] };
+      const entry = changed.get(name) ?? { kinds: [], scopes: [], unscoped: false };
       entry.kinds.push(
         change.recordKind === undefined ? change.kind : `${change.kind}:${change.recordKind}`,
       );
+      // As the notifier stamps it: a digest when the store knew the scope, else none.
+      if (change.scopeId === undefined) entry.unscoped = true;
+      else {
+        const digest = scopeDigest(change.scopeId);
+        if (!entry.scopes.includes(digest)) entry.scopes.push(digest);
+      }
       changed.set(name, entry);
     }
     const batch: JournalBatch = {
       at: 0,
       active: true,
       complete: true,
-      changed: [...changed].map(([mailbox, { kinds }]): ChangedMailbox => ({
+      changed: [...changed].map(([mailbox, { kinds, scopes, unscoped }]): ChangedMailbox => ({
         mailbox,
         notices: kinds.length,
         kinds,
         gapsUs: [],
+        scopes,
+        unscoped,
       })),
       reconcile: [],
       series: { found: 0, created: 0, tornCompleted: 0 },
@@ -87,6 +96,10 @@ export class AnnouncingFollower implements JournalFollower {
   wakeOnChange(): () => void {
     this.holds += 1;
     return () => void (this.holds -= 1);
+  }
+
+  scopeDigest(scopeId: string): string {
+    return scopeDigest(scopeId);
   }
 
   close(): void {}

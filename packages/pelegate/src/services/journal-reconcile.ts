@@ -50,7 +50,7 @@ export interface ReconcileSchedulerDeps {
   /** The session's scope: only its mailboxes are scanned. */
   scopeId: string;
   /** The process's journal follower: its reconcile reasons and failures trigger scans. Absent: start and interval only. */
-  follower?: JournalFollower;
+  follower?: Pick<JournalFollower, "subscribe">;
   /**
    * Notices this process's journal writer dropped so far (`JournalNotifier.stats().dropped`): a
    * count above the one read at the last scan triggers a scan, read at each batch and before each

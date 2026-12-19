@@ -64,6 +64,8 @@ function setup(t: test.TestContext, options: { attribution?: MissAttribution } =
         notices: kinds.length,
         kinds,
         gapsUs: [],
+        scopes: [],
+        unscoped: true,
       })),
       reconcile: [],
       series: { found: 0, created: 0, tornCompleted: 0 },

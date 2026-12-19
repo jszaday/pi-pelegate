@@ -108,6 +108,7 @@ export async function ownerSide(
       },
       poll: () => follower.poll(),
       wakeOnChange: () => follower.wakeOnChange(),
+      scopeDigest: (scopeId) => follower.scopeDigest(scopeId),
       close: () => follower.close(),
     },
   };
