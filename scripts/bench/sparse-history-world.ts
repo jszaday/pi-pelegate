@@ -918,6 +918,11 @@ export async function openSparseWorld(
       ),
     async start() {
       await side.start(abort.signal);
+      // On the real clock, let the reconcile scheduler's start scan (a zero-delay timer armed by
+      // the start) run before the caller waits for a quiet owner, so the wait covers the status
+      // reload it arms and its follow-up never falls into the measured writes. Timers of one delay
+      // fire in the order they were set.
+      if (!options.fakeClock) await new Promise<void>((resolve) => setTimeout(resolve, 0));
       // Every generated agent must be one the owner recognises as its own, or the run measures
       // a tree the owner partly skips (an unreadable state is not walked like a finished agent).
       const seen = side.status.all().length;

@@ -97,6 +97,7 @@ export class CrashableOwner {
  */
 export async function crashSide(side: OwnerSide): Promise<void> {
   side.delegation.dispose();
+  await side.reconcile.stop();
   await side.messaging.stop();
   await side.status.stop();
 }

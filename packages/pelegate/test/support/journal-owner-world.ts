@@ -126,9 +126,13 @@ export async function ownerSide(
   };
   /** Scans the reconcile scheduler ran (other services scan the scope too). */
   const scans: number[] = [];
+  /** Listings the status tracker made of its own (#365: the reconcile scan is its full read). */
+  const trackerListings: number[] = [];
   const realScan = w.store.scan.bind(w.store);
   w.store.scan = (...args: Parameters<typeof realScan>) => {
-    if (/journal-reconcile\.ts/.test(new Error().stack ?? "")) scans.push(w.clock.now());
+    const stack = new Error().stack ?? "";
+    if (/journal-reconcile\.ts/.test(stack)) scans.push(w.clock.now());
+    if (/status-tracker\.ts/.test(stack)) trackerListings.push(w.clock.now());
     return realScan(...args);
   };
   const side = new OwnerSide({
@@ -153,7 +157,7 @@ export async function ownerSide(
     await side.stopServices();
   });
   await side.start(abort.signal);
-  // The scheduler's start scan, and the full status read it asks for.
+  // The scheduler's start scan, which the status tracker takes as its full read.
   await w.clock.advanceAsync(settings.ui.statusReloadCoalesceMs);
   await settle();
   const row = () => side.status.snapshot().agents.find((a) => a.label === "worker");
@@ -176,6 +180,7 @@ export async function ownerSide(
     opened,
     closed,
     scans,
+    trackerListings,
     row,
     tick,
   };

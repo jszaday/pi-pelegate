@@ -31,7 +31,7 @@ export const journalSection = section({
     minimum: 5000,
     maximum: 3600000,
     description:
-      "Interval of the reconcile scan: the scoped scan with a forced listing of the mailbox root, which bounds how late a change an older build made, or a lost notice, is found. Also bounds how late a notice may be re-read after a gap. On a network mount add the client's directory-attribute cache window (30 to 60 s).",
+      "Interval of the reconcile scan: the scoped scan with a forced listing of the mailbox root, which bounds how late a change an older build made, or a lost notice, is found, both by the owner's delivery and in the status view (each scan is the status tracker's full read). Also bounds how late a notice may be re-read after a gap. On a network mount add the client's directory-attribute cache window (30 to 60 s).",
   }),
   segmentMaxBytes: bytes({
     default: 1048576,
