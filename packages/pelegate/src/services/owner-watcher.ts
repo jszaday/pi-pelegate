@@ -46,6 +46,9 @@
 //   whose receipt is pending is not delivered twice in this process. A receipt that arrives after
 //   `stop` (the shutdown flush of the coalescer) still marks.
 // - A fenced child (its owner is stopping it, shared/reap.ts) delivers nothing; see #drainMailbox.
+//   A cancelled stop lifts the fence in-process; the held records go out at the next pass: on the
+//   scan path the own state write wakes `watchAll`, on the journal path the notice naming this
+//   process's own mailbox, while a pass has held something, re-checks the fence and walks (#335).
 // - Two pi processes may run on one owner session id. Deliver plus mark is done under
 //   `claimDelivery(mailbox)` (a cross-process lock supplied by the root) with the processed set read
 //   after the lock is taken, so the second process sees the first's mark and skips the record. The
@@ -188,6 +191,12 @@ class Run {
   poll?: TimerHandle;
   /** Journal path: the journal is not followed, and that was logged (once per inactive stretch). */
   inactive = false;
+  /**
+   * A pass found this process fenced and held a child's records (#drainMailbox). On the journal
+   * path a notice naming this process's own mailbox then re-checks the fence, and walks once if it
+   * lifted (#335); the next walk clears it.
+   */
+  heldByFence = false;
   /**
    * Journal path: own mailboxes whose last state read showed an unsettled lifecycle (not `settled`
    * or `exited`), the children that may still write without this owner acting first.
@@ -353,6 +362,8 @@ export class OwnerWatcher implements Lifecycle {
 
   /** Journal path: a full walk, the first one or a reconcile scan's. Watches nothing, parks nothing. */
   #walkJournal(run: Run, live: ReadonlySet<MailboxId>): void {
+    // Every mailbox is drained below, so a fence that still holds sets this again.
+    run.heldByFence = false;
     for (const mailbox of run.known) {
       if (live.has(mailbox)) continue;
       run.known.delete(mailbox);
@@ -392,12 +403,20 @@ export class OwnerWatcher implements Lifecycle {
       return;
     }
     run.inactive = false;
+    const { store, identity } = this.#deps;
+    let ownNamed = false;
     for (const changed of batch.changed) {
-      const mailbox = this.#deps.store.mailboxNamed(changed.mailbox);
+      const mailbox = store.mailboxNamed(changed.mailbox);
       if (mailbox === undefined) continue;
+      if (mailbox === identity.child?.mailbox) ownNamed = true;
       if (!run.known.has(mailbox) && !this.#adopt(run, mailbox, changed.kinds)) continue;
       this.#drain(run, mailbox);
     }
+    // A cancelled stop lifts our fence with a write to our own state, which names none of the
+    // children whose records the fence held (#335): walk them all once, as the scan path's
+    // watchAll does on any change. Only while something is held, and only once the fence is gone,
+    // so an own-state write while fenced, or with nothing held, costs no walk.
+    if (ownNamed && run.heldByFence && !isFenced(store, identity)) this.#sync(run);
     this.#holdWake(run);
   }
 
@@ -544,7 +563,10 @@ export class OwnerWatcher implements Lifecycle {
     // Our owner is stopping us and our subtree (the stop fence): hold our children's records, so
     // a "child exited" result cannot wake us into respawning it. A resume starts a fresh process
     // without the fence, and the held records are delivered then.
-    if (isFenced(store, identity)) return;
+    if (isFenced(store, identity)) {
+      run.heldByFence = true;
+      return;
+    }
     this.#retryMarks(run, mailbox);
     const state = store.readState(mailbox);
     // Not ours any more (state rewritten for another owner session): nothing to deliver.

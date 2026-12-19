@@ -679,7 +679,7 @@ it("one mailbox with a corrupt processed file does not stop the others; the owne
   assert.equal(w.notifier.alerts.length, 1, "reported once, not every pass");
 });
 
-test("a fenced agent's watcher holds its children's records: the stop does not wake it", async (t) => {
+it("a fenced agent's watcher holds its children's records: the stop does not wake it", async (t) => {
   const w = world(t);
   // This process is itself a child (owner session OWNER_SESSION_ID) whose owner is stopping it.
   const self = w.store.locate(w.identity.scopeId, "self");
@@ -706,11 +706,30 @@ test("a fenced agent's watcher holds its children's records: the stop does not w
   await settle();
   assert.deepEqual(w.notifier.delivered, [], "held while fenced");
   assert.equal(w.store.isProcessed(agent.mailbox, "owner", stored.record.id), false);
-  // Negative control: without the fence the same record is delivered.
+  // A write to our own state that leaves the fence up delivers nothing. On the journal path it
+  // costs no walk either: only a lifted fence does (#335). The scan path's watchAll walks on any
+  // change in the scope.
+  const scans = t.mock.method(w.store, "scan");
+  w.clock.advance(1);
+  w.store.writeState(self, { ...fenced, updatedAt: w.clock.now() });
+  pollWatchers(w);
+  await settle();
+  assert.deepEqual(w.notifier.delivered, [], "still held while still fenced");
+  if (pathOf(t) === "journal") assert.equal(scans.mock.callCount(), 0, "no walk while fenced");
+  // Without the fence (a cancelled stop lifts it in-process) the same record is delivered at the
+  // next poll.
   const { stoppingAt: _gone, ...unfenced } = fenced;
   w.store.writeState(self, unfenced);
   pollWatchers(w);
   await settle();
+  assert.equal(w.notifier.delivered.length, 1);
+  // With nothing held, our own state writes (one per turn of a running child) cost no walk.
+  scans.mock.resetCalls();
+  w.clock.advance(1);
+  w.store.writeState(self, { ...unfenced, updatedAt: w.clock.now() });
+  pollWatchers(w);
+  await settle();
+  if (pathOf(t) === "journal") assert.equal(scans.mock.callCount(), 0, "no walk with nothing held");
   assert.equal(w.notifier.delivered.length, 1);
 });
 
