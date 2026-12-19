@@ -14,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { useShortTmpdir } from "@jszaday/pelegate/testing/short-root";
 import { SMOKE } from "../../scripts/smoke/config.ts";
 import { assertIsolated, isolatedEnv, pruneKeptRuns, socketFor } from "../../scripts/smoke/env.ts";
 
@@ -27,6 +28,7 @@ const parent = {
 };
 
 test("isolatedEnv removes inherited hc and pelegate variables and puts the socket in temp", (t) => {
+  useShortTmpdir(t);
   const iso = isolatedEnv(parent, 1000);
   t.after(() => rmSync(iso.dirs.base, { recursive: true, force: true }));
   for (const name of [
@@ -44,6 +46,7 @@ test("isolatedEnv removes inherited hc and pelegate variables and puts the socke
 });
 
 test("assertIsolated refuses each leak with a cause and an action", (t) => {
+  useShortTmpdir(t);
   const iso = isolatedEnv(parent, 1000);
   t.after(() => rmSync(iso.dirs.base, { recursive: true, force: true }));
   const refuse = (env: NodeJS.ProcessEnv, pattern: RegExp, from: NodeJS.ProcessEnv = parent) =>

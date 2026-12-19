@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { shortRoot } from "../../test/support/short-root.ts";
 import { openClaudeQueues } from "../adapters/claude-queue.ts";
 import { openOwnerWakeQueue } from "../adapters/claude-owner-notifier.ts";
 import {
@@ -252,9 +252,9 @@ test("`hook stop` outside a delegated child is a silent no-op that exits 0", () 
   assert.equal(run.stdout, "");
 });
 
-test("`hook stop` in a child with a broken contract exits 0 with one line naming cause and action", () => {
+test("`hook stop` in a child with a broken contract exits 0 with one line naming cause and action", (t) => {
   const main = fileURLToPath(new URL("./main.ts", import.meta.url));
-  const dir = mkdtempSync(join(tmpdir(), "pelegate-stop-"));
+  const dir = shortRoot(t);
   try {
     const run = spawnSync(process.execPath, [main, "hook", "stop"], {
       encoding: "utf8",
@@ -345,8 +345,8 @@ test("rewakeExit prints held text as it is, without a notice, when the run did n
   assert.deepEqual(lines, [ENVELOPE]);
 });
 
-test("`hook rewake` spawned in a child leads a delivery with WAKE_NOTICE, then the envelope", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "pelegate-wake-"));
+test("`hook rewake` spawned in a child leads a delivery with WAKE_NOTICE, then the envelope", async (t) => {
+  const dir = shortRoot(t);
   try {
     const dataRoot = join(dir, "data");
     const mailbox = join(dataRoot, "mailboxes", "child-1");
@@ -383,8 +383,8 @@ test("`hook rewake` spawned in a child leads a delivery with WAKE_NOTICE, then t
   }
 });
 
-test("`hook rewake` spawned as an owner leads a queued wake with WAKE_NOTICE, then the envelope", () => {
-  const dir = mkdtempSync(join(tmpdir(), "pelegate-owner-wake-"));
+test("`hook rewake` spawned as an owner leads a queued wake with WAKE_NOTICE, then the envelope", (t) => {
+  const dir = shortRoot(t);
   try {
     const dataRoot = join(dir, "data");
     mkdirSync(dataRoot, { recursive: true });

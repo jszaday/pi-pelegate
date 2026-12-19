@@ -4,19 +4,17 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { shortRoot } from "./support/short-root.ts";
 
 const MAIN = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
 const NAME_BYTES = 120_000; // a display name big enough that `whoami` prints well over a 64 KB pipe buffer
 
 /** Runs `whoami` into `reader`; reports the CLI's own exit code and stderr, and the reader's stdout. */
 function whoami(t: { after(fn: () => void): void }, reader: string) {
-  const dir = mkdtempSync(join(tmpdir(), "pelegate-cli-output-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = shortRoot(t);
   const script = `"$NODE" "$MAIN" whoami 2>"$ERR" | { ${reader}; }; echo "rc=\${PIPESTATUS[0]}" >&2`;
   const r = spawnSync("/bin/bash", ["-c", script], {
     encoding: "utf8",
