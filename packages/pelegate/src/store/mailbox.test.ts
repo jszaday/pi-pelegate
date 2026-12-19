@@ -1375,6 +1375,38 @@ test("a scan refuses every mailbox once the mailbox root is swapped for a symlin
   assertMailboxError(() => reader!.readState(mailboxes[0]!), "PATH_UNMANAGED");
 });
 
+test("a scan whose mailbox root cannot be resolved reports every mailbox with the cause (#346)", (t) => {
+  const mailboxes = threeMailboxes();
+  const root = dirname(mailboxes[0]!);
+  // Built before the mock: a store resolves its roots when it is built.
+  const [fresh, cached, batched] = [1, 2, 3].map(storeOnWorkspace);
+  const original = fs.realpathSync;
+  t.mock.method(fs, "realpathSync", (...args: Parameters<typeof fs.realpathSync>) => {
+    if (String(args[0]) === root)
+      throw Object.assign(new Error(`EACCES: permission denied, realpath '${root}'`), {
+        code: "EACCES",
+      });
+    return original(...args);
+  });
+  syncBuiltinESMExports();
+  const refused = (result: {
+    entries: unknown[];
+    issues: { mailbox: string; message: string }[];
+  }) => {
+    assert.deepEqual(result.entries, []);
+    assert.deepEqual(result.issues.map((issue) => issue.mailbox).sort(), [...mailboxes].sort());
+    for (const issue of result.issues) assert.match(issue.message, /EACCES/);
+  };
+  try {
+    refused(fresh!.scan("scope-session"));
+    refused(cached!.scan("scope-session", { cached: true }));
+    refused(drain(batched!.scanBatches(10)));
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
 test("a batched scan refuses the mailboxes it reads after the root is swapped between batches (#346)", () => {
   threeMailboxes();
   const store = storeOnWorkspace();
