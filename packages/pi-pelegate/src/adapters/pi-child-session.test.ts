@@ -636,20 +636,27 @@ const launchSetup = (reason = "startup") => {
       ),
     );
   };
-  return { pi, state, ctx, session, input };
+  /** A run starting in pi: `before_agent_start` (with its trigger), then `agent_start`. */
+  const run = (
+    trigger: Record<string, unknown> = { messageType: "user", prompt: "the request" },
+  ) => {
+    pi.emit("before_agent_start", { type: "before_agent_start", ...trigger }, ctx);
+    pi.emit("agent_start", {}, ctx);
+  };
+  return { pi, state, ctx, session, input, run };
 };
 
 test("child session #367: the launch marker becomes the runtime's first record", async () => {
-  const { session, input, pi, ctx } = launchSetup();
+  const { session, input, pi, run } = launchSetup();
   const turn = new Turn();
   assert.equal(session.onLaunchTurn(turn), true);
   assert.equal(session.onLaunchTurn(new Turn()), false, "one runtime");
   assert.deepEqual(await input(MARKER), { action: "transform", text: "the request" });
   assert.deepEqual(turn.calls, ["take"]);
   assert.deepEqual(pi.sent, [], "nothing went through sendUserMessage");
-  pi.emit("agent_start", {}, ctx);
-  assert.deepEqual(turn.calls, ["take", "started"], "the run that follows is the launch turn's");
-  pi.emit("agent_start", {}, ctx);
+  run();
+  assert.deepEqual(turn.calls, ["take", "started"], "the run of the request is the launch turn's");
+  run();
   assert.deepEqual(turn.calls, ["take", "started"], "reported once");
   // A marker typed later is ordinary input, and the runtime is not asked again.
   assert.deepEqual(await input(MARKER), { action: "continue" });
@@ -715,6 +722,35 @@ test("child session #367: a run that starts before the marker declines the turn"
   assert.equal(early.session.onLaunchTurn(new Turn()), false);
 });
 
+test("child session #367: a run another extension starts after the take is not the launch turn's", async () => {
+  // pi may still run its initial message after that run, so the turn is not declined either: the
+  // runtime resends the record if its run never starts.
+  for (const trigger of [
+    { messageType: "user", prompt: "another extension's prompt" },
+    { messageType: "custom", message: { role: "custom", customType: "x", content: "the request" } },
+  ]) {
+    const { session, input, pi, ctx, run } = launchSetup();
+    const turn = new Turn();
+    session.onLaunchTurn(turn);
+    assert.deepEqual(await input(MARKER), { action: "transform", text: "the request" });
+    run(trigger);
+    pi.emit("agent_start", {}, ctx); // and one without before_agent_start
+    assert.deepEqual(turn.calls, ["take"], JSON.stringify(trigger));
+    run();
+    assert.deepEqual(turn.calls, ["take", "started"], "the launch turn's own run follows");
+  }
+});
+
+test("child session #367: the launch turn's prompt may carry more than the runtime's text", async () => {
+  // pi's @file text in front, or another extension's input handler that extends it.
+  const { session, input, run } = launchSetup();
+  const turn = new Turn();
+  session.onLaunchTurn(turn);
+  await input(`<file>\n${MARKER}`);
+  run({ messageType: "user", prompt: "<file>\nthe request\n\n(context)" });
+  assert.deepEqual(turn.calls, ["take", "started"]);
+});
+
 test("child session #367: other input continues untouched, and is not taken for the marker", async () => {
   const { session, input } = launchSetup();
   const turn = new Turn();
@@ -769,12 +805,12 @@ test("child session #367: text the runtime gave is delivered even if the adapter
 });
 
 test("child session #367: until the launch turn starts, injections queue behind it with deliverAs", async () => {
-  const { session, input, pi, ctx } = launchSetup();
+  const { session, input, pi, ctx, run } = launchSetup();
   session.onLaunchTurn(new Turn());
   await input(MARKER);
   session.sendUserMessage("early steer", "steer");
   session.sendUserMessage("early prompt", "prompt");
-  pi.emit("agent_start", {}, ctx);
+  run();
   pi.emit("agent_settled", { aborted: false }, ctx);
   session.sendUserMessage("idle prompt", "prompt");
   assert.deepEqual(pi.sent, [

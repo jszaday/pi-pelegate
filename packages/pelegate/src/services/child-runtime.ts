@@ -19,12 +19,12 @@
 // - The launch turn (#367): when the session says its host starts the first turn itself
 //   (`onLaunchTurn`), the first record to inject is held for that turn instead of sent, and nothing
 //   else is delivered until the host has taken it and reported its run started. The record is
-//   marked, and the state written, only once the host took its text, so a process that ends while it
-//   is held delivers it again. The host waiting with nothing to take is answered undefined when
-//   startup ends without a delivery. A host that declines (it was busy, or another run started
-//   first) closes the slot, and the held record is sent as usual; so is one the host does not
-//   take within `launch.startupTimeoutMs`, and later records stop waiting for a run start reported
-//   no later than that.
+//   marked, and the state written, only once that run started, so a process that ends before
+//   delivers it again. The host waiting with nothing to take is answered undefined when startup
+//   ends without a delivery. A host that declines (it was busy, or another run started first)
+//   closes the slot, and the held record is sent as usual; so is one the host does not take within
+//   `launch.startupTimeoutMs`, and one whose run is not reported started within that bound after the
+//   take (the host's agent refused it): a redelivery, never a loss.
 // - `lastActivityAt` is refreshed while the pi session is not idle; ChildSession has no finer
 //   activity signal. The pulse rewrites it only when the stored value is older than
 //   `health.inactivityMs / health.activityRefreshDivisor`; every settle,
@@ -245,9 +245,11 @@ interface LiveInterrupt {
  * The host's launch turn (#367), from `ChildSession.onLaunchTurn`:
  * - `open`: no record is held yet; `take` is set while the host waits for one;
  * - `held`: `record` waits for the host to take its text;
- * - `taken`: the host has the text; `record` is marked and its state written by the next pass, and
- *   other records wait until the host reports the run `started`, so a record sent as a follow-up
- *   cannot start a run of its own first;
+ * - `taken`: the host has the text. Nothing else is delivered, and `record` stays unmarked, until
+ *   the host reports that text's run `started`: then the pass writes its state and mark, and later
+ *   records follow it (sent earlier, one could start a run of its own first). Without `started`
+ *   within `launch.startupTimeoutMs`, `record` is sent as usual instead, so a launch turn that never
+ *   ran (pi refused it) costs a redelivery, never the record;
  * - `closed`: every record is injected with `sendUserMessage`.
  */
 interface LaunchSlot {
@@ -255,7 +257,7 @@ interface LaunchSlot {
   record?: OwnerToChildRecord;
   text?: string;
   take?: (text: string | undefined) => void;
-  /** Taken: the launch turn's run started (or the wait for it ran out). */
+  /** Taken: the launch turn's own run started. */
   started?: boolean;
   timer?: TimerHandle;
 }
@@ -483,24 +485,24 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     return false;
   }
 
-  /** The host takes the held text: it is in the session from here on, like an injection. */
+  /**
+   * The host takes the held text. It counts as injected only once its run started, so a settle of
+   * another run meanwhile is not taken for the assignment's (see #onSettled).
+   */
   #giveLaunch(slot: LaunchSlot): string | undefined {
     const record = slot.record!;
     slot.state = "taken";
     slot.take = undefined;
     slot.timer?.cancel();
-    this.#injected.add(record.id);
-    // Other records wait for the run to start; a host that never reports it is not waited for longer.
+    // A host that never reports the run is not waited for longer: the record is sent as usual.
     slot.timer = this.#guard.setTimeout(() => {
       if (slot.state !== "taken" || slot.started) return;
       this.#deps.logger.warn("child-runtime: the launch turn's run was not reported started", {
         id: record.id,
       });
-      slot.started = true;
-      slot.timer = undefined;
+      this.#untake(slot);
       return this.#tick();
     }, this.#settings.launch.startupTimeoutMs);
-    void this.#tick();
     return slot.text;
   }
 
@@ -509,6 +511,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     const slot = this.#launch;
     if (slot?.state !== "taken" || slot.started) return;
     slot.started = true;
+    if (slot.record) this.#injected.add(slot.record.id);
     slot.timer?.cancel();
     slot.timer = undefined;
     void this.#tick();
@@ -520,6 +523,14 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     if (slot?.state !== "open" && slot?.state !== "held") return;
     this.#closeLaunch();
     void this.#tick();
+  }
+
+  /** The taken text never ran: its record, still unmarked, is injected like any other. */
+  #untake(slot: LaunchSlot): void {
+    slot.record = undefined;
+    slot.state = "closed";
+    slot.timer?.cancel();
+    slot.timer = undefined;
   }
 
   /** No launch turn from here on; a host still waiting starts none. */
@@ -1282,10 +1293,12 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
   async #pass(): Promise<void> {
     const { store, session } = this.#deps;
     const slot = this.#launch;
-    // #367: nothing is delivered while the first record waits for the launch turn. Once the host
-    // took it, that record's state and mark are written here, and the rest wait for the slot to close.
+    // #367: nothing is delivered while the first record waits for the launch turn, or until the run
+    // of its taken text started. Then that record's state and mark are written here, and the rest
+    // follow.
     if (slot?.state === "held") return;
     if (slot?.state === "taken") {
+      if (!slot.started) return;
       const record = slot.record;
       if (record) {
         try {
@@ -1302,7 +1315,6 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
           return;
         }
       }
-      if (!slot.started) return;
       slot.state = "closed";
       slot.timer?.cancel();
       slot.timer = undefined;

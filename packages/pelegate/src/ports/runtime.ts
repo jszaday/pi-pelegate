@@ -259,7 +259,9 @@ export interface ChildSession {
 
 /**
  * The runtime's side of a host's launch turn (#367). The host calls at most one of `take` and
- * `decline` for the turn, and `started` only after `take` resolved with text.
+ * `decline`, and after `take` resolved with text, `started` once that text's own run started. The
+ * taken record is accepted only then: without `started` within `launch.startupTimeoutMs` it is
+ * injected as usual, so a launch turn the host's agent refused costs a redelivery, never the record.
  */
 export interface LaunchTurn {
   /**
@@ -269,7 +271,7 @@ export interface LaunchTurn {
   take(): Promise<string | undefined>;
   /** No launch turn will come (the host was busy, or another run started first): inject as usual. */
   decline(): void;
-  /** The run of the launch turn started: later records may be injected. */
+  /** The run of the launch turn's own text started: its record is accepted, later ones may follow. */
   started(): void;
 }
 

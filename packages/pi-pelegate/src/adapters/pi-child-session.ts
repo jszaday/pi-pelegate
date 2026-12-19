@@ -30,9 +30,13 @@
 //   reason `startup`): a `/reload` gets no initial message. Text before the marker (pi's `@file`
 //   arguments) is kept in front. pi refuses its initial message while a run streams, so the launch
 //   turn is declined, and the runtime injects as usual, when pi is busy as the marker arrives or a
-//   run starts before it (another extension's); the marker is still answered. The run that starts
-//   after the take is reported as the launch turn's (`started`), and until then injections pass
-//   `deliverAs`, which pi applies only if a run is streaming by then. A disposed adapter keeps
+//   run starts before it (another extension's); the marker is still answered. After the take, only
+//   a run whose `before_agent_start` prompt carries the runtime's text is the launch turn's, and its
+//   `agent_start` is reported (`started`). A run another extension starts in between is not: pi
+//   then either refuses the initial message (still streaming when it gets there) or runs it after,
+//   and no event tells which, so the runtime's bound resends the record if it never starts. Until
+//   then injections pass `deliverAs`, which pi applies only if a run is streaming by then. A
+//   disposed adapter keeps
 //   answering the marker (`handled`, or the text the runtime already gave, which stays unmarked and
 //   may come again), unless it yields to another live copy (`dispose({ yieldLaunch: true })`).
 //   TODO(#367): remove once pi subscribes to the agent before binding extensions at startup.
@@ -45,6 +49,7 @@
 
 import {
   buildSessionProjection,
+  type BeforeAgentStartEvent,
   type ContextEvent,
   type ExtensionAPI,
   type ExtensionContext,
@@ -176,8 +181,10 @@ interface LaunchState {
   /** `open` until the runtime's text was taken or the turn declined. */
   turn: "open" | "taken" | "declined";
   listener?: LaunchTurn;
-  /** The launch turn's text was handed to pi and its run has not started yet. */
-  pending: boolean;
+  /** The runtime's text, handed to pi; cleared once its run started or the turn was declined. */
+  pending?: string;
+  /** The next run's `before_agent_start` carried `pending`: its `agent_start` is the launch turn's. */
+  ours: boolean;
 }
 
 export class PiChildSession implements ChildSession {
@@ -202,7 +209,7 @@ export class PiChildSession implements ChildSession {
     this.#launch =
       options.launchMarker === undefined || options.launchMarker === ""
         ? undefined
-        : { marker: options.launchMarker, expected: false, turn: "open", pending: false };
+        : { marker: options.launchMarker, expected: false, turn: "open", ours: false };
     const capture =
       <E, R = void>(handler?: (event: E, ctx: ExtensionContext) => R) =>
       (event: E, ctx: ExtensionContext): R | undefined => {
@@ -230,6 +237,13 @@ export class PiChildSession implements ChildSession {
       "thinking_level_select",
     ] as const)
       this.#off.push((pi.on as (n: string, h: unknown) => Unsubscribe)(name, capture()));
+    if (this.#launch)
+      this.#off.push(
+        pi.on(
+          "before_agent_start",
+          capture((event: BeforeAgentStartEvent) => this.#onBeforeAgentStart(event)),
+        ),
+      );
     this.#off.push(
       pi.on(
         "agent_start",
@@ -393,20 +407,32 @@ export class PiChildSession implements ChildSession {
     // Text the runtime gave is in the session from here on, whatever happened meanwhile.
     const combined = before + (text ?? "");
     if (combined === "") return { action: "handled" };
-    if (text !== undefined) launch.pending = true;
+    if (text !== undefined) launch.pending = text;
     return { action: "transform", text: combined };
+  }
+
+  /**
+   * A run is starting after the take: the launch turn's own when its prompt carries the runtime's
+   * text (other input handlers may extend it, never drop it). Another run is not the launch turn's,
+   * and does not decline it: pi may still run the initial message after it.
+   */
+  #onBeforeAgentStart(event: BeforeAgentStartEvent): void {
+    const launch = this.#launch;
+    if (launch?.pending === undefined || launch.ours) return;
+    if (event.messageType === "user" && event.prompt.includes(launch.pending)) launch.ours = true;
   }
 
   /** A run started: the launch turn's own, or one that came first and so declines it. */
   #onAgentStart(): void {
     const launch = this.#launch;
     if (!launch) return;
-    if (launch.pending) {
-      launch.pending = false;
+    if (launch.ours) {
+      launch.ours = false;
+      launch.pending = undefined;
       try {
         launch.listener?.started();
       } catch {
-        // The runtime's own bound releases later records.
+        // The runtime's own bound sends the record again.
       }
     } else if (launch.expected && launch.turn === "open") this.#declineLaunch(launch);
   }
@@ -519,7 +545,8 @@ export class PiChildSession implements ChildSession {
   }
 
   sendUserMessage(text: string, mode: InjectMode): void {
-    const streaming = !this.#require("inject a message").isIdle() || this.#launch?.pending === true;
+    const streaming =
+      !this.#require("inject a message").isIdle() || this.#launch?.pending !== undefined;
     this.#pi.sendUserMessage(
       text,
       streaming ? { deliverAs: mode === "steer" ? "steer" : "followUp" } : undefined,
