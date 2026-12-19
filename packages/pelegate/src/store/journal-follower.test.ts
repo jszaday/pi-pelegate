@@ -266,7 +266,7 @@ test("a live writer whose registry reports new drops is a reason to reconcile, o
 
 // A writer that newly reports `failing` is a reason even when its drop count did not rise: a record
 // may turn failing before it counts the notice it lost (this build counts it first, so only this
-// crafted record shows it; the end-to-end failing child in test/journal-owner-side.test.ts cannot).
+// crafted record shows it; the end-to-end failing child in test/journal-owner-processes.test.ts cannot).
 // Mutation tried: the `failing && !before.failing` term removed. Fails: no reason at the second read.
 test("a live writer that newly reports failing is a reason to reconcile, once per episode", (t) => {
   const dir = journalDir(t);

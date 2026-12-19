@@ -1,4 +1,4 @@
-// A writer process of this branch for journal-owner-side.test.ts (#271, #320): its store announces
+// A writer process of this branch for journal-owner-processes.test.ts (#271, #320): its store announces
 // into the journal on the real clock and the default drain scheduler, writes the state of new
 // mailboxes in the owner's scope, drops notices one of three ways and ends. Usage:
 // node journal-drop-child.fixture.ts <dataRoot> <scopeId> <ownerSessionId> <hostId> <mode>, where mode is

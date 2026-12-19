@@ -1,4 +1,4 @@
-// A writer process for the agreement tests in journal-owner-side.test.ts (#274, ported by #320):
+// A writer process for the agreement tests in journal-owner-processes.test.ts (#274, ported by #320):
 // this branch's store with the real journal notifier, on the real file system.
 // argv[2] is a JSON job:
 //   { dataRoot, scopeId, ownerSessionId, segmentMaxBytes?, frameMaxBytes? }
