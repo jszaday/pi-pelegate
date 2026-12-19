@@ -32,6 +32,7 @@ import { createNodeClock } from "../adapters/node-clock.ts";
 import {
   agentState,
   bootstrap,
+  failReads,
   request,
   result,
   settingsWith,
@@ -1470,7 +1471,7 @@ test("a store's scans find its mailboxes again once a swapped root is restored (
   }
 });
 
-test("a state that failed to read before a root outage is still reported unread after it (#356)", (t) => {
+test("an invalid state found before a root outage is still reported unread after it (#356)", (t) => {
   threeMailboxes();
   const store = storeOnWorkspace();
   const broken = ws.store.locate("scope-session", "broken");
@@ -1804,7 +1805,7 @@ test("a scoped scan learns an unseen mailbox's scope by reading it once", (t) =>
   assert.equal(read.length, 4, "a removed directory is forgotten, not an error");
 });
 
-test("a mailbox whose state cannot be read is not read again until its file changes", (t) => {
+test("a mailbox whose state is invalid is not read again until its file changes", (t) => {
   const broken = ws.store.locate("scope-a", "broken");
   mkdirSync(broken, { recursive: true });
   writeFileSync(join(broken, "state.json"), "{not json");
@@ -1820,6 +1821,64 @@ test("a mailbox whose state cannot be read is not read again until its file chan
   const fixed = ws.store.scan("scope-a");
   assert.deepEqual(fixed.issues, []);
   assert.equal(fixed.entries.length, 1);
+});
+
+// Mutation tried: remembering every read error in `#broken` again. Fails: the second scan of each
+// store replays the EIO, since the state file's signature did not change.
+for (const cached of [false, true]) {
+  test(`a transient read error of a state is retried by the next ${cached ? "cached" : "fresh"} scan (#358)`, (t) => {
+    const settled = scopedBox("scope-a", "settled", { lifecycle: "settled" });
+    const file = join(settled, "state.json");
+    // A store that has not read the file, so a cached scan also opens it.
+    const store = storeOnWorkspace();
+    let failing = true;
+    const { thrown } = failReads(t, file, () => failing);
+    const failed = store.scan("scope-a", { cached });
+    assert.equal(thrown(), 1, "the failing read was attempted");
+    assert.equal(failed.entries.length, 0);
+    assert.equal(failed.issues.length, 1);
+    assert.equal(failed.issues[0]!.mailbox, settled);
+    assert.match(failed.issues[0]!.message, /EIO/);
+    failing = false;
+    const retried = store.scan("scope-a", { cached });
+    assert.deepEqual(retried.issues, []);
+    assert.deepEqual(
+      retried.entries.map((e) => e.mailbox),
+      [settled],
+      "the same store finds it",
+    );
+  });
+}
+
+// Mutation tried: remembering RECORD_TOO_LARGE in `#broken` with FILE_CORRUPT. Fails: raising the
+// limit does not change the file's signature, so the next scan replays the refusal.
+test("a state refused for its size is read again once mailbox.stateLimitBytes is raised (#358)", () => {
+  let settings = settingsWith({ mailbox: { stateLimitBytes: 4096 } });
+  const store = new FileMailboxStore({
+    mailboxRoot: ws.mailboxRoot,
+    peersRoot: ws.peersRoot,
+    locksDir: ws.locksDir,
+    kinds: KINDS,
+    settings: () => settings,
+    clock: ws.clock,
+  });
+  const big = ws.store.locate("scope-a", "big");
+  mkdirSync(big, { recursive: true });
+  // writeState refuses it, so the oversized state is written raw.
+  writeFileSync(
+    join(big, "state.json"),
+    JSON.stringify(agentState({ scopeId: "scope-a", label: "big", cwd: "x".repeat(5000) })),
+  );
+  const refused = store.scan("scope-a");
+  assert.equal(refused.issues.length, 1);
+  assert.match(refused.issues[0]!.message, /over its limit/);
+  settings = settingsWith({ mailbox: { stateLimitBytes: 65536 } });
+  const raised = store.scan("scope-a");
+  assert.deepEqual(raised.issues, []);
+  assert.deepEqual(
+    raised.entries.map((e) => e.mailbox),
+    [big],
+  );
 });
 
 test("the poll backs off while nothing changes and returns to its base on a change", async () => {

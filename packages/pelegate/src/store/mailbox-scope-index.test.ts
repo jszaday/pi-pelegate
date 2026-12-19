@@ -20,7 +20,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, type TestContext, test } from "node:test";
 import { KINDS } from "../kinds/registry.ts";
 import type { Logger } from "../ports/runtime.ts";
-import { agentState, settingsWith } from "../../test/support/store-fixtures.ts";
+import { agentState, failReads, settingsWith } from "../../test/support/store-fixtures.ts";
 import { FakeClock } from "../../test/support/fake-clock.ts";
 import type { Settings } from "../settings/schema.ts";
 import { FileMailboxStore } from "./mailbox.ts";
@@ -199,6 +199,34 @@ test("a directory made by a build without the index is read once, then indexed",
   const s3 = spy(t);
   third.scan(OWN);
   assert.equal(s3.stateReads().filter((p) => p.startsWith(late)).length, 0, "then persisted");
+});
+
+// Mutation tried: keeping a mailbox's `#broken` entry when its read fails with an error that is not
+// remembered (#358). Fails: the stale entry keeps the name from learning its scope from the index,
+// so a scan of another scope opens its state.json.
+test("a read error after a corrupt state was rewritten drops the stale entry, so the index supplies the scope", (t) => {
+  const store = makeStore();
+  const box = store.locate("scope-a", "x");
+  const file = join(box, "state.json");
+  mkdirSync(box, { recursive: true });
+  writeFileSync(file, "{not json");
+  assert.equal(store.scan().issues.length, 1, "remembered as corrupt");
+  // Another session rewrites it validly, and indexes it.
+  const other = makeStore();
+  other.writeState(box, agentState({ scopeId: "scope-a", label: "x" }));
+  other.scan();
+  const name = mailboxDirName("scope-a", "x");
+  assert.equal(readScopeIndex(indexPath(), 1 << 20).entries.get(name)?.scopeId, "scope-a");
+  // This store's read of the rewritten file fails with a transient error.
+  const reads = failReads(t, file);
+  const failed = store.scan();
+  assert.equal(reads.thrown(), 1, "the rewritten file was read");
+  assert.match(failed.issues[0]!.message, /EIO/);
+  reads.stop();
+  const s = spy(t);
+  const result = store.scan("scope-b");
+  assert.deepEqual(result.issues, []);
+  assert.deepEqual(s.stateReads(), [], "its scope came from the index, so it is not opened");
 });
 
 for (const [name, content] of [
