@@ -24,42 +24,46 @@
 //   shown ancestor, or become top-level rows.
 // - Freshness: hc events apply at once; a mailbox change re-reads the mailboxes after
 //   `ui.statusReloadCoalesceMs`, so a burst of writes costs one read. A change that names its
-//   mailbox re-reads only that agent (#211, see `#load`); an anonymous change and the periodic scan
+//   mailbox re-reads only that agent (#211, see `#load`); an anonymous change and a reconcile scan
 //   read them all. A reload that finds nothing changed redraws nothing. An hc terminal of a run
 //   with no row yet also triggers a read, for a first launch whose state no notice has named yet. A
-//   finished row that lingers is hidden by a timer at its linger end. The periodic scan stays as
-//   the last fallback. With no agent shown, neither timer exists. The owner watcher's processed
+//   finished row that lingers is hidden by a timer at its linger end. The periodic scan
+//   (`health.staleScanMs`) runs the health checks over the current views and lists nothing, unless
+//   the last listing failed or none came for `journal.reconcileMs` plus `health.staleScanMs` (#365,
+//   see `#scan`). With no agent shown, neither timer exists. The owner watcher's processed
 //   marks do not wait for any of these: it calls `noteMailboxChange` after saving one (#141),
 //   through the same coalesced read, so a row settling on that mark is not left to its notice.
 // - The scope index (#211): the tracker keeps every mailbox of the scope (any owner) with the state
-//   its last read found (`#index`). Only a full read lists the scope (`store.scan`) and replaces
-//   the index: start, an anonymous change (a reconcile scan or reason, a terminal that may be a new
-//   launch), the periodic scan, an hc snapshot or relist, and a reconcile pass that settled a dead
-//   agent (once at its end, and only when a settlement may have changed a mailbox, #364; see
-//   `#reconcile`). A targeted reload lists nothing: it reads the state of each named mailbox from
-//   the state cache, and adds, updates or drops that entry (dropped only when the state is gone or
-//   of another scope), plus the state of each agent whose view waits on a write that leaves its
-//   state alone (the rule of `#load`).
+//   its last read found (`#index`). Only a full read replaces the index from a listing of the
+//   scope: start, a reconcile scan (whose fresh listing is taken as the full read, #365, see
+//   `#onReconcile`), an anonymous change (a terminal that may be a new launch), an hc snapshot or
+//   relist, a reconcile pass that settled a dead agent (once at its end, and only when a settlement
+//   may have changed a mailbox, #364; see `#reconcile`), and the periodic scan's backstop. All but
+//   the reconcile scan list the scope themselves (`store.scan`, cached). A targeted reload lists
+//   nothing: it reads the state of each named mailbox from the state cache, and adds, updates or
+//   drops that entry (dropped only when the state is gone or of another scope), plus the state of
+//   each agent whose view waits on a write that leaves its state alone (the rule of `#load`).
 //   Descendants, the `waiting` set and the usage index are rebuilt from the index on every read,
 //   targeted or full. So a state write is seen at once when its mailbox is named, and otherwise at
-//   the next full read: a write whose notice was lost waits for the reconcile scan or the periodic
-//   scan, which are the backstops either way. A state read that throws makes that reload a full
-//   read, so a failure is never taken for a removal and the scan's failure handling applies. While
-//   the last scan failed, every reload is a full read, so the scan is retried on the next change.
-//   A cached state a named reload read is not looked at again until it is named again or the next
-//   full read, so on NFS it can be up to about `mailbox.stateCacheMaxMs` plus `health.staleScanMs`
-//   behind another host's write.
+//   the next full read: a write whose notice was lost waits for the reconcile scan, the backstop,
+//   within `journal.reconcileMs`. A state read that throws makes that reload a full read, so a
+//   failure is never taken for a removal and the scan's failure handling applies. While the last
+//   scan failed, every reload is a full read, so the scan is retried on the next change. On NFS a
+//   cached state a named reload read can be up to `mailbox.stateCacheMaxMs` behind another host's
+//   write; the next reconcile scan reads it fresh, and a later cached read of the same run that is
+//   older than what the index holds does not replace it (see `#readNamed`).
 // - Mailbox changes come from the change journal (#280, docs/design-mailbox-journal.md section
 //   13, slice 7): the tracker hears the process's journal follower. Each mailbox a batch names goes
 //   to `noteMailboxChange` (through `MailboxStore.mailboxNamed`), unless its notices all carry
 //   another scope's digest (#343, `shared/journal-scope.ts`), so a reload reads only the states the
 //   batch named and the records of the own children among them (plus those #211's rule re-reads);
 //   descendants below them keep their own rule in `#loadDescendants`, which ignores names but sees
-//   a named descendant's new state through the index. A batch with reconcile reasons, and every
-//   reconcile scan (journal-reconcile.ts), read every mailbox: they mean the journal may have
-//   missed a change, and a missed record with no state write is found only by a full read. A batch
-//   of a journal not followed (`active` false) names nothing, so it reads nothing; the reconcile
-//   scheduler's recovery scan covers the return, and the periodic scan stays the last fallback.
+//   a named descendant's new state through the index. Reconcile reasons and lost notices are left
+//   to the reconcile scan (journal-reconcile.ts): the scheduler hears the same batches, scans after
+//   every batch with reasons, and hands the scan to this tracker as its full read, since a missed
+//   record with no state write is found only by a full read. A batch of a journal not followed
+//   (`active` false) names nothing, so it reads nothing; the scheduler's interval and recovery
+//   scans cover that time, as they bound the owner watcher's delivery.
 // - hc events carry a sequence number. An event at or below the last snapshot's, or at or below
 //   the last event applied for its terminal, is already reflected and is dropped: replayed after a
 //   reconnect, a stale `finished` would otherwise settle a live agent.
@@ -77,7 +81,7 @@ import {
 } from "../core/health.ts";
 import type { HcBackend, HcEvent, HcStreamItem, HcTerminal, TerminalId } from "../ports/hc.ts";
 import type { JournalBatch, JournalFollower } from "../ports/journal-follower.ts";
-import type { ReconcileScheduler } from "../ports/journal-reconcile.ts";
+import type { ReconcileScan, ReconcileScheduler } from "../ports/journal-reconcile.ts";
 import type { AgentLifecycle, AgentState, UsageTotals } from "../ports/records.ts";
 import type { Notifier, TimerHandle } from "../ports/runtime.ts";
 import type { MailboxEntry, MailboxId, MailboxStore, SessionReader } from "../ports/store.ts";
@@ -153,10 +157,12 @@ export interface StatusTrackerDeps extends CommonDeps {
   localIdle?: () => boolean | undefined;
   /**
    * The change journal as the source of mailbox changes (#280): the process's follower names
-   * changed mailboxes, and the session's reconcile scheduler (#278) says when the journal may have
-   * missed one. `start` subscribes to both, so the root starts the scheduler after it (a scheduler
-   * with no subscriber skips its scans). The tracker never polls the follower; the owner watcher
-   * does, so pass the same `journal` to both.
+   * changed mailboxes, and the session's reconcile scheduler (#278) scans when the journal may have
+   * missed one. Each scan is the tracker's full read (#365), and the tracker leaves reconcile
+   * reasons to it, so the scheduler must hear the same follower, and the root must start it, after
+   * the tracker (a scheduler with no subscriber skips its scans). Without its scans, a change no
+   * notice names waits for the periodic scan's backstop (see `#scan`). The tracker never polls the
+   * follower; the owner watcher does, so pass the same `journal` to both.
    */
   journal: { follower: JournalFollower; reconcile: ReconcileScheduler };
 }
@@ -202,6 +208,11 @@ export class StatusTrackerService implements StatusTracker {
   #unreadable = new Map<string, string>();
   /** The cause of the mailbox scan failure being logged, so a failure that persists logs once. */
   #scanFailure: string | undefined;
+  /**
+   * When the scope was last listed successfully, by this tracker or by a reconcile scan it adopted
+   * (#365): the periodic scan lists the scope itself only once this is overdue (see `#scan`).
+   */
+  #fullReadAt: number | undefined;
   /** The cause of the notifier rejection being logged, likewise. */
   #rejection: string | undefined;
   #unavailable = false;
@@ -266,6 +277,7 @@ export class StatusTrackerService implements StatusTracker {
     this.#goneRuns.clear();
     this.#unreadable.clear();
     this.#scanFailure = undefined;
+    this.#fullReadAt = undefined;
     this.#rejection = undefined;
     this.#listed = false;
     this.#partial = false;
@@ -295,7 +307,9 @@ export class StatusTrackerService implements StatusTracker {
     guard.own(
       journal.follower.subscribe(guard.callback((batch: JournalBatch) => this.#onBatch(batch))),
     );
-    guard.own(journal.reconcile.subscribe(guard.callback(() => this.noteMailboxChange())));
+    guard.own(
+      journal.reconcile.subscribe(guard.callback((scan: ReconcileScan) => this.#onReconcile(scan))),
+    );
     const subscription = hc.subscribe(
       { labels: { [LABEL_SCOPE]: identity.scopeId } },
       guard.callback((item: HcStreamItem) => this.#onItem(item)),
@@ -647,8 +661,9 @@ export class StatusTrackerService implements StatusTracker {
   // -- mailbox input --------------------------------------------------------------------------
 
   /**
-   * A mailbox changed: a journal batch named it, a reconcile scan ran (no mailbox), or the owner
-   * wrote a change this tracker shows (a processed mark), which is then not left to its notice.
+   * A mailbox changed: a journal batch named it, or the owner wrote a change this tracker shows (a
+   * processed mark), which is then not left to its notice. With no mailbox, the next reload reads
+   * every mailbox.
    */
   noteMailboxChange(mailbox?: MailboxId): void {
     if (mailbox !== undefined) this.#changed.add(mailbox);
@@ -656,14 +671,25 @@ export class StatusTrackerService implements StatusTracker {
   }
 
   /**
-   * One journal follower batch (see the header): its reconcile reasons ask for a
-   * full read, and each mailbox it names for a read of that agent. A notice names a mailbox by its
-   * directory name, which `MailboxStore.mailboxNamed` maps to the store's id, and names one of any
-   * scope. A mailbox whose notices all carry another scope's digest is skipped, since a reload
-   * would find nothing of it to read (#343); one a notice named without a digest is read.
+   * A reconcile scan ran (#365): its entries are a fresh listing of the scope, so they are this
+   * tracker's full read, taken at once and with no listing of its own. Synchronous, inside the
+   * scheduler's dispatch: a deferred adoption could replace the index after a newer named read.
+   * Names pending when it runs keep their own read (see `#load`).
+   */
+  #onReconcile(scan: ReconcileScan): void {
+    if (this.#load(false, scan.entries)) this.#project();
+  }
+
+  /**
+   * One journal follower batch (see the header): each mailbox it names asks for a read of that
+   * agent. Its reconcile reasons ask for nothing here: the reconcile scheduler hears the same batch
+   * and always scans after it (on a zero-delay timer, so after every subscriber of the batch), and
+   * that scan is the full read (`#onReconcile`, #365). A notice names a mailbox by its directory
+   * name, which `MailboxStore.mailboxNamed` maps to the store's id, and names one of any scope. A
+   * mailbox whose notices all carry another scope's digest is skipped, since a reload would find
+   * nothing of it to read (#343); one a notice named without a digest is read.
    */
   #onBatch(batch: JournalBatch): void {
-    if (batch.reconcile.length > 0) this.noteMailboxChange();
     for (const changed of batch.changed) {
       if (!mayConcernScope(changed, this.#scopeDigest)) continue;
       const mailbox = this.#d.store.mailboxNamed(changed.mailbox);
@@ -673,8 +699,9 @@ export class StatusTrackerService implements StatusTracker {
 
   /**
    * A mailbox changed: re-read once the burst is over (`ui.statusReloadCoalesceMs`). A change that
-   * names its mailbox (`named`) reads only that one (#211, see `#load`); an anonymous one (a
-   * reconcile reason or scan) reads every mailbox, and so does a burst that holds any anonymous one.
+   * names its mailbox (`named`) reads only that one (#211, see `#load`); an anonymous one (an hc
+   * terminal that may be a new launch or descendant) reads every mailbox, and so does a burst that
+   * holds any anonymous one.
    */
   #onStoreChange(named = false): void {
     const guard = this.#guard;
@@ -715,7 +742,9 @@ export class StatusTrackerService implements StatusTracker {
    * Re-reads the scope's mailboxes; false when what was read is exactly what the last read found.
    *
    * A full read lists the scope's state files (`store.scan`, served from the store's stat-validated
-   * cache) and replaces the index. `targeted` (every change in the burst named its mailbox, #211)
+   * cache) and replaces the index; `listed` is a listing already made (a reconcile scan's entries,
+   * #365), taken as the full read in its place. `targeted` (every change in the burst named its
+   * mailbox, #211)
    * lists nothing: it reads only the named mailboxes' states into the index (`#readNamed`), unless
    * the last scan failed or a state read throws, either of which makes it a full read. A targeted reload re-reads the records of an
    * agent only when something shows it changed: its state differs from the one its view was built
@@ -723,16 +752,23 @@ export class StatusTrackerService implements StatusTracker {
    * result the owner has not marked processed, a record the child has not acknowledged). The
    * journal names those writes too; the rule keeps them from waiting on a lost notice, and its
    * agents are few and short-lived. A write with no name (a lost notice) is found by the next full
-   * read. Every other caller (an anonymous change, the periodic scan, an hc snapshot, the end of a
-   * reconcile pass that settled an agent) reads everything.
+   * read. Every other caller (start, a reconcile scan, an anonymous change, an hc snapshot, the end
+   * of a reconcile pass that settled an agent, the periodic scan when no listing is recent) reads
+   * everything.
+   *
+   * A listing handed in leaves the names that arrived since the last read pending (`#changed`, and
+   * the reload timer that is then armed): a name can be newer than the listing (one heard while
+   * the scan's subscribers run), so it keeps its own targeted read.
    */
-  #load(targeted = false): boolean {
+  #load(targeted = false, listed?: readonly MailboxEntry[]): boolean {
     const { identity } = this.#d;
     // A named read that cannot read a state falls back to the full read, whose failure handling
     // (warning, `#stale`, the retry) then applies.
     const scope =
-      (targeted && this.#scanFailure === undefined ? this.#readNamed() : undefined) ??
-      this.#readScope();
+      listed !== undefined
+        ? this.#adoptScope(listed)
+        : ((targeted && this.#scanFailure === undefined ? this.#readNamed() : undefined) ??
+          this.#readScope());
     if (scope === undefined) return true;
     const entries = scope.filter((e) => e.state.ownerSessionId === identity.sessionId);
     this.#usage = indexUsage(
@@ -743,7 +779,7 @@ export class StatusTrackerService implements StatusTracker {
       })),
     );
     const named = new Set(this.#changed);
-    this.#changed.clear();
+    if (listed === undefined) this.#changed.clear();
     const next = new Map<string, MailboxView>();
     // A child of ours with an assignment of its own in progress is waiting on its children.
     const waiting = new Set(
@@ -797,8 +833,9 @@ export class StatusTrackerService implements StatusTracker {
   }
 
   /**
-   * The full read: lists the scope and replaces the index. Undefined when the scan failed; the index
-   * and the view keep their last state, and the names wait for the next read.
+   * The tracker's own full read: lists the scope and replaces the index (`#adoptScope`). Undefined
+   * when the scan failed; the index and the view keep their last state, and the names wait for the
+   * next read.
    */
   #readScope(): MailboxEntry[] | undefined {
     const { store, identity, logger } = this.#d;
@@ -808,10 +845,10 @@ export class StatusTrackerService implements StatusTracker {
       // #reconcile (`finishedForGood`; settleDeadAgent re-reads fresh and checks run, core and
       // lifecycle), and the health and blocked notices (a stale view can only delay or add a
       // notice). The spend ceiling in #attendSpend re-reads the file before it interrupts. On NFS a
-      // state another host wrote can be up to mailbox.stateCacheMaxMs late when it is read; one a
-      // named reload read (`#readNamed`) is not looked at again until it is named again or the
-      // next full read, so there it can be up to about mailbox.stateCacheMaxMs plus
-      // health.staleScanMs late.
+      // state another host wrote can be up to mailbox.stateCacheMaxMs late when it is read. The
+      // reconcile scan reads every state fresh (#365, `#onReconcile`), so a cached state is looked
+      // at afresh within journal.reconcileMs, and a named read does not step back from it (see
+      // `#readNamed`).
       scope = store.scan(identity.scopeId, { cached: true }).entries;
     } catch (error) {
       this.#stale = true;
@@ -826,12 +863,23 @@ export class StatusTrackerService implements StatusTracker {
       }
       return undefined;
     }
+    return this.#adoptScope(scope);
+  }
+
+  /**
+   * A successful listing of the scope, the tracker's own or a reconcile scan's: ends a scan
+   * failure, replaces the index and records the time (`#fullReadAt`). Returns a copy, since a
+   * reconcile scan's array is frozen and shared with its other subscribers; neither it nor its
+   * states are ever modified here.
+   */
+  #adoptScope(listed: readonly MailboxEntry[]): MailboxEntry[] {
     if (this.#scanFailure !== undefined) {
       this.#scanFailure = undefined;
-      logger.info("mailbox scan works again");
+      this.#d.logger.info("mailbox scan works again");
     }
-    this.#index = new Map(scope.map((e) => [e.mailbox, e.state]));
-    return scope;
+    this.#index = new Map(listed.map((e) => [e.mailbox, e.state]));
+    this.#fullReadAt = this.#d.clock.now();
+    return [...listed];
   }
 
   /**
@@ -841,7 +889,10 @@ export class StatusTrackerService implements StatusTracker {
    * or of another scope leaves the index. Undefined when a state read throws (EACCES, EIO, ESTALE,
    * an invalid file): the caller then makes this reload a full read, which keeps the last view and
    * flags it stale when the scan fails too, and otherwise leaves out what it cannot read, as it
-   * always has. A failed read is never taken for a gone mailbox.
+   * always has. A failed read is never taken for a gone mailbox. A cached state of the same run that
+   * is older (`updatedAt`) than the one the index holds does not replace it: on NFS the state cache
+   * can serve a file older than the one a reconcile scan read fresh, and the view must not step
+   * back to it.
    */
   #readNamed(): MailboxEntry[] | undefined {
     const { store, identity } = this.#d;
@@ -855,8 +906,14 @@ export class StatusTrackerService implements StatusTracker {
       } catch {
         return undefined;
       }
+      const known = this.#index.get(mailbox);
       if (state === undefined || state.scopeId !== identity.scopeId) this.#index.delete(mailbox);
-      else this.#index.set(mailbox, state);
+      else if (
+        known === undefined ||
+        known.runId !== state.runId ||
+        known.updatedAt <= state.updatedAt
+      )
+        this.#index.set(mailbox, state);
     }
     return [...this.#index].map(([mailbox, state]) => ({ mailbox, state }));
   }
@@ -1480,7 +1537,18 @@ export class StatusTrackerService implements StatusTracker {
     this.#scanning = true;
     try {
       await traced(this.#d, "status", "scan", async () => {
-        this.#load();
+        // The health checks work on the current views. The scope is listed here only as a backstop
+        // (#365): while the last listing failed (each tick retries it), or once no listing has
+        // come for one reconcile interval plus one tick, which is when the reconcile scan stopped
+        // reaching this tracker (its scan throws, or no scheduler runs).
+        const { settings, clock } = this.#d;
+        if (
+          this.#scanFailure !== undefined ||
+          this.#fullReadAt === undefined ||
+          clock.now() - this.#fullReadAt >=
+            settings.journal.reconcileMs + settings.health.staleScanMs
+        )
+          this.#load();
         this.#project();
         await this.#reconcile();
         const active = new Set<string>();

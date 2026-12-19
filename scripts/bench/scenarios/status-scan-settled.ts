@@ -1,10 +1,13 @@
-// The owner's periodic status scan over children that finished for good. Unit of work: one scan (the
-// clock moves by `health.staleScanMs`, which fires the tracker's interval; nothing in the store
-// changes). Each child is settled with no active request and its terminal finished, as a child whose
-// terminal closed on its result is until retention removes it. It shows what a long-lived owner's
-// history costs per scan: before #364 every such child went through settlement on every scan (a fresh
-// state read, then a full read of the scope), so the scan's work grew with children × mailboxes.
-// `status-scan-idle` is the same fleet with live terminals, which no scan ever settles.
+// The owner's periodic status work over children that finished for good. Unit of work: one health
+// interval (the clock moves by `health.staleScanMs`, which fires the tracker's periodic scan;
+// nothing in the store changes), the reconcile scans that fall within it included, as in
+// `status-scan-idle`. Each child is settled with no active request and its terminal finished, as
+// a child whose terminal closed on its result is until retention removes it. It shows what a
+// long-lived owner's history costs per interval: before #364 every such child went through
+// settlement on every scan (a fresh state read, then a full read of the scope), so the scan's work
+// grew with children × mailboxes; before #365 the tracker also listed the scope at every periodic
+// scan and again after each reconcile scan. `status-scan-idle` is the same fleet with live
+// terminals, which no scan ever settles.
 import type { Counters } from "../counters.ts";
 import { countReadKinds } from "../read-kinds.ts";
 import { ageStates, loadStatusWorld, Meter } from "../status-world.ts";
@@ -14,16 +17,18 @@ const SCANS = 20;
 
 export default {
   name: "status-scan-settled",
-  unit: "periodic scan",
+  unit: "health interval",
   async run(ctx: { tree: string; counters: Counters; tmpDir: string; smoke?: boolean }) {
     let world: Awaited<ReturnType<typeof loadStatusWorld>>;
     try {
-      world = await loadStatusWorld(ctx.tree, { watch: false });
+      world = await loadStatusWorld(ctx.tree, { watch: false, reconcile: true });
     } catch (error) {
       return { skipped: `modules not loadable from this tree: ${String(error).split("\n")[0]}` };
     }
     const children = ctx.smoke ? 3 : CHILDREN;
-    const scans = ctx.smoke ? 2 : SCANS;
+    // Smoke: three intervals, so the reconcile scan due after two (journal.reconcileMs is two
+    // health.staleScanMs at the shipped settings) falls inside the run, not on its last instant.
+    const scans = ctx.smoke ? 3 : SCANS;
     const { w, tracker } = world;
     const hc = (w as unknown as { hc: { exit(id: string): void } }).hc;
     try {
@@ -43,6 +48,7 @@ export default {
       countReadKinds(ctx.counters);
       await tracker.start();
       await world.settle();
+      await world.startReconcile();
       const shown = tracker.all() as { lifecycle?: string; liveness?: string }[];
       if (
         shown.length !== children ||
@@ -64,6 +70,7 @@ export default {
       }
       return { units: scans, counters: meter.counters, wallMs: meter.wallMs };
     } finally {
+      await world.stopReconcile();
       await tracker.stop();
       w.cleanup();
     }

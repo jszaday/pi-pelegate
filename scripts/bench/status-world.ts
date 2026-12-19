@@ -1,6 +1,7 @@
 // A real StatusTrackerService over the real mailbox store on a temporary directory, a fake hc and a fake
 // clock, built through the tree's own test support, for the status-cost scenarios. Not a scenario itself.
-// Only public entry points of the tracker are used (start, noteMailboxChange, the clock-driven scan),
+// Only public entry points of the tracker are used (start, noteMailboxChange, the clock-driven scan,
+// and the world's reconcile scheduler where a scenario runs it),
 // so the same scenario runs on a tree before and after a change to how the tracker reads.
 import { utimesSync } from "node:fs";
 import { join } from "node:path";
@@ -14,10 +15,16 @@ const SUPPORT = "packages/pelegate/test/support";
  * run: only the tracker's own periodic scan does. Trees since #340 have no `watchAll`, so the
  * option changes nothing there; it stays so a comparison against an older tree stays fair.
  * A tree whose tracker discovers by the change journal alone (#320) is given the world's journal,
- * whose follower nothing polls and whose reconcile scheduler is not started, so it reports nothing
- * with or without `watch`: the reloads are the ones the scenario asks for.
+ * whose follower nothing polls, so it names nothing with or without `watch`: the reloads are the
+ * ones the scenario asks for. Its reconcile scheduler runs only with `reconcile: true`, once the
+ * scenario calls `startReconcile` after `tracker.start()`, as an owner root starts it after the
+ * tracker (#365: its scans are the tracker's full reads, so a scenario of the tracker's periodic
+ * work runs it as an owner does).
  */
-export async function loadStatusWorld(tree: string, options: { watch?: boolean } = {}) {
+export async function loadStatusWorld(
+  tree: string,
+  options: { watch?: boolean; reconcile?: boolean } = {},
+) {
   const [harness, world, fixtures, tracker, schema] = await Promise.all([
     importFrom(tree, `${SUPPORT}/service-harness.ts`),
     importFrom(tree, `${SUPPORT}/status-world.ts`),
@@ -67,6 +74,27 @@ export async function loadStatusWorld(tree: string, options: { watch?: boolean }
       all(): unknown[];
     },
     settle: world.settle as () => Promise<void>,
+    /**
+     * Starts the world's reconcile scheduler (with `reconcile: true`) and runs its start scan;
+     * resolves once its subscribers have taken it. Call after `tracker.start()`.
+     */
+    startReconcile: async (): Promise<void> => {
+      if (!options.reconcile) return;
+      const reconcile = (
+        w as { journal?: { reconcile?: { start(): Promise<void>; stop(): Promise<void> } } }
+      ).journal?.reconcile;
+      if (reconcile === undefined)
+        throw new Error("status world: this tree's service world has no reconcile scheduler");
+      await reconcile.start();
+      (w.clock as { advance(ms: number): void }).advance(0);
+      await world.settle();
+    },
+    stopReconcile: async (): Promise<void> => {
+      if (!options.reconcile) return;
+      await (
+        w as { journal?: { reconcile?: { stop(): Promise<void> } } }
+      ).journal?.reconcile?.stop();
+    },
     defaults: schema.DEFAULTS,
     coalesceMs: settings.ui.statusReloadCoalesceMs,
     scanMs: settings.health.staleScanMs,

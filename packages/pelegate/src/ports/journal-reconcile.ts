@@ -28,7 +28,11 @@ import type { MailboxEntry, MailboxIssue } from "./store.ts";
  */
 export type ReconcileTrigger = "start" | "baseline" | "interval" | "reason" | "recovery";
 
-/** One reconcile scan. Every subscriber receives the same object; it must not be modified. */
+/**
+ * One reconcile scan. Every subscriber receives the same object; it must not be modified, then or
+ * later: a subscriber may keep references to `entries` and their states (the status tracker takes
+ * them as its full read, #365), so neither the scheduler nor any subscriber may change them.
+ */
 export interface ReconcileScan {
   /** The scheduler's clock when the scan ran. */
   readonly at: number;

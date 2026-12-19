@@ -1,7 +1,8 @@
 // The status tracker driven by the change journal (#280): the follower's changed mailboxes name
-// what to re-read, and reconcile reasons and reconcile scans read everything. The follower and the
+// what to re-read, and each reconcile scan is the tracker's full read (#365). The follower and the
 // reconcile scheduler are stubs that serve the shapes of their ports, so these tests drive the
-// tracker's discovery directly; the real follower and scheduler have their own tests.
+// tracker's discovery directly; the real follower and scheduler have their own tests, and the
+// tests of a reason batch run the real scheduler over the stub follower.
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
@@ -15,10 +16,13 @@ import type {
   ReconcileReason,
 } from "../ports/journal-follower.ts";
 import type { ReconcileScheduler, ReconcileSubscriber } from "../ports/journal-reconcile.ts";
+import type { AgentState } from "../ports/records.ts";
+import type { MailboxEntry } from "../ports/store.ts";
 import { serviceWorld } from "../../test/support/service-harness.ts";
 import { FakeSessions, launchAgent, settle } from "../../test/support/status-world.ts";
 import { request, settingsWith } from "../../test/support/store-fixtures.ts";
 import type { UsageTotals } from "../ports/records.ts";
+import { createReconcileScheduler } from "./journal-reconcile.ts";
 import { StatusTrackerService } from "./status-tracker.ts";
 
 /** A follower that delivers what the test hands it, as the process's follower delivers a poll. */
@@ -40,8 +44,13 @@ function stubFollower() {
   return { follower, deliver, subscribers };
 }
 
-/** A scheduler whose scans the test runs. */
-function stubScheduler() {
+/**
+ * A scheduler whose scans the test runs. A scan serves what the port promises, every mailbox of the
+ * session's scope read fresh (`entries()`, through the store's own scan, which no spy set up after
+ * `setup` counts), or the entries the test hands it (taken earlier, or altered). The arrays are
+ * frozen, as the real scheduler freezes them.
+ */
+function stubScheduler(w: ReturnType<typeof serviceWorld>) {
   const subscribers = new Set<ReconcileSubscriber>();
   const reconcile: ReconcileScheduler = {
     subscribe(subscriber) {
@@ -52,11 +61,19 @@ function stubScheduler() {
     start: async () => undefined,
     stop: async () => undefined,
   };
-  const scan = (at: number) => {
-    for (const subscriber of subscribers)
-      subscriber({ at, triggers: ["interval"], reasons: [], entries: [], issues: [] });
+  const realScan = w.store.scan.bind(w.store);
+  const entries = (): readonly MailboxEntry[] => realScan(w.identity.scopeId).entries;
+  const scan = (at: number, served: readonly MailboxEntry[] = entries()) => {
+    const delivered = Object.freeze({
+      at,
+      triggers: Object.freeze(["interval" as const]),
+      reasons: Object.freeze([]),
+      entries: Object.freeze([...served]),
+      issues: Object.freeze([]),
+    });
+    for (const subscriber of subscribers) subscriber(delivered);
   };
-  return { reconcile, scan, subscribers };
+  return { reconcile, scan, entries, subscribers };
 }
 
 /** One mailbox a batch names: by path alone (one notice with no scope digest), or with digests. */
@@ -96,7 +113,7 @@ function setup(t: test.TestContext) {
   const w = serviceWorld({ settings: settingsWith() });
   t.after(w.cleanup);
   const follower = stubFollower();
-  const scheduler = stubScheduler();
+  const scheduler = stubScheduler(w);
   const watch = t.mock.method(w.store, "watch", () => () => {});
   const tracker = new StatusTrackerService({
     ...w.deps,
@@ -239,29 +256,77 @@ test("status journal (#343): our digest, no digest, or ours beside a foreign one
   }
 });
 
-test("status journal (#280): a batch with a reconcile reason reads every mailbox", async (t) => {
-  const { w, tracker, follower } = setup(t);
-  const { done, idle, busy } = await fleet(w);
+const gap: ReconcileReason = {
+  kind: "gap",
+  series: "host-a/series-1",
+  reason: "crc",
+  segment: 0,
+  offset: 0,
+};
+
+/** The tracker over the stub follower and the real reconcile scheduler, started as a root starts it. */
+async function withRealScheduler(t: test.TestContext) {
+  const w = serviceWorld({ settings: settingsWith() });
+  t.after(w.cleanup);
+  const follower = stubFollower();
+  const reconcile = createReconcileScheduler({
+    clock: w.clock,
+    logger: w.logger,
+    settings: w.settings,
+    store: w.store,
+    scopeId: w.identity.scopeId,
+    follower: follower.follower,
+  });
+  const tracker = new StatusTrackerService({
+    ...w.deps,
+    hc: w.hc,
+    store: w.store,
+    sessions: new FakeSessions(),
+    notifier: w.notifier,
+    journal: { follower: follower.follower, reconcile },
+  });
+  t.after(() => tracker.stop());
+  t.after(() => reconcile.stop());
+  const agents = await fleet(w);
   await tracker.start();
+  await reconcile.start();
+  w.clock.advance(0); // the start scan
   await settle();
   await reloaded(w);
+  return { w, tracker, follower, ...agents };
+}
+
+// Mutation tried (#365): `#onBatch` asking for a full read on reconcile reasons again
+// (`noteMailboxChange()`). Fails: two listings, the tracker's cached one beside the scan.
+test("status journal (#365): a batch with a reconcile reason costs one listing, the scheduler's scan, and reads every mailbox", async (t) => {
+  const { w, follower, done, idle, busy } = await withRealScheduler(t);
   const { listed, checked } = readSpies(t, w);
-  const gap: ReconcileReason = {
-    kind: "gap",
-    series: "host-a/series-1",
-    reason: "crc",
-    segment: 0,
-    offset: 0,
-  };
+  const scans = t.mock.method(w.store, "scan");
   follower.deliver(batch([busy.mailbox], [gap]));
   await reloaded(w);
+  assert.equal(scans.mock.callCount(), 1, "one listing");
+  assert.notEqual(scans.mock.calls[0]?.arguments[1]?.cached, true, "the scan's fresh one");
   assert.ok(listed(idle.mailbox) > 0, "an unnamed agent is read");
   assert.ok(checked(done.mailbox) > 0, "and a finished one is checked");
-  // Negative control: the same batch without the reason reads only the named mailbox.
+  // Negative control: the same batch without the reason lists nothing and reads the named one.
   const before = listed(idle.mailbox);
   follower.deliver(batch([busy.mailbox]));
   await reloaded(w);
+  assert.equal(scans.mock.callCount(), 1);
   assert.equal(listed(idle.mailbox), before);
+});
+
+test("status journal (#365): a reconcile reason alone causes no listing of the tracker's own", async (t) => {
+  const { w, tracker, follower } = setup(t);
+  const { busy } = await fleet(w);
+  await tracker.start();
+  await settle();
+  await reloaded(w);
+  const scans = t.mock.method(w.store, "scan");
+  // The stub scheduler runs no scan: what the reason asks for is the scheduler's to do.
+  follower.deliver(batch([busy.mailbox], [gap]));
+  await reloaded(w);
+  assert.equal(scans.mock.callCount(), 0);
 });
 
 test("status journal (#280): a reconcile scan finds a record whose notice was lost", async (t) => {
@@ -319,7 +384,7 @@ const rowOf = (tracker: StatusTrackerService, label: string) =>
 
 // Mutation tried: `#load` ignoring `targeted` (always the full read). Fails: the named reload scans.
 test("status index (#211): a named reload lists nothing and reads only the named states; every full read lists the scope", async (t) => {
-  const { w, tracker, follower, scheduler } = setup(t);
+  const { w, tracker, follower } = setup(t);
   const { idle, busy } = await fleet(w);
   await tracker.start();
   await settle();
@@ -332,18 +397,9 @@ test("status index (#211): a named reload lists nothing and reads only the named
   assert.equal(rowOf(tracker, "busy")?.contextPercent, 30);
   assert.equal(reads.scans(), 0, "no listing");
   assert.deepEqual(reads.stateReads(), [busy.mailbox], "the named state alone");
-  // Every full read lists the scope.
-  const gap: ReconcileReason = {
-    kind: "gap",
-    series: "host-a/series-1",
-    reason: "crc",
-    segment: 0,
-    offset: 0,
-  };
+  // Every full read of the tracker's own lists the scope. A reconcile scan's is the scan's listing,
+  // and the periodic scan lists only as a backstop (#365); their own tests below cover both.
   const full: [string, () => Promise<void>][] = [
-    ["a reconcile scan", async () => scheduler.scan(w.clock.now())],
-    ["a batch with a reconcile reason", async () => follower.deliver(batch([busy.mailbox], [gap]))],
-    ["the periodic scan", () => w.clock.advanceAsync(w.settings.health.staleScanMs)],
     ["an hc snapshot", async () => w.hc.injectMissed()],
     ["a settle", async () => w.hc.exit(idle.term!.address, { exit_code: 1 })],
   ];
@@ -608,4 +664,244 @@ test("status index (#211): while the scan fails, a named reload retries the full
   follower.deliver(batch([busy.mailbox]));
   await reloaded(w);
   assert.equal(tracker.all().length, 3, "the next one lists the whole scope");
+});
+
+// -- the reconcile scan is the full read (#365) --------------------------------------------------
+
+const scope = (w: ReturnType<typeof setup>["w"]) => ({
+  /** Calls of the tracker's own listing (cached), after the spy was set. */
+  listings: (scans: { mock: { calls: { arguments: unknown[] }[] } }) =>
+    scans.mock.calls.filter((c) => (c.arguments[1] as { cached?: boolean } | undefined)?.cached)
+      .length,
+  reconcileMs: w.settings.journal.reconcileMs,
+  tickMs: w.settings.health.staleScanMs,
+});
+
+// Mutations tried: (a) the old subscriber, `noteMailboxChange()`. Fails: the tracker lists the scope
+// again and nothing shows at once. (b) `#onReconcile` calling `#load()` without the entries.
+// Fails: one listing. (c) `#adoptScope` not replacing the index. Fails: the removed mailbox comes
+// back at the next named read. (d) adopting with `#load(true, ...)`. Fails: the unnamed agent's
+// records are not read, so its waiting steer does not show.
+test("status journal (#365): a reconcile scan is the tracker's full read, with no listing or state read of its own", async (t) => {
+  const { w, tracker, follower, scheduler } = setup(t);
+  const { done, idle, busy } = await fleet(w);
+  w.hc.setStatus(idle.term!.address, { state: "working" });
+  await tracker.start();
+  await settle();
+  await reloaded(w);
+  // Three changes no notice names: a state write, a removed mailbox, and a record with no state
+  // write.
+  w.clock.advance(1);
+  w.store.writeState(busy.mailbox, { ...busy.state, contextPercent: 30, updatedAt: w.clock.now() });
+  w.store.remove(done.mailbox);
+  await w.store.append(idle.mailbox, "steer", {
+    ...request(9),
+    runId: idle.runId,
+    kind: "steer",
+    requestId: idle.requestId!,
+    text: "change course",
+  });
+  const entries = scheduler.entries();
+  const reads = readCounters(t, w);
+  scheduler.scan(w.clock.now(), entries);
+  // Taken at once, inside the scan's dispatch.
+  assert.equal(rowOf(tracker, "busy")?.contextPercent, 30, "the state write shows");
+  assert.equal(tracker.status("done"), undefined, "the removed mailbox is gone");
+  assert.equal(rowOf(tracker, "idle")?.state, "settling", "the unnamed agent's records are read");
+  await reloaded(w);
+  assert.equal(reads.scans(), 0, "no listing of the tracker's own");
+  assert.deepEqual(reads.stateReads(), [], "and no state read");
+  // The index was replaced: a later named read does not bring the removed mailbox back.
+  follower.deliver(batch([busy.mailbox]));
+  await reloaded(w);
+  assert.equal(tracker.status("done"), undefined, "still gone after a named read");
+  assert.equal(rowOf(tracker, "busy")?.contextPercent, 30);
+});
+
+// Mutation tried: `#onReconcile` (through `#load`) clearing the pending names, or cancelling the
+// armed reload. Fails: the write named before the scan, and newer than its listing, never shows.
+test("status journal (#365): a name pending when a scan arrives keeps its own read", async (t) => {
+  const { w, tracker, follower, scheduler } = setup(t);
+  const { busy } = await fleet(w);
+  await tracker.start();
+  await settle();
+  await reloaded(w);
+  const older = scheduler.entries(); // listed before the write below
+  w.clock.advance(1);
+  w.store.writeState(busy.mailbox, { ...busy.state, contextPercent: 30, updatedAt: w.clock.now() });
+  follower.deliver(batch([busy.mailbox]));
+  scheduler.scan(w.clock.now(), older);
+  assert.equal(rowOf(tracker, "busy")?.contextPercent, 5, "the scan's listing predates the write");
+  await reloaded(w);
+  assert.equal(rowOf(tracker, "busy")?.contextPercent, 30, "the named read still runs");
+});
+
+// Mutations tried: `#scan` calling `#load()` unconditionally (fails the first half: every tick
+// lists); the backstop at `health.staleScanMs` alone (fails the first half); and with no overdue
+// term (fails the second half: the scope is never listed again).
+test("status journal (#365): the periodic scan lists nothing while reconcile scans arrive, and lists once they are overdue", async (t) => {
+  const { w, tracker, scheduler } = setup(t);
+  await fleet(w);
+  await tracker.start();
+  await settle();
+  await reloaded(w);
+  const { listings, reconcileMs, tickMs } = scope(w);
+  assert.ok(reconcileMs > tickMs, "the shipped settings: several ticks per reconcile interval");
+  const scans = t.mock.method(w.store, "scan");
+  for (let i = 0; i < 4; i++) {
+    await w.clock.advanceAsync(reconcileMs);
+    await settle();
+    scheduler.scan(w.clock.now());
+  }
+  assert.equal(listings(scans), 0, "every tick ran on the views the scans left");
+  // The scans stop reaching the tracker. The last listing ages; the first tick that finds it
+  // overdue by one reconcile interval plus one tick lists the scope (a tick falls within one tick
+  // of that time, whatever its phase), and no earlier one.
+  await w.clock.advanceAsync(reconcileMs + tickMs - 1);
+  await settle();
+  assert.equal(listings(scans), 0, "not before it is overdue");
+  await w.clock.advanceAsync(tickMs);
+  await settle();
+  assert.equal(listings(scans), 1, "the backstop lists the scope");
+  await w.clock.advanceAsync(tickMs);
+  await settle();
+  assert.equal(listings(scans), 1, "and that listing is recent again");
+});
+
+// Covers the backstop's stale flag with no scheduler scan at all (it throws, or none runs).
+test("status journal (#365): a mailbox root that stops being readable is flagged stale by the backstop, and each later tick retries", async (t) => {
+  const { w, tracker } = setup(t);
+  await fleet(w);
+  await tracker.start();
+  await settle();
+  await reloaded(w);
+  const { reconcileMs, tickMs } = scope(w);
+  const scans = t.mock.method(w.store, "scan", () => {
+    throw new Error("EACCES: injected, scandir");
+  });
+  const warns = () => w.logger.at("warn").filter((l) => /could not scan mailboxes/.test(l.message));
+  await w.clock.advanceAsync(reconcileMs + tickMs);
+  await settle();
+  assert.equal(scans.mock.callCount(), 1, "the overdue tick lists");
+  assert.equal(tracker.snapshot().stale, true, "flagged stale");
+  assert.equal(warns().length, 1, "with one warning");
+  assert.equal(tracker.all().length, 3, "the rows keep their last view");
+  await w.clock.advanceAsync(tickMs);
+  await settle();
+  assert.equal(scans.mock.callCount(), 2, "the next tick retries");
+  assert.equal(warns().length, 1, "and warns no more");
+});
+
+// Mutations tried: `#scan` without the `#scanFailure` term. Fails: with the last listing recent, no
+// tick retries the failed one. And `#adoptScope` not ending the failure. Fails: no "works again",
+// and the ticks keep listing.
+test("status journal (#365): after a failed full read, each tick retries until a scan lists the scope again", async (t) => {
+  const { w, tracker, follower, scheduler } = setup(t);
+  const { busy } = await fleet(w);
+  await tracker.start();
+  await settle();
+  await reloaded(w);
+  scheduler.scan(w.clock.now()); // the last listing is recent
+  const { listings, tickMs } = scope(w);
+  const states = t.mock.method(w.store, "readState", () => {
+    throw new Error("EACCES: injected");
+  });
+  const scans = t.mock.method(w.store, "scan", () => {
+    throw new Error("EACCES: injected, scandir");
+  });
+  // A named read that cannot read its state falls back to the full read, which fails too.
+  follower.deliver(batch([busy.mailbox]));
+  await reloaded(w);
+  assert.equal(scans.mock.callCount(), 1, "the named read fell back to a full read");
+  assert.equal(tracker.snapshot().stale, true);
+  await w.clock.advanceAsync(tickMs);
+  await settle();
+  assert.equal(scans.mock.callCount(), 2, "the next tick retries, though a scan came recently");
+  // Readable again: a scan arrives and ends the failure.
+  states.mock.restore();
+  scans.mock.restore();
+  const counted = t.mock.method(w.store, "scan");
+  scheduler.scan(w.clock.now());
+  assert.ok(
+    w.logger.at("info").some((l) => l.message === "mailbox scan works again"),
+    "the scan's listing ends the failure",
+  );
+  await w.clock.advanceAsync(tickMs);
+  await settle();
+  assert.equal(listings(counted), 0, "and the ticks list no more");
+});
+
+/** Freezes `value` and everything it holds. */
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const inner of Object.values(value)) deepFreeze(inner);
+  }
+  return value;
+}
+
+// Mutation tried: `#load` writing to a state it was given (`Object.assign(entry.state, {})` on
+// each entry). Fails: the write to a frozen state throws, and the guard logs the failure.
+test("status journal (#365): the tracker never modifies a scan's entries or their states", async (t) => {
+  const { w, tracker, follower, scheduler } = setup(t);
+  const lead = await launchAgent(w, { label: "lead", state: { usage: usage(1) } });
+  w.hc.setStatus(lead.term!.address, { state: "idle" });
+  const sub = await launchAgent(w, {
+    label: "sub",
+    ownerSessionId: lead.state.piSessionId,
+    withTerminal: false,
+    state: { depth: 2, usage: usage(10) },
+  });
+  await launchAgent(w, { label: "done", lifecycle: "settled", withRequest: false });
+  await tracker.start();
+  await settle();
+  await reloaded(w);
+  const frozen = deepFreeze(structuredClone(scheduler.entries()));
+  const before = JSON.stringify(frozen);
+  scheduler.scan(w.clock.now(), frozen);
+  // Everything that runs on the adopted index afterwards: a named read, the periodic scan.
+  follower.deliver(batch([sub.mailbox]));
+  await reloaded(w);
+  await w.clock.advanceAsync(w.settings.health.staleScanMs);
+  await settle();
+  assert.deepEqual(w.logger.at("error"), [], "nothing failed");
+  assert.equal(JSON.stringify(frozen), before, "the entries are as delivered");
+  assert.equal(rowOf(tracker, "lead")?.state, "blocked", "the parent waits on its child");
+  assert.equal(rowOf(tracker, "sub")?.parentLabel, "lead", "the descendant shows");
+  assert.equal(tracker.status("lead")?.treeUsage?.input, 11);
+});
+
+// Mutations tried: `#readNamed` taking every cached state (fails: the view steps back to the
+// older file); and keeping the index's state whatever the run (fails: the new run's state, older
+// by its clock, is not taken).
+test("status journal (#365): a cached named read older than the scan's state of the same run does not replace it", async (t) => {
+  const { w, tracker, follower, scheduler } = setup(t);
+  const { busy } = await fleet(w);
+  await tracker.start();
+  await settle();
+  await reloaded(w);
+  const older: AgentState = w.store.readState(busy.mailbox)!;
+  w.clock.advance(1);
+  w.store.writeState(busy.mailbox, { ...busy.state, contextPercent: 30, updatedAt: w.clock.now() });
+  scheduler.scan(w.clock.now());
+  assert.equal(rowOf(tracker, "busy")?.contextPercent, 30);
+  // The state cache serves the file as it was (an attribute cache on NFS).
+  let served: AgentState = older;
+  const readState = w.store.readState.bind(w.store);
+  t.mock.method(w.store, "readState", (mailbox: string, options?: { cached?: boolean }) =>
+    mailbox === busy.mailbox ? served : readState(mailbox, options),
+  );
+  follower.deliver(batch([busy.mailbox]));
+  await reloaded(w);
+  assert.equal(rowOf(tracker, "busy")?.contextPercent, 30, "the view does not step back");
+  // A newer write of the same run is taken.
+  served = { ...older, contextPercent: 50, updatedAt: w.clock.now() + 1 };
+  follower.deliver(batch([busy.mailbox]));
+  await reloaded(w);
+  assert.equal(rowOf(tracker, "busy")?.contextPercent, 50, "a newer state is taken");
+  // So is a state of another run, whatever its time.
+  served = { ...older, runId: w.ids.uuid(), contextPercent: 70 };
+  follower.deliver(batch([busy.mailbox]));
+  await reloaded(w);
+  assert.equal(rowOf(tracker, "busy")?.contextPercent, 70, "another run's state is taken");
 });

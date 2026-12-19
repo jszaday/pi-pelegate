@@ -41,6 +41,8 @@ import { MessagingServiceImpl } from "../../src/services/messaging.ts";
 import { CoalescingNotifier } from "../../src/services/owner-notices.ts";
 import { RecoveryService } from "../../src/services/recovery.ts";
 import { StatusTrackerService } from "../../src/services/status-tracker.ts";
+import { createReconcileScheduler } from "../../src/services/journal-reconcile.ts";
+import type { ReconcileScheduler } from "../../src/ports/journal-reconcile.ts";
 import { FakeHc } from "./fake-hc.ts";
 import {
   ownerIdentity,
@@ -230,6 +232,12 @@ export interface OwnerSide {
   status: StatusTrackerService;
   recovery: RecoveryService;
   inspection: AgentInspectionService;
+  /**
+   * The side's reconcile scheduler over the world's follower, one per owner process as
+   * runtime/owner-side.ts builds it: the status tracker's full read and the owner watcher's
+   * backstop (#365). Started after both, as the owner root starts it.
+   */
+  reconcile: ReconcileScheduler;
 }
 
 export interface LifecycleOptions {
@@ -460,9 +468,18 @@ export class LifecycleWorld {
     });
     // Wired as the owner root wires it: close on result goes through the delegation service.
     const delegation = new Delegation(this.#delegationDeps(w.identity, w.settings, w.store));
+    const reconcile = createReconcileScheduler({
+      clock: w.clock,
+      logger: w.logger,
+      settings: w.settings,
+      store: w.store,
+      scopeId: w.identity.scopeId,
+      follower: w.journal.follower,
+    });
+    const journal = { follower: w.journal.follower, reconcile };
     const status = new StatusTrackerService({
       ...w.deps,
-      journal: w.journal,
+      journal,
       hc: w.hc,
       store: w.store,
       sessions: this.sessions,
@@ -475,7 +492,7 @@ export class LifecycleWorld {
       delegation,
       messaging: new MessagingServiceImpl({
         ...w.deps,
-        journal: w.journal,
+        journal,
         store: w.store,
         evidence: w.evidence,
         hc: w.hc,
@@ -501,13 +518,17 @@ export class LifecycleWorld {
         catalog: this.catalog,
         status,
       }),
+      reconcile,
     };
     this.owners.push(side);
     this.owner = side;
     return side;
   }
 
-  /** session_start: recover, then start the notifier, the status tracker and the watcher. */
+  /**
+   * session_start: recover, then start the notifier, the status tracker, the watcher and the
+   * reconcile scheduler.
+   */
   async startOwner(side: OwnerSide = this.buildOwner()): Promise<OwnerSide> {
     await this.createOwnerTerminal();
     this.owner = side;
@@ -515,6 +536,7 @@ export class LifecycleWorld {
     await side.recovery.recover();
     await side.status.start();
     await side.messaging.start();
+    await side.reconcile.start();
     await this.flush();
     return side;
   }
@@ -522,6 +544,7 @@ export class LifecycleWorld {
   /** session_shutdown: stop every background piece and dispose the delegation. Idempotent. */
   async stopOwner(side: OwnerSide = this.owner): Promise<void> {
     side.delegation.dispose();
+    await side.reconcile.stop();
     await side.messaging.stop();
     await side.status.stop();
     await side.coalescer.stop();

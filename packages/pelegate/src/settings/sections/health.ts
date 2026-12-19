@@ -33,7 +33,8 @@ export const healthSection = section({
     default: 30000,
     minimum: 1000,
     maximum: 600000,
-    description: "Interval of the periodic health scan.",
+    description:
+      "Interval of the periodic health scan: the attention checks (stale progress, a blocked prompt, the spend ceilings) and the reconcile of dead terminals, over the agent views on show. It lists the mailboxes only as a backstop, while the last listing failed or when no reconcile scan has reached the status view for journal.reconcileMs plus this interval; changes no notice named are found by the reconcile scan.",
   }),
   attentionRepeatMinMs: ms({
     default: 60000,
