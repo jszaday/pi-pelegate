@@ -12,7 +12,7 @@ import { createReconcileScheduler } from "../src/services/journal-reconcile.ts";
 import { OwnerWatcher } from "../src/services/owner-watcher.ts";
 import { createProcessJournal } from "../src/store/journal-notifier.ts";
 import { FileMailboxStore } from "../src/store/mailbox.ts";
-import { appendWakesEarly } from "./support/journal-shadow-fixtures.ts";
+import { appendWakesEarly } from "./support/journal-series-fixtures.ts";
 import { addAgent, writeResult } from "./support/messaging-world.ts";
 import { serviceWorld, type ServiceWorld } from "./support/service-harness.ts";
 import { settle } from "./support/status-world.ts";

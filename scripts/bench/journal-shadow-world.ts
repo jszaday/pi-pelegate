@@ -27,7 +27,7 @@ export async function runShadowTicks(
   try {
     mods = await Promise.all([
       importFrom(ctx.tree, "packages/pelegate/src/store/journal-shadow.ts"),
-      importFrom(ctx.tree, `${SUPPORT}/journal-shadow-fixtures.ts`),
+      importFrom(ctx.tree, `${SUPPORT}/journal-series-fixtures.ts`),
       importFrom(ctx.tree, `${SUPPORT}/fake-clock.ts`),
       importFrom(ctx.tree, `${SUPPORT}/store-fixtures.ts`),
     ]);

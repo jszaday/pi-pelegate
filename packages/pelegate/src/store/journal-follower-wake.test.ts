@@ -21,7 +21,7 @@ import {
   notice,
   openSeries,
   writeMarker,
-} from "../../test/support/journal-shadow-fixtures.ts";
+} from "../../test/support/journal-series-fixtures.ts";
 import { CapturingLogger } from "../../test/support/service-harness.ts";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
 import type { JournalBatch } from "../ports/journal-follower.ts";

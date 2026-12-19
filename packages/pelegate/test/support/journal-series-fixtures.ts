@@ -1,5 +1,5 @@
-// Shared setup for the journal shadow reader tests: a ready journal marker, series written with the
-// real SeriesWriter, hand-made notices and presence records.
+// Shared setup for tests that read the change journal: a ready journal marker, series written with
+// the real SeriesWriter, hand-made notices and presence records.
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

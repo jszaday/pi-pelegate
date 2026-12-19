@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { appendFileSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { segmentName } from "../journal/format.ts";
+import { encodeFrame, encodeJsonBody, segmentName } from "../journal/format.ts";
 import { nodeJournalFs, type JournalFs } from "../journal/fs.ts";
 import { FakeClock } from "../../test/support/fake-clock.ts";
 import { LIMITS, observedFs, wrapFs } from "../../test/support/journal-fixtures.ts";
@@ -16,10 +16,10 @@ import {
   openSeries,
   writeMarker,
   writeRegistry,
-} from "../../test/support/journal-shadow-fixtures.ts";
+} from "../../test/support/journal-series-fixtures.ts";
 import { CapturingLogger } from "../../test/support/service-harness.ts";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
-import type { JournalBatch } from "../ports/journal-follower.ts";
+import type { JournalBatch, JournalFollower } from "../ports/journal-follower.ts";
 import { createJournalFollower } from "./journal-follower.ts";
 
 function build(dir: string, over: { fs?: JournalFs; mode?: "scan" | "shadow" | "journal" } = {}) {
@@ -783,4 +783,224 @@ test("a set-aside series whose recorded end cannot be read stays set aside and i
     "it resumes as the set-aside series it still is",
   );
   assert.equal(logger.at("warn").length, 1);
+});
+
+// -- moved from the shadow comparison's tests (#320): what the follower itself decides ------------
+
+/** The first segment's path of a series, for hand-damaging it. */
+const segmentPath = (dir: string, series: string, n = 1) =>
+  join(dir, EPOCH, HOST, series, segmentName(n));
+
+const mailboxes = (b: JournalBatch) => b.changed.map((c) => c.mailbox);
+
+test("a series that existed at the first poll is history; one created later is read from byte 0", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const old = openSeries(dir, "old");
+  for (let n = 1; n <= 3; n++) old.append(notice(mailboxName(n)));
+  const { follower, batches } = build(dir, { mode: "journal" });
+  t.after(() => follower.close());
+  follower.poll();
+  assert.deepEqual(mailboxes(last(batches)), [], "history is skipped, not replayed");
+  assert.deepEqual(last(batches).series, { found: 1, created: 0, tornCompleted: 0 });
+  old.append(notice(mailboxName(4)));
+  openSeries(dir, "new").append(notice(mailboxName(5)));
+  follower.poll();
+  assert.deepEqual(mailboxes(last(batches)).sort(), [mailboxName(4), mailboxName(5)]);
+  assert.equal(last(batches).series.created, 1, "the new series' first notice is news");
+});
+
+test("a torn tail that later completes is counted as completed, not as a gap", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const w = openSeries(dir, "s1");
+  const { follower, batches } = build(dir, { mode: "journal" });
+  t.after(() => follower.close());
+  follower.poll();
+  w.append(notice(mailboxName(1)));
+  const frame = encodeFrame(encodeJsonBody(notice(mailboxName(2))), LIMITS.frameMaxBytes);
+  const file = segmentPath(dir, "s1");
+  appendFileSync(file, frame.subarray(0, frame.length - 5));
+  follower.poll();
+  follower.poll(); // still torn, still waiting (tailReopenAttempts not spent)
+  appendFileSync(file, frame.subarray(frame.length - 5));
+  follower.poll();
+  assert.deepEqual(
+    batches.flatMap((b) => b.reconcile),
+    [],
+    "no gap",
+  );
+  assert.equal(
+    batches.reduce((n, b) => n + b.series.tornCompleted, 0),
+    1,
+  );
+  assert.deepEqual(batches.flatMap(mailboxes), [mailboxName(1), mailboxName(2)]);
+});
+
+test("a torn tail that never completes becomes a gap, not a completion", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const w = openSeries(dir, "s1");
+  const { follower, batches, settings } = build(dir, { mode: "journal" });
+  t.after(() => follower.close());
+  follower.poll();
+  w.append(notice(mailboxName(1)));
+  const frame = encodeFrame(encodeJsonBody(notice(mailboxName(2))), LIMITS.frameMaxBytes);
+  appendFileSync(segmentPath(dir, "s1"), frame.subarray(0, frame.length - 5));
+  for (let i = 0; i <= settings.journal.tailReopenAttempts; i++) follower.poll();
+  assert.deepEqual(batches.flatMap(kinds), ["gap"]);
+  assert.equal(
+    batches.reduce((n, b) => n + b.series.tornCompleted, 0),
+    0,
+  );
+});
+
+test("a damaged series header is reported once, not once per pass", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const { follower, batches } = build(dir, { mode: "journal" });
+  t.after(() => follower.close());
+  follower.poll();
+  mkdirSync(join(dir, EPOCH, HOST, "bad"), { recursive: true });
+  writeFileSync(segmentPath(dir, "bad"), Buffer.alloc(64, 0xff));
+  for (let i = 0; i < 8; i++) follower.poll();
+  assert.ok(batches.flatMap(kinds).length <= 1, JSON.stringify(batches.flatMap(kinds)));
+});
+
+test("a corrupt or unreadable journal never throws and is logged once", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  openSeries(dir, "s1").append(notice(mailboxName(1)));
+  writeFileSync(segmentPath(dir, "s1"), Buffer.from("not a journal segment at all, just bytes"));
+  mkdirSync(join(dir, EPOCH, HOST, "s2"), { recursive: true });
+  writeFileSync(segmentPath(dir, "s2"), Buffer.alloc(64, 0xff));
+  const eio = () => Object.assign(new Error("EIO: input/output error"), { code: "EIO" });
+  const fs = wrapFs({
+    statSize: (p) => {
+      if (p.includes("s2")) throw eio();
+      return nodeJournalFs.statSize(p);
+    },
+    list: (p) => {
+      if (p.endsWith(HOST)) throw eio();
+      return nodeJournalFs.list(p);
+    },
+  });
+  const { follower, logger } = build(dir, { fs, mode: "journal" });
+  assert.doesNotThrow(() => {
+    for (let i = 0; i < 5; i++) follower.poll();
+    follower.close();
+  });
+  assert.equal(logger.at("warn").length, 1, "the same failure is logged once, not once per pass");
+  // The real file system with the same damaged files: nothing throws.
+  const real = build(dir, { mode: "journal" });
+  assert.doesNotThrow(() => {
+    real.follower.poll();
+    real.follower.poll();
+    real.follower.close();
+  });
+});
+
+test("a marker that cannot be read (EIO) never throws and is logged once, even by a throwing logger", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const fs = wrapFs({
+    readFile: () => {
+      throw Object.assign(new Error("EIO: input/output error"), { code: "EIO" });
+    },
+  });
+  const { follower, logger } = build(dir, { fs, mode: "journal" });
+  assert.doesNotThrow(() => {
+    for (let i = 0; i < 4; i++) follower.poll();
+    follower.close();
+  });
+  assert.equal(logger.at("warn").length, 1);
+  const throwing = build(dir, { fs, mode: "journal" });
+  for (const level of ["debug", "info", "warn", "error"] as const)
+    throwing.logger[level] = () => {
+      throw new Error("logger broke");
+    };
+  assert.doesNotThrow(() => {
+    throwing.follower.poll();
+    throwing.follower.close();
+  });
+});
+
+/** Every file-system call a follower made during `during`, by name. */
+function callsDuring(
+  dir: string,
+  during: (
+    follower: JournalFollower,
+    clock: FakeClock,
+    count: { reset(): void; names(): string[] },
+  ) => void,
+): void {
+  let names: string[] = [];
+  const fs = observedFs((name) => names.push(name));
+  const { follower, clock } = build(dir, { fs, mode: "journal" });
+  try {
+    during(follower, clock, { reset: () => (names = []), names: () => names });
+  } finally {
+    follower.close();
+  }
+}
+
+function seriesWithNotice(dir: string, count: number): void {
+  for (let n = 0; n < count; n++) openSeries(dir, `s${n}`).append(notice(mailboxName(n + 1)));
+}
+
+test("an idle pass over series with nothing new makes no open, read or listing of a series", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  seriesWithNotice(dir, 10);
+  let seen: string[] = [];
+  callsDuring(dir, (follower, _clock, calls) => {
+    follower.poll(); // the baseline
+    calls.reset();
+    follower.poll();
+    seen = [...calls.names()];
+  });
+  for (const name of ["openRead", "read", "openAppend", "createFile"])
+    assert.equal(
+      seen.filter((n) => n === name).length,
+      0,
+      `${name} calls in an idle pass: ${seen.join(",")}`,
+    );
+});
+
+test("an idle pass costs exactly 3 file-system calls at 5 and at 50 retired series", (t) => {
+  // The marker read, the epoch listing and the host listing; a retired series costs nothing, and
+  // the registry is read at most once per journal.registryRefreshMs.
+  const { registryStaleMs, registryRefreshMs } = settingsWith().journal;
+  for (const count of [5, 50]) {
+    const dir = journalDir(t);
+    writeMarker(dir);
+    seriesWithNotice(dir, count);
+    callsDuring(dir, (follower, clock, calls) => {
+      follower.poll();
+      clock.advance(registryStaleMs + registryRefreshMs);
+      follower.poll();
+      calls.reset();
+      follower.poll();
+      assert.deepEqual(calls.names(), ["readFile", "list", "list"], `${count} series`);
+    });
+  }
+});
+
+test("a retired series that writes again is read within one registry refresh", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const w = openSeries(dir, "sleeper");
+  const { follower, clock, batches, settings } = build(dir, { mode: "journal" });
+  t.after(() => follower.close());
+  const { registryStaleMs, registryRefreshMs } = settings.journal;
+  follower.poll();
+  clock.advance(registryStaleMs + registryRefreshMs);
+  follower.poll(); // retired by now
+  writeRegistry(dir, "sleeper", { refreshedAt: clock.now(), dropped: 0 });
+  w.append(notice(mailboxName(1)));
+  follower.poll();
+  assert.deepEqual(mailboxes(last(batches)), [], "the registry was read less than a refresh ago");
+  clock.advance(registryRefreshMs);
+  follower.poll();
+  assert.deepEqual(mailboxes(last(batches)), [mailboxName(1)]);
 });

@@ -17,7 +17,7 @@ import {
   openSeries,
   writeMarker,
   writeRegistry,
-} from "../../test/support/journal-shadow-fixtures.ts";
+} from "../../test/support/journal-series-fixtures.ts";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
 import type { JournalBatch } from "../ports/journal-follower.ts";
 import type { MailboxChange } from "../ports/store.ts";

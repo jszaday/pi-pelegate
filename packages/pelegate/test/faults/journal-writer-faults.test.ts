@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import type { MigrationClaim, MigrationLock } from "../../src/journal/migration.ts";
 import { KINDS } from "../../src/kinds/registry.ts";
@@ -18,7 +18,7 @@ import {
   type HostResolution,
   type JournalNotifier,
 } from "../../src/store/journal-notifier.ts";
-import { createJournalShadow } from "../../src/store/journal-shadow.ts";
+import { RegistryAttribution } from "../../src/store/journal-attribution.ts";
 import { claimProcessLock } from "../../src/store/lock.ts";
 import { FileMailboxStore } from "../../src/store/mailbox.ts";
 import { FakeClock } from "../support/fake-clock.ts";
@@ -571,53 +571,36 @@ test("after a close that removes the failed record, it is not written back (#303
   assert.deepEqual(closeWhileFailing(false), []);
 });
 
-test("a failure that outlasts journal.registryStaleMs and a failed retry: the writer's drops still count unattributed in the shadow (#303)", () => {
-  const grace = 500;
-  build({
-    registryRefreshMs: REFRESH_MS,
-    registryStaleMs: REFRESH_MS * 3,
-    noticeGraceMs: grace,
-    retryMs: RETRY_MS,
-  });
+test("a failure that outlasts journal.registryStaleMs and a failed retry: the failing writer still excuses each change it did not announce (#303)", () => {
+  build({ registryRefreshMs: REFRESH_MS, registryStaleMs: REFRESH_MS * 3, retryMs: RETRY_MS });
   const settings = settingsWith({ journal: journal as never });
-  const shadow = createJournalShadow({
+  const attribution = new RegistryAttribution({
     journalDir: join(dir, "journal"),
     locksDir: join(dir, "locks"),
     hostId: "owner-host",
     settings: () => settings,
-    clock,
   });
-  try {
+  write();
+  fs.fail("write", errno("ENOSPC"));
+  fs.fail("mkdir", errno("ENOSPC"));
+  const failedAt = clock.now();
+  // Drops long after the failure: past registryStaleMs, at a retry that fails (the disk is still
+  // full), and past registryStaleMs after that retry, in its second window. Each is judged as the
+  // alert judges a change made in the interval that starts at the drop.
+  const drops = [0, REFRESH_MS * 4, RETRY_MS + REFRESH_MS, RETRY_MS + REFRESH_MS * 5];
+  for (const offset of drops) {
+    clock.advance(failedAt + offset - clock.now());
     write();
-    shadow.poll(); // the series is known; its notices from here on are news
-    const mailbox = basename(box());
-    fs.fail("write", errno("ENOSPC"));
-    fs.fail("mkdir", errno("ENOSPC"));
-    const failedAt = clock.now();
-    // Drops long after the failure: past registryStaleMs, at a retry that fails (the disk is still
-    // full), and past registryStaleMs after that retry, in its second window.
-    const drops = [0, REFRESH_MS * 4, RETRY_MS + REFRESH_MS, RETRY_MS + REFRESH_MS * 5];
-    for (const offset of drops) {
-      clock.advance(failedAt + offset - clock.now());
-      write();
-      assert.equal(notifier.stats().state, "failing");
-      shadow.observe([{ mailbox, changes: ["state"] }]);
-      clock.advance(grace);
-      shadow.poll();
-    }
-    assert.ok(
-      clock.now() - failedAt > settings.journal.registryStaleMs + RETRY_MS,
-      "the failure outlasted the stale age and a retry window",
-    );
-    assert.equal(notifier.stats().written, 1);
-    assert.equal(readJournal(dir).length, 1, "the retry opened no series: its open failed");
-    assert.equal(notifier.stats().dropped, drops.length);
-    const stats = shadow.stats();
-    assert.equal(stats.unattributed, drops.length, JSON.stringify(stats));
-    assert.equal(stats.unannounced, 0, JSON.stringify(stats));
-  } finally {
-    shadow.close();
+    assert.equal(notifier.stats().state, "failing");
+    assert.equal(attribution.writerFailedOrDied(clock.now()), true, `drop at +${offset} ms`);
   }
+  assert.ok(
+    clock.now() - failedAt > settings.journal.registryStaleMs + RETRY_MS,
+    "the failure outlasted the stale age and a retry window",
+  );
+  assert.equal(notifier.stats().written, 1);
+  assert.equal(readJournal(dir).length, 1, "the retry opened no series: its open failed");
+  assert.equal(notifier.stats().dropped, drops.length);
 });
 
 test("a store that wrote nothing durable (a veto) announces nothing, and a broken journal is never consulted", () => {

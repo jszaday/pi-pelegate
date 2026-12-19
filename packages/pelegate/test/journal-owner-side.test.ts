@@ -20,7 +20,7 @@ import {
   type ProcessJournal,
 } from "../src/store/journal-notifier.ts";
 import { FileMailboxStore } from "../src/store/mailbox.ts";
-import { HOST, writeRegistry } from "./support/journal-shadow-fixtures.ts";
+import { HOST, writeRegistry } from "./support/journal-series-fixtures.ts";
 import { serviceWorld, type ServiceWorld } from "./support/service-harness.ts";
 import { FakeSessions, launchAgent, settle } from "./support/status-world.ts";
 import { settingsWith } from "./support/store-fixtures.ts";

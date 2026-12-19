@@ -16,7 +16,7 @@ import {
   openSeries,
   writeMarker,
   writeRegistry,
-} from "./support/journal-shadow-fixtures.ts";
+} from "./support/journal-series-fixtures.ts";
 
 type Hooks = { after(fn: () => unknown): void };
 
