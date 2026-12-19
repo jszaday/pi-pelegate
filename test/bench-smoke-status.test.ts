@@ -7,6 +7,7 @@ import { shardScenarios, smokeShard } from "./support/bench-smoke.ts";
 // nothing would pass the smoke checks and compare nothing.
 const COUNTED: Record<string, string[]> = {
   "status-scan-idle": ["read.state"],
+  "status-scan-settled": ["read.state"],
   "status-reload-burst": ["read.state", "read.record", "read.processed"],
   "status-reload-records": ["read.state", "read.record", "read.processed"],
   "status-reload-named": ["read.state", "read.record", "read.processed"],
