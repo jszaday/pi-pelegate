@@ -1,117 +1,14 @@
-// The owner side's discovery against real writer processes (#271, #315; ported from the shadow's
-// tests by #320), over `ownerSide` in support/journal-owner-world.ts. Each test spawns child
-// processes, so they sit in a file of their own, apart from the in-process tests of
-// journal-owner-side.test.ts and their per-file timeout.
+// The owner side against real writer processes, part two (#271, #274, #315; ported from the
+// shadow's tests by #320): a writer of another host killed with notices still queued, over
+// `dropRun` in support/journal-owner-drops.ts, and several writers at once. The other dropped-notice
+// tests are in journal-owner-drops.test.ts: each test spawns processes, so they are split over two
+// files to keep each well inside its per-file timeout on a slow runner (#350).
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { basename } from "node:path";
 import test from "node:test";
-import { HOST } from "./support/journal-series-fixtures.ts";
 import { judged, ownerSide } from "./support/journal-owner-world.ts";
-
-// Dropped notices from real writer processes (#271, ported from the shadow's tests by #320). A child
-// of this build writes the state of new mailboxes in the owner's scope and loses some notices: a
-// queue overflow or a failing journal, then close() at once. Its presence record, kept with
-// `closedAt` as evidence, must turn those changes into a reconcile reason, so the user is not told
-// to update pelegate. A child killed with notices still queued records nothing: those changes are
-// unannounced unless the child was of this host, where its series lock proves it dead (#291); of
-// another host it cannot be proven dead (the known residual, #315). Mutations killed: the follower
-// ignoring a record that carries `closedAt` (overflow), and raising no reason for a writer that
-// newly reports `failing` (failing).
-/** More owner time than a drop or agreement run spends: about ten reconcile intervals at most. */
-const OWNER_HEAD_START_MS = 1_200_000;
-const DROP_CHILD = new URL("./support/journal-drop-child.fixture.ts", import.meta.url).pathname;
-
-async function dropRun(
-  t: test.TestContext,
-  mode: "overflow-close" | "failing-close" | "kill",
-  hostId = HOST,
-) {
-  // The owner's clock starts behind the real time by more than the owner time it runs before the
-  // burst, then catches up with it: the child's registry times stay fresh on the owner's clock, so
-  // its series is never skipped as quiet and its closed record is read.
-  const s = await ownerSide(t, {}, { startTime: Date.now() - OWNER_HEAD_START_MS });
-  const proc = spawn(
-    process.execPath,
-    [DROP_CHILD, s.w.dir, s.w.identity.scopeId, s.w.identity.sessionId, hostId, mode],
-    {
-      stdio: ["pipe", "pipe", "pipe"],
-    },
-  );
-  t.after(() => proc.kill("SIGKILL"));
-  let stdout = "";
-  let stderr = "";
-  proc.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
-  proc.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
-  const exited = new Promise<NodeJS.Signals | null>((resolve) =>
-    proc.on("exit", (_code, signal) => resolve(signal)),
-  );
-  const deadline = Date.now() + 30_000;
-  while (!stdout.includes("ready\n")) {
-    assert.ok(Date.now() < deadline, `child never ready: ${stdout} ${stderr}`);
-    await new Promise((r) => setTimeout(r, 10));
-  }
-  // The owner sees the child's new series and its first mailbox, and the scan that reason starts,
-  // before the burst: what follows is judged by counted scans only.
-  for (let i = 0; i < 2; i++) await s.tick(s.settings.journal.reconcileMs);
-  await s.tick(judged(s.settings));
-  assert.ok(s.w.clock.now() < Date.now(), "the owner is still behind the real time");
-  const before = s.side.journalAlerts!.stats();
-  assert.deepEqual(
-    { unannounced: before.unannounced, unattributed: before.unattributed },
-    { unannounced: 0, unattributed: 0 },
-    "the child's announced first write is explained",
-  );
-  proc.stdin.end("go\n");
-  const signal = await exited;
-  const line = stdout.trim().split("\n").pop() ?? "";
-  assert.ok(line.startsWith("{"), `child output: ${stdout} ${stderr}`);
-  const child = JSON.parse(line) as {
-    mailboxes: string[];
-    stats: { written: number; dropped: number };
-  };
-  // The owner catches up with the real time the child took, then runs past a reconcile scan and
-  // the wait before a change no notice explained is judged.
-  await s.tick(Math.max(0, Date.now() - s.w.clock.now()));
-  for (let i = 0; i < 3; i++) await s.tick(s.settings.journal.reconcileMs);
-  await s.tick(judged(s.settings));
-  const stats = s.side.journalAlerts!.stats();
-  const alerts = s.w.notifier.alerts.filter((a) => /does not announce/.test(a.text));
-  return { child, signal, stats, alerts };
-}
-
-test("owner side: a child that overflows its queue and closes at once alerts nothing", async (t) => {
-  const r = await dropRun(t, "overflow-close");
-  assert.equal(r.signal, null);
-  const { written, dropped } = r.child.stats;
-  assert.ok(dropped > 0, `the child dropped notices: ${JSON.stringify(r.child.stats)}`);
-  assert.equal(written + dropped, r.child.mailboxes.length, "every write was announced or dropped");
-  assert.equal(r.stats.unannounced, 0, JSON.stringify(r.stats));
-  assert.deepEqual(r.alerts, []);
-});
-
-test("owner side: a child whose journal fails and closes at once alerts nothing", async (t) => {
-  const r = await dropRun(t, "failing-close");
-  assert.equal(r.signal, null);
-  const { written, dropped } = r.child.stats;
-  assert.equal(written, 1, "only the first write reached the journal");
-  assert.equal(dropped, r.child.mailboxes.length - 1, JSON.stringify(r.child.stats));
-  assert.equal(r.stats.unannounced, 0, JSON.stringify(r.stats));
-  assert.deepEqual(r.alerts, []);
-});
-
-test("owner side: a child of this host killed with notices still queued is proven dead by its lock", async (t) => {
-  const r = await dropRun(t, "kill");
-  assert.equal(r.signal, "SIGKILL");
-  assert.equal(r.child.stats.written, 1, "the burst was still queued at the kill");
-  const lost = r.child.mailboxes.length - 1;
-  assert.deepEqual(
-    { unannounced: r.stats.unannounced, unattributed: r.stats.unattributed },
-    { unannounced: 0, unattributed: lost },
-    "#291: the series lock proves the writer dead",
-  );
-  assert.deepEqual(r.alerts, []);
-});
+import { dropRun, OWNER_HEAD_START_MS } from "./support/journal-owner-drops.ts";
 
 test("owner side: a child of another host killed with notices still queued: those changes are unannounced (the residual, #315)", async (t) => {
   const r = await dropRun(t, "kill", "host-b");
