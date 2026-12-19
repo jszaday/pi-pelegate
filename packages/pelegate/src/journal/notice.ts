@@ -47,7 +47,7 @@ export interface Notice {
 export type ParsedNotice = Notice | { kind: "unknown"; mailbox?: string };
 
 const MAILBOX_NAME = /^[0-9a-f]{32}$/; // pelegate-protocol: a mailbox directory name, 32 lowercase hex (store/paths.ts)
-const SCOPE_DIGEST_CHARS = 8; // pelegate-protocol: hex characters of a scope digest; long enough to skip foreign notices, short enough to keep a notice near 100 bytes
+const SCOPE_DIGEST_CHARS = 8; // pelegate-protocol: hex characters of a scope digest; long enough to skip foreign notices, short enough to keep a notice near 100 bytes. Followers skip notices by it (#343), so changing its length or algorithm is a journal format change
 
 /** The short digest of a scope id that notices carry. Collisions only cost a foreign notice read. */
 export function scopeDigest(scopeId: string): string {
