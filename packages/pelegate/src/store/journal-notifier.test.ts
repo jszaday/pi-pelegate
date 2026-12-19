@@ -1,6 +1,6 @@
-// The notifier of the change journal: lazy series, presence registry, series lock,
-// counters and the scan mode that never touches the disk. Fault and crash behaviour is in
-// test/faults/journal-writer-faults.test.ts and journal-writer-crash.test.ts.
+// The notifier of the change journal: lazy series, presence registry, series lock and counters.
+// Fault and crash behaviour is in test/faults/journal-writer-faults.test.ts and
+// journal-writer-crash.test.ts.
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -53,7 +53,7 @@ const change = (patch: Partial<MailboxChange> = {}): MailboxChange => ({
 });
 
 function make(patch: Partial<JournalNotifierOptions> = {}, journal: Record<string, unknown> = {}) {
-  const settings = settingsWith({ journal: { mode: "journal", ...journal } as never });
+  const settings = settingsWith({ journal: { ...journal } as never });
   const host: HostResolution = { ok: true, hostId: HOST, hostname: "alpha" };
   return createJournalNotifier({
     dataRoot: dir,
@@ -181,26 +181,6 @@ test("the series lock is held for the life of the process and released on close"
   claimProcessLock(lock, { name: "probe", owner: { runId: randomUUID(), hostId: HOST } })();
 });
 
-test("journal.mode scan creates no journal directory, no lock and no registry, and counts nothing", () => {
-  const n = make({}, { mode: "scan" });
-  for (let i = 0; i < 5; i++) n.announce(change());
-  assert.equal(existsSync(join(dir, "journal")), false);
-  assert.equal(existsSync(join(dir, "locks")), false);
-  assert.deepEqual(n.stats(), { written: 0, dropped: 0, failures: 0, rotations: 0, state: "off" });
-  n.close();
-});
-
-test("the mode is read on every announce: a snapshot that turns the journal off stops writing", () => {
-  let mode: "journal" | "scan" = "journal";
-  const n = make({ settings: () => settingsWith({ journal: { mode } as never }) });
-  n.announce(change());
-  mode = "scan";
-  n.announce(change());
-  assert.equal(readJournal(dir)[0]!.notices.length, 1);
-  assert.equal(n.stats().state, "off");
-  n.close();
-});
-
 test("a path that is not a mailbox directory name is ignored, never written", () => {
   const n = make();
   n.announce(change({ mailbox: join(dir, "mailboxes", "not-a-mailbox") }));
@@ -277,7 +257,7 @@ test("a series opens on a ready journal while another process holds the migratio
 test("the retry window runs on the monotonic source: a wall-clock step in either direction neither ends nor extends it", () => {
   let mono = 5000;
   const host: HostResolution = { ok: false, message: "no host id" };
-  const settings = settingsWith({ journal: { mode: "journal", retryMs: 1000 } as never });
+  const settings = settingsWith({ journal: { retryMs: 1000 } as never });
   const n = createJournalNotifier({
     dataRoot: dir,
     settings: () => settings,
@@ -301,28 +281,8 @@ test("the retry window runs on the monotonic source: a wall-clock step in either
   n.close();
 });
 
-test("scan mode writes no journal file (#254); the default, journal since #281, announces", () => {
-  const settings = settingsWith({ journal: { mode: "scan" } });
-  const plain = createJournalNotifier({
-    dataRoot: dir,
-    settings: () => settings,
-    clock,
-    logger,
-    host: () => ({ ok: true, hostId: HOST, hostname: "alpha" }),
-    runId: () => randomUUID(),
-    pid: process.pid,
-    version: "test",
-    schedule: (fn) => fn(),
-  });
-  plain.announce(change());
-  plain.announce(change());
-  assert.equal(plain.stats().state, "off");
-  assert.equal(existsSync(join(dir, "journal")), false);
-  assert.equal(existsSync(join(dir, "locks")), false);
-  plain.close();
-
+test("the notifier announces at the default settings (#254)", () => {
   const defaults = settingsWith();
-  assert.equal(defaults.journal.mode, "journal");
   const announcing = createJournalNotifier({
     dataRoot: dir,
     settings: () => defaults,
@@ -341,7 +301,7 @@ test("scan mode writes no journal file (#254); the default, journal since #281, 
 });
 
 test("closing the process journal closes its follower: a later poll delivers nothing (#276)", () => {
-  const settings = settingsWith({ journal: { mode: "journal" } });
+  const settings = settingsWith();
   const journal = createProcessJournal({
     dataRoot: dir,
     settings: () => settings,

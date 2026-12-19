@@ -51,7 +51,12 @@ function chain(t: { after(fn: () => unknown): void }) {
     logger: w.logger,
     settings: () => w.settings,
   });
-  const watcher = new OwnerWatcher({ ...w.deps, store: w.store, notifier: coalescing });
+  const watcher = new OwnerWatcher({
+    ...w.deps,
+    journal: w.journal,
+    store: w.store,
+    notifier: coalescing,
+  });
   t.after(async () => {
     await watcher.stop();
     await coalescing.stop();

@@ -1,12 +1,19 @@
 // End-to-end latency of the owner status widget on the fake clock: the real StatusTracker over the
-// fake hc and the real mailbox store, feeding the real owner widget. Each test drives one event and
-// counts the fake milliseconds until the rendered lines reflect it.
+// fake hc and the real mailbox store announcing through a real process journal, feeding the real
+// owner widget. Each test drives one event and counts the fake milliseconds until the rendered lines
+// reflect it. The follower's early polls are held, as the owner watcher holds them while it has an
+// unsettled child (#310), so a mailbox change is read at the follower's next early poll.
 
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import test from "node:test";
 import type { Component } from "@earendil-works/pi-tui";
 import { agentLabels } from "@jszaday/pelegate/services/shared/hc-labels";
 import { StatusTrackerService } from "@jszaday/pelegate/services/status-tracker";
+import {
+  createProcessJournal,
+  type ProcessJournal,
+} from "@jszaday/pelegate/store/journal-notifier";
 import type { UiTheme } from "../src/ui/herdsman-presentation.ts";
 import { createOwnerStatusWidget, type WidgetHost } from "../src/ui/status-widget.ts";
 import { serviceWorld, type ServiceWorld } from "@jszaday/pelegate/testing/service-harness";
@@ -16,7 +23,7 @@ import {
   type Launched,
   settle,
 } from "@jszaday/pelegate/testing/status-world";
-import { settingsWith } from "@jszaday/pelegate/testing/store-fixtures";
+import { agentState, settingsWith } from "@jszaday/pelegate/testing/store-fixtures";
 
 const plainTheme: UiTheme = { fg: (_color, text) => text, bold: (text) => text };
 type Factory = (tui: { requestRender(): void }, theme: UiTheme) => Component;
@@ -39,7 +46,7 @@ class RenderingHost implements WidgetHost {
 
 /** Fake ms per step while waiting for a render; small enough to resolve the latencies measured. */
 const STEP_MS = 10;
-/** Real ms granted to fs.watch per step, so watcher events land before the fake clock moves on. */
+/** Real ms granted to the journal's fs.watch per step, so its events land before the fake clock moves on. */
 const FS_GRACE_MS = 5;
 /** Give up after this much fake time: the widget never showed the change. */
 const GIVE_UP_MS = 40_000;
@@ -47,10 +54,40 @@ const GIVE_UP_MS = 40_000;
 const realPause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 async function world(t: test.TestContext, patch: Parameters<typeof settingsWith>[0] = {}) {
-  const w = serviceWorld({ settings: settingsWith(patch) });
+  let journal: ProcessJournal | undefined;
+  const w = serviceWorld({
+    settings: settingsWith(patch),
+    notices: { announce: (change) => journal?.notices.announce(change) },
+  });
   t.after(w.cleanup);
+  journal = createProcessJournal({
+    dataRoot: w.dir,
+    settings: () => w.settings,
+    clock: w.clock,
+    host: () => ({ ok: true, hostId: "host-a", hostname: "alpha" }),
+    runId: () => randomUUID(),
+    pid: process.pid,
+    version: "test",
+  });
+  t.after(() => journal?.close());
+  // A write in another scope opens this process's series first, as the owner's first write of a
+  // session does, so the follower has a journal to watch.
+  const primer = w.store.locate("another-scope", "primer");
+  w.store.claim(primer)();
+  w.store.writeState(primer, agentState({ scopeId: "another-scope", label: "primer" }));
+  await settle();
+  const { follower } = journal;
+  follower.poll(); // the baseline, as the owner watcher's start polls first
+  // The owner watcher's poll, and its hold on the early polls while it has an unsettled child.
+  const poll = w.clock.setInterval(() => follower.poll(), w.settings.mailbox.watchFallbackPollMs);
+  t.after(() => poll.cancel());
+  t.after(follower.wakeOnChange());
+  // The primer's own early poll, if its watch event came late, runs before anything is measured.
+  await realPause(FS_GRACE_MS);
+  await w.clock.advanceAsync(w.settings.journal.wakeMinIntervalMs);
   const tracker = new StatusTrackerService({
     ...w.deps,
+    journal: { follower, reconcile: w.journal.reconcile },
     hc: w.hc,
     store: w.store,
     sessions: new FakeSessions(),
@@ -154,10 +191,15 @@ async function launchLikeDelegation(w: ServiceWorld): Promise<Launched> {
 test("latency: each event renders within its window, spinners animate, idle leaves no timer", async (t) => {
   const { w, host } = await world(t);
   const ui = w.settings.ui;
-  // An hc event is applied at once; a mailbox change is read after the reload window, and fs.watch
-  // gets one step of real time to report it.
+  // An hc event is applied at once; a mailbox change is read at the follower's next early poll, at
+  // most journal.wakeMinIntervalMs after the last, then after the reload window, and the journal's
+  // fs.watch gets one step of real time to report it.
   const hcBound = ui.redrawCoalesceMs;
-  const mailboxBound = ui.statusReloadCoalesceMs + ui.redrawCoalesceMs + STEP_MS;
+  const mailboxBound =
+    w.settings.journal.wakeMinIntervalMs +
+    ui.statusReloadCoalesceMs +
+    ui.redrawCoalesceMs +
+    STEP_MS;
   const idleTimers = w.clock.pending;
   const took: Record<string, number> = {};
 

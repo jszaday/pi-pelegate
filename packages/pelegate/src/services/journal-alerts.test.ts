@@ -1,4 +1,4 @@
-// The owner's journal alerts in journal mode (#281, docs/design-mailbox-journal.md section 7.2). The
+// The owner's journal alerts (#281, docs/design-mailbox-journal.md section 7.2). The
 // follower, the reconcile scheduler and the attribution are stubs that serve the shapes of their
 // ports, so these tests drive the comparison directly; the OwnerSide tests run it over the real
 // store and journal.

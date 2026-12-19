@@ -1,5 +1,5 @@
 // A writer process for the agreement tests in journal-owner-side.test.ts (#274, ported by #320):
-// this branch's store with the real journal notifier, in journal mode, on the real file system.
+// this branch's store with the real journal notifier, on the real file system.
 // argv[2] is a JSON job:
 //   { dataRoot, scopeId, ownerSessionId, segmentMaxBytes?, frameMaxBytes? }
 // Its agents' states are `exited`, so the owner's health checks leave them alone.
@@ -48,7 +48,6 @@ syncBuiltinESMExports();
 
 const settings = settingsWith({
   journal: {
-    mode: "journal",
     ...(job.segmentMaxBytes === undefined ? {} : { segmentMaxBytes: job.segmentMaxBytes }),
     ...(job.frameMaxBytes === undefined ? {} : { frameMaxBytes: job.frameMaxBytes }),
     // Rotation never removes a segment the parent has not read yet: compaction is not under test.

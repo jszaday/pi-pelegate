@@ -3,7 +3,7 @@
 // the journal file system. Nothing in a running session calls it yet (slice 6 wires it).
 //
 // A newer major is reported as `newer-major` and nothing is written (7.3). Raising the one issue
-// that names the cause and action, and staying in scan mode, is the caller's job in slice 6.
+// that names the cause and action, and writing no notices, is the caller's job in slice 6.
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { isFileSystemError, isNotFound, type JournalFs } from "./fs.ts";
@@ -171,7 +171,7 @@ function invalidMarker(path: string, why: string): MarkerRead {
     failure: failure(
       "marker-invalid",
       `the journal marker ${path} ${why}`,
-      "inspect the file; it is never overwritten here. Remove it only once no session runs a journal build, or set journal.mode to scan",
+      "inspect the file; it is never overwritten here. Remove it only once no session runs a journal build",
     ),
   };
 }
@@ -202,7 +202,7 @@ function readMarker(fs: JournalFs, journalDir: string): MarkerRead {
       failure: failure(
         "newer-major",
         `the journal is format major ${major} and this build reads major ${FORMAT_MAJOR}; it was left untouched`,
-        "upgrade this session to a build that reads the newer journal; until then it stays in scan mode",
+        "upgrade this session to a build that reads the newer journal; until then it neither writes nor reads notices, and finds changes by the reconcile scan",
         { foundMajor: major, supportedMajor: FORMAT_MAJOR },
       ),
     };
@@ -247,7 +247,7 @@ function checkHostId(hostId: string): MigrationFailure | undefined {
   return failure(
     "host-id-unavailable",
     `the host identifier "${hostId}" is not usable as a directory name: a host identifier ${HOST_ID_RULE}`,
-    "set PELEGATE_HOST_ID to a value that follows that rule, or fix the per-host state file; the session stays in scan mode",
+    "set PELEGATE_HOST_ID to a value that follows that rule, or fix the per-host state file; until then the session writes no notices",
   );
 }
 
@@ -263,14 +263,14 @@ function claimFailure(claim: Exclude<MigrationClaim, { kind: "claimed" }>): Migr
       return failure(
         "held-other-host",
         `the journal migration lock is held by host ${claim.hostId}${claim.runId ? ` (run ${claim.runId})` : ""}`,
-        `ask that host's owner to finish the migration or remove the lock; ${staleHostRecovery(claim.hostId, "the journal-migration lock directory under the locks directory")}; this session stays in scan mode`,
+        `ask that host's owner to finish the migration or remove the lock; ${staleHostRecovery(claim.hostId, "the journal-migration lock directory under the locks directory")}; until then this session writes no notices`,
         { holderHostId: claim.hostId, ...(claim.runId ? { holderRunId: claim.runId } : {}) },
       );
     case "unverifiable":
       return failure(
         "unverifiable",
         `the journal migration lock cannot be verified: ${claim.cause}`,
-        "inspect the journal-migration entry under the locks directory and remove it if no pelegate process is running; this session stays in scan mode",
+        "inspect the journal-migration entry under the locks directory and remove it if no pelegate process is running; until then this session writes no notices",
       );
   }
 }
@@ -379,7 +379,7 @@ function migrateUnderLock(o: MigrateOptions): MigrationResult {
       return failure(
         "held-other-host",
         `the journal migration was started by host ${abandoned.hostId} (run ${abandoned.runId}) and not finished`,
-        `ask that host's owner to finish it; ${staleHostRecovery(abandoned.hostId, "the journal marker format.json")}; this session stays in scan mode`,
+        `ask that host's owner to finish it; ${staleHostRecovery(abandoned.hostId, "the journal marker format.json")}; until then this session writes no notices`,
         { holderHostId: abandoned.hostId, holderRunId: abandoned.runId },
       );
     }
@@ -471,7 +471,7 @@ function removeAbandonedEpoch(o: CommonOptions, epoch: string): MigrationFailure
 /**
  * Starts a new epoch (7.4): claim, require `ready` at this major, then create the new epoch
  * directory and rewrite the marker `ready` with it (the commit point; the marker never passes
- * through `migrating`, so other sessions stay out of scan mode). A marker already on another epoch
+ * through `migrating`, so other sessions keep following the journal). A marker already on another epoch
  * than `expectedEpoch` means a concurrent bump won: `already-bumped`, nothing written. The old and
  * any stray epoch directories are left for the retention sweep (store/journal-sweep.ts). Steps for `beforeStep`: 1 claim,
  * 2 read the marker, 3 create the directory, 4 rewrite the marker, 5 release.

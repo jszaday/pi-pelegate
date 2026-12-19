@@ -12,13 +12,10 @@ import type { AgentDefinition, DefinitionCatalog } from "../ports/definitions.ts
 import type { HcBackend } from "../ports/hc.ts";
 import type { Clock, Env, IdGen, Logger, Notifier, SignalProcess } from "../ports/runtime.ts";
 import type { Outcome, PeerService } from "../ports/services.ts";
-import type { MailboxChangeSink } from "../ports/store.ts";
 import { RegistryAttribution } from "../store/journal-attribution.ts";
-import type { JournalFollower } from "../ports/journal-follower.ts";
 import type { ReconcileScheduler } from "../ports/journal-reconcile.ts";
 import { createReconcileScheduler } from "../services/journal-reconcile.ts";
 import { createJournalAlerts, type JournalAlerts } from "../services/journal-alerts.ts";
-import { readsNotices } from "../settings/sections/journal.ts";
 import type { ProcessJournal } from "../store/journal-notifier.ts";
 import type { OwnerServices } from "../ports/tool.ts";
 import type { Settings } from "../settings/schema.ts";
@@ -60,8 +57,8 @@ export interface OwnerSideDeps {
 }
 
 export interface Stores {
-  /** The process's change journal, when the root built one (`buildStores` input `journal`). */
-  journal?: ProcessJournal;
+  /** The process's change journal (`buildStores` input `journal`). */
+  journal: ProcessJournal;
   dataRoot: string;
   store: FileMailboxStore;
   evidence: FileEvidenceStore;
@@ -80,12 +77,10 @@ export function buildStores(input: {
   ids: IdGen;
   logger: Logger;
   /**
-   * The process's change-journal notifier (store/journal-notifier.ts), built once by the
-   * composition root and shared by every store it builds. Absent: the stores announce nothing.
+   * The process's change journal (store/journal-notifier.ts), built once by the composition root:
+   * its notifier is the sink of every store it builds, and its follower is the owner's discovery.
    */
-  notices?: MailboxChangeSink;
-  /** The process's journal: its notifier is the stores' sink, and its follower feeds the owner's journal path. */
-  journal?: ProcessJournal;
+  journal: ProcessJournal;
 }): Stores {
   const { dataRoot } = input;
   const store = new FileMailboxStore({
@@ -97,9 +92,7 @@ export function buildStores(input: {
     settings: input.settings,
     clock: input.clock,
     logger: input.logger,
-    ...((input.notices ?? input.journal?.notices)
-      ? { notices: (input.notices ?? input.journal?.notices)! }
-      : {}),
+    notices: input.journal.notices,
   });
   const evidence = new FileEvidenceStore({
     root: join(dataRoot, "evidence"),
@@ -114,13 +107,7 @@ export function buildStores(input: {
     },
   });
   const sessions = new FileSessionReader({ agentDir: input.agentDir, settings: input.settings });
-  return {
-    dataRoot,
-    store,
-    evidence,
-    sessions,
-    ...(input.journal ? { journal: input.journal } : {}),
-  };
+  return { dataRoot, store, evidence, sessions, journal: input.journal };
 }
 
 export const prefixed = (settings: Settings, name: string): string =>
@@ -217,12 +204,12 @@ export class OwnerSide {
   readonly services: OwnerServices;
   readonly #notifier: Notifier;
   readonly #logger: Logger;
-  /** `journal` mode: the session's reconcile scheduler and its journal alerts (#281). */
-  readonly #reconcile: ReconcileScheduler | undefined;
-  readonly #alerts: JournalAlerts | undefined;
+  /** The session's reconcile scheduler and its journal alerts (#281). */
+  readonly #reconcile: ReconcileScheduler;
+  readonly #alerts: JournalAlerts;
 
-  /** The journal alerts in `journal` mode (#281), for diagnostics and the bench; else undefined. */
-  get journalAlerts(): JournalAlerts | undefined {
+  /** The journal alerts (#281), for diagnostics and the bench. */
+  get journalAlerts(): JournalAlerts {
     return this.#alerts;
   }
 
@@ -258,50 +245,44 @@ export class OwnerSide {
       ownerModel: input.ownerModel,
     });
     const delegation = this.delegation;
-    // Journal mode (#281, docs/design-mailbox-journal.md sections 5.6 and 7.2): both consumers
-    // read the process's follower and share one reconcile scheduler; the journal alerts tell the
-    // user when that scan finds changes nothing announced.
+    // Discovery (#281, docs/design-mailbox-journal.md sections 5.6 and 7.2): both consumers read
+    // the process's follower and share one reconcile scheduler; the journal alerts tell the user
+    // when that scan finds changes nothing announced.
     const journal = stores.journal;
-    const mode = common.settings.journal.mode;
-    let reading: { follower: JournalFollower; reconcile: ReconcileScheduler } | undefined;
-    let alerts: JournalAlerts | undefined;
-    if (journal !== undefined && readsNotices(mode)) {
-      const reconcile = createReconcileScheduler({
-        clock: common.clock,
-        logger: common.logger,
-        settings: common.settings,
-        store,
-        scopeId: common.identity.scopeId,
-        follower: journal.follower,
-        writerDropped: () => journal.notices.stats().dropped,
-      });
-      const hostId = journal.hostId();
-      alerts = createJournalAlerts({
-        clock: common.clock,
-        logger: common.logger,
-        settings: common.settings,
-        notifier,
-        follower: journal.follower,
-        reconcile,
-        ...(hostId === undefined
-          ? {}
-          : {
-              attribution: new RegistryAttribution({
-                journalDir: join(stores.dataRoot, "journal"),
-                locksDir: journal.locksDir,
-                hostId,
-                settings: () => common.settings,
-                report: (what, error) =>
-                  common.logger.debug(`journal: reading the ${what} failed`, {
-                    error: errorText(error),
-                  }),
-              }),
+    const reconcile = createReconcileScheduler({
+      clock: common.clock,
+      logger: common.logger,
+      settings: common.settings,
+      store,
+      scopeId: common.identity.scopeId,
+      follower: journal.follower,
+      writerDropped: () => journal.notices.stats().dropped,
+    });
+    const hostId = journal.hostId();
+    this.#alerts = createJournalAlerts({
+      clock: common.clock,
+      logger: common.logger,
+      settings: common.settings,
+      notifier,
+      follower: journal.follower,
+      reconcile,
+      ...(hostId === undefined
+        ? {}
+        : {
+            attribution: new RegistryAttribution({
+              journalDir: join(stores.dataRoot, "journal"),
+              locksDir: journal.locksDir,
+              hostId,
+              settings: () => common.settings,
+              report: (what, error) =>
+                common.logger.debug(`journal: reading the ${what} failed`, {
+                  error: errorText(error),
+                }),
             }),
-      });
-      reading = { follower: journal.follower, reconcile };
-    }
-    this.#reconcile = reading?.reconcile;
-    this.#alerts = alerts;
+          }),
+    });
+    this.#reconcile = reconcile;
+    const reading = { follower: journal.follower, reconcile };
     this.status = new StatusTrackerService({
       ...common,
       hc,
@@ -310,14 +291,12 @@ export class OwnerSide {
       notifier,
       closeFinished: (label, runId, signal) => delegation.closeAfterResult(label, runId, signal),
       ...(input.localIdle ? { localIdle: input.localIdle } : {}),
-      // The tracker never polls the follower; the owner watcher's journal path does.
-      ...(reading ? { journal: reading } : {}),
+      // The tracker never polls the follower; the owner watcher does.
+      journal: reading,
     });
-    // TODO(#320): the scan path the watcher and the tracker take without `journal` (scan mode) is a
-    // transition escape hatch; remove it with that mode.
     this.messaging = new MessagingServiceImpl({
       ...common,
-      ...(reading ? { journal: reading } : {}),
+      journal: reading,
       store,
       evidence,
       hc,
@@ -350,7 +329,7 @@ export class OwnerSide {
           ...common,
           recovery: this.recovery,
           notifier,
-          ...(stores.journal ? { journal: stores.journal } : {}),
+          journal: stores.journal,
         })
       : undefined;
     this.peers = input.peerService
@@ -385,17 +364,17 @@ export class OwnerSide {
     const report = await this.recovery.recover(signal);
     for (const issue of report.issues) this.#notifier.alert(issue, "warning");
     if (signal.aborted) return;
-    // Journal mode: the alerts subscribe before anything polls the follower, so they hear its first
+    // The alerts subscribe before anything polls the follower, so they hear its first
     // batch; the watcher's start polls it before its first walk (section 7.1); the scheduler starts
     // after both consumers. Its start scan runs on a timer a turn later, so a scheduler started
     // first would still reach them; the order only states the intent.
-    await this.#alerts?.start(signal);
+    await this.#alerts.start(signal);
     if (signal.aborted) return;
     await this.status.start(signal);
     if (signal.aborted) return;
     await this.messaging.start(signal);
     if (signal.aborted) return;
-    await this.#reconcile?.start(signal);
+    await this.#reconcile.start(signal);
     if (signal.aborted) return;
     await this.retention?.start(signal);
     if (signal.aborted) return;
@@ -409,8 +388,8 @@ export class OwnerSide {
       ["dispose the delegation", () => this.delegation.dispose()],
       ["stop retention", () => this.retention?.stop()],
       ["stop messaging", () => this.messaging.stop()],
-      ["stop the reconcile scan", () => this.#reconcile?.stop()],
-      ["stop the journal alerts", () => this.#alerts?.stop()],
+      ["stop the reconcile scan", () => this.#reconcile.stop()],
+      ["stop the journal alerts", () => this.#alerts.stop()],
       ["stop the status tracker", () => this.status.stop()],
     ]);
   }

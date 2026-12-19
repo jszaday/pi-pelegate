@@ -500,6 +500,7 @@ test("resume during closeOnResultDelayMs closes the settled terminal first; the 
   const first = await settledAgent(world, "worker", { open: true });
   const tracker = new StatusTrackerService({
     ...world.w.deps,
+    journal: world.w.journal,
     hc: world.w.hc,
     store: world.w.store,
     sessions: new FakeSessions(),

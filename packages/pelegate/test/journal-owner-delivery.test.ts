@@ -1,4 +1,4 @@
-// The owner watcher's journal path end to end (#279): the real store announcing through the real
+// The owner watcher's discovery end to end (#279): the real store announcing through the real
 // process journal, the real follower, the real reconcile scheduler and the real watcher. A record whose
 // notice was dropped (written by a store with no journal hook, as an older build or a lost append
 // leaves it) is delivered by the reconcile scan within journal.reconcileMs; with its notice it is
@@ -21,8 +21,7 @@ import { settingsWith } from "./support/store-fixtures.ts";
 type Hooks = { after(fn: () => unknown): void };
 
 async function session(t: Hooks) {
-  // The follower reads nothing in scan mode; this is journal mode's path (#281).
-  const settings = settingsWith({ journal: { mode: "journal" } });
+  const settings = settingsWith();
   const base = serviceWorld({ settings });
   t.after(base.cleanup);
   const journal = createProcessJournal({

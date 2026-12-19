@@ -23,28 +23,23 @@
 //   scan (core/usage.ts). A hidden row's descendants that are still shown attach to its nearest
 //   shown ancestor, or become top-level rows.
 // - Freshness: hc events apply at once; a mailbox change re-reads the mailboxes after
-//   `ui.statusReloadCoalesceMs`, so a burst of writes costs one read. `watchAll` (scoped to
-//   this session's tree, with the content of each mailbox) sees every write at once through a
-//   watch of its own on each mailbox, a new or removed mailbox through the root, and polls as the
-//   fallback; descendants share this scope. A change that names its mailbox re-reads only that
-//   agent (#211, see `#load`); an anonymous watch event and the periodic scan read them all. A
-//   reload that finds nothing changed redraws nothing. An hc terminal of a run with
-//   no row yet also triggers a read, for a first launch before the root existed. A finished row
-//   that lingers is hidden by a timer at its linger end. The periodic scan stays as the last
-//   fallback. With no agent shown, neither timer exists. The owner watcher's processed marks do
-//   not wait for any of these: it calls `noteMailboxChange` after saving one (#141), through the
-//   same coalesced read, so a row settling on that mark is not left to a file-system
-//   notification.
-// - The change journal (#280, docs/design-mailbox-journal.md section 13, slice 7): given
-//   `journal`, the tracker hears the process's journal follower instead of the store watch. Each
-//   mailbox a batch names goes to `noteMailboxChange` (through `MailboxStore.mailboxNamed`), so a reload reads only the own
+//   `ui.statusReloadCoalesceMs`, so a burst of writes costs one read. A change that names its
+//   mailbox re-reads only that agent (#211, see `#load`); an anonymous change and the periodic scan
+//   read them all. A reload that finds nothing changed redraws nothing. An hc terminal of a run
+//   with no row yet also triggers a read, for a first launch whose state no notice has named yet. A
+//   finished row that lingers is hidden by a timer at its linger end. The periodic scan stays as
+//   the last fallback. With no agent shown, neither timer exists. The owner watcher's processed
+//   marks do not wait for any of these: it calls `noteMailboxChange` after saving one (#141),
+//   through the same coalesced read, so a row settling on that mark is not left to its notice.
+// - Mailbox changes come from the change journal (#280, docs/design-mailbox-journal.md section
+//   13, slice 7): the tracker hears the process's journal follower. Each mailbox a batch names goes
+//   to `noteMailboxChange` (through `MailboxStore.mailboxNamed`), so a reload reads only the own
 //   children the batch named (plus those #211's rule re-reads); descendants below them keep their
 //   own rule in `#loadDescendants`, which ignores names. A batch with reconcile reasons, and every
 //   reconcile scan (journal-reconcile.ts), read every mailbox: they mean the journal may have
 //   missed a change, and a missed record with no state write is found only by a full read. A batch
 //   of a journal not followed (`active` false) names nothing, so it reads nothing; the reconcile
 //   scheduler's recovery scan covers the return, and the periodic scan stays the last fallback.
-//   Without `journal` (scan mode) the store watch drives reloads as before.
 // - hc events carry a sequence number. An event at or below the last snapshot's, or at or below
 //   the last event applied for its terminal, is already reflected and is dropped: replayed after a
 //   reconnect, a stale `finished` would otherwise settle a live agent.
@@ -136,14 +131,13 @@ export interface StatusTrackerDeps extends CommonDeps {
    */
   localIdle?: () => boolean | undefined;
   /**
-   * The change journal as the source of mailbox changes, in place of the store watch (#280): the
-   * process's follower names changed mailboxes, and the session's reconcile scheduler (#278) says
-   * when the journal may have missed one. `start` subscribes to both, so the root starts the
-   * scheduler after it (a scheduler with no subscriber skips its scans). The tracker never polls
-   * the follower; the owner watcher's journal path does, so pass `journal` to both. Absent: the
-   * store watch, as in `scan` mode.
+   * The change journal as the source of mailbox changes (#280): the process's follower names
+   * changed mailboxes, and the session's reconcile scheduler (#278) says when the journal may have
+   * missed one. `start` subscribes to both, so the root starts the scheduler after it (a scheduler
+   * with no subscriber skips its scans). The tracker never polls the follower; the owner watcher
+   * does, so pass the same `journal` to both.
    */
-  journal?: { follower: JournalFollower; reconcile: ReconcileScheduler };
+  journal: { follower: JournalFollower; reconcile: ReconcileScheduler };
 }
 
 interface Agent {
@@ -217,7 +211,7 @@ export class StatusTrackerService implements StatusTracker {
    * state is unchanged.
    */
   readonly #changed = new Set<MailboxId>();
-  /** An unnamed change (a store watch event) arrived since the last coalesced read: read everything. */
+  /** An unnamed change (a reconcile reason or scan) arrived since the last coalesced read: read everything. */
   #anonymous = false;
   #lingerTimer: { at: number; handle: TimerHandle } | undefined;
   /** Seq of the last hc snapshot; events at or below it are already in it. */
@@ -234,7 +228,7 @@ export class StatusTrackerService implements StatusTracker {
   async start(signal?: AbortSignal): Promise<void> {
     if (this.#guard !== undefined && !this.#guard.disposed) return;
     if (signal?.aborted) return;
-    const { clock, logger, identity, hc, store, settings } = this.#d;
+    const { clock, logger, identity, hc, settings } = this.#d;
     const guard = new LifecycleGuard("status-tracker", clock, logger);
     this.#guard = guard;
     this.#runStartedAt = clock.now();
@@ -268,21 +262,10 @@ export class StatusTrackerService implements StatusTracker {
     this.#load();
     this.#project();
     const { journal } = this.#d;
-    if (journal === undefined) {
-      // TODO(#320): the store watch drives reloads only in scan mode, the transition's escape
-      // hatch; remove it with that mode.
-      guard.own(
-        store.watchAll(
-          guard.callback(() => this.#onStoreChange()),
-          { scopeId: identity.scopeId, content: true },
-        ),
-      );
-    } else {
-      guard.own(
-        journal.follower.subscribe(guard.callback((batch: JournalBatch) => this.#onBatch(batch))),
-      );
-      guard.own(journal.reconcile.subscribe(guard.callback(() => this.noteMailboxChange())));
-    }
+    guard.own(
+      journal.follower.subscribe(guard.callback((batch: JournalBatch) => this.#onBatch(batch))),
+    );
+    guard.own(journal.reconcile.subscribe(guard.callback(() => this.noteMailboxChange())));
     const subscription = hc.subscribe(
       { labels: { [LABEL_SCOPE]: identity.scopeId } },
       guard.callback((item: HcStreamItem) => this.#onItem(item)),
@@ -570,8 +553,7 @@ export class StatusTrackerService implements StatusTracker {
       this.#terms.set(address, term);
       this.#goneRuns.delete(term.labels[LABEL_RUN] ?? "");
       // Launch writes the agent state before it runs the terminal, so a terminal of a run with no
-      // row yet is a launch whose state is already on disk. Read it now: watchAll cannot see the
-      // first mailbox under a root that did not exist when it started, until its poll.
+      // row yet is a launch whose state is already on disk. Read it now, before its notice is polled.
       const run = term.labels[LABEL_RUN];
       if (run !== undefined && ![...this.#views.values()].some((v) => v.state.runId === run))
         this.#onStoreChange();
@@ -635,8 +617,8 @@ export class StatusTrackerService implements StatusTracker {
   // -- mailbox input --------------------------------------------------------------------------
 
   /**
-   * The owner wrote a mailbox change this tracker shows (a processed mark): re-read through the
-   * same coalesced path as a store watch, without depending on a file-system notification.
+   * A mailbox changed: a journal batch named it, a reconcile scan ran (no mailbox), or the owner
+   * wrote a change this tracker shows (a processed mark), which is then not left to its notice.
    */
   noteMailboxChange(mailbox?: MailboxId): void {
     if (mailbox !== undefined) this.#changed.add(mailbox);
@@ -644,7 +626,7 @@ export class StatusTrackerService implements StatusTracker {
   }
 
   /**
-   * One journal follower batch (`journal` only, see the header): its reconcile reasons ask for a
+   * One journal follower batch (see the header): its reconcile reasons ask for a
    * full read, and each mailbox it names for a read of that agent. A notice names a mailbox by its
    * directory name, which `MailboxStore.mailboxNamed` maps to the store's id, and names one of any
    * scope; one outside ours costs a reload that finds nothing to read.
@@ -659,8 +641,8 @@ export class StatusTrackerService implements StatusTracker {
 
   /**
    * A mailbox changed: re-read once the burst is over (`ui.statusReloadCoalesceMs`). A change that
-   * names its mailbox (`named`) reads only that one (#211, see `#load`); an anonymous one, as
-   * the store watch is today, reads every mailbox, and so does a burst that holds any anonymous one.
+   * names its mailbox (`named`) reads only that one (#211, see `#load`); an anonymous one (a
+   * reconcile reason or scan) reads every mailbox, and so does a burst that holds any anonymous one.
    */
   #onStoreChange(named = false): void {
     const guard = this.#guard;
@@ -716,8 +698,7 @@ export class StatusTrackerService implements StatusTracker {
       // #reconcile (settleDeadAgent re-reads fresh and checks run, core and lifecycle), and the
       // health and blocked notices (a stale view can only delay or add a notice). The spend
       // ceiling in #attendSpend re-reads the file before it interrupts. On NFS a state another host
-      // wrote can be up to mailbox.stateCacheMaxMs late; the watch signature that triggers a
-      // reload is stat based too, so it has the same window.
+      // wrote can be up to mailbox.stateCacheMaxMs late.
       scope = store.scan(identity.scopeId, { cached: true }).entries;
     } catch (error) {
       this.#stale = true;

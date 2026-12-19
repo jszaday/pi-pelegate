@@ -31,7 +31,7 @@ if (
 }
 const QUEUE_MAX = 16; // the schema's minimum, so a burst overflows it cheaply
 const BURST = mode === "overflow-close" ? QUEUE_MAX + 24 : 5;
-const settings = settingsWith({ journal: { mode: "journal", queueMaxNotices: QUEUE_MAX } });
+const settings = settingsWith({ journal: { queueMaxNotices: QUEUE_MAX } });
 const clock = {
   now: () => Date.now(),
   setTimeout: (fn: () => void, ms: number) => {

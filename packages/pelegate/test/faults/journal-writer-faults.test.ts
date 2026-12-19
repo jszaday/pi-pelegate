@@ -52,7 +52,7 @@ const logger = (): Logger => ({
 });
 
 function build(extra: Record<string, unknown> = {}) {
-  journal = { mode: "journal", retryMs: RETRY_MS, ...extra };
+  journal = { retryMs: RETRY_MS, ...extra };
   const settings = settingsWith({ journal: journal as never });
   notifier = createJournalNotifier({
     dataRoot: dir,
@@ -105,7 +105,7 @@ test("journal directory unwritable: the store write succeeds, one issue, no fs c
   assert.equal(store.readState(box())?.label, "worker", "the store write is intact");
   assert.equal(warnings.length, 1);
   assert.match(warnings[0]!, /EACCES/);
-  assert.match(warnings[0]!, /journal\.mode to scan/, "names the action");
+  assert.match(warnings[0]!, /check that the data root is writable/, "names the action");
   assert.equal(notifier.stats().state, "failing");
   assert.equal(notifier.stats().failures, 1);
 
@@ -234,7 +234,7 @@ test("ENOSPC on append: one issue, quiet window, then a NEW series; the old one 
   assert.equal(warnings.length, 1);
   assert.match(warnings[0]!, /journal notice write failed/);
   assert.match(warnings[0]!, /ENOSPC/);
-  assert.match(warnings[0]!, /free space under the data root or set journal\.mode to scan/);
+  assert.match(warnings[0]!, /free space under the data root/);
   assert.equal(notifier.stats().state, "failing");
   assert.deepEqual(
     readRegistry(dir).map((r) => (r.stats as { state: string }).state),
@@ -369,7 +369,7 @@ test("migration lock held by another host: the write succeeds, one issue names t
   assert.equal(claims, 1, "one non-waiting attempt");
   assert.equal(warnings.length, 1);
   assert.match(warnings[0]!, /host-z/);
-  assert.match(warnings[0]!, /journal\.mode|scan mode/);
+  assert.match(warnings[0]!, /writes no notices/);
   assert.equal(existsSync(join(dir, "journal", "format.json")), false, "nothing was written");
 
   fs.reset();

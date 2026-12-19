@@ -1,5 +1,5 @@
-// The writer side of the mailbox change journal, in every mode but scan (docs/design-mailbox-journal.md
-// sections 5.1, 5.2, 5.5 and 8; #254). One notifier per process receives every store write after
+// The writer side of the mailbox change journal (docs/design-mailbox-journal.md sections 5.1, 5.2,
+// 5.5 and 8; #254). One notifier per process receives every store write after
 // the durable step and appends one notice to this process's series. It never throws and never
 // blocks a write on a broken journal: any failure moves it to `failing`, raises one issue, and no
 // series is opened and no notice is written for `journal.retryMs` (the failed series' registry
@@ -10,10 +10,7 @@
 // The series opens lazily on the first announced write, so a process that never writes creates
 // nothing. Opening runs the migration with one non-waiting lock attempt, claims the series lock
 // (held for the life of the process, so the retention sweep can rely on it) and writes the presence
-// record `<journal>/registry/<host>/<series>.json`, refreshed on a timer. `journal.mode` = `scan`
-// makes every announce a no-op that never touches the disk. A switch to `scan` while the process runs
-// leaves an open series open and does not stop either refresh (the open series' and a failed one's):
-// both continue until close, with state `off` on the record, so a switch back resumes the series.
+// record `<journal>/registry/<host>/<series>.json`, refreshed on a timer.
 //
 // Dropped notices are evidence for the owner's alerts (#271): a miss a drop explains must not be
 // blamed on an older build. The registry record carries the drop count; the first drop of a healthy
@@ -271,8 +268,6 @@ class Notifier implements JournalNotifier {
     try {
       if (this.#closed) return;
       const { journal } = this.#o.settings();
-      // TODO(#320): scan mode, which writes no journal, is a transition escape hatch.
-      if (journal.mode === "scan") return;
       if (!MAILBOX_DIR_PATTERN.test(basename(change.mailbox))) return;
       if (this.#queue.length >= journal.queueMaxNotices) {
         this.#drop(1);
@@ -291,7 +286,7 @@ class Notifier implements JournalNotifier {
       // A defect in the journal must never reach the store write that called it.
       this.#failures++;
       this.#raise(
-        `journal notice write failed (${message(error)}); sessions fall back to the reconcile scan within journal.reconcileMs; report this defect, or set journal.mode to scan`,
+        `journal notice write failed (${message(error)}); sessions fall back to the reconcile scan within journal.reconcileMs; report this defect`,
       );
     }
   }
@@ -306,7 +301,7 @@ class Notifier implements JournalNotifier {
       } catch (error) {
         this.#failures++;
         this.#raise(
-          `journal notice write failed (${message(error)}); sessions fall back to the reconcile scan within journal.reconcileMs; report this defect, or set journal.mode to scan`,
+          `journal notice write failed (${message(error)}); sessions fall back to the reconcile scan within journal.reconcileMs; report this defect`,
         );
       }
     }
@@ -350,7 +345,7 @@ class Notifier implements JournalNotifier {
     this.#queueFullIssued = true;
     try {
       this.#o.logger?.warn(
-        `journal queue is full (${max} notices): new notices are dropped until it drains and sessions fall back to the reconcile scan within journal.reconcileMs; raise journal.queueMaxNotices if bursts of writes are expected, or set journal.mode to scan`,
+        `journal queue is full (${max} notices): new notices are dropped until it drains and sessions fall back to the reconcile scan within journal.reconcileMs; raise journal.queueMaxNotices if bursts of writes are expected`,
       );
     } catch {}
   }
@@ -388,14 +383,14 @@ class Notifier implements JournalNotifier {
   #closeQueue(): void {
     const pending = this.#queue.length;
     if (pending === 0) return;
-    if (!this.#inRetryWindow() && this.#o.settings().journal.mode !== "scan") {
+    if (!this.#inRetryWindow()) {
       this.flush();
       return;
     }
     this.#queue = [];
     this.#drop(pending);
     // An episode that already warned (queue full, or a failure issue) is not warned about twice.
-    const text = `journal closed with ${pending} pending notices that could not be written (the journal is failing or off): they are dropped and sessions fall back to the reconcile scan within journal.reconcileMs`;
+    const text = `journal closed with ${pending} pending notices that could not be written (the journal is failing): they are dropped and sessions fall back to the reconcile scan within journal.reconcileMs`;
     try {
       if (this.#issued || this.#queueFullIssued) this.#o.logger?.info(text);
       else this.#o.logger?.warn(text);
@@ -403,7 +398,7 @@ class Notifier implements JournalNotifier {
   }
 
   #state(): NotifierState {
-    if (this.#closed || this.#o.settings().journal.mode === "scan") return "off";
+    if (this.#closed) return "off";
     if (this.#open) return "open";
     return this.#failedAt === undefined ? "idle" : "failing";
   }
@@ -411,7 +406,6 @@ class Notifier implements JournalNotifier {
   #announce({ change, at }: Queued, retried = false): void {
     if (this.#closed) return;
     const { journal } = this.#o.settings();
-    if (journal.mode === "scan") return;
     const mailbox = basename(change.mailbox);
     if (!MAILBOX_DIR_PATTERN.test(mailbox)) return;
     if (!this.#open) {
@@ -456,7 +450,7 @@ class Notifier implements JournalNotifier {
       }
       this.#drop(1);
       this.#fail(
-        `journal notice write failed (${message(error)}); sessions fall back to the reconcile scan within journal.reconcileMs; free space under the data root or set journal.mode to scan`,
+        `journal notice write failed (${message(error)}); sessions fall back to the reconcile scan within journal.reconcileMs; free space under the data root`,
       );
       return;
     }
@@ -474,7 +468,7 @@ class Notifier implements JournalNotifier {
     const resolved = this.#host ? { ok: true as const, ...this.#host } : this.#o.host();
     if (!resolved.ok) {
       this.#fail(
-        `journal unavailable (${resolved.message}); no notices are written and sessions fall back to the reconcile scan within journal.reconcileMs; fix the host identifier or set journal.mode to scan`,
+        `journal unavailable (${resolved.message}); no notices are written and sessions fall back to the reconcile scan within journal.reconcileMs; fix the host identifier`,
       );
       return false;
     }
@@ -497,7 +491,7 @@ class Notifier implements JournalNotifier {
     });
     if (migration.status !== "ready") {
       this.#fail(
-        `journal unavailable (${migration.cause}); no notices are written and sessions fall back to the reconcile scan within journal.reconcileMs; ${migration.action}; this session retries after journal.retryMs, or set journal.mode to scan to stop the attempts`,
+        `journal unavailable (${migration.cause}); no notices are written and sessions fall back to the reconcile scan within journal.reconcileMs; ${migration.action}; this session retries after journal.retryMs`,
       );
       return false;
     }
@@ -568,7 +562,7 @@ class Notifier implements JournalNotifier {
       this.#removeRegistry(registryPath);
       this.#removeSeriesDir(seriesDir, series);
       this.#fail(
-        `journal unavailable (${message(error)}); no notices are written and sessions fall back to the reconcile scan within journal.reconcileMs; check the permissions and free space of the data root, or set journal.mode to scan; this session retries after journal.retryMs`,
+        `journal unavailable (${message(error)}); no notices are written and sessions fall back to the reconcile scan within journal.reconcileMs; check the permissions and free space of the data root; this session retries after journal.retryMs`,
       );
       return false;
     }
@@ -616,7 +610,7 @@ class Notifier implements JournalNotifier {
       if (strict) throw error;
       this.#failures++;
       this.#raise(
-        `journal presence record could not be refreshed (${message(error)}); other sessions may count this one as gone and fall back to the reconcile scan within journal.reconcileMs; check the permissions and free space of the data root, or set journal.mode to scan`,
+        `journal presence record could not be refreshed (${message(error)}); other sessions may count this one as gone and fall back to the reconcile scan within journal.reconcileMs; check the permissions and free space of the data root`,
       );
     }
   }

@@ -52,7 +52,7 @@ export interface OwnerMcpDeps extends OwnerSideDeps {
   pelegateVersion: string;
   settings: Settings;
   /** The process's change journal (cli/main.ts builds and closes it); its notifier is the store's sink. */
-  journal?: ProcessJournal;
+  journal: ProcessJournal;
   /** The owner's identity: role owner, the Claude session id as session and scope, depth 0. */
   identity: SelfIdentity;
   hc: HcBackend;
@@ -88,7 +88,7 @@ export function openOwnerMcp(deps: OwnerMcpDeps): OwnerMcp {
     clock: deps.clock,
     ids: deps.ids,
     logger,
-    ...(deps.journal ? { journal: deps.journal } : {}),
+    journal: deps.journal,
   });
   // This server keeps the session id it was spawned with while `hook rewake` gets a new one after
   // /clear, so the queue is keyed by the hc terminal both share (ownerWakeKey); outside hc it falls

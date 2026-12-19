@@ -30,7 +30,7 @@ test("journal defaults and bounds are those of design section 12.8", () => {
     queueMaxNotices: [1024, 16, 65536],
     wakeMinIntervalMs: [100, 0, 1000],
   };
-  const journal = FIELDS.filter((f) => f.section === "journal" && f.name !== "mode");
+  const journal = FIELDS.filter((f) => f.section === "journal");
   assert.deepEqual(journal.map((f) => f.name).sort(), Object.keys(want).sort());
   for (const f of journal) {
     const [def, min, max] = want[f.name]!;
@@ -39,19 +39,16 @@ test("journal defaults and bounds are those of design section 12.8", () => {
   }
 });
 
-test("journal.mode is scan or journal, defaults to journal (#281: the hard cut of design section 12.6) and rejects every other value", () => {
-  assert.equal(DEFAULTS.journal.mode, "journal");
-  for (const mode of ["scan", "journal"])
-    assert.equal(
-      resolveSettings({ journal: { mode } }, undefined, false).settings.journal.mode,
-      mode,
-    );
-  assert.equal(FIELD_BY_KEY.get("journal.mode")!.projectOverridable, false);
-  for (const bad of ["auto", "shadow", "mixed", "Journal", "", 1]) {
-    const r = resolveSettings({ journal: { mode: bad } }, undefined, false);
-    assert.equal(r.settings.journal.mode, DEFAULTS.journal.mode, String(bad));
-    assert.match(msgs(r), /journal\.mode/, String(bad));
+// #320 removed `journal.mode` before any release carried it: a settings file that still names it
+// gets what any unknown key gets, and the rest of the section still applies.
+test("a leftover journal.mode is an unknown key, reported and ignored", () => {
+  for (const mode of ["scan", "journal", "shadow"]) {
+    const r = resolveSettings({ journal: { mode, reconcileMs: 120000 } }, undefined, false);
+    assert.match(msgs(r), /unknown key "journal\.mode" ignored/, mode);
+    assert.equal("mode" in r.settings.journal, false, mode);
+    assert.equal(r.settings.journal.reconcileMs, 120000, mode);
   }
+  assert.equal(FIELD_BY_KEY.get("journal.mode"), undefined);
 });
 
 test("the settings and the format agree: two frame prefixes are the reserve, and the cap minimum holds a maximal header", () => {

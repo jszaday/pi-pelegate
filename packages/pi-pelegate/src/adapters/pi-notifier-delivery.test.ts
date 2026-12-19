@@ -85,7 +85,13 @@ function rig(t: { after(fn: () => unknown): void }) {
     });
     notifier.attach();
     pi.emit("turn_start", ctxFor(pi));
-    const watcher = new OwnerWatcher({ ...w.deps, store: w.store, notifier, kinds: KINDS });
+    const watcher = new OwnerWatcher({
+      ...w.deps,
+      journal: w.journal,
+      store: w.store,
+      notifier,
+      kinds: KINDS,
+    });
     return { notifier, watcher };
   };
   return { w, pi, make };

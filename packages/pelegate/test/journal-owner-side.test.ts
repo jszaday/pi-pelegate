@@ -1,7 +1,6 @@
-// The owner side in journal mode, end to end (#281, docs/design-mailbox-journal.md sections
-// 5.6 and 7.2): `OwnerSide` as the roots build it, over the real store announcing through a real
-// process journal, the real follower, reconcile scheduler, discovery mode, owner watcher and status
-// tracker. A child that announces is stood in for by a second store with a process journal of its
+// The owner side's discovery, end to end (#281, docs/design-mailbox-journal.md sections 5.6 and
+// 7.2): `OwnerSide` as the roots build it, over the real store announcing through a real process
+// journal, the real follower, reconcile scheduler, owner watcher and status tracker. A child that announces is stood in for by a second store with a process journal of its
 // own; an older build by a store with no journal hook.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -76,7 +75,7 @@ async function ownerSide(
   patch: Parameters<typeof settingsWith>[0] = {},
   options: { fresh?: boolean; startTime?: number } = {},
 ) {
-  const settings = settingsWith({ ...patch, journal: { ...patch.journal, mode: "journal" } });
+  const settings = settingsWith(patch);
   const base = serviceWorld({ settings, startTime: options.startTime });
   t.after(base.cleanup);
   /** The owner's own notifier drains when `drain()` is called, so a test can fill its queue. */
@@ -184,11 +183,11 @@ async function ownerSide(
 }
 
 // The wiring of the checklist on #281: one scheduler, the journal to both consumers, the start
-// order and the stop. Mutations tried: the status tracker built without
-// `journal` (it opens the store watch: `opened` fails); the scheduler not started (no start scan:
-// `scans` fails); the scheduler not stopped in stopServices (the interval still scans after stop).
+// order and the stop. `opened` guards against a store watch coming back. Mutations tried: the
+// scheduler not started (no start scan: `scans` fails); the scheduler not stopped in stopServices
+// (the interval still scans after stop).
 {
-  test("owner side: journal mode wires both consumers to the follower and one reconcile scheduler", async (t) => {
+  test("owner side: both consumers are wired to the follower and one reconcile scheduler", async (t) => {
     const s = await ownerSide(t);
     assert.equal(
       s.subscribers.size,

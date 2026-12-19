@@ -89,12 +89,8 @@ function listTree(dir: string, prefix = ""): string[] {
     .sort();
 }
 
-async function delegateOnce(
-  t: Parameters<typeof rootWorld>[0],
-  mode: "journal" | "scan",
-): Promise<string[]> {
+async function delegateOnce(t: Parameters<typeof rootWorld>[0]): Promise<string[]> {
   const world = rootWorld(t);
-  world.writeSettings({ journal: { mode } });
   world.writeDefinition("relay", {});
   const owner = await world.startOwner();
   const out = await world.drive(
@@ -106,18 +102,10 @@ async function delegateOnce(
 }
 
 test("owner and child roots each give their stores a journal notifier: one series each (#254)", async (t) => {
-  const files = await delegateOnce(t, "journal");
+  const files = await delegateOnce(t);
   assert.equal(
     files.filter((f) => f.endsWith(".seg")).length,
     2,
     `owner and child series: ${files}`,
-  );
-});
-
-test("owner and child roots in scan mode write no journal series (negative control)", async (t) => {
-  const files = await delegateOnce(t, "scan");
-  assert.deepEqual(
-    files.filter((f) => f.endsWith(".seg")),
-    [],
   );
 });

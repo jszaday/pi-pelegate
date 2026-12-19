@@ -1,4 +1,4 @@
-// The owner watcher's journal path (#279, docs/design-mailbox-journal.md sections 5.4, 5.6 and 7.2):
+// The owner watcher's discovery (#279, docs/design-mailbox-journal.md sections 5.4, 5.6 and 7.2):
 // delivery driven by the journal follower's changed mailboxes, with the reconcile scan as its backstop.
 // The follower here is a stand-in that delivers the batches a test queues; the reconcile scheduler
 // and the store are the real ones. The real follower over a real journal is in
@@ -102,7 +102,7 @@ interface JournalWorld {
   follower: StubFollower;
   calls: { method: string; arg?: string }[];
   watcher: OwnerWatcher;
-  /** One follower poll interval of the journal path. */
+  /** One follower poll interval. */
   tick(): Promise<void>;
 }
 
@@ -268,8 +268,8 @@ test("a child started after the last walk is adopted from its notices and delive
   );
 });
 
-// The scan path parks a finished agent's mailbox so it costs no watch (#143, owner-watcher.test.ts);
-// the journal path needs no parking: a mailbox no notice names is not read. Mutation tried:
+// A finished agent's mailbox needs no parking (#143 parked it on the store watch, removed by #320):
+// a mailbox no notice names is not read. Mutation tried:
 // #drainMailbox returns early for an exited agent once its cursor is set (as a parked mailbox would
 // without its wake-up). Fails: the late record is not delivered.
 test("an exited agent is not read between notices, and its late record is delivered from its notice", async (t) => {
@@ -318,23 +318,12 @@ test("another owner's mailbox costs one state read, and again only after a notic
   assert.equal(j.w.notifier.delivered.length, 0);
 });
 
-// Mutation tried: start() keeps `store.watchAll` (or the per-mailbox watch) on the journal path.
-// Fails: the counts below are not zero. The scan-path control fails if the journal gate is inverted.
-test("the journal path watches no mailbox; the scan path watches them all", async (t) => {
+// Mutation tried: start() opens `store.watchAll` (or a per-mailbox watch). Fails: the count below
+// is not zero.
+test("the watcher watches no mailbox", async (t) => {
   const j = await journalWorld(t, { agents: ["a", "b"] });
-  const journalWatches = j.calls.filter((c) => c.method === "watch" || c.method === "watchAll");
-  assert.equal(journalWatches.length, 0);
-
-  const w = serviceWorld({ settings: settingsWith() });
-  t.after(w.cleanup);
-  await addAgent(w, "a");
-  await addAgent(w, "b");
-  const spy = spied(w.store);
-  const scan = new OwnerWatcher({ ...w.deps, store: spy.store, notifier: w.notifier });
-  await scan.start();
-  t.after(() => scan.stop());
-  assert.equal(spy.calls.filter((c) => c.method === "watchAll").length, 1);
-  assert.equal(spy.calls.filter((c) => c.method === "watch").length, 2);
+  const watches = j.calls.filter((c) => c.method === "watch" || c.method === "watchAll");
+  assert.equal(watches.length, 0);
 });
 
 // Mutation tried: #hear does not re-arm the poll timer (only #pollJournal does). Fails: the watcher
@@ -452,7 +441,7 @@ test("a mailbox that vanished is forgotten at the reconcile scan, so a recreated
   assert.match(j.w.notifier.delivered[1]!.content, /recreated/);
 });
 
-// Every reconcile scan retries a spent record on the journal path. Mutation tried: the warning not
+// Every reconcile scan retries a spent record. Mutation tried: the warning not
 // gated on the bounded attempts. Fails: one more warning per scan.
 test("a notifier that keeps rejecting warns once per attempt up to the bound, not at every reconcile scan", async (t) => {
   const j = await journalWorld(t, {
@@ -506,7 +495,7 @@ test("the watcher holds the follower's early polls only while it has an unsettle
   assert.equal(j.follower.holds, 0, "released at stop");
 });
 
-// Mutation tried: `#holdWake` ignores the unsettled set (holds whenever the journal path runs).
+// Mutation tried: `#holdWake` ignores the unsettled set (holds whenever the watcher runs).
 test("an owner with no child, or only settled ones, holds nothing", async (t) => {
   const none = await journalWorld(t);
   await none.tick();

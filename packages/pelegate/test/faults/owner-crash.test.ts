@@ -211,6 +211,7 @@ test("owner crash between deliver and the processed mark: redelivered once, then
   });
   const doomed = new MessagingServiceImpl({
     ...world.w.deps,
+    journal: world.w.journal,
     store: doomedStore,
     evidence: world.w.evidence,
     hc: world.w.hc,

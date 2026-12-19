@@ -78,7 +78,7 @@ function packageVersion(): string {
 /**
  * This process's change-journal notifier (#254): one per process, shared by every store it builds.
  * The host identity is resolved lazily, on the first announced write, so a process that never
- * writes touches no state file; `journal.mode` = `scan` never touches the disk at all.
+ * writes touches no state file.
  */
 function journalNotifier(o: {
   env: ReturnType<typeof readProcessEnv>;

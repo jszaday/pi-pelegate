@@ -22,16 +22,12 @@ import {
 import { settle, trackUnhandledRejections } from "../../test/support/status-world.ts";
 import { agentState, countReads, settingsWith, uuid } from "../../test/support/store-fixtures.ts";
 import { OwnerWatcher } from "./owner-watcher.ts";
-import { bothPaths, drivenWorld, journalOf, pathOf } from "../../test/support/journal-drive.ts";
-
-// `it` runs a test once per discovery path, scan and journal (test/support/journal-drive.ts, #320);
-// `test` runs it on the scan path only.
-const it = bothPaths;
+import { drivenWorld } from "../../test/support/journal-drive.ts";
 
 function build(w: ServiceWorld, kinds = KINDS) {
   return new OwnerWatcher({
     ...w.deps,
-    ...journalOf(w),
+    journal: w.journal,
     store: w.store,
     notifier: w.notifier,
     kinds,
@@ -53,7 +49,7 @@ const world = (
   return drivenWorld(t, { settings: settingsWith(patch) });
 };
 
-it("a result is delivered as result:<label>#N inside the child's envelope and wakes the owner", async (t) => {
+test("a result is delivered as result:<label>#N inside the child's envelope and wakes the owner", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   const stored = await writeResult(w, agent, { text: "the findings" });
@@ -72,7 +68,7 @@ it("a result is delivered as result:<label>#N inside the child's envelope and wa
   assert.equal(w.store.isProcessed(agent.mailbox, "owner", stored.record.id), true);
 });
 
-it("records are delivered in sequence order across kinds and marked processed once", async (t) => {
+test("records are delivered in sequence order across kinds and marked processed once", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   await writeOwnerMessage(w, agent, { text: "first note" });
@@ -94,7 +90,7 @@ it("records are delivered in sequence order across kinds and marked processed on
   assert.equal(w.notifier.delivered.length, 3, "a second pass delivers nothing new");
 });
 
-it("an ask in the same mailbox as its result is stale once the request settled", async (t) => {
+test("an ask in the same mailbox as its result is stale once the request settled", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   await writeAsk(w, agent, { question: "never answered" });
@@ -107,7 +103,7 @@ it("an ask in the same mailbox as its result is stale once the request settled",
   );
 });
 
-it("an ask the owner already answered is not delivered; a pending one is", async (t) => {
+test("an ask the owner already answered is not delivered; a pending one is", async (t) => {
   const w = world(t);
   const answered = await addAgent(w, "answered");
   const pending = await addAgent(w, "pending");
@@ -136,7 +132,7 @@ it("an ask the owner already answered is not delivered; a pending one is", async
   );
 });
 
-it("FM-03: the same record twice is delivered once; two identical payloads are delivered twice", async (t) => {
+test("FM-03: the same record twice is delivered once; two identical payloads are delivered twice", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   const first = await writeResult(w, agent, { text: "same text" });
@@ -152,7 +148,7 @@ it("FM-03: the same record twice is delivered once; two identical payloads are d
   assert.equal(w.notifier.delivered.length, 3);
 });
 
-it("FM-02: records written while the owner was down are delivered at start, and a restart never repeats", async (t) => {
+test("FM-02: records written while the owner was down are delivered at start, and a restart never repeats", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   const early = await writeResult(w, agent, { text: "written before the owner started" });
@@ -171,7 +167,7 @@ it("FM-02: records written while the owner was down are delivered at start, and 
     assert.equal(w.store.isProcessed(agent.mailbox, "owner", id), true);
 });
 
-it("R4: a notifier that throws leaves the record unprocessed, holds later ones, and retries on a timer", async (t) => {
+test("R4: a notifier that throws leaves the record unprocessed, holds later ones, and retries on a timer", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   const a = await writeResult(w, agent, { text: "first" });
@@ -195,7 +191,7 @@ it("R4: a notifier that throws leaves the record unprocessed, holds later ones, 
   assert.equal(w.notifier.delivered.length, 2, "a delivered record is not delivered again");
 });
 
-it("a notifier that keeps failing alerts once after the bounded retries, then stops the timer", async (t) => {
+test("a notifier that keeps failing alerts once after the bounded retries, then stops the timer", async (t) => {
   const w = world(t, { mailbox: { deliveryMaxAttempts: 3 } });
   const agent = await addAgent(w, "worker");
   const stored = await writeResult(w, agent);
@@ -207,9 +203,7 @@ it("a notifier that keeps failing alerts once after the bounded retries, then st
   assert.match(alerts[0]!.text, /pi rejected the message/);
   assert.match(
     alerts[0]!.text,
-    pathOf(t) === "journal"
-      ? /tried again at every reconcile scan \(journal\.reconcileMs\), on the next change to that agent's mailbox/
-      : /tried again on the next mailbox change/,
+    /tried again at every reconcile scan \(journal\.reconcileMs\), on the next change to that agent's mailbox/,
   );
   assert.equal(alerts[0]!.level, "error");
   assert.equal(w.store.isProcessed(agent.mailbox, "owner", stored.record.id), false);
@@ -224,7 +218,7 @@ it("a notifier that keeps failing alerts once after the bounded retries, then st
   );
 });
 
-it("FM-41: a long result is capped with a pointer to the stored result; a short one is whole", async (t) => {
+test("FM-41: a long result is capped with a pointer to the stored result; a short one is whole", async (t) => {
   const w = world(t, { mailbox: { resultInjectMaxBytes: 1024 } });
   const agent = await addAgent(w, "worker");
   // 'é' is two bytes: an odd cap must not split it.
@@ -245,7 +239,7 @@ it("FM-41: a long result is capped with a pointer to the stored result; a short 
   assert.ok(!shortNotice.content.includes("Truncated"));
 });
 
-it("a synthetic exited result and a failed result are delivered like any other", async (t) => {
+test("a synthetic exited result and a failed result are delivered like any other", async (t) => {
   const w = world(t);
   const exited = await addAgent(w, "gone");
   await writeResult(w, exited, { outcome: "exited", text: undefined, error: undefined });
@@ -264,7 +258,7 @@ it("a synthetic exited result and a failed result are delivered like any other",
   assert.match(broken.content, /Error \(execution_error\): model refused/);
 });
 
-it("a result whose request record is gone says so instead of failing", async (t) => {
+test("a result whose request record is gone says so instead of failing", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker", { withRequest: false });
   await writeResult(w, agent);
@@ -280,7 +274,7 @@ it("a result whose request record is gone says so instead of failing", async (t)
   );
 });
 
-it("FM-07: an unreadable record is quarantined and reported once with cause and action, the loop survives, and later records arrive", async (t) => {
+test("FM-07: an unreadable record is quarantined and reported once with cause and action, the loop survives, and later records arrive", async (t) => {
   const w = world(t);
   const bad = await addAgent(w, "bad");
   const good = await addAgent(w, "good");
@@ -318,7 +312,7 @@ it("FM-07: an unreadable record is quarantined and reported once with cause and 
   assert.equal(w.notifier.delivered.filter((n) => n.kind === "attention").length, 1);
 });
 
-it("FM-07: a record over its size limit is reported the same way", async (t) => {
+test("FM-07: a record over its size limit is reported the same way", async (t) => {
   // A record bigger than the owner's limit (written under a larger limit, or by hand).
   const tight = world(t, { mailbox: { protocolLimitBytes: 65536 } });
   const small = await addAgent(tight, "big");
@@ -338,7 +332,7 @@ it("FM-07: a record over its size limit is reported the same way", async (t) => 
   );
 });
 
-it("a kind with owner delivery but no formatter is reported, never dropped silently", async (t) => {
+test("a kind with owner delivery but no formatter is reported, never dropped silently", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   const reply = KINDS.find((k) => k.name === "reply")!;
@@ -369,7 +363,7 @@ it("a kind with owner delivery but no formatter is reported, never dropped silen
   assert.match(w.notifier.alerts[0]!.text, /no owner-notice format/);
 });
 
-it("a record with no owner-notice format is reported once across passes, not once per pass", async (t) => {
+test("a record with no owner-notice format is reported once across passes, not once per pass", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   const reply = KINDS.find((k) => k.name === "reply")!;
@@ -410,7 +404,7 @@ it("a record with no owner-notice format is reported once across passes, not onc
   assert.equal(attention.length, 1, "one owner notice, not one per pass");
 });
 
-it("a problem, then a clean pass, then the same problem again alerts again", async (t) => {
+test("a problem, then a clean pass, then the same problem again alerts again", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   const reply = KINDS.find((k) => k.name === "reply")!;
@@ -457,7 +451,7 @@ it("a problem, then a clean pass, then the same problem again alerts again", asy
   assert.equal(alerts().length, 2, "reported again after it had cleared");
 });
 
-it("R13: only this owner session's mailboxes are delivered", async (t) => {
+test("R13: only this owner session's mailboxes are delivered", async (t) => {
   const w = world(t);
   const mine = await addAgent(w, "mine");
   const theirs = await addAgent(w, "theirs", { state: { ownerSessionId: "other-session" } });
@@ -470,27 +464,12 @@ it("R13: only this owner session's mailboxes are delivered", async (t) => {
   );
 });
 
-test("a mailbox created after start is picked up, and a removed one stops being watched", async (t) => {
-  const w = world(t);
-  await started(t, w);
-  assert.equal(w.notifier.delivered.length, 0);
-  const late = await addAgent(w, "late");
-  await writeResult(w, late, { text: "from a late agent" });
-  pollWatchers(w);
-  await settle();
-  assert.equal(w.notifier.delivered.length, 1);
-  w.store.remove(late.mailbox);
-  pollWatchers(w);
-  await settle();
-  assert.equal(w.notifier.delivered.length, 1);
-});
-
-it("R1: after stop, a retry timer and mailbox changes do nothing; a fresh instance delivers once", async (t) => {
+test("R1: after stop, a retry timer and mailbox changes do nothing; a fresh instance delivers once", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   const stored = await writeResult(w, agent);
   w.notifier.failDeliveryWith = new Error("pi is busy");
-  const timers = w.clock.pending; // the harness's own: the reconcile scheduler's on the journal path
+  const timers = w.clock.pending; // the harness's own: the reconcile scheduler's
   const old = build(w);
   await old.start();
   assert.ok(w.clock.pending > timers, "a retry timer is pending");
@@ -511,7 +490,7 @@ it("R1: after stop, a retry timer and mailbox changes do nothing; a fresh instan
   await fresh.start();
 });
 
-it("start and stop are idempotent, and an aborted start does nothing", async (t) => {
+test("start and stop are idempotent, and an aborted start does nothing", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   await writeResult(w, agent);
@@ -530,7 +509,7 @@ it("start and stop are idempotent, and an aborted start does nothing", async (t)
   await watcher.stop();
 });
 
-it("a failing processed mark is retried without delivering the notice again", async (t) => {
+test("a failing processed mark is retried without delivering the notice again", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   const stored = await writeResult(w, agent);
@@ -549,7 +528,7 @@ it("a failing processed mark is retried without delivering the notice again", as
   assert.equal(w.notifier.delivered.length, 1, "no duplicate");
 });
 
-it("a saved processed mark calls onMarked once per flush; a failed save does not (#141)", async (t) => {
+test("a saved processed mark calls onMarked once per flush; a failed save does not (#141)", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   const stored = await writeResult(w, agent);
@@ -564,7 +543,7 @@ it("a saved processed mark calls onMarked once per flush; a failed save does not
   const calls: { mailbox: unknown; durable: boolean }[] = [];
   const watcher = new OwnerWatcher({
     ...w.deps,
-    ...journalOf(w),
+    journal: w.journal,
     store: w.store,
     notifier: w.notifier,
     kinds: KINDS,
@@ -586,13 +565,13 @@ it("a saved processed mark calls onMarked once per flush; a failed save does not
   assert.equal(marked, 1, "a pass that marks nothing announces nothing");
 });
 
-it("a throwing onMarked does not break marking or later records (#141)", async (t) => {
+test("a throwing onMarked does not break marking or later records (#141)", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   const first = await writeResult(w, agent, { requestId: w.ids.uuid() });
   const watcher = new OwnerWatcher({
     ...w.deps,
-    ...journalOf(w),
+    journal: w.journal,
     store: w.store,
     notifier: w.notifier,
     kinds: KINDS,
@@ -609,7 +588,7 @@ it("a throwing onMarked does not break marking or later records (#141)", async (
   );
 });
 
-it("FM-58: many children writing at once are each delivered exactly once, in order per mailbox", async (t) => {
+test("FM-58: many children writing at once are each delivered exactly once, in order per mailbox", async (t) => {
   const w = world(t);
   const agents = await Promise.all(Array.from({ length: 16 }, (_, i) => addAgent(w, `child-${i}`)));
   await started(t, w);
@@ -637,7 +616,7 @@ it("FM-58: many children writing at once are each delivered exactly once, in ord
   );
 });
 
-it("a state written for an agent of another owner mid-run is not delivered", async (t) => {
+test("a state written for an agent of another owner mid-run is not delivered", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   await started(t, w);
@@ -649,7 +628,7 @@ it("a state written for an agent of another owner mid-run is not delivered", asy
   assert.equal(w.notifier.delivered.length, 0);
 });
 
-it("the identity of another owner session finds nothing to deliver (negative control)", async (t) => {
+test("the identity of another owner session finds nothing to deliver (negative control)", async (t) => {
   const w = drivenWorld(t, { identity: ownerIdentity({ sessionId: "different-owner" }) });
   const agent = await addAgent(w, "worker");
   await writeResult(w, agent);
@@ -657,7 +636,7 @@ it("the identity of another owner session finds nothing to deliver (negative con
   assert.equal(w.notifier.delivered.length, 0);
 });
 
-it("one mailbox with a corrupt processed file does not stop the others; the owner is told once", async (t) => {
+test("one mailbox with a corrupt processed file does not stop the others; the owner is told once", async (t) => {
   const w = world(t);
   const bad = await addAgent(w, "bad");
   const good = await addAgent(w, "good");
@@ -679,7 +658,7 @@ it("one mailbox with a corrupt processed file does not stop the others; the owne
   assert.equal(w.notifier.alerts.length, 1, "reported once, not every pass");
 });
 
-it("a fenced agent's watcher holds its children's records: the stop does not wake it", async (t) => {
+test("a fenced agent's watcher holds its children's records: the stop does not wake it", async (t) => {
   const w = world(t);
   // This process is itself a child (owner session OWNER_SESSION_ID) whose owner is stopping it.
   const self = w.store.locate(w.identity.scopeId, "self");
@@ -706,16 +685,15 @@ it("a fenced agent's watcher holds its children's records: the stop does not wak
   await settle();
   assert.deepEqual(w.notifier.delivered, [], "held while fenced");
   assert.equal(w.store.isProcessed(agent.mailbox, "owner", stored.record.id), false);
-  // A write to our own state that leaves the fence up delivers nothing. On the journal path it
-  // costs no walk either: only a lifted fence does (#335). The scan path's watchAll walks on any
-  // change in the scope.
+  // A write to our own state that leaves the fence up delivers nothing, and costs no walk either:
+  // only a lifted fence does (#335).
   const scans = t.mock.method(w.store, "scan");
   w.clock.advance(1);
   w.store.writeState(self, { ...fenced, updatedAt: w.clock.now() });
   pollWatchers(w);
   await settle();
   assert.deepEqual(w.notifier.delivered, [], "still held while still fenced");
-  if (pathOf(t) === "journal") assert.equal(scans.mock.callCount(), 0, "no walk while fenced");
+  assert.equal(scans.mock.callCount(), 0, "no walk while fenced");
   // Without the fence (a cancelled stop lifts it in-process) the same record is delivered at the
   // next poll.
   const { stoppingAt: _gone, ...unfenced } = fenced;
@@ -729,18 +707,18 @@ it("a fenced agent's watcher holds its children's records: the stop does not wak
   w.store.writeState(self, { ...unfenced, updatedAt: w.clock.now() });
   pollWatchers(w);
   await settle();
-  if (pathOf(t) === "journal") assert.equal(scans.mock.callCount(), 0, "no walk with nothing held");
+  assert.equal(scans.mock.callCount(), 0, "no walk with nothing held");
   assert.equal(w.notifier.delivered.length, 1);
 });
 
-it("a delivery lock that throws once is retried on the timer without a new mailbox change; a permanent failure alerts once and does not spin", async (t) => {
+test("a delivery lock that throws once is retried on the timer without a new mailbox change; a permanent failure alerts once and does not spin", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   const stored = await writeResult(w, agent, { text: "last record" });
   let calls = 0;
   const watcher = new OwnerWatcher({
     ...w.deps,
-    ...journalOf(w),
+    journal: w.journal,
     store: w.store,
     notifier: w.notifier,
     claimDelivery: () => {
@@ -764,7 +742,7 @@ it("a delivery lock that throws once is retried on the timer without a new mailb
   let tries = 0;
   const stuck = new OwnerWatcher({
     ...w2.deps,
-    ...journalOf(w2),
+    journal: w2.journal,
     store: w2.store,
     notifier: w2.notifier,
     claimDelivery: () => {
@@ -783,7 +761,7 @@ it("a delivery lock that throws once is retried on the timer without a new mailb
 const processed = (w: ServiceWorld, mailbox: string, stored: { record: { id: string } }) =>
   w.store.isProcessed(mailbox, "owner", stored.record.id);
 
-it("receipt: a record is marked processed on the notifier's receipt, not when deliver returns", async (t) => {
+test("receipt: a record is marked processed on the notifier's receipt, not when deliver returns", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   const stored = await writeResult(w, agent, { text: "held for a dialog" });
@@ -802,7 +780,7 @@ it("receipt: a record is marked processed on the notifier's receipt, not when de
   assert.equal(w.notifier.delivered.length, 1);
 });
 
-it("receipt: an unreceipted record is delivered again by a fresh watcher after a restart", async (t) => {
+test("receipt: an unreceipted record is delivered again by a fresh watcher after a restart", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   const stored = await writeResult(w, agent, { text: "never reached pi" });
@@ -817,7 +795,7 @@ it("receipt: an unreceipted record is delivered again by a fresh watcher after a
   assert.equal(processed(w, agent.mailbox, stored), true);
 });
 
-it("receipt: marks land in sequence order even when receipts arrive out of order", async (t) => {
+test("receipt: marks land in sequence order even when receipts arrive out of order", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   const first = await writeResult(w, agent, { text: "first", requestId: w.ids.uuid() });
@@ -835,7 +813,7 @@ it("receipt: marks land in sequence order even when receipts arrive out of order
   assert.equal(processed(w, agent.mailbox, second), true);
 });
 
-it("receipt: a stale ask behind an unreceipted result is not marked before it", async (t) => {
+test("receipt: a stale ask behind an unreceipted result is not marked before it", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   const result = await writeResult(w, agent, { text: "pending", requestId: w.ids.uuid() });
@@ -851,7 +829,7 @@ it("receipt: a stale ask behind an unreceipted result is not marked before it", 
   assert.equal(processed(w, agent.mailbox, ask), true);
 });
 
-it("receipt: a receipt that arrives after stop still marks (the coalescer's shutdown flush)", async (t) => {
+test("receipt: a receipt that arrives after stop still marks (the coalescer's shutdown flush)", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   const stored = await writeResult(w, agent);
@@ -863,7 +841,7 @@ it("receipt: a receipt that arrives after stop still marks (the coalescer's shut
   assert.equal(processed(w, agent.mailbox, stored), true);
 });
 
-it("receipt: the delivery lock is kept until the mark lands, so a second process cannot deliver the record", async (t) => {
+test("receipt: the delivery lock is kept until the mark lands, so a second process cannot deliver the record", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   const stored = await writeResult(w, agent);
@@ -877,7 +855,7 @@ it("receipt: the delivery lock is kept until the mark lands, so a second process
   w.notifier.holdReceipts = true;
   const a = new OwnerWatcher({
     ...w.deps,
-    ...journalOf(w),
+    journal: w.journal,
     store: w.store,
     notifier: w.notifier,
     claimDelivery,
@@ -888,7 +866,7 @@ it("receipt: the delivery lock is kept until the mark lands, so a second process
   assert.deepEqual([...held], [agent.mailbox], "lock still held: the mark is pending");
   const b = new OwnerWatcher({
     ...w.deps,
-    ...journalOf(w),
+    journal: w.journal,
     store: w.store,
     notifier: other,
     claimDelivery,
@@ -907,7 +885,7 @@ it("receipt: the delivery lock is kept until the mark lands, so a second process
   assert.equal(other.delivered.length, 0, "and then it sees the mark and skips the record");
 });
 
-it("a mark whose save rejects leaks nothing: it is retried on the timer, in order, and the next record's mark lands (#190)", async (t) => {
+test("a mark whose save rejects leaks nothing: it is retried on the timer, in order, and the next record's mark lands (#190)", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   const first = await writeResult(w, agent, { text: "first", requestId: w.ids.uuid() });
@@ -950,7 +928,7 @@ function gatedMarks(w: ServiceWorld) {
   return { open, seen };
 }
 
-it("a mark still being saved keeps the record queued and the lock held, so a pass in between delivers nothing twice (#190)", async (t) => {
+test("a mark still being saved keeps the record queued and the lock held, so a pass in between delivers nothing twice (#190)", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   const stored = await writeResult(w, agent);
@@ -964,7 +942,7 @@ it("a mark still being saved keeps the record queued and the lock held, so a pas
   };
   const watcher = new OwnerWatcher({
     ...w.deps,
-    ...journalOf(w),
+    journal: w.journal,
     store: w.store,
     notifier: w.notifier,
     claimDelivery,
@@ -985,7 +963,7 @@ it("a mark still being saved keeps the record queued and the lock held, so a pas
   assert.equal(held.size, 0, "released once the save finished");
 });
 
-it("receipts that arrive during a save are marked in order, one save at a time (#190)", async (t) => {
+test("receipts that arrive during a save are marked in order, one save at a time (#190)", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   const first = await writeResult(w, agent, { text: "first", requestId: w.ids.uuid() });
@@ -1007,7 +985,7 @@ it("receipts that arrive during a save are marked in order, one save at a time (
   assert.equal(seen.mostActive, 1, "never two saves for one mailbox at once");
 });
 
-it("stop waits for a mark that is being saved (#190)", async (t) => {
+test("stop waits for a mark that is being saved (#190)", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   const stored = await writeResult(w, agent);
@@ -1027,7 +1005,7 @@ it("stop waits for a mark that is being saved (#190)", async (t) => {
   );
 });
 
-it("receipt: a rejected notice leaves no pending entry and holds no lock", async (t) => {
+test("receipt: a rejected notice leaves no pending entry and holds no lock", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   await writeResult(w, agent);
@@ -1035,7 +1013,7 @@ it("receipt: a rejected notice leaves no pending entry and holds no lock", async
   w.notifier.failDeliveryWith = new Error("pi rejected the message");
   const watcher = new OwnerWatcher({
     ...w.deps,
-    ...journalOf(w),
+    journal: w.journal,
     store: w.store,
     notifier: w.notifier,
     claimDelivery: (mailbox) => {
@@ -1052,7 +1030,7 @@ it("receipt: a rejected notice leaves no pending entry and holds no lock", async
   assert.equal(w.notifier.delivered.length, 1, "retried and delivered");
 });
 
-it("receipt: a notice pi rejects after accepting the call is delivered again, in order, and the mailbox is marked", async (t) => {
+test("receipt: a notice pi rejects after accepting the call is delivered again, in order, and the mailbox is marked", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   const first = await writeResult(w, agent, {
@@ -1069,7 +1047,7 @@ it("receipt: a notice pi rejects after accepting the call is delivered again, in
   w.notifier.holdReceipts = true;
   const watcher = new OwnerWatcher({
     ...w.deps,
-    ...journalOf(w),
+    journal: w.journal,
     store: w.store,
     notifier: w.notifier,
     claimDelivery,
@@ -1099,7 +1077,7 @@ it("receipt: a notice pi rejects after accepting the call is delivered again, in
   assert.equal(held.size, 0, "the lock is released once the queue is empty");
 });
 
-it("receipt: a notice pi keeps rejecting after accepting it alerts once when the attempts are spent", async (t) => {
+test("receipt: a notice pi keeps rejecting after accepting it alerts once when the attempts are spent", async (t) => {
   const w = world(t, { mailbox: { deliveryMaxAttempts: 2 } });
   const agent = await addAgent(w, "worker");
   const stored = await writeResult(w, agent);
@@ -1116,7 +1094,7 @@ it("receipt: a notice pi keeps rejecting after accepting it alerts once when the
   });
   const watcher = new OwnerWatcher({
     ...w.deps,
-    ...journalOf(w),
+    journal: w.journal,
     store: quietStore,
     notifier: w.notifier,
   });
@@ -1136,7 +1114,7 @@ it("receipt: a notice pi keeps rejecting after accepting it alerts once when the
   assert.equal(w.notifier.delivered.length, 2, "two attempts, then no timed retry");
 });
 
-it("receipt: a failure callback after the receipt, or twice, is ignored (negative control)", async (t) => {
+test("receipt: a failure callback after the receipt, or twice, is ignored (negative control)", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   const stored = await writeResult(w, agent);
@@ -1153,7 +1131,7 @@ it("receipt: a failure callback after the receipt, or twice, is ignored (negativ
   assert.equal(w.notifier.delivered.length, 1, "not delivered again");
 });
 
-it("receipt: an ask rejected late whose request then settles is marked once; the queue does not strand", async (t) => {
+test("receipt: an ask rejected late whose request then settles is marked once; the queue does not strand", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   const ask = await writeAsk(w, agent, { question: "q?" });
@@ -1171,7 +1149,7 @@ it("receipt: an ask rejected late whose request then settles is marked once; the
   assert.equal(processed(w, agent.mailbox, ask), true, "the stale ask is marked");
 });
 
-it("receipt: a failed entry whose record disappeared is dropped, so later marks go through", async (t) => {
+test("receipt: a failed entry whose record disappeared is dropped, so later marks go through", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   const ask = await writeAsk(w, agent, { question: "q?" });
@@ -1199,76 +1177,9 @@ it("receipt: a failed entry whose record disappeared is dropped, so later marks 
   assert.equal(processed(w, agent.mailbox, ask), false, "the vanished record is not marked");
 });
 
-// -- finished mailboxes (#143) ----------------------------------------------------------------
-
-/** Wraps `store.watch` to record which mailboxes still have a watch open. */
-function trackWatches(t: test.TestContext, w: ServiceWorld): string[] {
-  const open: string[] = [];
-  const original = w.store.watch.bind(w.store);
-  t.mock.method(w.store, "watch", (mailbox: string, onChange: () => void) => {
-    open.push(mailbox);
-    const stop = original(mailbox, onChange);
-    return () => {
-      const at = open.indexOf(mailbox);
-      if (at >= 0) open.splice(at, 1);
-      stop();
-    };
-  });
-  return open;
-}
-
-test("an exited agent whose records were all delivered has no watch of its own and is not drained, until it changes", async (t) => {
-  const w = world(t);
-  const agent = await addAgent(w, "worker", { lifecycle: "exited" });
-  await writeResult(w, agent, { text: "last words" });
-  const open = trackWatches(t, w);
-  await started(t, w);
-  assert.equal(w.notifier.delivered.length, 1);
-  pollWatchers(w);
-  await settle();
-  assert.deepEqual(open, [], "parked: no per-mailbox watch or poll");
-  const list = t.mock.method(w.store, "list");
-  for (let tick = 0; tick < 3; tick++) pollWatchers(w);
-  assert.equal(list.mock.calls.length, 0, "an unchanged finished mailbox is not listed");
-  // Negative control: a late record, with no state write, is still delivered.
-  await writeOwnerMessage(w, agent, { text: "late word" });
-  pollWatchers(w);
-  await settle();
-  assert.deepEqual(
-    w.notifier.delivered.map((n) => n.kind),
-    ["result", "ownerMessage"],
-  );
-});
-
-test("an exited agent with a record still undelivered keeps its watch", async (t) => {
-  const w = world(t);
-  const agent = await addAgent(w, "worker", { lifecycle: "exited" });
-  const stored = await writeResult(w, agent, { text: "stuck" });
-  w.notifier.failDeliveryWith = new Error("pi rejected the message");
-  const open = trackWatches(t, w);
-  await started(t, w);
-  for (let tick = 0; tick < 3; tick++) pollWatchers(w);
-  assert.deepEqual(open, [agent.mailbox], "still watched while a record waits");
-  assert.equal(w.store.isProcessed(agent.mailbox, "owner", stored.record.id), false);
-  w.notifier.failDeliveryWith = undefined;
-  pollWatchers(w);
-  await settle();
-  assert.equal(w.notifier.delivered.length, 1, "delivered once the notifier accepts it");
-});
-
-test("a settled agent that is still alive keeps its watch", async (t) => {
-  const w = world(t);
-  const agent = await addAgent(w, "worker", { lifecycle: "settled" });
-  await writeResult(w, agent, { text: "done for now" });
-  const open = trackWatches(t, w);
-  await started(t, w);
-  for (let tick = 0; tick < 3; tick++) pollWatchers(w);
-  assert.deepEqual(open, [agent.mailbox], "only an exited agent is parked");
-});
-
 // -- one processed-set read per pass (#147) ---------------------------------------------------
 
-it("a pass over a few hundred processed records reads the processed file once, and delivers only the new one", async (t) => {
+test("a pass over a few hundred processed records reads the processed file once, and delivers only the new one", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "worker");
   const RETAINED = 300;
@@ -1315,7 +1226,7 @@ async function writeApproval(
   });
 }
 
-it("an approval request reaches the owner with the full args, the id, the deadline and how to answer", async (t) => {
+test("an approval request reaches the owner with the full args, the id, the deadline and how to answer", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "ops");
   const asked = await writeApproval(w, agent, { command: "rm -rf build", cwd: "/work" });
@@ -1334,7 +1245,7 @@ it("an approval request reaches the owner with the full args, the id, the deadli
   assert.equal(notice.details?.approvalId, asked.record.id);
 });
 
-it("an approval that was answered, ended in the state, or whose assignment settled is not delivered", async (t) => {
+test("an approval that was answered, ended in the state, or whose assignment settled is not delivered", async (t) => {
   const w = world(t);
   const answered = await addAgent(w, "answered");
   const a = await writeApproval(w, answered);
@@ -1370,7 +1281,7 @@ it("an approval that was answered, ended in the state, or whose assignment settl
   assert.equal(w.store.isProcessed(answered.mailbox, "owner", a.record.id), true);
 });
 
-it("an approval notice written while the owner was down is delivered at start, once", async (t) => {
+test("an approval notice written while the owner was down is delivered at start, once", async (t) => {
   const w = world(t);
   const agent = await addAgent(w, "ops");
   await writeApproval(w, agent);

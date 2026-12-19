@@ -56,7 +56,7 @@ afterEach(() => {
 
 function make(journal: Record<string, unknown> = {}, patch: Partial<JournalNotifierOptions> = {}) {
   const settings = settingsWith({
-    journal: { mode: "journal", retryMs: RETRY_MS, ...journal } as never,
+    journal: { retryMs: RETRY_MS, ...journal } as never,
   });
   const logger: Logger = {
     debug() {},
@@ -208,13 +208,6 @@ test("the gap still runs from the store's rename to the append, queue time inclu
   runScheduled();
   const [notice] = readJournal(dir).flatMap((s) => asN(s.notices));
   assert.equal(notice!.gapUs, 7500);
-});
-
-test("a scan-mode announce enqueues nothing and schedules nothing", () => {
-  make({ mode: "scan" });
-  notifier.announce(change(BOX_A, 1));
-  assert.equal(scheduled.length, 0);
-  assert.deepEqual(fs.calls, []);
 });
 
 const queueWarnings = () => warnings.filter((m) => /queue is full/.test(m));
