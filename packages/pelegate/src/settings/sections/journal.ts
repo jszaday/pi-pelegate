@@ -8,9 +8,8 @@ import { bytes, count, ms, section } from "../fields.ts";
  * `scan` is a temporary escape hatch: it creates no journal file and discovers by the store watch
  * and poll.
  */
-// TODO(#320): `scan` is an escape hatch for the transition to the journal; remove it, the setting
-// and the code path it keeps once the owner-watcher and status-tracker tests run on the journal
-// path.
+// TODO(#320): `scan` is an escape hatch for the transition to the journal; it, the setting and the
+// code path it keeps are removed in #320's next step.
 export const JOURNAL_MODES = ["scan", "journal"] as const;
 /** The modes in which the owner discovers changes from notices. */
 export const readsNotices = (mode: JournalMode): boolean => mode === "journal";

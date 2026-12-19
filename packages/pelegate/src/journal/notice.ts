@@ -37,7 +37,8 @@ export interface Notice {
   /**
    * Microseconds from the durable step to the append. A diagnostic: the follower passes it on in
    * `ChangedMailbox.gapsUs`, and no consumer reads it since the shadow comparison's gap histogram
-   * was removed (#320).
+   * was removed (#320). TODO(#338): decide whether the follower still collects it; the field stays
+   * in the format.
    */
   gapUs?: number;
 }

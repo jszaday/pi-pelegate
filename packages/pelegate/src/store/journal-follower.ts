@@ -771,6 +771,8 @@ class Follower implements JournalFollower {
     );
     if (notice.kind !== "unknown") {
       const gap = notice.gapUs;
+      // TODO(#338): nothing reads gapsUs since #320; keep the notice field, decide whether the
+      // follower should still collect it.
       if (typeof gap === "number" && Number.isFinite(gap) && gap >= 0) entry.gapsUs.push(gap);
     }
   }
@@ -921,7 +923,7 @@ class Follower implements JournalFollower {
     const cause = errorText(error);
     this.#warnOnce(
       `${what}: ${cause}`,
-      `journal follower: ${what} failed (${cause}); notices read from the journal may be incomplete and discovery is unaffected. Check the journal directory's permissions, or set journal.mode to scan.`,
+      `journal follower: ${what} failed (${cause}); notices read from the journal may be incomplete, so a change they miss is found by the reconcile scan within journal.reconcileMs. Check the journal directory's permissions, or set journal.mode to scan.`,
     );
   }
 
