@@ -22,7 +22,6 @@ import {
   openSeries,
   writeMarker,
 } from "../../test/support/journal-shadow-fixtures.ts";
-import { newTrace, traceFsWatch } from "../../test/support/fs-watch-trace.ts";
 import { CapturingLogger } from "../../test/support/service-harness.ts";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
 import type { JournalBatch } from "../ports/journal-follower.ts";
@@ -143,20 +142,11 @@ async function settleSetup(clock: FakeClock): Promise<void> {
 // Mutation: the watch event does not wake the follower (`() => this.#wake()` replaced by a no-op), or
 // the hold sets up no watch (`#attach` not called from poll): the append is never delivered early.
 test("a write on this host wakes the follower before its poll interval, with the real fs.watch", async (t) => {
-  // TEMPORARY DIAGNOSTIC (#323 macOS failure), to be dropped before merge: records the watches,
-  // their events, each append's segment and offset, and each batch; printed always on darwin.
-  const trace = newTrace();
-  traceFsWatch(t, trace);
   const dir = journalDir(t);
   writeMarker(dir);
   const a = openSeries(dir, "a");
   t.after(() => a.close());
   const { follower, clock, batches } = build(dir);
-  follower.subscribe((b) =>
-    trace.push(
-      `batch fake=${clock.now()} changed=${b.changed.map((c) => c.mailbox.slice(-4)).join(",")}`,
-    ),
-  );
   t.after(() => follower.close());
   const release = follower.wakeOnChange();
   follower.poll(); // the baseline, which sets up the watches
@@ -168,21 +158,14 @@ test("a write on this host wakes the follower before its poll interval, with the
   await settleSetup(clock);
   assert.ok(!named(batches).includes(mailboxName(1)));
 
-  try {
-    if (appendWakesEarly) {
-      await deliveredEarly(clock, batches, mailboxName(1), () => {
-        const r = a.append(notice(mailboxName(1)));
-        trace.push(`append segment=${r.segment} offset=${r.offset} pending=${clock.pending}`);
-      });
-    } else {
-      a.append(notice(mailboxName(1)));
-      await sleepReal(20);
-      runEarlyPolls(clock);
-      follower.poll();
-      assert.ok(named(batches).includes(mailboxName(1)), "the caller's poll reads the append");
-    }
-  } finally {
-    if (process.platform === "darwin") trace.print("#323 wake-test trace (darwin):");
+  if (appendWakesEarly) {
+    await deliveredEarly(clock, batches, mailboxName(1), () => a.append(notice(mailboxName(1))));
+  } else {
+    a.append(notice(mailboxName(1)));
+    await sleepReal(20);
+    runEarlyPolls(clock);
+    follower.poll();
+    assert.ok(named(batches).includes(mailboxName(1)), "the caller's poll reads the append");
   }
 
   // Its own reads raise no event, so a quiet journal does not keep polling: over 200 ms, at most

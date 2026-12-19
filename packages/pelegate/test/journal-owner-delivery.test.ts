@@ -5,7 +5,8 @@
 // delivered at the next follower poll.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readdirSync, statSync } from "node:fs";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import test from "node:test";
 import { KINDS } from "../src/kinds/registry.ts";
@@ -13,7 +14,6 @@ import { createReconcileScheduler } from "../src/services/journal-reconcile.ts";
 import { OwnerWatcher } from "../src/services/owner-watcher.ts";
 import { createProcessJournal, type ProcessJournal } from "../src/store/journal-notifier.ts";
 import { FileMailboxStore } from "../src/store/mailbox.ts";
-import { fsEventsControl, newTrace, traceFsWatch } from "./support/fs-watch-trace.ts";
 import { appendWakesEarly } from "./support/journal-shadow-fixtures.ts";
 import { addAgent, writeResult } from "./support/messaging-world.ts";
 import { serviceWorld, type ServiceWorld } from "./support/service-harness.ts";
@@ -114,26 +114,59 @@ test("an announced result is delivered at the next follower poll", async (t) => 
 test("an announced result is delivered before the poll interval, through the same-host watch", async (t) => {
   // TEMPORARY DIAGNOSTIC (#323 macOS failure), to be dropped before merge: records every fs.watch
   // start, event, error and close, every hold and release, every follower batch and each loop step,
-  // then runs the FSEvents control in this process, and prints it all with console.error if the
-  // test fails (always on darwin).
-  const trace = newTrace();
+  // and prints them with console.error if the test fails.
+  const trace: string[] = [];
+  const t0 = performance.now();
+  const at = () => (performance.now() - t0).toFixed(1).padStart(7);
   const DIAG_ALWAYS = process.platform === "darwin";
-  traceFsWatch(t, trace);
+  const short = (p: unknown) => String(p).split(/[\\/]/).slice(-3).join("/");
+  const realWatch = fs.watch;
+  let watches = 0;
+  (fs as { watch: unknown }).watch = function (
+    path: string,
+    options: unknown,
+    listener?: (e: string, n: unknown) => void,
+  ) {
+    const id = ++watches;
+    trace.push(`${at()} watch#${id} start ${short(path)} platform=${process.platform}`);
+    const w = (realWatch as (...a: unknown[]) => fs.FSWatcher)(
+      path,
+      options,
+      (event: string, name: unknown) => {
+        trace.push(`${at()} watch#${id} event ${event} name=${String(name)} dir=${short(path)}`);
+        listener?.(event, name);
+      },
+    );
+    w.on("error", (e: NodeJS.ErrnoException) =>
+      trace.push(`${at()} watch#${id} error ${e.code ?? e.message}`),
+    );
+    const close = w.close.bind(w);
+    w.close = () => {
+      trace.push(`${at()} watch#${id} close ${short(path)}`);
+      close();
+    };
+    return w;
+  };
+  syncBuiltinESMExports();
+  t.after(() => {
+    (fs as { watch: unknown }).watch = realWatch;
+    syncBuiltinESMExports();
+  });
   let clockOf: (() => number) | undefined;
   const s = await session(t, (journal) => {
     const follower = journal.follower;
     const hold = follower.wakeOnChange.bind(follower);
     follower.wakeOnChange = () => {
-      trace.push(`hold`);
+      trace.push(`${at()} hold`);
       const release = hold();
       return () => {
-        trace.push(`release`);
+        trace.push(`${at()} release`);
         release();
       };
     };
     follower.subscribe((b) =>
       trace.push(
-        `batch fake=${clockOf?.() ?? "-"} active=${b.active} changed=${b.changed.map((c) => `${c.mailbox.slice(-6)}:${c.kinds.join("/")}`).join(",")} reasons=${b.reconcile.map((r) => r.kind).join(",")}`,
+        `${at()} batch fake=${clockOf?.() ?? "-"} active=${b.active} changed=${b.changed.map((c) => `${c.mailbox.slice(-6)}:${c.kinds.join("/")}`).join(",")} reasons=${b.reconcile.map((r) => r.kind).join(",")}`,
       ),
     );
   });
@@ -145,7 +178,7 @@ test("an announced result is delivered before the poll interval, through the sam
   await settle();
   const start = s.w.clock.now();
   const bound = s.poll - 2 * step;
-  trace.push(`write result fake=${s.w.clock.now()}`);
+  trace.push(`${at()} write result fake=${s.w.clock.now()}`);
   await writeResult(s.w, s.agent, { text: "announced" });
   if (appendWakesEarly) {
     // Real time for the watch event to arrive; owner time moves one early-poll spacing at a time.
@@ -155,20 +188,15 @@ test("an announced result is delivered before the poll interval, through the sam
       s.w.clock.advance(i % 5 === 4 ? step : 0);
       await settle();
       if (s.w.notifier.delivered.length > 0) {
-        trace.push(`delivered at iteration ${i} fake=${s.w.clock.now()}`);
+        trace.push(`${at()} delivered at iteration ${i} fake=${s.w.clock.now()}`);
         break;
       }
     }
   } else {
     await s.tick();
   }
-  if (DIAG_ALWAYS || s.w.notifier.delivered.length === 0) {
-    const journalRoot = join(s.w.dir, "journal");
-    for (const f of readdirSync(journalRoot, { recursive: true }) as string[])
-      trace.push(`journal file ${f} size=${statSync(join(journalRoot, f)).size}`);
-    await fsEventsControl(trace);
-    trace.print(`#323 diagnostic trace (platform ${process.platform}):`);
-  }
+  if (DIAG_ALWAYS || s.w.notifier.delivered.length === 0)
+    console.error(`#323 diagnostic trace:\n${trace.join("\n")}`);
   assert.deepEqual(
     s.w.notifier.delivered.map((n) => n.kind),
     ["result"],
