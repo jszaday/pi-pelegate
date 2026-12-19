@@ -316,7 +316,7 @@ test("a queue directory that vanishes while it is being created is created again
   (await claim)();
   t.mock.restoreAll();
   syncBuiltinESMExports();
-  assert.equal(injected >= 2, true, "the injected failures were hit and retried");
+  assert.ok(injected >= 2, "the injected failures were hit and retried");
   // Negative control: more failures than JOIN_RETRIES still surface the error (no endless loop).
   const other = lockPath();
   const heldOther = claimProcessLock(other, OPTIONS);
@@ -340,7 +340,7 @@ test("a queue directory that vanishes while it is being created is created again
 
 test("a ticket write that macOS fails with EINVAL (directory being removed) is retried, not thrown", async (t) => {
   const path = lockPath();
-  const held = claimProcessLock(path, OPTIONS);
+  let held: (() => void) | undefined = claimProcessLock(path, OPTIONS);
   const write = fs.writeFileSync;
   let injected = 0;
   t.mock.method(fs, "writeFileSync", (file: fs.PathLike, ...rest: unknown[]) => {
@@ -353,10 +353,12 @@ test("a ticket write that macOS fails with EINVAL (directory being removed) is r
     const claim = claimProcessLockFair(path, OPTIONS, { waitMs: 5000, pollMs: 2, headPollMs: 1 });
     await until(() => ticketsLeft(path).length === 1, "the waiter to take a ticket");
     held();
+    held = undefined;
     (await claim)();
-    assert.equal(injected >= 2, true, "the injected failures were hit and retried");
+    assert.ok(injected >= 2, "the injected failures were hit and retried");
   } finally {
     t.mock.restoreAll();
     syncBuiltinESMExports();
+    held?.(); // the lock is still held only if the test failed before releasing it
   }
 });
