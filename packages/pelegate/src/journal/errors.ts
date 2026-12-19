@@ -7,6 +7,7 @@ export type JournalErrorCode =
   | "segment-exists"
   | "rotation-incomplete"
   | "closed"
+  | "series-removed"
   | "io";
 
 /** A journal operation that cannot proceed. The message names the cause and the action. */

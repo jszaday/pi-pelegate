@@ -9,7 +9,7 @@
 //
 // The series opens lazily on the first announced write, so a process that never writes creates
 // nothing. Opening runs the migration with one non-waiting lock attempt, claims the series lock
-// (held for the life of the process, so the slice 8 sweep can rely on it) and writes the presence
+// (held for the life of the process, so the retention sweep can rely on it) and writes the presence
 // record `<journal>/registry/<host>/<series>.json`, refreshed on a timer. `journal.mode` = `scan`
 // makes every announce a no-op that never touches the disk. A switch to `scan` while the process runs
 // leaves an open series open and does not stop either refresh (the open series' and a failed one's):
@@ -19,27 +19,29 @@
 // blamed on an older build. The registry record carries the drop count; the first drop of a healthy
 // series is published at the drain that follows it, not at the next refresh, and a process that
 // closes within journal.registryStaleMs of its last drop keeps its record, marked `closedAt`, so the
-// evidence outlives the process until it goes stale (the slice 8 sweep removes it with the series).
+// evidence outlives the process until it goes stale (the retention sweep, store/journal-sweep.ts, removes it with the series).
 import { randomBytes } from "node:crypto";
 import { basename, join } from "node:path";
 import { isIdentifier } from "../journal/format.ts";
 import { nodeJournalFs, type JournalFs } from "../journal/fs.ts";
 import { migrate, type MigrationLock } from "../journal/migration.ts";
 import { encodeNotice, scopeDigest, type Notice } from "../journal/notice.ts";
+import { JournalError } from "../journal/errors.ts";
 import { SeriesWriter } from "../journal/writer.ts";
 import type { JournalFollower } from "../ports/journal-follower.ts";
+import type { JournalSweepReport } from "../ports/journal-sweep.ts";
 import type { MailboxChange, MailboxChangeSink } from "../ports/store.ts";
 import type { Clock, Logger, TimerHandle } from "../ports/runtime.ts";
 import type { Settings } from "../settings/schema.ts";
 import { createJournalFollower } from "./journal-follower.ts";
-import { createMigrationLock } from "./journal-lock.ts";
+import { createMigrationLock, journalSeriesLockPath } from "./journal-lock.ts";
+import { emptySweepReport, nodeSeriesLocks, sweepJournal } from "./journal-sweep.ts";
 import { claimProcessLock } from "./lock.ts";
 import { MAILBOX_DIR_PATTERN } from "./paths.ts";
 
 const JOURNAL_DIR = "journal"; // pelegate-protocol: the journal's directory name under the data root (design 5.1)
 const REGISTRY_DIR = "registry"; // pelegate-protocol: presence records live under <journal>/registry/<host>/ (design 5.1)
 const LOCKS_DIR = "locks"; // pelegate-protocol: the data root's locks directory, which holds each series lock
-const SERIES_LOCK_PREFIX = "journal-series-"; // pelegate-protocol: series lock directories under the locks directory; no other lock name starts with it
 const SERIES_RANDOM_BYTES = 4; // pelegate-protocol: random bytes in a series name, beside the start time and pid
 const SERIES_TIME_RADIX = 36; // pelegate-protocol: base of the start time in a series name (compact, directory-safe)
 const MICROSECONDS_PER_MILLISECOND = 1000; // pelegate-protocol: unit conversion of the notice gap
@@ -116,10 +118,7 @@ export function journalLocksDir(dataRoot: string): string {
   return join(dataRoot, LOCKS_DIR);
 }
 
-/** The series lock of one series: `<locksDir>/journal-series-<host>-<series>`. */
-export function journalSeriesLockPath(locksDir: string, hostId: string, series: string): string {
-  return join(locksDir, `${SERIES_LOCK_PREFIX}${hostId}-${series}`);
-}
+export { journalSeriesLockPath } from "./journal-lock.ts";
 
 /** A change with the wall-clock time it was announced at. */
 interface Queued {
@@ -166,6 +165,11 @@ export interface ProcessJournal {
   hostId(): string | undefined;
   /** Where the notifier holds its series locks (journalLocksDir), for the owner's shadow. */
   locksDir: string;
+  /**
+   * One pass of dead-series removal (store/journal-sweep.ts, #256), run by the retention lifecycle.
+   * Removes nothing while the host identifier cannot be resolved, since then no series is this host's.
+   */
+  sweep(signal?: AbortSignal): Promise<JournalSweepReport>;
   close(): void;
 }
 
@@ -192,6 +196,23 @@ export function createProcessJournal(options: JournalNotifierOptions): ProcessJo
     hostId: () => {
       const result = host();
       return result.ok ? result.hostId : undefined;
+    },
+    sweep: async (signal) => {
+      const result = host();
+      if (!result.ok) return emptySweepReport();
+      const locksDir = journalLocksDir(options.dataRoot);
+      return sweepJournal(
+        {
+          journalDir: join(options.dataRoot, JOURNAL_DIR),
+          hostId: result.hostId,
+          settings: options.settings,
+          clock: options.clock,
+          ...(options.logger ? { logger: options.logger } : {}),
+          runId: options.runId,
+          locks: nodeSeriesLocks(locksDir, result.hostId),
+        },
+        signal,
+      );
     },
     close: () => {
       follower.close();
@@ -386,7 +407,7 @@ class Notifier implements JournalNotifier {
     return this.#failedAt === undefined ? "idle" : "failing";
   }
 
-  #announce({ change, at }: Queued): void {
+  #announce({ change, at }: Queued, retried = false): void {
     if (this.#closed) return;
     const { journal } = this.#o.settings();
     if (journal.mode === "scan") return;
@@ -425,6 +446,13 @@ class Notifier implements JournalNotifier {
     try {
       open.writer.append(encodeNotice(notice));
     } catch (error) {
+      // A rotation found the series removed under it (design section 7.4): end it and append this
+      // notice to a new series, once; a second failure is an ordinary one.
+      if (error instanceof JournalError && error.code === "series-removed" && !retried) {
+        this.#replaceRemoved(open);
+        this.#announce({ change, at }, true);
+        return;
+      }
       this.#drop(1);
       this.#fail(
         `journal notice write failed (${message(error)}); sessions fall back to the reconcile scan within journal.reconcileMs; free space under the data root or set journal.mode to scan`,
@@ -595,10 +623,44 @@ class Notifier implements JournalNotifier {
   #refresh(): void {
     try {
       const open = this.#open;
-      if (open && !this.#closed) this.#writeRegistry(open, false);
+      if (!open || this.#closed) return;
+      if (this.#seriesRemoved(open)) return;
+      this.#writeRegistry(open, false);
     } catch {
       // a timer callback must not throw
     }
+  }
+
+  /**
+   * Design section 7.4 (#256): a series whose segment path is gone or names another file was removed
+   * under this writer (by the retention sweep, which judged it dead, or by forget-host), so its
+   * notices land in an unlinked file no reader lists. The series is closed as on a clean close (lock
+   * released, registry record removed, not rewritten) and the next notice opens a new one. Notices
+   * appended between the removal and this check reach no reader and raise no reason to reconcile:
+   * only the periodic reconcile scan covers them, within journal.reconcileMs. A check that fails
+   * for another reason keeps the series: only "not found" or another file is proof.
+   */
+  #seriesRemoved(open: Open): boolean {
+    let intact: boolean;
+    try {
+      intact = open.writer.intact();
+    } catch {
+      return false;
+    }
+    if (intact) return false;
+    this.#replaceRemoved(open);
+    return true;
+  }
+
+  /** Ends a series removed under this writer, as on a clean close; the next notice opens a new one. */
+  #replaceRemoved(open: Open): void {
+    this.#open = undefined;
+    this.#teardown(open, "clean");
+    try {
+      this.#o.logger?.warn(
+        `journal series ${open.hostId}/${open.series} was removed while this session wrote to it (a retention sweep judged its writer gone, or forget-host removed the host); a new series opens with the next notice. Notices written to it since the removal reach no reader; the periodic reconcile scan covers them within journal.reconcileMs`,
+      );
+    } catch {}
   }
 
   /** Enters `failing`: raises the episode's one issue, abandons the open series and starts the retry window. */
@@ -641,7 +703,7 @@ class Notifier implements JournalNotifier {
       return;
     }
     if (end === "evidence") {
-      // TODO(#256): nothing removes a kept record until the slice 8 sweep removes it with its series.
+      // The retention sweep removes a kept record with its series once it is stale (store/journal-sweep.ts).
       try {
         this.#writeRegistry(open, true, this.#o.clock.now());
       } catch {
@@ -696,7 +758,7 @@ class Notifier implements JournalNotifier {
    * as the failure wrote it, marked `failing` with its drops, which is still evidence.
    */
   #keepFailedRecords(): void {
-    // TODO(#256): nothing removes these kept records until the slice 8 sweep removes them with their series.
+    // The retention sweep removes these kept records with their series once stale (store/journal-sweep.ts).
     this.#stopFailedRefresh();
     const records = this.#failedRecords;
     this.#failedRecords = [];

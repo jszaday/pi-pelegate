@@ -12,7 +12,8 @@ export type JournalMode = (typeof JOURNAL_MODES)[number];
 // Defaults, bounds and the cross-field rules are decided in docs/design-mailbox-journal.md
 // sections 10 and 12.8; the rules are CONSTRAINTS in ../schema.ts. `retryMs` and
 // `appendAttempts` are the additions of slice 6 (#254), recorded in docs/design.md;
-// `statsRetentionMs` is the addition of #270, `wakeMinIntervalMs` that of #310.
+// `statsRetentionMs` is the addition of #270, `wakeMinIntervalMs` that of #310 and
+// `foreignSeriesRetentionMs` that of #256.
 export const journalSection = section({
   mode: Type.Unsafe<JournalMode>({
     type: "string",
@@ -69,6 +70,13 @@ export const journalSection = section({
     maximum: 604800000,
     description:
       "How long a dead series' newest segment is kept before the retention sweep removes the series. Raised to twice journal.reconcileMs if lower, so a reader that lagged by a whole reconcile interval still finds its segment.",
+  }),
+  foreignSeriesRetentionMs: ms({
+    default: 86400000,
+    minimum: 3600000,
+    maximum: 7776000000,
+    description:
+      "How long a series of another host identifier is kept, after its presence record was last refreshed and its newest segment last written, before the retention sweep removes it. A writer on another host cannot be proven dead from here, so its series only ages out: a live writer refreshes its record every journal.registryRefreshMs, and one that comes back after this long opens a new series at its next refresh or rotation; the notices it wrote meanwhile reach no reader, and the periodic reconcile scan (journal.reconcileMs) finds their changes. Until then every reader lists each dead host's directory on every poll. Raised to journal.segmentRetentionMs if lower.",
   }),
   frameMaxBytes: bytes({
     default: 4096,

@@ -182,6 +182,8 @@ interface SeriesState {
   endPending?: boolean;
   /** The failure this series is in, already reported: the same one on a later poll is not news. */
   failing?: string;
+  /** The last pass found nothing past the cursor and no next segment (#256). */
+  drained?: boolean;
 }
 
 /** A batch being read: notices coalesced by mailbox, in first-seen order. */
@@ -472,9 +474,13 @@ class Follower implements JournalFollower {
   }
 
   #dropVanished(found: Set<string>, draft: Draft): void {
-    for (const key of this.#series.keys()) {
+    for (const [key, state] of this.#series) {
       if (found.has(key)) continue;
       this.#series.delete(key);
+      // A series retired with its cursor at its end, as the retention sweep removes it (#256): its
+      // writer is gone and every byte was read, so its removal loses nothing and is no reason to
+      // reconcile. A reader that had not caught up still reports it.
+      if (state.drained && this.#retired(state, draft.at, draft)) continue;
       draft.reconcile.push({ kind: "vanished", series: key });
     }
   }
@@ -499,7 +505,11 @@ class Follower implements JournalFollower {
     // Where the pass starts and how many bytes were there to read: a fresh reader starts at the lowest segment.
     const segmentBefore = cursor?.segment ?? this.#lowestSegment(state);
     const sizeBefore = segmentBefore === undefined ? undefined : this.#sizeOf(state, segmentBefore);
-    if (cursor && sizeBefore === cursor.offset && !this.#sizeOf(state, cursor.segment + 1)) return;
+    if (cursor && sizeBefore === cursor.offset && !this.#sizeOf(state, cursor.segment + 1)) {
+      state.drained = true;
+      return;
+    }
+    state.drained = false;
     const out = state.reader.poll();
     if (out.frames.length > 0 || out.gaps.length > 0) state.growthAt = now;
     let tornGap = false;

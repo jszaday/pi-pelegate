@@ -318,7 +318,12 @@ export class OwnerSide {
       status: this.status,
     });
     this.retention = input.retention
-      ? new RetentionLifecycle({ ...common, recovery: this.recovery, notifier })
+      ? new RetentionLifecycle({
+          ...common,
+          recovery: this.recovery,
+          notifier,
+          ...(stores.journal ? { journal: stores.journal } : {}),
+        })
       : undefined;
     this.peers = input.peerService
       ? input.peerService
