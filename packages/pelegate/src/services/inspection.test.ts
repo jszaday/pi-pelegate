@@ -49,6 +49,7 @@ function setup(
   const sessions = new FakeSessions();
   const tracker = new StatusTrackerService({
     ...w.deps,
+    journal: w.journal,
     hc: w.hc,
     store: w.store,
     sessions,

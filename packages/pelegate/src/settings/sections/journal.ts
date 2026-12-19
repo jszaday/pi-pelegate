@@ -1,32 +1,10 @@
-import { Type } from "typebox";
 import { bytes, count, ms, section } from "../fields.ts";
-
-/**
- * What the journal does in this session. `journal` (the default): the owner discovers changes from
- * notices, with the reconcile scan as the backstop, and alerts its user when a process that does not
- * announce (an older build) writes to the data root (docs/design-mailbox-journal.md section 7.2).
- * `scan` is a temporary escape hatch: it creates no journal file and discovers by the store watch
- * and poll.
- */
-// TODO(#320): `scan` is an escape hatch for the transition to the journal; it, the setting and the
-// code path it keeps are removed in #320's next step.
-export const JOURNAL_MODES = ["scan", "journal"] as const;
-/** The modes in which the owner discovers changes from notices. */
-export const readsNotices = (mode: JournalMode): boolean => mode === "journal";
-export type JournalMode = (typeof JOURNAL_MODES)[number];
 
 // Defaults, bounds and the cross-field rules are decided in docs/design-mailbox-journal.md
 // sections 10 and 12.8; the rules are CONSTRAINTS in ../schema.ts. `retryMs` and
 // `appendAttempts` are the additions of slice 6 (#254), recorded in docs/design.md;
 // `wakeMinIntervalMs` is the addition of #310 and `foreignSeriesRetentionMs` that of #256.
 export const journalSection = section({
-  mode: Type.Unsafe<JournalMode>({
-    type: "string",
-    enum: [...JOURNAL_MODES],
-    default: "journal",
-    description:
-      'How sessions use the mailbox change journal. "journal" (default): every store write is announced by a notice appended just after the write returns, and an owner discovers changes from the notices, re-reading only the mailboxes they name, with a reconcile scan every journal.reconcileMs as the backstop. Older pelegate versions, which do not announce, are not supported on a shared data root: their writes are found only by the reconcile scan, and an owner that sees one alerts its user, naming the agent, once until journal.quietWindowMs passes with none. While the journal cannot be followed (its marker unreadable, not ready or of another major version) an owner discovers by the reconcile scan alone, and alerts once the stretch lasts journal.reconcileMs. "scan" is a temporary escape hatch, to be removed: it creates and writes no journal file and discovers by the store watch and poll. In every mode a delegated agent follows its owner\'s value.',
-  }),
   retryMs: ms({
     default: 60000,
     minimum: 1000,
@@ -53,7 +31,7 @@ export const journalSection = section({
     minimum: 5000,
     maximum: 3600000,
     description:
-      "Interval of the reconcile scan in journal mode: the scoped scan with a forced listing of the mailbox root, which bounds how late a change an older build made, or a lost notice, is found. Also bounds how late a notice may be re-read after a gap. On a network mount add the client's directory-attribute cache window (30 to 60 s).",
+      "Interval of the reconcile scan: the scoped scan with a forced listing of the mailbox root, which bounds how late a change an older build made, or a lost notice, is found. Also bounds how late a notice may be re-read after a gap. On a network mount add the client's directory-attribute cache window (30 to 60 s).",
   }),
   segmentMaxBytes: bytes({
     default: 1048576,
@@ -109,21 +87,21 @@ export const journalSection = section({
     minimum: 60000,
     maximum: 172800000,
     description:
-      "In journal mode, how long without an unannounced change (a mailbox change the reconcile scan found that no notice explained: an older build writing to the data root) before the owner's alert about it can be raised again; each such change restarts the window. Raised to twice mailbox.gcIntervalMs if lower, so a steady older build's retention sweep runs at least once inside the window and does not re-raise the alert.",
+      "How long without an unannounced change (a mailbox change the reconcile scan found that no notice explained: an older build writing to the data root) before the owner's alert about it can be raised again; each such change restarts the window. Raised to twice mailbox.gcIntervalMs if lower, so a steady older build's retention sweep runs at least once inside the window and does not re-raise the alert.",
   }),
   registryRefreshMs: ms({
     default: 30000,
     minimum: 1000,
     maximum: 600000,
     description:
-      "How often a live journal writer refreshes its presence record, which carries its count of dropped notices. The default equals health.staleScanMs so a refresh can ride the same timer. In journal mode an owner waits twice this plus mailbox.watchFallbackPollMs after a reconcile scan (the writer's next refresh, the owner's next registry read and the poll that reads it) before it counts a change no notice explained as unannounced, so a writer's report of the notices it dropped excuses the change instead.",
+      "How often a live journal writer refreshes its presence record, which carries its count of dropped notices. The default equals health.staleScanMs so a refresh can ride the same timer. An owner waits twice this plus mailbox.watchFallbackPollMs after a reconcile scan (the writer's next refresh, the owner's next registry read and the poll that reads it) before it counts a change no notice explained as unannounced, so a writer's report of the notices it dropped excuses the change instead.",
   }),
   registryStaleMs: ms({
     default: 90000,
     minimum: 2000,
     maximum: 1800000,
     description:
-      "Age at which a presence record counts as absent: a writer that missed this long is treated as gone, and a series with such a record may be removed. Raised to twice journal.registryRefreshMs if lower, so one missed refresh never looks like absence, and to twice mailbox.watchFallbackPollMs if lower, so a closed writer's last record is still fresh when the owner next reads the registry. In journal mode a failing writer, or one of this host proven dead by its series lock, excuses a change the reconcile scan found when its record was fresh by this age at the start of the interval the change was made in.",
+      "Age at which a presence record counts as absent: a writer that missed this long is treated as gone, and a series with such a record may be removed. Raised to twice journal.registryRefreshMs if lower, so one missed refresh never looks like absence, and to twice mailbox.watchFallbackPollMs if lower, so a closed writer's last record is still fresh when the owner next reads the registry. A failing writer, or one of this host proven dead by its series lock, excuses a change the reconcile scan found when its record was fresh by this age at the start of the interval the change was made in.",
   }),
   wakeMinIntervalMs: ms({
     default: 100,

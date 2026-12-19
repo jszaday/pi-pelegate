@@ -24,6 +24,14 @@ export const IGNORED_REFERENCES: Record<string, readonly string[]> = {
   "docs/cli.md": ["claude-injections/", "claude-settled/"],
   // Named to say the launcher is deliberately not there.
   "docs/claude-plugin.md": ["bin/"],
+  // The journal.mode default gate and the scan-mode bench checks, removed with scan mode in #320:
+  // the design record names them as they were when the gate ran.
+  "docs/design-mailbox-journal.md": [
+    "scripts/bench/journal-default-gate.ts",
+    "scripts/bench/default-gate-rule.ts",
+    "test/bench-journal-default-gate.test.ts",
+    "test/bench-sparse-history-journal-watch.test.ts",
+  ],
 };
 
 export function listMarkdown(root: string, dir = root): string[] {

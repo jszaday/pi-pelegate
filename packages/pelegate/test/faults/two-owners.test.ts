@@ -33,6 +33,7 @@ function world(t: After): ServiceWorld {
 function watcher(w: ServiceWorld, notifier: RecordingNotifier, sessionId?: string): OwnerWatcher {
   return new OwnerWatcher({
     ...w.deps,
+    journal: w.journal,
     identity: sessionId ? ownerIdentity({ agentDir: w.dir, sessionId }) : w.deps.identity,
     store: w.store,
     notifier,
@@ -85,6 +86,7 @@ for (const lock of [true, false]) {
     const claimDelivery = lock ? lockFor(w) : undefined;
     const second = new OwnerWatcher({
       ...w.deps,
+      journal: w.journal,
       store: w.store,
       notifier: b,
       kinds: KINDS,
@@ -92,6 +94,7 @@ for (const lock of [true, false]) {
     });
     const first = new OwnerWatcher({
       ...w.deps,
+      journal: w.journal,
       store: w.store,
       notifier: a,
       kinds: KINDS,

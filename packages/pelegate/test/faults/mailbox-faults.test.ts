@@ -35,7 +35,13 @@ function world(t: After): ServiceWorld {
 }
 
 function watcher(w: ServiceWorld): OwnerWatcher {
-  return new OwnerWatcher({ ...w.deps, store: w.store, notifier: w.notifier, kinds: KINDS });
+  return new OwnerWatcher({
+    ...w.deps,
+    journal: w.journal,
+    store: w.store,
+    notifier: w.notifier,
+    kinds: KINDS,
+  });
 }
 
 const texts = (w: ServiceWorld) =>

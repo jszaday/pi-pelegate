@@ -1,7 +1,9 @@
 // One place every service test builds its world: the fake hc, a fake clock and ids, the real
 // mailbox and evidence stores on a temp directory, identity factories, a recording Notifier, a
-// scripted child session, and a capturing logger and trace sink. Workers extend what they need
-// locally (wrap or subclass); keep this file to what two or more services share.
+// scripted child session, a capturing logger and trace sink, and the owner-side services'
+// discovery (`journal`: a follower the store announces to and a reconcile scheduler). Workers
+// extend what they need locally (wrap or subclass); keep this file to what two or more services
+// share.
 //
 //   const world = serviceWorld();
 //   t.after(world.cleanup);
@@ -34,10 +36,13 @@ import type {
   Unsubscribe,
 } from "../../src/ports/runtime.ts";
 import type { Settings } from "../../src/settings/schema.ts";
+import type { ReconcileScheduler } from "../../src/ports/journal-reconcile.ts";
 import type { MailboxChangeSink } from "../../src/ports/store.ts";
+import { createReconcileScheduler } from "../../src/services/journal-reconcile.ts";
 import type { CommonDeps } from "../../src/services/shared/deps.ts";
 import { FileEvidenceStore } from "../../src/store/evidence.ts";
 import { FileMailboxStore } from "../../src/store/mailbox.ts";
+import { AnnouncingFollower } from "./announcing-follower.ts";
 import { FakeClock } from "./fake-clock.ts";
 import { FakeHc } from "./fake-hc.ts";
 import { FakeIds } from "./fake-ids.ts";
@@ -260,6 +265,12 @@ export interface ServiceWorld {
   deps: CommonDeps;
   /** Hook for tests that build a definition catalog (see the header). */
   catalog?: DefinitionCatalog;
+  /**
+   * The world's discovery, the `journal` an owner-side service takes: a follower the store announces
+   * to (unless `notices` replaced it as the sink) and a reconcile scheduler over the store, not
+   * started (test/support/journal-drive.ts's `drivenWorld` starts it).
+   */
+  journal: JournalDrive;
   /** A new scripted child session. */
   childSession(id?: string, file?: string): ScriptedChildSession;
   cleanup(): void;
@@ -270,8 +281,14 @@ export interface ServiceWorldOptions {
   identity?: SelfIdentity;
   coreId?: string;
   startTime?: number;
-  /** The store's change sink, as the journal modes give it one (test/support/journal-drive.ts). */
+  /** The store's change sink, in place of the world's follower (`journal.follower`). */
   notices?: MailboxChangeSink;
+}
+
+/** What an owner-side service's `journal` dep takes, and the parts a test may look at. */
+export interface JournalDrive {
+  follower: AnnouncingFollower;
+  reconcile: ReconcileScheduler;
 }
 
 /** Directories of every world built, removed again when the process exits (see `serviceWorld`). */
@@ -302,6 +319,7 @@ export function serviceWorld(options: ServiceWorldOptions = {}): ServiceWorld {
   const settings = options.settings ?? settingsWith();
   const identity = options.identity ?? ownerIdentity({ agentDir: dir });
   const hc = new FakeHc({ now: () => clock.now(), coreId: options.coreId });
+  const follower = new AnnouncingFollower();
   const store = new FileMailboxStore({
     mailboxRoot: join(dir, "mailboxes"),
     peersRoot: join(dir, "peers"),
@@ -310,7 +328,7 @@ export function serviceWorld(options: ServiceWorldOptions = {}): ServiceWorld {
     settings: () => settings,
     clock,
     logger,
-    ...(options.notices ? { notices: options.notices } : {}),
+    notices: options.notices ?? follower.sink,
   });
   const evidence = new FileEvidenceStore({
     root: join(dir, "evidence"),
@@ -331,6 +349,17 @@ export function serviceWorld(options: ServiceWorldOptions = {}): ServiceWorld {
     store,
     evidence,
     deps: { clock, ids, logger, trace, settings, identity, pelegateVersion: TEST_VERSION },
+    journal: {
+      follower,
+      reconcile: createReconcileScheduler({
+        clock,
+        logger,
+        settings,
+        store,
+        scopeId: identity.scopeId,
+        follower,
+      }),
+    },
     childSession: (id, file) => new ScriptedChildSession(id, file),
     // The directory stays in liveDirs: a write still in flight when the test ends can recreate it
     // after this runs, and the exit sweep removes that too.

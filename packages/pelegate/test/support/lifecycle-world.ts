@@ -462,6 +462,7 @@ export class LifecycleWorld {
     const delegation = new Delegation(this.#delegationDeps(w.identity, w.settings, w.store));
     const status = new StatusTrackerService({
       ...w.deps,
+      journal: w.journal,
       hc: w.hc,
       store: w.store,
       sessions: this.sessions,
@@ -474,6 +475,7 @@ export class LifecycleWorld {
       delegation,
       messaging: new MessagingServiceImpl({
         ...w.deps,
+        journal: w.journal,
         store: w.store,
         evidence: w.evidence,
         hc: w.hc,
@@ -534,7 +536,7 @@ export class LifecycleWorld {
   }
 
   /**
-   * Lets every watcher notice what changed: promises run, the store's fallback poll fires, and the
+   * Lets every watcher notice what changed: promises run, the follower and store polls fire, and the
    * notice coalescing window closes. Time moves a little, never past a health threshold.
    */
   async flush(rounds = 3): Promise<void> {

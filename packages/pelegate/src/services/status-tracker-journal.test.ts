@@ -1,7 +1,7 @@
 // The status tracker driven by the change journal (#280): the follower's changed mailboxes name
 // what to re-read, and reconcile reasons and reconcile scans read everything. The follower and the
 // reconcile scheduler are stubs that serve the shapes of their ports, so these tests drive the
-// tracker's journal path directly; the real follower and scheduler have their own tests.
+// tracker's discovery directly; the real follower and scheduler have their own tests.
 import assert from "node:assert/strict";
 import { basename } from "node:path";
 import test from "node:test";
@@ -74,7 +74,7 @@ function batch(
   };
 }
 
-function setup(t: test.TestContext, options: { journal?: boolean } = {}) {
+function setup(t: test.TestContext) {
   const w = serviceWorld({ settings: settingsWith() });
   t.after(w.cleanup);
   const follower = stubFollower();
@@ -86,9 +86,7 @@ function setup(t: test.TestContext, options: { journal?: boolean } = {}) {
     store: w.store,
     sessions: new FakeSessions(),
     notifier: w.notifier,
-    ...(options.journal === false
-      ? {}
-      : { journal: { follower: follower.follower, reconcile: scheduler.reconcile } }),
+    journal: { follower: follower.follower, reconcile: scheduler.reconcile },
   });
   t.after(() => tracker.stop());
   return { w, tracker, follower, scheduler, watch };
@@ -116,25 +114,16 @@ function readSpies(t: test.TestContext, w: ReturnType<typeof setup>["w"]) {
 const reloaded = (w: ReturnType<typeof setup>["w"]) =>
   w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
 
-test("status journal (#280): the tracker hears the follower and the scheduler instead of the store watch, and lets go at stop", async (t) => {
+test("status journal (#280): the tracker hears the follower and the scheduler, opens no store watch, and lets go at stop", async (t) => {
   const { tracker, follower, scheduler, watch } = setup(t);
   await tracker.start();
   await settle();
-  assert.equal(watch.mock.callCount(), 0, "no store watch while the journal drives reloads");
+  assert.equal(watch.mock.callCount(), 0, "no store watch");
   assert.equal(follower.subscribers.size, 1);
   assert.equal(scheduler.subscribers.size, 1);
   await tracker.stop();
   assert.equal(follower.subscribers.size, 0, "stop unsubscribes from the follower");
   assert.equal(scheduler.subscribers.size, 0, "and from the scheduler");
-});
-
-test("status journal (#280): without the journal the store watch drives reloads and nothing subscribes", async (t) => {
-  const { tracker, follower, scheduler, watch } = setup(t, { journal: false });
-  await tracker.start();
-  await settle();
-  assert.equal(watch.mock.callCount(), 1, "scan mode keeps the store watch");
-  assert.equal(follower.subscribers.size, 0);
-  assert.equal(scheduler.subscribers.size, 0);
 });
 
 test("status journal (#280): a mailbox the follower names is the only one re-read", async (t) => {

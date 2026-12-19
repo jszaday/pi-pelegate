@@ -22,10 +22,10 @@ import { settingsWith } from "../../test/support/store-fixtures.ts";
 import type { JournalBatch, JournalFollower } from "../ports/journal-follower.ts";
 import { createJournalFollower } from "./journal-follower.ts";
 
-function build(dir: string, over: { fs?: JournalFs; mode?: "scan" | "journal" } = {}) {
+function build(dir: string, over: { fs?: JournalFs } = {}) {
   const clock = new FakeClock(1700000000000);
   const logger = new CapturingLogger();
-  const settings = settingsWith({ journal: { mode: over.mode ?? "journal" } });
+  const settings = settingsWith();
   const follower = createJournalFollower({
     journalDir: dir,
     settings: () => settings,
@@ -162,7 +162,7 @@ test("a subscriber that throws affects neither the others nor the follower", (t)
   const w = openSeries(dir, "s1");
   const clock = new FakeClock(1700000000000);
   const logger = new CapturingLogger();
-  const settings = settingsWith({ journal: { mode: "journal" } });
+  const settings = settingsWith();
   const follower = createJournalFollower({
     journalDir: dir,
     settings: () => settings,
@@ -266,7 +266,7 @@ test("a live writer whose registry reports new drops is a reason to reconcile, o
 
 // A writer that newly reports `failing` is a reason even when its drop count did not rise: a record
 // may turn failing before it counts the notice it lost (this build counts it first, so only this
-// crafted record shows it; the end-to-end failing child in test/journal-owner-side.test.ts cannot).
+// crafted record shows it; the end-to-end failing child in test/journal-owner-processes.test.ts cannot).
 // Mutation tried: the `failing && !before.failing` term removed. Fails: no reason at the second read.
 test("a live writer that newly reports failing is a reason to reconcile, once per episode", (t) => {
   const dir = journalDir(t);
@@ -290,7 +290,7 @@ test("a live writer that newly reports failing is a reason to reconcile, once pe
   assert.deepEqual(last(batches).reconcile, [], "still failing is not news");
 });
 
-// #281: journal mode acts on a drops reason (a reconcile scan follows), so the registry is
+// #281: the owner acts on a drops reason (a reconcile scan follows), so the registry is
 // read every journal.registryRefreshMs, not only while a series is quiet. Mutation tried: the
 // per-poll registry read removed. Fails: no drops reason while the series is busy.
 test("a live writer's new drops are a reason even while its series is busy", (t) => {
@@ -307,17 +307,8 @@ test("a live writer's new drops are a reason even while its series is busy", (t)
   assert.deepEqual(kinds(last(batches)), ["drops"]);
 });
 
-test("scan mode and an absent journal are inert batches that read nothing", (t) => {
+test("an absent journal is an inert batch that reads nothing", (t) => {
   const dir = journalDir(t);
-  writeMarker(dir);
-  openSeries(dir, "s1").append(notice(mailboxName(1)));
-  const calls: string[] = [];
-  const fs = observedFs((name) => calls.push(name));
-  const scan = build(dir, { fs, mode: "scan" });
-  t.after(() => scan.follower.close());
-  scan.follower.poll();
-  assert.deepEqual(calls, []);
-  assert.equal(last(scan.batches).active, false);
   const absent = build(join(dir, "nothing-here"));
   t.after(() => absent.follower.close());
   absent.follower.poll();
@@ -346,7 +337,7 @@ test("a poll that fails part-way delivers what it read, marked incomplete, and t
   openSeries(dir, "s2");
   // A failure outside any one series (here reading the settings that open a series) ends the pass;
   // a series that cannot be read no longer does (#309, below).
-  const base = settingsWith({ journal: { mode: "journal" } });
+  const base = settingsWith();
   let broken = true;
   const journal = { ...base.journal };
   Object.defineProperty(journal, "tailReopenAttempts", {

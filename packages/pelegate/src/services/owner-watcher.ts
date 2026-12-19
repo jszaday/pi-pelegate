@@ -20,9 +20,15 @@
 // - The cursor (highest sequence number fully handled per mailbox) is in memory only. After a
 //   restart the whole mailbox is listed again and the persisted processed ids drop what was
 //   delivered, so records written while the owner was down are delivered once (FM-02).
-// - Only this owner session's mailboxes are watched (R13); a mailbox created later is picked up by
-//   the store's `watchAll`. Per-mailbox watchers are attached before the first read, so a record
-//   written in between is never missed.
+// - Discovery (docs/design-mailbox-journal.md sections 5.4 and 5.6, #279): the watcher learns of
+//   changes from the process's journal follower and drains only the mailboxes each batch names, and
+//   every reconcile scan is a full walk of this owner session's mailboxes (R13) through the same
+//   #sync and #drain. It watches no mailbox: the reconcile scan is the backstop (a lost notice, or a
+//   writer that announces nothing, is found within `journal.reconcileMs`), so an idle mailbox costs
+//   nothing. The follower records the end of every series before the first walk, so a record
+//   written in between is announced after it. The follower is polled `mailbox.watchFallbackPollMs`
+//   after the last batch any subscriber caused. A notice for a mailbox that is gone, not yet
+//   written, unreadable or another owner's is a no-op; the reconcile scan finds removals.
 // - An `ask` that was answered, or whose request already has a result, is not delivered: the
 //   child no longer waits for it. It is marked processed so it is not looked at again. The absence
 //   of `pendingAskId` in the state is deliberately not used: a child may write the record before
@@ -46,9 +52,9 @@
 //   whose receipt is pending is not delivered twice in this process. A receipt that arrives after
 //   `stop` (the shutdown flush of the coalescer) still marks.
 // - A fenced child (its owner is stopping it, shared/reap.ts) delivers nothing; see #drainMailbox.
-//   A cancelled stop lifts the fence in-process; the held records go out at the next pass: on the
-//   scan path the own state write wakes `watchAll`, on the journal path the notice naming this
-//   process's own mailbox, while a pass has held something, re-checks the fence and walks (#335).
+//   A cancelled stop lifts the fence in-process; the held records go out at the next pass: the
+//   notice naming this process's own mailbox, while a pass has held something, re-checks the fence
+//   and walks (#335).
 // - Two pi processes may run on one owner session id. Deliver plus mark is done under
 //   `claimDelivery(mailbox)` (a cross-process lock supplied by the root) with the processed set read
 //   after the lock is taken, so the second process sees the first's mark and skips the record. The
@@ -56,21 +62,9 @@
 //   empty (reused by later passes) and released when its last mark lands, or at `stop`. A crash
 //   between deliver and mark still repeats the record (at-least-once). When the lock is held
 //   elsewhere the pass is retried after `mailbox.deliveryRetryMs`.
-// - A saved mark calls `onMarked` with its mailbox (once per flush), so the status view re-reads at once instead of
-//   waiting for a file-system notification or the periodic scan (#141). It is not called for a
-//   failed save: the result stays unsettled until the retried save is durable. It needs no wake of
-//   a parked mailbox: a mailbox is parked only with an empty queue, so a mark in flight means it
-//   is not parked.
-// - The journal path (`OwnerWatcherDeps.journal`, docs/design-mailbox-journal.md sections 5.4 and
-//   5.6, #279): the watcher learns of changes from the process's journal follower and drains only
-//   the mailboxes each batch names, and every reconcile scan is a full walk through the same #sync
-//   and #drain as the scan path. It sets up neither `watchAll` nor a per-mailbox `watch`: their
-//   backstop polls list every mailbox per tick, which is the cost the journal removes, and the
-//   reconcile scan is the backstop instead (a lost notice, or a writer that announces nothing, is
-//   found within `journal.reconcileMs`). Nothing parks, since an idle mailbox costs nothing here.
-//   The follower is polled `mailbox.watchFallbackPollMs` after the last batch any subscriber caused,
-//   the bound a missed file-system event has on the scan path. A notice for a mailbox that is gone,
-//   not yet written, unreadable or another owner's is a no-op; the reconcile scan finds removals.
+// - A saved mark calls `onMarked` with its mailbox (once per flush), so the status view re-reads at
+//   once instead of waiting for the mark's notice or the next reconcile scan (#141). It is not called
+//   for a failed save: the result stays unsettled until the retried save is durable.
 
 import { correlate } from "../core/correlation.ts";
 import { inSequence, kindIndex, planDelivery } from "../core/delivery.ts";
@@ -79,7 +73,7 @@ import type { AnyKindDef } from "../kinds/contract.ts";
 import type { JournalBatch, JournalFollower } from "../ports/journal-follower.ts";
 import type { ReconcileScan, ReconcileScheduler } from "../ports/journal-reconcile.ts";
 import type { AnyRecord, KindName, StoredRecord } from "../ports/records.ts";
-import type { Notifier, OwnerNotice, TimerHandle, Unsubscribe } from "../ports/runtime.ts";
+import type { Notifier, OwnerNotice, TimerHandle } from "../ports/runtime.ts";
 import type { Lifecycle } from "../ports/services.ts";
 import type { MailboxEntry, MailboxId, MailboxStore, RejectedRecord } from "../ports/store.ts";
 import type { CommonDeps } from "./shared/deps.ts";
@@ -88,7 +82,7 @@ import { listOwnedAgents } from "./shared/owned-agents.ts";
 import { isFenced } from "./shared/stop-fence.ts";
 import { formatOwnerRecord } from "./messaging-format.ts";
 
-interface OwnerWatcherScanDeps extends CommonDeps {
+export interface OwnerWatcherDeps extends CommonDeps {
   store: MailboxStore;
   notifier: Notifier;
   /** Kind registry; default: the shipped KINDS. */
@@ -99,29 +93,21 @@ interface OwnerWatcherScanDeps extends CommonDeps {
    */
   claimDelivery?: (mailbox: MailboxId) => (() => void) | undefined;
   /**
-   * Called after a processed mark was saved. The owner's status view hears the mark through the
-   * store's watch only, which can be late or absent; the root passes its refresh so a row waiting
-   * on this mark settles at once. It names the mailbox whose marks were saved, so the view re-reads
+   * Called after a processed mark was saved. The owner's status view hears the mark through its
+   * notice, which can be late or lost; the root passes its refresh so a row waiting on this mark
+   * settles at once. It names the mailbox whose marks were saved, so the view re-reads
    * that agent only (#211, #281).
    */
   onMarked?: (mailbox: MailboxId) => void;
-  journal?: never;
+  /**
+   * The watcher's discovery (see the header): it drains what the journal's notices name and walks
+   * at every reconcile scan. The root owns both; the watcher only subscribes, and must subscribe
+   * before the scheduler starts (the watcher's own start walks once anyway).
+   */
+  journal: OwnerWatcherJournal;
 }
 
-/** The scan path, or the journal path (`journal`). */
-export type OwnerWatcherDeps =
-  | OwnerWatcherScanDeps
-  | (Omit<OwnerWatcherScanDeps, "journal"> & {
-      /**
-       * The journal path (see the header): present, the watcher drains what the journal's notices
-       * name and walks at every reconcile scan, and it watches no mailbox. The root owns both; the
-       * watcher only subscribes, and must subscribe before the scheduler starts (the watcher's own
-       * start walks once anyway).
-       */
-      journal: OwnerWatcherJournal;
-    });
-
-/** What the journal path takes from the composition root. */
+/** What the watcher's discovery takes from the composition root. */
 export interface OwnerWatcherJournal {
   /**
    * The process's journal follower; the watcher polls it and drains what each batch names. It holds
@@ -129,7 +115,7 @@ export interface OwnerWatcherJournal {
    * next poll (#310).
    */
   follower: Pick<JournalFollower, "subscribe" | "poll" | "wakeOnChange">;
-  /** The reconcile scan scheduler; each scan's entries are walked like the scan path's own listing. */
+  /** The reconcile scan scheduler; each scan's entries are walked like the watcher's own listing. */
   reconcile: Pick<ReconcileScheduler, "subscribe">;
 }
 
@@ -155,7 +141,6 @@ interface Pending {
 /** One started run of the watcher; a restart builds a new one, so stale callbacks stay dead. */
 class Run {
   readonly guard: LifecycleGuard;
-  readonly subscriptions = new Map<MailboxId, Unsubscribe>();
   /**
    * Highest sequence number fully handled per mailbox. Listing after it is safe only because the
    * store allocates a sequence number and publishes that record's file under one lock
@@ -180,35 +165,30 @@ class Run {
   readonly flushes = new Set<Promise<void>>();
   /** Open problem per mailbox, so a repeated failure is reported once. */
   readonly problems = new Map<MailboxId, string>();
-  /** Journal path: this owner's mailboxes, as the last walk or a notice found them. */
+  /** This owner's mailboxes, as the last walk or a notice found them. */
   readonly known = new Set<MailboxId>();
   /**
-   * Journal path: mailboxes a notice named whose state is another owner's, so a later record or
+   * Mailboxes a notice named whose state is another owner's, so a later record or
    * mark notice for them costs no read. Cleared at every reconcile scan, which bounds it.
    */
   readonly foreign = new Set<MailboxId>();
-  /** Journal path: the next follower poll, re-armed by every batch whoever polled. */
+  /** The next follower poll, re-armed by every batch whoever polled. */
   poll?: TimerHandle;
-  /** Journal path: the journal is not followed, and that was logged (once per inactive stretch). */
+  /** The journal is not followed, and that was logged (once per inactive stretch). */
   inactive = false;
   /**
-   * A pass found this process fenced and held a child's records (#drainMailbox). On the journal
-   * path a notice naming this process's own mailbox then re-checks the fence, and walks once if it
-   * lifted (#335); the next walk clears it.
+   * A pass found this process fenced and held a child's records (#drainMailbox). A notice naming
+   * this process's own mailbox then re-checks the fence, and walks once if it lifted (#335); the
+   * next walk clears it.
    */
   heldByFence = false;
   /**
-   * Journal path: own mailboxes whose last state read showed an unsettled lifecycle (not `settled`
+   * Own mailboxes whose last state read showed an unsettled lifecycle (not `settled`
    * or `exited`), the children that may still write without this owner acting first.
    */
   readonly unsettled = new Set<MailboxId>();
-  /** Journal path: the release of the follower's `wakeOnChange` hold, while held (#310). */
+  /** The release of the follower's `wakeOnChange` hold, while held (#310). */
   wake?: () => void;
-  /**
-   * Exited mailboxes with nothing left to deliver, by the content signature they were parked at.
-   * They have no watch or poll of their own and are not drained until that signature changes.
-   */
-  readonly dormant = new Map<MailboxId, string>();
   retry?: TimerHandle;
   constructor(guard: LifecycleGuard) {
     this.guard = guard;
@@ -238,44 +218,32 @@ export class OwnerWatcher implements Lifecycle {
 
   async start(signal?: AbortSignal): Promise<void> {
     if (this.#run || signal?.aborted) return;
-    const { clock, logger, store } = this.#deps;
+    const { clock, logger, journal } = this.#deps;
     const run = new Run(new LifecycleGuard("owner-watcher", clock, logger));
     this.#run = run;
-    const journal = this.#deps.journal;
-    if (journal) {
-      run.guard.own(
-        journal.follower.subscribe(
-          run.guard.callback((batch: JournalBatch) => this.#hear(run, batch)),
-        ),
-      );
-      run.guard.own(
-        journal.reconcile.subscribe(
-          run.guard.callback((scan: ReconcileScan) => this.#reconciled(run, scan)),
-        ),
-      );
-      run.guard.own(() => this.#releaseWake(run));
-    } else {
-      run.guard.own(
-        store.watchAll(
-          run.guard.callback(() => this.#sync(run)),
-          { scopeId: this.#deps.identity.scopeId, content: true },
-        ),
-      );
-    }
+    run.guard.own(
+      journal.follower.subscribe(
+        run.guard.callback((batch: JournalBatch) => this.#hear(run, batch)),
+      ),
+    );
+    run.guard.own(
+      journal.reconcile.subscribe(
+        run.guard.callback((scan: ReconcileScan) => this.#reconciled(run, scan)),
+      ),
+    );
+    run.guard.own(() => this.#releaseWake(run));
     run.guard.own(() => {
-      for (const unsubscribe of run.subscriptions.values()) unsubscribe();
-      run.subscriptions.clear();
       // Marks that still arrive after stop run without the lock; see the header.
       for (const release of run.claims.values()) release();
       run.claims.clear();
     });
-    // Journal path: the follower records the end of every series before the first walk (section
-    // 7.1: record the ends, then scan, then tail), so whatever the walk misses is announced after it.
-    if (journal) this.#pollJournal(run);
+    // The follower records the end of every series before the first walk (section 7.1: record the
+    // ends, then scan, then tail), so whatever the walk misses is announced after it.
+    this.#pollJournal(run);
     try {
       this.#sync(run);
     } catch (error) {
-      // The subscription stays; the next mailbox change retries.
+      // The subscriptions stay; the next notice or reconcile scan retries.
       logger.error("owner watcher: first scan failed", { error: errorText(error) });
       this.#deps.notifier.alert(
         `pelegate could not read this session's agent mailboxes: ${errorText(error)} Fix the problem named above; ${this.#resumes()}`,
@@ -294,74 +262,14 @@ export class OwnerWatcher implements Lifecycle {
   }
 
   /**
-   * Reconcile the per-mailbox watchers with the owned mailboxes, then drain each. `owned` is a
-   * reconcile scan's listing of them (journal path); absent, the store is scanned here.
+   * A full walk: drains every owned mailbox, the first time or at a reconcile scan. `owned` is a
+   * reconcile scan's listing of them; absent, the store is scanned here.
    */
   #sync(run: Run, owned?: readonly MailboxEntry[]): void {
     if (run.guard.disposed) return;
     const { store, identity } = this.#deps;
     const entries = owned ?? listOwnedAgents(store, identity).entries;
     const live = new Set(entries.map((entry) => entry.mailbox));
-    if (this.#deps.journal) {
-      this.#walkJournal(run, live);
-      return;
-    }
-    // TODO(#320): the scan path below runs only in scan mode, the transition's escape hatch; remove
-    // it with that mode.
-    for (const [mailbox, unsubscribe] of run.subscriptions) {
-      if (live.has(mailbox)) continue;
-      unsubscribe();
-      run.subscriptions.delete(mailbox);
-      this.#forget(run, mailbox);
-    }
-    for (const mailbox of run.dormant.keys()) {
-      if (live.has(mailbox)) continue;
-      run.dormant.delete(mailbox);
-      run.cursor.delete(mailbox);
-      run.runIds.delete(mailbox);
-      run.labels.delete(mailbox);
-    }
-    const parked = new Set([...live].filter((mailbox) => this.#stillDormant(run, mailbox)));
-    const before = new Map(
-      entries
-        .filter((e) => e.state.lifecycle === "exited" && !parked.has(e.mailbox))
-        .map((e) => [e.mailbox, this.#signatureOf(e.mailbox)]),
-    );
-    for (const mailbox of live) {
-      if (run.subscriptions.has(mailbox) || parked.has(mailbox)) continue;
-      run.subscriptions.set(
-        mailbox,
-        store.watch(
-          mailbox,
-          run.guard.callback(() => this.#drain(run, mailbox)),
-        ),
-      );
-    }
-    for (const mailbox of live) if (!parked.has(mailbox)) this.#drain(run, mailbox);
-    for (const [mailbox, signature] of before) this.#park(run, mailbox, signature);
-  }
-
-  /** When a pass that failed is tried again, for the owner's alert. */
-  #resumes(): string {
-    return this.#deps.journal
-      ? "delivery resumes at the next reconcile scan, within journal.reconcileMs, or sooner for an agent whose mailbox changes."
-      : "delivery resumes on the next mailbox change.";
-  }
-
-  /** Drops what the run holds for a mailbox that is no longer this owner's or no longer exists. */
-  #forget(run: Run, mailbox: MailboxId): void {
-    run.cursor.delete(mailbox);
-    run.runIds.delete(mailbox);
-    run.labels.delete(mailbox);
-    run.problems.delete(mailbox);
-    run.queues.delete(mailbox);
-    run.claims.get(mailbox)?.();
-    run.claims.delete(mailbox);
-    run.unsettled.delete(mailbox);
-  }
-
-  /** Journal path: a full walk, the first one or a reconcile scan's. Watches nothing, parks nothing. */
-  #walkJournal(run: Run, live: ReadonlySet<MailboxId>): void {
     // Every mailbox is drained below, so a fence that still holds sets this again.
     run.heldByFence = false;
     for (const mailbox of run.known) {
@@ -377,7 +285,24 @@ export class OwnerWatcher implements Lifecycle {
     this.#holdWake(run);
   }
 
-  /** Journal path: every reconcile scan walks the owned mailboxes it listed. */
+  /** When a pass that failed is tried again, for the owner's alert. */
+  #resumes(): string {
+    return "delivery resumes at the next reconcile scan, within journal.reconcileMs, or sooner for an agent whose mailbox changes.";
+  }
+
+  /** Drops what the run holds for a mailbox that is no longer this owner's or no longer exists. */
+  #forget(run: Run, mailbox: MailboxId): void {
+    run.cursor.delete(mailbox);
+    run.runIds.delete(mailbox);
+    run.labels.delete(mailbox);
+    run.problems.delete(mailbox);
+    run.queues.delete(mailbox);
+    run.claims.get(mailbox)?.();
+    run.claims.delete(mailbox);
+    run.unsettled.delete(mailbox);
+  }
+
+  /** Every reconcile scan walks the owned mailboxes it listed. */
   #reconciled(run: Run, scan: ReconcileScan): void {
     if (run.guard.disposed) return;
     run.foreign.clear();
@@ -386,10 +311,9 @@ export class OwnerWatcher implements Lifecycle {
       run,
       scan.entries.filter((entry) => entry.state.ownerSessionId === sessionId),
     );
-    this.#holdWake(run);
   }
 
-  /** Journal path: one follower batch drains exactly the mailboxes its notices named. */
+  /** One follower batch drains exactly the mailboxes its notices named. */
   #hear(run: Run, batch: JournalBatch): void {
     if (run.guard.disposed) return;
     this.#armPoll(run);
@@ -413,15 +337,15 @@ export class OwnerWatcher implements Lifecycle {
       this.#drain(run, mailbox);
     }
     // A cancelled stop lifts our fence with a write to our own state, which names none of the
-    // children whose records the fence held (#335): walk them all once, as the scan path's
-    // watchAll does on any change. Only while something is held, and only once the fence is gone,
-    // so an own-state write while fenced, or with nothing held, costs no walk.
+    // children whose records the fence held (#335): walk them all once. Only while something is
+    // held, and only once the fence is gone, so an own-state write while fenced, or with nothing
+    // held, costs no walk.
     if (ownNamed && run.heldByFence && !isFenced(store, identity)) this.#sync(run);
     this.#holdWake(run);
   }
 
   /**
-   * Journal path: whether a mailbox a notice named and no walk listed is this owner's (a child
+   * Whether a mailbox a notice named and no walk listed is this owner's (a child
    * started since the last walk). One fresh state read; a mailbox that is gone, has no state yet or
    * cannot be read is a no-op, and the reconcile scan settles it.
    */
@@ -444,13 +368,13 @@ export class OwnerWatcher implements Lifecycle {
     return true;
   }
 
-  /** Journal path: polls the follower; its batch, from this poll or another's, re-arms the next. */
+  /** Polls the follower; its batch, from this poll or another's, re-arms the next. */
   #pollJournal(run: Run): void {
     if (run.guard.disposed) return;
     run.poll = undefined;
     const idle = run.unsettled.size === 0;
     try {
-      this.#deps.journal?.follower.poll();
+      this.#deps.journal.follower.poll();
     } catch (error) {
       this.#deps.logger.warn("owner watcher: the journal follower's poll failed", {
         error: errorText(error),
@@ -465,7 +389,7 @@ export class OwnerWatcher implements Lifecycle {
   }
 
   /**
-   * Journal path (#310): takes the follower's early-poll hold while this owner has an unsettled
+   * Takes the follower's (#310) early-poll hold while this owner has an unsettled
    * child, the only time it waits for a write it did not cause. A leaf agent, or an owner whose
    * children have all settled, watches nothing: a write after that (a continuation's acceptance, a
    * late record) is read at the next timer poll, and an unsettled state found then takes the hold
@@ -473,10 +397,8 @@ export class OwnerWatcher implements Lifecycle {
    */
   #holdWake(run: Run): void {
     if (run.guard.disposed || run.wake || run.unsettled.size === 0) return;
-    const follower = this.#deps.journal?.follower;
-    if (!follower) return;
     try {
-      run.wake = follower.wakeOnChange();
+      run.wake = this.#deps.journal.follower.wakeOnChange();
     } catch (error) {
       this.#deps.logger.warn("owner watcher: the journal follower's wakeOnChange failed", {
         error: errorText(error),
@@ -503,40 +425,6 @@ export class OwnerWatcher implements Lifecycle {
       () => this.#pollJournal(run),
       this.#deps.settings.mailbox.watchFallbackPollMs,
     );
-  }
-
-  #signatureOf(mailbox: MailboxId): string | undefined {
-    try {
-      return this.#deps.store.contentSignature(mailbox);
-    } catch {
-      return undefined;
-    }
-  }
-
-  /** Whether a parked mailbox is unchanged since it was parked; a changed one is released. */
-  #stillDormant(run: Run, mailbox: MailboxId): boolean {
-    const signature = run.dormant.get(mailbox);
-    if (signature === undefined) return false;
-    if (this.#signatureOf(mailbox) === signature) return true;
-    run.dormant.delete(mailbox);
-    return false;
-  }
-
-  /**
-   * An exited agent whose records were all delivered and marked needs no watch of its own: the
-   * shared `watchAll` sees any change to the mailbox, and a change wakes it again. It stays
-   * watched while anything is undelivered, held, retried or being marked, while this owner is
-   * fenced, and when the mailbox changed during the pass (the next wake parks it).
-   */
-  #park(run: Run, mailbox: MailboxId, before: string | undefined): void {
-    const { store, identity } = this.#deps;
-    if (before === undefined || !run.subscriptions.has(mailbox)) return;
-    if ((run.queues.get(mailbox)?.length ?? 0) > 0 || run.problems.has(mailbox)) return;
-    if (run.claims.has(mailbox) || run.passing.has(mailbox) || run.retry) return;
-    if (isFenced(store, identity) || this.#signatureOf(mailbox) !== before) return;
-    run.subscriptions.get(mailbox)?.();
-    run.subscriptions.delete(mailbox);
-    run.dormant.set(mailbox, before);
   }
 
   /**
@@ -781,9 +669,9 @@ export class OwnerWatcher implements Lifecycle {
     const attempts = (run.attempts.get(id) ?? 0) + 1;
     run.attempts.set(id, attempts);
     const { deliveryMaxAttempts } = settings.mailbox;
-    // Journal path: every reconcile scan retries a spent record, so past the bounded retries it
-    // stays quiet until a receipt clears its count (one warning episode, not one a scan).
-    if (!this.#deps.journal || attempts <= deliveryMaxAttempts)
+    // Every reconcile scan retries a spent record, so past the bounded retries it stays quiet until
+    // a receipt clears its count (one warning episode, not one a scan).
+    if (attempts <= deliveryMaxAttempts)
       logger.warn("owner watcher: notifier rejected a notice", {
         id,
         attempts,
@@ -792,7 +680,7 @@ export class OwnerWatcher implements Lifecycle {
     if (attempts < deliveryMaxAttempts) this.#scheduleRetry(run);
     else if (attempts === deliveryMaxAttempts) {
       notifier.alert(
-        `pelegate could not deliver a ${notice.kind} notice from agent "${notice.from ?? "?"}" after ${attempts} tries: ${errorText(error)} It stays queued; it is tried again ${this.#deps.journal ? "at every reconcile scan (journal.reconcileMs), on the next change to that agent's mailbox" : "on the next mailbox change"} or when pi restarts, and list_agents shows the agent's state meanwhile.`,
+        `pelegate could not deliver a ${notice.kind} notice from agent "${notice.from ?? "?"}" after ${attempts} tries: ${errorText(error)} It stays queued; it is tried again at every reconcile scan (journal.reconcileMs), on the next change to that agent's mailbox or when pi restarts, and list_agents shows the agent's state meanwhile.`,
         "error",
       );
     }
@@ -884,7 +772,7 @@ export class OwnerWatcher implements Lifecycle {
       this.#deps.onMarked?.(mailbox);
     } catch (error) {
       this.#deps.logger.warn(
-        "owner watcher: the status refresh after a processed mark failed; the status view updates on its next scan",
+        "owner watcher: the status refresh after a processed mark failed; the status view updates on the mark's notice or the next reconcile scan",
         { error: errorText(error) },
       );
     }

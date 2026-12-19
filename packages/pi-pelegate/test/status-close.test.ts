@@ -53,6 +53,7 @@ function setup(
   const make = () => {
     const tracker = new StatusTrackerService({
       ...w.deps,
+      journal: w.journal,
       hc: w.hc,
       store: w.store,
       sessions: new FakeSessions(),
@@ -259,6 +260,7 @@ test("a fenced agent's tracker holds its notices and delivers them once the fenc
   w.hc.setStatus(a.term!.address, { state: "working" });
   const tracker = new StatusTrackerService({
     ...w.deps,
+    journal: w.journal,
     hc: w.hc,
     store: w.store,
     sessions: new FakeSessions(),
@@ -282,6 +284,7 @@ test("stop waits for a close in flight, which then neither refreshes nor logs an
   const steps: string[] = [];
   const tracker = new StatusTrackerService({
     ...w.deps,
+    journal: w.journal,
     hc: w.hc,
     store: w.store,
     sessions: new FakeSessions(),

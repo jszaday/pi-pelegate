@@ -1,10 +1,11 @@
 // Idle owner watching a store of a few hundred mailboxes in many scopes while foreign-scope children
 // write their state, as ChildRuntime heartbeats do. Unit of work: one foreign state write. Catches a
 // write that wakes every watcher (a chmod of the mailbox directory on each write, issue 142): each
-// wake-up costs a full store scan.
+// wake-up costs a full store scan. A tree that discovers by the change journal alone (#320) opens no
+// store watch, so it reports n/a here: journal-sparse-watch measures its discovery.
 import { join } from "node:path";
 import type { Counters } from "../counters.ts";
-import { importFrom } from "../load-tree.ts";
+import { importFrom, journalOnly } from "../load-tree.ts";
 
 const OWNER = "bench-owner";
 const FOREIGN_SCOPES = 40;
@@ -47,6 +48,11 @@ export default {
     } catch (error) {
       return { skipped: `modules not loadable from this tree: ${String(error).split("\n")[0]}` };
     }
+    if (journalOnly(tree, mods.schema))
+      return {
+        skipped:
+          "this tree discovers by the change journal alone (#320) and opens no store watch; journal-sparse-watch measures its discovery",
+      };
     const { FileMailboxStore } = mods.store;
     const settings = {
       ...mods.schema.DEFAULTS,

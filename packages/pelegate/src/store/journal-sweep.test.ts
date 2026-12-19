@@ -456,7 +456,7 @@ test("a follower that has a removed series reports it vanished and keeps reading
   const clock = new FakeClock(Date.now());
   const follower = createJournalFollower({
     journalDir: dir,
-    settings: () => settingsWith({ journal: { mode: "journal" } }),
+    settings: () => settingsWith(),
     clock,
   });
   t.after(() => follower.close());
@@ -483,7 +483,7 @@ test("a writer whose series is removed under it opens a new series at its next r
   // only that the path exists is killed by the SeriesWriter.intact test below.
   const root = dirname(journalDir(t));
   const clock = new FakeClock(Date.now());
-  const s = settingsWith({ journal: { mode: "journal", registryRefreshMs: 5000 } as never });
+  const s = settingsWith({ journal: { registryRefreshMs: 5000 } as never });
   let n = 0;
   const pj = createProcessJournal({
     dataRoot: root,
@@ -578,7 +578,7 @@ test("SeriesWriter.intact is false once its segment path is gone or names anothe
 
 /** A process journal on `root` whose next series is `series`, with its own clock. */
 function processJournal(root: string, clock: FakeClock, series: string) {
-  const s = settingsWith({ journal: { mode: "journal" } as never });
+  const s = settingsWith();
   return createProcessJournal({
     dataRoot: root,
     settings: () => s,
@@ -723,7 +723,7 @@ test("a notice written into a removed series before the writer's next refresh re
   // appended before the writer's path check, the periodic reconcile scan's bound.
   const root = dirname(journalDir(t));
   const clock = new FakeClock(Date.now());
-  const s = settingsWith({ journal: { mode: "journal", registryRefreshMs: 5000 } as never });
+  const s = settingsWith({ journal: { registryRefreshMs: 5000 } as never });
   let n = 0;
   const pj = createProcessJournal({
     dataRoot: root,
@@ -776,7 +776,7 @@ test("a rotation that finds its series removed opens a new series and writes the
   const clock = new FakeClock(Date.now());
   // The smallest segment that holds a header and one full notice: the second notice rotates.
   const s = settingsWith({
-    journal: { mode: "journal", segmentMaxBytes: 65536, frameMaxBytes: 16384 } as never,
+    journal: { segmentMaxBytes: 65536, frameMaxBytes: 16384 } as never,
   });
   const warnings: string[] = [];
   let n = 0;
@@ -834,7 +834,7 @@ test("a follower skips the vanish of a series it had retired with nothing left t
   const behind = openSeries(dir, "behind");
   t.after(() => behind.close());
   const clock = new FakeClock(Date.now());
-  const s = settingsWith({ journal: { mode: "journal" } });
+  const s = settingsWith();
   const follower = createJournalFollower({ journalDir: dir, settings: () => s, clock });
   t.after(() => follower.close());
   const batches: JournalBatch[] = [];

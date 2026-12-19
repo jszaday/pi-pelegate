@@ -1031,6 +1031,7 @@ export class FileMailboxStore implements MailboxStore {
       .join("|");
   }
 
+  // TODO(#340): no product path calls this since scan mode was removed; only tests and benches do.
   watchAll(onChange: () => void, options: WatchAllOptions = {}): Unsubscribe {
     const root = this.#mailboxRoot;
     const { scopeId, content = false } = options;

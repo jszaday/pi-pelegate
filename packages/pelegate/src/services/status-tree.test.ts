@@ -14,6 +14,7 @@ function setup(t: test.TestContext) {
   t.after(w.cleanup);
   const tracker = new StatusTrackerService({
     ...w.deps,
+    journal: w.journal,
     hc: w.hc,
     store: w.store,
     sessions: new FakeSessions(),

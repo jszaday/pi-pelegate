@@ -37,9 +37,13 @@ test("the journal scenarios whose counts are checked are in the journal shard", 
   for (const name of Object.keys(COUNTED)) assert.ok(names.includes(name), `${name} is not run`);
 });
 
-test("a scenario listed as covered elsewhere must be one of the shard's", () => {
+test("a scenario listed as covered elsewhere or skipped here must be one of the shard's", () => {
   assert.throws(
     () => smokeShard("journal", { coveredElsewhere: ["journal-no-such-scenario"] }),
-    /journal-no-such-scenario is listed as covered elsewhere but is not one of its scenarios/,
+    /journal-no-such-scenario is listed in coveredElsewhere but is not one of its scenarios/,
+  );
+  assert.throws(
+    () => smokeShard("journal", { skippedHere: { "journal-no-such-scenario": /./ } }),
+    /journal-no-such-scenario is listed in skippedHere but is not one of its scenarios/,
   );
 });

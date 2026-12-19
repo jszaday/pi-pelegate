@@ -53,8 +53,8 @@ export interface JournalBatch {
   /** The follower's clock when the poll began. */
   readonly at: number;
   /**
-   * False when the journal is not followed: journal.mode is scan, or the marker is absent,
-   * unreadable, not ready or of another major. Nothing was read and every cursor was dropped.
+   * False when the journal is not followed: the marker is absent, unreadable, not ready or of
+   * another major. Nothing was read and every cursor was dropped.
    */
   readonly active: boolean;
   /**

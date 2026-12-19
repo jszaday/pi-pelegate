@@ -547,22 +547,3 @@ test("a wall clock that steps back delays an early poll by the spacing at most",
   w.open(seriesDir(dir, "a"))[0]!.onEvent();
   assert.equal(fake.nextDue(), fake.now() + MIN_MS);
 });
-
-// TODO(#320): scan mode reads no journal, so a held follower watches nothing; this test goes with it.
-// Mutation: the scan-mode check in `#watchDirs` removed: the journal directory is watched.
-test("in scan mode a held follower watches nothing", (t) => {
-  const dir = journalDir(t);
-  writeMarker(dir);
-  const w = standIn();
-  const scan = settingsWith({ journal: { mode: "scan" } });
-  const follower = createJournalFollower({
-    journalDir: dir,
-    settings: () => scan,
-    clock: new FakeClock(0),
-    watchDir: w.watchDir,
-  });
-  t.after(() => follower.close());
-  follower.wakeOnChange();
-  follower.poll();
-  assert.deepEqual(w.all, []);
-});

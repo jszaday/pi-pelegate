@@ -11,6 +11,9 @@ const SUPPORT = "packages/pelegate/test/support";
 /**
  * `watch: false` hands the tracker a store whose `watchAll` never reports anything and holds no
  * watcher, so the fake clock's poll ticks do not run: only the tracker's own periodic scan does.
+ * A tree whose tracker discovers by the change journal alone (#320) is given the world's journal,
+ * whose follower nothing polls and whose reconcile scheduler is not started, so it reports nothing
+ * with or without `watch`: the reloads are the ones the scenario asks for.
  */
 export async function loadStatusWorld(tree: string, options: { watch?: boolean } = {}) {
   const [harness, world, fixtures, tracker, schema] = await Promise.all([
@@ -41,6 +44,7 @@ export async function loadStatusWorld(tree: string, options: { watch?: boolean }
         : w.store,
     sessions: new world.FakeSessions(),
     notifier: w.notifier,
+    ...(w.journal === undefined ? {} : { journal: w.journal }),
   });
   return {
     w,

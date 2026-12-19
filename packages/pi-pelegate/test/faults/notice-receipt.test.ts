@@ -87,6 +87,7 @@ async function ownerProcess(
   });
   const watcher = new OwnerWatcher({
     ...w.deps,
+    journal: w.journal,
     settings,
     store: w.store,
     notifier: coalescer,

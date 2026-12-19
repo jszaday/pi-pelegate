@@ -3,13 +3,13 @@
 // journal's current epoch with one SeriesReader each, coalesces the notices of a poll by mailbox and
 // hands every subscriber the same batch: the changed mailboxes and the reasons to reconcile. It acts
 // on nothing; its subscribers are the owner watcher, the status tracker, the reconcile scheduler
-// and the unannounced-writer alert in journal mode (#281).
+// and the unannounced-writer alert (#281).
 //
 // Decisions:
 // - One per process, built by the composition root with the process's journal (ProcessJournal), so
 //   a process never keeps two sets of cursors that can disagree or reads a series twice.
-// - Inert when journal.mode is "scan" or the marker is absent, unreadable, not ready or of another
-//   major: it reads nothing then and drops every cursor, so a scan-mode tree is never read.
+// - Inert when the marker is absent, unreadable, not ready or of another major: it reads nothing
+//   then and drops every cursor.
 // - Series present at the first active poll are read from their recorded end (their history is not
 //   news); a series first seen later, or any series when the journal did not exist or the epoch
 //   changed, is read from byte 0 of its lowest segment (section 5.4).
@@ -311,7 +311,7 @@ class Follower implements JournalFollower {
   /** One pass. A throw before the marker is read delivers nothing; after it, `poll` delivers the draft. */
   #read(): JournalBatch {
     const now = this.#o.clock.now();
-    const marker = this.#o.settings().journal.mode === "scan" ? undefined : this.#readMarker();
+    const marker = this.#readMarker();
     if (!marker) {
       this.#goInert();
       return this.#finish(this.#newDraft(now), false, true);
@@ -502,7 +502,7 @@ class Follower implements JournalFollower {
     // Bound of an idle pass (the owner polls it on every watch event): a retired series costs no
     // call, a series with nothing new costs two stats (its segment's size and whether a next one
     // exists, which is exactly what the reader would look at first), and only a series with news is
-    // opened. The follower reads in every mode but scan (journal.mode).
+    // opened.
     const cursor = state.reader.cursor();
     state.retired = cursor !== undefined && this.#retired(state, now, draft);
     if (state.retired) return;
@@ -792,8 +792,6 @@ class Follower implements JournalFollower {
 
   /** The directories where a change can mean news, from what the last poll found (see the header). */
   #watchDirs(): string[] {
-    // TODO(#320): scan mode reads no journal, so it watches none; this goes with scan mode.
-    if (this.#o.settings().journal.mode === "scan") return [];
     const dirs = [this.#o.journalDir];
     if (this.#epoch === undefined) return dirs;
     const root = epochPath(this.#o.journalDir, this.#epoch);
@@ -923,7 +921,7 @@ class Follower implements JournalFollower {
     const cause = errorText(error);
     this.#warnOnce(
       `${what}: ${cause}`,
-      `journal follower: ${what} failed (${cause}); notices read from the journal may be incomplete, so a change they miss is found by the reconcile scan within journal.reconcileMs. Check the journal directory's permissions, or set journal.mode to scan.`,
+      `journal follower: ${what} failed (${cause}); notices read from the journal may be incomplete, so a change they miss is found by the reconcile scan within journal.reconcileMs. Check the journal directory's permissions.`,
     );
   }
 

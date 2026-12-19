@@ -744,14 +744,8 @@ test("hook rewake puts back the entries it already claimed when a later claim fa
 
 // -- the journal in a child (#254) ----------------------------------------------------------------
 
-test("a child whose owner snapshot says journal announces its writes in its own series", async (t) => {
+test("a child announces its writes in its own series", async (t) => {
   const f = await fixture(t);
-  const journalOwner = structuredClone(f.w.settings);
-  journalOwner.journal.mode = "journal";
-  f.store.writeBootstrap(f.mailbox, {
-    ...f.store.readBootstrap(f.mailbox)!,
-    settings: serializeSettings(journalOwner),
-  });
   const child = f.open(
     {},
     {
@@ -774,41 +768,4 @@ test("a child whose owner snapshot says journal announces its writes in its own 
   const kinds = series[0]!.notices.map((n) => n.kind);
   assert.ok(kinds.includes("state"), `the child's state writes were announced: ${kinds.join()}`);
   await child.close();
-});
-
-test("a child whose owner snapshot says scan writes no journal file (children follow the owner's mode)", async (t) => {
-  const f = await fixture(t);
-  const scanOwner = structuredClone(f.w.settings);
-  scanOwner.journal.mode = "scan";
-  // the owner's snapshot reaches the child through the bootstrap record, as in delegation
-  f.store.writeBootstrap(f.mailbox, {
-    ...f.store.readBootstrap(f.mailbox)!,
-    settings: serializeSettings(scanOwner),
-  });
-  let consulted = 0;
-  const child = f.open(
-    {},
-    {
-      notices: (settings) => {
-        consulted++;
-        return createJournalNotifier({
-          dataRoot: f.ctx.dataRoot,
-          settings,
-          clock: f.w.clock,
-          host: () => ({ ok: true, hostId: "host-a", hostname: "alpha" }),
-          runId: () => crypto.randomUUID(),
-          pid: process.pid,
-          version: TEST_VERSION,
-          schedule: (fn) => fn(),
-        });
-      },
-    },
-  );
-  assert.equal(consulted, 1, "the notifier was wired, so only the mode keeps it quiet");
-  const startup = await child.started;
-  assert.equal(startup?.status, "ready");
-  assert.equal(f.store.readState(f.mailbox)!.lifecycle, "accepted", "the child ran");
-  assert.equal(existsSync(join(f.ctx.dataRoot, "journal")), false, "no journal directory");
-  await child.close();
-  assert.equal(existsSync(join(f.ctx.dataRoot, "journal")), false);
 });

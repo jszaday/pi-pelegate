@@ -7,8 +7,10 @@
 // from runtime/owner-side.ts, with the process journal from store/journal-notifier.ts, started with
 // `OwnerSide.start` as the pi and Claude Code owner roots start it. So the store's watch and poll,
 // the owner watcher and the status tracker's reload are measured as they
-// ship, and a later tree whose owner reads the journal (#255) is measured by the same scenario with
-// `mode: "journal"`: the mode is only the `journal.mode` setting handed to that code.
+// ship. `mode` is the owner's discovery: by default the tree's own (scan before the change
+// journal, the `journal.mode` default while that setting existed, journal once scan mode was
+// removed in #320); a mode the tree has but does not default to is the `journal.mode` setting
+// handed to that code, and one it lacks skips the run.
 //
 // The tree: `idle` finished (exited) agents of the owner's own scope, each with `records` retained
 // records, all delivered and marked processed, written straight to disk an hour old (and
@@ -21,7 +23,7 @@
 //
 // Parameters: JSON in PELEGATE_BENCH_SPARSE (run.ts passes the environment to its children), over
 // the scenario's defaults. Settings are the shipped defaults (`DEFAULTS`, so the poll backs off as
-// it does in a session) with `journal.mode` set; the watch scenario also moves the fallback poll
+// it does in a session) with `journal.mode` set on a tree that has it; the watch scenario also moves the fallback poll
 // out of its window (see there). The workload's own timing (tick, warm-up, write intervals) is
 // fixed here in milliseconds, not taken from the tree's settings, so a base and a head whose
 // settings differ still run the same workload over the same owner time.
@@ -34,8 +36,12 @@ import { countReadKinds } from "./read-kinds.ts";
 import { countDirents } from "./scoped-store.ts";
 
 export interface SparseParams {
-  /** The owner's discovery mode, as `journal.mode`; `journal` is for a tree that has it (#255). */
-  mode: string;
+  /**
+   * The owner's discovery mode: `scan` or `journal`. Undefined (the default) runs the tree's own;
+   * the world's `p` holds the mode resolved. A tree runs a mode only if it has it: scan until #320
+   * removed it, journal from #255 (as the `journal.mode` setting until #320).
+   */
+  mode?: string;
   /** Finished agents of the owner's own scope (the history the walk pays for today). */
   idle: number;
   /** Finished agents of other owners' scopes in the same data root. */
@@ -83,24 +89,24 @@ export interface SparseParams {
 }
 
 const DEFAULTS: SparseParams = {
-  mode: "scan",
   idle: 128,
   foreignIdle: 0,
   records: 8,
   active: 2,
   unannounced: 0,
   seed: 1,
-  windowMs: 30_000,
+  // Journal mode's reconcile scan runs at its start (counted as startup) and then every
+  // journal.reconcileMs (60 s), so a window that is not a whole multiple of journal.reconcileMs
+  // would hold a phase-dependent share of it: the poll scenario refuses such a window in that mode,
+  // and its default settle adds one journal.reconcileMs in it, so a write found only by a reconcile
+  // scan is found within the settle whatever its phase (#281). The default is one interval at the
+  // shipped settings, so it runs on every tree (it was 30 s while scan was the default mode, until
+  // #331); give the same windowMs for every tree compared.
+  windowMs: 60_000,
   // The shipped values of mailbox.watchFallbackPollMs, mailbox.watchFallbackPollMaxMs and
   // ui.presentationMinIntervalMs when the scenario was written, fixed so the workload does not move
   // with a tree's settings.
   tickMs: 1_000,
-  // The defaults suit scan mode. Journal mode's reconcile scan runs at its start
-  // (counted as startup) and then every journal.reconcileMs (60 s), so a window that is not a whole
-  // multiple of journal.reconcileMs would hold a phase-dependent share of it: the poll scenario
-  // refuses such a window in that mode (give windowMs, e.g. 60000, for every mode compared), and
-  // its default settle adds one journal.reconcileMs in it, so a write found only by a reconcile
-  // scan is found within the settle whatever its phase (#281).
   warmupMs: 10_000,
   stateEveryMs: 2_000,
   messageEveryMs: 10_000,
@@ -111,7 +117,6 @@ const SMOKE: Partial<SparseParams> = {
   idle: 4,
   records: 2,
   active: 1,
-  windowMs: 6_000,
   messageEveryMs: 3_000,
   samples: 2,
 };
@@ -453,7 +458,8 @@ export interface ActiveAgent {
 export type WriteKind = "state" | "record";
 
 export interface SparseWorld {
-  p: SparseParams;
+  /** The parameters, with `mode` resolved for this tree. */
+  p: SparseParams & { mode: string };
   settings: any;
   clock: any;
   meter: OwnerMeter;
@@ -605,12 +611,13 @@ function writeHistory(
 /**
  * Builds the tree and the owner. `fakeClock`: the poll scenario's deterministic clock (time moves
  * only when the scenario advances it); otherwise the real clock. `settingsPatch` is applied over
- * the shipped defaults, before `journal.mode`.
+ * the shipped defaults, before `journal.mode` on a tree that has it, and is given the mode
+ * resolved for this tree.
  */
 export async function openSparseWorld(
   ctx: { tree: string; counters: Counters; tmpDir: string },
   p: SparseParams,
-  options: { fakeClock: boolean; settingsPatch?: (s: any) => void },
+  options: { fakeClock: boolean; settingsPatch?: (s: any, mode: string) => void },
 ): Promise<SparseWorld | { skipped: string }> {
   const imp = (rel: string) => importFrom(ctx.tree, rel);
   const src = "packages/pelegate/src";
@@ -636,18 +643,26 @@ export async function openSparseWorld(
   }
   const notifierFile = join(ctx.tree, `${src}/store/journal-notifier.ts`);
   const hasJournal = fs.existsSync(notifierFile);
+  // Every tree with the journal had the journal.mode setting until #320 removed it with scan mode,
+  // so a tree with the journal and no such setting discovers by the journal alone.
   const modeField = m.schema.FIELD_BY_KEY.get("journal.mode");
-  if (p.mode !== "scan") {
-    if (modeField === undefined || !hasJournal)
-      return { skipped: `journal.mode ${p.mode} needs the change journal, which this tree lacks` };
-    if (!m.value.Value.Check(modeField.schema, p.mode))
-      return { skipped: `this tree's journal.mode does not accept ${JSON.stringify(p.mode)}` };
-  }
+  const mode: string =
+    p.mode ??
+    (!hasJournal ? "scan" : (modeField?.default ?? m.schema.DEFAULTS.journal?.mode ?? "journal"));
+  if (!hasJournal && mode !== "scan")
+    return { skipped: `journal.mode ${mode} needs the change journal, which this tree lacks` };
+  if (hasJournal && modeField === undefined && mode !== "journal")
+    return {
+      skipped: `this tree discovers by the journal only (scan mode and journal.mode were removed in #320), so it has no mode ${JSON.stringify(mode)}`,
+    };
+  if (modeField !== undefined && !m.value.Value.Check(modeField.schema, mode))
+    return { skipped: `this tree's journal.mode does not accept ${JSON.stringify(mode)}` };
+  const params = { ...p, mode };
   const journalMod = hasJournal ? await imp(`${src}/store/journal-notifier.ts`) : undefined;
 
   const settings = structuredClone(m.schema.DEFAULTS);
-  options.settingsPatch?.(settings);
-  if (modeField !== undefined) settings.journal.mode = p.mode;
+  options.settingsPatch?.(settings, mode);
+  if (modeField !== undefined) settings.journal.mode = mode;
   const now0 = Date.now();
   const baseClock = options.fakeClock
     ? new m.fakeClock.FakeClock(now0)
@@ -886,7 +901,7 @@ export async function openSparseWorld(
   let messages = 0;
   const abort = new AbortController();
   return {
-    p,
+    p: params,
     settings,
     clock,
     meter,

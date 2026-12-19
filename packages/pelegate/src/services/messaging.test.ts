@@ -21,6 +21,7 @@ function build(t: After, patch?: Parameters<typeof settingsWith>[0]) {
   t.after(w.cleanup);
   const service = new MessagingServiceImpl({
     ...w.deps,
+    journal: w.journal,
     store: w.store,
     evidence: w.evidence,
     hc: w.hc,

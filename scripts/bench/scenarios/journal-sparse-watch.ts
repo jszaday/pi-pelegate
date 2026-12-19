@@ -54,12 +54,11 @@ export default {
   async run(ctx: { tree: string; counters: Counters; tmpDir: string; smoke?: boolean }) {
     const p = sparseParams(ctx.smoke);
     instrument(ctx.counters, false);
-    const readsNotices = p.mode === "journal";
     const world = await openSparseWorld(ctx, p, {
       fakeClock: false,
-      settingsPatch: (s) => {
+      settingsPatch: (s, mode) => {
         if (p.statusReloadMs !== undefined) s.ui.statusReloadCoalesceMs = p.statusReloadMs;
-        if (readsNotices) return; // the follower poll is journal mode's detector
+        if (mode === "journal") return; // the follower poll is journal mode's detector
         s.mailbox.watchFallbackPollMs = POLL_OUT_OF_WINDOW_MS;
         s.mailbox.watchFallbackPollMaxMs = POLL_OUT_OF_WINDOW_MS;
       },
@@ -101,7 +100,7 @@ export default {
       units: p.samples,
       counters,
       info: {
-        params: p,
+        params: world.p,
         latencyMs: {
           state: summarize(world.latencies.state),
           record: summarize(world.latencies.record),

@@ -73,11 +73,8 @@ interface MessagingCommonDeps extends CommonDeps {
   onMarked?: OwnerWatcherDeps["onMarked"];
 }
 
-/**
- * The watcher's scan path, or its journal path (see OwnerWatcherDeps): the owner side passes the
- * journal path in journal mode (#281).
- */
-export type MessagingDeps = MessagingCommonDeps & { journal?: OwnerWatcherJournal };
+/** The watcher's discovery (see OwnerWatcherDeps): the owner side passes the process's journal (#281). */
+export type MessagingDeps = MessagingCommonDeps & { journal: OwnerWatcherJournal };
 
 type OwnerToChildKind = "steer" | "interrupt" | "reply";
 
