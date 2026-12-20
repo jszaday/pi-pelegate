@@ -93,6 +93,7 @@ for (const [name, line] of [
   ["xargs -I {} where -r belongs to the command", "ls | xargs -I {} echo -r {}"],
   ["xargs with -r only as the command's argument", "ls | xargs echo -r"],
   ["sed -i.bak continued on the next line", "sed -i.bak \\\n  's/a/b/' file"],
+  ["a comment line inside a continuation", "sed -e x \\\n# -i not a flag\nfile"],
 ]) {
   test(`lint-shell: accepts ${name}`, (t) => {
     const run = lint(t, `#!/bin/bash\n${line}\n`);
@@ -141,11 +142,14 @@ function repoRun(t: Cleanup, files: Record<string, string>) {
   const stub = stubShellcheck(t);
   const dir = mkdtempSync(join(tmpdir(), "pelegate-lint-repo-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const env = {
+  // Run from a git hook, the parent's GIT_DIR and friends would redirect the temporary repository's git.
+  const env: NodeJS.ProcessEnv = {
     ...process.env,
     PATH: `${stub.dir}:${process.env.PATH}`,
     GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_SYSTEM: "/dev/null",
   };
+  for (const name of ["GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"]) delete env[name];
   assert.equal(spawnSync("git", ["init", "-q"], { cwd: dir, env }).status, 0);
   for (const [name, body] of Object.entries(files)) {
     mkdirSync(dirname(join(dir, name)), { recursive: true });
@@ -172,6 +176,18 @@ test("lint-shell: with no arguments it finds tracked .sh files and shebang-only 
   assert.equal(run.status, 0, run.text);
   assert.deepEqual([...run.checked].sort(), ["a.sh", "bin/other", "bin/tool", "lib/b.sh"]);
   assert.match(run.text, /4 shell script\(s\) clean/);
+});
+
+test("lint-shell: discovery ignores a GIT_DIR inherited from a git hook", (t) => {
+  const saved = process.env.GIT_DIR;
+  process.env.GIT_DIR = "/nonexistent";
+  t.after(() => {
+    if (saved === undefined) delete process.env.GIT_DIR;
+    else process.env.GIT_DIR = saved;
+  });
+  const run = repoRun(t, { "a.sh": "#!/bin/sh\necho a\n" });
+  assert.equal(run.status, 0, run.text);
+  assert.deepEqual(run.checked, ["a.sh"]);
 });
 
 test("lint-shell: a discovered shebang-only file is held to the denylist", (t) => {

@@ -9,7 +9,8 @@
 # The denylist is textual best effort, not a shell parser. Backslash-continued lines are joined before matching
 # (a hit is reported at the line the command starts on). A quoted argument that contains a flag, such as
 # `sed -e 's/a/ -i /'`, is a known false positive: mark it `# portable-ok:` rather than strip quotes, which
-# would hide real flags inside command substitutions in double quotes.
+# would hide real flags inside command substitutions in double quotes. Long options that take a separate value
+# (`xargs --max-args 2 -r`) are not stepped over, so a later flag is missed; the `=` form (`--max-args=2`) is.
 set -euo pipefail
 
 if ! command -v shellcheck > /dev/null; then
@@ -57,6 +58,8 @@ joined() {
   awk '{
     if (buf == "") start = NR
     line = $0
+    # A comment line inside a continuation ends the command, as in the shell: the rest is not code.
+    if (buf != "" && line ~ /^[[:space:]]*#/) { print start ":" buf; buf = ""; next }
     if (line !~ /^[[:space:]]*#/ && line ~ /\\$/) { sub(/\\$/, " ", line); buf = buf line; next }
     print start ":" buf line
     buf = ""
