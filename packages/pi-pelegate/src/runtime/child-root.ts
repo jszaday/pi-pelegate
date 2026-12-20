@@ -18,6 +18,9 @@
 //   coalescer), so a delegating child answers only after its model has seen what came back.
 // - `backgroundTasks` asks pi-bg (over `pi.events`, lazily at each settle) what still runs; without
 //   pi-bg nothing is reported and settle behaves as before.
+// - The adapter built in the factory gets the launch marker when pi's argv carries it (#367), so
+//   the child's first request becomes pi's initial message and its turn is reported. An adapter
+//   rebuilt later (after a /reload) gets none: pi sends no initial message then.
 // - A child whose contract does not parse stays a plain pi session and says why.
 // - Commands are registered for a child too; /pelegate shows its own children when it may delegate,
 //   else its own identity view.
@@ -27,7 +30,7 @@
 // rebuilt for a restart on the same runtime also lacks pi's context until the next pi event.
 
 import { CHILD_TOOLS } from "@jszaday/pelegate/child-tools/registry";
-import { launchModel } from "@jszaday/pelegate/core/launch-args";
+import { hasLaunchMarker, launchModel, PI_LAUNCH_MARKER } from "@jszaday/pelegate/core/launch-args";
 import type {
   BackgroundTasks,
   ChildSession,
@@ -54,7 +57,7 @@ import { createChildStatusWidget, type StatusWidgetController } from "../ui/inde
 import { approvalToolsFromEnv, parseChildIdentity } from "@jszaday/pelegate/adapters/env-reader";
 import type { ProcessJournal } from "@jszaday/pelegate/store/journal-notifier";
 import { PiBgTasks } from "../adapters/pi-bg-tasks.ts";
-import { PiChildSession } from "../adapters/pi-child-session.ts";
+import { PiChildSession, type PiChildSessionOptions } from "../adapters/pi-child-session.ts";
 import { installToolApprovalGate } from "../adapters/pi-tool-approval.ts";
 import { createProcessSignaler } from "@jszaday/pelegate/adapters/process-signal";
 import type { ToolRegistration } from "../adapters/pi-tools.ts";
@@ -92,14 +95,21 @@ import {
 
 /** The child's pi session as the root needs it: the port plus teardown and pre-compaction events. */
 export interface ChildSessionHandle extends ChildSession {
-  dispose(): void;
+  /**
+   * Detaches the session. `yieldLaunch` (#367): another live copy of the extension answers the
+   * launch marker, so this one lets it through instead of answering it.
+   */
+  dispose(options?: { yieldLaunch?: boolean }): void;
   /** The pi events and calls the retirement policy uses; absent disables retirement. */
   retirement?: RetirementHost;
 }
 
 export interface ChildRootDeps extends RootDeps {
-  /** Builds the child session adapter (default: PiChildSession over `pi`). Called in the factory. */
-  childSession?(pi: PiRootHost): ChildSessionHandle;
+  /**
+   * Builds the child session adapter (default: PiChildSession over `pi`). Called in the factory,
+   * with the launch marker when the argv carries one (#367), and again without after a restart.
+   */
+  childSession?(pi: PiRootHost, options: PiChildSessionOptions): ChildSessionHandle;
   /** What still runs in this process (default: pi-bg over `pi.events`). */
   backgroundTasks?(pi: PiRootHost): BackgroundTasks;
 }
@@ -209,9 +219,14 @@ async function closeChild(parts: ChildParts, key: object, logger: Logger, clock:
 
 /** Registers the child root's handlers on `pi`. Nothing else happens until `session_start`. */
 export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
-  const makeSession = deps.childSession ?? ((host: PiRootHost) => new PiChildSession(host));
+  const makeSession =
+    deps.childSession ??
+    ((host: PiRootHost, options: PiChildSessionOptions) => new PiChildSession(host, options));
   // Built before the session_start handler below; see the header.
-  let childSession: ChildSessionHandle | undefined = makeSession(pi);
+  let childSession: ChildSessionHandle | undefined = makeSession(
+    pi,
+    hasLaunchMarker(deps.argv) ? { launchMarker: PI_LAUNCH_MARKER } : {},
+  );
   const slot = new NotifierSlot(pi, deps);
   let state: ChildSessionState | undefined;
   let stopping: Promise<void> | undefined;
@@ -233,7 +248,7 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
     const key = (deps.runtimeKey ?? defaultRuntimeKey)(ctx);
     if (!claimRuntime(key)) {
       stayInactive(ctx, slot);
-      childSession?.dispose();
+      childSession?.dispose({ yieldLaunch: true });
       childSession = undefined;
       return;
     }
@@ -260,7 +275,7 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
         return;
       }
       const identity = parsed.value;
-      const session = (childSession ??= makeSession(pi));
+      const session = (childSession ??= makeSession(pi, {}));
       parts.session = session;
       let runtime: ChildRuntime | undefined;
       const local = base.resolved.settings;

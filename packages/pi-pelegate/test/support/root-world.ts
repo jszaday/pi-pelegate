@@ -32,6 +32,7 @@ import type {
 } from "@jszaday/pelegate/ports/hc";
 import type { Env } from "@jszaday/pelegate/ports/runtime";
 import type { ChildRootDeps, ChildSessionHandle } from "../../src/runtime/child-root.ts";
+import type { PiChildSessionOptions } from "../../src/adapters/pi-child-session.ts";
 import { FakeClock } from "@jszaday/pelegate/testing/fake-clock";
 import { FakeHc } from "@jszaday/pelegate/testing/fake-hc";
 import { FakePiHost } from "./fake-pi.ts";
@@ -136,6 +137,8 @@ export interface RootProcess {
   label?: string;
   depth: number;
   session?: ScriptedPiSession;
+  /** The options each child session adapter was built with, in order (#367). */
+  sessionOptions: PiChildSessionOptions[];
   /** hc connections this process opened (one per session_start). */
   views: HcView[];
   logger: CapturingLogger;
@@ -281,6 +284,7 @@ export class RootWorld {
       depth,
       views,
       logger,
+      sessionOptions: [],
       ...(label !== undefined ? { label } : {}),
       reply: (text) => {
         pi.idle = true;
@@ -294,7 +298,8 @@ export class RootWorld {
     };
     const deps = this.deps(env, argv, logger, views);
     if (role === "child")
-      deps.childSession = () => {
+      deps.childSession = (_pi, options) => {
+        proc.sessionOptions.push(options);
         proc.session = new ScriptedPiSession(this.hc, terminal, sessionId, sessionFile, (text) => {
           pi.idle = false;
           setImmediate(() => this.#run(() => this.script(proc, text)));

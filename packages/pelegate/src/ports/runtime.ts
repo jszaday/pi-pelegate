@@ -248,6 +248,35 @@ export interface ChildSession {
   model(): { id: string; thinking?: string } | undefined;
   /** Appends a custom entry to the child's own pi session (used for the context-retired marker). */
   appendEntry(customType: string, data: unknown): void;
+  /**
+   * Optional (#367): the host starts this session's first turn itself, once it can report that turn,
+   * and takes its text from `turn`. Returns true when the host will call `turn` (see
+   * `LaunchTurn`); false when no such turn comes in this session, so every record is injected with
+   * `sendUserMessage`. A host without it is treated as returning false.
+   */
+  onLaunchTurn?(turn: LaunchTurn): boolean;
+}
+
+/**
+ * The runtime's side of a host's launch turn (#367). After `take` resolved with text, the host calls
+ * `started` once that text's own run started, or `decline` to hand the text back unused. The taken
+ * record is accepted only on `started`: without it by the time the session is idle after
+ * `launch.startupTimeoutMs`, it is injected as usual, so a launch turn the host's agent refused
+ * costs a redelivery, never the record.
+ */
+export interface LaunchTurn {
+  /**
+   * The host is idle and ready to start the launch turn: resolves with the text of the first owner
+   * record to inject, or undefined when there is none (the host then starts no turn). Never rejects.
+   */
+  take(): Promise<string | undefined>;
+  /**
+   * No launch turn will come (the host was busy, or another run started first), or the text taken
+   * will not start one: inject as usual. Ignored after `started`.
+   */
+  decline(): void;
+  /** The run of the launch turn's own text started: its record is accepted, later ones may follow. */
+  started(): void;
 }
 
 /** A background task running in this process, as the child runtime reports it (pi-bg, if present). */

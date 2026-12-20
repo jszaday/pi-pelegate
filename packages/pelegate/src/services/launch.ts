@@ -27,6 +27,7 @@ import {
   claudeArgs,
   type ClaudeRuntimePaths,
 } from "../core/claude-launch.ts";
+import { withLaunchMarker } from "../core/launch-args.ts";
 import { agentLabels, type AgentLabelValues } from "./shared/hc-labels.ts";
 
 /** The `env` executable that wraps a clean-environment launch. */
@@ -216,14 +217,15 @@ export function buildLaunch(input: LaunchInput): LaunchBuild {
       extraArgs: launch.extraArgs,
     });
   } else {
-    piArgs = [
+    // The launch marker comes last (#367): the child turns it into its first request.
+    piArgs = withLaunchMarker([
       ...(input.extensionPath === undefined ? [] : ["--extension", input.extensionPath]),
       ...sessionArgs(input.session),
       ...(launch.approveProject ? ["--approve"] : []),
       ...(modelFromPlan || input.ownerModel === undefined ? [] : ["--model", input.ownerModel]),
       ...input.definitionArgs,
       ...launch.extraArgs,
-    ];
+    ]);
   }
   let argv: string[];
   if (launch.cleanEnv) {

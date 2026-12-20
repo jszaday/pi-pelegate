@@ -13,8 +13,10 @@ import { PeerServiceImpl } from "@jszaday/pelegate/services/peers";
 import { RetentionLifecycle } from "@jszaday/pelegate/services/retention";
 import { StatusTrackerService } from "@jszaday/pelegate/services/status-tracker";
 import { install } from "../src/index.ts";
+import { hasLaunchMarker, PI_LAUNCH_MARKER } from "@jszaday/pelegate/core/launch-args";
 import { FakePiHost } from "./support/fake-pi.ts";
-import { CapturingLogger } from "@jszaday/pelegate/testing/service-harness";
+import { CapturingLogger, ScriptedChildSession } from "@jszaday/pelegate/testing/service-harness";
+import type { ChildSessionHandle } from "../src/runtime/child-root.ts";
 import { HcView, rootWorld, type RootProcess, type RootWorld } from "./support/root-world.ts";
 
 /**
@@ -93,6 +95,62 @@ test("child root: reloading a child mid-assignment leaks nothing and re-register
   for (const p of world.processes) assertStopped(world, p, p.label ?? "owner");
   assert.equal(world.clock.pending, 0, "no timer or mailbox poll left running in any root");
   assert.deepEqual(world.failures, []);
+});
+
+test("child root #367: the factory adapter gets the launch marker from argv, a restarted one none", async (t) => {
+  const world = rootWorld(t);
+  world.writeDefinition("relay", {});
+  const owner = await world.startOwner();
+  const out = await world.drive(
+    owner.pi.callTool("delegate_agent", { definition: "relay", task: "hold" }),
+  );
+  assert.equal(out.isError, false, out.text);
+  const child = world.child("relay");
+  assert.ok(hasLaunchMarker(child.argv), "the owner launched the child with the marker");
+  assert.equal(child.argv.join(" ").includes("hold"), false, "argv carries no request text");
+  assert.deepEqual(child.sessionOptions, [{ launchMarker: PI_LAUNCH_MARKER }]);
+  // A restart on the same runtime gets no initial message from pi, so its adapter has no marker.
+  await child.pi.shutdown();
+  await child.pi.start();
+  await world.settle();
+  assert.deepEqual(child.sessionOptions, [{ launchMarker: PI_LAUNCH_MARKER }, {}]);
+  await world.shutdownAll();
+  assert.deepEqual(world.failures, []);
+});
+
+test("child root #367: a second copy yields the launch marker to the active one", async (t) => {
+  const world = rootWorld(t);
+  const pi = new FakePiHost({ sessionId: "dup-child", cwd: world.workDir });
+  const deps = world.deps(
+    {
+      PATH: "/usr/bin",
+      PELEGATE_CHILD: "1",
+      PELEGATE_MAILBOX: `${world.dir}/mailbox`,
+      PELEGATE_RUN_ID: "00000000-0000-4000-8000-0000000000aa",
+      PELEGATE_OWNER_SESSION_ID: "owner-session",
+      PELEGATE_SCOPE: "owner-session",
+      PELEGATE_LABEL: "dup",
+      PELEGATE_DEPTH: "1",
+      PELEGATE_DEFINITION: "relay",
+      PELEGATE_ALLOWED_DEFINITIONS: "",
+    },
+    ["pi", "--", PI_LAUNCH_MARKER],
+    new CapturingLogger(),
+    [],
+  );
+  const disposals: unknown[][] = [];
+  deps.childSession = () => {
+    const session = new ScriptedChildSession("dup-child") as ScriptedChildSession &
+      ChildSessionHandle;
+    session.dispose = (...args: unknown[]) => void disposals.push(args);
+    return session;
+  };
+  install(pi, deps);
+  install(pi, deps);
+  await pi.start();
+  await world.settle();
+  assert.deepEqual(disposals[0], [{ yieldLaunch: true }], "the inactive copy yields the marker");
+  await pi.shutdown();
 });
 
 test("a second copy in the same runtime stays inactive and says so", async (t) => {

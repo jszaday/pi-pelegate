@@ -596,3 +596,289 @@ test("child session: a failing notice does not stop the cancel, and dispose deta
     undefined,
   );
 });
+
+// ---- launch turn (#367) ----------------------------------------------------------------------
+
+const MARKER = "[launch marker]";
+
+/** The runtime's side of the launch turn, recording what the adapter called. */
+class Turn {
+  calls: string[] = [];
+  readonly answer: () => Promise<string | undefined>;
+  constructor(answer: () => Promise<string | undefined> = async () => "the request") {
+    this.answer = answer;
+  }
+  take = (): Promise<string | undefined> => {
+    this.calls.push("take");
+    return this.answer();
+  };
+  decline = (): void => {
+    this.calls.push("decline");
+  };
+  started = (): void => {
+    this.calls.push("started");
+  };
+}
+
+const launchSetup = (reason = "startup") => {
+  const pi = new FakePi();
+  const state: CtxState = { idle: true, aborts: 0, usage: undefined };
+  const ctx = fakeCtx(state);
+  const session = new PiChildSession(pi as unknown as PiChildHost, { launchMarker: MARKER });
+  pi.emit("session_start", { reason }, ctx);
+  const input = (text: string, source = "interactive"): Promise<unknown> => {
+    const handlers = [...(pi.handlers.get("input") ?? [])];
+    assert.equal(handlers.length, 1, "one input handler");
+    return Promise.resolve(
+      (handlers[0] as (e: unknown, c: ExtensionContext) => unknown)(
+        { type: "input", text, source },
+        ctx,
+      ),
+    );
+  };
+  /** A run starting in pi: `before_agent_start` (with its trigger), then `agent_start`. */
+  const run = (
+    trigger: Record<string, unknown> = { messageType: "user", prompt: "the request" },
+  ) => {
+    pi.emit("before_agent_start", { type: "before_agent_start", ...trigger }, ctx);
+    pi.emit("agent_start", {}, ctx);
+  };
+  return { pi, state, ctx, session, input, run };
+};
+
+test("child session #367: the launch marker becomes the runtime's first record", async () => {
+  const { session, input, pi, run } = launchSetup();
+  const turn = new Turn();
+  assert.equal(session.onLaunchTurn(turn), true);
+  assert.equal(session.onLaunchTurn(new Turn()), false, "one runtime");
+  assert.deepEqual(await input(MARKER), { action: "transform", text: "the request" });
+  assert.deepEqual(turn.calls, ["take"]);
+  assert.deepEqual(pi.sent, [], "nothing went through sendUserMessage");
+  run();
+  assert.deepEqual(turn.calls, ["take", "started"], "the run of the request is the launch turn's");
+  run();
+  assert.deepEqual(turn.calls, ["take", "started"], "reported once");
+  // A marker typed later is ordinary input, and the runtime is not asked again.
+  assert.deepEqual(await input(MARKER), { action: "continue" });
+  assert.deepEqual(turn.calls, ["take", "started"]);
+});
+
+test("child session #367: text before the marker (pi's @file arguments) is kept in front", async () => {
+  const { session, input } = launchSetup();
+  session.onLaunchTurn(new Turn());
+  assert.deepEqual(await input(`<file>\n${MARKER}`), {
+    action: "transform",
+    text: "<file>\nthe request",
+  });
+});
+
+test("child session #367: with nothing to deliver the marker is handled, so no turn starts", async () => {
+  for (const answer of [
+    async () => undefined,
+    async () => {
+      throw new Error("runtime broke");
+    },
+  ]) {
+    const { session, input } = launchSetup();
+    session.onLaunchTurn(new Turn(answer));
+    assert.deepEqual(await input(MARKER), { action: "handled" });
+  }
+  const none = launchSetup();
+  assert.deepEqual(await none.input(MARKER), { action: "handled" }, "no runtime registered");
+  const { session, input } = launchSetup();
+  session.onLaunchTurn(new Turn(async () => undefined));
+  assert.deepEqual(await input(`<file>\n${MARKER}`), { action: "transform", text: "<file>\n" });
+});
+
+test("child session #367: pi busy at the marker declines the turn, and the marker is still answered", async () => {
+  const { session, input, state } = launchSetup();
+  const turn = new Turn();
+  session.onLaunchTurn(turn);
+  state.idle = false;
+  assert.deepEqual(await input(MARKER), { action: "handled" });
+  assert.deepEqual(turn.calls, ["decline"], "the runtime is not asked for text");
+  const prefixed = launchSetup();
+  const other = new Turn();
+  prefixed.session.onLaunchTurn(other);
+  prefixed.state.idle = false;
+  assert.deepEqual(await prefixed.input(`<file>\n${MARKER}`), {
+    action: "transform",
+    text: "<file>\n",
+  });
+  assert.deepEqual(other.calls, ["decline"]);
+});
+
+test("child session #367: a run that starts before the marker declines the turn", async () => {
+  const { session, input, pi, ctx } = launchSetup();
+  const turn = new Turn();
+  session.onLaunchTurn(turn);
+  pi.emit("agent_start", {}, ctx);
+  assert.deepEqual(turn.calls, ["decline"]);
+  assert.deepEqual(await input(MARKER), { action: "handled" });
+  assert.deepEqual(turn.calls, ["decline"]);
+  // Once declined, nothing is registered any more; a run before registration declines too.
+  const early = launchSetup();
+  early.pi.emit("agent_start", {}, early.ctx);
+  assert.equal(early.session.onLaunchTurn(new Turn()), false);
+});
+
+test("child session #367: a run that starts while the runtime answers hands the text back", async () => {
+  // child-root starts the runtime unawaited, so take() can resolve after another run began.
+  for (const [marker, answer] of [
+    [MARKER, { action: "handled" }],
+    [`<file>\n${MARKER}`, { action: "transform", text: "<file>\n" }],
+  ] as const) {
+    const { session, input, state, pi, ctx, run } = launchSetup();
+    let resolve!: (text: string | undefined) => void;
+    const turn = new Turn(() => new Promise((r) => (resolve = r)));
+    session.onLaunchTurn(turn);
+    const result = input(marker);
+    state.idle = false;
+    pi.emit("agent_start", {}, ctx);
+    resolve("the request");
+    assert.deepEqual(await result, answer);
+    assert.deepEqual(turn.calls, ["take", "decline"]);
+    state.idle = true;
+    run();
+    assert.deepEqual(
+      turn.calls,
+      ["take", "decline"],
+      "nothing is reported for the handed-back text",
+    );
+  }
+  // A run that started and ended while the runtime answered leaves pi idle: the turn goes ahead.
+  const { session, input, state } = launchSetup();
+  let resolve!: (text: string | undefined) => void;
+  const turn = new Turn(() => new Promise((r) => (resolve = r)));
+  session.onLaunchTurn(turn);
+  const result = input(MARKER);
+  state.idle = false;
+  state.idle = true;
+  resolve("the request");
+  assert.deepEqual(await result, { action: "transform", text: "the request" });
+  assert.deepEqual(turn.calls, ["take"]);
+});
+
+test("child session #367: a run another extension starts after the take is not the launch turn's", async () => {
+  // pi may still run its initial message after that run, so the turn is not declined either: the
+  // runtime resends the record if its run never starts.
+  for (const trigger of [
+    { messageType: "user", prompt: "another extension's prompt" },
+    { messageType: "custom", message: { role: "custom", customType: "x", content: "the request" } },
+  ]) {
+    const { session, input, pi, ctx, run } = launchSetup();
+    const turn = new Turn();
+    session.onLaunchTurn(turn);
+    assert.deepEqual(await input(MARKER), { action: "transform", text: "the request" });
+    run(trigger);
+    pi.emit("agent_start", {}, ctx); // and one without before_agent_start
+    assert.deepEqual(turn.calls, ["take"], JSON.stringify(trigger));
+    run();
+    assert.deepEqual(turn.calls, ["take", "started"], "the launch turn's own run follows");
+  }
+});
+
+test("child session #367: a launch preparation that fails does not acknowledge the next run", async () => {
+  for (const trigger of [
+    { messageType: "user", prompt: "another extension's prompt" },
+    { messageType: "custom", message: { role: "custom", customType: "x", content: "the request" } },
+  ]) {
+    const { session, input, pi, ctx, run } = launchSetup();
+    const turn = new Turn();
+    session.onLaunchTurn(turn);
+    await input(MARKER);
+    // pi can fail to prepare a run after this event, without emitting agent_start.
+    pi.emit(
+      "before_agent_start",
+      {
+        type: "before_agent_start",
+        messageType: "user",
+        prompt: "the request",
+      },
+      ctx,
+    );
+    run(trigger);
+    assert.deepEqual(turn.calls, ["take"], "the failed preparation never reached the agent");
+    run();
+    assert.deepEqual(turn.calls, ["take", "started"], "the retried request is acknowledged");
+  }
+});
+
+test("child session #367: the launch turn's prompt may carry more than the runtime's text", async () => {
+  // pi's @file text in front, or another extension's input handler that extends it.
+  const { session, input, run } = launchSetup();
+  const turn = new Turn();
+  session.onLaunchTurn(turn);
+  await input(`<file>\n${MARKER}`);
+  run({ messageType: "user", prompt: "<file>\nthe request\n\n(context)" });
+  assert.deepEqual(turn.calls, ["take", "started"]);
+});
+
+test("child session #367: other input continues untouched, and is not taken for the marker", async () => {
+  const { session, input } = launchSetup();
+  const turn = new Turn();
+  session.onLaunchTurn(turn);
+  assert.deepEqual(await input("hello"), { action: "continue" });
+  assert.deepEqual(await input(MARKER, "extension"), { action: "continue" });
+  assert.deepEqual(turn.calls, []);
+  assert.deepEqual(await input(MARKER), { action: "transform", text: "the request" });
+});
+
+test("child session #367: no launch turn after a reload or without a marker", async () => {
+  const reload = launchSetup("reload");
+  assert.equal(reload.session.onLaunchTurn(new Turn()), false);
+  assert.deepEqual(await reload.input(MARKER), { action: "continue" });
+
+  const pi = new FakePi();
+  const plain = new PiChildSession(pi as unknown as PiChildHost);
+  pi.emit(
+    "session_start",
+    { reason: "startup" },
+    fakeCtx({ idle: true, aborts: 0, usage: undefined }),
+  );
+  assert.equal(plain.onLaunchTurn(new Turn()), false);
+  assert.equal(pi.handlers.get("input")?.size ?? 0, 0, "no input handler without a marker");
+});
+
+test("child session #367: a disposed adapter still answers the marker, without asking the runtime", async () => {
+  const { session, input } = launchSetup();
+  const turn = new Turn();
+  session.onLaunchTurn(turn);
+  session.dispose();
+  assert.deepEqual(await input(MARKER), { action: "handled" });
+  assert.deepEqual(turn.calls, ["decline"]);
+});
+
+test("child session #367: a copy that yields lets the marker through to the active one", async () => {
+  const { session, pi } = launchSetup();
+  session.onLaunchTurn(new Turn());
+  session.dispose({ yieldLaunch: true });
+  assert.equal(pi.handlers.get("input")?.size ?? 0, 0);
+  assert.equal(pi.count(), 0, "every subscription is gone");
+});
+
+test("child session #367: text the runtime gave is delivered even if the adapter was disposed meanwhile", async () => {
+  const { session, input } = launchSetup();
+  let answer!: (text: string | undefined) => void;
+  session.onLaunchTurn(new Turn(() => new Promise((resolve) => (answer = resolve))));
+  const result = input(MARKER);
+  session.dispose();
+  answer("the request");
+  assert.deepEqual(await result, { action: "transform", text: "the request" });
+});
+
+test("child session #367: until the launch turn starts, injections queue behind it with deliverAs", async () => {
+  const { session, input, pi, ctx, run } = launchSetup();
+  session.onLaunchTurn(new Turn());
+  await input(MARKER);
+  session.sendUserMessage("early steer", "steer");
+  session.sendUserMessage("early prompt", "prompt");
+  run();
+  pi.emit("agent_settled", { aborted: false }, ctx);
+  session.sendUserMessage("idle prompt", "prompt");
+  assert.deepEqual(pi.sent, [
+    { text: "early steer", options: { deliverAs: "steer" } },
+    { text: "early prompt", options: { deliverAs: "followUp" } },
+    { text: "idle prompt", options: undefined },
+  ]);
+});

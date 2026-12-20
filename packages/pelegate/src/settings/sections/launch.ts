@@ -49,7 +49,7 @@ export const launchSection = section({
     minimum: 1000,
     maximum: 3600000,
     description:
-      "Time the owner waits for a child to report its startup outcome. Must exceed startDiagnosticTimeoutMs.",
+      "Time the owner waits for a child to report its startup outcome; also the longest a pi child holds its first request for pi's launch turn before sending it directly, and waits for that turn's run to start (renewed while pi is busy) before sending the request again and later records. Must exceed startDiagnosticTimeoutMs.",
   }),
   startDiagnosticTimeoutMs: ms({
     default: 2000,
