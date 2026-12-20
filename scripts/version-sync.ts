@@ -47,7 +47,29 @@ const write = (path: string, manifest: Manifest) =>
  * being written wrong.
  */
 export function withVersion(path: string, text: string, version: string): string {
-  const wanted = { ...(JSON.parse(text) as Manifest), version };
+  // A byte order mark is refused, like `read` does for the other manifests: JSON.parse rejects it
+  // and editing around it would need the marker preserved by hand for no gain.
+  if (text.charCodeAt(0) === 0xfeff)
+    throw new Error(
+      `${path}: starts with a UTF-8 byte order mark, which JSON does not allow. Action: remove the mark (save the file as UTF-8 without BOM), then rerun.`,
+    );
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    throw new Error(
+      `${path}: is not valid JSON (${(error as Error).message}). Action: fix the file so it parses, then rerun.`,
+    );
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+    throw new Error(
+      `${path}: must be a JSON object with a top-level "version" string, but holds ${parsed === null ? "null" : Array.isArray(parsed) ? "an array" : `a ${typeof parsed}`}. Action: make the file a JSON object, then rerun.`,
+    );
+  if (typeof (parsed as Manifest).version !== "string")
+    throw new Error(
+      `${path}: its top-level "version" is ${"version" in parsed ? "not a string" : "missing"}. Action: set it to a version string such as "0.1.0", then rerun.`,
+    );
+  const wanted = { ...(parsed as Manifest), version };
   const edited = text.replace(
     /("version"\s*:\s*)"(?:[^"\\]|\\.)*"/,
     (_, key: string) => `${key}${JSON.stringify(version)}`,

@@ -132,6 +132,28 @@ test("workspace: version:sync refuses a manifest whose first version key is not 
   );
 });
 
+test("workspace: version:sync names the file and the cause when a manifest is unreadable or not a manifest", () => {
+  const refuses = (text: string, cause: RegExp) =>
+    assert.throws(
+      () => withVersion("plugin.json", text, "0.2.0"),
+      (error: Error) => {
+        assert.match(error.message, /^plugin\.json: /);
+        assert.match(error.message, cause);
+        assert.match(error.message, /Action: /);
+        assert.ok(!(error instanceof SyntaxError), "must not be the bare JSON.parse error");
+        return true;
+      },
+      text,
+    );
+  refuses("{ not json", /is not valid JSON/);
+  refuses("", /is not valid JSON/);
+  refuses(String.fromCharCode(0xfeff) + `{ "version": "0.1.0" }\n`, /byte order mark/);
+  refuses("[]\n", /must be a JSON object.*an array/);
+  refuses("null\n", /must be a JSON object.*null/);
+  refuses(`{ "version": 1 }\n`, /"version" is not a string/);
+  refuses(`{ "name": "x" }\n`, /"version" is missing/);
+});
+
 test("workspace: version:sync leaves every file unchanged if the plugin manifest cannot be edited", (t) => {
   const root = copyOfWorkspace(t);
   const plugin = join(
