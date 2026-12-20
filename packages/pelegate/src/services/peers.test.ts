@@ -776,8 +776,9 @@ test("a mark whose save rejects leaks nothing: the record is re-marked on the re
   const bob = await p.session(BOB, "bob");
   const rejections = trackUnhandledRejections(t);
   const real = p.store.markProcessed.bind(p.store);
-  // The save keeps failing until the retry: a late fs.watch event (macOS FSEvents) can drain again
-  // inside poll(), and every drain re-marks pending ids, so a one-shot failure would succeed early.
+  // The save keeps failing until the test clears `failing` just before the retry advance: a late
+  // fs.watch event (macOS FSEvents) can drain again inside poll(), and every drain re-marks pending
+  // ids, so a one-shot failure would succeed early.
   let failing = true;
   p.store.markProcessed = async (inbox, side, id) => {
     if (failing) throw new Error("SEQ_LOCK_BUSY: the sequence lock stayed busy");
@@ -820,8 +821,9 @@ test("a failed mark with a throwing logger still schedules the retry and leaks n
   const bob = await p.session(BOB, "bob");
   const rejections = trackUnhandledRejections(t);
   const real = p.store.markProcessed.bind(p.store);
-  // The save keeps failing until the retry: a late fs.watch event (macOS FSEvents) can drain again
-  // inside poll(), and every drain re-marks pending ids, so a one-shot failure would succeed early.
+  // The save keeps failing until the test clears `failing` just before the retry advance: a late
+  // fs.watch event (macOS FSEvents) can drain again inside poll(), and every drain re-marks pending
+  // ids, so a one-shot failure would succeed early.
   let failing = true;
   p.store.markProcessed = async (inbox, side, id) => {
     if (failing) throw new Error("SEQ_LOCK_BUSY: the sequence lock stayed busy");
