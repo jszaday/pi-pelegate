@@ -126,6 +126,8 @@ export function sync(root: string, version: string): void {
   if (!SEMVER.test(version))
     throw new Error(`"${version}" is not a semver version. Action: pass e.g. 0.2.0.`);
   const changelog = readFileSync(join(root, CHANGELOG));
+  const pluginFile = join(root, PLUGIN_MANIFEST);
+  const plugin = withVersion(pluginFile, readFileSync(pluginFile, "utf8"), version);
   const rootFile = join(root, "package.json");
   write(rootFile, { ...read(rootFile), version });
   for (const dir of packageDirs(root)) {
@@ -137,8 +139,7 @@ export function sync(root: string, version: string): void {
     write(file, manifest);
     writeFileSync(join(packageDir, CHANGELOG), changelog);
   }
-  const pluginFile = join(root, PLUGIN_MANIFEST);
-  writeFileSync(pluginFile, withVersion(pluginFile, readFileSync(pluginFile, "utf8"), version));
+  writeFileSync(pluginFile, plugin);
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

@@ -132,6 +132,23 @@ test("workspace: version:sync refuses a manifest whose first version key is not 
   );
 });
 
+test("workspace: version:sync leaves every file unchanged if the plugin manifest cannot be edited", (t) => {
+  const root = copyOfWorkspace(t);
+  const plugin = join(
+    root,
+    "packages",
+    "pelegate",
+    "claude-plugin",
+    ".claude-plugin",
+    "plugin.json",
+  );
+  writeFileSync(plugin, `{ "engines": { "version": "1" }, "version": "0.1.0" }\n`);
+  writeFileSync(join(root, "CHANGELOG.md"), "new changelog\n");
+  const before = snapshot(root);
+  assert.throws(() => sync(root, "9.8.7"), /plugin\.json: .*Action:/);
+  assert.deepEqual(snapshot(root), before);
+});
+
 test("workspace: a license file that drifted from the root copy is flagged", (t) => {
   const root = copyOfWorkspace(t);
   writeFileSync(join(root, "packages", "pelegate", "NOTICE"), "changed\n");
