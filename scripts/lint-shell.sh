@@ -6,6 +6,10 @@
 # POSIX sh. Then a denylist rejects flags that GNU tools have and the macOS (BSD) ones lack, to catch incompatible flags even on Linux: readlink -f, sed -i without an attached suffix, date -d, grep -P, xargs -r. A line
 # that must keep one carries a trailing `# portable-ok: <reason>`. This file is exempt from the denylist,
 # which has to spell the flags out. Needs shellcheck (preinstalled on GitHub's ubuntu runners).
+# The denylist is textual best effort, not a shell parser. Backslash-continued lines are joined before matching
+# (a hit is reported at the line the command starts on). A quoted argument that contains a flag, such as
+# `sed -e 's/a/ -i /'`, is a known false positive: mark it `# portable-ok:` rather than strip quotes, which
+# would hide real flags inside command substitutions in double quotes.
 set -euo pipefail
 
 if ! command -v shellcheck > /dev/null; then
@@ -32,13 +36,32 @@ fi
 # "regex<TAB>advice", extended regexes over a single line. Flags are matched only in the run of option
 # tokens right after the command, so a later argument that happens to look like a flag is not a hit.
 opts='(-[^[:space:]]+[[:space:]]+)*'
+# xargs and grep also have options that take a separate value (xargs -L 1, -I {}, -n 2; grep -e PATTERN), which
+# the walk must step over to reach a later flag.
+xargs_opts='(-[LInPsEda][[:space:]]+[^[:space:]]+[[:space:]]+|-[^[:space:]]+[[:space:]]+)*'
+grep_opts='(-[efmABC][[:space:]]+[^[:space:]]+[[:space:]]+|-[^[:space:]]+[[:space:]]+)*'
+# BSD sed takes the next word as the suffix, so `-i''` (an empty suffix attached by quotes) breaks there too.
+q="'"
+sed_i="(-[A-Za-z]*i(${q}${q}|\"\")?|--in-place)"
 denylist=(
   $'readlink[[:space:]]+'"$opts"$'(-[A-Za-z]*f|--canonicalize)([[:space:]]|$)\tmacOS readlink has no -f; resolve with `cd -P` and `pwd -P`, or a small loop over `readlink` without flags'
-  $'(^|[^[:alnum:]_.-])sed[[:space:]]+([^|;&]*[[:space:]])?(-[A-Za-z]*i|--in-place)([[:space:]]|$)\tsed -i (also -ri, --in-place, after other arguments) needs an attached suffix (-i.bak) to run on both GNU and BSD sed; write to a temp file and mv instead'
+  $'(^|[^[:alnum:]_.-])sed[[:space:]]+([^|;&]*[[:space:]])?'"$sed_i"$'([[:space:]]|$)\tsed -i (also -ri, an empty suffix, --in-place, after other arguments) needs an attached suffix (-i.bak) to run on both GNU and BSD sed; write to a temp file and mv instead'
   $'date[[:space:]]+'"$opts"$'(-d|--date)([[:space:]=]|$)\tdate -d is GNU only; compute the time in the program that needs it, or use node'
-  $'grep[[:space:]]+'"$opts"$'(-[A-Za-z]*P|--perl-regexp)([[:space:]]|$)\tgrep -P is GNU only; use grep -E'
-  $'xargs[[:space:]]+'"$opts"$'(-[A-Za-z0-9]*r|--no-run-if-empty)([[:space:]]|$)\txargs -r is GNU only (BSD xargs already skips empty input); drop it or guard with a test'
+  $'grep[[:space:]]+'"$grep_opts"$'(-[A-Za-z]*P|--perl-regexp)([[:space:]]|$)\tgrep -P is GNU only; use grep -E'
+  $'xargs[[:space:]]+'"$xargs_opts"$'(-[A-Za-z0-9]*r|--no-run-if-empty)([[:space:]]|$)\txargs -r is GNU only (BSD xargs already skips empty input); drop it or guard with a test'
 )
+
+# "line:text" for each logical line, with a trailing backslash continued onto the next line. Comment lines do
+# not continue. The number is the line the command starts on.
+joined() {
+  awk '{
+    if (buf == "") start = NR
+    line = $0
+    if (line !~ /^[[:space:]]*#/ && line ~ /\\$/) { sub(/\\$/, " ", line); buf = buf line; next }
+    print start ":" buf line
+    buf = ""
+  } END { if (buf != "") print start ":" buf }' "$1"
+}
 
 status=0
 for file in "${files[@]}"; do
@@ -53,7 +76,7 @@ for file in "${files[@]}"; do
     while IFS= read -r hit; do
       echo "$file:${hit%%:*}: $advice" >&2
       status=1
-    done < <(grep -nE "$regex" "$file" | grep -vE '^[0-9]+:[[:space:]]*#' | grep -v 'portable-ok:' || true)
+    done < <(joined "$file" | grep -E "$regex" | grep -vE '^[0-9]+:[[:space:]]*#' | grep -v 'portable-ok:' || true)
   done
 done
 
