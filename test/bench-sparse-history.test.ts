@@ -67,9 +67,10 @@ test("journal-sparse-poll: undiscovered writes are counted live, the owner's wor
   const quiet = await runSparse("journal-sparse-poll", { active: 2, ...STATE_ONLY });
 
   // When the window closes, the writes of its last moments are not yet discovered: the count of
-  // undiscovered writes is live, so the settle's zero in the test above is a finding, not a constant. The
-  // follower finds a write within one base poll, so a backlog needs a write in the window's last
-  // poll interval: the state-only run has one at its seeded offsets, and the fake clock repeats it.
+  // undiscovered writes is live, so the settle's zero in the "every write discovered" test is a
+  // finding, not a constant. The follower finds a write within one base poll, so a backlog needs a
+  // write in the window's last poll interval: the state-only run has one at its seeded offsets, and
+  // the fake clock repeats it.
   const backlog = quiet.info.pendingAtWindowEnd!;
   assert.deepEqual(quiet.info.missed, { state: 0, record: 0 });
   assert.ok(backlog.state + backlog.record > 0, JSON.stringify(backlog));
