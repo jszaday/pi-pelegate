@@ -44,6 +44,18 @@ jobs:
         env:
           PELEGATE_V040_TREE: ${{ runner.temp }}/v040/node_modules/@jszaday/pelegate
 
+  # Portability of the shell scripts the repository ships or runs: shellcheck (preinstalled on the ubuntu
+  # runner images, so no install step) plus a denylist of GNU-only flags, to catch incompatible flags even when scripts are tested on Linux.
+  shell-lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: shellcheck --version
+      - run: scripts/lint-shell.sh
+
   validate-macos:
     name: Validate macOS (Node 24, advisory)
     runs-on: macos-15
