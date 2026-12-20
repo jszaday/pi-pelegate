@@ -4,27 +4,32 @@
 // follow-up covering that poll, and a write not discovered within timeoutMs counted as missed once
 // and never also as found. The scenario runs in this tree's own mode, journal, the only one since
 // #320 (these checks ran in scan mode before it, and journal mode's in a file of their own).
+//
+// CPU and wall budget (#375): each bench child costs about 2 s of CPU at smoke size plus its real
+// waits, against the suite's 10 s per-test timeout, so a test runs one child at a time, never two at
+// once. Splitting does not lengthen a test: it waited for the slower child before and waits for its
+// own now.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { runSparse, TOTAL_COUNTER } from "./support/bench-sparse.ts";
 
-test("journal-sparse-watch: one discovery per write, and a write not found in time missed once", async () => {
-  const [watch, hurried] = await Promise.all([
-    runSparse("journal-sparse-watch", {}),
-    // A state write is shown only after the follower reads its notice and the status reload's
-    // coalescing window (50 ms) that read arms, both after this 1 ms timeout's timer, so every
-    // state write is missed, whatever the load,
-    // provided no reload timer is already armed when it is written: the previous record's
-    // follow-up must be over (world.followedUp, #326).
-    // Three writes: state, record, state, so the second state write's display would also find the
-    // first if a missed write were still waited for.
-    runSparse("journal-sparse-watch", { timeoutMs: 1, samples: 3 }),
-  ]);
+test("journal-sparse-watch: one discovery per write", async () => {
+  const watch = await runSparse("journal-sparse-watch", {});
   assert.equal(watch.units, watch.info.latencyMs.state.n + watch.info.latencyMs.record.n);
   assert.deepEqual(watch.info.missed, { state: 0, record: 0 });
   assert.ok((watch.counters.metaOps ?? 0) > 0);
   for (const name of Object.keys(watch.counters))
     assert.doesNotMatch(name, TOTAL_COUNTER, `${name} is a total, not work per unit`);
+});
+
+test("journal-sparse-watch: a write not found in time is missed once", async () => {
+  // A state write is shown only after the follower reads its notice and the status reload's
+  // coalescing window (50 ms) that read arms, both after this 1 ms timeout's timer, so every
+  // state write is missed, whatever the load, provided no reload timer is already armed when it is
+  // written: the previous record's follow-up must be over (world.followedUp, #326).
+  // Three writes: state, record, state, so the second state write's display would also find the
+  // first if a missed write were still waited for.
+  const hurried = await runSparse("journal-sparse-watch", { timeoutMs: 1, samples: 3 });
   assert.equal(hurried.info.missed.state, 2, JSON.stringify(hurried.info));
   assert.equal(hurried.info.latencyMs.state.n, 0, JSON.stringify(hurried.info.latencyMs));
 });

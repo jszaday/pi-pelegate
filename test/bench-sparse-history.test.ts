@@ -11,6 +11,10 @@
 // its own marker, a state write is discovered once its usage or a higher one is shown, the count of
 // undiscovered writes is live, latency stays within the poll schedule, a mode the tree lacks is
 // skipped, and bad parameters are refused. The grid over tree sizes is scripts/bench/sparse-history-report.ts's job.
+//
+// CPU budget (#375): each bench child costs about 2 s of CPU at smoke size (it loads the production
+// modules; the scenario runs on a fake clock and waits on no real time) against the suite's 10 s
+// per-test timeout, so a test runs one child at a time, never two at once.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -34,11 +38,8 @@ import { repo, runSparse, TOTAL_COUNTER } from "./support/bench-sparse.ts";
 // own.
 const STATE_ONLY = { messageEveryMs: 1_000_000_000 };
 
-test("journal-sparse-poll: every write discovered or missed, latency within the poll schedule, the owner's work alone", async () => {
-  const [run, quiet] = await Promise.all([
-    runSparse("journal-sparse-poll", {}),
-    runSparse("journal-sparse-poll", { active: 2, ...STATE_ONLY }),
-  ]);
+test("journal-sparse-poll: every write discovered, latency within the poll schedule", async () => {
+  const run = await runSparse("journal-sparse-poll", {});
 
   // Both kinds of write made, every one found, with its latency; the owner's metadata calls
   // counted per tick.
@@ -55,19 +56,26 @@ test("journal-sparse-poll: every write discovered or missed, latency within the 
     const l = run.info.latencyMs[kind];
     assert.ok((l.p50 ?? 0) > 0 && (l.max ?? Infinity) <= bound, `${kind}: ${JSON.stringify(l)}`);
   }
+  for (const name of ["metaOps", "readdirSync", "statSync"])
+    assert.ok((run.counters[name] ?? 0) > 0, `${name} counted`);
+  // Totals that are not work per tick stay out of the counters, which run.ts divides and judges.
+  for (const name of Object.keys(run.counters))
+    assert.doesNotMatch(name, TOTAL_COUNTER, `${name} is a total, not work per unit`);
+});
+
+test("journal-sparse-poll: undiscovered writes are counted live, the owner's work alone", async () => {
+  const quiet = await runSparse("journal-sparse-poll", { active: 2, ...STATE_ONLY });
+
   // When the window closes, the writes of its last moments are not yet discovered: the count of
-  // undiscovered writes is live, so the settle's zero above is a finding, not a constant. The
+  // undiscovered writes is live, so the settle's zero in the test above is a finding, not a constant. The
   // follower finds a write within one base poll, so a backlog needs a write in the window's last
   // poll interval: the state-only run has one at its seeded offsets, and the fake clock repeats it.
   const backlog = quiet.info.pendingAtWindowEnd!;
   assert.deepEqual(quiet.info.missed, { state: 0, record: 0 });
   assert.ok(backlog.state + backlog.record > 0, JSON.stringify(backlog));
-  for (const name of ["metaOps", "readdirSync", "statSync"])
-    assert.ok((run.counters[name] ?? 0) > 0, `${name} counted`);
   // Totals that are not work per tick stay out of the counters, which run.ts divides and judges.
-  for (const r of [run, quiet])
-    for (const name of Object.keys(r.counters))
-      assert.doesNotMatch(name, TOTAL_COUNTER, `${name} is a total, not work per unit`);
+  for (const name of Object.keys(quiet.counters))
+    assert.doesNotMatch(name, TOTAL_COUNTER, `${name} is a total, not work per unit`);
 
   // The writers' work is not the owner's: with state writes only, the owner writes nothing back
   // in the window (no message to mark processed), so no write-side call may show, though the
