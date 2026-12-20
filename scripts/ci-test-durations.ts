@@ -94,8 +94,7 @@ export default async function* durationsReporter(
     if (typeof file !== "string") continue;
     const name = relative(file);
     if (event.type === "test:summary") {
-      if (typeof summaryMs === "number")
-        summarized.set(name, (summarized.get(name) ?? 0) + summaryMs);
+      if (typeof summaryMs === "number") summarized.set(name, summaryMs);
     } else if (event.type === "test:pass" || event.type === "test:fail") {
       const ms = details?.duration_ms;
       if (nesting !== 0 || typeof ms !== "number" || !TEST_FILE.test(name)) continue;

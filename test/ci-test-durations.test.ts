@@ -166,6 +166,15 @@ test("reporter: without a file-level failure, a file's top-level tests are summe
   assert.deepEqual(rows(table), ["| `test/hang.test.ts` * | 1807 |"]);
 });
 
+test("reporter: a nested failure is not added to the top-level sum of a file without a summary", async () => {
+  const table = await report([
+    testEvent("test:pass", "test/hang.test.ts", 0, 302, "fast"),
+    testEvent("test:fail", "test/hang.test.ts", 1, 9000, "nested"),
+    testEvent("test:fail", "test/hang.test.ts", 0, 1505, "hangs"),
+  ]);
+  assert.deepEqual(rows(table), ["| `test/hang.test.ts` * | 1807 |"]);
+});
+
 test("reporter: a summary wins over the file's own tests, which are not added to it", async () => {
   const table = await report([
     testEvent("test:pass", "test/a.test.ts", 0, 40),
