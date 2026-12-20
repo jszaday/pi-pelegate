@@ -110,19 +110,36 @@ function realish(path: string): string {
   }
 }
 
+function realOrUndefined(path: string): string | undefined {
+  try {
+    return realpathSync(path);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Amendment A2: with `PELEGATE_TEST=1` in `env`, a socket outside `os.tmpdir()` is refused, so a
- * test can never reach the user's real herdr-core session. Returns the error, or undefined when
- * the path is allowed.
+ * test can never reach the user's real herdr-core session. The temp root is allowed in its given
+ * form, with its parent resolved, and as its own real path, so a symlinked TMPDIR (macOS `/tmp` to
+ * `/private/tmp`) still matches sockets that resolve to the real path (#248). Returns the error, or
+ * undefined when the path is allowed. `tempRoot` is injectable for tests only.
  */
-export function checkTestSocketGuard(env: Env, socketPath: string): HcError | undefined {
+export function checkTestSocketGuard(
+  env: Env,
+  socketPath: string,
+  tempRoot: string = tmpdir(),
+): HcError | undefined {
   if (env.PELEGATE_TEST !== "1") return undefined;
   const target = realish(socketPath);
-  const roots = new Set([resolve(tmpdir()), realish(tmpdir())]);
-  for (const root of roots) if (isUnder(root, target)) return undefined;
+  const real = realOrUndefined(tempRoot);
+  const roots = new Set([resolve(tempRoot), realish(tempRoot), real]);
+  for (const root of roots) if (root !== undefined && isUnder(root, target)) return undefined;
+  const named =
+    real !== undefined && real !== resolve(tempRoot) ? `${tempRoot} (${real})` : tempRoot;
   return hcError(
     "guard",
-    `refusing to connect to ${socketPath}: PELEGATE_TEST=1 allows only sockets under ${tmpdir()} so tests never reach the real herdr-core session; point hc.socketPath or HC_SOCKET at a socket in the temp directory`,
+    `refusing to connect to ${socketPath}: PELEGATE_TEST=1 allows only sockets under ${named} so tests never reach the real herdr-core session; point hc.socketPath or HC_SOCKET at a socket in the temp directory`,
   );
 }
 
