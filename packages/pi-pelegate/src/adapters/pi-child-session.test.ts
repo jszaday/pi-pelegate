@@ -778,6 +778,32 @@ test("child session #367: a run another extension starts after the take is not t
   }
 });
 
+test("child session #367: a launch preparation that fails does not acknowledge the next run", async () => {
+  for (const trigger of [
+    { messageType: "user", prompt: "another extension's prompt" },
+    { messageType: "custom", message: { role: "custom", customType: "x", content: "the request" } },
+  ]) {
+    const { session, input, pi, ctx, run } = launchSetup();
+    const turn = new Turn();
+    session.onLaunchTurn(turn);
+    await input(MARKER);
+    // pi can fail to prepare a run after this event, without emitting agent_start.
+    pi.emit(
+      "before_agent_start",
+      {
+        type: "before_agent_start",
+        messageType: "user",
+        prompt: "the request",
+      },
+      ctx,
+    );
+    run(trigger);
+    assert.deepEqual(turn.calls, ["take"], "the failed preparation never reached the agent");
+    run();
+    assert.deepEqual(turn.calls, ["take", "started"], "the retried request is acknowledged");
+  }
+});
+
 test("child session #367: the launch turn's prompt may carry more than the runtime's text", async () => {
   // pi's @file text in front, or another extension's input handler that extends it.
   const { session, input, run } = launchSetup();

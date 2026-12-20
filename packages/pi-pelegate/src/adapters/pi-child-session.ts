@@ -428,8 +428,9 @@ export class PiChildSession implements ChildSession {
    */
   #onBeforeAgentStart(event: BeforeAgentStartEvent): void {
     const launch = this.#launch;
-    if (launch?.pending === undefined || launch.ours) return;
-    if (event.messageType === "user" && event.prompt.includes(launch.pending)) launch.ours = true;
+    if (launch?.pending === undefined) return;
+    // Run preparation can fail after this event, before agent_start. Judge each new trigger.
+    launch.ours = event.messageType === "user" && event.prompt.includes(launch.pending);
   }
 
   /** A run started: the launch turn's own, or one that came first and so declines it. */
