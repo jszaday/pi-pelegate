@@ -39,10 +39,28 @@ jobs:
       # Format check, typecheck, lint (warnings denied), architecture/literal/TODO/workspace checks and
       # unit tests, over both packages. The opt-in smoke test (PELEGATE_SMOKE=1, needs the `pi` and `hc`
       # binaries) is deliberately not run here.
+      # The spec reporter gives both Node versions the same log format (Node 22 prints TAP off a terminal, Node 24
+      # prints spec); the second reporter (scripts/ci-test-durations.ts) writes the slowest test files to a file,
+      # shown below. It asserts nothing: a timing assertion would flake. NODE_OPTIONS covers the whole script
+      # because `npm run validate` is the one gate CI and contributors run; the reporter flags only act on `node --test`.
       - run: npm run validate
         timeout-minutes: 10
         env:
           PELEGATE_V040_TREE: ${{ runner.temp }}/v040/node_modules/@jszaday/pelegate
+          NODE_OPTIONS: >-
+            --test-reporter=spec --test-reporter-destination=stdout
+            --test-reporter=${{ github.workspace }}/scripts/ci-test-durations.ts
+            --test-reporter-destination=${{ runner.temp }}/test-durations.md
+      # Print the slowest test files, slowest first, in the log and the job summary, so a slowdown shows
+      # before a file reaches the `--test-timeout` bound. Compare with the base branch's latest run.
+      - name: Slowest test files
+        if: ${{ !cancelled() }}
+        run: |
+          if [ -f "$RUNNER_TEMP/test-durations.md" ]; then
+            { echo "#### Node ${{ matrix.node-version }}"; cat "$RUNNER_TEMP/test-durations.md"; } | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No duration table: the test step did not reach the reporter."
+          fi
 
   # Portability of the shell scripts the repository ships or runs: shellcheck (preinstalled on the ubuntu
   # runner images, so no install step) plus a denylist of GNU-only flags, to catch incompatible flags even when scripts are tested on Linux.
