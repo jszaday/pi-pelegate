@@ -14,7 +14,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { SEMVER, checkWorkspace } from "../scripts/version-sync.ts";
+import { format } from "oxfmt";
+import { SEMVER, checkWorkspace, sync, withVersion } from "../scripts/version-sync.ts";
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -80,6 +81,94 @@ test("workspace: version:sync accepts releases, prereleases and build metadata, 
     assert.match(ok, SEMVER, ok);
   for (const bad of ["1.2", "v1.2.3", "1.2.3+", "1.2.3-", "1.2.3 "])
     assert.doesNotMatch(bad, SEMVER, bad);
+});
+
+/** Every file `sync` writes, relative to the workspace root. */
+const SYNCED = [
+  "package.json",
+  ...["pelegate", "pi-pelegate"].flatMap((pkg) => [
+    join("packages", pkg, "package.json"),
+    join("packages", pkg, "CHANGELOG.md"),
+  ]),
+  join("packages", "pelegate", "claude-plugin", ".claude-plugin", "plugin.json"),
+];
+
+const snapshot = (root: string) =>
+  new Map(SYNCED.map((file) => [file, readFileSync(join(root, file), "utf8")]));
+
+test("workspace: version:sync to the current version leaves every file it writes byte-identical", (t) => {
+  const root = copyOfWorkspace(t);
+  const before = snapshot(root);
+  const version = (JSON.parse(before.get("package.json")!) as { version: string }).version;
+  sync(root, version);
+  assert.deepEqual(snapshot(root), before);
+});
+
+test("workspace: version:sync to a new version writes files the formatter accepts as they are (#165)", async (t) => {
+  const root = copyOfWorkspace(t);
+  sync(root, "9.8.7-rc.1");
+  assert.deepEqual(checkWorkspace(root), []);
+  // The repository's formatter options, so this agrees with `npm run format:check`; the keys that
+  // choose files rather than style are not format options.
+  const {
+    $schema: _schema,
+    ignorePatterns: _ignore,
+    ...options
+  } = JSON.parse(readFileSync(join(repo, ".oxfmtrc.json"), "utf8")) as Record<string, unknown>;
+  for (const [file, text] of snapshot(root)) {
+    const formatted = await format(file, text, options);
+    assert.deepEqual(formatted.errors, [], file);
+    assert.equal(formatted.code, text, `${file} is not in the formatter's style after the sync`);
+  }
+});
+
+test("workspace: version:sync refuses a manifest whose first version key is not the top-level one", () => {
+  const nested = `{ "engines": { "version": "1" }, "version": "0.1.0" }\n`;
+  assert.throws(() => withVersion("plugin.json", nested, "0.2.0"), /plugin\.json: .*Action:/);
+  assert.throws(() => withVersion("plugin.json", `{ "name": "x" }\n`, "0.2.0"), /Action:/);
+  assert.equal(
+    withVersion("plugin.json", `{ "version": "0.1.0", "tags": ["a"] }\n`, "0.2.0"),
+    `{ "version": "0.2.0", "tags": ["a"] }\n`,
+  );
+});
+
+test("workspace: version:sync names the file and the cause when a manifest is unreadable or not a manifest", () => {
+  const refuses = (text: string, cause: RegExp) =>
+    assert.throws(
+      () => withVersion("plugin.json", text, "0.2.0"),
+      (error: Error) => {
+        assert.match(error.message, /^plugin\.json: /);
+        assert.match(error.message, cause);
+        assert.match(error.message, /Action: /);
+        assert.ok(!(error instanceof SyntaxError), "must not be the bare JSON.parse error");
+        return true;
+      },
+      text,
+    );
+  refuses("{ not json", /is not valid JSON/);
+  refuses("", /is not valid JSON/);
+  refuses(String.fromCharCode(0xfeff) + `{ "version": "0.1.0" }\n`, /byte order mark/);
+  refuses("[]\n", /must be a JSON object.*an array/);
+  refuses("null\n", /must be a JSON object.*null/);
+  refuses(`{ "version": 1 }\n`, /"version" is not a string/);
+  refuses(`{ "name": "x" }\n`, /"version" is missing/);
+});
+
+test("workspace: version:sync leaves every file unchanged if the plugin manifest cannot be edited", (t) => {
+  const root = copyOfWorkspace(t);
+  const plugin = join(
+    root,
+    "packages",
+    "pelegate",
+    "claude-plugin",
+    ".claude-plugin",
+    "plugin.json",
+  );
+  writeFileSync(plugin, `{ "engines": { "version": "1" }, "version": "0.1.0" }\n`);
+  writeFileSync(join(root, "CHANGELOG.md"), "new changelog\n");
+  const before = snapshot(root);
+  assert.throws(() => sync(root, "9.8.7"), /plugin\.json: .*Action:/);
+  assert.deepEqual(snapshot(root), before);
 });
 
 test("workspace: a license file that drifted from the root copy is flagged", (t) => {

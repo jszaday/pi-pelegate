@@ -9,6 +9,7 @@
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { type Finding } from "./check-util.ts";
 
 const PINNED = { pkg: "pi-pelegate", dependency: "@jszaday/pelegate" };
@@ -37,6 +38,48 @@ interface Manifest {
 const read = (path: string): Manifest => JSON.parse(readFileSync(path, "utf8")) as Manifest;
 const write = (path: string, manifest: Manifest) =>
   writeFileSync(path, `${JSON.stringify(manifest, null, 2)}\n`);
+
+/**
+ * Set the top-level `version` of a hand-formatted JSON file by replacing only that value in its
+ * text, so the rest keeps the layout the formatter gave it (#165): re-serializing would expand the
+ * one-line objects and arrays that oxfmt keeps, and leave the tree failing `format:check`. The
+ * result is parsed back and compared, so a file this cannot edit in place fails loudly instead of
+ * being written wrong.
+ */
+export function withVersion(path: string, text: string, version: string): string {
+  // A byte order mark is refused, like `read` does for the other manifests: JSON.parse rejects it
+  // and editing around it would need the marker preserved by hand for no gain.
+  if (text.charCodeAt(0) === 0xfeff)
+    throw new Error(
+      `${path}: starts with a UTF-8 byte order mark, which JSON does not allow. Action: remove the mark (save the file as UTF-8 without BOM), then rerun.`,
+    );
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    throw new Error(
+      `${path}: is not valid JSON (${(error as Error).message}). Action: fix the file so it parses, then rerun.`,
+    );
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+    throw new Error(
+      `${path}: must be a JSON object with a top-level "version" string, but holds ${parsed === null ? "null" : Array.isArray(parsed) ? "an array" : `a ${typeof parsed}`}. Action: make the file a JSON object, then rerun.`,
+    );
+  if (typeof (parsed as Manifest).version !== "string")
+    throw new Error(
+      `${path}: its top-level "version" is ${"version" in parsed ? "not a string" : "missing"}. Action: set it to a version string such as "0.1.0", then rerun.`,
+    );
+  const wanted = { ...(parsed as Manifest), version };
+  const edited = text.replace(
+    /("version"\s*:\s*)"(?:[^"\\]|\\.)*"/,
+    (_, key: string) => `${key}${JSON.stringify(version)}`,
+  );
+  if (!isDeepStrictEqual(JSON.parse(edited), wanted))
+    throw new Error(
+      `${path}: could not set its top-level "version" in place. Action: give it a top-level "version" field before its other "version" keys, then rerun.`,
+    );
+  return edited;
+}
 
 function packageDirs(root: string): string[] {
   return readdirSync(join(root, "packages"), { withFileTypes: true })
@@ -101,10 +144,12 @@ export function checkWorkspace(root: string): Finding[] {
   return findings;
 }
 
-function sync(root: string, version: string): void {
+export function sync(root: string, version: string): void {
   if (!SEMVER.test(version))
     throw new Error(`"${version}" is not a semver version. Action: pass e.g. 0.2.0.`);
   const changelog = readFileSync(join(root, CHANGELOG));
+  const pluginFile = join(root, PLUGIN_MANIFEST);
+  const plugin = withVersion(pluginFile, readFileSync(pluginFile, "utf8"), version);
   const rootFile = join(root, "package.json");
   write(rootFile, { ...read(rootFile), version });
   for (const dir of packageDirs(root)) {
@@ -116,8 +161,7 @@ function sync(root: string, version: string): void {
     write(file, manifest);
     writeFileSync(join(packageDir, CHANGELOG), changelog);
   }
-  const pluginFile = join(root, PLUGIN_MANIFEST);
-  write(pluginFile, { ...read(pluginFile), version });
+  writeFileSync(pluginFile, plugin);
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
