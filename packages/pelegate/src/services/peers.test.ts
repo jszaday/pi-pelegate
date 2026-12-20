@@ -776,9 +776,12 @@ test("a mark whose save rejects leaks nothing: the record is re-marked on the re
   const bob = await p.session(BOB, "bob");
   const rejections = trackUnhandledRejections(t);
   const real = p.store.markProcessed.bind(p.store);
-  let failures = 1;
+  // The save keeps failing until the test clears `failing` just before the retry advance: a late
+  // fs.watch event (macOS FSEvents) can drain again inside poll(), and every drain re-marks pending
+  // ids, so a one-shot failure would succeed early.
+  let failing = true;
   p.store.markProcessed = async (inbox, side, id) => {
-    if (failures-- > 0) throw new Error("SEQ_LOCK_BUSY: the sequence lock stayed busy");
+    if (failing) throw new Error("SEQ_LOCK_BUSY: the sequence lock stayed busy");
     await real(inbox, side, id);
   };
   await bob.svc.start();
@@ -795,6 +798,7 @@ test("a mark whose save rejects leaks nothing: the record is re-marked on the re
   assert.ok(
     p.w.logger.at("error").some((l) => /could not save the processed mark/.test(l.message)),
   );
+  failing = false;
   await p.w.clock.advanceAsync(p.settings.mailbox.deliveryRetryMs);
   await settle();
   assert.equal(
@@ -817,9 +821,12 @@ test("a failed mark with a throwing logger still schedules the retry and leaks n
   const bob = await p.session(BOB, "bob");
   const rejections = trackUnhandledRejections(t);
   const real = p.store.markProcessed.bind(p.store);
-  let failures = 1;
+  // The save keeps failing until the test clears `failing` just before the retry advance: a late
+  // fs.watch event (macOS FSEvents) can drain again inside poll(), and every drain re-marks pending
+  // ids, so a one-shot failure would succeed early.
+  let failing = true;
   p.store.markProcessed = async (inbox, side, id) => {
-    if (failures-- > 0) throw new Error("SEQ_LOCK_BUSY: the sequence lock stayed busy");
+    if (failing) throw new Error("SEQ_LOCK_BUSY: the sequence lock stayed busy");
     await real(inbox, side, id);
   };
   p.w.logger.error = () => {
@@ -832,6 +839,7 @@ test("a failed mark with a throwing logger still schedules the retry and leaks n
   const inbox = p.store.peerInbox(BOB);
   const [first] = p.store.list(inbox, [peerMessage.name]);
   assert.equal(p.store.isProcessed(inbox, "peer", first!.record.id), false, "the save failed");
+  failing = false;
   await p.w.clock.advanceAsync(p.settings.mailbox.deliveryRetryMs);
   await settle();
   assert.equal(
