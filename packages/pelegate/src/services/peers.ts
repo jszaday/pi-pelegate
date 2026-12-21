@@ -229,15 +229,6 @@ export class PeerServiceImpl implements PeerService {
           "The message is empty.",
           "Call message_peer again with the text the peer needs.",
         );
-      const size = encoder.encode(request.message).length;
-      const limit = settings.peers.messageMaxBytes;
-      if (size > limit)
-        return fail(
-          "too_large",
-          `The message is ${size} bytes, over the peers.messageMaxBytes limit of ${limit}.`,
-          "Shorten the message, or put the details in a file the peer can read and send its path.",
-          { limit, actual: size },
-        );
       if (target === identity.sessionId)
         return fail(
           "invalid_request",
@@ -255,6 +246,16 @@ export class PeerServiceImpl implements PeerService {
           "invalid_request",
           `Peer "${peer.name}" (session ${peer.sessionId}, terminal ${peer.terminalId}) runs under another hc core, "${peer.machine}", and messages cannot reach sessions there; nothing was sent.`,
           "Do not retry. Continue without this peer, or ask the user to pass the message on.",
+        );
+      // After the refusal above: the advice to send a file path suits only a peer of this core.
+      const size = encoder.encode(request.message).length;
+      const limit = settings.peers.messageMaxBytes;
+      if (size > limit)
+        return fail(
+          "too_large",
+          `The message is ${size} bytes, over the peers.messageMaxBytes limit of ${limit}.`,
+          "Shorten the message, or put the details in a file the peer can read and send its path.",
+          { limit, actual: size },
         );
 
       const record: PeerMessageRecord = {
@@ -707,7 +708,10 @@ export function resolvePeer(peers: readonly PeerInfo[], target: string): Outcome
     return fail(
       "invalid_request",
       `${byName.length} live peers are named "${target}": ${byName
-        .map((p) => `session ${p.sessionId} in ${p.cwd} (terminal ${p.terminalId})`)
+        .map(
+          (p) =>
+            `session ${p.sessionId} in ${p.cwd} (terminal ${p.terminalId}${p.machine === undefined ? "" : `, on machine "${p.machine}", cannot be messaged`})`,
+        )
         .join("; ")}.`,
       "Call message_peer again with the session id of the peer you mean.",
       { candidates: byName.map((p) => p.sessionId) },

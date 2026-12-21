@@ -356,6 +356,11 @@ test("a peer on another machine is listed with its machine and refused, with not
     assert.match(refused.error.message, /another hc core, "laptop".*nothing was sent/);
     assert.match(refused.error.action, /Do not retry/);
   }
+  // An oversized message gets the same refusal, not advice to send this peer a file path.
+  const large = "x".repeat(p.settings.peers.messageMaxBytes + 1);
+  const oversized = await alice.svc.message({ peer: BOB, message: large });
+  assert.ok(!oversized.ok);
+  assert.equal(oversized.error.code, "invalid_request");
   assert.equal(inboxes(), before);
 });
 
@@ -415,6 +420,9 @@ test("a name shared by a local peer and one on another machine is ambiguous, not
     new Set(outcome.error.detail?.["candidates"] as string[]),
     new Set([BOB, CAROL]),
   );
+  // Only the remote candidate is marked, so the caller can pick the one it can reach.
+  assert.match(outcome.error.message, /on machine "laptop", cannot be messaged/);
+  assert.equal(outcome.error.message.split("cannot be messaged").length, 2);
   expectOk(await alice.svc.message({ peer: CAROL, message: "x" }));
 });
 
