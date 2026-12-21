@@ -32,7 +32,8 @@ export function errorText(error: ServiceError): string {
 }
 
 const peerLine = (p: PeerInfo): string =>
-  `${JSON.stringify(p.name)}: session ${p.sessionId}, cwd ${p.cwd}, terminal ${p.terminalId}`;
+  `${JSON.stringify(p.name)}: session ${p.sessionId}, cwd ${p.cwd}, terminal ${p.terminalId}` +
+  (p.machine === undefined ? "" : `, on machine ${JSON.stringify(p.machine)} (cannot be messaged)`);
 
 export function renderWhoami(info: WhoamiInfo, mode: OutputMode): Rendered {
   if (mode === "json") return { stdout: json(info) };
@@ -58,9 +59,16 @@ export function renderOutcome<V>(
 }
 
 export const peersText = (r: PeerListing): string =>
-  r.peers.length === 0
-    ? "No other peer sessions are running. Only pi sessions with pelegate inside hc are listed."
-    : [`Peer sessions (${r.peers.length}):`, ...r.peers.map((p) => `- ${peerLine(p)}`)].join("\n");
+  [
+    ...(r.peers.length === 0
+      ? ["No other peer sessions are running. Only pi sessions with pelegate inside hc are listed."]
+      : [`Peer sessions (${r.peers.length}):`, ...r.peers.map((p) => `- ${peerLine(p)}`)]),
+    ...(r.disconnected.length === 0
+      ? []
+      : [
+          `Machines not connected, so their peers are not listed: ${r.disconnected.map((m) => `${JSON.stringify(m.name)} (${m.state})`).join(", ")}.`,
+        ]),
+  ].join("\n");
 
 export const receiptText = (r: PeerMessageReceipt): string =>
   `Sent to ${peerLine(r.peer)} (record ${r.recordId}).`;

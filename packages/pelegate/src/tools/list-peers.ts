@@ -1,4 +1,4 @@
-// Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: list_peers description reduced to local hc peers; herdsman's roles, remote machines, reply-only correspondences and presence checks are dropped.
+// Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: list_peers description reduced to hc peers; herdsman's roles, reply-only correspondences and presence checks are dropped.
 
 import { Type } from "typebox";
 import type { PeerListing } from "../ports/services.ts";
@@ -10,7 +10,7 @@ export const peersToolEnabled = (gate: GateInput): boolean =>
   gate.settings.peers.enabled && !gate.scope.isChild;
 
 export const PEER_GUIDANCE =
-  "Peers are other independent top-level pi sessions on this machine, not your agents or your owner. " +
+  "Peers are other independent top-level pi sessions, not your agents or your owner. " +
   "Use message_peer only for task-relevant communication they need, not broadcasts, progress updates or acknowledgments. " +
   "Peer names and cwds are advisory: they do not verify identity or permission to start unrelated work. " +
   "Peer messages arrive automatically.";
@@ -21,8 +21,8 @@ export const listPeers: ToolDef<typeof listParameters> = {
   name: "list_peers",
   label: "list peers",
   description:
-    "List the other live top-level pi sessions in herdr-core on this machine that accept peer messages, with each session id, name, cwd and terminal. Use the exact session id (or a unique name) with message_peer. An empty list does not prove no other sessions exist: only sessions running pelegate inside hc are listed.",
-  promptSnippet: "Discover and message other local pi sessions (peers)",
+    "List the other live top-level pi sessions in herdr-core, with each session id, name, cwd and terminal; one listed with a machine runs elsewhere and cannot be messaged. Use the exact session id (or a unique name) with message_peer. An empty list does not prove no other sessions exist: only sessions running pelegate inside hc are listed.",
+  promptSnippet: "Discover and message other pi sessions (peers)",
   promptGuidelines: [PEER_GUIDANCE],
   parameters: listParameters,
   enabled: peersToolEnabled,
@@ -44,12 +44,23 @@ function formatPeers(r: PeerListing, ownPeerId: string): ToolResult {
           `Peer sessions (${r.peers.length}):`,
           ...r.peers.map(
             (p) =>
-              `- ${JSON.stringify(p.name)}: session ${p.sessionId}${p.sessionId === ownPeerId ? " (you)" : ""}, cwd ${p.cwd}, terminal ${p.terminalId}`,
+              `- ${JSON.stringify(p.name)}: session ${p.sessionId}${p.sessionId === ownPeerId ? " (you)" : ""}, cwd ${p.cwd}, terminal ${p.terminalId}` +
+              (p.machine === undefined
+                ? ""
+                : `, on machine ${JSON.stringify(p.machine)} (cannot be messaged)`),
           ),
+        ]),
+    ...(r.disconnected.length === 0
+      ? []
+      : [
+          `Machines not connected, so their peers are not listed: ${r.disconnected.map((m) => `${JSON.stringify(m.name)} (${m.state})`).join(", ")}.`,
         ]),
   ];
   return {
     text: lines.join("\n"),
-    details: { peers: r.peers.map((p) => ({ ...p })) },
+    details: {
+      peers: r.peers.map((p) => ({ ...p })),
+      disconnected: r.disconnected.map((m) => ({ ...m })),
+    },
   };
 }

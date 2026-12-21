@@ -29,7 +29,7 @@ const SESSION = "claude-owner-session";
 const noPeers: PeerService = {
   start: async () => undefined,
   stop: async () => undefined,
-  list: async () => ({ ok: true, value: { peers: [] } }) as never,
+  list: async () => ({ ok: true, value: { peers: [], disconnected: [] } }) as never,
   message: async () => {
     throw new Error("unused");
   },

@@ -161,7 +161,8 @@ const SPECS = {
     path: ["peers"],
     args: "",
     summary: "List the other live peer sessions",
-    description: "List the other live peer sessions in this hc core: id, name, terminal and cwd.",
+    description:
+      "List the other live peer sessions hc knows: id, name, terminal and cwd, and the machine of one that runs elsewhere, which cannot be messaged. Machines that are not connected are named.",
     group: "peer",
     flags: [],
     text: true,
@@ -188,7 +189,8 @@ const SPECS = {
     examples: ['pelegate message reviewer "tests pass, please look at the diff"'],
     exitCodes: {
       [EXIT_OK]: "delivered to the peer's inbox",
-      [EXIT_SERVICE]: "refused: unknown or ambiguous peer, peers disabled, or a service failure",
+      [EXIT_SERVICE]:
+        "refused: unknown or ambiguous peer, a peer on another machine, peers disabled, or a service failure",
       [EXIT_USAGE]: "missing peer or text",
     },
     env: PEER_ENV,

@@ -70,7 +70,10 @@ test("list_peers calls the peer service and returns its formatting", async () =>
   const { call, stubs } = make();
   stubs.peers.setResult("list", {
     ok: true,
-    value: { peers: [{ sessionId: "pi-1", name: "pelegate", cwd: "/w", terminalId: "t-2" }] },
+    value: {
+      peers: [{ sessionId: "pi-1", name: "pelegate", cwd: "/w", terminalId: "t-2" }],
+      disconnected: [],
+    },
   });
   const r = await call("list_peers", {});
   assert.equal(r.isError, false);

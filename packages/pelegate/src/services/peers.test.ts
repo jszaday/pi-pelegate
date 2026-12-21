@@ -33,6 +33,7 @@ import { ENVELOPE_NOTICE } from "./shared/envelope.ts";
 
 const ALICE = "aaaaaaaa-0000-4000-8000-000000000001";
 const BOB = "bbbbbbbb-0000-4000-8000-000000000002";
+const CAROL = "cccccccc-0000-4000-8000-000000000003";
 const TWIN1 = "cccccccc-0000-4000-8000-000000000003";
 const TWIN2 = "dddddddd-0000-4000-8000-000000000004";
 
@@ -287,6 +288,107 @@ test("an unknown, ended or self target is refused with a cause and an action", a
 
 // ---------------------------------------------------------------------------------------------
 // Unavailability
+
+/** Bob's labelled terminal as another core would hold it: gone from this one, listed by `machine`. */
+async function moveToMachine(p: PeersWorld, bob: Session, machine: string): Promise<void> {
+  const terminal = (await p.w.hc.get(bob.terminal!))!;
+  p.w.hc.exit(bob.terminal!);
+  p.w.hc.setMachine(machine, "connected", [terminal]);
+}
+
+test("a peer on another machine is listed with its machine and refused, with nothing written (#378)", async (t) => {
+  const p = peersWorld(t);
+  const alice = await p.session(ALICE, "alice");
+  const bob = await p.session(BOB, "bob");
+  await alice.svc.start();
+  await bob.svc.start();
+  // Negative control: while Bob is on this core the peer has no machine and the message is accepted.
+  assert.equal("machine" in expectOk(await alice.svc.list()).peers[0]!, false);
+  expectOk(await alice.svc.message({ peer: BOB, message: "local" }));
+  await moveToMachine(p, bob, "laptop");
+  const inboxes = () => p.store.list(p.store.peerInbox(BOB), ["peerMessage"]).length;
+  const before = inboxes();
+
+  assert.deepEqual(expectOk(await alice.svc.list()), {
+    peers: [
+      {
+        sessionId: BOB,
+        name: "bob",
+        cwd: "/work/bob",
+        terminalId: `laptop/${bob.terminal}`,
+        machine: "laptop",
+      },
+    ],
+    disconnected: [],
+  });
+  for (const peer of [BOB, "bob"]) {
+    const refused = await alice.svc.message({ peer, message: "remote" });
+    assert.ok(!refused.ok);
+    assert.equal(refused.error.code, "invalid_request");
+    assert.match(refused.error.message, /another hc core, "laptop".*nothing was sent/);
+    assert.match(refused.error.action, /Do not retry/);
+  }
+  assert.equal(inboxes(), before);
+});
+
+test("machines that are not connected are named, and a core that lists none is accepted (#378)", async (t) => {
+  const p = peersWorld(t);
+  const alice = await p.session(ALICE, "alice");
+  p.w.hc.setMachine("laptop", "connected");
+  p.w.hc.setMachine("server", "needs_login");
+  assert.deepEqual(expectOk(await alice.svc.list()).disconnected, [
+    { name: "server", state: "needs_login" },
+  ]);
+  const list = p.w.hc.list.bind(p.w.hc);
+  p.w.hc.list = async (...args) => {
+    const { machines: _, ...rest } = await list(...args);
+    return rest;
+  };
+  assert.deepEqual(expectOk(await alice.svc.list()), { peers: [], disconnected: [] });
+});
+
+test("a session also reached through machines is listed once, by its direct address (#378)", async (t) => {
+  const p = peersWorld(t);
+  const alice = await p.session(ALICE, "alice");
+  const bob = await p.session(BOB, "bob");
+  await alice.svc.start();
+  await bob.svc.start();
+  const terminals = await Promise.all([alice, bob].map((s) => p.w.hc.get(s.terminal!)));
+  // Both machines lead back to this core, so each lists Alice and Bob again.
+  for (const name of ["loop", "loop2"])
+    p.w.hc.setMachine(
+      name,
+      "connected",
+      terminals.map((x) => x!),
+    );
+  assert.deepEqual(
+    expectOk(await alice.svc.list()).peers.map((x) => x.terminalId),
+    [bob.terminal],
+  );
+  expectOk(await alice.svc.message({ peer: "bob", message: "by name" }));
+  // Reached only through the two machines, it is still one peer.
+  p.w.hc.exit(bob.terminal!);
+  assert.deepEqual(
+    expectOk(await alice.svc.list()).peers.map((x) => x.machine),
+    ["loop"],
+  );
+});
+
+test("a name shared by a local peer and one on another machine is ambiguous, not sent to either (#378)", async (t) => {
+  const p = peersWorld(t);
+  const alice = await p.session(ALICE, "alice");
+  const bob = await p.session(BOB, "same");
+  const carol = await p.session(CAROL, "same");
+  for (const s of [alice, bob, carol]) await s.svc.start();
+  await moveToMachine(p, bob, "laptop");
+  const outcome = await alice.svc.message({ peer: "same", message: "x" });
+  assert.ok(!outcome.ok);
+  assert.deepEqual(
+    new Set(outcome.error.detail?.["candidates"] as string[]),
+    new Set([BOB, CAROL]),
+  );
+  expectOk(await alice.svc.message({ peer: CAROL, message: "x" }));
+});
 
 test("outside hc every method is peers_unavailable and start touches nothing", async (t) => {
   const p = peersWorld(t);

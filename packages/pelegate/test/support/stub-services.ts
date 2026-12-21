@@ -171,7 +171,7 @@ export const stubPeers = (): Stub<PeerService> =>
   scripted<PeerService>({
     start: () => undefined,
     stop: () => undefined,
-    list: () => ok({ peers: [] }),
+    list: () => ok({ peers: [], disconnected: [] }),
     message: () =>
       ok({
         peer: {

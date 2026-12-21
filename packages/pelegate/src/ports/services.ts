@@ -11,7 +11,7 @@
 // - Agents are addressed by label, unique per owner.
 
 import type { DefinitionSummary } from "./definitions.ts";
-import type { HcInterruptResult, HcStatusState, TerminalId } from "./hc.ts";
+import type { HcInterruptResult, HcMachine, HcStatusState, TerminalId } from "./hc.ts";
 import type {
   AgentLifecycle,
   ApprovalDecision,
@@ -533,11 +533,15 @@ export interface PeerInfo {
   name: string;
   cwd: string;
   terminalId: TerminalId;
+  /** hc's name for the other core the peer runs under; absent for a peer of this core. `message` refuses such a peer. */
+  machine?: string;
 }
 
 export interface PeerListing {
   /** Excludes this session. */
   peers: PeerInfo[];
+  /** Machines hc knows but is not connected to, whose peers are therefore missing from `peers`. */
+  disconnected: HcMachine[];
 }
 
 export interface PeerMessageRequest {
@@ -552,8 +556,8 @@ export interface PeerMessageReceipt {
 }
 
 /**
- * Local peers (design section 6). `start` labels this session's terminal and watches its inbox;
- * `stop` removes the labels. Outside hc every method returns `peers_unavailable`.
+ * Peers (design section 6). `start` labels this session's terminal and watches its inbox;
+ * `stop` removes the labels. Peers of other hc cores are listed but cannot be messaged. Outside hc every method returns `peers_unavailable`.
  */
 export interface PeerService extends Lifecycle {
   list(signal?: AbortSignal): Promise<Outcome<PeerListing>>;
