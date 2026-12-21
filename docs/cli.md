@@ -51,7 +51,7 @@ Environment: `PELEGATE_CLI_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, `PELEGATE_CLI_
 
 #### `pelegate peers [--text]`
 
-List the other live peer sessions in this hc core: id, name, terminal and cwd.
+List the other live peer sessions hc knows: id, name, terminal and cwd, and the machine of one that runs elsewhere, which cannot be messaged. Machines that are not connected are named.
 
 Options:
 
@@ -77,7 +77,7 @@ Options:
 pelegate message reviewer "tests pass, please look at the diff"
 ```
 
-Exit codes: 0 delivered to the peer's inbox; 2 refused: unknown or ambiguous peer, peers disabled, or a service failure; 64 missing peer or text.
+Exit codes: 0 delivered to the peer's inbox; 2 refused: unknown or ambiguous peer, a peer on another machine, peers disabled, or a service failure; 64 missing peer or text.
 
 Environment: `PELEGATE_CLI_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, `PELEGATE_CLI_NAME`, `PELEGATE_DATA_DIR`, `PI_CODING_AGENT_DIR`, `PELEGATE_CLI_DEBUG`, `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET`.
 

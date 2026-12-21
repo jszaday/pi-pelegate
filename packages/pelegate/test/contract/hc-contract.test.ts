@@ -8,6 +8,7 @@ import type {
   HcHelloResult,
   HcInterruptResult,
   HcListResult,
+  HcMachine,
   HcMethodMap,
   HcMethodName,
   HcReadResult,
@@ -106,7 +107,8 @@ const RESULT_FIELDS: [string, readonly string[]][] = [
     "StatusResult",
     ["core", "version", "pid", "uptime_ms", "live", "finished"] satisfies Keys<HcServerStatus>,
   ],
-  ["ListResult", ["terminals", "hidden_finished"] satisfies Keys<HcListResult>],
+  ["ListResult", ["terminals", "hidden_finished", "machines"] satisfies Keys<HcListResult>],
+  ["MachineView", ["name", "state"] satisfies Keys<HcMachine>],
   ["RemoveResult", ["removed"] satisfies Keys<HcRemoveResult>],
   ["ReadResult", ["text", "complete", "how", "why"] satisfies Keys<HcReadResult>],
   ["InterruptResult", ["key", "outcome"] satisfies Keys<HcInterruptResult>],
@@ -178,6 +180,8 @@ async function exercise(): Promise<{ fake: FakeHc; results: Record<string, unkno
   fake.setReadText(child.address, "hello\nworld", { complete: false, why: "working" });
   results["terminal.read"] = await fake.read(child.address, { lines: 10 });
   results["terminal.interrupt"] = await fake.interrupt(child.address, { timeout: 5 });
+  fake.setMachine("laptop", "connected", [{ ...owner, labels: { "pelegate.run": "r1" } }]);
+  fake.setMachine("server", "unreachable");
   results["terminal.list"] = await fake.list({ all: true, labels: { "pelegate.run": "r1" } });
   let snapshot: HcStreamItem | undefined;
   const sub = fake.subscribe({ labels: { "pelegate.run": "r1" } }, (item) => {

@@ -166,17 +166,17 @@ Failure cases: `hc` or the store unreadable (`hc_unavailable`, `io`); the listin
 
 ### `list_peers`
 
-Purpose: list the other live top-level pi sessions in the same `hc` core on this machine that accept peer messages. Peers are independent sessions: they are not the caller's agents and not its owner. Messages from peers arrive on their own, so the caller must not poll.
+Purpose: list the other live top-level pi sessions that `hc` knows: those of the same `hc` core, and those of the machines connected to it with `hc machine add`. Only the former can be messaged. Peers are independent sessions: they are not the caller's agents and not its owner. Messages from peers arrive on their own, so the caller must not poll.
 
 Parameters: none.
 
-Result: a first line stating the caller's own peer id, then one line per peer with its name, session id, working directory and terminal id (an entry that is the caller is marked `(you)`), or a note that no other peer sessions are running. Only sessions running pelegate inside `hc` are listed, so an empty list does not prove no other session exists. The structured details carry the same peers.
+Result: a first line stating the caller's own peer id, then one line per peer with its name, session id, working directory and terminal id, and its machine when it runs under another core (an entry that is the caller is marked `(you)`), or a note that no other peer sessions are running. A last line names the machines that `hc` knows but is not connected to, because their peers are missing from the list. A session reached both directly and through a machine is listed once, by its direct terminal. Only sessions running pelegate inside `hc` are listed, so an empty list does not prove no other session exists. The structured details carry the same peers and machines.
 
 Failure cases: peers are turned off by `peers.enabled`, the session is not running in an `hc` terminal, or the session is a delegated agent (`peers_unavailable`; peers are top-level only, so a child gets this error and the tool is hidden from its tool list); `hc` not running or incompatible (`hc_unavailable`); an unreadable listing (`io`); and an aborted call (`aborted`).
 
 ### `message_peer`
 
-Purpose: send one task-relevant text to another local pi session from `list_peers`. The message is written to the peer's inbox and delivered into its conversation; an answer, if any, arrives later as a message.
+Purpose: send one task-relevant text to another pi session of the same `hc` core, from `list_peers`. The message is written to the peer's inbox and delivered into its conversation; an answer, if any, arrives later as a message.
 
 Parameters:
 
@@ -185,7 +185,7 @@ Parameters:
 
 Result: a confirmation naming the peer, and that any answer arrives as a message; the session id and record id are in the structured details. Delivery is at least once and deduplicated by record id.
 
-Failure cases: an empty `peer` or `message`, this session's own id, or a name shared by several live peers, in which case the candidates are listed (`invalid_request`); a message over `peers.messageMaxBytes` (`too_large`); an unknown peer (`not_found`); peers off, outside `hc`, or in a delegated agent (`peers_unavailable`, top-level only as for `list_peers`); `hc` not running (`hc_unavailable`); a failed inbox write (`io`).
+Failure cases: an empty `peer` or `message`, this session's own id, or a name shared by several live peers, in which case the candidates are listed (`invalid_request`); a peer listed with a machine (`invalid_request`, nothing is written: the message could not reach it; #22 tracks messages between machines, and a second core on this machine counts as one); a message over `peers.messageMaxBytes` (`too_large`); an unknown peer (`not_found`); peers off, outside `hc`, or in a delegated agent (`peers_unavailable`, top-level only as for `list_peers`); `hc` not running (`hc_unavailable`); a failed inbox write (`io`).
 
 ## Child tools
 

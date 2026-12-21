@@ -113,6 +113,7 @@ export class FakeHc implements HcBackend {
   readonly #failures = new Map<string, { failure: FakeHcFailure; remaining: number }[]>();
   readonly #now: () => number;
   readonly #programFor: (argv: readonly string[]) => FakeProgramKind;
+  readonly #machines = new Map<string, { state: string; terminals: HcTerminal[] }>();
   #coreId: string;
   #nextTerminal = 1;
   #tick = 1_000;
@@ -223,6 +224,17 @@ export class FakeHc implements HcBackend {
     this.#coreId = coreId;
     this.#slots.clear();
     this.reconnect();
+  }
+
+  /**
+   * Another core added to this one: `terminals` (a live terminal of any fake) are listed as
+   * `<name>/<address>` while `state` is `connected`. Call again to change it.
+   */
+  setMachine(name: string, state: string, terminals: readonly HcTerminal[] = []): void {
+    this.#machines.set(name, {
+      state,
+      terminals: terminals.map((t) => ({ ...t, address: `${name}/${t.address}` })),
+    });
   }
 
   // ---- event stream scripting -------------------------------------------------------------
@@ -353,9 +365,23 @@ export class FakeHc implements HcBackend {
       );
       const shown = matching.filter((s) => params.all === true || s.term.state === "live");
       return {
-        terminals: shown.map((s) => this.#snapshotOf(s)),
+        terminals: [
+          ...shown.map((s) => this.#snapshotOf(s)),
+          ...[...this.#machines.values()].flatMap(({ state, terminals }) =>
+            state === "connected"
+              ? terminals.filter((t) => wanted.every(([k, v]) => t.labels[k] === v))
+              : [],
+          ),
+        ],
         hidden_finished: matching.length - shown.length,
-        machines: [],
+        machines: [...this.#machines].map(([name, { state }]) => ({
+          name,
+          state,
+          target: name,
+          id: `core-${name}`,
+          host: name,
+          version: "0.1.23",
+        })),
       } as HcListResult;
     });
   }

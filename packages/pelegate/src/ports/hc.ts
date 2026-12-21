@@ -10,7 +10,10 @@
 
 import type { Env } from "./runtime.ts";
 
-/** A terminal address as hc returns it, such as `t7`. */
+/**
+ * A terminal address as hc returns it: `t7` on this core, `<machine>/t7` on a core connected
+ * through `hc machine add` (usually another machine, but it can be a second core on this one).
+ */
 export type TerminalId = string;
 
 /** Free-form `key=value` labels. In `terminal.label`, an empty value removes the key. */
@@ -125,10 +128,20 @@ export interface HcListParams {
   labels?: HcLabels;
 }
 
+/** Schema `MachineView`: another core added to this one, and its connection now. */
+export interface HcMachine {
+  /** What this core calls it: `laptop` in `laptop/t7`. */
+  name: string;
+  state: "connecting" | "connected" | "needs_login" | "unreachable" | (string & {});
+}
+
 /** Schema `ListResult`. */
 export interface HcListResult {
+  /** This core's terminals, then those of each connected machine. */
   terminals: HcTerminal[];
   hidden_finished: number;
+  /** Optional here although the schema requires it: the client does not check it, and a core without the feature omits it. */
+  machines?: HcMachine[];
 }
 
 /** Schema `RemoveResult`. */

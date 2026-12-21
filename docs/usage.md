@@ -76,7 +76,7 @@ pelegate keeps herdsman's delegation and messaging model but not its supervision
 - **Depth.** `delegation.maxAgentDepth` defaults to 4, and `delegation.maxScopeAgents` caps live agents across the whole tree. At the depth limit a child runs as a leaf, with `delegate_agent` removed from its tools.
 - **Terminals, not panes.** Panes, splits, focus, workspaces, worktree management, projects and the Chief, Manager and Lead roles are not ported. Use `hc attach <terminal>` to watch an agent.
 - **Stop.** A child's terminal closes by itself once its owner has its result (`delegation.closeOnResult`); `stop_agent` is only for abandoning unfinished work. It fences the subtree, then interrupts, waits for the child to go idle (at most `delegation.stopGraceMs`), kills and removes each terminal, top-down. The saved session stays resumable with `resume_agent`.
-- **Peers.** `list_peers` and `message_peer` reach other top-level sessions in the same `hc` core on this machine (`peers.enabled`). Delegated children get `peers_unavailable`, and sessions outside `hc` are not listed. Cross-machine peers are deferred (#22).
+- **Peers.** `list_peers` and `message_peer` reach other top-level sessions in the same `hc` core (`peers.enabled`). Delegated children get `peers_unavailable`, and sessions outside `hc` are not listed. Sessions on machines connected to `hc` are listed with their machine but cannot be messaged yet (#22).
 
 ## The `pelegate` command-line client
 
@@ -88,7 +88,7 @@ pelegate --help
 The peer commands work from any shell inside an `hc` terminal:
 
 - `pelegate whoami` shows this session's peer id, name and terminal.
-- `pelegate peers` lists the other live peer sessions in the same `hc` core.
+- `pelegate peers` lists the other live peer sessions `hc` knows.
 - `pelegate message <peer> <text...>` sends a message to a peer (session id or unique name).
 - `pelegate watch` waits for one message to this terminal, prints it and exits.
 

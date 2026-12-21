@@ -1,5 +1,5 @@
-// Local peers (design section 6): top-level pi sessions running inside herdr-core on the same
-// machine list each other by hc labels and exchange messages through file inboxes. This is not
+// Peers (design section 6): top-level pi sessions running inside herdr-core list each other by hc
+// labels, and those of one core exchange messages through file inboxes. This is not
 // delegation: peers are independent sessions, nobody owns anybody, and there is no supervision,
 // presence lease or transport (herdsman's peer federation is not ported; ssh peers are deferred).
 //
@@ -16,6 +16,11 @@
 // - `list` reads `terminal.list` (live terminals only) and keeps those carrying a non-empty
 //   `pelegate.peer`, excluding this session by session id and by terminal. hc's label filter
 //   matches exact values only, so the presence check is made here.
+// - hc also lists the terminals of every connected machine, addressed `<machine>/tN`. Those peers are
+//   listed with their machine, and `message` refuses them: their inbox is normally in another data
+//   root, so a record written here would never be read (#378). The address decides, so a second core
+//   on this machine is refused too, even with a shared data root. A session reached both directly and
+//   through a machine (one that leads back to this core) is listed once, by its direct address.
 // - `message` resolves the peer by exact session id first, then by exact name; a name shared by
 //   several live peers is `invalid_request` listing every candidate. The text limit is checked
 //   before the write (`peers.messageMaxBytes`), and the store enforces it again together with
@@ -39,7 +44,7 @@
 // - A record addressed to another session (`toSessionId`) is not delivered; it is marked
 //   processed and logged, so it cannot block the inbox.
 
-import type { HcBackend, HcLabels, HcTerminal } from "../ports/hc.ts";
+import type { HcBackend, HcLabels, HcListResult, HcMachine, HcTerminal } from "../ports/hc.ts";
 import type { PeerMessageRecord, StoredRecord } from "../ports/records.ts";
 import type { Notifier, OwnerNotice, TimerHandle, Unsubscribe } from "../ports/runtime.ts";
 import type {
@@ -187,7 +192,9 @@ export class PeerServiceImpl implements PeerService {
       const unavailable = this.#unavailable();
       if (unavailable) return unavailable;
       const peers = await this.#livePeers(signal);
-      return peers.ok ? ok({ peers: peers.value.others }) : peers;
+      return peers.ok
+        ? ok({ peers: peers.value.others, disconnected: peers.value.disconnected })
+        : peers;
     });
   }
 
@@ -211,15 +218,6 @@ export class PeerServiceImpl implements PeerService {
           "The message is empty.",
           "Call message_peer again with the text the peer needs.",
         );
-      const size = encoder.encode(request.message).length;
-      const limit = settings.peers.messageMaxBytes;
-      if (size > limit)
-        return fail(
-          "too_large",
-          `The message is ${size} bytes, over the peers.messageMaxBytes limit of ${limit}.`,
-          "Shorten the message, or put the details in a file the peer can read and send its path.",
-          { limit, actual: size },
-        );
       if (target === identity.sessionId)
         return fail(
           "invalid_request",
@@ -232,6 +230,22 @@ export class PeerServiceImpl implements PeerService {
       const resolved = resolvePeer(peers.value.others, target);
       if (!resolved.ok) return resolved;
       const peer = resolved.value;
+      if (peer.machine !== undefined)
+        return fail(
+          "invalid_request",
+          `Peer "${peer.name}" (session ${peer.sessionId}, terminal ${peer.terminalId}) runs under another hc core, "${peer.machine}", and messages cannot reach sessions there; nothing was sent.`,
+          "Do not retry. Continue without this peer, or ask the user to pass the message on.",
+        );
+      // After the refusal above: the advice to send a file path suits only a peer of this core.
+      const size = encoder.encode(request.message).length;
+      const limit = settings.peers.messageMaxBytes;
+      if (size > limit)
+        return fail(
+          "too_large",
+          `The message is ${size} bytes, over the peers.messageMaxBytes limit of ${limit}.`,
+          "Shorten the message, or put the details in a file the peer can read and send its path.",
+          { limit, actual: size },
+        );
 
       const record: PeerMessageRecord = {
         version: 1,
@@ -583,10 +597,10 @@ export class PeerServiceImpl implements PeerService {
 
   async #livePeers(
     signal: AbortSignal | undefined,
-  ): Promise<Outcome<{ all: PeerInfo[]; others: PeerInfo[] }>> {
-    let terminals: HcTerminal[];
+  ): Promise<Outcome<{ all: PeerInfo[]; others: PeerInfo[]; disconnected: HcMachine[] }>> {
+    let listed: HcListResult;
     try {
-      terminals = (await this.#d.hc.list({}, signal)).terminals;
+      listed = await this.#d.hc.list({}, signal);
     } catch (error) {
       if (!isHcError(error)) throw error;
       if (error.kind === "aborted")
@@ -606,14 +620,22 @@ export class PeerServiceImpl implements PeerService {
           );
     }
     const { identity } = this.#d;
-    const all = terminals.flatMap((t) => {
+    const found = listed.terminals.flatMap((t) => {
       const info = peerInfo(t);
       return info ? [info] : [];
     });
+    // Direct addresses win over the same session seen through a machine, then the first machine.
+    const seen = new Set(found.flatMap((p) => (p.machine === undefined ? [p.sessionId] : [])));
+    const all = found.filter(
+      (p) => p.machine === undefined || (!seen.has(p.sessionId) && seen.add(p.sessionId)),
+    );
     const others = all.filter(
       (p) => p.sessionId !== identity.sessionId && p.terminalId !== identity.terminalId,
     );
-    return ok({ all, others });
+    const disconnected = (listed.machines ?? [])
+      .filter((m) => m.state !== "connected")
+      .map(({ name, state }) => ({ name, state }));
+    return ok({ all, others, disconnected });
   }
 
   #name(): string {
@@ -636,11 +658,13 @@ export function peerInfo(terminal: HcTerminal): PeerInfo | undefined {
   if (terminal.state !== "live") return undefined;
   const sessionId = terminal.labels[LABEL_PEER];
   if (!sessionId) return undefined;
+  const slash = terminal.address.lastIndexOf("/");
   return {
     sessionId,
     name: terminal.labels[LABEL_PEER_NAME] || sessionId,
     cwd: terminal.labels[LABEL_PEER_CWD] || terminal.cwd,
     terminalId: terminal.address,
+    ...(slash === -1 ? {} : { machine: terminal.address.slice(0, slash) }),
   };
 }
 
@@ -654,7 +678,10 @@ export function resolvePeer(peers: readonly PeerInfo[], target: string): Outcome
     return fail(
       "invalid_request",
       `${byName.length} live peers are named "${target}": ${byName
-        .map((p) => `session ${p.sessionId} in ${p.cwd} (terminal ${p.terminalId})`)
+        .map(
+          (p) =>
+            `session ${p.sessionId} in ${p.cwd} (terminal ${p.terminalId}${p.machine === undefined ? "" : `, on machine "${p.machine}", cannot be messaged`})`,
+        )
         .join("; ")}.`,
       "Call message_peer again with the session id of the peer you mean.",
       { candidates: byName.map((p) => p.sessionId) },

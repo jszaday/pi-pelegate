@@ -25,7 +25,7 @@ export const messagePeer: ToolDef<typeof messageParameters> = {
   name: "message_peer",
   label: "message peer",
   description:
-    "Send task-relevant communication another local pi session (a peer from list_peers) needs. It is delivered into that session's conversation; any answer arrives as a message.",
+    "Send task-relevant communication another pi session (a peer from list_peers) needs. It is delivered into that session's conversation; any answer arrives as a message.",
   promptSnippet: undefined,
   promptGuidelines: [PEER_GUIDANCE],
   parameters: messageParameters,
