@@ -1378,6 +1378,13 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
       }
       live.push(stored);
     }
+    if (live.length === 0) return;
+    // #385: nothing is judged or delivered until the host takes messages again, an interrupt
+    // included: no run is there to abort.
+    if (this.#hostRefuses()) {
+      this.#scheduleRetry();
+      return;
+    }
     const delivery: DeliveryState = {
       idle: session.isIdle(),
       completionPending:
@@ -1398,6 +1405,10 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     for (const { stored } of plan.deliver) {
       // A mark may wait on the store's lock; a stop that lands meanwhile ends the pass.
       if (this.#guard.disposed) return;
+      if (this.#hostRefuses()) {
+        this.#scheduleRetry();
+        return;
+      }
       try {
         await this.#deliver(stored.record as OwnerToChildRecord | ApprovalAnswerRecord);
         this.#failures.delete(stored.record.id);
@@ -1407,6 +1418,10 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
       // The record just went to the launch turn: later ones follow once the slot moves on.
       if (this.#launch?.state === "held" || this.#launch?.state === "taken") return;
     }
+  }
+
+  #hostRefuses(): boolean {
+    return this.#deps.session.canTakeMessage?.() === false;
   }
 
   /**
@@ -1603,6 +1618,14 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     const now = this.#deps.clock.now();
     const max = this.#settings.mailbox.resultWriteMaxAttempts;
     if (!live.sent) {
+      // #385: waiting is not a failed attempt.
+      if (this.#hostRefuses()) {
+        this.#guard.setTimeout(
+          () => this.#continueInterrupt(),
+          this.#settings.mailbox.childRetryMs,
+        );
+        return;
+      }
       try {
         this.#mutate((s) =>
           s.pendingInterrupt?.recordId === live.recordId &&

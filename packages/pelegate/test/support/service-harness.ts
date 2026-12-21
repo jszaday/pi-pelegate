@@ -135,6 +135,8 @@ export class ScriptedChildSession implements ChildSession {
   readonly entries: { customType: string; data: unknown }[] = [];
   aborts = 0;
   idle = true;
+  /** False: the host is compacting (#385). */
+  takesMessages = true;
   modelInfo: { id: string; thinking?: string } | undefined = { id: "test-model" };
   usage: ContextUsage | undefined;
   readonly #listeners = new Set<(info: SettledInfo) => void>();
@@ -150,6 +152,9 @@ export class ScriptedChildSession implements ChildSession {
 
   sendUserMessage(text: string, mode: InjectMode): void {
     this.injections.push({ text, mode });
+  }
+  canTakeMessage(): boolean {
+    return this.takesMessages;
   }
   abort(): void {
     this.aborts += 1;

@@ -9,6 +9,9 @@
 // - FM-35: while a pi dialog is open (`ui_prompt_start` until `ui_prompt_end`) notices are held
 //   back, so a notice never answers or hides a pending question. They are sent in order when the
 //   last dialog closes, or after `mailbox.dialogDeferMaxMs` in case the closing event was lost.
+// - #385: they are held the same way while pi compacts on request or summarizes a branch
+//   (`PiRunState`), until a run starts or a recheck every `mailbox.busyRecheckMs` finds pi idle.
+//   There is no longest wait: pi's state is read again each time, so no lost event can hold them.
 // - `alert` is `ctx.ui.notify`, not part of the conversation; without a captured context it goes
 //   to the log.
 //
@@ -50,6 +53,7 @@ import type {
 } from "@jszaday/pelegate/ports/runtime";
 import type { Settings } from "@jszaday/pelegate/settings/schema";
 import { wakePiBg } from "./pi-bg-wake.ts";
+import { PiRunState } from "./pi-run-state.ts";
 import type { PiEventEmitter } from "./pi-bg-tasks.ts";
 
 /** The part of pi's ExtensionAPI this adapter uses. */
@@ -80,6 +84,8 @@ export class PiNotifier implements Notifier {
     onFailed?: (error: unknown) => void;
   }[] = [];
   #deferTimer?: TimerHandle;
+  readonly #run = new PiRunState();
+  #recheckTimer?: TimerHandle;
   /** Queued in pi's steering or follow-up queue, waiting for `message_end`; keyed by `details`. */
   #awaiting = new Map<
     object,
@@ -128,8 +134,10 @@ export class PiNotifier implements Notifier {
       pi.on("ui_prompt_end", (_event, ctx) => {
         capture(_event, ctx);
         this.#openDialogs = Math.max(0, this.#openDialogs - 1);
-        if (this.#openDialogs === 0) this.#releaseHeld();
+        this.#releaseWhenClear();
       }),
+      // Last, so the handlers above have captured the context first.
+      ...this.#run.attach(pi, () => this.#releaseWhenClear()),
     );
     return () => this.dispose();
   }
@@ -144,17 +152,13 @@ export class PiNotifier implements Notifier {
         "The pi notifier was shut down with the session, so the notice was not delivered; it is tried again when the session restarts.",
       );
     }
-    if (this.#openDialogs > 0 || this.#held.length > 0) {
+    if (this.#held.length > 0 || this.#mustHold()) {
       this.#held.push({
         notice,
         ...(onDelivered ? { onDelivered } : {}),
         ...(onFailed ? { onFailed } : {}),
       });
-      this.#deferTimer ??= this.#deps.clock.setTimeout(() => {
-        this.#deferTimer = undefined;
-        this.#openDialogs = 0;
-        this.#releaseHeld();
-      }, this.#deps.settings().mailbox.dialogDeferMaxMs);
+      this.#releaseWhenClear();
       return;
     }
     this.#send(notice, onDelivered, onFailed);
@@ -180,8 +184,6 @@ export class PiNotifier implements Notifier {
     if (this.#disposed) return;
     this.#releaseHeld(false);
     this.#disposed = true;
-    this.#deferTimer?.cancel();
-    this.#deferTimer = undefined;
     // No receipt and no failure: the caller leaves the records unprocessed (see the header).
     for (const entry of this.#awaiting.values()) this.#cancelStartTimer(entry);
     this.#awaiting.clear();
@@ -197,10 +199,38 @@ export class PiNotifier implements Notifier {
     this.#ctx = undefined;
   }
 
+  #mustHold(): boolean {
+    return this.#openDialogs > 0 || this.#run.busyWithoutRun(this.#liveContext());
+  }
+
+  /** Sends what is held, or arms the timer that looks again: one for a dialog, one for a busy pi. */
+  #releaseWhenClear(): void {
+    if (this.#held.length === 0) return;
+    if (!this.#mustHold()) {
+      this.#releaseHeld();
+      return;
+    }
+    const { clock, settings } = this.#deps;
+    if (this.#openDialogs > 0) {
+      this.#deferTimer ??= clock.setTimeout(() => {
+        this.#deferTimer = undefined;
+        this.#openDialogs = 0;
+        this.#releaseWhenClear();
+      }, settings().mailbox.dialogDeferMaxMs);
+      return;
+    }
+    this.#recheckTimer ??= clock.setTimeout(() => {
+      this.#recheckTimer = undefined;
+      this.#releaseWhenClear();
+    }, settings().mailbox.busyRecheckMs);
+  }
+
   /** `receipts` false: send what is held but give no receipt (shutdown; see the header). */
   #releaseHeld(receipts = true): void {
     this.#deferTimer?.cancel();
     this.#deferTimer = undefined;
+    this.#recheckTimer?.cancel();
+    this.#recheckTimer = undefined;
     const held = this.#held;
     this.#held = [];
     for (const { notice, onDelivered, onFailed } of held) {

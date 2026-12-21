@@ -191,6 +191,54 @@ test("FM-35: a lost dialog-closed event does not hold notices forever", (t) => {
   assert.equal(clock.pending, 0);
 });
 
+test("#385: while pi is busy without a run notices are held in order; pi idle at a recheck releases them", (t) => {
+  const { pi, notifier, ctx, clock, settings } = build(t);
+  pi.emit("session_start", ctx.asContext());
+  ctx.idle = false;
+  notifier.deliver(notice({ content: "one" }));
+  notifier.deliver(notice({ content: "two", wake: false }));
+  clock.advance(settings.mailbox.dialogDeferMaxMs * 2);
+  assert.equal(pi.sent.length, 0, "a long compaction is waited out, whatever the dialog limit is");
+  ctx.idle = true;
+  clock.advance(settings.mailbox.busyRecheckMs);
+  assert.deepEqual(
+    pi.sent.map((s) => s.message.content),
+    ["one", "two"],
+  );
+  assert.equal(clock.pending, 0);
+});
+
+test("#385: a run that starts releases held notices into it at once", (t) => {
+  const { pi, notifier, ctx } = build(t);
+  pi.emit("session_start", ctx.asContext());
+  ctx.idle = false;
+  notifier.deliver(notice());
+  assert.equal(pi.sent.length, 0);
+  pi.emit("agent_start", ctx.asContext());
+  assert.deepEqual(pi.sent[0]!.options, { triggerTurn: true, deliverAs: "steer" });
+  // The run is over: busy without a run holds again.
+  pi.emit("agent_settled", ctx.asContext());
+  notifier.deliver(notice());
+  assert.equal(pi.sent.length, 1);
+});
+
+test("#385: a dialog and a compaction that overlap hold until both are over", (t) => {
+  const { pi, notifier, ctx, clock, settings } = build(t);
+  pi.emit("session_start", ctx.asContext());
+  ctx.idle = false;
+  notifier.deliver(notice());
+  pi.emit("ui_prompt_start", ctx.asContext());
+  ctx.idle = true;
+  clock.advance(settings.mailbox.busyRecheckMs);
+  assert.equal(pi.sent.length, 0, "the dialog is still open");
+  ctx.idle = false;
+  pi.emit("ui_prompt_end", ctx.asContext());
+  assert.equal(pi.sent.length, 0, "pi is still compacting");
+  ctx.idle = true;
+  clock.advance(settings.mailbox.busyRecheckMs);
+  assert.equal(pi.sent.length, 1);
+});
+
 test("alerts go to ctx.ui.notify even while a dialog is open; without a context they are logged", (t) => {
   const { pi, notifier, ctx, logger } = build(t);
   notifier.alert("before any event", "warning");

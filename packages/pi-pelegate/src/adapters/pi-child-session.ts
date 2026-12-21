@@ -63,6 +63,7 @@ import {
   type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import { wakePiBg } from "./pi-bg-wake.ts";
+import { PiRunState } from "./pi-run-state.ts";
 import type { PiEventEmitter } from "./pi-bg-tasks.ts";
 import type { UsageTotals } from "@jszaday/pelegate/ports/records";
 import type {
@@ -209,6 +210,7 @@ export class PiChildSession implements ChildSession {
   readonly #compactFailed = new Set<(reason: "threshold" | "overflow") => void>();
   readonly #contextProviders = new Set<() => HiddenMessage | undefined>();
   readonly #off: Unsubscribe[] = [];
+  readonly #run = new PiRunState();
   #ctx: ExtensionContext | undefined;
   #observation: Observation = {};
   #usageCache: { key: string; usage: UsageTotals } | undefined;
@@ -239,6 +241,7 @@ export class PiChildSession implements ChildSession {
     );
     // Kept after dispose (see the header), so not in #off.
     if (this.#launch) this.#offInput = pi.on("input", (event, ctx) => this.#onInput(event, ctx));
+    this.#off.push(...this.#run.attach(pi));
     // Events that only refresh the context.
     for (const name of [
       "turn_start",
@@ -563,6 +566,11 @@ export class PiChildSession implements ChildSession {
       streaming ? { deliverAs: mode === "steer" ? "steer" : "followUp" } : undefined,
     );
     wakePiBg(this.#pi.events, `inject:${mode}`);
+  }
+
+  /** See `ChildSession.canTakeMessage`: pi refuses a user message while it compacts (#385). */
+  canTakeMessage(): boolean {
+    return !this.#run.busyWithoutRun(this.#ctx);
   }
 
   abort(): void {
