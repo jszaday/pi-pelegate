@@ -33,19 +33,20 @@ function gate() {
   return { open, reached, wait: () => (arrive(), opened) };
 }
 
-async function world(t: TestContext) {
+async function world(t: TestContext, contextWindow = 200_000) {
   const dir = await mkdtemp(join(tmpdir(), "pelegate-compaction-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const clock = new FakeClock(0);
   const settings = settingsWith();
   const calls: ("summary" | "turn")[] = [];
   const errors: string[] = [];
+  let failNext = false;
   let hold: ReturnType<typeof gate> | undefined;
   let notifier!: PiNotifier;
   let child!: PiChildSession;
 
   const faux = fauxProvider({
-    models: [{ id: "faux-1", contextWindow: 200_000, maxTokens: 1000 }],
+    models: [{ id: "faux-1", contextWindow, maxTokens: 1000 }],
   });
   faux.setResponses(
     Array.from(
@@ -57,6 +58,10 @@ async function world(t: TestContext) {
         const held = hold;
         hold = undefined;
         await held?.wait();
+        if (failNext) {
+          failNext = false;
+          return fauxAssistantMessage([], { stopReason: "error", errorMessage: "bad request" });
+        }
         return fauxAssistantMessage([fauxText(summary ? "the gist" : FILLER)]);
       },
     ),
@@ -117,6 +122,7 @@ async function world(t: TestContext) {
     recheckMs: settings.mailbox.busyRecheckMs,
     /** Holds the next model call; await `reached` to be in the middle of it. */
     holdNextCall: () => (hold = gate()),
+    failHeldCall: () => (failNext = true),
     deliver: () =>
       notifier.deliver(
         { kind: "result", content: NOTICE, from: "worker", details: { ref: "result:worker#1" } },
@@ -131,6 +137,9 @@ async function world(t: TestContext) {
   };
 }
 
+/** Long enough for a wrongly started turn to reach the scripted model. */
+const reachModel = () => new Promise((resolve) => setTimeout(resolve, 100));
+
 const firstReply = (session: Awaited<ReturnType<typeof world>>["session"]) =>
   session.sessionManager
     .getBranch()
@@ -143,6 +152,7 @@ test("#385: a notice during /compact waits, then wakes the session on the compac
   await summary.reached;
   w.deliver();
   w.clock.advance(w.recheckMs * 10);
+  await reachModel();
   assert.deepEqual(w.calls, ["summary"], "no turn runs beside the compaction");
   assert.deepEqual(w.receipts, []);
   summary.open();
@@ -175,6 +185,21 @@ test("#385: a cancelled /compact releases the held notice", async (t) => {
   assert.ok(!w.context().includes("compactionSummary"));
 });
 
+test("#385: a failed /compact releases the held notice", async (t) => {
+  const w = await world(t);
+  const summary = w.holdNextCall();
+  const compaction = assert.rejects(w.session.compact(), /bad request/);
+  await summary.reached;
+  w.deliver();
+  w.failHeldCall();
+  summary.open();
+  await compaction;
+  assert.deepEqual(w.receipts, []);
+  w.clock.advance(w.recheckMs);
+  await w.session.waitForIdle();
+  assert.deepEqual(w.receipts, ["delivered"]);
+});
+
 test("#385: a notice during a /tree summary reaches the new branch", async (t) => {
   const w = await world(t);
   const summary = w.holdNextCall();
@@ -182,6 +207,7 @@ test("#385: a notice during a /tree summary reaches the new branch", async (t) =
   await summary.reached;
   w.deliver();
   w.clock.advance(w.recheckMs * 10);
+  await reachModel();
   assert.deepEqual(w.calls, ["summary"]);
   summary.open();
   await navigation;
@@ -228,4 +254,34 @@ test("#385: a child takes no message while pi would refuse it, and does before, 
   summary.open();
   await compaction;
   assert.equal(child.canTakeMessage(), true);
+
+  const branch = w.holdNextCall();
+  const navigation = w.session.navigateTree(firstReply(w.session), { summarize: true });
+  await branch.reached;
+  assert.equal(child.canTakeMessage(), false);
+  branch.open();
+  await navigation;
+  assert.equal(child.canTakeMessage(), true);
+});
+
+test("#385 negative control: a notice during a run's own automatic compaction is queued into that run", async (t) => {
+  // pi compacts above the window less its 16384 reserved tokens: past the two replies `world` makes,
+  // within the third.
+  const w = await world(t, 19_200);
+  const reasons: string[] = [];
+  w.session.subscribe((e) => {
+    if (e.type === "compaction_start") reasons.push(e.reason);
+  });
+  const turn = w.holdNextCall();
+  const run = w.session.prompt(`three ${FILLER}`);
+  await turn.reached;
+  const summary = w.holdNextCall();
+  turn.open();
+  await summary.reached;
+  assert.deepEqual(reasons, ["threshold"]);
+  assert.equal(w.calls.at(-1), "summary");
+  w.deliver();
+  summary.open();
+  await run;
+  assert.deepEqual(w.receipts, ["delivered"], "the clock never moved");
 });

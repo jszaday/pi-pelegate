@@ -1380,7 +1380,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     }
     if (live.length === 0) return;
     // #385: nothing is judged or delivered until the host takes messages again, an interrupt
-    // included: no run is there to abort.
+    // included: there is no run to abort, or it has not started and is aborted once it has.
     if (this.#hostRefuses()) {
       this.#scheduleRetry();
       return;

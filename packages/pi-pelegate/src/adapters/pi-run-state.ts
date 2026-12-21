@@ -6,9 +6,11 @@
 // with an error only pi's own handler sees. So senders wait while `busyWithoutRun` is true.
 //
 // The state is read, not derived from compaction events: `session_compact` comes while pi is still
-// compacting, no event follows it, and a cancelled branch summary has none at all. A run being
-// prepared, before its `agent_start`, counts as busy without a run too; waiting it out is harmless.
-// Automatic compaction happens inside a run, so it is not held.
+// compacting and no event follows it, and a cancelled branch summary has none at all.
+//
+// A run being prepared, before its `agent_start`, looks the same, automatic compaction before the
+// prompt included. Messages wait it out too: pi would queue them, but if the preparation fails that
+// queue sits there with no event to say so. An automatic compaction later in a run holds nothing.
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Unsubscribe } from "@jszaday/pelegate/ports/runtime";

@@ -134,6 +134,11 @@ export class PiNotifier implements Notifier {
       pi.on("ui_prompt_end", (_event, ctx) => {
         capture(_event, ctx);
         this.#openDialogs = Math.max(0, this.#openDialogs - 1);
+        if (this.#openDialogs === 0) {
+          // The limit is per dialog: a notice still held for pi must not carry it into the next one.
+          this.#deferTimer?.cancel();
+          this.#deferTimer = undefined;
+        }
         this.#releaseWhenClear();
       }),
       // Last, so the handlers above have captured the context first.
@@ -233,7 +238,13 @@ export class PiNotifier implements Notifier {
     this.#recheckTimer = undefined;
     const held = this.#held;
     this.#held = [];
-    for (const { notice, onDelivered, onFailed } of held) {
+    for (const [index, { notice, onDelivered, onFailed }] of held.entries()) {
+      // The one just sent may be starting a run: the rest wait for it, as a direct send would.
+      if (receipts && index > 0 && this.#mustHold()) {
+        this.#held = [...held.slice(index), ...this.#held];
+        this.#releaseWhenClear();
+        return;
+      }
       try {
         this.#send(notice, receipts ? onDelivered : undefined, receipts ? onFailed : undefined);
       } catch (error) {

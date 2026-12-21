@@ -149,7 +149,7 @@ export const mailboxSection = section({
     minimum: 50,
     maximum: 60000,
     description:
-      "How often the pi notifier checks whether pi is done with a manual compaction or a branch summary while it holds owner notices back for it. pi sends extensions no event when the session is ready again.",
+      "How often the pi notifier checks whether pi is done with a manual compaction or a branch summary while it holds owner notices back for it. pi does not always send extensions an event when the session is ready again.",
   }),
   runStartConfirmMs: ms({
     default: 60000,
