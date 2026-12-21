@@ -144,6 +144,13 @@ export const mailboxSection = section({
     description:
       "Longest the pi notifier holds owner notices back while a pi dialog is open, so a notice never answers or hides a pending question. After this the notices are delivered anyway, in case the dialog-closed event was lost.",
   }),
+  busyRecheckMs: ms({
+    default: 250,
+    minimum: 50,
+    maximum: 60000,
+    description:
+      "How often the pi notifier checks whether pi is done with a manual compaction or a branch summary while it holds owner notices back for it. pi does not always send extensions an event when the session is ready again.",
+  }),
   runStartConfirmMs: ms({
     default: 60000,
     minimum: 1000,

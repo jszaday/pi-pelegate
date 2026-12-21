@@ -824,6 +824,91 @@ test("interrupt: an interrupt for an idle child continues at once", async (t) =>
   assert.equal(fx.state().pendingInterrupt, undefined);
 });
 
+test("#385: records that arrive while the host compacts stay unmarked and are delivered once it is done", async (t) => {
+  const fx = await fixture(t, {
+    settings: settingsWith({ mailbox: { resultWriteMaxAttempts: 2 } }),
+  });
+  ready(fx.startup);
+  const { childRetryMs } = fx.rt.effectiveSettings().mailbox;
+  fx.session.idle = false;
+  fx.session.takesMessages = false;
+  const id = await fx.send.interrupt(fx.firstRequest, "redirect");
+  await fx.rt.poll();
+  await fx.w.clock.advanceAsync(childRetryMs * 5);
+  assert.equal(fx.session.injections.length, 1, "only the first request");
+  assert.equal(fx.session.aborts, 0, "the compaction is not aborted either");
+  assert.equal(fx.w.store.isProcessed(fx.mailbox, "child", id), false);
+
+  fx.session.idle = true;
+  fx.session.takesMessages = true;
+  await fx.w.clock.advanceAsync(childRetryMs);
+  await fx.rt.whenIdle();
+  assert.equal(fx.session.injections.length, 2);
+  assert.ok(fx.session.injections[1]!.text.includes("redirect"));
+  assert.equal(fx.w.store.isProcessed(fx.mailbox, "child", id), true);
+  assert.equal(fx.state().lastAck?.accepted, true, "waiting used up no attempts");
+});
+
+test("#385: a new assignment that arrives while the host compacts starts without another event", async (t) => {
+  const fx = await fixture(t, { start: false });
+  // No watcher: only the runtime's own retry can find the record again.
+  fx.w.store.watch = () => () => undefined;
+  ready(await fx.rt.start());
+  await fx.settle({ aborted: false, finalText: "done" });
+  fx.session.idle = false;
+  fx.session.takesMessages = false;
+  const id = await fx.send.request("the next thing");
+  await fx.rt.poll();
+  assert.equal(fx.session.injections.length, 1);
+  fx.session.idle = true;
+  fx.session.takesMessages = true;
+  await fx.w.clock.advanceAsync(fx.rt.effectiveSettings().mailbox.childRetryMs);
+  await fx.rt.whenIdle();
+  assert.equal(fx.session.injections.length, 2);
+  assert.equal(fx.state().activeRequestId, id);
+});
+
+test("#385: a compaction that begins between two records holds the second", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  fx.session.idle = false;
+  await fx.send.steer(fx.firstRequest, "first steer");
+  const second = await fx.send.steer(fx.firstRequest, "second steer");
+  const send = fx.session.sendUserMessage.bind(fx.session);
+  fx.session.sendUserMessage = (text, mode) => {
+    send(text, mode);
+    fx.session.takesMessages = false;
+  };
+  await fx.rt.poll();
+  assert.equal(fx.session.injections.length, 2, "the request and the first steer");
+  assert.equal(fx.w.store.isProcessed(fx.mailbox, "child", second.id), false);
+  fx.session.takesMessages = true;
+  await fx.w.clock.advanceAsync(fx.rt.effectiveSettings().mailbox.childRetryMs);
+  await fx.rt.whenIdle();
+  assert.equal(fx.session.injections.length, 3);
+});
+
+test("#385: an interrupt continuation waits for a compaction that began when the run was aborted", async (t) => {
+  const fx = await fixture(t, {
+    settings: settingsWith({ mailbox: { resultWriteMaxAttempts: 2 } }),
+  });
+  ready(fx.startup);
+  const { childRetryMs } = fx.rt.effectiveSettings().mailbox;
+  fx.session.idle = false;
+  await fx.send.interrupt(fx.firstRequest, "redirect");
+  await fx.rt.poll();
+  fx.session.takesMessages = false;
+  await fx.settle({ aborted: true });
+  await fx.w.clock.advanceAsync(childRetryMs * 5);
+  assert.equal(fx.session.injections.length, 1);
+  assert.equal(fx.results().length, 0, "still pending, not given up");
+  fx.session.takesMessages = true;
+  await fx.w.clock.advanceAsync(childRetryMs);
+  await fx.rt.whenIdle();
+  assert.equal(fx.session.injections.length, 2);
+  assert.equal(fx.state().pendingInterrupt, undefined);
+});
+
 test("interrupt: a run that finished normally despite the interrupt still reports its result", async (t) => {
   const fx = await fixture(t);
   ready(fx.startup);

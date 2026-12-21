@@ -224,6 +224,12 @@ export interface ContextUsage {
 export interface ChildSession {
   /** Inject `text` as a user message using `mode`. */
   sendUserMessage(text: string, mode: InjectMode): void;
+  /**
+   * False while the host is busy with something that is not a run (pi compacting on request) and
+   * would refuse `sendUserMessage` without telling the caller (#385): keep the record and ask again
+   * later. Optional; a host without it takes a message at any time.
+   */
+  canTakeMessage?(): boolean;
   /** Abort the current agent operation; no-op when idle. */
   abort(): void;
   isIdle(): boolean;
