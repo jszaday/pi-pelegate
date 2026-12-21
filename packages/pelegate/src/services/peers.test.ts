@@ -1183,6 +1183,30 @@ test("GC (#379): a sweep whose core id cannot be read removes nothing", async (t
   assert.deepEqual(expectOk(await driveSweep(p, alice.svc.collectGarbage())).removedInboxes, [BOB]);
 });
 
+test("GC (#379): a session on a connected machine counts as live, however old its inbox", async (t) => {
+  const p = peersWorld(t, GC_FAST);
+  const alice = await p.session(ALICE, "alice");
+  const bob = await p.session(BOB, "bob");
+  await bob.svc.start();
+  await p.w.clock.advanceAsync(0); // the start-up sweep creates Bob's inbox
+  await moveToMachine(p, bob, "laptop");
+  await p.w.clock.advanceAsync(p.settings.mailbox.retentionMs + p.settings.peers.deadInboxGraceMs);
+  utimesSync(p.store.peerInbox(BOB), 1, 1);
+  assert.deepEqual(expectOk(await driveSweep(p, alice.svc.collectGarbage())).removedInboxes, []);
+  // Negative control: with the link down only the inbox's age is left to judge it by.
+  p.w.hc.setMachine("laptop", "unreachable");
+  assert.deepEqual(expectOk(await driveSweep(p, alice.svc.collectGarbage())).removedInboxes, [BOB]);
+});
+
+test("GC (#379): an inbox that could not be marked is reported by the sweep", async (t) => {
+  const p = peersWorld(t, GC_FAST);
+  const alice = await p.session(ALICE, "alice");
+  t.mock.method(p.collector, "markCore", () => "Marking peer inbox failed (ENOSPC)");
+  assert.deepEqual(expectOk(await driveSweep(p, alice.svc.collectGarbage())).issues, [
+    "Marking peer inbox failed (ENOSPC)",
+  ]);
+});
+
 test("GC (#379): each sweep renews the session's own inbox, so other cores see it as recent", async (t) => {
   const p = peersWorld(t, GC_FAST);
   const alice = await p.session(ALICE, "alice");
