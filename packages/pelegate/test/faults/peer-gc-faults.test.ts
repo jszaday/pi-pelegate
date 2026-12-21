@@ -38,6 +38,8 @@ async function driveSweep<T>(p: PeerWorld, work: Promise<T>): Promise<T> {
 
 const DAY = 86_400_000;
 const YEAR = 365 * DAY;
+/** The fake core's id. */
+const CORE = "fake-core";
 const DEAD = "dddddddd-0000-4000-8000-000000000009";
 
 function expectOk<V>(outcome: Outcome<V>): V {
@@ -45,12 +47,13 @@ function expectOk<V>(outcome: Outcome<V>): V {
   return outcome.value;
 }
 
-/** A dead session's inbox holding one message and one processed mark, last written `ageMs` ago. */
+/** The inbox of a dead session of this core, holding one message and one processed mark, last written `ageMs` ago. */
 async function deadInbox(p: PeerWorld, id: string, ageMs: number): Promise<string> {
   const inbox = p.inbox(id);
   const record = peerRecord(50, ALICE, id, p.w.clock.now());
   await p.store.append(inbox, "peerMessage", record);
   await p.store.markProcessed(inbox, "peer", record.id);
+  assert.equal(p.collector.markCore(id, CORE), undefined);
   const old = Date.now() - ageMs;
   for (const path of [join(inbox, "inbox"), inbox]) setMtime(path, old);
   return inbox;
@@ -277,6 +280,7 @@ function collector(p: PeerWorld): FilePeerInboxCollector {
 const sweepAll = (p: PeerWorld, live: string[] = []) =>
   collector(p).collect({
     liveSessionIds: new Set(live),
+    coreId: CORE,
     olderThan: Number.MAX_SAFE_INTEGER,
     deadBefore: Number.MAX_SAFE_INTEGER,
   });
@@ -394,6 +398,7 @@ test("a collector that throws once does not stop the periodic sweep", async (t) 
   const alice = await p.session(ALICE, "alice");
   let calls = 0;
   const flaky: PeerInboxCollector = {
+    markCore: (sessionId, coreId) => p.collector.markCore(sessionId, coreId),
     collect: (input) => {
       calls += 1;
       if (calls === 1) throw new Error("EIO: i/o error, scandir");
@@ -426,6 +431,7 @@ test("GC collects a stopped peer's inbox and the same session re-registers: it g
   const bob = await p.session(BOB, "bob");
   await alice.svc.start();
   await bob.svc.start();
+  await p.w.clock.advanceAsync(0); // Bob's start-up sweep marks his inbox with this core
   const [id] = await fill(p, BOB, 900, 1, p.w.clock.now(), 1);
   await bob.svc.stop();
   for (const path of [join(p.inbox(BOB), "inbox"), p.inbox(BOB)])
@@ -448,8 +454,10 @@ test("GC with a stale live list: a message written to a just re-registered peer 
   // Source: peer-gc.ts decision on the dead-inbox grace; GC runs on an hc listing taken earlier.
   const p = peerWorld(t);
   await fill(p, BOB, 1, 1, 1, 0); // written just now to a peer the stale list does not know
+  p.collector.markCore(BOB, CORE);
   const report = p.collector.collect({
     liveSessionIds: new Set(),
+    coreId: CORE,
     olderThan: Date.now() - 1,
     deadBefore: Date.now() - p.settings.peers.deadInboxGraceMs,
   });
@@ -458,6 +466,7 @@ test("GC with a stale live list: a message written to a just re-registered peer 
   // Negative control: a cutoff past the write time removes it.
   const forced = p.collector.collect({
     liveSessionIds: new Set(),
+    coreId: CORE,
     olderThan: 0,
     deadBefore: Date.now() + 1000,
   });
@@ -493,6 +502,7 @@ test("GC removal racing a sender that just re-registered the peer: a message app
   });
   const report = racing.collect({
     liveSessionIds: new Set(),
+    coreId: CORE,
     olderThan: 0,
     deadBefore: Date.now() - p.settings.peers.deadInboxGraceMs,
   });

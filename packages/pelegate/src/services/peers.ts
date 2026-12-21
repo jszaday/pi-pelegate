@@ -44,7 +44,14 @@
 // - A record addressed to another session (`toSessionId`) is not delivered; it is marked
 //   processed and logged, so it cannot block the inbox.
 
-import type { HcBackend, HcLabels, HcListResult, HcMachine, HcTerminal } from "../ports/hc.ts";
+import type {
+  HcBackend,
+  HcLabels,
+  HcListResult,
+  HcMachine,
+  HcMethodName,
+  HcTerminal,
+} from "../ports/hc.ts";
 import type { PeerMessageRecord, StoredRecord } from "../ports/records.ts";
 import type { Notifier, OwnerNotice, TimerHandle, Unsubscribe } from "../ports/runtime.ts";
 import type {
@@ -77,21 +84,25 @@ export interface PeerGcReport {
 
 /** The store-side sweep; implemented by FilePeerInboxCollector in store/peer-gc.ts. */
 export interface PeerInboxCollector {
+  /** Records the hc core a session runs under in its inbox; returns the problem if it could not. */
+  markCore(sessionId: string, coreId: string): string | undefined;
   collect(input: {
     liveSessionIds: ReadonlySet<string>;
+    coreId: string;
     olderThan: number;
     deadBefore: number;
   }): PeerGcReport;
   /** `collect` in steps: yields before every inbox after the first, holding nothing, then returns the report. */
   collectBatches(input: {
     liveSessionIds: ReadonlySet<string>;
+    coreId: string;
     olderThan: number;
     deadBefore: number;
   }): Generator<void, PeerGcReport, void>;
 }
 
 export interface PeerServiceDeps extends CommonDeps {
-  hc: Pick<HcBackend, "list" | "label">;
+  hc: Pick<HcBackend, "list" | "label" | "serverStatus">;
   store: MailboxStore;
   notifier: Notifier;
   collector: PeerInboxCollector;
@@ -294,7 +305,9 @@ export class PeerServiceImpl implements PeerService {
 
   /**
    * One peer-inbox sweep: lists live labelled terminals, then removes processed messages older
-   * than `mailbox.retentionMs` and inboxes of sessions that are gone. Unavailable outside hc.
+   * than `mailbox.retentionMs` and inboxes of sessions that are gone. The core's id goes with the
+   * list, because a session missing from it is only known to be gone if it ran under this core
+   * (#379). Unavailable outside hc.
    */
   async collectGarbage(signal?: AbortSignal): Promise<Outcome<PeerGcReport>> {
     return traced(this.#d, "peers", "gc", async () => {
@@ -302,18 +315,30 @@ export class PeerServiceImpl implements PeerService {
       if (unavailable) return unavailable;
       const peers = await this.#livePeers(signal);
       if (!peers.ok) return peers;
-      const { clock, settings, identity, collector } = this.#d;
+      const { clock, settings, identity, collector, hc } = this.#d;
+      let coreId: string;
+      try {
+        coreId = (await hc.serverStatus(signal)).core.id;
+      } catch (error) {
+        return hcFailure("server.status", error);
+      }
+      const unmarked = collector.markCore(identity.sessionId, coreId);
       const live = new Set(peers.value.all.map((p) => p.sessionId));
       live.add(identity.sessionId);
       const now = clock.now();
       const sweep = collector.collectBatches({
         liveSessionIds: live,
+        coreId,
         olderThan: now - settings.mailbox.retentionMs,
         deadBefore: now - settings.peers.deadInboxGraceMs,
       });
       // A turn for the event loop between inboxes; the sweep holds nothing while it waits.
       for (let step = sweep.next(); ; step = sweep.next()) {
-        if (step.done) return ok(step.value);
+        if (step.done) {
+          if (unmarked !== undefined && !step.value.issues.includes(unmarked))
+            step.value.issues.push(unmarked);
+          return ok(step.value);
+        }
         await clock.sleep(0, signal);
       }
     });
@@ -601,22 +626,7 @@ export class PeerServiceImpl implements PeerService {
     try {
       listed = await this.#d.hc.list({}, signal);
     } catch (error) {
-      if (!isHcError(error)) throw error;
-      if (error.kind === "aborted")
-        return fail("aborted", "Listing peers was cancelled.", "Call the tool again if needed.");
-      const hint = error.hint ? ` (hc hint: ${error.hint})` : "";
-      const message = `hc terminal.list failed (${error.kind}): ${error.message}${hint}`;
-      return isHcUnreachableKind(error.kind)
-        ? fail(
-            "hc_unavailable",
-            message,
-            "Start the core with `hc server start` (or fix hc.socketPath), then retry.",
-          )
-        : fail(
-            "io",
-            message,
-            "Check the core with `hc server status`, then retry; if it persists, restart the core.",
-          );
+      return hcFailure("terminal.list", error);
     }
     const { identity } = this.#d;
     const found = listed.terminals.flatMap((t) => {
@@ -650,6 +660,26 @@ export class PeerServiceImpl implements PeerService {
     );
     return segment !== "" ? segment : identity.sessionId;
   }
+}
+
+/** The failure for a rejected hc call; anything but an hc error is rethrown. */
+function hcFailure(method: HcMethodName, error: unknown): Failure {
+  if (!isHcError(error)) throw error;
+  if (error.kind === "aborted")
+    return fail("aborted", "Listing peers was cancelled.", "Call the tool again if needed.");
+  const hint = error.hint ? ` (hc hint: ${error.hint})` : "";
+  const message = `hc ${method} failed (${error.kind}): ${error.message}${hint}`;
+  return isHcUnreachableKind(error.kind)
+    ? fail(
+        "hc_unavailable",
+        message,
+        "Start the core with `hc server start` (or fix hc.socketPath), then retry.",
+      )
+    : fail(
+        "io",
+        message,
+        "Check the core with `hc server status`, then retry; if it persists, restart the core.",
+      );
 }
 
 /** A live terminal's peer identity, or undefined when it does not carry `pelegate.peer`. */

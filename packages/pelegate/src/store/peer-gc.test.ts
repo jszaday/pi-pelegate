@@ -4,6 +4,7 @@ import fs, {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -11,14 +12,14 @@ import fs, {
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import test from "node:test";
 import { KINDS } from "../kinds/registry.ts";
 import type { PeerMessageRecord } from "../ports/records.ts";
 import { FakeClock } from "../../test/support/fake-clock.ts";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
 import { FileMailboxStore } from "./mailbox.ts";
-import { FilePeerInboxCollector } from "./peer-gc.ts";
+import { FilePeerInboxCollector, PEER_CORE_FILE } from "./peer-gc.ts";
 
 const LIVE = "aaaaaaaa-0000-4000-8000-000000000001";
 const DEAD = "bbbbbbbb-0000-4000-8000-000000000002";
@@ -49,6 +50,9 @@ function workspace(t: { after(fn: () => unknown): void }, peersRoot?: (data: str
   return { base, data, peers, store, collector };
 }
 
+/** The hc core that sweeps, and that `markCore` records for a session it can judge. */
+const CORE = "core-a";
+
 const seq = (id: string): number => Number(id.slice(-12));
 
 const record = (n: number, to: string, createdAt: number): PeerMessageRecord => ({
@@ -75,6 +79,7 @@ test("peer GC: a peers root that is a symlink is refused and nothing is removed"
   symlinkSync(elsewhere, ws.peers);
   const report = ws.collector.collect({
     liveSessionIds: new Set(),
+    coreId: CORE,
     olderThan: FAR_FUTURE,
     deadBefore: FAR_FUTURE,
   });
@@ -88,6 +93,7 @@ test("peer GC: a peers root outside the data root is refused", (t) => {
   mkdirSync(join(ws.peers, DEAD), { recursive: true });
   const report = ws.collector.collect({
     liveSessionIds: new Set(),
+    coreId: CORE,
     olderThan: FAR_FUTURE,
     deadBefore: FAR_FUTURE,
   });
@@ -105,6 +111,7 @@ test("peer GC: trims processed old messages of live inboxes, removes dead ones, 
   await ws.store.markProcessed(live, "peer", record(1, LIVE, 0).id);
   await ws.store.markProcessed(live, "peer", record(3, LIVE, 0).id);
   await ws.store.append(ws.store.peerInbox(DEAD), "peerMessage", record(4, DEAD, 100));
+  assert.equal(ws.collector.markCore(DEAD, CORE), undefined);
   const target = join(ws.base, "target");
   mkdirSync(target);
   writeFileSync(join(target, "keep.txt"), "x");
@@ -112,6 +119,7 @@ test("peer GC: trims processed old messages of live inboxes, removes dead ones, 
 
   const report = ws.collector.collect({
     liveSessionIds: new Set([LIVE]),
+    coreId: CORE,
     olderThan: 500,
     deadBefore: FAR_FUTURE,
   });
@@ -130,8 +138,10 @@ test("peer GC: trims processed old messages of live inboxes, removes dead ones, 
 test("peer GC: negative control, a dead inbox newer than deadBefore is kept", async (t) => {
   const ws = workspace(t);
   await ws.store.append(ws.store.peerInbox(DEAD), "peerMessage", record(4, DEAD, 100));
+  assert.equal(ws.collector.markCore(DEAD, CORE), undefined);
   const report = ws.collector.collect({
     liveSessionIds: new Set(),
+    coreId: CORE,
     olderThan: 0,
     deadBefore: 0,
   });
@@ -144,6 +154,7 @@ test("peer GC: a missing peers root is an empty report", (t) => {
   assert.deepEqual(
     ws.collector.collect({
       liveSessionIds: new Set(),
+      coreId: CORE,
       olderThan: 0,
       deadBefore: 0,
     }),
@@ -163,6 +174,7 @@ async function deadInboxes(ws: ReturnType<typeof workspace>, count: number): Pro
       "peerMessage",
       record(n + 1, deadId(n), 100),
     );
+    ws.collector.markCore(deadId(n), CORE);
     ids.push(deadId(n));
   }
   return ids;
@@ -183,7 +195,12 @@ function countFsyncs(t: test.TestContext) {
   };
 }
 
-const sweepAll = { liveSessionIds: new Set<string>(), olderThan: 0, deadBefore: FAR_FUTURE };
+const sweepAll = {
+  liveSessionIds: new Set<string>(),
+  coreId: CORE,
+  olderThan: 0,
+  deadBefore: FAR_FUTURE,
+};
 
 test("peer GC (#170): the dead-check sequence locks stay durable (they share their path with append)", async (t) => {
   const ws = workspace(t);
@@ -265,4 +282,96 @@ test("peer GC (#170): an inbox written to during a yield is kept, and the others
     [...step.value!.removedInboxes].sort(),
     ids.filter((id) => id !== racing),
   );
+});
+
+// -- inboxes of other hc cores (#379) ------------------------------------------------------------
+
+/** Ages everything the sweep reads the mtime of. */
+function age(inbox: string, ms: number): void {
+  const at = (Date.now() - ms) / 1000;
+  for (const path of [join(inbox, "inbox"), inbox]) utimesSync(path, at, at);
+}
+
+const HOUR = 3_600_000;
+/** Grace of an hour, retention of ten. */
+const cutoffs = () => ({
+  liveSessionIds: new Set<string>(),
+  coreId: CORE,
+  olderThan: Date.now() - 10 * HOUR,
+  deadBefore: Date.now() - HOUR,
+});
+
+for (const [what, mark] of [
+  ["another core's", (ws, inbox) => void ws.collector.markCore(basename(inbox), "core-b")],
+  ["an unmarked", () => {}],
+  ["an unreadably marked", (_ws, inbox) => writeFileSync(join(inbox, PEER_CORE_FILE), "{")],
+] satisfies [string, (ws: ReturnType<typeof workspace>, inbox: string) => void][])
+  test(`peer GC (#379): ${what} inbox outlives the grace and goes at retention`, async (t) => {
+    const ws = workspace(t);
+    const inbox = ws.store.peerInbox(DEAD);
+    const own = ws.store.peerInbox(LIVE);
+    for (const [id, box] of [
+      [DEAD, inbox],
+      [LIVE, own],
+    ] as const)
+      await ws.store.append(box, "peerMessage", record(4, id, 100));
+    mark(ws, inbox);
+    ws.collector.markCore(LIVE, CORE);
+    for (const box of [inbox, own]) age(box, 2 * HOUR);
+    // Control: an inbox of the sweeping core, just as old, goes in the same sweep.
+    assert.deepEqual(ws.collector.collect(cutoffs()).removedInboxes, [LIVE]);
+    assert.equal(ws.store.list(inbox, ["peerMessage"]).length, 1, "the message is still there");
+    age(inbox, 11 * HOUR);
+    assert.deepEqual(ws.collector.collect(cutoffs()).removedInboxes, [DEAD]);
+  });
+
+test("peer GC (#379): a grace longer than retention also holds for another core's inbox", async (t) => {
+  const ws = workspace(t);
+  const inbox = ws.store.peerInbox(DEAD);
+  await ws.store.append(inbox, "peerMessage", record(4, DEAD, 100));
+  ws.collector.markCore(DEAD, "core-b");
+  age(inbox, 11 * HOUR);
+  const patient = { ...cutoffs(), deadBefore: Date.now() - 20 * HOUR };
+  assert.deepEqual(ws.collector.collect(patient).removedInboxes, []);
+  assert.deepEqual(ws.collector.collect(cutoffs()).removedInboxes, [DEAD]);
+});
+
+test("peer GC (#379): an inbox marked for another core between the check and the delete is kept", async (t) => {
+  const ws = workspace(t);
+  const inbox = ws.store.peerInbox(DEAD);
+  await ws.store.append(inbox, "peerMessage", record(4, DEAD, 100));
+  ws.collector.markCore(DEAD, CORE);
+  age(inbox, 2 * HOUR);
+  const remove = ws.store.remove.bind(ws.store);
+  t.mock.method(ws.store, "remove", (box: string, stillDead?: () => boolean) => {
+    ws.collector.markCore(DEAD, "core-b");
+    age(inbox, 2 * HOUR); // so that only the recorded core can keep it
+    return remove(box, stillDead);
+  });
+  assert.deepEqual(ws.collector.collect(cutoffs()).removedInboxes, []);
+  assert.equal(ws.store.list(inbox, ["peerMessage"]).length, 1);
+});
+
+test("markCore (#379): creates the inbox, replaces an older id, and never writes through a link", (t) => {
+  const ws = workspace(t);
+  const inbox = ws.store.peerInbox(LIVE);
+  for (const core of [CORE, "core-b"]) {
+    assert.equal(ws.collector.markCore(LIVE, core), undefined);
+    assert.deepEqual(JSON.parse(readFileSync(join(inbox, PEER_CORE_FILE), "utf8")), {
+      version: 1,
+      coreId: core,
+    });
+  }
+  const target = join(ws.base, "target");
+  mkdirSync(target);
+  symlinkSync(target, ws.store.peerInbox(DEAD));
+  ws.collector.markCore(DEAD, CORE);
+  assert.deepEqual(readdirSync(target), []);
+
+  const linked = workspace(t);
+  const elsewhere = join(linked.base, "elsewhere");
+  mkdirSync(elsewhere);
+  symlinkSync(elsewhere, linked.peers);
+  assert.match(linked.collector.markCore(LIVE, CORE)!, /link or lies outside/);
+  assert.deepEqual(readdirSync(elsewhere), []);
 });
