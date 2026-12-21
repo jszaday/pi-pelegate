@@ -1,14 +1,25 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { peerMessage } from "../kinds/peer-message.ts";
 import { KINDS } from "../kinds/registry.ts";
+import type { PeerMessageRecord } from "../ports/records.ts";
 import type { Outcome, ServiceErrorCode } from "../ports/services.ts";
 import type { Settings } from "../settings/schema.ts";
 import { FilePeerInboxCollector } from "../store/peer-gc.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
+import { FakeHc } from "../../test/support/fake-hc.ts";
 import {
   ownerIdentity,
   RecordingNotifier,
@@ -55,7 +66,7 @@ interface PeersWorld {
   session(
     id: string,
     name: string,
-    options?: { terminal?: boolean; role?: "owner" | "child"; settings?: Settings },
+    options?: { terminal?: boolean; role?: "owner" | "child"; settings?: Settings; hc?: FakeHc },
   ): Promise<Session>;
   /** One watcher poll interval: fires the store's fallback poll and coalesced fs events. */
   poll(): Promise<void>;
@@ -94,10 +105,11 @@ function peersWorld(t: T, patch?: Parameters<typeof settingsWith>[0]): PeersWorl
     collector,
     settings,
     async session(id, name, options = {}) {
+      const hc = options.hc ?? w.hc;
       const term =
         options.terminal === false
           ? undefined
-          : await w.hc.run({
+          : await hc.run({
               argv: ["pi"],
               cwd: `/work/${name}`,
               env: {},
@@ -118,7 +130,7 @@ function peersWorld(t: T, patch?: Parameters<typeof settingsWith>[0]): PeersWorl
         ...w.deps,
         settings: options.settings ?? settings,
         identity,
-        hc: w.hc,
+        hc,
         store,
         notifier,
         collector,
@@ -288,6 +300,22 @@ test("an unknown, ended or self target is refused with a cause and an action", a
 
 // ---------------------------------------------------------------------------------------------
 // Unavailability
+
+const messageTo = (id: string): PeerMessageRecord => ({
+  version: 1,
+  id: "00000000-0000-4000-8000-000000000097",
+  runId: ALICE,
+  ownerSessionId: ALICE,
+  scopeId: ALICE,
+  label: "alice",
+  createdAt: 1,
+  kind: "peerMessage",
+  fromSessionId: ALICE,
+  fromName: "alice",
+  fromCwd: "/work/alice",
+  toSessionId: id,
+  text: "undelivered",
+});
 
 /** Bob's labelled terminal as another core would hold it: gone from this one, listed by `machine`. */
 async function moveToMachine(p: PeersWorld, bob: Session, machine: string): Promise<void> {
@@ -1102,6 +1130,7 @@ test("GC: a dead inbox written within peers.deadInboxGraceMs is kept", async (t)
     "peer",
     "00000000-0000-4000-8000-000000000098",
   );
+  p.collector.markCore(fresh, "fake-core");
   const report = expectOk(await driveSweep(p, alice.svc.collectGarbage()));
   assert.deepEqual(report.removedInboxes, []);
   assert.ok(existsSync(p.store.peerInbox(fresh)));
@@ -1116,6 +1145,78 @@ test("GC: a dead inbox written within peers.deadInboxGraceMs is kept", async (t)
   ]);
 });
 
+test("GC (#379): a session on another hc core keeps its undelivered message; one that ended on this core does not", async (t) => {
+  const p = peersWorld(t, GC_FAST);
+  const alice = await p.session(ALICE, "alice");
+  // Bob runs under a core Alice's cannot see, on the same data root; Carol runs under Alice's.
+  const other = await p.session(BOB, "bob", { hc: new FakeHc({ coreId: "other-core" }) });
+  const carol = await p.session(CAROL, "carol");
+  for (const s of [other, carol]) {
+    s.notifier.failDeliveryWith = new Error("held");
+    await s.svc.start();
+  }
+  await p.w.clock.advanceAsync(0); // the start-up sweeps record each session's core
+  for (const id of [BOB, CAROL])
+    await p.store.append(p.store.peerInbox(id), "peerMessage", messageTo(id));
+  await carol.svc.stop();
+  await p.w.clock.advanceAsync(
+    p.settings.peers.deadInboxGraceMs + p.settings.mailbox.watchFallbackPollMs,
+  );
+  assert.deepEqual(expectOk(await driveSweep(p, alice.svc.collectGarbage())).removedInboxes, [
+    CAROL,
+  ]);
+  assert.equal(p.store.list(p.store.peerInbox(BOB), ["peerMessage"]).length, 1);
+});
+
+test("GC (#379): a sweep whose core id cannot be read removes nothing", async (t) => {
+  const p = peersWorld(t, GC_FAST);
+  const alice = await p.session(ALICE, "alice");
+  p.collector.markCore(BOB, "fake-core");
+  await p.w.clock.advanceAsync(2 * p.settings.peers.deadInboxGraceMs);
+  p.w.hc.failOnce("server.status", { kind: "connect", message: "hc is not running" });
+  const outcome = await driveSweep(p, alice.svc.collectGarbage());
+  assert.ok(!outcome.ok);
+  assert.equal(outcome.error.code, "hc_unavailable");
+  assert.match(outcome.error.message, /server\.status/);
+  assert.ok(existsSync(p.store.peerInbox(BOB)));
+  // Negative control: the next sweep, with hc back, removes it.
+  assert.deepEqual(expectOk(await driveSweep(p, alice.svc.collectGarbage())).removedInboxes, [BOB]);
+});
+
+test("GC (#379): a session on a connected machine counts as live, however old its inbox", async (t) => {
+  const p = peersWorld(t, GC_FAST);
+  const alice = await p.session(ALICE, "alice");
+  const bob = await p.session(BOB, "bob");
+  await bob.svc.start();
+  await p.w.clock.advanceAsync(0); // the start-up sweep creates Bob's inbox
+  await moveToMachine(p, bob, "laptop");
+  await p.w.clock.advanceAsync(p.settings.mailbox.retentionMs + p.settings.peers.deadInboxGraceMs);
+  utimesSync(p.store.peerInbox(BOB), 1, 1);
+  assert.deepEqual(expectOk(await driveSweep(p, alice.svc.collectGarbage())).removedInboxes, []);
+  // Negative control: with the link down only the inbox's age is left to judge it by.
+  p.w.hc.setMachine("laptop", "unreachable");
+  assert.deepEqual(expectOk(await driveSweep(p, alice.svc.collectGarbage())).removedInboxes, [BOB]);
+});
+
+test("GC (#379): an inbox that could not be marked is reported by the sweep", async (t) => {
+  const p = peersWorld(t, GC_FAST);
+  const alice = await p.session(ALICE, "alice");
+  t.mock.method(p.collector, "markCore", () => "Marking peer inbox failed (ENOSPC)");
+  assert.deepEqual(expectOk(await driveSweep(p, alice.svc.collectGarbage())).issues, [
+    "Marking peer inbox failed (ENOSPC)",
+  ]);
+});
+
+test("GC (#379): each sweep renews the session's own inbox, so other cores see it as recent", async (t) => {
+  const p = peersWorld(t, GC_FAST);
+  const alice = await p.session(ALICE, "alice");
+  await driveSweep(p, alice.svc.collectGarbage());
+  const inbox = p.store.peerInbox(ALICE);
+  utimesSync(inbox, 1, 1);
+  expectOk(await driveSweep(p, alice.svc.collectGarbage()));
+  assert.ok(statSync(inbox).mtimeMs > 1000);
+});
+
 test("GC (#170): a sweep of many dead inboxes yields between inboxes and removes them all", async (t) => {
   const p = peersWorld(t, GC_FAST);
   const alice = await p.session(ALICE, "alice");
@@ -1125,12 +1226,14 @@ test("GC (#170): a sweep of many dead inboxes yields between inboxes and removes
     { length: 8 },
     (_, n) => `eeeeeeee-0000-4000-8000-${String(n + 100).padStart(12, "0")}`,
   );
-  for (const id of dead)
+  for (const id of dead) {
     await p.store.markProcessed(
       p.store.peerInbox(id),
       "peer",
       "00000000-0000-4000-8000-000000000099",
     );
+    p.collector.markCore(id, "fake-core");
+  }
   await p.w.clock.advanceAsync(
     p.settings.peers.deadInboxGraceMs + p.settings.mailbox.watchFallbackPollMs,
   );
@@ -1147,8 +1250,8 @@ test("GC (#170): a sweep of many dead inboxes yields between inboxes and removes
   assert.deepEqual([...expectOk(await pending).removedInboxes].sort(), dead);
   assert.deepEqual(
     sleeps,
-    [0, 0, 0, 0, 0, 0, 0],
-    "8 inboxes yield before each one after the first",
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    "8 dead inboxes and Alice's own yield before each one after the first",
   );
 });
 

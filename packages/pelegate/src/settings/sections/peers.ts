@@ -23,7 +23,7 @@ export const peersSection = section({
     minimum: 60000,
     maximum: 31536000000,
     description:
-      "How long the inbox of a session with no live labelled terminal is kept after its last write before cleanup removes it. Covers a peer that is starting up or was briefly unlabelled.",
+      "How long the inbox of a session with no live labelled terminal is kept after its last write before cleanup removes it, when that session ran under the same hc core as the cleanup. Covers a peer that is starting up or was briefly unlabelled. An inbox of another core, or of an unknown one, is kept for mailbox.retentionMs, because this core cannot tell whether its session is alive.",
   }),
   futureTimestampToleranceMs: ms({
     default: 604800000,
