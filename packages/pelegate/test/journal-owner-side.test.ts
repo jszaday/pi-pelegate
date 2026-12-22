@@ -342,3 +342,37 @@ test("owner side: hc being down does not make a lone result wait", async (t) => 
   await pollNow(s);
   assert.deepEqual(sent(s), [["worker"]], "the mailboxes say who is working, not hc");
 });
+
+// #395: a new data root. Mutations tried: no recovery scan when the journal first appears (the
+// first test waits the window until the interval scan); the watcher trusts its view through an
+// inactive batch (the second test delivers the worker's result alone).
+test("owner side: on a data root with no journal at start, a lone result does not wait the window", async (t) => {
+  const s = await ownerSide(t, {}, { fresh: true });
+  await s.tick();
+  await s.tick();
+  assert.equal(existsSync(join(s.w.dir, "journal", "format.json")), false, "still no journal");
+  const before = s.scans.length;
+  s.child.writeState(s.agent.mailbox, { ...s.agent.state, updatedAt: s.w.clock.now() });
+  await s.tick();
+  await s.tick();
+  assert.equal(s.scans.length, before + 1, "one scan when the journal appears, none per poll");
+  await s.child.append(s.agent.mailbox, "result", resultOf(s));
+  await pollNow(s);
+  assert.deepEqual(sent(s), [["worker"]], "delivered in the turn that found it");
+});
+
+test("owner side: a child missed while the journal was not there still makes a result wait", async (t) => {
+  const s = await ownerSide(t, {}, { fresh: true });
+  await s.tick();
+  // Launched with no notice, so only a walk can find it.
+  await launchAgent({ ...s.w, store: s.older }, { label: "missed" });
+  // The poll that finds the journal finds the result too, before the scan it asks for has run.
+  await s.child.append(s.agent.mailbox, "result", resultOf(s));
+  await pollNow(s);
+  assert.deepEqual(sent(s), [], "the owner cannot tell who is working");
+  await s.w.clock.advanceAsync(s.settings.mailbox.noticeCoalesceMs - 1);
+  assert.deepEqual(sent(s), []);
+  await s.w.clock.advanceAsync(1);
+  assert.deepEqual(sent(s), [["worker"]]);
+  assert.deepEqual([...s.side.messaging.openAssignments()!].sort(), ["missed", "worker"]);
+});

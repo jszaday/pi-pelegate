@@ -361,7 +361,7 @@ export class OwnerWatcher implements Lifecycle {
     if (run.guard.disposed) return;
     this.#armPoll(run);
     // The next reconcile scan's walk makes the view current again; the scheduler asks for one after a
-    // reason and once a failed or inactive journal is followed again.
+    // reason and once a failed or inactive journal is followed (#395).
     if (!batch.active || !batch.complete || batch.reconcile.length > 0) run.current = false;
     if (!batch.active) {
       // Once per inactive stretch: an active batch ends it.
