@@ -10,7 +10,10 @@ test('expansionLines: what "*" became, each part only when it applies', () => {
   assert.deepEqual(expansionLines({ gated: [], ownerGated: [], unusable: [] }), [
     'approval ("*"): no tool is gated.',
   ]);
-  assert.deepEqual(expansionLines({ gated: ["bash"], ownerGated: ["deploy"], unusable: ["a b"] }), [
-    'approval ("*"): its calls to bash wait for your answer. Left out because you need approval for them yourself: deploy. Left out because their names cannot be passed to an agent: "a b".',
-  ]);
+  assert.deepEqual(
+    expansionLines({ gated: ["bash", "deploy"], ownerGated: ["deploy"], unusable: ["a b"] }),
+    [
+      'approval ("*"): its calls to bash, deploy wait for your answer. You need approval yourself for deploy, so approving those asks your owner first. Left out because their names cannot be passed to an agent: "a b".',
+    ],
+  );
 });

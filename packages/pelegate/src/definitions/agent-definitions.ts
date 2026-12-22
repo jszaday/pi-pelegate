@@ -331,10 +331,9 @@ export function approvalWildcardProblem(definition: AgentDefinition): string | u
 }
 
 /**
- * Replaces `"*"` in `approvalTools` by exact names: the tools the owner holds outright, minus what
- * the child is granted, `excludeTools` and the `-name` entries beside `"*"`. A tool the owner holds
- * only behind its own owner's approval is left out: the owner could otherwise approve for its child
- * what it may not run itself. Without `"*"` the definition is returned as it is. `ownerTools` is
+ * Replaces `"*"` in `approvalTools` by exact names: the tools the owner holds, minus what the
+ * child is granted, `excludeTools` and the `-name` entries beside `"*"`. A tool the owner holds only
+ * behind its own owner's approval is included and reported: approving it passes up (#403). Without `"*"` the definition is returned as it is. `ownerTools` is
  * asked only when needed; undefined means this owner cannot list its tools.
  */
 export function expandApprovalTools(
@@ -363,8 +362,8 @@ export function expandApprovalTools(
   );
   const unusable = candidates.filter((name) => UNUSABLE_TOOL_NAME.test(name));
   const usable = candidates.filter((name) => !unusable.includes(name));
-  const ownerGated = usable.filter((name) => owner.gated.includes(name));
-  const gated = [...policy.names, ...usable.filter((name) => !ownerGated.includes(name))];
+  const gated = [...policy.names, ...usable];
+  const ownerGated = gated.filter((name) => owner.gated.includes(name));
   return {
     definition: { ...definition, frontmatter: { ...frontmatter, approvalTools: gated } },
     expansion: { gated, ownerGated, unusable },

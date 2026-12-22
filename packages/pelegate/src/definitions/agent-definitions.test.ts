@@ -408,13 +408,13 @@ test('approvalTools "*": gates what the owner holds and the child is not granted
 test('approvalTools "*": named entries stay gated, "-name" keeps a tool out', () => {
   const frontmatter = { tools: ["read"], approvalTools: ["*", "deploy", "-bash"] };
   assert.deepEqual(expand(frontmatter, ["read", "bash", "edit"]).tools, ["deploy", "edit"]);
-  // A named tool the owner also holds is gated once, and never reported as left out.
-  for (const gated of [[], ["bash"]])
+  // A named tool the owner also holds is gated once; one it needs approval for is reported.
+  for (const gated of [[], ["bash"]] as string[][])
     assert.deepEqual(
       expand({ tools: ["read"], approvalTools: ["*", "bash"] }, ["bash", "edit"], { gated }),
       {
         tools: ["bash", "edit"],
-        expansion: { gated: ["bash", "edit"], ownerGated: [], unusable: [] },
+        expansion: { gated: ["bash", "edit"], ownerGated: gated, unusable: [] },
       },
     );
   // noTools and noBuiltinTools take grants away; they do not exclude.
@@ -432,11 +432,11 @@ test('approvalTools "*": named entries stay gated, "-name" keeps a tool out', ()
   assert.deepEqual(expand(ungranted, ["bash"]).tools, ["bash"]);
 });
 
-test('approvalTools "*": a tool the owner holds only behind approval is left out and reported', () => {
+test('approvalTools "*": a tool the owner holds only behind approval is gated too, and reported', () => {
   const frontmatter = { tools: ["read"], approvalTools: ["*"] };
   assert.deepEqual(expand(frontmatter, ["read", "bash", "edit"], { gated: ["bash", "other"] }), {
-    tools: ["edit"],
-    expansion: { gated: ["edit"], ownerGated: ["bash"], unusable: [] },
+    tools: ["bash", "edit"],
+    expansion: { gated: ["bash", "edit"], ownerGated: ["bash"], unusable: [] },
   });
 });
 
