@@ -6,7 +6,7 @@
 import { UUID_PATTERN } from "../kinds/patterns.ts";
 import type { Attachment } from "../ports/records.ts";
 import type { Outcome, ServiceError } from "../ports/services.ts";
-import { utf8Bytes } from "./fan-in.ts";
+import { utf8Bytes } from "./bytes.ts";
 
 export const FILE_HANDOFF_GUIDANCE =
   "Pass user-supplied or already-available artifacts relevant to the " +

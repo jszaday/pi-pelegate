@@ -58,12 +58,6 @@ export const delegationSection = section({
     default: true,
     description: "Children keep running (outlive_parent) when the owner's terminal closes.",
   }),
-  settleTimeoutMs: ms({
-    default: 30000,
-    minimum: 1000,
-    maximum: 600000,
-    description: "Time to wait for a child to settle after an interrupt or stop request.",
-  }),
   interruptRecoveryGraceMs: ms({
     default: 60000,
     minimum: 1000,
