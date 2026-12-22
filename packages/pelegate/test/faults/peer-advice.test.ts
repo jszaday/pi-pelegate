@@ -27,6 +27,7 @@ async function queued(p: PeerWorld, alice: Session, bob: Session): Promise<strin
 }
 
 test("peer inbox record with no read permission: the alert names the EACCES cause and file, with no stop_agent", async (t) => {
+  if (process.getuid?.() === 0) return t.skip("root ignores the file mode this relies on");
   // The store's list() throws the raw fs error here, so no advice suffix reaches peers.ts; the
   // suffix form ("; ... or fix its permissions") is covered by the unit test in peers.test.ts.
   const p = peerWorld(t);
