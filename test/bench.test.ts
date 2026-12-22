@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { readKind } from "../scripts/bench/read-kinds.ts";
-import { compare } from "../scripts/bench/verdict.ts";
+import { compare, compareLatency, LATENCY_FLOOR_MS } from "../scripts/bench/verdict.ts";
 import { SMOKE_SHARDS, type Shard, shardScenarios } from "./support/bench-smoke.ts";
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -99,6 +99,77 @@ test("compare flags a counter that rises past the margin and not one within it",
   );
   assert.equal(rows.find((r) => r.counter === "a")?.verdict, "REGRESSION");
   assert.equal(rows.find((r) => r.counter === "b")?.verdict, "ok");
+});
+
+test("compareLatency flags a wait most samples pay, whatever one stray sample on either side does", () => {
+  const verdict = (base: number[], head: number[]) =>
+    compareLatency(
+      { units: 1, counters: {}, latencyMs: { lone: base } },
+      { units: 1, counters: {}, latencyMs: { lone: head } },
+    )[0]?.verdict;
+  const fast = [7, 8, 8, 9, 10];
+  const slow = [506, 507, 508, 509, 510];
+  assert.equal(verdict(fast, slow), "REGRESSION");
+  assert.equal(verdict(slow, fast), "better");
+  assert.equal(verdict([7, 8, 8, 9, 480], slow), "REGRESSION", "one slow base sample");
+  assert.equal(verdict(fast, [8, 507, 508, 509, 510]), "REGRESSION", "one fast head sample");
+  assert.equal(verdict([7, 8, 8, 9, 480], [8, 507, 508, 509, 510]), "REGRESSION", "both");
+  const delegate = [86, 88, 90, 92, 131];
+  assert.equal(
+    verdict(
+      delegate,
+      delegate.map((ms) => ms + 75),
+    ),
+    "REGRESSION",
+    "one more status poll, past an outlier",
+  );
+  assert.equal(verdict(fast, [7, 8, 9, 10, 900]), "ok", "one slow head sample");
+  const past = 9 + LATENCY_FLOOR_MS;
+  assert.equal(verdict(fast, [past, past, past, past, past]), "ok", "at the floor");
+  assert.equal(verdict([1000], [1090]), "ok", "within 10% of base");
+});
+
+test("compareLatency reports a step only one side sampled", () => {
+  const [row, ...rest] = compareLatency(
+    { units: 1, counters: {}, latencyMs: { lone: [5], gone: [] } },
+    { units: 1, counters: {} },
+  );
+  assert.deepEqual(rest, []);
+  assert.deepEqual(
+    [row?.step, row?.base?.median, row?.head, row?.verdict],
+    ["lone", 5, undefined, "one side only"],
+  );
+});
+
+test("a scenario's latencies are printed with their spread and a wide gap exits 1", () => {
+  const f = fixture({
+    "waits.ts": `
+import fs from "node:fs";
+import { join } from "node:path";
+export default {
+  name: "waits",
+  unit: "round",
+  async run(ctx) {
+    const ms = Number(fs.readFileSync(join(ctx.tree, "mode.txt"), "utf8"));
+    return { units: 1, counters: {}, latencyMs: { lone: [ms, ms + 1, ms + 9] } };
+  },
+};
+`,
+  });
+  try {
+    const fast = f.tree("5");
+    const slow = bench(f, fast, f.tree("505"));
+    assert.equal(slow.status, 1, slow.stdout + slow.stderr);
+    assert.match(
+      slow.stdout,
+      /lone\s+6 \[5-14\] n=3\s+506 \[505-514\] n=3\s+REGRESSION/,
+      slow.stdout,
+    );
+    const same = bench(f, fast, f.tree("9"));
+    assert.equal(same.status, 0, same.stdout + same.stderr);
+  } finally {
+    f.done();
+  }
 });
 
 test("one read swapped for 30 of any other fs API is flagged (every fs function is counted)", () => {

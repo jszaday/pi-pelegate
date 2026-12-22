@@ -3,16 +3,29 @@
 //   npm run bench -- --tree TREE            (single tree: print counters per unit of work)
 // Each scenario runs once per tree in a fresh child process (scenarios/NAME.ts via child.ts), so fs
 // counters and module caches never mix. Work counters are the verdict; timing (timing.ts, when
-// present) only confirms. Exit 0 when nothing regressed, 1 when a regression is flagged, 2 on a
+// present) only confirms, and a scenario's latencies are judged only far outside their spread
+// (verdict.ts). Exit 0 when nothing regressed, 1 when a regression is flagged, 2 on a
 // usage error or any failure to run (a crash never reads as a regression).
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { compare, FLOOR, perUnit, type ScenarioRun, TOLERANCE } from "./verdict.ts";
+import {
+  compare,
+  compareLatency,
+  FLOOR,
+  LATENCY_FLOOR_MS,
+  type LatencySpread,
+  perUnit,
+  type ScenarioRun,
+  spread,
+  TOLERANCE,
+} from "./verdict.ts";
 
 const CHILD_TIMEOUT_MS = 120_000;
+/** Column width of counter and step names. */
+const NAME_WIDTH = 18;
 
 type Outcome = ScenarioRun | { skipped: string };
 interface TimingRow {
@@ -108,6 +121,10 @@ function runChild(scenario: string, tree: string): Outcome {
 }
 
 const fmt = (n: number): string => (Number.isInteger(n) ? String(n) : n.toFixed(2));
+const fmtSpread = (s: LatencySpread | undefined): string =>
+  s === undefined
+    ? "-"
+    : `${s.median.toFixed(0)} [${s.min.toFixed(0)}-${s.max.toFixed(0)}] n=${s.n}`;
 
 async function main(): Promise<void> {
   const started = Date.now();
@@ -126,9 +143,13 @@ async function main(): Promise<void> {
       note(`== ${name} (per ${unit})`);
       if ("skipped" in r) note(`  n/a: ${r.skipped}`);
       else
-        for (const [k, v] of Object.entries(perUnit(r)).sort()) note(`  ${k.padEnd(14)} ${fmt(v)}`);
+        for (const [k, v] of Object.entries(perUnit(r)).sort())
+          note(`  ${k.padEnd(NAME_WIDTH)} ${fmt(v)}`);
       if (!("skipped" in r) && r.wallMs !== undefined)
-        note(`  ${"wall ms".padEnd(14)} ${fmt(r.wallMs / r.units)} (shown, not judged)`);
+        note(`  ${"wall ms".padEnd(NAME_WIDTH)} ${fmt(r.wallMs / r.units)} (shown, not judged)`);
+      if (!("skipped" in r))
+        for (const [step, samples] of Object.entries(r.latencyMs ?? {}).sort())
+          note(`  ${`${step} ms`.padEnd(NAME_WIDTH)} ${fmtSpread(spread(samples))}`);
       results.push({ scenario: name, unit, tree: treeArg, outcome: r });
       continue;
     }
@@ -146,24 +167,42 @@ async function main(): Promise<void> {
     }
     const rows = compare(base, head);
     note(
-      `  ${"counter".padEnd(14)} ${"base".padStart(9)} ${"head".padStart(9)} ${"ratio".padStart(7)}  verdict`,
+      `  ${"counter".padEnd(NAME_WIDTH)} ${"base".padStart(9)} ${"head".padStart(9)} ${"ratio".padStart(7)}  verdict`,
     );
     for (const r of rows) {
       if (r.base === 0 && r.head === 0) continue;
       const ratio = r.ratio === null ? (r.head === 0 ? "-" : "inf") : r.ratio.toFixed(2);
       note(
-        `  ${r.counter.padEnd(14)} ${fmt(r.base).padStart(9)} ${fmt(r.head).padStart(9)} ${ratio.padStart(7)}  ${r.verdict}`,
+        `  ${r.counter.padEnd(NAME_WIDTH)} ${fmt(r.base).padStart(9)} ${fmt(r.head).padStart(9)} ${ratio.padStart(7)}  ${r.verdict}`,
       );
     }
     if (base.wallMs !== undefined && head.wallMs !== undefined) {
       const [b, h] = [base.wallMs / base.units, head.wallMs / head.units];
       note(
-        `  ${"wall ms".padEnd(14)} ${fmt(b).padStart(9)} ${fmt(h).padStart(9)} ${(b === 0 ? "-" : (h / b).toFixed(2)).padStart(7)}  shown, not judged`,
+        `  ${"wall ms".padEnd(NAME_WIDTH)} ${fmt(b).padStart(9)} ${fmt(h).padStart(9)} ${(b === 0 ? "-" : (h / b).toFixed(2)).padStart(7)}  shown, not judged`,
       );
     }
-    const bad = rows.filter((r) => r.verdict === "REGRESSION");
+    const latency = compareLatency(base, head);
+    if (latency.length > 0)
+      note(
+        `  latency, ms: median [min-max]; flagged when head's lower quartile is above base's upper quartile by more than max(${TOLERANCE * 100}% of base, ${LATENCY_FLOOR_MS} ms)`,
+      );
+    for (const l of latency)
+      note(
+        `  ${l.step.padEnd(NAME_WIDTH)} ${fmtSpread(l.base).padStart(22)} ${fmtSpread(l.head).padStart(22)}  ${l.verdict}`,
+      );
+    const bad = [
+      ...rows.filter((r) => r.verdict === "REGRESSION").map((r) => r.counter),
+      ...latency.filter((l) => l.verdict === "REGRESSION").map((l) => `latency.${l.step}`),
+    ];
     if (bad.length > 0) flagged = true;
-    results.push({ scenario: name, unit, rows, flagged: bad.map((r) => r.counter) });
+    results.push({
+      scenario: name,
+      unit,
+      rows,
+      ...(latency.length > 0 ? { latency } : {}),
+      flagged: bad,
+    });
   }
 
   let timing: TimingRow[] | undefined;
@@ -195,6 +234,7 @@ async function main(): Promise<void> {
           head: headArg,
           tolerance: TOLERANCE,
           floor: FLOOR,
+          latencyFloorMs: LATENCY_FLOOR_MS,
           wallMs,
           flagged,
           scenarios: results,
