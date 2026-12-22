@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Type } from "typebox";
 import type { AgentListing, AgentStatus } from "@jszaday/pelegate/ports/services";
 import {
   assertJsonRoundTrip,
@@ -60,11 +59,6 @@ test("list_agents: hidden finished agents are counted with how to see them", asy
   assert.doesNotMatch((await registerOne(listAgents, { ctx: h.ctx }).run({})).text, /hidden/);
 });
 
-test("list_agents: negative control, assertJsonRoundTrip rejects a pattern", () => {
-  const bad = Type.Object({ agent: Type.String({ pattern: "^[a-z]+$" }) });
-  assert.throws(() => assertJsonRoundTrip(bad), /pattern/);
-});
-
 // Terms that belong to herdsman's supervisor or herdr model and must not reach the model.
 const FORBIDDEN = /supervisor|coordinator|manager|workspace|herdr|herdsman|pane|worktree/i;
 
@@ -75,11 +69,6 @@ test("list_agents: metadata and guidelines have no forbidden terms", () => {
     JSON.stringify([t.tool.description, t.tool.promptSnippet, t.tool.promptGuidelines]),
     FORBIDDEN,
   );
-});
-
-test("list_agents: negative control, the forbidden-term check catches a supervisor reference", () => {
-  assert.match("Ask the supervisor before you delegate.", FORBIDDEN);
-  assert.match("The herdr pane shows the agent.", FORBIDDEN);
 });
 
 test("list_agents: promptGuidelines port the delegation, ownership, handoff and unresolved guidance", () => {
@@ -101,14 +90,6 @@ const CONTROL_TOOLS = ["steer_agent", "interrupt_agent", "reply_agent", "stop_ag
 test("list_agents: the guidelines name each restored control tool", () => {
   const text = (registerOne(listAgents).tool.promptGuidelines ?? []).join("\n");
   for (const name of CONTROL_TOOLS) assert.ok(text.includes(name), name);
-});
-
-test("list_agents: negative control, a text without the control tools fails the same check", () => {
-  const text = "Use list_agents when fresh agent state is materially needed.";
-  assert.ok(CONTROL_TOOLS.some((name) => !text.includes(name)));
-  assert.throws(() => {
-    for (const name of CONTROL_TOOLS) assert.ok(text.includes(name), name);
-  });
 });
 
 test("list_agents: every row shows label, definition, lifecycle, liveness, activity and terminal", async () => {

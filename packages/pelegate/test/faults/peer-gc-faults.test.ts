@@ -363,6 +363,7 @@ test("an unreadable live inbox holds back trimming of its other processed messag
 });
 
 test("an inbox the sweep cannot delete from is reported with its path and does not stop later entries", (t) => {
+  if (process.getuid?.() === 0) return t.skip("root ignores the file mode this relies on");
   // Source: FM-12 (permissions); EACCES inside store.delete / remove.
   const p = peerWorld(t);
   const stuck = "aaaaaaaa-0000-4000-8000-0000000000c1"; // sorts first

@@ -1,8 +1,8 @@
 // The smoke check of the journal-sparse-watch bench scenario (#275): every write discovered with a
 // latency, at the follower's poll or its early wake (#310), with its follow-up covering that poll.
-// The scenario runs in this tree's own mode, journal, the only one since #320. The checks of what it
-// counts as missed are in test/bench-sparse-history-missed.test.ts and
-// test/bench-sparse-history-stall.test.ts: test/support/bench-sparse.ts says why each has its own file.
+// The scenario runs in this tree's own mode, journal, the only one since #320. The check of what it
+// counts as missed is in test/bench-sparse-history-stall.test.ts: test/support/bench-sparse.ts says why
+// each has its own file.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { runSparse, TOTAL_COUNTER } from "./support/bench-sparse.ts";

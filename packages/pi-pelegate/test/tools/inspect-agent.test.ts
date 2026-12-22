@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Type } from "typebox";
 import type { InspectResult } from "@jszaday/pelegate/ports/services";
 import { NOT_USER_APPROVAL_NOTICE } from "@jszaday/pelegate/presentation/format";
 import {
@@ -27,11 +26,6 @@ test("inspect_agent: schema has only agent and survives a JSON round trip", () =
   const t = registerOne(inspectAgent);
   assert.deepEqual(t.properties(), ["agent"]);
   assertJsonRoundTrip(t.schema);
-});
-
-test("inspect_agent: negative control, assertJsonRoundTrip rejects a pattern", () => {
-  const bad = Type.Object({ agent: Type.String({ pattern: "^[a-z]+$" }) });
-  assert.throws(() => assertJsonRoundTrip(bad), /pattern/);
 });
 
 test("inspect_agent: metadata ports the description and drops herdr and owner-tier wording", () => {

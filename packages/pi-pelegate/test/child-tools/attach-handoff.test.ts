@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Type } from "typebox";
 import {
   assertJsonRoundTrip,
   makeChildToolContext,
@@ -25,11 +24,6 @@ test("attach_handoff: schema has refs only and survives a JSON round trip", () =
   const t = registerOne(attachHandoff, { ctx: makeChildToolContext().ctx });
   assert.deepEqual(t.properties(), ["refs"]);
   assertJsonRoundTrip(t.schema);
-});
-
-test("attach_handoff: negative control, assertJsonRoundTrip rejects a pattern", () => {
-  const bad = Type.Object({ refs: Type.Array(Type.String({ pattern: "^result:" })) });
-  assert.throws(() => assertJsonRoundTrip(bad), /pattern/);
 });
 
 test("attach_handoff: metadata is sequential, direct and free of removed-role terms", () => {

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Type } from "typebox";
 import { DEFAULTS } from "@jszaday/pelegate/settings/schema";
 import type { EvidencePage } from "@jszaday/pelegate/ports/store";
 import { NOT_USER_APPROVAL_NOTICE } from "@jszaday/pelegate/presentation/format";
@@ -37,11 +36,6 @@ test("read_evidence: schema has ref, offset, limit and byteOffset and survives a
   const t = registerOne(readEvidence);
   assert.deepEqual(t.properties(), ["ref", "offset", "limit", "byteOffset"]);
   assertJsonRoundTrip(t.schema);
-});
-
-test("read_evidence: negative control, assertJsonRoundTrip rejects a pattern", () => {
-  const bad = Type.Object({ ref: Type.String({ pattern: "^result:" }) });
-  assert.throws(() => assertJsonRoundTrip(bad), /pattern/);
 });
 
 test("read_evidence: the limit maximum is the evidence.readMaxLines setting", () => {

@@ -1668,7 +1668,8 @@ test("watch sees a change through fs.watch before any poll (real clock, poll set
   }
 });
 
-test("watch logs an unreadable directory once, with the directory and the action, then once when it recovers", () => {
+test("watch logs an unreadable directory once, with the directory and the action, then once when it recovers", (t) => {
+  if (process.getuid?.() === 0) return t.skip("root ignores the file mode this relies on");
   const logger = new CapturingLogger();
   const store = new FileMailboxStore({
     mailboxRoot: ws.mailboxRoot,

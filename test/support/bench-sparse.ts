@@ -1,8 +1,8 @@
-// The bench child runner of the journal-sparse-* smoke tests (#275), in five files:
+// The bench child runner of the journal-sparse-* smoke tests (#275), in four files:
 // - the poll scenario: test/bench-sparse-history.test.ts (with the bench world) and
 //   test/bench-sparse-history-journal.test.ts (its journal checks, #281);
 // - the watch scenario: test/bench-sparse-history-watch.test.ts (discovery),
-//   test/bench-sparse-history-missed.test.ts and test/bench-sparse-history-stall.test.ts (misses).
+//   test/bench-sparse-history-stall.test.ts (misses).
 //
 // The runner's 10 s limit holds for each test, and on Node 22.19 for the whole file too. A child costs
 // about 1 s of CPU, most of it loading the production modules, and takes several times that when busy

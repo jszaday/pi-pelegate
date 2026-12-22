@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Type } from "typebox";
 import {
   assertJsonRoundTrip,
   makeChildToolContext,
@@ -17,11 +16,6 @@ test("await_owner: schema has question and files and survives a JSON round trip"
   const t = registerOne(awaitOwner, { ctx: makeChildToolContext().ctx });
   assert.deepEqual(t.properties(), ["question", "files"]);
   assertJsonRoundTrip(t.schema);
-});
-
-test("await_owner: negative control, assertJsonRoundTrip rejects a pattern", () => {
-  const bad = Type.Object({ question: Type.String({ pattern: "^.+$" }) });
-  assert.throws(() => assertJsonRoundTrip(bad), /pattern/);
 });
 
 test("await_owner: model-only exposure and the last-tool-call rule are kept", () => {

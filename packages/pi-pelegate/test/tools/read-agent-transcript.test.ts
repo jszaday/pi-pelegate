@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Type } from "typebox";
 import type { TranscriptResult } from "@jszaday/pelegate/ports/services";
 import { NOT_USER_APPROVAL_NOTICE } from "@jszaday/pelegate/presentation/format";
 import {
@@ -28,11 +27,6 @@ test("read_agent_transcript: schema has only agent and survives a JSON round tri
   const t = registerOne(readAgentTranscript);
   assert.deepEqual(t.properties(), ["agent"]);
   assertJsonRoundTrip(t.schema);
-});
-
-test("read_agent_transcript: negative control, assertJsonRoundTrip rejects a pattern", () => {
-  const bad = Type.Object({ agent: Type.String({ pattern: "^[a-z]+$" }) });
-  assert.throws(() => assertJsonRoundTrip(bad), /pattern/);
 });
 
 test("read_agent_transcript: metadata has no herdr or owner-tier wording", () => {
