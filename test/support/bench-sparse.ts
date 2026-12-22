@@ -1,10 +1,13 @@
-// The bench child runner of the journal-sparse-* smoke tests (#275):
-// test/bench-sparse-history.test.ts (the poll scenario and the bench world),
-// test/bench-sparse-history-watch.test.ts (the watch scenario) and
-// test/bench-sparse-history-journal.test.ts (the poll scenario's journal checks, #281). Several files,
-// so each stays well inside the per-file timeout under a loaded suite: each child costs about 2 s of
-// CPU (loading the production modules and running the scenario), so a test runs one child at a
-// time, and the watch children wait on real time.
+// The bench child runner of the journal-sparse-* smoke tests (#275), in five files:
+// - the poll scenario: test/bench-sparse-history.test.ts (with the bench world) and
+//   test/bench-sparse-history-journal.test.ts (its journal checks, #281);
+// - the watch scenario: test/bench-sparse-history-watch.test.ts (discovery),
+//   test/bench-sparse-history-missed.test.ts and test/bench-sparse-history-stall.test.ts (misses).
+//
+// The runner's 10 s limit holds for each test, and on Node 22.19 for the whole file too. A child costs
+// about 1 s of CPU, most of it loading the production modules, and takes several times that when busy
+// processes share the cores. So a test runs one child at a time, and the watch checks, whose children
+// also wait on real time, have one child per file (#399).
 import assert from "node:assert/strict";
 import { PARAMS_ENV } from "../../scripts/bench/sparse-history-world.ts";
 import { runBenchChild } from "./bench-child.ts";

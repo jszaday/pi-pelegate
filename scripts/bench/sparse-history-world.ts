@@ -611,6 +611,25 @@ function writeHistory(
   utimesSync(root, old, old);
 }
 
+/** The owner side's methods the world wraps or calls. */
+const OWNER_METHODS = [
+  "start",
+  "stopServices",
+  "coalescer.deliver",
+  "coalescer.stop",
+  "status.all",
+  "status.noteMailboxChange",
+  "status.onChange",
+  "status.status",
+];
+
+/** Those of `OWNER_METHODS` a tree's owner side lacks: an older tree has not got all of them. */
+export function missingMethods(side: any): string[] {
+  return OWNER_METHODS.filter(
+    (path) => typeof path.split(".").reduce((at, key) => at?.[key], side) !== "function",
+  );
+}
+
 /**
  * Builds the tree and the owner. `fakeClock`: the poll scenario's deterministic clock (time moves
  * only when the scenario advances it); otherwise the real clock. `settingsPatch` is applied over
@@ -748,6 +767,8 @@ export async function openSparseWorld(
     alert: (text: string) => problems.push(`alert: ${text}`),
   };
   const side = owner.side({ hc, notifier });
+  const missing = missingMethods(side);
+  if (missing.length > 0) return { skipped: `this tree's owner side has no ${missing.join(", ")}` };
 
   // Discovery: the owner watcher hands a record to the owner's notices (the coalescer, before any
   // window), and the status view shows a state write's usage.

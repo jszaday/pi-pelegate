@@ -24,8 +24,8 @@ const COUNTED: Record<string, (perUnit: Record<string, number>) => void> = {
 
 smokeShard("journal", {
   env: { PELEGATE_BENCH_JOURNAL: "real" },
-  // test/bench-sparse-history.test.ts and test/bench-sparse-history-watch.test.ts run these at
-  // smoke size, in several modes, with the checks of what they measure.
+  // The files test/support/bench-sparse.ts lists run these at smoke size, with the checks of what
+  // they measure.
   coveredElsewhere: ["journal-sparse-poll", "journal-sparse-watch"],
   check(name, result) {
     COUNTED[name]?.(perUnit(result as ScenarioRun));

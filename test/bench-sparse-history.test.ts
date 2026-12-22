@@ -1,6 +1,6 @@
 // Smoke checks of the journal-sparse-poll bench scenario (#275) and of the bench world both sparse
-// scenarios share; journal-sparse-watch's are in test/bench-sparse-history-watch.test.ts
-// (test/support/bench-sparse.ts says why). The journal smoke shard
+// scenarios share; journal-sparse-watch's are in files of their own
+// (test/support/bench-sparse.ts lists them and says why). The journal smoke shard
 // (test/bench-smoke-journal.test.ts) leaves the two scenarios to these files, which run them in
 // this tree's own mode (journal, the only one since #320) and assert what they measure: every
 // write discovered with a latency and the owner's counters per tick (the journal's own checks, the
@@ -9,10 +9,11 @@
 // the bench world a wrong run would not show: the owner's counters exclude the writers' work (the
 // meter itself, and a window in which the owner has nothing to write), a message is found only by
 // its own marker, a state write is discovered once its usage or a higher one is shown, the count of
-// undiscovered writes is live, latency stays within the poll schedule, a mode the tree lacks is
-// skipped, and bad parameters are refused. The grid over tree sizes is scripts/bench/sparse-history-report.ts's job.
+// undiscovered writes is live, latency stays within the poll schedule, a mode or an owner side method
+// the tree lacks is skipped, and bad parameters are refused. The grid over tree sizes is
+// scripts/bench/sparse-history-report.ts's job.
 //
-// CPU budget (#375): each bench child costs about 2 s of CPU at smoke size (it loads the production
+// CPU budget (#375): each bench child costs about 1 s of CPU at smoke size (it loads the production
 // modules; the scenario runs on a fake clock and waits on no real time) against the suite's 10 s
 // per-test timeout, so a test runs one child at a time, never two at once.
 import assert from "node:assert/strict";
@@ -24,6 +25,7 @@ import { DEFAULTS as SETTINGS } from "../packages/pelegate/src/settings/schema.t
 import type { Counters } from "../scripts/bench/counters.ts";
 import {
   messageMarker,
+  missingMethods,
   openSparseWorld,
   OwnerMeter,
   PARAMS_ENV,
@@ -113,6 +115,22 @@ test("a mode this tree lacks is skipped, never run as another mode; by default t
   assert.ok(!("skipped" in world), "the tree's own mode runs");
   assert.equal(world.p.mode, "journal");
   await world.stop();
+});
+
+test("an owner side without a method the bench world drives is named, all of its gaps at once", () => {
+  const method = () => undefined;
+  const coalescer = { deliver: method, stop: method };
+  const status = { all: method, noteMailboxChange: method, onChange: method, status: method };
+  const side = { start: method, stopServices: method, coalescer, status };
+  assert.deepEqual(missingMethods(side), []);
+  // v0.3.0's status tracker (#396): openSparseWorld skips on it instead of throwing.
+  const { noteMailboxChange: _, ...older } = status;
+  assert.deepEqual(missingMethods({ ...side, status: older }), ["status.noteMailboxChange"]);
+  assert.deepEqual(missingMethods({ ...side, coalescer: undefined, status: older }), [
+    "coalescer.deliver",
+    "coalescer.stop",
+    "status.noteMailboxChange",
+  ]);
 });
 
 test("latency percentiles are nearest-rank", () => {

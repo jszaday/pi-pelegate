@@ -141,7 +141,7 @@ test("compareLatency reports a step only one side sampled", () => {
   );
 });
 
-test("a scenario's latencies are printed with their spread and a wide gap exits 1", () => {
+test("a scenario's latencies are printed with the quartiles the verdict compares and a wide gap exits 1", () => {
   const f = fixture({
     "waits.ts": `
 import fs from "node:fs";
@@ -151,7 +151,7 @@ export default {
   unit: "round",
   async run(ctx) {
     const ms = Number(fs.readFileSync(join(ctx.tree, "mode.txt"), "utf8"));
-    return { units: 1, counters: {}, latencyMs: { lone: [ms, ms + 1, ms + 9] } };
+    return { units: 1, counters: {}, latencyMs: { lone: [ms, ms + 2, ms + 10] } };
   },
 };
 `,
@@ -162,7 +162,7 @@ export default {
     assert.equal(slow.status, 1, slow.stdout + slow.stderr);
     assert.match(
       slow.stdout,
-      /lone\s+6 \[5-14\] n=3\s+506 \[505-514\] n=3\s+REGRESSION/,
+      /lone\s+7 \[6-11\] n=3\s+507 \[506-511\] n=3\s+REGRESSION/,
       slow.stdout,
     );
     const same = bench(f, fast, f.tree("9"));
