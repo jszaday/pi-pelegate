@@ -119,3 +119,44 @@ test("a denial blocks the call with the owner's reason; feature off registers no
   )) as { isError?: boolean; text?: string };
   assert.equal(again.isError, true);
 });
+
+test('approvalTools "*": gates the owner\'s tools, and not those an agent holds behind approval', async (t) => {
+  const world = rootWorld(t);
+  world.writeSettings({ tools: { namePrefix: "pg_" } });
+  world.writeDefinition("mid", { tools: ["read"], approvalTools: ["*"], agents: ["leaf"] });
+  world.writeDefinition("leaf", { tools: ["ls"], approvalTools: ["*"] });
+  const children = new Map<string, RootProcess>();
+  world.beforeStart = (process) => {
+    // Another extension's tools; pi would also activate the names a child's --tools holds.
+    if (process.role === "owner") process.pi.active.push("read", "bash", "deploy");
+    else {
+      children.set(process.label!, process);
+      process.pi.active.push("read", "bash", "deploy", "todo");
+    }
+  };
+  let nested: { text: string; isError: boolean; details: unknown } | undefined;
+  world.script = async (child) => {
+    if (child.label !== "mid") return;
+    nested = await child.pi.callTool("pg_delegate_agent", { definition: "leaf", task: "go" });
+  };
+  const owner = await world.startOwner();
+  const launched = (await world.drive(
+    owner.pi.callTool("pg_delegate_agent", { definition: "mid", task: "go" }),
+  )) as { text: string; details: { approvalExpansion?: unknown } };
+  // No pelegate tool (prefixed) is offered, whoever holds it.
+  assert.match(
+    launched.text,
+    /approval \("\*"\): its calls to bash, deploy wait for your answer\./,
+  );
+  assert.deepEqual(launched.details.approvalExpansion, {
+    gated: ["bash", "deploy"],
+    ownerGated: [],
+    unusable: [],
+  });
+  await world.until(() => nested !== undefined);
+  assert.equal(children.get("mid")!.env.PELEGATE_APPROVAL_TOOLS, "bash,deploy");
+  // mid holds bash and deploy only behind the root's approval, so it cannot approve them for leaf.
+  assert.equal(nested!.isError, false, nested!.text);
+  assert.equal(children.get("leaf")!.env.PELEGATE_APPROVAL_TOOLS, "read,todo");
+  assert.match(nested!.text, /need approval for them yourself: bash, deploy\./);
+});

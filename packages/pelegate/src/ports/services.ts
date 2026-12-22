@@ -10,7 +10,7 @@
 //   lists "stop with descendants" under T2.4; the lead assigns the implementation.
 // - Agents are addressed by label, unique per owner.
 
-import type { DefinitionSummary } from "./definitions.ts";
+import type { ApprovalExpansion, DefinitionSummary } from "./definitions.ts";
 import type { HcInterruptResult, HcStatusState, TerminalId } from "./hc.ts";
 import type {
   AgentLifecycle,
@@ -121,6 +121,8 @@ export interface DelegateResult {
   model?: string;
   /** Where the model came from. Thinking levels are not covered. */
   modelSource: ModelSource;
+  /** What `approvalTools: ["*"]` became; absent when the definition does not use it (#377). */
+  approvalExpansion?: ApprovalExpansion;
   /** Non-fatal notes, such as a skipped attachment. */
   warnings: string[];
 }

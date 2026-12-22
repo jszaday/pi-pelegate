@@ -1,7 +1,8 @@
 // The child side of owner approval for gated tool calls (#235; docs/design-tool-approval.md).
 // Decisions:
-// - One held call at most. pi preflights the calls of one assistant message in turn, so a second
-//   request while one is pending cannot happen through pi's loop; it is denied with a cause, not queued.
+// - One held call at most. pi preflights the calls of one assistant message in turn, but the calls
+//   a codemode script makes in parallel reach the gate together; a second request while one is
+//   pending is denied with a cause, not queued.
 // - Every path that does not end in an owner's approval ends in a denial that states the cause: a
 //   gated call never runs because something is missing, late or broken (fail closed).
 // - The state field (`pendingApproval`) is set before the wait and cleared by whatever ends it, in

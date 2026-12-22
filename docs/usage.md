@@ -51,7 +51,7 @@ tools: [read, bash]
 Review the change you are given. Report each finding with the file and the evidence.
 ```
 
-**Tools that need the owner's approval.** A pi definition can list tools in `approvalTools` (exact names, composing with `+name`/`-name` like `tools`). The child may call them, but each call is held until its owner agent answers with `answer_tool_call`; an unanswered call is denied after `approval.waitMs`. A name that is also granted (`tools`, a required pelegate tool) or excluded (`excludeTools`) is a definition error naming both fields, and a `harness: claude` definition with `approvalTools` is refused at launch (#236). The owner agent answers, not the user. A gate is only as strong as the child's other grants: a child with an ungated write tool or shell can write records into its own mailbox, and the child runtime does not authenticate the answer's sender, the same as for the existing record kinds. Design: `docs/design-tool-approval.md`.
+**Tools that need the owner's approval.** A pi definition can list tools in `approvalTools` (exact names, or `"*"`, see below; composing with `+name`/`-name` like `tools`). The child may call them, but each call is held until its owner agent answers with `answer_tool_call`; an unanswered call is denied after `approval.waitMs`. A name that is also granted (`tools`, a required pelegate tool) or excluded (`excludeTools`) is a definition error naming both fields, and a `harness: claude` definition with `approvalTools` is refused at launch (#236). The owner agent answers, not the user. A gate is only as strong as the child's other grants: a child with an ungated write tool or shell can write records into its own mailbox, and the child runtime does not authenticate the answer's sender, the same as for the existing record kinds. Design: `docs/design-tool-approval.md`.
 
 ```markdown
 ---
@@ -61,6 +61,25 @@ tools: [read]
 approvalTools: [bash]
 ---
 ```
+
+`approvalTools: ["*"]` (keep the quotes; YAML reads a bare `*` as an alias) gates every tool the launching owner holds that the agent is not granted. The list is taken at each launch and resume, and the `delegate_agent` result names what it became.
+
+```markdown
+---
+name: junior
+description: Reads on its own; asks its owner before anything else.
+tools: [read]
+approvalTools: ["*", "-write"]
+---
+```
+
+- `tools` must list the granted tools by plain name (`tools: []` grants none). Otherwise what the agent already has cannot be listed, `list_agents` warns, and the launch is refused.
+- To keep a tool out altogether, use `excludeTools` or a `-name` beside `"*"`, as above. A `-name` in `tools` only takes the grant away, so `"*"` then gates that tool. An overlay whose `approvalTools` has a plain entry replaces the whole list, `-name` entries included.
+- pelegate's own tools are never included, and neither are tools the owner itself needs approval for. The launch result names the latter.
+- Under pi's default MCP setup (tools reached through `codemode`), `"*"` covers no MCP tools. Name those you want gated.
+- The match is by name. If another extension replaces the owner's `bash`, the agent may still run pi's own `bash` after an approval.
+- Every ungranted call then asks the owner, so grant the tools the agent uses all the time, and approve with `scope: "run"` where one decision can cover the assignment. An agent with an ungated shell or write tool can get round the gate, as described above, however long the gated list is.
+- A Claude Code owner cannot use `"*"`: pelegate cannot list its tools for a pi agent.
 
 The bundled `generalist` sets only `inheritProjectContext` and `inheritSkills`, because pelegate's loader otherwise defaults to no context files (`--no-context-files`) and no skills (`--no-skills`). It sets no `tools`, `noExtensions`, `noSkills` or `extensions`, so the child gets pi's default tools and discovers the user's extensions. Every other field is documented in `packages/pelegate/src/definitions/agent-definitions.ts`. Earlier versions bundled `implementer`, `researcher`, `reviewer`, `scout`, `ship` and `validator`; recreate any you used as your own definitions.
 

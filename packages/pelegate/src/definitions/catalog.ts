@@ -13,14 +13,17 @@ import type {
   DefinitionSource,
   LaunchPlan,
   LaunchPlanOptions,
+  OwnerTools,
 } from "../ports/definitions.ts";
 import type { Settings } from "../settings/schema.ts";
 import {
   approvalToolNames,
+  approvalWildcardProblem,
   bodyModeOf,
   composeFrontmatter,
   contextInheritance,
   definitionEnabled,
+  expandApprovalTools,
   isThinkingLevel,
   mergeBody,
   unknownFrontmatterFields,
@@ -55,6 +58,8 @@ export interface DefinitionCatalogOptions {
   loadContextFiles?(cwd: string): Promise<readonly ContextFileRef[]>;
   /** Tools the policy of `definition` may never remove (the child's own pelegate tools). */
   requiredTools?(definition: AgentDefinition): readonly string[];
+  /** The launching owner's tools, for `approvalTools: ["*"]`; absent when they cannot be listed. */
+  ownerTools?(): OwnerTools;
   /** Where private prompt files are created. Defaults to the OS temp directory. */
   tempRoot?: string;
 }
@@ -215,6 +220,11 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
       .map(withDefaults)
       .sort((left, right) => left.name.localeCompare(right.name));
     const names = new Set(effective.map((definition) => definition.name));
+    // A warning, not an invalid definition: an overlay skipped as invalid would run its base.
+    for (const definition of effective) {
+      const problem = approvalWildcardProblem(definition);
+      if (problem) warnings.push(`${definition.path}: ${problem} Launching it will fail.`);
+    }
     for (const definition of effective)
       for (const reference of definition.frontmatter.agents ?? [])
         if (!names.has(reference))
@@ -261,10 +271,13 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
     return out + body.slice(cursor);
   }
 
-  async function plan(
-    definition: AgentDefinition,
-    request: LaunchPlanOptions,
-  ): Promise<LaunchPlan> {
+  async function plan(requested: AgentDefinition, request: LaunchPlanOptions): Promise<LaunchPlan> {
+    const requiredTools = options.requiredTools?.(requested) ?? [];
+    // From here on only exact names: the arguments and the plan's approvalTools share this list.
+    const { definition, expansion } = expandApprovalTools(requested, {
+      ownerTools: () => options.ownerTools?.(),
+      requiredTools,
+    });
     const { delegation } = options.getSettings();
     if (request.model !== undefined) assertModelOverrideAllowed(request.model, delegation);
     if (request.thinking !== undefined && !isThinkingLevel(request.thinking))
@@ -316,9 +329,14 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
         ...(claude && body ? { bodyPrompt: body } : {}),
         ...(contextFiles === undefined ? {} : { contextFiles }),
         skillPaths: skillRefs.map((skill) => skill.path),
-        requiredTools: options.requiredTools?.(definition) ?? [],
+        requiredTools,
       });
-      return { args, approvalTools: approvalToolNames(definition.frontmatter), dispose };
+      return {
+        args,
+        approvalTools: approvalToolNames(definition.frontmatter),
+        ...(expansion === undefined ? {} : { approvalExpansion: expansion }),
+        dispose,
+      };
     } catch (error) {
       await dispose();
       throw error;

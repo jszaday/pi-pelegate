@@ -9,6 +9,7 @@ import {
   fromOutcome,
   invalidParameter,
 } from "../presentation/format.ts";
+import { expansionLines } from "../presentation/approval.ts";
 
 const resumeParameters = Type.Object(
   {
@@ -51,6 +52,7 @@ function formatResumed(r: DelegateResult) {
   const lines = [
     `Resumed ${r.definition} agent "${r.label}". Its result and questions arrive as messages; do not poll.`,
     r.model === undefined ? `model: ${r.modelSource}` : `model: ${r.model} (${r.modelSource})`,
+    ...expansionLines(r.approvalExpansion),
     ...r.warnings.map((w) => `Warning: ${w}`),
   ];
   return {
@@ -66,6 +68,7 @@ function formatResumed(r: DelegateResult) {
       cwd: r.cwd,
       sessionId: r.sessionId,
       attachCommand: r.attachCommand,
+      ...(r.approvalExpansion === undefined ? {} : { approvalExpansion: r.approvalExpansion }),
       warnings: r.warnings,
     },
   };

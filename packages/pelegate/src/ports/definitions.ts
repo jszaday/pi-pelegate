@@ -14,7 +14,8 @@ export interface DefinitionFrontmatter {
   excludeTools?: string[];
   /**
    * Tools gated for the owner's approval (#235): the model can call them, and each call is held
-   * until the owner decides. Exact names; composes with `+name`/`-name` like `tools`.
+   * until the owner decides. Exact names; composes with `+name`/`-name` like `tools`. `"*"` alone
+   * stands for every tool the owner holds that the child is not granted (#377).
    */
   approvalTools?: string[];
   noTools?: boolean;
@@ -70,6 +71,24 @@ export interface LaunchPlanOptions {
   thinking?: string;
 }
 
+/** The launching owner's tools, as `approvalTools: ["*"]` sees them (#377). */
+export interface OwnerTools {
+  /** Its active tools, without pelegate's own. */
+  held: readonly string[];
+  /** Tools it holds only behind its own owner's approval. */
+  gated: readonly string[];
+}
+
+/** What `approvalTools: ["*"]` became for one launch (#377). */
+export interface ApprovalExpansion {
+  /** Every gated name, those the definition lists by name included. */
+  gated: string[];
+  /** Left out: the owner itself needs approval for them. */
+  ownerGated: string[];
+  /** Left out: names that cannot be passed to the child as one exact name. */
+  unusable: string[];
+}
+
 /**
  * The definition's contribution to `terminal.run` argv (design section 4.3: "...definition args").
  * Prompt files are written private to the user; `dispose` removes them after the child started.
@@ -81,6 +100,8 @@ export interface LaunchPlan {
    * that `args` adds to the child's tools, which the child is told so it gates exactly them.
    */
   approvalTools?: string[];
+  /** Present when the definition's `approvalTools` held `"*"`: what it became. */
+  approvalExpansion?: ApprovalExpansion;
   dispose(): Promise<void>;
 }
 
