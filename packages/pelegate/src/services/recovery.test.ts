@@ -636,15 +636,16 @@ test("gc (A9 negative control): an orphan inside its TTL, or with the TTL disabl
   assert.equal(disabled.w.hc.peek(o2.term!.address)?.state, "live");
 });
 
-test("gc (A9): an orphan with recent activity is left running, however old its last state write", async (t) => {
-  const { w, recovery } = setup(t);
-  const now = w.clock.now();
-  const o = await orphan(w, {
-    state: { updatedAt: now - w.settings.delegation.orphanTtlMs - 1, lastActivityAt: now },
-  });
-  const report = await drive(w, () => recovery.collectGarbage());
-  assert.deepEqual(report.reclaimedOrphans, []);
-  assert.equal(w.hc.peek(o.term!.address)?.state, "live");
+test("gc (A9): an orphan is left running while either its activity or its last state write is recent", async (t) => {
+  for (const recent of ["lastActivityAt", "updatedAt"]) {
+    const { w, recovery } = setup(t);
+    const now = w.clock.now();
+    const old = now - w.settings.delegation.orphanTtlMs - 1;
+    const o = await orphan(w, { state: { updatedAt: old, lastActivityAt: old, [recent]: now } });
+    const report = await drive(w, () => recovery.collectGarbage());
+    assert.deepEqual(report.reclaimedOrphans, [], recent);
+    assert.equal(w.hc.peek(o.term!.address)?.state, "live", recent);
+  }
 });
 
 test("gc (R13): a grandchild whose owner chain leads to this session is not an orphan", async (t) => {
