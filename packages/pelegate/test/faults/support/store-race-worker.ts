@@ -1,7 +1,6 @@
 // Child process for the store race tests. argv[2] is a JSON job:
 //   { mode: "lock", path }                        claim a process lock
 //   { mode: "claim", dir, mailbox }               FileMailboxStore.claim on a mailbox
-//   { mode: "append", dir, mailbox, from, count } append `count` requests numbered from `from`
 // The job starts only once `gate` exists, so all workers contend at the same moment. It prints one
 // JSON line {outcome, detail?}. A process that won a lock or claim keeps it until stdin closes.
 
@@ -11,16 +10,14 @@ import { KINDS } from "../../../src/kinds/registry.ts";
 import { FileMailboxStore } from "../../../src/store/mailbox.ts";
 import { claimProcessLock, ProcessLockOccupiedError } from "../../../src/store/lock.ts";
 import { FakeClock } from "../../support/fake-clock.ts";
-import { request, settingsWith } from "../../support/store-fixtures.ts";
+import { settingsWith } from "../../support/store-fixtures.ts";
 
 interface Job {
-  mode: "lock" | "claim" | "append";
+  mode: "lock" | "claim";
   gate: string;
   path?: string;
   dir?: string;
   mailbox?: string;
-  from?: number;
-  count?: number;
 }
 
 // `node --test` with no file arguments loads this helper directly with no job: do nothing then.
@@ -52,14 +49,9 @@ try {
   if (job.mode === "lock") {
     claimProcessLock(job.path!);
     report("won", undefined, true);
-  } else if (job.mode === "claim") {
+  } else {
     store(job.dir!).claim(job.mailbox!);
     report("won", undefined, true);
-  } else {
-    const s = store(job.dir!);
-    for (let i = 0; i < job.count!; i++)
-      await s.append(job.mailbox!, "request", request(job.from! + i));
-    report("appended");
   }
 } catch (error) {
   const code = (error as { code?: string }).code;

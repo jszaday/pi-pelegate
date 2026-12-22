@@ -1,9 +1,9 @@
 // Fault injection for two owners in one scope: two pi processes on the same session id, two
-// different owner sessions in one scope, two children claiming one mailbox, and two writers
-// appending to one mailbox.
+// different owner sessions in one scope, and two children claiming one mailbox. Two processes
+// appending to one mailbox are in src/store/mailbox-concurrency.test.ts.
 
 import assert from "node:assert/strict";
-import { readdirSync, rmSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import test from "node:test";
 import { KINDS } from "../../src/kinds/registry.ts";
@@ -195,47 +195,5 @@ test("two children claiming one mailbox from separate processes: exactly one win
       (error as { code?: string }).code === "MAILBOX_CLAIM_OCCUPIED" &&
       (error as Error).message.includes(mailbox) &&
       /wait for it to finish starting or stop that agent/.test((error as Error).message),
-  );
-});
-
-test("two processes appending to one mailbox: every record lands once with a unique, gap-free sequence", async (t) => {
-  // Source: FM-58 (concurrent writers), the cross-process sequence lock.
-  const dir = tempDir();
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const w0 = serviceWorld();
-  t.after(w0.cleanup);
-  const probe = new FileMailboxStore({
-    mailboxRoot: join(dir, "mailboxes"),
-    peersRoot: join(dir, "peers"),
-    locksDir: join(dir, "locks"),
-    kinds: KINDS,
-    settings: () => w0.settings,
-    clock: w0.clock,
-  });
-  const mailbox = probe.locate("scope-session", "worker");
-  const per = 15;
-  const run = await race(dir, [
-    { mode: "append", dir, mailbox, from: 1, count: per },
-    { mode: "append", dir, mailbox, from: 1001, count: per },
-    { mode: "append", dir, mailbox, from: 2001, count: per },
-  ]);
-  t.after(() => run.finish());
-  assert.deepEqual(
-    run.results.map((r) => r.outcome),
-    ["appended", "appended", "appended"],
-    JSON.stringify(run.results),
-  );
-  const listed = probe.list(mailbox, ["request"]);
-  assert.equal(listed.length, per * 3);
-  assert.deepEqual(
-    listed.map((s) => s.seq),
-    Array.from({ length: per * 3 }, (_, i) => i + 1),
-  );
-  assert.equal(new Set(listed.map((s) => s.record.id)).size, per * 3);
-  // Negative control: a lost sequence lock would show as a repeated seq, caught by the deepEqual above;
-  // the directory holds exactly one file per record.
-  assert.equal(
-    readdirSync(join(mailbox, "to-child")).filter((n) => n.endsWith(".json")).length,
-    per * 3,
   );
 });
