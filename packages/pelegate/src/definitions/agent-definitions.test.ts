@@ -4,6 +4,7 @@ import test from "node:test";
 import type { AgentDefinition, DefinitionFrontmatter } from "../ports/definitions.ts";
 import {
   approvalToolNames,
+  approvalWildcardProblem,
   asLeaf,
   checkAgentReferences,
   composeFrontmatter,
@@ -17,6 +18,7 @@ import {
   unknownFrontmatterFields,
   validateFrontmatter,
   withDefaults,
+  expandApprovalTools,
 } from "./agent-definitions.ts";
 
 const def = (frontmatter: DefinitionFrontmatter, name = "policy"): AgentDefinition => ({
@@ -363,5 +365,165 @@ test("approvalTools: a name also granted or excluded fails validation naming bot
   );
   assert.doesNotThrow(() =>
     validateFrontmatter({ name: "x", tools: ["read"], approvalTools: ["bash"] }, "/x.md"),
+  );
+});
+
+// -- approvalTools: ["*"] (#377) -------------------------------------------------------------------
+
+const expand = (
+  frontmatter: DefinitionFrontmatter,
+  held: readonly string[],
+  { gated = [], required = [] }: { gated?: readonly string[]; required?: readonly string[] } = {},
+) => {
+  const { definition, expansion } = expandApprovalTools(def(frontmatter), {
+    ownerTools: () => ({ held, gated }),
+    requiredTools: required,
+  });
+  return { tools: definition.frontmatter.approvalTools, expansion };
+};
+
+test('approvalTools "*": gates what the owner holds and the child is not granted', () => {
+  const held = ["read", "bash", "edit", "mcp__db__query", "await_x"];
+  const table: [DefinitionFrontmatter, string[]][] = [
+    [{ tools: ["read"] }, ["bash", "edit", "mcp__db__query", "await_x"]],
+    [{ tools: ["read, bash"] }, ["edit", "mcp__db__query", "await_x"]],
+    [{ tools: [] }, held],
+    [{ tools: ["read", "mcp__db__*"] }, ["bash", "edit", "await_x"]],
+    [{ tools: ["read"], excludeTools: ["mcp__*", "edit"] }, ["bash", "await_x"]],
+    [{ tools: ["*"] }, []],
+  ];
+  for (const [frontmatter, want] of table)
+    assert.deepEqual(
+      expand({ ...frontmatter, approvalTools: ["*"] }, held).tools,
+      want,
+      JSON.stringify(frontmatter),
+    );
+  assert.deepEqual(
+    expand({ tools: ["read"], approvalTools: ["*"] }, held, { required: ["await_x"] }).tools,
+    ["bash", "edit", "mcp__db__query"],
+    "a required tool is granted",
+  );
+});
+
+test('approvalTools "*": named entries stay gated, "-name" keeps a tool out', () => {
+  const frontmatter = { tools: ["read"], approvalTools: ["*", "deploy", "-bash"] };
+  assert.deepEqual(expand(frontmatter, ["read", "bash", "edit"]).tools, ["deploy", "edit"]);
+  // A named tool the owner also holds is gated once, and never reported as left out.
+  for (const gated of [[], ["bash"]])
+    assert.deepEqual(
+      expand({ tools: ["read"], approvalTools: ["*", "bash"] }, ["bash", "edit"], { gated }),
+      {
+        tools: ["bash", "edit"],
+        expansion: { gated: ["bash", "edit"], ownerGated: [], unusable: [] },
+      },
+    );
+  // noTools and noBuiltinTools take grants away; they do not exclude.
+  assert.deepEqual(
+    expand({ noTools: true, noBuiltinTools: true, tools: [], approvalTools: ["*"] }, ["bash"])
+      .tools,
+    ["bash"],
+  );
+  // "-name" in tools only ungrants; it is not an exclusion.
+  const ungranted = composeFrontmatter(
+    undefined,
+    { tools: ["read", "-bash"], approvalTools: ["*"] },
+    "x",
+  );
+  assert.deepEqual(expand(ungranted, ["bash"]).tools, ["bash"]);
+});
+
+test('approvalTools "*": a tool the owner holds only behind approval is left out and reported', () => {
+  const frontmatter = { tools: ["read"], approvalTools: ["*"] };
+  assert.deepEqual(expand(frontmatter, ["read", "bash", "edit"], { gated: ["bash", "other"] }), {
+    tools: ["edit"],
+    expansion: { gated: ["edit"], ownerGated: ["bash"], unusable: [] },
+  });
+});
+
+test('approvalTools "*": owner tool names that cannot be passed on are skipped and reported', () => {
+  const odd = ["a,b", "a b", "a*", "+a", "-a"];
+  const { tools, expansion } = expand({ tools: [], approvalTools: ["*"] }, [...odd, "ok"]);
+  assert.deepEqual(tools, ["ok"]);
+  assert.deepEqual(expansion?.unusable, odd);
+});
+
+test('approvalTools without "*": the definition is returned as is and the owner is not asked', () => {
+  for (const approvalTools of [undefined, [], ["bash"]]) {
+    const definition = def(approvalTools ? { approvalTools } : {});
+    const out = expandApprovalTools(definition, {
+      ownerTools: () => assert.fail("asked for the owner's tools"),
+      requiredTools: [],
+    });
+    assert.equal(out.definition, definition);
+    assert.equal(out.expansion, undefined);
+  }
+});
+
+test("approvalTools \"*\": refused when the child's grant or the owner's tools cannot be listed", () => {
+  for (const tools of [undefined, ["+read"], ["-bash"]])
+    assert.throws(
+      () => expand({ ...(tools ? { tools } : {}), approvalTools: ["*"] }, ["bash"]),
+      /approvalTools: "\*".*cannot be listed.*List the granted tools by plain name in tools/,
+    );
+  assert.throws(
+    () =>
+      expandApprovalTools(def({ tools: ["read"], approvalTools: ["*"] }), {
+        ownerTools: () => undefined,
+        requiredTools: [],
+      }),
+    /owner \(a Claude Code session\) cannot list its tools.*Name the gated tools/,
+  );
+  // At the depth limit an emptied tools list is still explicit.
+  const leaf = asLeaf(def({ tools: ["delegate_agent"], agents: ["y"], approvalTools: ["*"] }));
+  assert.equal(approvalWildcardProblem(leaf), undefined);
+});
+
+test('approvalTools "*": overlays add, narrow and remove it, whatever the entry order', () => {
+  const table: [base: string[] | undefined, override: string[], want: string[]][] = [
+    [undefined, ["*", "-bash"], ["*", "-bash"]],
+    [undefined, ["-bash", "*"], ["*", "-bash"]],
+    [["edit"], ["+*"], ["*", "edit"]],
+    [["edit"], ["-bash", "+*"], ["*", "edit", "-bash"]],
+    [["edit"], ["+*", "-bash"], ["*", "edit", "-bash"]],
+    [["*"], ["-bash"], ["*", "-bash"]],
+    [["*"], ["- bash"], ["*", "-bash"]],
+    [["*"], [" -bash "], ["*", "-bash"]],
+    [["*", "bash"], ["-bash"], ["*", "-bash"]],
+    [["*", "-bash"], ["-edit"], ["*", "-bash", "-edit"]],
+    [["*", "-bash"], ["+bash"], ["*", "bash"]],
+    [["*", "-bash"], ["*"], ["*"]],
+    [["*", "-bash"], ["edit"], ["edit"]],
+    [["*", "edit", "-bash"], ["-*"], ["edit"]],
+    [["*", "-bash"], ["-*", "+*"], ["*"]],
+    [["*"], ["-*", "-bash"], []],
+    [["*"], [], []],
+  ];
+  for (const [base, override, want] of table) {
+    const composed = composeFrontmatter(
+      base && { approvalTools: base },
+      { approvalTools: override },
+      "x",
+    );
+    assert.deepEqual(composed.approvalTools, want, JSON.stringify([base, override]));
+    // A composed list is composed again by the next layer and read again at launch.
+    assert.deepEqual(composeFrontmatter(composed, {}, "x").approvalTools, want);
+    assert.deepEqual(composeFrontmatter(undefined, composed, "x").approvalTools, want);
+  }
+});
+
+test('approvalTools "*": the only wildcard, and it never conflicts with tools or excludeTools', () => {
+  for (const good of [["*"], ["+*"], ["-*"], ["*", "-bash"]])
+    validateFrontmatter({ name: "x", tools: ["*"], approvalTools: good }, "/x.md");
+  for (const bad of ["mcp__x__*", "-mcp__x__*", "**", "+-bash"])
+    assert.throws(
+      () => validateFrontmatter({ name: "x", approvalTools: [bad] }, "/x.md"),
+      /not an exact tool name.*use excludeTools/,
+      bad,
+    );
+  assert.throws(
+    () =>
+      validateFrontmatter({ name: "x", tools: ["bash"], approvalTools: ["*", "bash"] }, "/x.md"),
+    /"bash" is also granted/,
+    "a named entry beside it is still checked",
   );
 });

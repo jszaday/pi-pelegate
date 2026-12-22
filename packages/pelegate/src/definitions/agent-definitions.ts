@@ -2,8 +2,10 @@
 
 import type {
   AgentDefinition,
+  ApprovalExpansion,
   DefinitionFrontmatter,
   DefinitionSummary,
+  OwnerTools,
   ResolvedDefinition,
 } from "../ports/definitions.ts";
 
@@ -69,6 +71,20 @@ function isPlainObject(value: unknown): value is { [key: string]: unknown } {
 export const isArrayModifier = (entry: string): boolean =>
   entry.startsWith("+") || entry.startsWith("-");
 
+/** The `approvalTools` entry for every tool the owner holds that the child is not granted (#377). */
+export const APPROVAL_WILDCARD = "*";
+
+/** A name that cannot travel as one exact name in `--tools` or in the child's gated list. */
+const UNUSABLE_TOOL_NAME = /^[+-]|[*,\s]/u;
+
+/** `approvalTools` entries without padding, also after the sign: an edit must never miss its name. */
+function approvalEntries(entries: readonly string[] | undefined): string[] {
+  return (entries ?? [])
+    .map((entry) => entry.trim())
+    .map((entry) => (isArrayModifier(entry) ? `${entry[0]}${entry.slice(1).trim()}` : entry))
+    .filter(Boolean);
+}
+
 export function normalizedToolNames(tools: readonly string[] | undefined): string[] {
   return (tools ?? [])
     .flatMap((tool) => tool.split(","))
@@ -105,7 +121,12 @@ function validateArrayFields(frontmatter: DefinitionFrontmatter, invalid: Invali
           ? "must be an array with unique explicit names and non-empty modifiers"
           : "must be an array of non-empty strings",
       );
-    const entries = field === "tools" ? normalizedToolNames(value) : value;
+    const entries =
+      field === "tools"
+        ? normalizedToolNames(value)
+        : field === "approvalTools"
+          ? approvalEntries(value)
+          : value;
     for (const entry of entries)
       if (
         isArrayModifier(entry) &&
@@ -118,13 +139,14 @@ function validateArrayFields(frontmatter: DefinitionFrontmatter, invalid: Invali
             : "modifiers require a non-empty name",
         );
     // A gate keys on the call's exact name: a pattern or a comma list would silently gate nothing.
+    // The one exception, "*" alone, is replaced by exact names at launch (expandApprovalTools).
     if (field === "approvalTools")
       for (const entry of entries) {
-        const name = (isArrayModifier(entry) ? entry.slice(1) : entry).trim();
-        if (/[*,\s]/u.test(name))
+        const name = isArrayModifier(entry) ? entry.slice(1) : entry;
+        if (name !== APPROVAL_WILDCARD && UNUSABLE_TOOL_NAME.test(name))
           invalid(
             field,
-            `${JSON.stringify(entry)} is not an exact tool name; list one tool name per entry, without wildcards, commas or spaces`,
+            `${JSON.stringify(entry)} is not an exact tool name; list one tool name per entry, without wildcards, commas or spaces, or "*" alone for every tool the owner holds that this agent is not granted. To keep tools out by pattern, use excludeTools`,
           );
       }
   }
@@ -191,6 +213,52 @@ function applyArrayModifiers(base: readonly string[], entries: readonly string[]
   return result;
 }
 
+/** What an `approvalTools` list says, with its edits applied. */
+interface ApprovalPolicy {
+  /** The list holds `"*"`. */
+  wildcard: boolean;
+  /** Tools gated by name. */
+  names: string[];
+  /** Names a `-name` keeps out of `"*"`. */
+  except: string[];
+}
+
+/**
+ * Applies `override` to `base` like the other lists (a plain entry replaces, `+`/`-` edit), except
+ * that a `-name` beside `"*"` is kept: the names `"*"` stands for are not known until launch.
+ * Whether `"*"` is there is settled over the whole list first, so entry order does not matter.
+ */
+function approvalPolicy(
+  base: readonly string[] | undefined,
+  override: readonly string[],
+): ApprovalPolicy {
+  const entries = approvalEntries(override);
+  const plain = entries.filter((entry) => !isArrayModifier(entry));
+  const start = plain.length > 0 || entries.length === 0 ? plain : approvalEntries(base);
+  let wildcard = start.includes(APPROVAL_WILDCARD);
+  const names = new Set(
+    start.filter((entry) => entry !== APPROVAL_WILDCARD && !isArrayModifier(entry)),
+  );
+  const except = new Set(
+    start.filter((entry) => entry.startsWith("-")).map((entry) => entry.slice(1)),
+  );
+  const edits = entries.filter(isArrayModifier).map((entry) => ({
+    add: entry[0] === "+",
+    name: entry.slice(1),
+  }));
+  for (const { add, name } of edits)
+    if (name === APPROVAL_WILDCARD) {
+      wildcard = add;
+      if (!add) except.clear();
+    }
+  for (const { add, name } of edits) {
+    if (name === APPROVAL_WILDCARD) continue;
+    (add ? names : except).add(name);
+    (add ? except : names).delete(name);
+  }
+  return { wildcard, names: [...names], except: wildcard ? [...except] : [] };
+}
+
 /** Overlay `override` on `base`: plain fields replace, list fields may use +name / -name edits. */
 export function composeFrontmatter(
   base: DefinitionFrontmatter | undefined,
@@ -204,8 +272,17 @@ export function composeFrontmatter(
   for (const field of ARRAY_FIELDS) {
     const rawEntries = override[field];
     if (!Array.isArray(rawEntries)) continue;
-    const entries = field === "tools" ? normalizedToolNames(rawEntries) : rawEntries;
     const baseEntries = base?.[field];
+    if (field === "approvalTools") {
+      const { wildcard, names, except } = approvalPolicy(baseEntries, rawEntries);
+      effective.approvalTools = [
+        ...(wildcard ? [APPROVAL_WILDCARD] : []),
+        ...names,
+        ...except.map((name) => `-${name}`),
+      ];
+      continue;
+    }
+    const entries = field === "tools" ? normalizedToolNames(rawEntries) : rawEntries;
     if (!entries.some(isArrayModifier)) continue;
     if (field === "tools") {
       if (baseEntries === undefined) {
@@ -227,10 +304,71 @@ export function composeFrontmatter(
   return effective;
 }
 
-/** The tool names gated for the owner's approval, with `+name`/`-name` edits applied. */
+const approvalPolicyOf = (frontmatter: DefinitionFrontmatter): ApprovalPolicy =>
+  approvalPolicy(undefined, frontmatter.approvalTools ?? []);
+
+/**
+ * The tool names gated for the owner's approval, with `+name`/`-name` edits applied. Holds `"*"`
+ * when the definition does, until `expandApprovalTools` replaced it.
+ */
 export function approvalToolNames(frontmatter: DefinitionFrontmatter): string[] {
-  const entries = (frontmatter.approvalTools ?? []).map((entry) => entry.trim()).filter(Boolean);
-  return applyArrayModifiers([], entries);
+  const { wildcard, names } = approvalPolicyOf(frontmatter);
+  return wildcard ? [APPROVAL_WILDCARD, ...names] : names;
+}
+
+/**
+ * Why `"*"` in `approvalTools` cannot be used in this definition, else undefined. Judged on the
+ * composed definition: an overlay may add `"*"` to a base that lists its `tools`. A Claude Code
+ * definition is not judged here: any `approvalTools` is refused for it (launch-args.ts).
+ */
+export function approvalWildcardProblem(definition: AgentDefinition): string | undefined {
+  const { frontmatter } = definition;
+  if (frontmatter.harness === "claude" || !approvalPolicyOf(frontmatter).wildcard) return undefined;
+  const tools = normalizedToolNames(frontmatter.tools);
+  if (frontmatter.tools !== undefined && !(tools.length > 0 && tools.every(isArrayModifier)))
+    return undefined;
+  return `agent ${definition.name} field approvalTools: "*" means every tool the owner holds that this agent is not granted, but what this agent is granted cannot be listed: tools is ${frontmatter.tools === undefined ? "not set" : 'only "+" and "-" entries'}. List the granted tools by plain name in tools (tools: [] grants none), or name the gated tools in approvalTools instead of "*".`;
+}
+
+/**
+ * Replaces `"*"` in `approvalTools` by exact names: the tools the owner holds outright, minus what
+ * the child is granted, `excludeTools` and the `-name` entries beside `"*"`. A tool the owner holds
+ * only behind its own owner's approval is left out: the owner could otherwise approve for its child
+ * what it may not run itself. Without `"*"` the definition is returned as it is. `ownerTools` is
+ * asked only when needed; undefined means this owner cannot list its tools.
+ */
+export function expandApprovalTools(
+  definition: AgentDefinition,
+  input: { ownerTools: () => OwnerTools | undefined; requiredTools: readonly string[] },
+): { definition: AgentDefinition; expansion?: ApprovalExpansion } {
+  const { frontmatter } = definition;
+  const policy = approvalPolicyOf(frontmatter);
+  if (!policy.wildcard || frontmatter.harness === "claude") return { definition };
+  const problem = approvalWildcardProblem(definition);
+  if (problem) throw new Error(problem);
+  const owner = input.ownerTools();
+  if (!owner)
+    throw new Error(
+      `agent ${definition.name} field approvalTools: "*" means every tool the owner holds, and this owner (a Claude Code session) cannot list its tools for a pi agent. Name the gated tools in approvalTools instead of "*".`,
+    );
+  const settled = [
+    ...normalizedToolNames(frontmatter.tools),
+    ...input.requiredTools,
+    ...normalizedToolNames(frontmatter.excludeTools),
+    ...policy.except,
+    ...policy.names,
+  ];
+  const candidates = [...new Set(owner.held)].filter(
+    (name) => !settled.some((pattern) => matchesToolPattern(pattern, name)),
+  );
+  const unusable = candidates.filter((name) => UNUSABLE_TOOL_NAME.test(name));
+  const usable = candidates.filter((name) => !unusable.includes(name));
+  const ownerGated = usable.filter((name) => owner.gated.includes(name));
+  const gated = [...policy.names, ...usable.filter((name) => !ownerGated.includes(name))];
+  return {
+    definition: { ...definition, frontmatter: { ...frontmatter, approvalTools: gated } },
+    expansion: { gated, ownerGated, unusable },
+  };
 }
 
 /**
@@ -238,13 +376,14 @@ export function approvalToolNames(frontmatter: DefinitionFrontmatter): string[] 
  * tool is granted (a plain or `+` entry of `tools`, or a required pelegate tool), excluded
  * (`excludeTools`, a `-` entry of `tools`) or approval-gated, never two of them. With no `tools`
  * field the default set cannot be listed, so only the explicit fields are checked; the gate holds
- * such a call whether or not pi also has the tool by default.
+ * such a call whether or not pi also has the tool by default. `"*"` never conflicts: what it stands
+ * for leaves granted and excluded tools out.
  */
 export function approvalConflict(
   frontmatter: DefinitionFrontmatter,
   requiredTools: readonly string[],
 ): string | undefined {
-  const gated = approvalToolNames(frontmatter);
+  const gated = approvalPolicyOf(frontmatter).names;
   if (gated.length === 0) return undefined;
   const tools = normalizedToolNames(frontmatter.tools);
   const grantedPatterns = tools

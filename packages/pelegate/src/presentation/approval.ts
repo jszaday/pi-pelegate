@@ -1,5 +1,6 @@
 // How an agent that holds a tool call for the owner's decision is shown (#235).
 
+import type { ApprovalExpansion } from "../ports/definitions.ts";
 import type { PendingApproval } from "../ports/records.ts";
 
 const MS_PER_SECOND = 1000; // pelegate-protocol: milliseconds in a second
@@ -29,4 +30,22 @@ export function approvalState(pending: PendingApproval, now: number): string {
 /** `, awaiting-approval: ...` for a row with a pending approval; "" when none. */
 export function approvalClause(agent: { pendingApproval?: PendingApproval }, now: number): string {
   return agent.pendingApproval ? `, ${approvalState(agent.pendingApproval, now)}` : "";
+}
+
+/** What `approvalTools: ["*"]` became, as one line of a launch result; none when it was not used. */
+export function expansionLines(expansion: ApprovalExpansion | undefined): string[] {
+  if (!expansion) return [];
+  const { gated, ownerGated, unusable } = expansion;
+  const parts = [
+    gated.length > 0
+      ? `approval ("*"): its calls to ${gated.join(", ")} wait for your answer.`
+      : `approval ("*"): no tool is gated.`,
+  ];
+  if (ownerGated.length > 0)
+    parts.push(`Left out because you need approval for them yourself: ${ownerGated.join(", ")}.`);
+  if (unusable.length > 0)
+    parts.push(
+      `Left out because their names cannot be passed to an agent: ${unusable.map((name) => JSON.stringify(name)).join(", ")}.`,
+    );
+  return [parts.join(" ")];
 }

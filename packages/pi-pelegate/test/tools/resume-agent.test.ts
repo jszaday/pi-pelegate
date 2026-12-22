@@ -91,3 +91,20 @@ test("resume_agent: the caller's AbortSignal reaches the service", async () => {
   await t.run({ session: "s", task: "t" });
   assert.equal(h.stubs.delegation.callsOf("resume")[1]![1], undefined);
 });
+
+test('resume_agent: the result says what approvalTools "*" became, and nothing without it', async () => {
+  const h = makeToolContext();
+  const t = registerOne(resumeAgent, { ctx: h.ctx });
+  const approvalExpansion = { gated: ["bash"], ownerGated: [], unusable: [] };
+  h.stubs.delegation.setResult("resume", {
+    ok: true,
+    value: delegateResult({ approvalExpansion }),
+  });
+  const run = await t.run({ session: "result:scout#1", task: "More." });
+  assert.match(run.text, /^approval \("\*"\): its calls to bash wait for your answer\.$/m);
+  assert.deepEqual(run.details["approvalExpansion"], approvalExpansion);
+  h.stubs.delegation.setResult("resume", { ok: true, value: delegateResult() });
+  const plain = await t.run({ session: "result:scout#1", task: "More." });
+  assert.doesNotMatch(plain.text, /approval/);
+  assert.equal("approvalExpansion" in plain.details, false);
+});

@@ -12,6 +12,7 @@ import {
   invalidParameter,
   stringEnum,
 } from "../presentation/format.ts";
+import { expansionLines } from "../presentation/approval.ts";
 
 /** Same list as definitions/agent-definitions.ts VALID_THINKING_LEVELS; a test pins the match. */
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
@@ -145,6 +146,7 @@ function formatDelegated(r: DelegateResult) {
   const lines = [
     `Delegated to ${r.definition} agent "${r.label}". Its result and questions arrive as messages; do not poll.`,
     r.model === undefined ? `model: ${r.modelSource}` : `model: ${r.model} (${r.modelSource})`,
+    ...expansionLines(r.approvalExpansion),
     ...r.warnings.map((w) => `Warning: ${w}`),
   ];
   return {
@@ -160,6 +162,7 @@ function formatDelegated(r: DelegateResult) {
       cwd: r.cwd,
       sessionId: r.sessionId,
       attachCommand: r.attachCommand,
+      ...(r.approvalExpansion === undefined ? {} : { approvalExpansion: r.approvalExpansion }),
       warnings: r.warnings,
     },
   };

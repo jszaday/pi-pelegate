@@ -472,3 +472,84 @@ test("list resolves the harness once: absent means pi, a named harness is kept",
   assert.equal(definitions.find((d) => d.name === "plain")!.frontmatter.harness, "pi");
   assert.equal(definitions.find((d) => d.name === "cc")!.frontmatter.harness, "claude");
 });
+
+// -- approvalTools: ["*"] (#377) -------------------------------------------------------------------
+
+const toolsArg = (args: readonly string[]) => args[args.indexOf("--tools") + 1]!.split(",");
+
+test('approvalTools "*": arguments, gated list and report agree, and each plan asks again', async (t) => {
+  let held = ["read", "bash"];
+  const fx = await fixture(t, { ownerTools: () => ({ held, gated: ["edit"] }) });
+  await put(fx.global, "x.md", md('name: x\ntools: [read]\napprovalTools: ["*"]'));
+  const definition = (await fx.catalog.get("x", fx.dir))!;
+  const first = await fx.catalog.plan(definition, { cwd: fx.dir });
+  assert.deepEqual(toolsArg(first.args), ["read", "bash", "mcp__"]);
+  assert.deepEqual(first.approvalTools, ["bash"]);
+  assert.deepEqual(first.approvalExpansion?.gated, ["bash"]);
+  // A resume plans again: the owner's tools as they are then.
+  held = ["read", "write", "edit"];
+  const second = await fx.catalog.plan(definition, { cwd: fx.dir });
+  assert.deepEqual(second.approvalTools, ["write"]);
+  assert.deepEqual(second.approvalExpansion?.ownerGated, ["edit"]);
+  held = ["read"];
+  const none = await fx.catalog.plan(definition, { cwd: fx.dir });
+  assert.deepEqual(none.approvalTools, []);
+  assert.deepEqual(none.approvalExpansion, { gated: [], ownerGated: [], unusable: [] });
+});
+
+test('approvalTools "*": an overlay narrows it without losing its other fields', async (t) => {
+  const fx = await fixture(t, {
+    ownerTools: () => ({ held: ["read", "bash", "edit", "write"], gated: [] }),
+  });
+  await put(fx.global, "x.md", md('name: x\ntools: [read, edit]\napprovalTools: ["*"]'));
+  await put(fx.project, "x.md", md('name: x\ntools: [read]\napprovalTools: ["-bash"]'));
+  await put(fx.global, "y.md", md("name: y\ntools: [read]"));
+  await put(fx.project, "y.md", md('name: y\napprovalTools: ["+*"]'));
+  const { warnings } = await fx.catalog.list(fx.dir);
+  assert.deepEqual(warnings, [], "an overlay may add * to a base that lists its tools");
+  const gatedOf = async (name: string) =>
+    (await fx.catalog.plan((await fx.catalog.get(name, fx.dir))!, { cwd: fx.dir })).approvalTools;
+  assert.deepEqual(await gatedOf("x"), ["edit", "write"]);
+  assert.deepEqual(await gatedOf("y"), ["bash", "edit", "write"]);
+});
+
+test('approvalTools "*" without listed tools: a warning in the listing, a refusal at launch', async (t) => {
+  const fx = await fixture(t, { ownerTools: () => ({ held: ["bash"], gated: [] }) });
+  await put(fx.global, "x.md", md('name: x\ntools: [read]\napprovalTools: ["*"]'));
+  await put(fx.project, "x.md", md('name: x\ntools: ["+edit", "-bash"]'));
+  await put(fx.global, "z.md", md('name: z\napprovalTools: ["*"]'));
+  const { warnings } = await fx.catalog.list(fx.dir);
+  assert.equal(warnings.length, 1, "+/- over a plain list stays a plain list");
+  assert.match(warnings[0]!, /z\.md: agent z field approvalTools.*Launching it will fail/);
+  await assert.rejects(
+    async () => fx.catalog.plan((await fx.catalog.get("z", fx.dir))!, { cwd: fx.dir }),
+    /tools is not set/,
+  );
+});
+
+test('approvalTools "*": a claude agent is refused as such, also when it would gate nothing', async (t) => {
+  for (const ownerTools of [undefined, () => ({ held: [], gated: [] })]) {
+    const fx = await fixture(t, ownerTools ? { ownerTools } : {});
+    await put(
+      fx.global,
+      "c.md",
+      md('name: c\nharness: claude\ntools: [read]\napprovalTools: ["*"]'),
+    );
+    await put(fx.global, "d.md", md('name: d\nharness: claude\napprovalTools: ["*"]'));
+    const { warnings } = await fx.catalog.list(fx.dir);
+    assert.deepEqual(warnings, [], "listing tools would not help a claude agent");
+    await assert.rejects(
+      async () => fx.catalog.plan((await fx.catalog.get("c", fx.dir))!, { cwd: fx.dir }),
+      /not supported with harness claude/,
+    );
+  }
+});
+
+test('approvalTools "*": an owner that cannot list its tools is refused with the cause', async (t) => {
+  const fx = await fixture(t);
+  await put(fx.global, "x.md", md('name: x\ntools: [read]\napprovalTools: ["*"]'));
+  await assert.rejects(
+    async () => fx.catalog.plan((await fx.catalog.get("x", fx.dir))!, { cwd: fx.dir }),
+    /cannot list its tools/,
+  );
+});

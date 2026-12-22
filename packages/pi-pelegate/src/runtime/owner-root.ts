@@ -36,7 +36,11 @@ import { resolveHcEndpoint, type HcEndpointFs } from "@jszaday/pelegate/backend/
 import { hcError } from "@jszaday/pelegate/backend/hc-rpc";
 import { COMMANDS } from "../commands/registry.ts";
 import { createDefinitionCatalog } from "@jszaday/pelegate/definitions/catalog";
-import type { AgentDefinition, DefinitionCatalog } from "@jszaday/pelegate/ports/definitions";
+import type {
+  AgentDefinition,
+  DefinitionCatalog,
+  OwnerTools,
+} from "@jszaday/pelegate/ports/definitions";
 import type { HcBackend, HcEndpoint, HcError } from "@jszaday/pelegate/ports/hc";
 import type {
   Clock,
@@ -80,6 +84,7 @@ import {
   boundedWait,
   buildStores,
   errorText,
+  ownerToolsFor,
   requiredToolsFor,
   runSteps,
 } from "@jszaday/pelegate/runtime/owner-side";
@@ -94,6 +99,7 @@ export {
   deliveryLockPath,
   peersForChildren,
   prefixed,
+  ownerToolsFor,
   requiredToolsFor,
   runSteps,
   type OwnerSideInput,
@@ -166,6 +172,7 @@ export interface CatalogInput {
   isProjectTrusted(): boolean;
   settings(): Settings;
   requiredTools(definition: AgentDefinition): readonly string[];
+  ownerTools(): OwnerTools;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -284,6 +291,7 @@ export function defaultCatalog(deps: RootDeps, input: CatalogInput): DefinitionC
     extraGlobalRoots: () => source.legacyGlobalRoots(),
     loadContextFiles: (cwd) => source.loadContextFiles(cwd),
     requiredTools: input.requiredTools,
+    ownerTools: input.ownerTools,
   });
 }
 
@@ -625,6 +633,8 @@ export function installOwnerRoot(pi: PiRootHost, deps: RootDeps): void {
         isProjectTrusted: () => ctx.isProjectTrusted(),
         settings: () => settings,
         requiredTools: (d) => requiredToolsFor(settings, d),
+        // A top-level session has no owner, so none of its tools is behind approval.
+        ownerTools: () => ownerToolsFor(settings, pi.getActiveTools(), []),
       };
       const catalog = (deps.catalog ?? ((i) => defaultCatalog(deps, i)))(catalogInput);
       const side = new OwnerSide({

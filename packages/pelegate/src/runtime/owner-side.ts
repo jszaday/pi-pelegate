@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { CHILD_TOOLS } from "../child-tools/registry.ts";
 import { asLeaf, definitionDelegationEnabled } from "../definitions/agent-definitions.ts";
 import { KINDS } from "../kinds/registry.ts";
-import type { AgentDefinition, DefinitionCatalog } from "../ports/definitions.ts";
+import type { AgentDefinition, DefinitionCatalog, OwnerTools } from "../ports/definitions.ts";
 import type { HcBackend } from "../ports/hc.ts";
 import type { Clock, Env, IdGen, Logger, Notifier, SignalProcess } from "../ports/runtime.ts";
 import type { Outcome, PeerService } from "../ports/services.ts";
@@ -123,6 +123,21 @@ export function requiredToolsFor(settings: Settings, definition: AgentDefinition
   if (!definitionDelegationEnabled(definition)) return own;
   const owner = TOOLS.filter((t) => !PEER_TOOL_NAMES.has(t.name));
   return [...own, ...owner.map((t) => prefixed(settings, t.name))];
+}
+
+/**
+ * What a definition's `approvalTools: ["*"]` may gate (#377): the owner's `active` tools without
+ * any pelegate tool, by registered (prefixed) name, and those it holds only behind approval.
+ */
+export function ownerToolsFor(
+  settings: Settings,
+  active: readonly string[],
+  gated: readonly string[],
+): OwnerTools {
+  const own = new Set(
+    [...CHILD_TOOLS, ...COMMON_TOOLS, ...TOOLS].map((t) => prefixed(settings, t.name)),
+  );
+  return { held: active.filter((name) => !own.has(name)), gated };
 }
 
 /** Peers are top-level only (design section 6): a child never registers these tools. */

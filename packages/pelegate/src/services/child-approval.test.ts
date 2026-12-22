@@ -249,3 +249,18 @@ test("write failures deny with the cause and leave nothing held", async () => {
   assert.match(second.allow ? "" : second.reason, /could not be recorded.*state locked/);
   assert.equal(b.discarded.length, 1, "the request record is removed");
 });
+
+test("calls made in parallel, as a codemode script can: one is held, the others are denied", async () => {
+  const r = rig();
+  const all = [call(), call({ command: "pwd" }), call({ command: "id" })].map((c) =>
+    r.approvals.hold(c),
+  );
+  await tick();
+  assert.equal(r.requests.length, 1, "the owner is asked once");
+  r.approvals.answer(answer(r, { scope: "once" }));
+  const verdicts = await Promise.all(all);
+  assert.deepEqual(
+    verdicts.map((v) => v.allow),
+    [true, false, false],
+  );
+});

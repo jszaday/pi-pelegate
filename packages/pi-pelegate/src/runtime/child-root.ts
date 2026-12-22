@@ -84,6 +84,7 @@ import {
   registerToolSet,
   openProcessJournal,
   releaseRuntime,
+  ownerToolsFor,
   requiredToolsFor,
   scopeOf,
   type CatalogInput,
@@ -234,7 +235,8 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
   // #235: approval-gated tools are known from the launch contract before the session starts, so the
   // gate is armed from the first call. It blocks every gated call while the runtime is not
   // running, and is not registered at all when no tool is gated.
-  installToolApprovalGate(pi, approvalToolsFromEnv(deps.env), () => state?.parts.runtime);
+  const gatedTools = approvalToolsFromEnv(deps.env);
+  installToolApprovalGate(pi, gatedTools, () => state?.parts.runtime);
 
   // #155: another source may have taken one of pelegate's tool names since the tools were registered.
   pi.on("agent_start", () => {
@@ -341,6 +343,7 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
             isProjectTrusted: () => ctx.isProjectTrusted(),
             settings: () => settings,
             requiredTools: (d) => requiredToolsFor(settings, d),
+            ownerTools: () => ownerToolsFor(settings, pi.getActiveTools(), gatedTools),
           };
           parts.side = new OwnerSide({
             common: common(settings),

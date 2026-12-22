@@ -1204,6 +1204,9 @@ export class Delegation implements DelegationService {
         sessionId: r.sessionId,
         attachCommand: `hc attach ${address}`,
         ...this.#modelFacts(r),
+        ...(r.plan.approvalExpansion === undefined
+          ? {}
+          : { approvalExpansion: r.plan.approvalExpansion }),
         warnings,
       });
     }

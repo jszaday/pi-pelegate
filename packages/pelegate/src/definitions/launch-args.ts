@@ -4,6 +4,7 @@ import type { AgentDefinition, ContextFileRef } from "../ports/definitions.ts";
 import {
   approvalConflict,
   approvalToolNames,
+  APPROVAL_WILDCARD,
   configuredModel,
   configuredThinking,
   configuredToolPolicy,
@@ -82,6 +83,12 @@ export function definitionLaunchArgs(
   const conflict = approvalConflict(frontmatter, requiredTools);
   if (conflict) throw new Error(`agent ${definition.name} field approvalTools: ${conflict}`);
   const gated = approvalToolNames(frontmatter);
+  // Passed through, "*" would grant every tool in --tools while the gate, which matches exact
+  // names, held none of them.
+  if (gated.includes(APPROVAL_WILDCARD))
+    throw new Error(
+      `agent ${definition.name} field approvalTools: "*" was not expanded before the launch arguments were built. Report this as a bug; name the gated tools instead of "*" meanwhile.`,
+    );
   const policy = configuredToolPolicy(definition, requiredTools);
   const noTools =
     frontmatter.noTools === true ||

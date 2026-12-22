@@ -355,3 +355,10 @@ test("approvalTools with harness claude is refused with the cause and the action
   );
   assert.doesNotThrow(() => definitionLaunchArgs(def({ harness: "claude" }), {}));
 });
+
+test('an unexpanded "*" in approvalTools never reaches --tools', () => {
+  assert.throws(
+    () => definitionLaunchArgs(def({ tools: ["read"], approvalTools: ["*"] }), {}),
+    /"\*" was not expanded/,
+  );
+});
