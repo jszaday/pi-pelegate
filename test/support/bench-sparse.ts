@@ -6,13 +6,10 @@
 // CPU (loading the production modules and running the scenario), so a test runs one child at a
 // time, and the watch children wait on real time.
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { join } from "node:path";
-import { promisify } from "node:util";
 import { PARAMS_ENV } from "../../scripts/bench/sparse-history-world.ts";
+import { runBenchChild } from "./bench-child.ts";
 
-export const repo = join(import.meta.dirname, "..", "..");
-const childScript = join(repo, "scripts/bench/child.ts");
+export { repo } from "./bench-child.ts";
 
 export interface SparseResult {
   units: number;
@@ -31,22 +28,9 @@ export async function runSparse(
   scenario: string,
   params: Record<string, unknown>,
 ): Promise<SparseResult> {
-  const { stdout } = await promisify(execFile)(
-    process.execPath,
-    [childScript, "--scenario", scenario, "--tree", repo, "--smoke"],
-    {
-      encoding: "utf8",
-      timeout: 60_000,
-      maxBuffer: 16 * 1024 * 1024,
-      env: { ...process.env, [PARAMS_ENV]: JSON.stringify(params) },
-    },
-  );
-  const line = stdout.split("\n").find((l) => l.startsWith("BENCH_RESULT "));
-  assert.ok(line, `${scenario}: no BENCH_RESULT line\n${stdout}`);
-  const out = JSON.parse(line.slice("BENCH_RESULT ".length));
-  assert.equal(out.ok, true, `${scenario} ${JSON.stringify(params)} failed:\n${out.error}`);
-  assert.equal(out.result.skipped, undefined, `${scenario} skipped: ${out.result.skipped}`);
-  return out.result as SparseResult;
+  const { result } = await runBenchChild(scenario, { [PARAMS_ENV]: JSON.stringify(params) });
+  assert.equal(result.skipped, undefined, `${scenario} skipped: ${result.skipped}`);
+  return result as SparseResult;
 }
 
 /** Counter names that are totals, not work per unit; run.ts would divide and judge them. */
