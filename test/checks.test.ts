@@ -4,10 +4,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { checkLayers, classify } from "../scripts/check-layers.ts";
+import { checkLayers, classify, type LayersConfig } from "../scripts/check-layers.ts";
 import { checkLiterals } from "../scripts/check-literals.ts";
 import { checkTodos } from "../scripts/check-todos.ts";
 import { formatFinding } from "../scripts/check-util.ts";
+import type { LayerRule } from "../scripts/layers.config.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fixtures = join(here, "fixtures", "checks");
@@ -15,6 +16,22 @@ const packages = ["pelegate", "pi-pelegate"];
 const packageSrc = (pkg: string) => join(here, "..", "packages", pkg, "src");
 
 const messages = (fs: { message: string }[]) => fs.map((f) => f.message).join("\n");
+
+function tempTree(t: { after(fn: () => void): void }, files: Record<string, string>): string {
+  const root = mkdtempSync(join(tmpdir(), "pelegate-checks-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const [path, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), text);
+  }
+  return root;
+}
+
+/** Exactly the expected findings, in order; `what` names the case. */
+function assertFindings(found: { message: string }[], expected: RegExp[], what: string): void {
+  assert.equal(found.length, expected.length, `${what}\n${messages(found)}`);
+  expected.forEach((re, i) => assert.match(found[i]!.message, re, what));
+}
 
 test("literals: the real packages are clean", () => {
   for (const pkg of packages) assert.deepEqual(checkLiterals(packageSrc(pkg)), [], pkg);
@@ -60,6 +77,32 @@ test("literals: *.test.ts files are exempt", () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("literals: each rule flags its own violation and nothing next to it", (t) => {
+  const cases: [path: string, source: string, expected?: RegExp][] = [
+    ["a.ts", "export const x = 2;", /numeric literal 2;/],
+    ["a.ts", "export const x = 9;", /numeric literal 9;/],
+    ["a.ts", "export const x = 0.5;", /numeric literal 0\.5;/],
+    ["a.ts", "export const x = 42n;", /numeric literal 42n;/],
+    ["a.ts", 'export const x = parseFloat("5");', /via parseFloat\(\)/],
+    ["a.ts", 'export const x = Number.parseInt("5");', /via parseInt\(\)/],
+    ["a.ts", 'export const x = new Number("5");', /via Number\(\)/],
+    ["a.ts", "export const x = Number(`5`);", /via Number\(\)/],
+    ["a.ts", "export const f = (s: string) => Number(s);"],
+    // The annotation exempts its own line only.
+    ["a.ts", "// pelegate-protocol: a reason\nexport const x = 5;", /numeric literal 5;/],
+    ["a.ts", "export const = 1;", /parse error/],
+    // Only src/settings/ is exempt, not every path that mentions settings.
+    ["core/settings/a.ts", "export const x = 5;", /numeric literal 5;/],
+  ];
+  const root = tempTree(
+    t,
+    Object.fromEntries(cases.map(([path, source], i) => [`${i}/${path}`, source])),
+  );
+  cases.forEach(([, source, expected], i) =>
+    assertFindings(checkLiterals(join(root, String(i))), expected ? [expected] : [], source),
+  );
 });
 
 const layerFixture = (name: string, pkg = "pelegate") =>
@@ -206,34 +249,133 @@ test("layers: non-literal dynamic import is reported", () => {
   }
 });
 
+// A made-up table, so these cases test the rules and not the policy in layers.config.ts.
+const closed: LayerRule = {
+  imports: [],
+  node: false,
+  pi: "none",
+  typebox: "none",
+  env: false,
+  otherPackages: false,
+};
+const madeUpTable: LayersConfig = {
+  PACKAGES: { a: { npmName: "@x/a" }, b: { npmName: "@x/b" } },
+  PACKAGE_DEPS: { a: ["b"], b: [] },
+  LAYER_PATHS: {
+    strict: ["a/strict/"],
+    typed: ["a/typed/"],
+    types: ["a/types/"],
+    low: ["a/low/", "b/low/"],
+    secret: ["a/secret/", "b/secret/"],
+    ruleless: ["a/ruleless/"],
+  },
+  LAYER_RULES: {
+    strict: { ...closed, imports: ["low"] },
+    typed: { ...closed, typeImports: ["low"], pi: "type", typebox: "type" },
+    types: { ...closed, imports: ["low"], node: true, typesOnly: true },
+    low: { ...closed, node: true },
+    secret: closed,
+  },
+  PORT_VALUE_ALLOWLIST: [],
+  PI_PACKAGES: ["@pi/"],
+  TYPEBOX_PACKAGES: ["typebox"],
+  TEST_ONLY_DIRS: ["test"],
+};
+
+test("layers: each rule flags its own violation and nothing next to it", (t) => {
+  const secret = /forbidden import: layer "strict" -> "secret"/;
+  const typeOnly = /may import layer "low" only as a type/;
+  const env = /process\.env (read|destructured) in layer "low"/;
+  const cases: [layer: string, source: string, ...expected: RegExp[]][] = [
+    // Inline type imports: visited, and judged as type-only.
+    ["strict", 'export type A = import("../secret/x.ts").A;', secret],
+    ["strict", 'export type A = typeof import("../secret/x.ts");', secret],
+    ["strict", 'export let a: import("@pi/ai").Model[];', /import of pi package "@pi\/ai"/],
+    ["typed", 'export type A = import("../low/x.ts").A | typeof import("typebox");'],
+    ["strict", 'import type a = require("../secret/x.ts");', secret],
+    ["typed", 'import type a = require("../low/x.ts");'],
+    // Re-exports are imports.
+    ["strict", 'export { a } from "../secret/x.ts";', secret],
+    ["strict", 'export * from "../secret/x.ts";', secret],
+    // What counts as type-only.
+    ["typed", 'export type * from "../low/x.ts";'],
+    ["typed", 'export * from "../low/x.ts";', typeOnly],
+    ["typed", 'import { type A, b } from "../low/x.ts";', typeOnly],
+    ["typed", 'import "../low/x.ts";', typeOnly],
+    ["typed", 'export const f = () => import("../low/x.ts");', typeOnly],
+    ["typed", 'import { Type } from "typebox";', /value import of "typebox"/],
+    ["typed", 'import { m } from "@pi/ai";', /value import of pi package/],
+    ["types", 'import { a } from "../low/x.ts";', /value import of "\.\.\/low\/x\.ts"/],
+    ["types", 'import fs from "node:fs";', /value import of "node:fs"/],
+    ["types", 'export * from "../low/x.ts";', /runtime code \(ExportAll/, /value import/],
+    // Bare specifiers.
+    ["strict", 'import type { T } from "typebox";', /may not depend on typebox/],
+    ["strict", 'import x from "lodash";', /third-party packages/],
+    ["strict", 'import fs from "fs/promises";', /node:\* is allowed only in types, low/],
+    // Environment reads.
+    ["low", 'import { env } from "process";', /process module exposes env/],
+    ["low", "export const x = global.process.env.X;", env],
+    ["low", "export const x = self.process.env.X;", env],
+    ["low", "export const x = process[`env`].X;", env],
+    ["low", "export const { [`env`]: x } = process;", env],
+    // Other workspace packages.
+    ["strict", 'import "@x/b/low/x";'],
+    ["strict", 'import "@x/b/low/deep/x";', secret],
+    ["strict", 'import "@x/b/testing/fake";', /outside b's src\//],
+    ["strict", 'import "@x/a/low/x";', /importing itself by name/],
+    // Files the table or the parser cannot place.
+    ["strict", 'import "../../other/x.ts";', /escapes the src\/ of package a/],
+    ["strict", 'import "../nowhere/x.ts";', /targets a file in no layer/],
+    ["ruleless", "export {};", /"ruleless" has no entry in LAYER_RULES/],
+    ["strict", "export const = 1;", /parse error/],
+  ];
+  const file = (layer: string, i: number) => join("packages", "a", "src", layer, `${i}.ts`);
+  const root = tempTree(t, {
+    ...Object.fromEntries(cases.map(([layer, source], i) => [file(layer, i), source])),
+    // The longer prefix is listed last: it must win by length, not by order.
+    "packages/b/package.json": JSON.stringify({
+      exports: {
+        "./low/*": "./src/low/*.ts",
+        "./low/deep/*": "./src/secret/*.ts",
+        "./testing/*": "./test/support/*.ts",
+      },
+    }),
+  });
+  const findings = checkLayers(join(root, "packages", "a", "src"), madeUpTable, {
+    pkg: "a",
+    repoRoot: root,
+  });
+  cases.forEach(([layer, source, ...expected], i) => {
+    const path = join(root, file(layer, i));
+    assertFindings(
+      findings.filter((f) => f.file === path),
+      expected,
+      `${layer}: ${source}`,
+    );
+  });
+});
+
 // The marker is assembled so this file carries no tag of its own.
 const MARK = ["TO", "DO"].join("");
-
-function todoRepo(t: { after(fn: () => void): void }, files: Record<string, string>): string {
-  const root = mkdtempSync(join(tmpdir(), "pelegate-todos-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  for (const [path, text] of Object.entries(files)) {
-    mkdirSync(dirname(join(root, path)), { recursive: true });
-    writeFileSync(join(root, path), text);
-  }
-  return root;
-}
 
 test("todos: the real repository has only issue-numbered tags and no ledger file", () => {
   assert.deepEqual(checkTodos(join(here, "..")), []);
 });
 
 test("todos: issue-numbered tags pass", (t) => {
-  const root = todoRepo(t, {
+  const root = tempTree(t, {
     "packages/p/src/a.ts": `// ${MARK}(#12) P3: fine\n`,
     "scripts/b.mjs": `// ${MARK}(#7)\n`,
     "test/c.test.ts": `test.todo("${MARK}(#345)");\n`,
+    // Installed and built code is not ours to tag.
+    "packages/p/node_modules/dep/a.ts": `// ${MARK}(someone)\n`,
+    "packages/p/dist/a.mjs": `// ${MARK}(someone)\n`,
   });
   assert.deepEqual(checkTodos(root), []);
 });
 
 test("todos: word tags, empty and non-numeric references are flagged", (t) => {
-  const root = todoRepo(t, {
+  const root = tempTree(t, {
     "packages/p/src/a.ts": `// ${MARK}(#12) fine\n// ${MARK}(some-tag) P3: word tag\n`,
     "scripts/b.mjs": `// ${MARK}() empty\n// ${MARK}(#abc) not a number\n// ${MARK}(#12x) trailing text\n`,
     "test/c.test.ts": `test.todo("${MARK}(12)");\n`,
@@ -246,7 +388,7 @@ test("todos: word tags, empty and non-numeric references are flagged", (t) => {
 });
 
 test("todos: a leftover ledger file is flagged", (t) => {
-  const root = todoRepo(t, {
+  const root = tempTree(t, {
     [`${MARK}.md`]: "# ledger\n",
     "packages/p/src/a.ts": "export {};\n",
   });

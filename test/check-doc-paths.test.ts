@@ -39,6 +39,30 @@ test("doc paths: a reference to a missing file is flagged with file:line and the
   }
 });
 
+test("doc paths: every checked file type and a directory are flagged, on their own line after a fence", () => {
+  const missing = [
+    "a/b.ts",
+    "a/b.mjs",
+    "a/b.json",
+    "a/b.md",
+    "a/b.sh",
+    "a/b.yml",
+    "a/b.yaml",
+    "a/b/",
+  ];
+  const t = tree({
+    "README.md": ["```", "sample", "```", ...missing.map((path) => `\`${path}\``), ""].join("\n"),
+  });
+  try {
+    assert.deepEqual(
+      checkDocPaths(t.root).map((f) => [f.line, f.message.split(" ")[0]]),
+      missing.map((path, i) => [i + 4, `\`${path}\``]),
+    );
+  } finally {
+    t.done();
+  }
+});
+
 test("doc paths: existing files and directories, package-relative paths and a :line suffix resolve", () => {
   const t = tree({
     "README.md": "`scripts/x.ts` `packages/a/` `store/m.ts:12` `docs/d.md#anchor` `./docs/d.md`\n",
