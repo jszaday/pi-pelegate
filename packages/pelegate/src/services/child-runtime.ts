@@ -32,7 +32,7 @@
 
 import { kindIndex, planDelivery, type DeliveryState, type KindIndex } from "../core/delivery.ts";
 import { checkDepthConsistency } from "../core/depth.ts";
-import { utf8Bytes } from "../core/fan-in.ts";
+import { utf8Bytes } from "../core/bytes.ts";
 import { canonicalResultRef, parseResultRef } from "../kinds/result-ref.ts";
 import { KINDS } from "../kinds/registry.ts";
 import type { AnyKindDef } from "../kinds/contract.ts";

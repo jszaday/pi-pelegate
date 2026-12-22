@@ -14,7 +14,7 @@
 // ChildRuntime composes this class and stays the single writer of state.json: every state change
 // and record write goes through the host callbacks it passes.
 
-import { utf8Bytes } from "../core/fan-in.ts";
+import { utf8Bytes } from "../core/bytes.ts";
 import type {
   ApprovalVerdict,
   OnBehalfOf,

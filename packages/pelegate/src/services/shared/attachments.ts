@@ -6,7 +6,7 @@
 // evidence snapshot the recipient reads with read_evidence. Nothing here touches a mailbox for
 // writing, so a failure leaves nothing behind except unreferenced evidence, which retention collects.
 
-import { utf8Bytes } from "../../core/fan-in.ts";
+import { utf8Bytes } from "../../core/bytes.ts";
 import {
   prepareMessage,
   type MessageFile,

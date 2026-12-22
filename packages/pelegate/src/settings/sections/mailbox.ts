@@ -50,18 +50,6 @@ export const mailboxSection = section({
     maximum: 4096,
     description: "Most issues reported from one mailbox scan.",
   }),
-  fanInMaxBytes: bytes({
-    default: 262144,
-    minimum: 4096,
-    maximum: 16777216,
-    description: "Byte budget when merging several records into one delivery.",
-  }),
-  fanInScanLimit: count({
-    default: 32,
-    minimum: 1,
-    maximum: 1024,
-    description: "Most records examined per fan-in pass.",
-  }),
   watchFallbackPollMs: ms({
     default: 1000,
     minimum: 50,

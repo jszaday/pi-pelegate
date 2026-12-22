@@ -1,4 +1,4 @@
-import { bool, bytes, count, ms, section, str, strList } from "../fields.ts";
+import { bool, bytes, ms, section, str, strList } from "../fields.ts";
 
 export const launchSection = section({
   piCommand: str({
@@ -65,29 +65,11 @@ export const launchSection = section({
     description:
       "Polling interval for terminal status while the event connection is down, and for the wait between interrupt and kill when stopping an agent (delegation.stopGraceMs).",
   }),
-  sessionRetryMs: ms({
-    default: 250,
-    minimum: 10,
-    maximum: 10000,
-    description: "Delay between attempts to find the child's session file.",
-  }),
-  sessionRetries: count({
-    default: 8,
-    minimum: 1,
-    maximum: 100,
-    description: "Attempts to find the child's session file before giving up.",
-  }),
   diagnosticBytes: bytes({
     default: 8192,
     minimum: 256,
     maximum: 1048576,
     description: "Largest raw terminal excerpt included in a startup diagnostic.",
-  }),
-  sessionHeaderMaxBytes: bytes({
-    default: 1048576,
-    minimum: 4096,
-    maximum: 16777216,
-    description: "Largest pi session-file header read when identifying a session.",
   }),
   readChunkBytes: bytes({
     default: 4096,
