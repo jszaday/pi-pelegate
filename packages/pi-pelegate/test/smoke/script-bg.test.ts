@@ -87,21 +87,48 @@ test("the worker starts a background task that traps TERM and logs a clean exit"
   assert.notEqual(block.arguments.description, undefined);
 });
 
+/** Polls until `done` holds, and fails after a bound so that the test's cleanup still runs. */
+async function until(what: string, done: () => boolean): Promise<void> {
+  for (let polls = 0; !done(); polls++) {
+    assert.ok(polls < 200, `${what} did not happen`);
+    await sleep(SMOKE.timeouts.pollMs / 10);
+  }
+}
+
+const gone = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch {
+    return true;
+  }
+};
+
 test("the task logs the pids of its shell and its sleep, and TERM ends both cleanly", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "pelegate-smoke-bg-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const log = join(dir, "bg.log");
   writeFileSync(log, "");
-  const shell = spawn("bash", ["-c", taskCommand(log)], { stdio: "ignore" });
-  t.after(() => shell.kill("SIGKILL"));
+  // A process group of its own, as in pi-bg, so that cleanup reaches the sleep as well.
+  const shell = spawn("bash", ["-c", taskCommand(log)], { stdio: "ignore", detached: true });
   const exited = once(shell, "exit");
-  while (loggedPids(readFileSync(log, "utf8")).length < 2) await sleep(SMOKE.timeouts.pollMs / 10);
-  const [shellPid, sleepPid] = loggedPids(readFileSync(log, "utf8"));
+  t.after(() => {
+    try {
+      process.kill(-shell.pid!, "SIGKILL");
+    } catch {
+      // The whole group is gone, as it should be.
+    }
+  });
+  const pids = () => loggedPids(readFileSync(log, "utf8"));
+  await until("logging both pids", () => pids().length === 2);
+  const [shellPid, sleepPid] = pids();
   assert.equal(shellPid, shell.pid);
-  process.kill(sleepPid!, 0); // Alive: throws otherwise.
+  assert.equal(gone(sleepPid!), false);
+  // Only the shell gets the signal, so the sleep ends only if the trap ends it.
   shell.kill("SIGTERM");
   assert.deepEqual(await exited, [0, null]);
   assert.ok(readFileSync(log, "utf8").endsWith(`${SMOKE_BG.cleanExit}\n`));
+  await until("the sleep's exit", () => gone(sleepPid!));
 });
 
 test("the worker ends its turn with the task running, and ignores pelegate's nudge", () => {
