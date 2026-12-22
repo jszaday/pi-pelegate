@@ -13,10 +13,12 @@
 //   failed, when the terminal is gone; it is refused when the terminal is provably not this
 //   agent's (another run label or another hc core), because Esc must never reach a stranger.
 
+import type { OwnAuthority } from "../ports/approval.ts";
 import type { HcBackend, HcInterruptResult } from "../ports/hc.ts";
 import type {
   AgentState,
   ApprovalAnswerRecord,
+  ApprovalRequestRecord,
   Attachment,
   InterruptRecord,
   ReplyRecord,
@@ -40,7 +42,7 @@ import type { CommonDeps } from "./shared/deps.ts";
 import { isHcError, isHcErrorKind } from "./shared/hc-errors.ts";
 import { LABEL_RUN } from "./shared/hc-labels.ts";
 import { prepareAttachments, type AttachmentOptions } from "./shared/attachments.ts";
-import { findOwnedAgent } from "./shared/owned-agents.ts";
+import { findOwnedAgent, listOwnedAgents } from "./shared/owned-agents.ts";
 import { fail, ok } from "./shared/outcome.ts";
 import { traced } from "./shared/trace.ts";
 import { OwnerWatcher, type OwnerWatcherDeps, type OwnerWatcherJournal } from "./owner-watcher.ts";
@@ -71,6 +73,8 @@ interface MessagingCommonDeps extends CommonDeps {
   claimDelivery?: OwnerWatcherDeps["claimDelivery"];
   /** Called after the owner watcher saved a processed mark; the owner root passes the status refresh. */
   onMarked?: OwnerWatcherDeps["onMarked"];
+  /** Present when this session has an owner of its own: what it may approve alone (#403). */
+  ownAuthority?: OwnAuthority;
 }
 
 /** The watcher's discovery (see OwnerWatcherDeps): the owner side passes the process's journal (#281). */
@@ -183,12 +187,14 @@ export class MessagingServiceImpl implements MessagingService {
   /**
    * The decision on a held tool call, or the withdrawal of a run-scoped grant (#235). Every refusal
    * says why the call is not pending: first settle wins, and the child refuses a late record too.
+   * An approval for a tool this session cannot run without asking waits for its own owner first
+   * (#403), so everything about the call is checked again after that wait.
    */
   async #answerToolCall(
     request: AnswerToolCallRequest,
     signal: AbortSignal | undefined,
   ): Promise<Outcome<ApprovalReceipt>> {
-    const { store, identity, ids, clock } = this.#deps;
+    const { store, identity, clock, ownAuthority } = this.#deps;
     const found = findOwnedAgent(store, identity, request.agent);
     if (!found.ok) return found;
     const entry = found.value;
@@ -207,6 +213,8 @@ export class MessagingServiceImpl implements MessagingService {
     const { decision } = request;
     let tool: string;
     let approvalId: string | undefined;
+    let scope = decision === "approve" ? (request.scope ?? "once") : undefined;
+    let passedUp = false;
     if (decision === "revoke") {
       if (request.approvalId !== undefined || request.scope !== undefined)
         return fail(
@@ -260,6 +268,12 @@ export class MessagingServiceImpl implements MessagingService {
         .list(entry.mailbox, ["approvalRequest"])
         .find((stored) => stored.record.id === approvalId);
       tool = asked!.record.toolName;
+      if (decision === "approve" && ownAuthority && !ownAuthority.mayRun(tool)) {
+        const refused = await this.#passUp(ownAuthority, entry, asked!.record, signal);
+        if (refused) return refused;
+        passedUp = true;
+        if (scope === "run" && !ownAuthority.granted(tool)) scope = "once";
+      }
     }
     if (signal?.aborted)
       return fail(
@@ -267,28 +281,24 @@ export class MessagingServiceImpl implements MessagingService {
         `Answering the tool call of "${label}" was aborted before anything was written.`,
         "Retry the call.",
       );
-    const decidedBy = identity.sessionId;
-    const record: ApprovalAnswerRecord = {
-      version: 1,
-      id: ids.uuid(),
-      runId: state.runId,
-      ownerSessionId: state.ownerSessionId,
-      scopeId: state.scopeId,
-      label,
-      ...(state.terminalId !== undefined ? { terminalId: state.terminalId } : {}),
-      createdAt: clock.now(),
-      kind: "approvalAnswer",
-      requestId,
+    const record = this.#answerRecord(state, requestId, {
       decision,
       ...(approvalId !== undefined ? { approvalId } : { toolName: tool }),
       ...(request.reason !== undefined && request.reason.trim() !== ""
         ? { reason: request.reason.trim() }
         : {}),
-      ...(decision === "approve" ? { scope: request.scope ?? "once" } : {}),
-      decidedBy,
-    };
+      ...(scope !== undefined ? { scope } : {}),
+    });
     try {
       await store.append(entry.mailbox, "approvalAnswer", record);
+      // This session's own grant was withdrawn while the answer was being written: the revoke may
+      // have gone to the agent before the grant it withdraws.
+      if (passedUp && scope === "run" && !ownAuthority!.granted(tool))
+        await store.append(
+          entry.mailbox,
+          "approvalAnswer",
+          this.#answerRecord(state, requestId, { decision: "revoke", toolName: tool }),
+        );
     } catch (error) {
       return writeFailure("answer", label, error);
     }
@@ -300,8 +310,116 @@ export class MessagingServiceImpl implements MessagingService {
       tool,
       ...(approvalId !== undefined ? { approvalId } : {}),
       ...(record.scope !== undefined ? { scope: record.scope } : {}),
-      decidedBy,
+      ...(passedUp ? { passedUp } : {}),
+      ...(scope === "once" && request.scope === "run" ? { narrowed: true as const } : {}),
+      decidedBy: record.decidedBy,
     });
+  }
+
+  #answerRecord(
+    state: AgentState,
+    requestId: string,
+    answer: Pick<ApprovalAnswerRecord, "decision" | "approvalId" | "toolName" | "reason" | "scope">,
+  ): ApprovalAnswerRecord {
+    const { ids, clock, identity } = this.#deps;
+    return {
+      version: 1,
+      id: ids.uuid(),
+      runId: state.runId,
+      ownerSessionId: state.ownerSessionId,
+      scopeId: state.scopeId,
+      label: state.label,
+      ...(state.terminalId !== undefined ? { terminalId: state.terminalId } : {}),
+      createdAt: clock.now(),
+      kind: "approvalAnswer",
+      requestId,
+      ...answer,
+      decidedBy: identity.sessionId,
+    };
+  }
+
+  /** Asks this session's own owner; undefined once it approved and the call is still waiting. */
+  async #passUp(
+    own: OwnAuthority,
+    entry: MailboxEntry,
+    asked: ApprovalRequestRecord,
+    signal: AbortSignal | undefined,
+  ): Promise<Outcome<never> | undefined> {
+    const { store, identity, clock } = this.#deps;
+    const { state } = entry;
+    const { label } = state;
+    const tool = asked.toolName;
+    const below = asked.onBehalfOf;
+    const up = await own.passUp(
+      {
+        toolName: tool,
+        input: asked.args,
+        onBehalfOf: below
+          ? { ...below, agent: `${label}/${below.agent}` }
+          : { agent: label, definition: state.definition, cwd: state.cwd },
+        expiresAt: asked.expiresAt,
+      },
+      signal,
+    );
+    if (up.outcome === "withdrawn")
+      return fail(
+        "aborted",
+        `The call to ${tool} of agent "${label}" was not approved: ${up.cause}. Nothing was written, and the agent still waits.`,
+        "Answer it again with answer_tool_call if it is still waiting.",
+        { label, tool },
+      );
+    if (up.outcome !== "approved")
+      return fail(
+        "not_allowed",
+        `The call to ${tool} of agent "${label}" was not approved: you cannot run ${tool} without asking, so approving it needs your own owner's approval, and ${up.cause}.`,
+        up.outcome === "denied"
+          ? "Deny the call with answer_tool_call and give the reason, so the agent does not wait for its deadline."
+          : "If the agent still waits, answer it again with answer_tool_call, or deny it with a reason.",
+        { label, tool },
+      );
+    // The wait may have been long: the agent may have ended, moved on or given up.
+    const again = findOwnedAgent(store, identity, label);
+    if (!again.ok) return again;
+    const now = again.value.state;
+    if (
+      now.runId !== state.runId ||
+      now.activeRequestId !== state.activeRequestId ||
+      !LIVE_STATES.includes(now.lifecycle)
+    )
+      return fail(
+        "not_live",
+        `Your owner approved the call to ${tool}, but agent "${label}" ended its assignment meanwhile, so the answer was not sent.`,
+        "Nothing is waiting for an answer.",
+        { label, lifecycle: now.lifecycle },
+      );
+    return this.#notPending(again.value, asked.id, clock.now());
+  }
+
+  /**
+   * This session's own grant for `tool` was withdrawn, so the grants it gave on the strength of it
+   * end too (#403). Every live agent gets the revoke, whether or not its state shows a grant yet: an
+   * answer may still be on its way, and a revoke without a grant changes nothing. Each agent passes
+   * it on in the same way. A tool this session can run outright is its own to grant.
+   */
+  async revokeBelow(tool: string): Promise<void> {
+    const { store, identity, ownAuthority, logger } = this.#deps;
+    if (!ownAuthority || ownAuthority.mayRun(tool)) return;
+    for (const { mailbox, state } of listOwnedAgents(store, identity).entries) {
+      if (!LIVE_STATES.includes(state.lifecycle) || state.activeRequestId === undefined) continue;
+      try {
+        await store.append(
+          mailbox,
+          "approvalAnswer",
+          this.#answerRecord(state, state.activeRequestId, { decision: "revoke", toolName: tool }),
+        );
+      } catch (error) {
+        logger.error("messaging: a withdrawn approval could not be passed on", {
+          label: state.label,
+          tool,
+          error: errorText(error),
+        });
+      }
+    }
   }
 
   /** The refusal naming why `approvalId` is not waiting for an answer, or undefined when it is. */

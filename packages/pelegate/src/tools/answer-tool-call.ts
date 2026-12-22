@@ -57,7 +57,7 @@ export const answerToolCall: ToolDef<typeof answerParameters> = {
   description:
     "Decide a tool call a direct agent holds for approval: approve, deny with a reason, or revoke a run grant.",
   promptGuidelines: [
-    `Read the arguments in the approval notice before approving, and approve only what you would run yourself. ${NOT_USER_APPROVAL_NOTICE} Prefer scope once.`,
+    `Read the arguments in the approval notice before approving, and approve only what you would run yourself. What you may not run alone goes to your owner first. ${NOT_USER_APPROVAL_NOTICE} Prefer scope once.`,
   ],
   parameters: answerParameters,
   async execute(params, ctx, signal) {
@@ -86,6 +86,12 @@ function formatAnswered(r: ApprovalReceipt) {
     r.decision === "revoke"
       ? `Run-scoped grant of ${r.tool} revoked for agent "${r.label}" (record written; the agent applies it when it reads its mailbox).`
       : `Call to ${r.tool} ${verb} for agent "${r.label}" (approval ${r.approvalId}${r.scope !== undefined ? `, scope ${r.scope}` : ""}). The record is written, not yet delivered: the agent applies it when it reads its mailbox, and a call that expired or was interrupted meanwhile refuses it.`,
+    ...(r.passedUp ? ["Your own owner approved it first."] : []),
+    ...(r.narrowed
+      ? [
+          `You asked for scope run, but your owner approved this call only, so the scope is once. Later calls to ${r.tool} need its approval again.`,
+        ]
+      : []),
     `Recorded as the decision of owner agent ${r.decidedBy}; the agent is told so. ${NOT_USER_APPROVAL_NOTICE}`,
   ];
   return {
@@ -98,6 +104,8 @@ function formatAnswered(r: ApprovalReceipt) {
       tool: r.tool,
       ...(r.approvalId !== undefined ? { approvalId: r.approvalId } : {}),
       ...(r.scope !== undefined ? { scope: r.scope } : {}),
+      ...(r.passedUp ? { passedUp: true } : {}),
+      ...(r.narrowed ? { narrowed: true } : {}),
       decidedBy: r.decidedBy,
     },
   };

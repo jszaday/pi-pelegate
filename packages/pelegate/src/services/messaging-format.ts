@@ -141,11 +141,17 @@ function formatAsk(stored: StoredRecord<"ask">, ctx: FormatContext): OwnerNotice
 
 function formatApproval(stored: StoredRecord<"approvalRequest">, ctx: FormatContext): OwnerNotice {
   const record: ApprovalRequestRecord = stored.record;
+  const below = record.onBehalfOf;
   const body =
-    `Agent "${ctx.label}" holds a call to ${record.toolName} and waits for your decision (approval ${record.id}). Arguments, in full:\n` +
+    (below
+      ? `Agent "${ctx.label}" passes up a call it may not approve alone (approval ${record.id}): agent "${below.agent}" below it wants to run ${record.toolName}. As "${ctx.label}" reports it, that agent's definition is ${below.definition} and its directory ${below.cwd}. Arguments, in full:\n`
+      : `Agent "${ctx.label}" holds a call to ${record.toolName} and waits for your decision (approval ${record.id}). Arguments, in full:\n`) +
     `${JSON.stringify(record.args)}\n` +
     `It denies the call itself if you do not answer by ${new Date(record.expiresAt).toISOString()}. ` +
     `Decide it with answer_tool_call (agent "${ctx.label}", approvalId ${record.id}): approve, or deny with a reason. ` +
+    (below
+      ? `Scope once covers this call. Scope run lets "${ctx.label}" decide ${record.toolName} for the agents below it, and run it itself if it has the tool, until its assignment ends. `
+      : "") +
     `Your answer is your decision as an agent; the user has not approved this call. Read the arguments before approving.`;
   return notice("approval", ctx, body, {
     recordId: record.id,
@@ -153,6 +159,7 @@ function formatApproval(stored: StoredRecord<"approvalRequest">, ctx: FormatCont
     seq: stored.seq,
     approvalId: record.id,
     tool: record.toolName,
+    ...(below ? { onBehalfOf: below } : {}),
     expiresAt: record.expiresAt,
   });
 }

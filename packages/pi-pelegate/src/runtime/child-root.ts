@@ -323,6 +323,7 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
         shouldDeferSettle: () =>
           (parts.side?.coalescer.pending() ?? 0) > 0 || hasOpenDelegations(stores, identity),
         onSettings: (settings) => onSnapshot(settings),
+        onRevoked: async (tool) => parts.side?.messaging.revokeBelow(tool),
       });
       const rt = runtime;
       parts.runtime = rt;
@@ -356,6 +357,18 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
             // ChildSession.model() is `provider/id`, as pi's --model spells it (pi-child-session.ts).
             ownerModel: () => session.model()?.id ?? modelToken(ctx),
             retention: false,
+            // This agent's approvals carry no more authority than it has (#403).
+            ownAuthority: {
+              mayRun: (tool) => {
+                try {
+                  return !gatedTools.includes(tool) && pi.getActiveTools().includes(tool);
+                } catch {
+                  return false; // Unknown: ask.
+                }
+              },
+              granted: (tool) => rt.granted(tool),
+              passUp: (call, signal) => rt.passUp(call, signal),
+            },
           });
         }
         const owned = parts.side?.services ?? depthLimited();

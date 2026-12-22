@@ -9,6 +9,7 @@ import { CHILD_TOOLS } from "../child-tools/registry.ts";
 import { asLeaf, definitionDelegationEnabled } from "../definitions/agent-definitions.ts";
 import { KINDS } from "../kinds/registry.ts";
 import type { AgentDefinition, DefinitionCatalog, OwnerTools } from "../ports/definitions.ts";
+import type { OwnAuthority } from "../ports/approval.ts";
 import type { HcBackend } from "../ports/hc.ts";
 import type { Clock, Env, IdGen, Logger, Notifier, SignalProcess } from "../ports/runtime.ts";
 import type { Outcome, PeerService } from "../ports/services.ts";
@@ -194,6 +195,8 @@ export interface OwnerSideInput {
   /** The current model as `provider/id`, inherited by fresh children (D1). */
   ownerModel(): string | undefined;
   retention: boolean;
+  /** Present for a child: what it may approve for its own children alone (#403). */
+  ownAuthority?: OwnAuthority;
   /** Top-level only: build the PeerService (else children's peers_unavailable stub). */
   peers?: { sessionName(): string | undefined };
   /**
@@ -319,6 +322,7 @@ export class OwnerSide {
       notifier,
       claimDelivery: deliveryClaimer(join(stores.dataRoot, "locks")),
       onMarked: (mailbox) => this.status.noteMailboxChange(mailbox),
+      ...(input.ownAuthority ? { ownAuthority: input.ownAuthority } : {}),
     });
     this.recovery = new RecoveryService({
       ...common,

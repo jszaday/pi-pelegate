@@ -97,9 +97,11 @@ Parameters:
 - `reason` (string, optional): why; shown to the agent with a denial.
 - `scope` (`once` | `run`, optional, approve only): `once` (default) covers this call; `run` lets later calls to the same tool run without asking until the agent's current assignment ends (a new assignment clears it). Argument patterns are not supported (#238).
 
-Result: confirmation that the answer record is written (the agent applies it when it reads its mailbox), with the approval id, scope and decider.
+An approval by a delegated agent for a tool it cannot run without asking (gated for it, or not among its tools) waits for that agent's own owner first, at most until the held call's deadline, and is written only when that owner approves (#403). The owner's notice names the agent that made the call. If the owner approved that call only, `scope: run` is written as `once`. A revoke also withdraws the grants the agent gave on the strength of the withdrawn one.
 
-Failure cases: a malformed label (`invalid_request`); an unknown agent (`not_found`); an agent that is not live or has no active assignment (`not_live`); a request that is not pending, with the cause (already answered, expired, withdrawn, a different call is held, unknown id) or a revoke of a tool with no grant (`no_pending_approval`); contradictory parameters (`invalid_request`). First settle wins: an answer that loses a race is refused with the cause.
+Result: confirmation that the answer record is written (the agent applies it when it reads its mailbox), with the approval id, scope and decider, whether the caller's own owner approved first, and whether `run` became `once`.
+
+Failure cases: a malformed label (`invalid_request`); an unknown agent (`not_found`); an agent that is not live or has no active assignment (`not_live`); a request that is not pending, with the cause (already answered, expired, withdrawn, a different call is held, unknown id) or a revoke of a tool with no grant (`no_pending_approval`); an approval the caller's own owner denied or did not answer, or that could not be asked for (`not_allowed`), or whose wait was interrupted (`aborted`): nothing is written and the agent still waits; contradictory parameters (`invalid_request`). First settle wins: an answer that loses a race is refused with the cause.
 
 ### `stop_agent`
 

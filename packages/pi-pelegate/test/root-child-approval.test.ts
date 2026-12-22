@@ -160,3 +160,165 @@ test('approvalTools "*": gates the owner\'s tools, and not those an agent holds 
   assert.equal(children.get("leaf")!.env.PELEGATE_APPROVAL_TOOLS, "read,todo");
   assert.match(nested!.text, /need approval for them yourself: bash, deploy\./);
 });
+
+// -- three levels (#403) ---------------------------------------------------------------------------
+
+type Verdict = Awaited<ReturnType<Gate>> | "pending";
+
+/** root, mid and leaf; leaf's bash is gated. `callBash` makes leaf call it; `ask` waits for a notice. */
+async function threeLevels(t: Parameters<typeof rootWorld>[0], mid: Record<string, unknown>) {
+  const world = rootWorld(t);
+  world.writeDefinition("mid", { ...mid, agents: ["leaf"] });
+  world.writeDefinition("leaf", { tools: ["ls"], approvalTools: ["bash"] });
+  const children = new Map<string, RootProcess>();
+  world.beforeStart = (process) => {
+    if (process.role === "child") {
+      children.set(process.label!, process);
+      // What pi activates from --tools.
+      const at = process.argv.indexOf("--tools");
+      process.pi.active = process.argv[at + 1]!.split(",");
+    }
+  };
+  let launched = false;
+  let leafWorks = false;
+  world.script = async (child) => {
+    leafWorks ||= child.label === "leaf";
+    if (child.label !== "mid" || launched) return;
+    launched = true;
+    await child.pi.callTool("delegate_agent", { definition: "leaf", task: "go" });
+    child.reply("waiting for leaf"); // Held back while leaf is open; notices reach the idle session.
+  };
+  const root = await world.startOwner();
+  await world.drive(root.pi.callTool("delegate_agent", { definition: "mid", task: "go" }));
+  await world.until(() => leafWorks);
+  const midProcess = children.get("mid")!;
+  const leaf = children.get("leaf")!;
+  const callBash = (command: string) => {
+    const held: { verdict: Verdict } = { verdict: "pending" };
+    void gateOf(leaf)(call("bash", { command }), leaf.pi.ctx).then((r) => (held.verdict = r));
+    return held;
+  };
+  const ask = async (who: RootProcess, command: string) => {
+    const find = () => who.pi.messageTexts().find((m) => m.includes(command));
+    await world.until(() => find() !== undefined);
+    const text = find()!;
+    return { text, approvalId: /approvalId ([0-9a-f-]{36})/.exec(text)![1]! };
+  };
+  const answer = (who: RootProcess, params: Record<string, unknown>) =>
+    who.pi.callTool("answer_tool_call", params);
+  return { world, root, mid: midProcess, leaf, callBash, ask, answer };
+}
+
+for (const [name, definition] of [
+  ["needs approval for bash itself", { tools: ["read"], approvalTools: ["bash"] }],
+  ["has no bash at all", { tools: ["read"] }],
+] as const)
+  test(`a middle agent that ${name} cannot approve its child's call alone`, async (t) => {
+    const l = await threeLevels(t, definition);
+    const held = l.callBash("make deploy");
+    const atMid = await l.ask(l.mid, "make deploy");
+    let midDone: { text: string; isError: boolean } | undefined;
+    void l
+      .answer(l.mid, {
+        agent: "leaf",
+        decision: "approve",
+        approvalId: atMid.approvalId,
+        scope: "run",
+      })
+      .then((r) => (midDone = r));
+    const atRoot = await l.ask(l.root, "make deploy");
+    assert.match(atRoot.text, /agent "leaf" below it wants to run bash/);
+    assert.match(atRoot.text, /definition is leaf/);
+    const seen = (await l.world.drive(l.root.pi.callTool("inspect_agent", { agent: "mid" }))) as {
+      text: string;
+    };
+    assert.match(seen.text, /Holds a tool call of agent "leaf" below it \(definition leaf, /);
+    assert.equal(held.verdict, "pending", "the root has not decided");
+    assert.equal(midDone, undefined, "nor has the middle agent's answer been written");
+    await l.world.drive(
+      l.answer(l.root, { agent: "mid", decision: "approve", approvalId: atRoot.approvalId }),
+    );
+    await l.world.until(() => held.verdict !== "pending" && midDone !== undefined);
+    assert.equal(held.verdict, undefined, "approved: pi runs the call");
+    assert.equal(midDone!.isError, false, midDone!.text);
+    assert.match(midDone!.text, /approved this call only, so the scope is once/);
+
+    // The root denies the next one: the middle agent is told, and leaf still waits for it.
+    const next = l.callBash("rm -rf build");
+    const second = await l.ask(l.mid, "rm -rf build");
+    let refused: { text: string; isError: boolean } | undefined;
+    void l
+      .answer(l.mid, { agent: "leaf", decision: "approve", approvalId: second.approvalId })
+      .then((r) => (refused = r));
+    const up = await l.ask(l.root, "rm -rf build");
+    await l.world.drive(
+      l.answer(l.root, {
+        agent: "mid",
+        decision: "deny",
+        approvalId: up.approvalId,
+        reason: "keep it",
+      }),
+    );
+    await l.world.until(() => refused !== undefined);
+    assert.equal(refused!.isError, true);
+    assert.match(refused!.text, /denied by owner agent .*: keep it/);
+    assert.equal(next.verdict, "pending");
+    await l.world.drive(
+      l.answer(l.mid, { agent: "leaf", decision: "deny", approvalId: second.approvalId }),
+    );
+    await l.world.until(() => next.verdict !== "pending");
+    assert.equal((next.verdict as { block?: boolean }).block, true);
+  });
+
+test("a run grant from the root covers the level below, and withdrawing it reaches that level", async (t) => {
+  const l = await threeLevels(t, { tools: ["read"] });
+  const first = l.callBash("step one");
+  const atMid = await l.ask(l.mid, "step one");
+  void l.answer(l.mid, {
+    agent: "leaf",
+    decision: "approve",
+    approvalId: atMid.approvalId,
+    scope: "run",
+  });
+  const atRoot = await l.ask(l.root, "step one");
+  await l.world.drive(
+    l.answer(l.root, {
+      agent: "mid",
+      decision: "approve",
+      approvalId: atRoot.approvalId,
+      scope: "run",
+    }),
+  );
+  await l.world.until(() => first.verdict !== "pending");
+  const second = l.callBash("step two");
+  await l.world.until(() => second.verdict !== "pending");
+  assert.equal(second.verdict, undefined, "granted for the assignment: nobody is asked");
+
+  const revoked = await l.world.drive(
+    l.answer(l.root, { agent: "mid", decision: "revoke", tool: "bash" }),
+  );
+  assert.equal((revoked as { isError: boolean }).isError, false);
+  let third: { verdict: Verdict } | undefined;
+  // The revoke reaches leaf through mid's mailbox pass; after it, a call is held again.
+  await l.world.until(() => {
+    if (third === undefined || third.verdict === undefined) third = l.callBash("step three");
+    return l.mid.pi.messageTexts().some((m) => m.includes("step three"));
+  });
+  assert.equal(third!.verdict, "pending");
+});
+
+test("a middle agent with bash of its own approves alone", async (t) => {
+  const l = await threeLevels(t, { tools: ["read", "bash"] });
+  const held = l.callBash("make");
+  const atMid = await l.ask(l.mid, "make");
+  await l.world.drive(
+    l.answer(l.mid, { agent: "leaf", decision: "approve", approvalId: atMid.approvalId }),
+  );
+  await l.world.until(() => held.verdict !== "pending");
+  assert.equal(held.verdict, undefined);
+  assert.equal(
+    l.root.pi.messageTexts().some((m) => m.includes("make")),
+    false,
+    "the root was not asked",
+  );
+});

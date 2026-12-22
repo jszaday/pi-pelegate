@@ -51,7 +51,13 @@ import type {
   StartupStage,
   StoredRecord,
 } from "../ports/records.ts";
-import type { ApprovalVerdict, ToolApprovalGate, ToolCallToApprove } from "../ports/approval.ts";
+import type {
+  ApprovalVerdict,
+  PassedUpCall,
+  PassUpOutcome,
+  ToolApprovalGate,
+  ToolCallToApprove,
+} from "../ports/approval.ts";
 import type { HcBackend } from "../ports/hc.ts";
 import type {
   BackgroundTasks,
@@ -175,6 +181,8 @@ export interface ChildRuntimeDeps extends CommonDeps {
   backgroundTasks?: BackgroundTasks;
   sessions?: Pick<SessionReader, "locate">;
   onSettings?: (settings: Settings) => void;
+  /** The owner withdrew this agent's run-scoped grant for `tool`; awaited before the record is done. */
+  onRevoked?: (tool: string) => Promise<void>;
   kinds?: readonly AnyKindDef[];
 }
 
@@ -340,6 +348,16 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     return this.#approvals.hold(call, signal);
   }
 
+  /** Asks the owner about a descendant's call this agent may not approve alone (#403). Never rejects. */
+  passUp(call: PassedUpCall, signal?: AbortSignal): Promise<PassUpOutcome> {
+    return this.#approvals.passUp(call, signal);
+  }
+
+  /** The owner approved `tool` for the rest of this assignment. */
+  granted(tool: string): boolean {
+    return (this.#readState()?.approvalGrants ?? []).includes(tool);
+  }
+
   /** What the approval service may do through this runtime, the single writer of state.json. */
   #approvalHost(): ConstructorParameters<typeof ToolApprovals>[0] {
     const deps = () => this.#deps;
@@ -361,6 +379,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
           requestId: request.requestId,
           toolName: request.toolName,
           args: request.args,
+          ...(request.onBehalfOf !== undefined ? { onBehalfOf: request.onBehalfOf } : {}),
           expiresAt: request.expiresAt,
         });
       },
@@ -1534,6 +1553,8 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
           this.#changed();
           return;
         }
+        // Before the record is marked done: a crash in between applies the revoke again.
+        if (record.decision === "revoke") await this.#deps.onRevoked?.(record.toolName!);
         this.#mutate((s) => ({ ...s, lastActivityAt: now, lastAck: this.#ack(record.id, true) }));
         break;
       }

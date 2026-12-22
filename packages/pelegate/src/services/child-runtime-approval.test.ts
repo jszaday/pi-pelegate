@@ -285,3 +285,28 @@ test("approval: a restart that finds a held call in the state records it as with
   assert.equal(fx.state().lastApproval?.id, "55555555-5555-4555-8555-555555555555");
   assert.equal(fx.state().lastApproval?.outcome, "withdrawn");
 });
+
+test("approval: a revoke is passed on before it is marked done, and again when that failed (#403)", async (t) => {
+  const revoked: string[] = [];
+  let fail = true;
+  const fx = await fixture(t, {
+    deps: {
+      onRevoked: async (tool) => {
+        revoked.push(tool);
+        if (fail) throw new Error("scan failed");
+      },
+    },
+  });
+  ready(fx.startup);
+  const id = await answerCall(fx, "", {
+    decision: "revoke",
+    toolName: "bash",
+    approvalId: undefined,
+  });
+  await fx.rt.poll();
+  assert.equal(fx.w.store.isProcessed(fx.mailbox, "child", id), false);
+  fail = false;
+  await fx.rt.poll();
+  assert.equal(fx.w.store.isProcessed(fx.mailbox, "child", id), true);
+  assert.ok(revoked.length >= 2 && revoked.every((tool) => tool === "bash"));
+});
