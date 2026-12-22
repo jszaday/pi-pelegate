@@ -64,7 +64,7 @@ All notable changes to this project are documented in this file. The format foll
 - pelegate now warns when another source takes one of its tool names over after startup, for example an extension that loads earlier and registers the name from a command or event handler, or an SDK tool. The check runs at the start of each agent run and warns once per holder, naming the cause and the `tools.namePrefix` setting as the action. An extension that loads after pelegate and registers the same name is shadowed by pelegate's tool; pi 1.10 exposes no signal for that, so it is not detected. (#155)
 - `npm run check` fails when a backtick-quoted path in the Markdown does not exist in the tree. (#131)
 - `npm run check` fails when the README, the design doc or the Unreleased changelog says pi X.Y.Z is tested but the lockfile pins another version. (#132)
-- `npm run bench` compares two checkouts of the repository and flags a hot-path regression from deterministic work counters (file reads, stats, chmods, fsyncs, watch wake-ups, store scans per unit of work) in seconds, not minutes, with a short CPU timing as confirmation.
+- `npm run bench` compares two checkouts of the repository and flags a hot-path regression from deterministic work counters (file reads, stats, chmods, fsyncs, watch wake-ups, store scans per unit of work), with a short CPU timing as confirmation. Its `delivery-latency` scenario times delegation and result delivery end to end, and flags an added wait or notices that are no longer merged (#388).
 
 ### Changed
 

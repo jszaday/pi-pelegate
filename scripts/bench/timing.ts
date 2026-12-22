@@ -4,6 +4,7 @@
 // base, head, ...) so a drifting machine moves both sides together.
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { median, quantile, sortedCopy } from "./verdict.ts";
 import { type PreparedBurst, prepareBurst } from "./scenarios/peer-burst.ts";
 
 export interface TimingResult {
@@ -33,16 +34,6 @@ export const TIMING = {
 };
 
 const CHILD_FLAG = "--timing-child";
-
-function quantile(sorted: number[], q: number): number {
-  const at = (sorted.length - 1) * q;
-  const lo = Math.floor(at);
-  const hi = Math.ceil(at);
-  return sorted[lo]! + (sorted[hi]! - sorted[lo]!) * (at - lo);
-}
-
-const sortedCopy = (values: number[]): number[] => [...values].sort((a, b) => a - b);
-const median = (values: number[]): number => quantile(sortedCopy(values), 0.5);
 
 /** One fresh process: seed the burst, bracket the delivery step with process.cpuUsage, print the ms. */
 function measureOnce(tree: string): number {

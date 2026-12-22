@@ -12,15 +12,12 @@
 // holds the whole pass under the suite's per-file timeout. Inside a file, at most one child per available
 // core runs at a time.
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { readdirSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { promisify } from "node:util";
+import { runBenchChild, repo } from "./bench-child.ts";
 
-const repo = join(import.meta.dirname, "..", "..");
-const childScript = join(repo, "scripts/bench/child.ts");
 const scenarioDir = join(repo, "scripts/bench/scenarios");
 
 /**
@@ -98,21 +95,7 @@ export function smokeShard(
       await Promise.all(
         names.map((name) =>
           t.test(name, async () => {
-            const { stdout } = await promisify(execFile)(
-              process.execPath,
-              [childScript, "--scenario", name, "--tree", repo, "--smoke"],
-              {
-                encoding: "utf8",
-                timeout: 60_000,
-                maxBuffer: 16 * 1024 * 1024,
-                env: { ...process.env, ...env },
-              },
-            );
-            const line = stdout.split("\n").find((l) => l.startsWith("BENCH_RESULT "));
-            assert.ok(line, `${name}: no BENCH_RESULT line\n${stdout}`);
-            const out = JSON.parse(line.slice("BENCH_RESULT ".length));
-            assert.equal(out.ok, true, `${name} failed:\n${out.error}`);
-            const result = out.result as SmokeResult;
+            const { result, line } = await runBenchChild(name, env);
             const skips = skippedHere[name];
             if (skips !== undefined) {
               assert.match(result.skipped ?? "", skips, `${name} ran or skipped otherwise`);
