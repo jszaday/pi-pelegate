@@ -1562,7 +1562,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         }
         // After the agent's own grant is gone, or an approval being written now could miss it; before
         // the record is marked done, so a crash in between passes the revoke on again. An agent that
-        // was missed is not tried again: later records would wait, and the others get it each time.
+        // was missed is not tried again (unless telling the owner fails): later records would wait, and the others get it each time.
         if (record.decision === "revoke") {
           const missed = (await this.#deps.onRevoked?.(record.toolName!)) ?? [];
           if (missed.length > 0)

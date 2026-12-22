@@ -806,18 +806,20 @@ test("a run grant withdrawn while the answer is written is withdrawn below too",
 test("a withdrawal that did not reach every agent says so, and the others still get it", async (t) => {
   const { own } = authority(() => ({ outcome: "approved" }));
   const { w, service } = build(t, undefined, own);
-  const a = await addAgent(w, "a");
-  const b = await addAgent(w, "b");
+  const agents = [await addAgent(w, "a"), await addAgent(w, "b")];
   const append = w.store.append.bind(w.store);
+  let calls = 0;
   const failing = t.mock.method(w.store, "append", (async (...args: Parameters<typeof append>) => {
-    if (args[0] === a.mailbox) throw new Error("disk full");
+    if (++calls === 1) throw new Error("disk full");
     return await append(...args);
   }) as typeof append);
-  assert.deepEqual(await service.revokeBelow("bash"), ['agent "a": disk full']);
-  assert.equal(answers(w, b.mailbox).length, 1);
+  const [missed, ...rest] = await service.revokeBelow("bash");
+  assert.match(missed ?? "", /^agent "[ab]": disk full$/);
+  assert.deepEqual(rest, []);
+  assert.equal(agents.flatMap((agent) => answers(w, agent.mailbox)).length, 1);
   failing.mock.restore();
   assert.deepEqual(await service.revokeBelow("bash"), [], "negative control");
-  assert.equal(answers(w, a.mailbox)[0]?.decision, "revoke");
+  assert.equal(agents.flatMap((agent) => answers(w, agent.mailbox)).length, 3);
   // An agent whose state cannot be read may hold a grant.
   const scan = w.store.scan.bind(w.store);
   t.mock.method(w.store, "scan", ((scopeId: string) => ({

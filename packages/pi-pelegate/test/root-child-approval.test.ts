@@ -3,6 +3,8 @@
 // is asked through the mailbox and answers with answer_tool_call.
 
 import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 import { rootWorld, type RootProcess } from "./support/root-world.ts";
 
@@ -295,6 +297,10 @@ test("a run grant from the root covers the level below, and withdrawing it reach
   await l.world.until(() => second.verdict !== "pending");
   assert.equal(second.verdict, undefined, "granted for the assignment: nobody is asked");
 
+  // An unreadable mailbox in the scope could be an agent that holds the grant: the root is told.
+  const corrupt = join(l.world.agentDir, "pelegate", "mailboxes", "f".repeat(32));
+  mkdirSync(corrupt, { recursive: true });
+  writeFileSync(join(corrupt, "state.json"), "{");
   const revoked = await l.world.drive(
     l.answer(l.root, { agent: "mid", decision: "revoke", tool: "bash" }),
   );
@@ -306,6 +312,9 @@ test("a run grant from the root covers the level below, and withdrawing it reach
     return l.mid.pi.messageTexts().some((m) => m.includes("step three"));
   });
   assert.equal(third!.verdict, "pending");
+  const told = () =>
+    l.root.pi.messageTexts().some((m) => m.includes("below it may still have one"));
+  await l.world.until(told);
 });
 
 test("a middle agent with bash of its own approves alone", async (t) => {
