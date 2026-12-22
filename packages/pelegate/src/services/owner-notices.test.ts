@@ -5,7 +5,11 @@ import { serviceWorld, type ServiceWorld } from "../../test/support/service-harn
 import { settingsWith } from "../../test/support/store-fixtures.ts";
 import { CoalescingNotifier, mergeNotices } from "./owner-notices.ts";
 
-function build(t: { after(fn: () => unknown): void }, patch?: Parameters<typeof settingsWith>[0]) {
+function build(
+  t: { after(fn: () => unknown): void },
+  patch?: Parameters<typeof settingsWith>[0],
+  openSenders?: () => ReadonlySet<string> | undefined,
+) {
   const w: ServiceWorld = serviceWorld({ settings: settingsWith(patch) });
   t.after(w.cleanup);
   const notifier = new CoalescingNotifier({
@@ -13,6 +17,7 @@ function build(t: { after(fn: () => unknown): void }, patch?: Parameters<typeof 
     clock: w.clock,
     logger: w.logger,
     settings: () => w.settings,
+    ...(openSenders ? { openSenders } : {}),
   });
   t.after(() => notifier.stop());
   return { w, notifier, windowMs: w.settings.mailbox.noticeCoalesceMs };
@@ -307,4 +312,120 @@ test("receipt: coalescing off passes the failure callback through", (t) => {
   off.w.notifier.failHeld(new Error("late"));
   off.w.notifier.releaseReceipts();
   assert.deepEqual(order, ["failed"]);
+});
+
+test("#387: a lone result, question or held call is delivered at the end of the turn, never inside deliver", (t) => {
+  for (const kind of ["result", "ask", "approval"] as const) {
+    // The sender itself still shows as open: its result is read before its settled state.
+    const { w, notifier } = build(t, undefined, () => new Set(["a"]));
+    notifier.deliver(notice({ kind }));
+    assert.equal(w.notifier.delivered.length, 0, "the caller is not re-entered");
+    assert.equal(notifier.pending(), 1, "counted until it is handed on");
+    w.clock.advance(0);
+    assert.equal(w.notifier.delivered.length, 1, kind);
+    assert.equal(notifier.pending(), 0);
+    assert.equal(w.clock.pending, 0, "the window timer is gone");
+  }
+});
+
+test("#387: what one turn delivers still merges, in order, with every receipt", (t) => {
+  const { w, notifier } = build(t, undefined, () => new Set());
+  const order: string[] = [];
+  for (const from of ["a", "b", "c"])
+    notifier.deliver(notice({ content: from, from }), () => order.push(from));
+  w.clock.advance(0);
+  assert.deepEqual(
+    w.notifier.delivered.map((n) => n.content),
+    ["a\n\nb\n\nc"],
+  );
+  assert.deepEqual(order, ["a", "b", "c"]);
+});
+
+test("#387: a notice waits the window while another agent is working or it is not known", (t) => {
+  for (const open of [new Set(["a", "b"]), undefined]) {
+    const { w, notifier, windowMs } = build(t, undefined, () => open);
+    notifier.deliver(notice());
+    w.clock.advance(windowMs - 1);
+    assert.equal(w.notifier.delivered.length, 0);
+    w.clock.advance(1);
+    assert.equal(w.notifier.delivered.length, 1);
+  }
+});
+
+test("#387: the last open agent's result ends the window the first one opened", (t) => {
+  const { w, notifier } = build(t, undefined, () => new Set(["a", "b"]));
+  notifier.deliver(notice({ content: "one", from: "a" }));
+  w.clock.advance(10);
+  assert.equal(w.notifier.delivered.length, 0, "b is still working");
+  notifier.deliver(notice({ content: "two", from: "b" }));
+  w.clock.advance(0);
+  assert.deepEqual(
+    w.notifier.delivered.map((n) => n.content),
+    ["one\n\ntwo"],
+  );
+});
+
+test("#387: a note waits for its sender's result; attention and peer notices alone wait too", (t) => {
+  const { w, notifier } = build(t, undefined, () => new Set(["a"]));
+  notifier.deliver(notice({ kind: "ownerMessage", content: "note" }));
+  w.clock.advance(10);
+  assert.equal(w.notifier.delivered.length, 0);
+  notifier.deliver(notice({ content: "done" }));
+  w.clock.advance(0);
+  assert.deepEqual(
+    w.notifier.delivered.map((n) => n.content),
+    ["note\n\ndone"],
+    "one message, so one turn",
+  );
+  for (const kind of ["attention", "peerMessage"] as const) {
+    const idle = build(t, undefined, () => new Set());
+    idle.notifier.deliver(notice({ kind }));
+    idle.w.clock.advance(idle.windowMs - 1);
+    assert.equal(idle.w.notifier.delivered.length, 0, kind);
+    idle.w.clock.advance(1);
+    assert.equal(idle.w.notifier.delivered.length, 1, kind);
+  }
+});
+
+test("#387: a rejected lone notice is retried on the retry timer; a new one does not hurry it", (t) => {
+  const { w, notifier } = build(t, undefined, () => new Set());
+  const { deliveryRetryMs } = w.settings.mailbox;
+  w.notifier.failDeliveryWith = new Error("pi rejected");
+  notifier.deliver(notice({ content: "one" }));
+  w.clock.advance(0);
+  w.notifier.failDeliveryWith = undefined;
+  notifier.deliver(notice({ content: "two" }));
+  w.clock.advance(deliveryRetryMs - 1);
+  assert.equal(w.notifier.delivered.length, 0);
+  w.clock.advance(1);
+  assert.deepEqual(
+    w.notifier.delivered.map((n) => n.content),
+    ["one\n\ntwo"],
+  );
+});
+
+test("#387: stop in the same turn flushes once, and a restart checks again", async (t) => {
+  const { w, notifier } = build(t, undefined, () => new Set());
+  notifier.deliver(notice({ content: "one" }));
+  await notifier.stop();
+  assert.equal(w.clock.pending, 0);
+  w.clock.advance(0);
+  assert.equal(w.notifier.delivered.length, 1);
+  await notifier.start();
+  notifier.deliver(notice({ content: "two" }));
+  w.clock.advance(0);
+  assert.equal(w.notifier.delivered.length, 2);
+});
+
+test("#387: a sibling's note does not count as its result: it is still working, so the window is waited", (t) => {
+  const { w, notifier, windowMs } = build(t, undefined, () => new Set(["a", "b"]));
+  notifier.deliver(notice({ kind: "ownerMessage", content: "note", from: "b" }));
+  notifier.deliver(notice({ content: "done", from: "a" }));
+  w.clock.advance(windowMs - 1);
+  assert.equal(w.notifier.delivered.length, 0, "b's result may still join");
+  w.clock.advance(1);
+  assert.deepEqual(
+    w.notifier.delivered.map((n) => n.content),
+    ["note\n\ndone"],
+  );
 });

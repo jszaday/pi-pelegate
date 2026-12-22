@@ -6,6 +6,17 @@
 // - The window is fixed, opened by the first notice, so a steady stream cannot delay delivery
 //   past one window. 0 disables coalescing: every notice passes straight through, and a throw
 //   from the wrapped notifier reaches the caller as before.
+// - The window ends early when nothing can join (#387): a queued notice hands its sender's turn back
+//   (`HANDS_BACK`: a result, a question or a held call, after which that agent normally waits for
+//   the owner), and no other agent of this owner has an open assignment (`openSenders`, held in
+//   memory by the owner watcher, no store read). An `ownerMessage` alone still waits: its sender is
+//   working and its result may follow. A note the same child sends after its question can cost a
+//   second turn; that takes a model that ignores await_owner's "call it alone, then end the turn".
+//   Attention and peer notices alone wait too, since nothing here
+//   knows what could follow them. Unknown means wait.
+// - That decision is taken on a zero-delay timer, never inside `deliver`: everything the current
+//   turn delivers (one watcher pass, which has no awaits) is in the queue and in the watcher's view
+//   by then, and the wrapped notifier is not re-entered from a caller. It never shortens a retry.
 // - The merged message wakes an idle owner when any merged notice wakes (absent `wake` means
 //   true; results and asks always wake, FM-32). Its kind is the most urgent of the merged kinds,
 //   and each notice keeps its own sender envelope inside the merged content.
@@ -40,6 +51,9 @@ const URGENCY: readonly NoticeKind[] = [
   "attention",
 ];
 
+/** Notices after which their sender normally waits for the owner, so no other of its own follows. */
+const HANDS_BACK: ReadonlySet<NoticeKind> = new Set<NoticeKind>(["ask", "approval", "result"]);
+
 export interface CoalescingNotifierDeps {
   /** The notifier that really delivers (the pi adapter). */
   inner: Notifier;
@@ -47,6 +61,11 @@ export interface CoalescingNotifierDeps {
   logger: Logger;
   /** Read on every call, so a refreshed settings snapshot takes effect. */
   settings: () => Pick<Settings, "mailbox">;
+  /**
+   * The labels (`OwnerNotice.from`) of this owner's agents with an open assignment, from memory;
+   * undefined when that is not known. Absent: never known, so every notice waits the window.
+   */
+  openSenders?: () => ReadonlySet<string> | undefined;
 }
 
 interface Queued {
@@ -81,7 +100,10 @@ export class CoalescingNotifier implements Notifier, Lifecycle {
   readonly #deps: CoalescingNotifierDeps;
   #guard: LifecycleGuard;
   #pending: Queued[] = [];
+  /** The window, or the retry after a failed flush. */
   #timer?: { cancel(): void };
+  /** The check at the end of this turn whether the window can end now. */
+  #check?: { cancel(): void };
   #attempts = 0;
 
   constructor(deps: CoalescingNotifierDeps) {
@@ -97,6 +119,8 @@ export class CoalescingNotifier implements Notifier, Lifecycle {
     if (this.#guard.disposed) return;
     this.#timer?.cancel();
     this.#timer = undefined;
+    this.#check?.cancel();
+    this.#check = undefined;
     try {
       this.#flush();
     } catch (error) {
@@ -156,6 +180,25 @@ export class CoalescingNotifier implements Notifier, Lifecycle {
       this.#timer = undefined;
       this.#flushTimed();
     }, window);
+    if (HANDS_BACK.has(notice.kind))
+      this.#check ??= this.#guard.setTimeout(() => {
+        this.#check = undefined;
+        // After a failed flush the timer is the retry's: a new notice must not hurry it.
+        if (this.#attempts > 0 || !this.#nothingCanJoin()) return;
+        this.#timer?.cancel();
+        this.#timer = undefined;
+        this.#flushTimed();
+      }, 0);
+  }
+
+  /** True when every agent that could still send has a notice queued that hands its turn back. */
+  #nothingCanJoin(): boolean {
+    const waiting = new Set<string | undefined>();
+    for (const { notice } of this.#pending)
+      if (HANDS_BACK.has(notice.kind)) waiting.add(notice.from);
+    if (waiting.size === 0) return false;
+    const open = this.#deps.openSenders?.();
+    return open !== undefined && [...open].every((label) => waiting.has(label));
   }
 
   alert(text: string, level: "info" | "warning" | "error"): void {

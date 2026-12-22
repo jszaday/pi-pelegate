@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import test from "node:test";
 import { KINDS } from "../kinds/registry.ts";
+import type { JournalBatch } from "../ports/journal-follower.ts";
+import type { ReconcileScan } from "../ports/journal-reconcile.ts";
 import type { AgentState } from "../ports/records.ts";
 import { ENVELOPE_NOTICE } from "./shared/envelope.ts";
 import {
@@ -1293,4 +1295,139 @@ test("an approval notice written while the owner was down is delivered at start,
   await settle();
   t.after(() => again.stop());
   assert.equal(w.notifier.delivered.filter((n) => n.kind === "approval").length, 1, "no repeat");
+});
+
+/** A follower batch that names nothing, as `patch` says it went. */
+function batch(patch: Partial<JournalBatch>): JournalBatch {
+  return {
+    at: 0,
+    active: true,
+    complete: true,
+    changed: [],
+    reconcile: [],
+    series: { found: 0, created: 0, tornCompleted: 0 },
+    ...patch,
+  };
+}
+
+test("#387: openAssignments names the children still working, without reading the store", async (t) => {
+  const w = world(t);
+  const open = await addAgent(w, "open");
+  await addAgent(w, "asking", { lifecycle: "awaiting-owner" });
+  await addAgent(w, "done", { lifecycle: "settled" });
+  await addAgent(w, "foreign", { state: { ownerSessionId: uuid(77) } });
+  const idle = build(w);
+  assert.equal(idle.openAssignments(), undefined, "nothing read yet: not known");
+  const watcher = await started(t, w);
+  const readState = w.store.readState.bind(w.store);
+  let reads = 0;
+  w.store.readState = (...args) => {
+    reads += 1;
+    return readState(...args);
+  };
+  assert.deepEqual([...watcher.openAssignments()!].sort(), ["asking", "open"]);
+  assert.equal(reads, 0);
+  // The result comes before the settled state: the child counts until a pass has read the latter.
+  await writeResult(w, open);
+  pollWatchers(w);
+  assert.equal(watcher.openAssignments()?.has("open"), true);
+  w.store.writeState(open.mailbox, { ...readState(open.mailbox)!, lifecycle: "settled" });
+  assert.equal(watcher.openAssignments()?.has("open"), true, "settled, and no pass has read it");
+  pollWatchers(w);
+  assert.deepEqual([...watcher.openAssignments()!], ["asking"]);
+  await watcher.stop();
+  assert.equal(watcher.openAssignments(), undefined);
+});
+
+test("#387: openAssignments is not known after a batch that may have missed a child, until the next walk", async (t) => {
+  for (const patch of [
+    { active: false },
+    { complete: false },
+    { reconcile: [{ kind: "vanished", series: "h/s" }] },
+    // A newly named mailbox whose state cannot be read: it may be a child just launched.
+    { changed: [{ mailbox: "NEW", notices: 1, kinds: ["state"], scopes: [], unscoped: true }] },
+  ] satisfies Partial<JournalBatch>[]) {
+    const w = world(t);
+    await addAgent(w, "worker");
+    let hear: ((b: JournalBatch) => void) | undefined;
+    let scan: ((s: ReconcileScan) => void) | undefined;
+    const watcher = new OwnerWatcher({
+      ...w.deps,
+      store: w.store,
+      notifier: w.notifier,
+      journal: {
+        follower: {
+          subscribe: (fn) => ((hear = fn), () => {}),
+          poll() {},
+          wakeOnChange: () => () => {},
+          scopeDigest: (id) => id,
+        },
+        reconcile: { subscribe: (fn) => ((scan = fn), () => {}) },
+      },
+    });
+    t.after(() => watcher.stop());
+    await watcher.start();
+    hear!(batch({}));
+    assert.deepEqual([...watcher.openAssignments()!], ["worker"], "control: an ordinary batch");
+    const late = w.store.locate(w.identity.scopeId, "late");
+    const readState = w.store.readState.bind(w.store);
+    w.store.readState = (mailbox, ...rest) => {
+      if (mailbox === late) throw new Error("EIO");
+      return readState(mailbox, ...rest);
+    };
+    const changed = (patch.changed ?? []).map((c) => ({ ...c, mailbox: basename(late) }));
+    hear!(batch({ ...patch, changed }));
+    assert.equal(watcher.openAssignments(), undefined, JSON.stringify(patch));
+    hear!(batch({}));
+    assert.equal(watcher.openAssignments(), undefined, "only a walk finds what was missed");
+    scan!(w.store.scan(w.identity.scopeId) as unknown as ReconcileScan);
+    assert.deepEqual([...watcher.openAssignments()!], ["worker"]);
+  }
+});
+
+test("#387: openAssignments is not known while a record waits for a retry or a mailbox has a problem", async (t) => {
+  const w = world(t);
+  const agent = await addAgent(w, "worker", { lifecycle: "settled" });
+  await writeResult(w, agent);
+  w.notifier.failDeliveryWith = new Error("pi rejected it");
+  const watcher = await started(t, w);
+  assert.equal(watcher.openAssignments(), undefined, "a settled child's result is not delivered");
+  w.notifier.failDeliveryWith = undefined;
+  await w.clock.advanceAsync(w.settings.mailbox.deliveryRetryMs);
+  assert.deepEqual([...watcher.openAssignments()!], []);
+  await writeResult(w, agent, { text: "next" });
+  const list = w.store.list.bind(w.store);
+  w.store.list = () => {
+    throw new Error("EIO");
+  };
+  pollWatchers(w);
+  assert.equal(watcher.openAssignments(), undefined, "its records could not be read");
+  w.store.list = list;
+  await writeResult(w, agent, { text: "third" });
+  pollWatchers(w);
+  assert.deepEqual([...watcher.openAssignments()!], []);
+});
+
+test("#387: openAssignments is not known while a walk cannot read a mailbox, at start and at every later walk", async (t) => {
+  const w = world(t);
+  await addAgent(w, "worker");
+  const bad = await addAgent(w, "bad");
+  const file = join(bad.mailbox, "state.json");
+  const good = readFileSync(file);
+  const watcher = await started(t, w);
+  assert.deepEqual([...watcher.openAssignments()!].sort(), ["bad", "worker"], "control");
+  await w.journal.reconcile.start();
+  t.after(() => w.journal.reconcile.stop());
+  writeFileSync(file, "{");
+  for (let walk = 0; walk < 2; walk++) {
+    await w.clock.advanceAsync(w.settings.journal.reconcileMs);
+    assert.equal(watcher.openAssignments(), undefined, `walk ${walk}: bad may be working`);
+  }
+  // A watcher that never saw it readable cannot tell whose it is either.
+  const fresh = await started(t, w);
+  assert.equal(fresh.openAssignments(), undefined);
+  writeFileSync(file, good);
+  await w.clock.advanceAsync(w.settings.journal.reconcileMs);
+  for (const each of [watcher, fresh])
+    assert.deepEqual([...each.openAssignments()!].sort(), ["bad", "worker"], "readable again");
 });

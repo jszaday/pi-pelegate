@@ -223,6 +223,7 @@ export class OwnerSide {
       clock: common.clock,
       logger: common.logger,
       settings: () => common.settings,
+      openSenders: () => this.messaging.openAssignments(),
     });
     const notifier = this.coalescer;
     const { signalProcess } = input;

@@ -114,6 +114,11 @@ export class MessagingServiceImpl implements MessagingService {
     return this.#watcher.stop();
   }
 
+  /** See OwnerWatcher.openAssignments. */
+  openAssignments(): ReadonlySet<string> | undefined {
+    return this.#watcher.openAssignments();
+  }
+
   steer(request: AgentMessageRequest, signal?: AbortSignal): Promise<Outcome<MessageReceipt>> {
     return traced(
       this.#deps,

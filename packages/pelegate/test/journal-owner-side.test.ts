@@ -10,6 +10,7 @@ import test from "node:test";
 import { journalSeriesLockPath } from "../src/store/journal-notifier.ts";
 import { HOST, writeRegistry } from "./support/journal-series-fixtures.ts";
 import { judged, ownerSide, processJournal, storeOf } from "./support/journal-owner-world.ts";
+import { launchAgent } from "./support/status-world.ts";
 
 // The wiring of the checklist on #281: one scheduler, the journal to both consumers, the start
 // order and the stop. `opened` guards against a per-mailbox store watch on the owner side. Mutations
@@ -275,4 +276,69 @@ test("owner side: announced traffic of every kind alerts nothing", async (t) => 
   await s.tick(reconcileMs);
   assert.equal(s.side.journalAlerts?.stats().unannounced, 0);
   assert.deepEqual(s.w.notifier.alerts, []);
+});
+
+/** The messages the owner's host received, by the agents each one is from. */
+const sent = (s: Awaited<ReturnType<typeof ownerSide>>) =>
+  s.w.notifier.delivered.map((n) =>
+    n.from !== undefined ? [n.from] : (n.details!.merged as { from: string }[]).map((m) => m.from),
+  );
+
+/** One follower poll and what it causes in that turn, with no owner time after it. */
+const pollNow = async (s: Awaited<ReturnType<typeof ownerSide>>) => {
+  s.drain();
+  s.journal.follower.poll();
+  await s.w.clock.advanceAsync(0);
+};
+
+// #387, through the real wiring. Mutations tried: OwnerSide without `openSenders` (the first
+// assertion fails); `openAssignments` always empty (the sibling assertions fail).
+test("owner side: a lone result does not wait the notice window; one with a working sibling does", async (t) => {
+  const lone = await ownerSide(t);
+  await lone.child.append(lone.agent.mailbox, "result", resultOf(lone));
+  await pollNow(lone);
+  assert.deepEqual(sent(lone), [["worker"]], "delivered in the turn that found it");
+
+  const s = await ownerSide(t);
+  // Launched after the owner's first walk, and announced in the poll that finds the first result.
+  const other = await launchAgent(s.w, { label: "other" });
+  await s.child.append(s.agent.mailbox, "result", resultOf(s));
+  await pollNow(s);
+  assert.deepEqual(sent(s), [], "other is working");
+  await s.child.append(other.mailbox, "result", {
+    ...resultOf(s),
+    runId: other.runId,
+    label: other.label,
+    requestId: other.requestId!,
+  });
+  await pollNow(s);
+  assert.deepEqual(sent(s), [["worker", "other"]], "one message; nobody is left to wait for");
+});
+
+test("owner side: results found by one poll are one message, with no window", async (t) => {
+  const s = await ownerSide(t);
+  const other = await launchAgent(s.w, { label: "other" });
+  await s.child.append(s.agent.mailbox, "result", resultOf(s));
+  await s.child.append(other.mailbox, "result", {
+    ...resultOf(s),
+    runId: other.runId,
+    label: other.label,
+    requestId: other.requestId!,
+  });
+  await pollNow(s);
+  assert.deepEqual(
+    sent(s).map((m) => [...m].sort()),
+    [["other", "worker"]],
+  );
+});
+
+test("owner side: hc being down does not make a lone result wait", async (t) => {
+  const s = await ownerSide(t);
+  s.w.hc.serverStatus = () => Promise.reject(new Error("hc is down"));
+  s.w.hc.list = () => Promise.reject(new Error("hc is down"));
+  await s.side.status.refresh();
+  assert.equal(s.side.status.snapshot().unavailable, true);
+  await s.child.append(s.agent.mailbox, "result", resultOf(s));
+  await pollNow(s);
+  assert.deepEqual(sent(s), [["worker"]], "the mailboxes say who is working, not hc");
 });
