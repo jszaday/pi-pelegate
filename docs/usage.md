@@ -75,7 +75,7 @@ approvalTools: ["*", "-write"]
 
 - `tools` must list the granted tools by plain name (`tools: []` grants none). Otherwise what the agent already has cannot be listed, `list_agents` warns, and the launch is refused.
 - To keep a tool out altogether, use `excludeTools` or a `-name` beside `"*"`, as above. A `-name` in `tools`, `noTools` and `noBuiltinTools` only take grants away, so `"*"` then gates those tools if the owner holds them. An overlay whose `approvalTools` has a plain entry replaces the whole list, `-name` entries included.
-- pelegate's own tools are never included, and neither are tools the owner itself needs approval for. The launch result names the latter.
+- pelegate's own tools are never included. Tools the owner itself needs approval for are included: approving a call to one asks the owner's own owner first, unless that owner approved the tool with `scope: "run"`. The launch result names them.
 - Under pi's default MCP setup (tools reached through `codemode`), `"*"` covers no MCP tools. Name those you want gated; the agent then also needs `codemode`, granted or gated, to call them.
 - The match is by name. If another extension replaces the owner's `bash`, the agent may still run pi's own `bash` after an approval.
 - Every ungranted call then asks the owner, so grant the tools the agent uses all the time, and approve with `scope: "run"` where one decision can cover the assignment. An agent with an ungated shell or write tool can get round the gate, as described above, however long the gated list is.

@@ -83,7 +83,7 @@ export interface OwnerTools {
 export interface ApprovalExpansion {
   /** Every gated name, those the definition lists by name included. */
   gated: string[];
-  /** Left out: the owner itself needs approval for them. */
+  /** Those of `gated` that the owner needs approval for itself: approving one asks its owner (#403). */
   ownerGated: string[];
   /** Left out: names that cannot be passed to the child as one exact name. */
   unusable: string[];

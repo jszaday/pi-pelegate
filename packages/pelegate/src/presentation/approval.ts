@@ -42,7 +42,9 @@ export function expansionLines(expansion: ApprovalExpansion | undefined): string
       : `approval ("*"): no tool is gated.`,
   ];
   if (ownerGated.length > 0)
-    parts.push(`Left out because you need approval for them yourself: ${ownerGated.join(", ")}.`);
+    parts.push(
+      `You need approval yourself for ${ownerGated.join(", ")}, so approving those asks your owner first unless it gave you a run grant.`,
+    );
   if (unusable.length > 0)
     parts.push(
       `Left out because their names cannot be passed to an agent: ${unusable.map((name) => JSON.stringify(name)).join(", ")}.`,

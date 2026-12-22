@@ -489,7 +489,7 @@ test('approvalTools "*": arguments, gated list and report agree, and each plan a
   // A resume plans again: the owner's tools as they are then.
   held = ["read", "write", "edit"];
   const second = await fx.catalog.plan(definition, { cwd: fx.dir });
-  assert.deepEqual(second.approvalTools, ["write"]);
+  assert.deepEqual(second.approvalTools, ["write", "edit"]);
   assert.deepEqual(second.approvalExpansion?.ownerGated, ["edit"]);
   held = ["read"];
   const none = await fx.catalog.plan(definition, { cwd: fx.dir });

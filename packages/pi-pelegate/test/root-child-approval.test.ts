@@ -122,7 +122,7 @@ test("a denial blocks the call with the owner's reason; feature off registers no
   assert.equal(again.isError, true);
 });
 
-test('approvalTools "*": gates the owner\'s tools, and not those an agent holds behind approval', async (t) => {
+test('approvalTools "*": gates what the owner holds, tools it needs approval for itself included', async (t) => {
   const world = rootWorld(t);
   world.writeSettings({ tools: { namePrefix: "pg_" } });
   world.writeDefinition("mid", { tools: ["read"], approvalTools: ["*"], agents: ["leaf"] });
@@ -157,10 +157,10 @@ test('approvalTools "*": gates the owner\'s tools, and not those an agent holds 
   });
   await world.until(() => nested !== undefined);
   assert.equal(children.get("mid")!.env.PELEGATE_APPROVAL_TOOLS, "bash,deploy");
-  // mid holds bash and deploy only behind the root's approval, so it cannot approve them for leaf.
+  // mid holds bash and deploy only behind the root's approval; approving them for leaf asks the root.
   assert.equal(nested!.isError, false, nested!.text);
-  assert.equal(children.get("leaf")!.env.PELEGATE_APPROVAL_TOOLS, "read,todo");
-  assert.match(nested!.text, /need approval for them yourself: bash, deploy\./);
+  assert.equal(children.get("leaf")!.env.PELEGATE_APPROVAL_TOOLS, "read,bash,deploy,todo");
+  assert.match(nested!.text, /You need approval yourself for bash, deploy, so approving/);
 });
 
 // -- three levels (#403) ---------------------------------------------------------------------------
@@ -168,10 +168,14 @@ test('approvalTools "*": gates the owner\'s tools, and not those an agent holds 
 type Verdict = Awaited<ReturnType<Gate>> | "pending";
 
 /** root, mid and leaf; leaf's bash is gated. `callBash` makes leaf call it; `ask` waits for a notice. */
-async function threeLevels(t: Parameters<typeof rootWorld>[0], mid: Record<string, unknown>) {
+async function threeLevels(
+  t: Parameters<typeof rootWorld>[0],
+  mid: Record<string, unknown>,
+  leafApproval = ["bash"],
+) {
   const world = rootWorld(t);
   world.writeDefinition("mid", { ...mid, agents: ["leaf"] });
-  world.writeDefinition("leaf", { tools: ["ls"], approvalTools: ["bash"] });
+  world.writeDefinition("leaf", { tools: ["ls"], approvalTools: leafApproval });
   const children = new Map<string, RootProcess>();
   world.beforeStart = (process) => {
     if (process.role === "child") {
@@ -211,12 +215,13 @@ async function threeLevels(t: Parameters<typeof rootWorld>[0], mid: Record<strin
   return { world, root, mid: midProcess, leaf, callBash, ask, answer };
 }
 
-for (const [name, definition] of [
-  ["needs approval for bash itself", { tools: ["read"], approvalTools: ["bash"] }],
-  ["has no bash at all", { tools: ["read"] }],
+for (const [name, definition, leafApproval] of [
+  // "*" gates bash for leaf because the middle agent holds it, though only behind approval (#405).
+  ["needs approval for bash itself", { tools: ["read"], approvalTools: ["bash"] }, ["*"]],
+  ["has no bash at all", { tools: ["read"] }, ["bash"]],
 ] as const)
   test(`a middle agent that ${name} cannot approve its child's call alone`, async (t) => {
-    const l = await threeLevels(t, definition);
+    const l = await threeLevels(t, definition, [...leafApproval]);
     const held = l.callBash("make deploy");
     const atMid = await l.ask(l.mid, "make deploy");
     let midDone: { text: string; isError: boolean } | undefined;

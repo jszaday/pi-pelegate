@@ -20,24 +20,23 @@ Settings (new section `approval`, typed schema, `docs/settings.md` regenerated):
 
 ## Everything the owner holds (#377)
 
-`"*"` in one definition's `approvalTools` stands for every tool the launching owner holds outright that this child is not granted. It is an opt-in in that definition, not a default. `DefinitionCatalog.plan()` replaces it by exact names before anything else reads the list, so the arguments, the launch variable, the gate and the records see only names. A launch-argument builder that meets a raw `"*"` throws: passed through, it would grant every tool in `--tools` while the gate, which matches exact names, held none.
+`"*"` in one definition's `approvalTools` stands for every tool the launching owner holds that this child is not granted. It is an opt-in in that definition, not a default. `DefinitionCatalog.plan()` replaces it by exact names before anything else reads the list, so the arguments, the launch variable, the gate and the records see only names. A launch-argument builder that meets a raw `"*"` throws: passed through, it would grant every tool in `--tools` while the gate, which matches exact names, held none.
 
     gated = named entries
           + (the owner's active tools
-             - tools the owner itself holds only behind approval
              - every pelegate tool, by registered (prefixed) name
              - the child's grant: `tools` entries and patterns, required tools
              - `excludeTools`
              - `-name` entries beside "*")
 
 - **Explicit `tools` only.** Without `tools`, or with only `+`/`-` entries, the grant cannot be listed, so the launch is refused with the cause and `list_agents` warns. This is judged on the composed definition and is not a validation error: a definition file that fails validation is skipped, and an overlay skipped that way would run its wider base.
-- **What the owner holds behind approval is left out.** An agent whose `bash` is gated by the root has `bash` in its active set. `"*"` does not offer it to a child. When this was decided, that agent could have approved `bash` for its child without the root being asked; since #403 it cannot, so this is now only the cautious side (#405). A run-scoped grant does not change it.
+- **What the owner holds behind approval is included (#405).** An agent whose `bash` is gated by the root has `bash` in its active set, and `"*"` gates it for a child of that agent. The agent cannot approve such a call alone: its approval asks the root first (#403). Before that rule existed these tools were left out, because the agent could have approved them unasked.
 - **"Holds" is pi's active set** (`getActiveTools`), not everything registered. Under pi's default MCP exposure (`codemode`) MCP tools are not in it, so `"*"` does not cover them; the set has `codemode` itself, and a gated `codemode` in a child that is granted no `mcp__` tool and has none gated by name reaches none, because the MCP exclusion stays. Name MCP tools to gate them; the child calls them through `codemode`, each held under its own name.
 - **The set is taken at each launch and resume.** Tools the owner gains or loses afterwards change nothing until then. A live child keeps its list when its owner is resumed with a tool newly gated; its calls to that tool then pass up when the owner approves them (#403).
 - **The bound is by name.** The owner's `bash` may be another extension's while the child runs pi's own. The child's registry is not known before the launch, so sources are not compared. A gated name nobody registers in the child is not shown to its model, and a call to it fails as "not found" before the `tool_call` hook, so the owner is not asked about it.
 - **List edits.** `-name` beside `"*"` keeps that tool out; composition keeps the entry, because the names are not known yet. Whether `"*"` is in the list is settled before the edits are applied, so their order does not matter. `+name` ends the subtraction and gates the name like any named entry, whoever holds it; `-*` removes `"*"` and its subtractions. A plain list replaces everything, as for the other fields. `-name` in `tools`, `noTools` and `noBuiltinTools` only ungrant, so `"*"` then gates those tools; `excludeTools` keeps a tool out.
 - **Refused owners and children.** A Claude Code owner cannot list its tools for a pi child, so `"*"` is refused there; a `harness: claude` child is refused for any `approvalTools`, before `"*"` is looked at.
-- **The launch result says what it became**: the gated names, those left out because the owner needs approval for them itself, and those whose names cannot be passed on (a comma, space, `*` or leading sign). It is not stored.
+- **The launch result says what it became**: the gated names, those among them the owner needs approval for itself, and the ones left out because their names cannot be passed on (a comma, space, `*` or leading sign). It is not stored.
 
 ## Mechanism on pi
 
