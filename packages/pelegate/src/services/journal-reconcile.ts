@@ -10,9 +10,15 @@
 //   the baseline waits for the next interval), `interval` (`journal.reconcileMs` after the last
 //   scan, whatever triggered it, so no two scans are further apart than that), `reason` (every
 //   batch of the journal follower that carries reconcile reasons) and `recovery` (a follower poll
-//   that completed after one that failed part-way, a journal followed again after it went
-//   inactive, or this process's journal writer having dropped notices since the last scan, from a
-//   full queue or while failing).
+//   that completed after one that failed part-way, a journal followed after an inactive poll, or
+//   this process's journal writer having dropped notices since the last scan, from a full queue or
+//   while failing).
+// - A journal followed for the first time after an inactive poll counts as a recovery too (#395). An
+//   inactive batch does not say why: no journal yet, or a marker that is corrupt, not ready or of
+//   another major. After the first, the new journal is read from byte 0 and announces every
+//   write by itself; after the others, what went to an earlier epoch or was not announced meanwhile
+//   is never read. One scan on becoming active covers both, and lets the owner watcher trust its
+//   view again, which it does not after an inactive batch.
 // - Coalescing: a trigger marks the scan pending and arms one zero-delay timer; every trigger that
 //   fires before it runs joins the same scan, so a burst (a batch of several gaps arriving with
 //   the interval timer and start) costs one scan. A trigger that fires during a scan, such as a
@@ -77,9 +83,8 @@ class Scheduler implements ReconcileScheduler {
   #soon: TimerHandle | undefined;
   /** The interval timer, re-armed after every scan. */
   #interval: TimerHandle | undefined;
-  /** The last batch failed part-way, or the journal went inactive after having been followed. */
+  /** The last batch failed part-way, or was of a journal that is not followed. */
   #journalFailed = false;
-  #everActive = false;
   /** The follower delivered its first active batch: the baseline is behind us. */
   #baselineSeen = false;
   /** `writerDropped()` as read when the last scan ran (or at start). */
@@ -138,11 +143,7 @@ class Scheduler implements ReconcileScheduler {
     if (batch.active && batch.complete) {
       if (this.#journalFailed) this.request("recovery");
       this.#journalFailed = false;
-      this.#everActive = true;
-    } else if (batch.active || this.#everActive) {
-      // Failed part-way, or no longer followed after it had been: what it missed is not announced.
-      this.#journalFailed = true;
-    }
+    } else this.#journalFailed = true; // What it missed may never be announced.
     this.#checkWriter();
   }
 

@@ -206,20 +206,20 @@ test("a follower poll that completes after one that failed part-way runs exactly
   await w.scheduler.stop();
 });
 
-test("a journal followed again after it went inactive runs one recovery scan; one never followed does not", async () => {
-  // Mutation: treating every inactive batch as a failure -> a scan when the journal first appears.
+test("a journal followed after an inactive poll runs one recovery scan, the first time (#395) and again later", async () => {
+  // Mutation: an inactive batch before the first active one is no failure -> no first recovery scan.
   const w = await started();
-  w.follower.emit({ active: false });
-  w.follower.emit({});
-  w.clock.advance(0);
-  assert.equal(w.scans.length, 1, "a journal that appears for the first time is read from byte 0");
-  w.follower.emit({ active: false });
-  w.clock.advance(0);
-  assert.equal(w.scans.length, 1);
-  w.follower.emit({});
-  w.clock.advance(0);
-  assert.deepEqual(w.scans[1]?.triggers, ["recovery"]);
-  assert.equal(w.scans.length, 2);
+  for (const scans of [2, 3]) {
+    for (let poll = 0; poll < 3; poll++) w.follower.emit({ active: false });
+    w.clock.advance(0);
+    assert.equal(w.scans.length, scans - 1, "no scan while it is inactive");
+    for (let poll = 0; poll < 3; poll++) {
+      w.follower.emit({});
+      w.clock.advance(0);
+    }
+    assert.equal(w.scans.length, scans, "one scan, not one per poll");
+    assert.deepEqual(w.scans.at(-1)?.triggers, ["recovery"]);
+  }
   await w.scheduler.stop();
 });
 
@@ -291,7 +291,6 @@ test("a baseline in the same turn as start joins the start scan; one with no exi
   );
   await w.scheduler.stop();
   const fresh = await started();
-  fresh.follower.emit({ active: false });
   fresh.follower.emit({ series: { found: 2, created: 2, tornCompleted: 0 } });
   fresh.clock.advance(0);
   assert.equal(fresh.scans.length, 1, "every series read from byte 0: nothing was skipped");

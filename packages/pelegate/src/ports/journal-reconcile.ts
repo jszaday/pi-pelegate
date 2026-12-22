@@ -23,8 +23,9 @@ import type { MailboxEntry, MailboxIssue } from "./store.ts";
  * - `reason`: the follower reported a reconcile reason (a gap, an epoch change, a vanished series,
  *   a live writer reporting drops, a notice that names no mailbox).
  * - `recovery`: the journal may have missed changes: a follower poll completed after one that
- *   failed part-way, the journal became readable again after it had been followed, or this
- *   process's journal writer dropped notices since the last scan (a full queue, or while failing).
+ *   failed part-way, the journal is followed after a poll that found it inactive (its first
+ *   appearance included), or this process's journal writer dropped notices since the last scan (a
+ *   full queue, or while failing).
  */
 export type ReconcileTrigger = "start" | "baseline" | "interval" | "reason" | "recovery";
 
