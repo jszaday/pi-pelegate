@@ -535,6 +535,9 @@ test('approvalTools "*": a claude agent is refused as such, also when it would g
       "c.md",
       md('name: c\nharness: claude\ntools: [read]\napprovalTools: ["*"]'),
     );
+    await put(fx.global, "d.md", md('name: d\nharness: claude\napprovalTools: ["*"]'));
+    const { warnings } = await fx.catalog.list(fx.dir);
+    assert.deepEqual(warnings, [], "listing tools would not help a claude agent");
     await assert.rejects(
       async () => fx.catalog.plan((await fx.catalog.get("c", fx.dir))!, { cwd: fx.dir }),
       /not supported with harness claude/,

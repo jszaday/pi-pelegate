@@ -39,7 +39,7 @@ export function expansionLines(expansion: ApprovalExpansion | undefined): string
   const parts = [
     gated.length > 0
       ? `approval ("*"): its calls to ${gated.join(", ")} wait for your answer.`
-      : `approval ("*"): no tool is gated; you hold none that it is not granted.`,
+      : `approval ("*"): no tool is gated.`,
   ];
   if (ownerGated.length > 0)
     parts.push(`Left out because you need approval for them yourself: ${ownerGated.join(", ")}.`);
