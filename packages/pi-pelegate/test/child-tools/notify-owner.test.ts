@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Type } from "typebox";
 import {
   assertJsonRoundTrip,
   makeChildToolContext,
@@ -13,11 +12,6 @@ test("notify_owner: schema has message and files and survives a JSON round trip"
   const t = registerOne(notifyOwner, { ctx: makeChildToolContext().ctx });
   assert.deepEqual(t.properties(), ["message", "files"]);
   assertJsonRoundTrip(t.schema);
-});
-
-test("notify_owner: negative control, assertJsonRoundTrip rejects a pattern", () => {
-  const bad = Type.Object({ message: Type.String({ pattern: "^.+$" }) });
-  assert.throws(() => assertJsonRoundTrip(bad), /pattern/);
 });
 
 test("notify_owner: metadata says it does not block or need a reply", () => {

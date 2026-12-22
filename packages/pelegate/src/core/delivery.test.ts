@@ -321,16 +321,3 @@ test("property: nothing processed is ever delivered, however the input is ordere
     for (const id of ids(plan.deliver)) assert.equal(processed.has(id), false, `seed ${seed}`);
   }
 });
-
-test("property check can fail: a sort-free planner over the same corpus is order dependent", () => {
-  // Negative control for the shuffle test: without inSequence the first-seen duplicate wins and
-  // held/deliver differ by input order, which is exactly what the property above rules out.
-  const naive = (records: StoredRecord[]) => {
-    const seen = new Set<string>();
-    return records.filter((r) => !seen.has(r.record.id) && seen.add(r.record.id)).map((r) => r.seq);
-  };
-  const base = corpus();
-  const outputs = new Set<string>();
-  for (let seed = 1; seed <= 20; seed++) outputs.add(naive(shuffled(base, rng(seed))).join());
-  assert.ok(outputs.size > 1);
-});

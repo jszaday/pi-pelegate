@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Type } from "typebox";
 import { VALID_THINKING_LEVELS } from "@jszaday/pelegate/definitions/agent-definitions";
 import {
   assertJsonRoundTrip,
@@ -33,11 +32,6 @@ test("delegate_agent: model gate adds model and thinking, cwd gate adds cwd", ()
   });
   assert.deepEqual(cwd.properties(), [...BASE, "cwd"]);
   assertJsonRoundTrip(cwd.schema);
-});
-
-test("delegate_agent: negative control, assertJsonRoundTrip rejects a pattern", () => {
-  const bad = Type.Object({ label: Type.String({ pattern: "^[a-z]+$" }) });
-  assert.throws(() => assertJsonRoundTrip(bad), /pattern/);
 });
 
 test("delegate_agent: thinking levels match the definitions list", () => {

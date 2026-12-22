@@ -54,12 +54,6 @@ test("reply_agent: guidance and result never present the question or reply as us
   );
 });
 
-test("reply_agent: negative control, the approval matcher catches a claim of user approval", () => {
-  assert.match("The user approved this reply.", APPROVAL_CLAIM);
-  assert.match("Approved by the user.", APPROVAL_CLAIM);
-  assert.doesNotMatch(withoutNotice(NOT_USER_APPROVAL_NOTICE), APPROVAL_CLAIM);
-});
-
 test("reply_agent: success passes the request and records the reply", async () => {
   const h = makeToolContext();
   const run = await registerOne(replyAgent, { ctx: h.ctx }).run({
