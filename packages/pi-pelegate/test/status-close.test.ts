@@ -169,6 +169,23 @@ test("close on result waits closeOnResultDelayMs, then closes", async (t) => {
   assert.equal(close.calls.length, 1);
 });
 
+test("close on result: a refused close is not tried again for the same result", async (t) => {
+  const { w, tracker, close } = setup(t, { delegation: { closeOnResultDelayMs: 1000 } });
+  close.close = async (label, runId) => {
+    close.calls.push({ label, runId });
+    return {
+      ok: false,
+      error: { code: "hc_unavailable", message: "not closed", action: "retry" },
+    };
+  };
+  const a = await finished(w);
+  await started(tracker);
+  await w.clock.advanceAsync(10_000);
+  await settle();
+  assert.equal(close.calls.length, 1);
+  assert.equal(w.hc.peek(a.term!.address)?.state, "live");
+});
+
 test("close on result: an unsettled child, a pending ask or a running one is never closed", async (t) => {
   const { w, tracker, close } = setup(t);
   await launchAgent(w, { label: "running" });

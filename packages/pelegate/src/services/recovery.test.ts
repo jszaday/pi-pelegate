@@ -494,6 +494,19 @@ test("gc (A9): an orphan silent past orphanTtlMs is stopped through the shared t
   assert.equal(w.store.readState(mine.mailbox)?.lifecycle, "running");
 });
 
+test("gc (FM-20): an orphan whose kill hc did not confirm is not recorded as exited or reclaimed", async (t) => {
+  const { w, recovery } = setup(t);
+  const o = await orphan(w);
+  w.hc.unkillable.add(o.term!.address);
+  w.clock.advance(w.settings.delegation.orphanTtlMs + 1);
+  const report = await drive(w, () => recovery.collectGarbage());
+  assert.equal(w.hc.callsTo("terminal.kill").length, 1);
+  assert.deepEqual(report.reclaimedOrphans, []);
+  assert.equal(w.store.readState(o.mailbox)?.lifecycle, "running");
+  assert.deepEqual(results(w, o.mailbox), []);
+  assert.ok(report.issues.some((m) => /still live .* after kill/.test(m)));
+});
+
 test("gc (#204): a lease that fails still lets the session reclaim its orphans and reports the cause", async (t) => {
   const { w, recovery } = setup(
     t,
@@ -797,6 +810,22 @@ test("sweep negative control: a grandchild whose owner still runs is left alone"
   await drive(w, () => recovery.recover());
   assert.equal(w.hc.peek(grand.term!.address)?.state, "live");
   assert.equal(w.hc.callsTo("terminal.kill").length, 0);
+});
+
+test("sweep: a grandchild whose live owner has an unreadable state is left alone until that owner is gone", async (t) => {
+  const { w, recovery } = setup(t, { delegation: { stopGraceMs: 0 } });
+  const lead = await launchAgent(w, { label: "lead" });
+  const grand = await launchAgent(w, {
+    label: "grand",
+    ownerSessionId: "child-lead",
+    parent: lead.term!.address,
+  });
+  writeFileSync(join(lead.mailbox, "state.json"), "{ not json");
+  await drive(w, () => recovery.recover());
+  assert.equal(w.hc.peek(grand.term!.address)?.state, "live");
+  w.hc.exit(lead.term!.address);
+  await drive(w, () => recovery.recover());
+  assert.equal(w.hc.peek(grand.term!.address), undefined, "its owner is gone: reaped");
 });
 
 test("sweep: GC runs it too and lists the closed agents", async (t) => {
