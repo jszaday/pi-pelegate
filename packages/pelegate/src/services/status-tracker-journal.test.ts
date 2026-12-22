@@ -764,11 +764,12 @@ test("status journal (#365): a name heard between a scan and its view pass is re
   assert.equal(rowOf(tracker, "busy")?.contextPercent, 30, "and nothing later steps it back");
 });
 
-// Mutation tried: `#load` leaving a pending index pass in place after a full read. Fails: the
-// finished agent's content signature is taken a second time when the pending pass runs.
+// Mutation tried: `#load` leaving a pending index pass in place after a full read. Fails: the full
+// read dropped the timer (#366), so the pass runs in the next named reload, which then checks the
+// finished agent too.
 test("status journal (#365): a full read while a scan's view pass is pending makes that pass unnecessary", async (t) => {
-  const { w, tracker, scheduler } = setup(t);
-  const { done } = await fleet(w);
+  const { w, tracker, scheduler, follower } = setup(t);
+  const { done, busy } = await fleet(w);
   await tracker.start();
   await settle();
   await reloaded(w);
@@ -780,6 +781,9 @@ test("status journal (#365): a full read while a scan's view pass is pending mak
   assert.ok(afterFullReads > 0, "the full reads passed over the views");
   await reloaded(w);
   assert.equal(checked(done.mailbox), afterFullReads, "the pending pass did not run again");
+  follower.deliver(batch([busy.mailbox]));
+  await reloaded(w);
+  assert.equal(checked(done.mailbox), afterFullReads, "nor is it owed to the next named reload");
 });
 
 // Mutations tried: `#scan` calling `#load()` unconditionally (fails the first half: every tick

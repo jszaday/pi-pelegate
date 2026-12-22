@@ -26,8 +26,11 @@
 //   `ui.statusReloadCoalesceMs`, so a burst of writes costs one read. A change that names its
 //   mailbox re-reads only that agent (#211, see `#load`); an anonymous change and a reconcile scan
 //   read them all. A reload that finds nothing changed redraws nothing. An hc terminal of a run
-//   with no row yet also triggers a read, for a first launch whose state no notice has named yet. A
-//   finished row that lingers is hidden by a timer at its linger end. The periodic scan
+//   with no row yet also triggers a read, of the mailbox its labels name (#366), for a first launch
+//   whose state no notice has named yet. An hc snapshot asks for a coalesced full read that the
+//   relist's own, normally sooner, stands in for: a full read covers every change noted before it,
+//   so it drops the pending coalesced read (#366). A finished row that lingers is hidden by a timer
+//   at its linger end. The periodic scan
 //   (`health.staleScanMs`) runs the health checks over the current views and lists nothing, unless
 //   the last listing failed or none came for `journal.reconcileMs` plus `health.staleScanMs` (#365,
 //   see `#scan`). With no agent shown, neither timer exists. The owner watcher's processed
@@ -36,7 +39,7 @@
 // - The scope index (#211): the tracker keeps every mailbox of the scope (any owner) with the state
 //   its last read found (`#index`). Only a full read replaces the index from a listing of the
 //   scope: start, a reconcile scan (whose fresh listing is taken as the full read, #365, see
-//   `#onReconcile`), an anonymous change (a terminal that may be a new launch), an hc snapshot or
+//   `#onReconcile`), an anonymous change (an hc snapshot, or a new terminal with no label), a
 //   relist, a reconcile pass that settled a dead agent (once at its end, and only when a settlement
 //   may have changed a mailbox, #364; see `#reconcile`), and the periodic scan's backstop. All but
 //   the reconcile scan list the scope themselves (`store.scan`, cached). A targeted reload lists
@@ -100,7 +103,7 @@ import type { Unsubscribe } from "../ports/runtime.ts";
 import { isAbortError } from "./shared/abort.ts";
 import type { CommonDeps } from "./shared/deps.ts";
 import { isHcError } from "./shared/hc-errors.ts";
-import { LABEL_OWNER, LABEL_RUN, LABEL_SCOPE } from "./shared/hc-labels.ts";
+import { LABEL_LABEL, LABEL_OWNER, LABEL_RUN, LABEL_SCOPE } from "./shared/hc-labels.ts";
 import { mayConcernScope } from "./shared/journal-scope.ts";
 import { LifecycleGuard } from "./shared/lifecycle-guard.ts";
 import { targetOf, walkSubtree, type ScopeWorld } from "./shared/reap.ts";
@@ -250,7 +253,7 @@ export class StatusTrackerService implements StatusTracker {
    * state is unchanged.
    */
   readonly #changed = new Set<MailboxId>();
-  /** An unnamed change (a reconcile reason or scan) arrived since the last coalesced read: read everything. */
+  /** An unnamed change (an hc snapshot, a terminal with no label) arrived since the last full read: read everything. */
   #anonymous = false;
   /**
    * A reconcile scan replaced the index since the last coalesced read (#365): the next one passes
@@ -442,8 +445,11 @@ export class StatusTrackerService implements StatusTracker {
         this.#listed = true;
         this.#partial = true;
         this.#unavailable = false;
-        this.#load();
         this.#project();
+        // Asks for a full read, but coalesced (#366): the relist below makes one anyway, which stands
+        // in for this one (see `#load`). This one runs only when the relist is slow or fails, so the
+        // view never waits on hc for longer than `ui.statusReloadCoalesceMs`.
+        this.#onStoreChange();
         // The subscribe snapshot may omit finished terminals, and `missed` means events were
         // lost: ask for the authoritative list (all: true) and re-check the core after a reconnect.
         void this.#guarded(() => this.#relist(this.#guard?.signal));
@@ -599,7 +605,7 @@ export class StatusTrackerService implements StatusTracker {
       const run = term.labels[LABEL_RUN] ?? "";
       if (this.#descRuns.has(run)) this.#project();
       // A new descendant's first terminal: its state is already on disk (launch writes it first).
-      else if (this.#subtreeSessions.has(term.labels[LABEL_OWNER] ?? "")) this.#onStoreChange();
+      else if (this.#subtreeSessions.has(term.labels[LABEL_OWNER] ?? "")) this.#noteLaunch(term);
       return;
     } else if (term.labels[LABEL_OWNER] === this.#d.identity.sessionId) {
       this.#terms.set(address, term);
@@ -608,11 +614,27 @@ export class StatusTrackerService implements StatusTracker {
       // row yet is a launch whose state is already on disk. Read it now, before its notice is polled.
       const run = term.labels[LABEL_RUN];
       if (run !== undefined && ![...this.#views.values()].some((v) => v.state.runId === run))
-        this.#onStoreChange();
+        this.#noteLaunch(term);
     }
     this.#project();
     const run = term?.labels[LABEL_RUN];
     if (run !== undefined && term?.state === "finished") await this.#reconcile(new Set([run]));
+  }
+
+  /**
+   * The first terminal of a run with no row yet (an own child's or a descendant's): asks for a read
+   * of the one mailbox its labels name (#366), the one launch wrote the state to. Everything else a
+   * new row needs (its parent, the waiting set, usage) is rebuilt from the index on every read. A
+   * terminal with no label names nothing, so it asks for a full read.
+   */
+  #noteLaunch(term: HcTerminal): void {
+    this.noteMailboxChange(this.#mailboxOf(term));
+  }
+
+  /** The mailbox a terminal of this scope names by its label; undefined when it carries none. */
+  #mailboxOf(term: HcTerminal): MailboxId | undefined {
+    const label = term.labels[LABEL_LABEL];
+    return label ? this.#d.store.locate(this.#d.identity.scopeId, label) : undefined;
   }
 
   /** `terminal.list {all: true}` for this scope's terminals; replaces the cached sets. */
@@ -714,10 +736,10 @@ export class StatusTrackerService implements StatusTracker {
   /**
    * A mailbox changed: re-read once the burst is over (`ui.statusReloadCoalesceMs`). A change that
    * names its mailbox (`named`) reads only that one (#211, see `#load`); an anonymous one (an hc
-   * terminal that may be a new launch or descendant) reads every mailbox, and so does a burst that
-   * holds any anonymous one. A reconcile scan's (`index`, #365) passes over every agent of the
-   * index it replaced, listing nothing; a burst that holds one and names reads those names into the
-   * index first.
+   * snapshot, a new terminal with no label) reads every mailbox, and so does a burst that holds any
+   * anonymous one. A full read made meanwhile drops the pending one (#366, see `#load`). A
+   * reconcile scan's (`index`, #365) passes over every agent of the index it replaced, listing
+   * nothing; a burst that holds one and names reads those names into the index first.
    */
   #onStoreChange(change: "named" | "anonymous" | "index" = "anonymous"): void {
     const guard = this.#guard;
@@ -771,7 +793,7 @@ export class StatusTrackerService implements StatusTracker {
    * result the owner has not marked processed, a record the child has not acknowledged). The
    * journal names those writes too; the rule keeps them from waiting on a lost notice, and its
    * agents are few and short-lived. A write with no name (a lost notice) is found by the next full
-   * read. Every other caller (start, an anonymous change, an hc snapshot, the end
+   * read. Every other caller (start, an anonymous change, a relist, the end
    * of a reconcile pass that settled an agent, the periodic scan when no listing is recent) reads
    * everything.
    */
@@ -784,9 +806,14 @@ export class StatusTrackerService implements StatusTracker {
         ? this.#readNamed()
         : undefined) ?? this.#readScope();
     if (scope === undefined) return true;
-    // A full read (this pass, or a relist, a settle, the backstop) is the view pass a reconcile scan
-    // asked for: a pending one would only repeat it.
-    if (!targeted) this.#indexPass = false;
+    // A full read (this pass, or a relist, a settle, the backstop) covers every change noted before
+    // it, whatever its kind: the coalesced read pending for them would only repeat it.
+    if (!targeted) {
+      this.#anonymous = false;
+      this.#indexPass = false;
+      this.#reloadTimer?.cancel();
+      this.#reloadTimer = undefined;
+    }
     const entries = scope.filter((e) => e.state.ownerSessionId === identity.sessionId);
     this.#usage = indexUsage(
       scope.map(({ state }) => ({
@@ -928,6 +955,16 @@ export class StatusTrackerService implements StatusTracker {
         return undefined;
       }
       const known = this.#index.get(mailbox);
+      // `#fetch` ignored the terminals of a session not known to be in this subtree, such as a new
+      // descendant whose own read was still pending (#366): read what they launched too, if the
+      // index lacks it. The loop visits what is added here, so a chain needs one read.
+      if (state !== undefined && !this.#subtreeSessions.has(state.piSessionId))
+        for (const term of this.#scopeTerms.values()) {
+          if (term.labels[LABEL_OWNER] !== state.piSessionId) continue;
+          const launched = this.#mailboxOf(term);
+          if (launched !== undefined && this.#index.get(launched)?.runId !== term.labels[LABEL_RUN])
+            reread.add(launched);
+        }
       if (state === undefined || state.scopeId !== identity.scopeId) this.#index.delete(mailbox);
       else if (
         known === undefined ||
@@ -1406,6 +1443,10 @@ export class StatusTrackerService implements StatusTracker {
    */
   async #reconcile(runs?: ReadonlySet<string>): Promise<void> {
     if (!this.#listed || this.#unavailable || this.#coreId === undefined) return;
+    // An hc event right after a snapshot whose read is still pending (#366): take that read now. The
+    // view may lack this run (launched while hc was away) or hold it as still starting, and nothing
+    // repeats the event. A pass over every run needs no such care: the relist or the next one does.
+    if (runs !== undefined && this.#anonymous && this.#load()) this.#project();
     const byRun = this.#byRun();
     let changed = false;
     try {

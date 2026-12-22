@@ -11,6 +11,9 @@ const COUNTED: Record<string, string[]> = {
   "status-reload-burst": ["read.state", "read.record", "read.processed"],
   "status-reload-records": ["read.state", "read.record", "read.processed"],
   "status-reload-named": ["read.state", "read.record", "read.processed"],
+  "status-start": ["fullReads", "read.record"],
+  "status-reconnect": ["fullReads", "statSync"],
+  "status-launch": ["read.state", "read.record"],
 };
 
 smokeShard("status", {
