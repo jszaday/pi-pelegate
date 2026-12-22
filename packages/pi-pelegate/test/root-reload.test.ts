@@ -268,12 +268,35 @@ test("shutdown waits for a stuck background start at most runtime.shutdownTimeou
 
 test("the owner refreshes its pi context on turn and model events too (F3)", async (t) => {
   const world = rootWorld(t);
-  const owner = await world.startOwner();
-  // ownerModel is read inside delegate/resume, whose own tool context is captured first, so the
-  // event captures only matter for a context older than the call; check they are registered.
-  for (const event of ["turn_start", "model_select"])
-    assert.ok((owner.pi.handlers.get(event)?.length ?? 0) > 0, event);
-  await owner.pi.shutdown();
+  const { pi } = await world.startOwner();
+  const widget = pi.widgets.get("pelegate") as (
+    tui: unknown,
+    theme: unknown,
+  ) => { render(width: number): string[] };
+  // This terminal reports no status to hc, so the header's marker is the latest context's idleness.
+  const header = () => widget({ requestRender() {} }, undefined).render(160)[0] ?? "";
+  const context = (isIdle: () => boolean) => ({ ...pi.ctx, isIdle }) as typeof pi.ctx;
+  assert.match(header(), /○/, "idle at the start");
+  await pi.emit(
+    "agent_start",
+    {},
+    context(() => {
+      throw new Error("this extension context is stale");
+    }),
+  );
+  assert.match(header(), /\?/, "a context pi has replaced reads as unknown and breaks no redraw");
+  await pi.emit(
+    "turn_start",
+    {},
+    context(() => false),
+  );
+  assert.match(header(), /●/, "turn_start brought a context that is busy");
+  await pi.emit(
+    "model_select",
+    {},
+    context(() => true),
+  );
+  assert.match(header(), /○/, "model_select brought one that is idle");
 });
 
 test("a service whose stop throws does not keep the others from stopping", async (t) => {

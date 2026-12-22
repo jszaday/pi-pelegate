@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -49,6 +49,9 @@ test("files are private and no temp file is left behind", (t) => {
   const names = readdirSync(injections.directory);
   assert.equal(names.length, 1);
   assert.match(names[0]!, /^[0-9]{10}-[0-9a-f-]{36}\.json$/);
+  const mode = (path: string) => statSync(path).mode & 0o777;
+  assert.equal(mode(join(injections.directory, names[0]!)), 0o600);
+  assert.equal(mode(injections.directory), 0o700);
 });
 
 test("a corrupt entry is set aside with a cause and action, and the rest still read", (t) => {
