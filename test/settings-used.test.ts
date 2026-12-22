@@ -6,8 +6,8 @@ import { fileURLToPath } from "node:url";
 import { FIELDS } from "../packages/pelegate/src/settings/schema.ts";
 
 // Every documented setting must be named somewhere outside the settings module, or changing it does
-// nothing and says nothing (#408). A name is only a hint of a use: this catches a forgotten setting,
-// not one that is read and then ignored.
+// nothing and says nothing (#408). A name is only a hint of a use: a setting named only by code that never
+// runs, or by an unrelated identifier, still passes.
 test("every setting is named by product code", () => {
   const root = fileURLToPath(new URL("../packages", import.meta.url));
   const source = ["pelegate", "pi-pelegate"]
@@ -15,7 +15,8 @@ test("every setting is named by product code", () => {
       readdirSync(join(root, name, "src"), { recursive: true, encoding: "utf8" })
         .filter((file) => file.endsWith(".ts") && !file.endsWith(".test.ts"))
         .filter((file) => !(name === "pelegate" && file.startsWith("settings")))
-        .map((file) => readFileSync(join(root, name, "src", file), "utf8")),
+        .map((file) => readFileSync(join(root, name, "src", file), "utf8"))
+        .map((text) => text.replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, "")),
     )
     .join("\n");
   const words = new Set(source.match(/\w+/g));
