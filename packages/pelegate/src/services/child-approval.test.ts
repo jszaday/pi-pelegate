@@ -16,7 +16,7 @@ interface Rig {
   notices: string[];
   timers: { fn: () => void; ms: number; cancelled: boolean }[];
   now: number;
-  fail: { append?: boolean; begin?: boolean };
+  fail: { append?: boolean; begin?: boolean; grants?: boolean };
 }
 
 function rig(settings = DEFAULTS): Rig {
@@ -35,7 +35,10 @@ function rig(settings = DEFAULTS): Rig {
   const host: ApprovalHost = {
     ready: () => r.state.ready,
     assignment: () => r.state.assignment,
-    grants: () => r.state.grants,
+    grants: () => {
+      if (r.fail.grants) throw new Error("state unreadable");
+      return r.state.grants;
+    },
     settings: () => settings,
     newId: () => `approval-${++n}`,
     now: () => r.now,
@@ -172,6 +175,18 @@ test("an already-aborted signal writes no request", async () => {
   assert.deepEqual(r.requests, []);
 });
 
+test("an abort while the request is being written withdraws it; the call is not left held", async () => {
+  const r = rig();
+  const abort = new AbortController();
+  const held = r.approvals.hold(call(), abort.signal);
+  assert.equal(r.requests.length, 1, "the write has begun");
+  abort.abort();
+  await tick();
+  assert.equal(r.approvals.pending(), undefined, "nothing waits for an answer");
+  assert.equal((await held).allow, false);
+  assert.deepEqual(r.discarded, ["approval-1"]);
+});
+
 test("stale and duplicate answers: first settle wins, the second is stale", async () => {
   const r = rig();
   const held = r.approvals.hold(call());
@@ -248,6 +263,14 @@ test("write failures deny with the cause and leave nothing held", async () => {
   const second = await b.approvals.hold(call());
   assert.match(second.allow ? "" : second.reason, /could not be recorded.*state locked/);
   assert.equal(b.discarded.length, 1, "the request record is removed");
+});
+
+test("an internal error while the call is being held denies it, with the cause", async () => {
+  const r = rig();
+  r.fail.grants = true;
+  const verdict = await r.approvals.hold(call());
+  assert.equal(verdict.allow, false);
+  assert.match(verdict.allow ? "" : verdict.reason, /state unreadable/);
 });
 
 test("calls made in parallel, as a codemode script can: one is held, the others are denied", async () => {

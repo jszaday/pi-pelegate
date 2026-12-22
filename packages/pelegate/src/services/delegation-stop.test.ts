@@ -111,6 +111,22 @@ test("kill sent but finished never arrives: unconfirmed, not marked exited, not 
   assert.equal(world.w.hc.callsTo("terminal.rm").length, 0);
 });
 
+test("a stop does not mark a newer run in the same mailbox exited (FM-18)", async (t) => {
+  const world = await newWorld(t, { settings: fast() });
+  const { hc, store, ids } = world.w;
+  const a = await world.seed({ label: "worker" });
+  hc.setProgram(a.terminal!.address, "stuck");
+  const newer = { ...a.state, runId: ids.uuid() };
+  const kill = hc.kill.bind(hc);
+  hc.kill = (id, signal) => {
+    store.writeState(a.mailbox, newer);
+    return kill(id, signal);
+  };
+  expectOk(await drive(world, world.svc.stop("worker")));
+  assert.equal(hc.callsTo("terminal.kill").length, 1);
+  assert.deepEqual(store.readState(a.mailbox), newer);
+});
+
 test("a terminal relabelled to another run is left alone", async (t) => {
   const world = await newWorld(t, { settings: fast() });
   const a = await world.seed({ label: "worker" });

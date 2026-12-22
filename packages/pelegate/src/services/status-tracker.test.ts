@@ -8,6 +8,7 @@ import {
 import { FakeSessions, launchAgent, settle } from "../../test/support/status-world.ts";
 import { countReads, request, result, settingsWith } from "../../test/support/store-fixtures.ts";
 import { agentLabels } from "./shared/hc-labels.ts";
+import { settleDeadAgent } from "./status-exit.ts";
 import { StatusTrackerService } from "./status-tracker.ts";
 import { drivenWorld } from "../../test/support/journal-drive.ts";
 
@@ -405,6 +406,29 @@ test("status (FM-18): a finished event of a superseded run does not touch the ne
     kinds(w, old.mailbox).filter((r) => r.runId === old.runId),
     [],
   );
+});
+
+test("settleDeadAgent refuses another core's agent (R17) and a run that was replaced meanwhile (FM-18)", async (t) => {
+  const { w } = setup(t);
+  const a = await launchAgent(w);
+  const dead = { gone: false, terminalId: a.term!.address };
+  const settleOn = (coreId: string) =>
+    settleDeadAgent({ ...w.deps, hc: w.hc, store: w.store }, a.mailbox, a.runId, {
+      ...dead,
+      coreId,
+    });
+  assert.equal((await settleOn("core-2")).skipped, "core_mismatch");
+  assert.deepEqual(w.store.readState(a.mailbox), a.state);
+  // The label is reused while the dead terminal's screen is read.
+  const newer = { ...a.state, runId: w.ids.uuid() };
+  const read = w.hc.read.bind(w.hc);
+  w.hc.read = (...args) => {
+    w.store.writeState(a.mailbox, newer);
+    return read(...args);
+  };
+  assert.equal((await settleOn("fake-core")).skipped, "superseded");
+  assert.deepEqual(w.store.readState(a.mailbox), newer);
+  assert.deepEqual(kinds(w, a.mailbox), []);
 });
 
 test("status: a launch inside the startup window is left to its launcher; later it is settled", async (t) => {
@@ -1044,6 +1068,21 @@ test("spend (R9): turn ceiling interrupts through hc, alerts, never kills, inter
   await settle();
   assert.equal(w.notifier.delivered.filter((n) => n.details?.reason === "spend-turns").length, 2);
   assert.equal(w.hc.callsTo("terminal.interrupt").length, 1);
+});
+
+test("spend (R9): turns from before the owner first saw the request do not count", async (t) => {
+  const { w, tracker } = setup(t, { delegation: { maxTurnsPerAssignment: 3 } });
+  const a = await launchAgent(w);
+  w.hc.setStatus(a.term!.address, { state: "working" });
+  for (let i = 0; i < 3; i++) w.hc.bumpTurn(a.term!.address);
+  await started(tracker);
+  await w.clock.advanceAsync(w.settings.health.staleScanMs);
+  await settle();
+  assert.equal(w.hc.callsTo("terminal.interrupt").length, 0);
+  for (let i = 0; i < 3; i++) w.hc.bumpTurn(a.term!.address);
+  await w.clock.advanceAsync(w.settings.health.staleScanMs);
+  await settle();
+  assert.equal(w.hc.callsTo("terminal.interrupt").length, 1, "three turns seen by this owner");
 });
 
 test("spend (R9): a cached view that still shows the over-ceiling request does not interrupt once the file moved on", async (t) => {
