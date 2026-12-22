@@ -28,7 +28,7 @@ const answerParameters = Type.Object(
     approvalId: Type.Optional(
       Type.String({
         minLength: 1,
-        description: "Id from the notice or inspect_agent. For approve and deny.",
+        description: "From the notice or inspect_agent. For approve and deny.",
       }),
     ),
     tool: Type.Optional(
