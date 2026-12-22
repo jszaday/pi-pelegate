@@ -95,7 +95,7 @@ export const mailboxSection = section({
     minimum: 0,
     maximum: 10000,
     description:
-      "Owner notices that arrive within this window are injected as one message. 0 disables coalescing.",
+      "Owner notices that arrive within this window are injected as one message. A result, question or approval request is injected at once when no other agent of this owner is still working. 0 disables coalescing.",
   }),
   gcIntervalMs: ms({
     default: 3600000,

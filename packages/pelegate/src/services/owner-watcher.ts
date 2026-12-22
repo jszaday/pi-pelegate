@@ -66,6 +66,12 @@
 // - A saved mark calls `onMarked` with its mailbox (once per flush), so the status view re-reads at
 //   once instead of waiting for the mark's notice or the next reconcile scan (#141). It is not called
 //   for a failed save: the result stays unsettled until the retried save is durable.
+// - `openAssignments` tells the notice coalescer which children could still send (#387), from what
+//   the passes already read. A child that settles leaves it only in the pass that also delivers its
+//   last record (the child writes its result before its settled state), so a result not delivered
+//   yet still counts as something to wait for; one still in it after that only costs the wait.
+//   stop_agent is the exception: it marks a child exited before the synthetic result exists, so
+//   another child's result found in between goes out alone and the exited result follows it.
 
 import { correlate } from "../core/correlation.ts";
 import { inSequence, kindIndex, planDelivery } from "../core/delivery.ts";
@@ -76,7 +82,7 @@ import type { ReconcileScan, ReconcileScheduler } from "../ports/journal-reconci
 import type { AnyRecord, KindName, StoredRecord } from "../ports/records.ts";
 import type { Notifier, OwnerNotice, TimerHandle } from "../ports/runtime.ts";
 import type { Lifecycle } from "../ports/services.ts";
-import type { MailboxEntry, MailboxId, MailboxStore, RejectedRecord } from "../ports/store.ts";
+import type { MailboxId, MailboxStore, RejectedRecord } from "../ports/store.ts";
 import type { CommonDeps } from "./shared/deps.ts";
 import { mayConcernScope } from "./shared/journal-scope.ts";
 import { LifecycleGuard } from "./shared/lifecycle-guard.ts";
@@ -191,6 +197,12 @@ class Run {
    * or `exited`), the children that may still write without this owner acting first.
    */
   readonly unsettled = new Set<MailboxId>();
+  /**
+   * `known` and `unsettled` cover every child whose launch was announced: a full walk that could
+   * read every mailbox made them so, and nothing since said a child may have been missed. See
+   * `openAssignments`.
+   */
+  current = false;
   /** The release of the follower's `wakeOnChange` hold, while held (#310). */
   wake?: () => void;
   retry?: TimerHandle;
@@ -270,14 +282,37 @@ export class OwnerWatcher implements Lifecycle {
   }
 
   /**
-   * A full walk: drains every owned mailbox, the first time or at a reconcile scan. `owned` is a
-   * reconcile scan's listing of them; absent, the store is scanned here.
+   * The labels of this owner's children with an open assignment, as the last pass over each found
+   * them. Undefined while that is not known: before the first walk; after a walk that could not read
+   * some mailbox, a batch that was not followed, was cut short or gave a reason to reconcile, or a
+   * newly named mailbox that could not be read (each until the next walk that reads them all); while
+   * a mailbox has an open problem; and while a retry is due (a record may wait for it undelivered).
+   * No store read. A child launched since the last follower poll is missing, and so is a continued
+   * one whose state does not show the new assignment yet (the child has not accepted it). That
+   * state is announced before the child's next record, so none is waiting undelivered; if one
+   * follows within the window, it is a second message.
    */
-  #sync(run: Run, owned?: readonly MailboxEntry[]): void {
+  openAssignments(): ReadonlySet<string> | undefined {
+    const run = this.#run;
+    if (!run?.current || run.problems.size > 0 || run.retry) return undefined;
+    return new Set([...run.unsettled].map((mailbox) => run.labels.get(mailbox) ?? mailbox));
+  }
+
+  /**
+   * A full walk: drains every owned mailbox, the first time or at a reconcile scan. `listing` is a
+   * reconcile scan's listing of them, with all its issues; absent, the store is scanned here.
+   */
+  #sync(run: Run, listing?: Pick<ReconcileScan, "entries" | "issues">): void {
     if (run.guard.disposed) return;
     const { store, identity } = this.#deps;
-    const entries = owned ?? listOwnedAgents(store, identity).entries;
+    const { entries, issues } = listing ?? listOwnedAgents(store, identity);
     const live = new Set(entries.map((entry) => entry.mailbox));
+    // A mailbox the listing could not read may be a working child of ours, seen before or not, so
+    // the view is not current while there is one. The cost: a state that stays corrupt keeps every
+    // notice of the sessions in its scope waiting the window until it is repaired or removed. The
+    // store does not open a mailbox its index places in another scope, so other sessions pay that
+    // only for one that was never indexed.
+    run.current = issues.length === 0;
     // Every mailbox is drained below, so a fence that still holds sets this again.
     run.heldByFence = false;
     for (const mailbox of run.known) {
@@ -315,16 +350,19 @@ export class OwnerWatcher implements Lifecycle {
     if (run.guard.disposed) return;
     run.foreign.clear();
     const { sessionId } = this.#deps.identity;
-    this.#sync(
-      run,
-      scan.entries.filter((entry) => entry.state.ownerSessionId === sessionId),
-    );
+    this.#sync(run, {
+      entries: scan.entries.filter((entry) => entry.state.ownerSessionId === sessionId),
+      issues: scan.issues,
+    });
   }
 
   /** One follower batch drains exactly the mailboxes its notices named. */
   #hear(run: Run, batch: JournalBatch): void {
     if (run.guard.disposed) return;
     this.#armPoll(run);
+    // The next reconcile scan's walk makes the view current again; the scheduler asks for one after a
+    // reason and once a failed or inactive journal is followed again.
+    if (!batch.active || !batch.complete || batch.reconcile.length > 0) run.current = false;
     if (!batch.active) {
       // Once per inactive stretch: an active batch ends it.
       if (!run.inactive)
@@ -366,6 +404,7 @@ export class OwnerWatcher implements Lifecycle {
     try {
       state = store.readState(mailbox);
     } catch {
+      run.current = false; // It may be a child of ours.
       return false;
     }
     if (state === undefined) return false;
