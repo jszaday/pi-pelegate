@@ -11,7 +11,7 @@ import type { IsolatedEnv } from "./env.ts";
 import { check, entryText, readJsonl, walk, type SessionEntry } from "./files.ts";
 import type { Hc, HcTerminal } from "./hc.ts";
 import { alive } from "./procs.ts";
-import { BG_FINAL_PREFIX, NOT_FINAL } from "./script-bg.ts";
+import { BG_FINAL_PREFIX, loggedPids, NOT_FINAL } from "./script-bg.ts";
 
 export interface BgContext {
   hc: Hc;
@@ -94,23 +94,27 @@ export async function runBgScenario(ctx: BgContext): Promise<void> {
   log(`stop report ok: names ${taskId}, worker not killed`);
 
   // The task ran its TERM trap.
-  check(existsSync(ctx.logFile), `the task never wrote ${ctx.logFile}: its TERM trap did not run`);
+  check(existsSync(ctx.logFile), `the task never wrote ${ctx.logFile}: its command did not start`);
+  const taskLog = readFileSync(ctx.logFile, "utf8");
   check(
-    readFileSync(ctx.logFile, "utf8").includes(SMOKE_BG.cleanExit),
-    `${ctx.logFile} lacks ${SMOKE_BG.cleanExit}: ${readFileSync(ctx.logFile, "utf8")}`,
+    taskLog.includes(SMOKE_BG.cleanExit),
+    `${ctx.logFile} lacks ${SMOKE_BG.cleanExit}, so the task's TERM trap did not run: ${taskLog}`,
   );
   log(`task log ok: ${SMOKE_BG.cleanExit}`);
 
-  // No process of the task is left, and the worker's terminal is closed.
-  const taskPids = [...ctx.environs].filter(([, p]) => p.cmd.includes(SMOKE_BG.marker));
+  // No process of the task is left, and the worker's terminal is closed. The pids come from the
+  // task's own log; a poll may or may not have seen more of it, such as a wrapper of its shell.
+  const logged = loggedPids(taskLog);
   check(
-    taskPids.length > 0,
-    `no process with ${SMOKE_BG.marker} in its command line was ever seen, so its exit cannot be asserted`,
+    logged.length === 2,
+    `${ctx.logFile} does not hold the pids of the task's shell and its sleep, so their exit cannot be asserted: ${taskLog}`,
   );
+  const polled = [...ctx.environs].filter(([, p]) => p.cmd.includes(SMOKE_BG.marker));
+  const taskPids = [...new Set([...logged, ...polled.map(([pid]) => pid)])];
   const closeBy = Date.now() + SMOKE_BG.timeouts.closeMs;
   for (;;) {
     const left = (await hc.list(true)).filter((t) => t.labels?.["pelegate.run"]);
-    const running = taskPids.filter(([pid]) => alive(pid)).map(([pid]) => pid);
+    const running = taskPids.filter(alive);
     if (!left.length && !running.length) break;
     check(
       Date.now() < closeBy,
@@ -119,5 +123,5 @@ export async function runBgScenario(ctx: BgContext): Promise<void> {
     await sleep(SMOKE.timeouts.pollMs);
   }
   ctx.mark("childrenStopped");
-  log(`close ok: worker terminal closed, task pids ${taskPids.map(([p]) => p).join(" ")} gone`);
+  log(`close ok: worker terminal closed, task pids ${taskPids.join(" ")} gone`);
 }

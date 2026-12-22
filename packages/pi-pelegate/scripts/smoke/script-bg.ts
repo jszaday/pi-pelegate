@@ -21,9 +21,18 @@ export const BG_UNEXPECTED = "Unexpected: the worker's result carried no running
 export const NOT_FINAL = "this result is not final";
 export const WORKER_DONE = "Started the task; leaving it running on purpose.";
 
-/** The task's command: traps TERM, kills its sleep, logs the clean exit, and waits. */
+/**
+ * The task's command: traps TERM, kills its sleep, logs the clean exit, and waits. It logs the pids
+ * of its shell and its sleep itself: a task stopped soon after it started can live and die between
+ * two looks at /proc (#400).
+ */
 export function taskCommand(logFile: string): string {
-  return `: ${SMOKE_BG.marker}; trap 'kill "$p" 2>/dev/null; echo ${SMOKE_BG.cleanExit} >> "${logFile}"; exit 0' TERM; sleep 600 & p=$!; wait "$p"`;
+  return `: ${SMOKE_BG.marker}; echo "pid $$" >> "${logFile}"; trap 'kill "$p" 2>/dev/null; echo ${SMOKE_BG.cleanExit} >> "${logFile}"; exit 0' TERM; sleep 600 & p=$!; echo "pid $p" >> "${logFile}"; wait "$p"`;
+}
+
+/** The pids a task wrote to its log: its shell's, then its sleep's. */
+export function loggedPids(log: string): number[] {
+  return [...log.matchAll(/^pid (\d+)$/gmu)].map((match) => Number(match[1]));
 }
 
 export function decideBg(

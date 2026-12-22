@@ -1,15 +1,22 @@
 // The pi-bg scenario's scripted model (scripts/smoke/script-bg.ts) and pi-bg source selection
-// (scripts/smoke/pibg.ts). Pure: no processes.
+// (scripts/smoke/pibg.ts). Pure, except for one test that runs the task's command in a shell.
 
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
-import { SMOKE_BG } from "../../scripts/smoke/config.ts";
+import { setTimeout as sleep } from "node:timers/promises";
+import { SMOKE, SMOKE_BG } from "../../scripts/smoke/config.ts";
 import { piBgSource } from "../../scripts/smoke/pibg.ts";
 import { NOTED, WAITING, type ScriptMessage } from "../../scripts/smoke/script.ts";
 import {
   BG_FINAL_PREFIX,
   BG_UNEXPECTED,
   decideBg,
+  loggedPids,
   NOT_FINAL,
   taskCommand,
   WORKER_DONE,
@@ -78,6 +85,23 @@ test("the worker starts a background task that traps TERM and logs a clean exit"
   assert.ok(command.includes(SMOKE_BG.marker));
   // The marker must not be the pi-bg-visible description, only the command, to find the process.
   assert.notEqual(block.arguments.description, undefined);
+});
+
+test("the task logs the pids of its shell and its sleep, and TERM ends both cleanly", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pelegate-smoke-bg-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const log = join(dir, "bg.log");
+  writeFileSync(log, "");
+  const shell = spawn("bash", ["-c", taskCommand(log)], { stdio: "ignore" });
+  t.after(() => shell.kill("SIGKILL"));
+  const exited = once(shell, "exit");
+  while (loggedPids(readFileSync(log, "utf8")).length < 2) await sleep(SMOKE.timeouts.pollMs / 10);
+  const [shellPid, sleepPid] = loggedPids(readFileSync(log, "utf8"));
+  assert.equal(shellPid, shell.pid);
+  process.kill(sleepPid!, 0); // Alive: throws otherwise.
+  shell.kill("SIGTERM");
+  assert.deepEqual(await exited, [0, null]);
+  assert.ok(readFileSync(log, "utf8").endsWith(`${SMOKE_BG.cleanExit}\n`));
 });
 
 test("the worker ends its turn with the task running, and ignores pelegate's nudge", () => {
