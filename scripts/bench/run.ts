@@ -121,10 +121,9 @@ function runChild(scenario: string, tree: string): Outcome {
 }
 
 const fmt = (n: number): string => (Number.isInteger(n) ? String(n) : n.toFixed(2));
+/** The median and the quartiles, which `compareLatency` judges; the `--out` JSON has the extremes too. */
 const fmtSpread = (s: LatencySpread | undefined): string =>
-  s === undefined
-    ? "-"
-    : `${s.median.toFixed(0)} [${s.min.toFixed(0)}-${s.max.toFixed(0)}] n=${s.n}`;
+  s === undefined ? "-" : `${s.median.toFixed(0)} [${s.q1.toFixed(0)}-${s.q3.toFixed(0)}] n=${s.n}`;
 
 async function main(): Promise<void> {
   const started = Date.now();
@@ -185,7 +184,7 @@ async function main(): Promise<void> {
     const latency = compareLatency(base, head);
     if (latency.length > 0)
       note(
-        `  latency, ms: median [min-max]; flagged when head's lower quartile is above base's upper quartile by more than max(${TOLERANCE * 100}% of base, ${LATENCY_FLOOR_MS} ms)`,
+        `  latency, ms: median [lower-upper quartile]; flagged when head's lower quartile is above base's upper quartile by more than max(${TOLERANCE * 100}% of base, ${LATENCY_FLOOR_MS} ms)`,
       );
     for (const l of latency)
       note(
