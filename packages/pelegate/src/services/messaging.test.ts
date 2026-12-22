@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import type { OnBehalfOf, OwnAuthority, PassedUpCall, PassUpOutcome } from "../ports/approval.ts";
 import type { AgentLifecycle } from "../ports/records.ts";
 import type { AgentMessageRequest } from "../ports/services.ts";
 import {
@@ -16,7 +17,7 @@ import { MessagingServiceImpl } from "./messaging.ts";
 
 type After = { after(fn: () => unknown): void };
 
-function build(t: After, patch?: Parameters<typeof settingsWith>[0]) {
+function build(t: After, patch?: Parameters<typeof settingsWith>[0], ownAuthority?: OwnAuthority) {
   const w = serviceWorld({ settings: settingsWith(patch) });
   t.after(w.cleanup);
   const service = new MessagingServiceImpl({
@@ -26,6 +27,7 @@ function build(t: After, patch?: Parameters<typeof settingsWith>[0]) {
     evidence: w.evidence,
     hc: w.hc,
     notifier: w.notifier,
+    ...(ownAuthority ? { ownAuthority } : {}),
   });
   t.after(() => service.stop());
   return { w, service };
@@ -448,7 +450,7 @@ test("start and stop drive the owner watcher: a result is delivered, and stop en
 async function holdApproval(
   w: ServiceWorld,
   agent: Awaited<ReturnType<typeof addAgent>>,
-  patch: { tool?: string; expiresInMs?: number } = {},
+  patch: { tool?: string; expiresInMs?: number; onBehalfOf?: OnBehalfOf } = {},
 ) {
   const id = w.ids.uuid();
   const expiresAt = w.clock.now() + (patch.expiresInMs ?? 60_000);
@@ -465,6 +467,7 @@ async function holdApproval(
     requestId: agent.requestId,
     toolName: tool,
     args: { command: "ls" },
+    ...(patch.onBehalfOf ? { onBehalfOf: patch.onBehalfOf } : {}),
     expiresAt,
   });
   const state = w.store.readState(agent.mailbox)!;
@@ -631,4 +634,221 @@ test("answer_tool_call: revoke needs a granted tool; a settled or unknown agent 
     approvalId: "x",
   });
   assert.ok(!missing.ok && missing.error.code === "not_found");
+});
+
+// -- an approver that needs approval itself (#403) -------------------------------------------------
+
+/** An approver with an owner of its own: it may run `mayRun` alone; `up` is what its owner says. */
+function authority(up: (call: PassedUpCall) => PassUpOutcome | Promise<PassUpOutcome>) {
+  const seen: PassedUpCall[] = [];
+  const grants = new Set<string>();
+  const own: OwnAuthority = {
+    mayRun: (tool) => tool === "read",
+    granted: (tool) => grants.has(tool),
+    passUp: async (call) => {
+      seen.push(call);
+      return up(call);
+    },
+  };
+  return { own, seen, grants };
+}
+
+test("answer_tool_call: an approval the approver cannot give alone waits for its owner", async (t) => {
+  const { own, seen } = authority(() => ({ outcome: "approved" }));
+  const { w, service } = build(t, undefined, own);
+  const agent = await addAgent(w, "ops");
+  const approvalId = await holdApproval(w, agent);
+  const out = await service.answerToolCall({
+    agent: "ops",
+    decision: "approve",
+    approvalId,
+    scope: "run",
+  });
+  assert.ok(out.ok, JSON.stringify(out));
+  const state = w.store.readState(agent.mailbox)!;
+  assert.deepEqual(seen, [
+    {
+      toolName: "bash",
+      input: { command: "ls" },
+      onBehalfOf: { agent: "ops", definition: state.definition, cwd: state.cwd },
+      expiresAt: state.pendingApproval!.expiresAt,
+    },
+  ]);
+  // Its owner approved one call, so it cannot hand out more than that.
+  assert.equal(out.value.scope, "once");
+  assert.equal(out.value.narrowed, true);
+  assert.equal(out.value.passedUp, true);
+  assert.equal(answers(w, agent.mailbox)[0]?.scope, "once");
+});
+
+test("answer_tool_call: denials, revokes and tools the approver runs alone ask nobody", async (t) => {
+  const { own, seen } = authority(() => ({ outcome: "refused", cause: "asked" }));
+  const { w, service } = build(t, undefined, own);
+  const a = await addAgent(w, "a", { state: { approvalGrants: ["bash"] } });
+  const held = await holdApproval(w, a);
+  assert.ok((await service.answerToolCall({ agent: "a", decision: "deny", approvalId: held })).ok);
+  assert.ok((await service.answerToolCall({ agent: "a", decision: "revoke", tool: "bash" })).ok);
+  const b = await addAgent(w, "b");
+  const read = await holdApproval(w, b, { tool: "read" });
+  const out = await service.answerToolCall({
+    agent: "b",
+    decision: "approve",
+    approvalId: read,
+    scope: "run",
+  });
+  assert.ok(out.ok);
+  assert.equal(out.value.scope, "run");
+  assert.equal("passedUp" in out.value, false);
+  assert.deepEqual(seen, []);
+});
+
+test("answer_tool_call: when the approver's owner does not approve, nothing is written", async (t) => {
+  let up: PassUpOutcome = { outcome: "denied", cause: "denied by owner agent root: no" };
+  const { own } = authority(() => up);
+  const { w, service } = build(t, undefined, own);
+  const agent = await addAgent(w, "ops");
+  const approvalId = await holdApproval(w, agent);
+  const approve = () => service.answerToolCall({ agent: "ops", decision: "approve", approvalId });
+  const denied = await approve();
+  assert.ok(!denied.ok && denied.error.code === "not_allowed");
+  assert.match(denied.error.message, /cannot run bash without asking.*by owner agent root: no\./);
+  assert.match(denied.error.action, /Deny the call/);
+  up = { outcome: "withdrawn", cause: "the wait for your owner was cancelled" };
+  const withdrawn = await approve();
+  assert.ok(!withdrawn.ok && withdrawn.error.code === "aborted");
+  assert.deepEqual(answers(w, agent.mailbox), []);
+  assert.ok(w.store.readState(agent.mailbox)!.pendingApproval, "the agent still waits");
+});
+
+test("answer_tool_call: the call is checked again after the wait for the approver's owner", async (t) => {
+  let during: () => void | Promise<void> = () => undefined;
+  const { own } = authority(async () => {
+    await during();
+    return { outcome: "approved" };
+  });
+  const { w, service } = build(t, undefined, own);
+  const agent = await addAgent(w, "ops");
+  const approve = (approvalId: string) =>
+    service.answerToolCall({ agent: "ops", decision: "approve", approvalId });
+
+  const expiring = await holdApproval(w, agent, { expiresInMs: 1000 });
+  during = () => w.clock.advanceAsync(1000);
+  const expired = await approve(expiring);
+  assert.ok(!expired.ok && expired.error.code === "no_pending_approval");
+
+  const held = await holdApproval(w, agent);
+  during = () => {
+    const state = w.store.readState(agent.mailbox)!;
+    w.store.writeState(agent.mailbox, { ...state, lifecycle: "settled" });
+  };
+  const ended = await approve(held);
+  assert.ok(!ended.ok && ended.error.code === "not_live");
+  assert.deepEqual(answers(w, agent.mailbox), []);
+});
+
+test("answer_tool_call: a call that was passed up before keeps the path to the agent that made it", async (t) => {
+  const { own, seen } = authority(() => ({ outcome: "approved" }));
+  const { w, service } = build(t, undefined, own);
+  const agent = await addAgent(w, "m2");
+  const onBehalfOf = { agent: "leaf", definition: "builder", cwd: "/elsewhere" };
+  const approvalId = await holdApproval(w, agent, { onBehalfOf });
+  assert.ok((await service.answerToolCall({ agent: "m2", decision: "approve", approvalId })).ok);
+  assert.deepEqual(seen[0]?.onBehalfOf, { ...onBehalfOf, agent: "m2/leaf" });
+});
+
+test("a withdrawn run grant withdraws what was given on the strength of it", async (t) => {
+  const { own, grants } = authority(() => ({ outcome: "approved" }));
+  const { w, service } = build(t, undefined, own);
+  const agent = await addAgent(w, "ops");
+  const done = await addAgent(w, "done", {
+    lifecycle: "settled",
+    state: { activeRequestId: undefined },
+  });
+  const revokes = () =>
+    answers(w, agent.mailbox).flatMap((r) => (r.decision === "revoke" ? [r.toolName] : []));
+  grants.add("bash");
+  const approvalId = await holdApproval(w, agent);
+  const out = await service.answerToolCall({
+    agent: "ops",
+    decision: "approve",
+    approvalId,
+    scope: "run",
+  });
+  assert.ok(out.ok && out.value.scope === "run");
+  assert.deepEqual(revokes(), [], "negative control: the grant is still there");
+  grants.delete("bash");
+  await service.revokeBelow("bash");
+  assert.deepEqual(revokes(), ["bash"]);
+  assert.deepEqual(answers(w, done.mailbox), [], "an agent that ended gets nothing");
+  await service.revokeBelow("read");
+  assert.deepEqual(revokes(), ["bash"], "a tool it runs alone is its own to grant");
+});
+
+test("a run grant withdrawn while the answer is written is withdrawn below too", async (t) => {
+  const { own, grants } = authority(() => ({ outcome: "approved" }));
+  const { w, service } = build(t, undefined, own);
+  const agent = await addAgent(w, "ops");
+  grants.add("bash");
+  const approvalId = await holdApproval(w, agent);
+  const append = w.store.append.bind(w.store);
+  t.mock.method(w.store, "append", (async (...args: Parameters<typeof append>) => {
+    const stored = await append(...args);
+    grants.delete("bash");
+    return stored;
+  }) as typeof append);
+  await service.answerToolCall({ agent: "ops", decision: "approve", approvalId, scope: "run" });
+  assert.deepEqual(
+    answers(w, agent.mailbox).map((r) => r.decision),
+    ["approve", "revoke"],
+  );
+});
+
+test("a withdrawal that did not reach every agent says so, and the others still get it", async (t) => {
+  const { own } = authority(() => ({ outcome: "approved" }));
+  const { w, service } = build(t, undefined, own);
+  const agents = [await addAgent(w, "a"), await addAgent(w, "b")];
+  const append = w.store.append.bind(w.store);
+  let calls = 0;
+  const failing = t.mock.method(w.store, "append", (async (...args: Parameters<typeof append>) => {
+    if (++calls === 1) throw new Error("disk full");
+    return await append(...args);
+  }) as typeof append);
+  const [missed, ...rest] = await service.revokeBelow("bash");
+  assert.match(missed ?? "", /^agent "[ab]": disk full$/);
+  assert.deepEqual(rest, []);
+  assert.equal(agents.flatMap((agent) => answers(w, agent.mailbox)).length, 1);
+  failing.mock.restore();
+  assert.deepEqual(await service.revokeBelow("bash"), [], "negative control");
+  assert.equal(agents.flatMap((agent) => answers(w, agent.mailbox)).length, 3);
+  // An agent whose state cannot be read may hold a grant.
+  const scan = w.store.scan.bind(w.store);
+  t.mock.method(w.store, "scan", ((scopeId: string) => ({
+    ...scan(scopeId),
+    issues: [{ mailbox: "m-1", message: "state.json is not valid JSON" }],
+  })) as typeof scan);
+  assert.deepEqual(await service.revokeBelow("bash"), [
+    "mailbox m-1: state.json is not valid JSON",
+  ]);
+});
+
+test("a run grant whose withdrawal cannot be written is reported, not called a success", async (t) => {
+  const { own, grants } = authority(() => ({ outcome: "approved" }));
+  const { w, service } = build(t, undefined, own);
+  const agent = await addAgent(w, "ops");
+  grants.add("bash");
+  const approvalId = await holdApproval(w, agent);
+  const append = w.store.append.bind(w.store);
+  t.mock.method(w.store, "append", (async (...args: Parameters<typeof append>) => {
+    if (!grants.has("bash")) throw new Error("disk full");
+    grants.delete("bash");
+    return await append(...args);
+  }) as typeof append);
+  const out = await service.answerToolCall({
+    agent: "ops",
+    decision: "approve",
+    approvalId,
+    scope: "run",
+  });
+  assert.ok(!out.ok);
+  assert.match(out.error.message, /was approved with scope run.*disk full/);
 });

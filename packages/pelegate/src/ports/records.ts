@@ -13,6 +13,7 @@
 // - Herdsman's project evidence fields (required/inherited/local evidence, project assignment ids)
 //   are dropped with projects; attachments are one `Attachment` list.
 
+import type { OnBehalfOf } from "./approval.ts";
 import type { ContextUsage } from "./runtime.ts";
 
 export type RecordVersion = 1;
@@ -108,6 +109,8 @@ export interface ApprovalRequestRecord extends RecordEnvelope {
   requestId: string;
   toolName: string;
   args: Record<string, unknown>;
+  /** The call is a descendant's, passed up because the child may not approve it alone (#403). */
+  onBehalfOf?: OnBehalfOf;
   /** When the child gives up waiting and denies the call (`Clock.now()` scale). */
   expiresAt: number;
 }

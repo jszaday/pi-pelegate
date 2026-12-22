@@ -10,6 +10,7 @@
 //   lists "stop with descendants" under T2.4; the lead assigns the implementation.
 // - Agents are addressed by label, unique per owner.
 
+import type { OnBehalfOf } from "./approval.ts";
 import type { ApprovalExpansion, DefinitionSummary } from "./definitions.ts";
 import type { HcInterruptResult, HcStatusState, TerminalId } from "./hc.ts";
 import type {
@@ -47,7 +48,7 @@ export type ServiceErrorCode =
   | "ask_pending"
   /** delegation.contextRetirement refuses to resume this session, or a retired child to start one. */
   | "retired"
-  /** A model or cwd override was requested but is not allowed. */
+  /** A model or cwd override that is not allowed, or an approval the caller's own owner did not give. */
   | "not_allowed"
   /** A record or attachment exceeds its size limit. */
   | "too_large"
@@ -204,7 +205,9 @@ export interface MessagingService extends Lifecycle {
   reply(request: AgentMessageRequest, signal?: AbortSignal): Promise<Outcome<MessageReceipt>>;
   /**
    * Decides a tool call the agent holds for approval (or revokes a run-scoped grant);
-   * `no_pending_approval` with the cause when the call is not pending (#235).
+   * `no_pending_approval` with the cause when the call is not pending (#235). An approval for a tool
+   * the caller cannot run without asking waits for the caller's own owner first; `not_allowed` when
+   * that owner did not approve it (#403).
    */
   answerToolCall(
     request: AnswerToolCallRequest,
@@ -235,6 +238,10 @@ export interface ApprovalReceipt {
   tool: string;
   approvalId?: string;
   scope?: ApprovalScope;
+  /** The caller's own owner approved it first (#403). */
+  passedUp?: true;
+  /** `run` was asked for, but the caller's owner approved this call only, so `scope` is `once`. */
+  narrowed?: true;
   /** The answering agent's id, as the child will see it. */
   decidedBy: string;
 }
@@ -450,7 +457,14 @@ export interface InspectResult {
   truncated: boolean;
   foreground?: { pid: number; name: string; argv: string[] };
   /** The tool call the agent holds for approval, with its arguments in full. */
-  approval?: { id: string; tool: string; expiresAt: number; args: Record<string, unknown> };
+  approval?: {
+    id: string;
+    tool: string;
+    expiresAt: number;
+    args: Record<string, unknown>;
+    /** The call is a descendant's (#403). */
+    onBehalfOf?: OnBehalfOf;
+  };
   /** Tools approved for the rest of the current assignment (revocable). */
   approvalGrants?: string[];
   /** The agent's own usage (`AgentStatus.usage`). */

@@ -57,14 +57,14 @@ function formatInspect(r: InspectResult, settings: Settings, now: number): ToolR
       : []),
     ...(r.approval
       ? [
-          `Holds a tool call for your approval, ${approvalState(r.approval, now)}. Arguments, in full:`,
+          `Holds a tool call ${r.approval.onBehalfOf ? `of agent "${r.approval.onBehalfOf.agent}" below it (definition ${r.approval.onBehalfOf.definition}, directory ${r.approval.onBehalfOf.cwd}) ` : ""}for your approval, ${approvalState(r.approval, now)}. Arguments, in full:`,
           envelope(`child:${r.label}`, "tool-arguments", formatArgs(r.approval.args)),
           `Decide it with answer_tool_call (agent "${r.label}", approvalId ${r.approval.id}).`,
         ]
       : []),
     ...(r.approvalGrants && r.approvalGrants.length > 0
       ? [
-          `Run-scoped grants (calls to these tools run without asking until the assignment ends): ${r.approvalGrants.join(", ")}. Withdraw one with answer_tool_call decision revoke.`,
+          `Run-scoped grants (until the assignment ends it calls these tools without asking, and approves them alone for agents below it): ${r.approvalGrants.join(", ")}. Withdraw one with answer_tool_call decision revoke.`,
         ]
       : []),
     envelope(`child:${r.label}`, "screen", r.screen),

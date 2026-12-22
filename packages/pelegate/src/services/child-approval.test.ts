@@ -264,3 +264,64 @@ test("calls made in parallel, as a codemode script can: one is held, the others 
     [true, false, false],
   );
 });
+
+// -- passing a descendant's call up (#403) ---------------------------------------------------------
+
+const passed = (r: Rig, leftMs = 5_000) => ({
+  ...call(),
+  onBehalfOf: { agent: "leaf", definition: "builder", cwd: "/w" },
+  expiresAt: r.now + leftMs,
+});
+
+test("pass up: the owner is asked about the descendant's call, and the answer is structured", async () => {
+  const r = rig();
+  const up = r.approvals.passUp(passed(r));
+  await tick();
+  assert.deepEqual((r.requests[0] as { onBehalfOf?: unknown }).onBehalfOf, {
+    agent: "leaf",
+    definition: "builder",
+    cwd: "/w",
+  });
+  r.approvals.answer(answer(r, {}));
+  assert.deepEqual(await up, { outcome: "approved" });
+  assert.deepEqual(r.state.grants, []);
+  const denied = r.approvals.passUp(passed(r));
+  await tick();
+  r.approvals.answer(answer(r, { decision: "deny", reason: "not there" }));
+  assert.deepEqual(await denied, {
+    outcome: "denied",
+    cause: "denied by owner agent owner-1: not there",
+  });
+});
+
+test("pass up: the wait ends at the descendant's deadline, and the owner is told whose call it was", async () => {
+  const r = rig();
+  const up = r.approvals.passUp(passed(r, 5_000));
+  await tick();
+  assert.equal(r.timers[0]?.ms, 5_000);
+  assert.equal(r.requests[0]?.expiresAt, r.now + 5_000);
+  r.timers[0]!.fn();
+  const end = await up;
+  assert.equal(end.outcome, "expired");
+  assert.match("cause" in end ? end.cause : "", /did not answer within 5s/);
+  assert.match(r.notices[0] ?? "", /call to bash of agent "leaf", which this agent passed up/);
+  // Negative control: a long deadline leaves approval.waitMs in charge.
+  void r.approvals.passUp(passed(r, DEFAULTS.approval.waitMs * 2));
+  await tick();
+  assert.equal(r.timers[1]?.ms, DEFAULTS.approval.waitMs);
+  r.approvals.withdraw();
+});
+
+test("pass up: a run grant answers at once; a second request and a cancelled wait say so", async () => {
+  const r = rig();
+  const up = r.approvals.passUp(passed(r));
+  await tick();
+  const second = await r.approvals.passUp(passed(r));
+  assert.equal(second.outcome, "refused");
+  assert.match("cause" in second ? second.cause : "", /only one can wait/);
+  r.approvals.withdraw();
+  assert.equal((await up).outcome, "withdrawn");
+  r.state.grants.push("bash");
+  assert.deepEqual(await r.approvals.passUp(passed(r)), { outcome: "approved" });
+  assert.equal(r.requests.length, 1, "nobody was asked again");
+});

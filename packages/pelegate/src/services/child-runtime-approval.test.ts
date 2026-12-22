@@ -285,3 +285,33 @@ test("approval: a restart that finds a held call in the state records it as with
   assert.equal(fx.state().lastApproval?.id, "55555555-5555-4555-8555-555555555555");
   assert.equal(fx.state().lastApproval?.outcome, "withdrawn");
 });
+
+test("approval: a revoke is passed on before it is marked done, and the owner hears who was missed (#403)", async (t) => {
+  const pending: boolean[] = [];
+  let missed: string[] = [];
+  let id = "";
+  const fx = await fixture(t, {
+    deps: {
+      onRevoked: async (tool) => {
+        assert.equal(tool, "bash");
+        pending.push(!fx.w.store.isProcessed(fx.mailbox, "child", id));
+        return missed;
+      },
+    },
+  });
+  ready(fx.startup);
+  const revoke = async () => {
+    id = await answerCall(fx, "", { decision: "revoke", toolName: "bash", approvalId: undefined });
+    await fx.rt.poll();
+    assert.equal(fx.w.store.isProcessed(fx.mailbox, "child", id), true);
+  };
+  const told = () =>
+    fx.w.store.list(fx.mailbox, ["ownerMessage"]).map((r) => (r.record as { text: string }).text);
+  await revoke();
+  assert.deepEqual(told(), [], "negative control: everyone was reached");
+  missed = ['agent "leaf": disk full'];
+  await revoke();
+  assert.deepEqual(pending, [true, true]);
+  assert.equal(told().length, 1);
+  assert.match(told()[0]!, /withdrew bash.*may still have one.*agent "leaf": disk full/);
+});

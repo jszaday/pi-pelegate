@@ -233,7 +233,9 @@ export class AgentInspectionService implements InspectionService {
     const asked = this.#d.store
       .list(mailbox, ["approvalRequest"])
       .find((stored) => stored.record.id === pending.id);
-    return asked ? { ...pending, args: asked.record.args } : { ...pending, args: {} };
+    if (!asked) return { ...pending, args: {} };
+    const { args, onBehalfOf } = asked.record;
+    return { ...pending, args, ...(onBehalfOf !== undefined ? { onBehalfOf } : {}) };
   }
 
   // -- read_agent_transcript ------------------------------------------------------------------

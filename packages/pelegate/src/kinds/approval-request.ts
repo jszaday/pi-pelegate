@@ -13,6 +13,12 @@ export const ApprovalRequestSchema = Type.Object(
     requestId: Uuid(),
     toolName: NonEmpty(),
     args: Type.Record(Type.String(), Type.Unknown()),
+    onBehalfOf: Type.Optional(
+      Type.Object(
+        { agent: NonEmpty(), definition: NonEmpty(), cwd: NonEmpty() },
+        { additionalProperties: false },
+      ),
+    ),
     expiresAt: Timestamp(),
   },
   { additionalProperties: false },
