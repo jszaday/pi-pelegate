@@ -8,7 +8,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { chmodSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
-import { hostname } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import test, { type TestContext } from "node:test";
@@ -131,6 +131,7 @@ async function ownerSession(t: TestContext, extraEnv: Record<string, string>) {
       env: {
         PATH: `${bin}:${process.env.PATH}`,
         HOME: dir,
+        TMPDIR: tmpdir(), // the CLI refuses an hc socket outside it when under test
         PI_CODING_AGENT_DIR: join(dir, "agent"),
         PELEGATE_DATA_DIR: dataRoot,
         PELEGATE_TEST: "1",
@@ -146,25 +147,33 @@ async function ownerSession(t: TestContext, extraEnv: Record<string, string>) {
   };
 
   const server = run(["mcp"], { PELEGATE_CLI_SESSION_ID: SESSION, ...extraEnv });
+  let stderr = "";
+  server.stderr!.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
+  const ended = once(server, "close").then(() => {
+    throw new Error(`The server ended: ${stderr}`);
+  });
+  ended.catch(() => {}); // it is killed after the test, with no call waiting
   const waiting = new Map<number, (result: unknown) => void>();
   createInterface({ input: server.stdout! }).on("line", (line) => {
     const { id, result } = JSON.parse(line) as { id: number; result: unknown };
     waiting.get(id)?.(result);
   });
-  const rpc = <T>(method: string, params: object = {}) =>
-    new Promise<T>((resolve) => {
+  const rpc = <T>(method: string, params: object = {}) => {
+    const reply = new Promise<T>((resolve) => {
       const id = waiting.size + 1;
       waiting.set(id, resolve as (result: unknown) => void);
       server.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
     });
+    return Promise.race([reply, ended]);
+  };
   return {
     run,
     /** The child of the only launch answers its request. */
     async answer(text: string) {
       const params = runs[0]!;
-      // The child announces the result in the change journal, which the server has created by the
-      // time a real child writes; two processes creating it at once would leave this to a later scan.
-      while (readJournal(dataRoot).length === 0) await clock.sleep(5);
+      // The child announces the result in the change journal, which the server created before it
+      // launched; two processes creating it at once would leave this to a later scan.
+      assert.notEqual(readJournal(dataRoot).length, 0, "the server opened the journal");
       const journal = createProcessJournal({
         dataRoot,
         settings,
