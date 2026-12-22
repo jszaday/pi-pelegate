@@ -1,15 +1,22 @@
 // The pi-bg scenario's scripted model (scripts/smoke/script-bg.ts) and pi-bg source selection
-// (scripts/smoke/pibg.ts). Pure: no processes.
+// (scripts/smoke/pibg.ts). Pure, except for one test that runs the task's command in a shell.
 
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
-import { SMOKE_BG } from "../../scripts/smoke/config.ts";
+import { setTimeout as sleep } from "node:timers/promises";
+import { SMOKE, SMOKE_BG } from "../../scripts/smoke/config.ts";
 import { piBgSource } from "../../scripts/smoke/pibg.ts";
 import { NOTED, WAITING, type ScriptMessage } from "../../scripts/smoke/script.ts";
 import {
   BG_FINAL_PREFIX,
   BG_UNEXPECTED,
   decideBg,
+  loggedPids,
   NOT_FINAL,
   taskCommand,
   WORKER_DONE,
@@ -78,6 +85,48 @@ test("the worker starts a background task that traps TERM and logs a clean exit"
   assert.ok(command.includes(SMOKE_BG.marker));
   // The marker must not be the pi-bg-visible description, only the command, to find the process.
   assert.notEqual(block.arguments.description, undefined);
+});
+
+/** Polls until `done` holds, and fails after a bound so that the test's cleanup still runs. */
+async function until(what: string, done: () => boolean): Promise<void> {
+  for (let polls = 0; !done(); polls++) {
+    assert.ok(polls < 200, `${what} did not happen`);
+    await sleep(SMOKE.timeouts.pollMs / 10);
+  }
+}
+
+test("the task logs the pids of its shell and its sleep, and TERM ends both cleanly", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pelegate-smoke-bg-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const log = join(dir, "bg.log");
+  writeFileSync(log, "");
+  // A process group of its own, as in pi-bg, so that cleanup reaches the sleep as well.
+  const shell = spawn("bash", ["-c", taskCommand(log)], {
+    stdio: ["ignore", "pipe", "ignore"],
+    detached: true,
+  });
+  const exited = once(shell, "exit");
+  // The sleep inherits the pipe, so it closes only when both have exited, zombie or not.
+  let closed = false;
+  shell.once("close", () => (closed = true));
+  shell.stdout.resume();
+  t.after(() => {
+    try {
+      process.kill(-shell.pid!, "SIGKILL");
+    } catch {
+      // The whole group is gone, as it should be.
+    }
+  });
+  const pids = () => loggedPids(readFileSync(log, "utf8"));
+  await until("logging both pids", () => pids().length === 2);
+  const [shellPid, sleepPid] = pids();
+  assert.equal(shellPid, shell.pid);
+  process.kill(sleepPid!, 0); // Throws unless the sleep is there.
+  // Only the shell gets the signal, so the sleep ends only if the trap ends it.
+  shell.kill("SIGTERM");
+  assert.deepEqual(await exited, [0, null]);
+  assert.ok(readFileSync(log, "utf8").endsWith(`${SMOKE_BG.cleanExit}\n`));
+  await until("the sleep's exit", () => closed);
 });
 
 test("the worker ends its turn with the task running, and ignores pelegate's nudge", () => {
