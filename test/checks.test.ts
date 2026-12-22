@@ -292,6 +292,8 @@ test("layers: each rule flags its own violation and nothing next to it", (t) => 
     ["strict", 'export type A = typeof import("../secret/x.ts");', secret],
     ["strict", 'export let a: import("@pi/ai").Model[];', /import of pi package "@pi\/ai"/],
     ["typed", 'export type A = import("../low/x.ts").A | typeof import("typebox");'],
+    ["strict", 'import type a = require("../secret/x.ts");', secret],
+    ["typed", 'import type a = require("../low/x.ts");'],
     // Re-exports are imports.
     ["strict", 'export { a } from "../secret/x.ts";', secret],
     ["strict", 'export * from "../secret/x.ts";', secret],

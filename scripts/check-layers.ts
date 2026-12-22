@@ -186,6 +186,13 @@ export function checkLayers(
       } else if (n.type === "TSImportType") {
         // `import("x").Y` or `typeof import("x")` in a type position; the parser rejects a non-literal specifier.
         imports.push({ spec: n.source.value, offset: n.start, typeOnly: true });
+      } else if (n.type === "TSExternalModuleReference") {
+        // `import type a = require("x")`.
+        imports.push({
+          spec: n.expression.value,
+          offset: n.start,
+          typeOnly: parent?.importKind === "type",
+        });
       } else if (n.type === "ImportExpression") {
         if (n.source?.type === "Literal" && typeof n.source.value === "string") {
           imports.push({ spec: n.source.value, offset: n.start, typeOnly: false, dynamic: true });
