@@ -43,7 +43,7 @@ export function expansionLines(expansion: ApprovalExpansion | undefined): string
   ];
   if (ownerGated.length > 0)
     parts.push(
-      `You need approval yourself for ${ownerGated.join(", ")}, so approving those asks your owner first.`,
+      `You need approval yourself for ${ownerGated.join(", ")}, so approving those asks your owner first unless it gave you a run grant.`,
     );
   if (unusable.length > 0)
     parts.push(

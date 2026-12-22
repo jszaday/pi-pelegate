@@ -13,7 +13,7 @@ test('expansionLines: what "*" became, each part only when it applies', () => {
   assert.deepEqual(
     expansionLines({ gated: ["bash", "deploy"], ownerGated: ["deploy"], unusable: ["a b"] }),
     [
-      'approval ("*"): its calls to bash, deploy wait for your answer. You need approval yourself for deploy, so approving those asks your owner first. Left out because their names cannot be passed to an agent: "a b".',
+      'approval ("*"): its calls to bash, deploy wait for your answer. You need approval yourself for deploy, so approving those asks your owner first unless it gave you a run grant. Left out because their names cannot be passed to an agent: "a b".',
     ],
   );
 });

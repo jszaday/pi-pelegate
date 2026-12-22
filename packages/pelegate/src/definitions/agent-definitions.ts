@@ -331,10 +331,11 @@ export function approvalWildcardProblem(definition: AgentDefinition): string | u
 }
 
 /**
- * Replaces `"*"` in `approvalTools` by exact names: the tools the owner holds, minus what the
- * child is granted, `excludeTools` and the `-name` entries beside `"*"`. A tool the owner holds only
- * behind its own owner's approval is included and reported: approving it passes up (#403). Without `"*"` the definition is returned as it is. `ownerTools` is
- * asked only when needed; undefined means this owner cannot list its tools.
+ * Replaces `"*"` in `approvalTools` by exact names: the tools the owner holds, minus what the child
+ * is granted, `excludeTools` and the `-name` entries beside `"*"`. A tool the owner holds only
+ * behind its own owner's approval is included and reported: approving it passes up (#403). Without
+ * `"*"` the definition is returned as it is. `ownerTools` is asked only when needed; undefined
+ * means this owner cannot list its tools.
  */
 export function expandApprovalTools(
   definition: AgentDefinition,
