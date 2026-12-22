@@ -788,6 +788,105 @@ test("delivery: a mark whose save rejects leaks nothing: the record is not injec
   assert.deepEqual(rejections.seen, [], "no unhandled rejection");
 });
 
+/**
+ * A started child whose store watch is driven by hand: `wake` is what the store calls on a change,
+ * and like the real one it also reports the child's own state writes. It does so 1 ms later: with
+ * the store's zero delay a retry loop would never let the fake clock advance.
+ */
+async function watchedChild(t: TestContext) {
+  const fx = await fixture(t, { start: false });
+  const { store, clock } = fx.w;
+  let wake = (): void => undefined;
+  store.watch = (_mailbox, onChange) => {
+    wake = onChange;
+    return () => undefined;
+  };
+  const writeState = store.writeState.bind(store);
+  store.writeState = (mailbox, state) => {
+    writeState(mailbox, state);
+    clock.setTimeout(() => wake(), 1);
+  };
+  ready(await fx.rt.start());
+  await clock.advanceAsync(1);
+  const real = store.markProcessed.bind(store);
+  const marks = {
+    /** The record whose mark cannot be saved. */
+    broken: undefined as string | undefined,
+    attempts: 0,
+    /** When set, every mark waits for it. */
+    gate: undefined as Promise<void> | undefined,
+  };
+  store.markProcessed = async (mailbox, side, id) => {
+    if (id === marks.broken) {
+      marks.attempts += 1;
+      throw new Error("the mark could not be saved");
+    }
+    await marks.gate;
+    return real(mailbox, side, id);
+  };
+  return {
+    fx,
+    marks,
+    retryMs: fx.rt.effectiveSettings().mailbox.childRetryMs,
+    marked: (id: string) => store.isProcessed(fx.mailbox, "child", id),
+    /** The store reports a change now. */
+    async wake() {
+      wake();
+      await clock.advanceAsync(0);
+    },
+  };
+}
+
+test("delivery #414: a mark that keeps failing is retried every childRetryMs, and a new interrupt waits no longer than that", async (t) => {
+  const { fx, marks, retryMs, marked, wake } = await watchedChild(t);
+  fx.session.idle = false;
+  const steer = await fx.send.steer(fx.firstRequest, "adjust");
+  marks.broken = steer.id;
+  await wake();
+  assert.equal(marks.attempts, 1, "a wake starts the first attempt at once");
+  // Small steps, so that every wake an attempt causes runs before the next one is due.
+  for (let i = 0; i < 40; i++) await fx.w.clock.advanceAsync(retryMs / 10);
+  assert.equal(marks.attempts, 5, "the first attempt and one per childRetryMs");
+  marks.broken = undefined;
+  const interrupt = await fx.send.interrupt(fx.firstRequest, "stop that");
+  await wake();
+  await fx.w.clock.advanceAsync(retryMs);
+  assert.equal(marked(steer.id), true);
+  assert.equal(marked(interrupt), true, "delivered by the pending retry");
+  const next = await fx.send.steer(fx.firstRequest, "and then");
+  await wake();
+  assert.equal(marked(next.id), true, "with the fault gone a wake delivers at once again");
+});
+
+test("delivery #414: a record that arrives while a retry is running is delivered right after it", async (t) => {
+  const { fx, marks, retryMs, marked, wake } = await watchedChild(t);
+  const steer = await fx.send.steer(fx.firstRequest, "adjust");
+  marks.broken = steer.id;
+  await wake();
+  marks.broken = undefined;
+  let open!: () => void;
+  marks.gate = new Promise((resolve) => (open = resolve));
+  await fx.w.clock.advanceAsync(retryMs);
+  assert.equal(marked(steer.id), false, "the retry waits for its mark");
+  const next = await fx.send.steer(fx.firstRequest, "and then");
+  await wake();
+  open();
+  await fx.w.clock.advanceAsync(0);
+  assert.equal(marked(steer.id), true);
+  assert.equal(marked(next.id), true);
+});
+
+test("delivery #414 negative control: waiting for a compacting host is no failure, so a wake still delivers at once", async (t) => {
+  const { fx, marked, wake } = await watchedChild(t);
+  fx.session.takesMessages = false;
+  const steer = await fx.send.steer(fx.firstRequest, "adjust");
+  await wake();
+  assert.equal(marked(steer.id), false);
+  fx.session.takesMessages = true;
+  await wake();
+  assert.equal(marked(steer.id), true);
+});
+
 test("delivery: a poll while a mark is being saved injects nothing twice, and stop waits for the mark (#190)", async (t) => {
   const fx = await fixture(t);
   ready(fx.startup);
