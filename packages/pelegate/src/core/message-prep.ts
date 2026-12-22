@@ -3,7 +3,7 @@
 // Pure message preparation: renders a message and its file attachments as one text, embedding
 // each file's content while it fits and falling back to a reference when it does not.
 
-import { UUID_PATTERN } from "../kinds/common.ts";
+import { UUID_PATTERN } from "../kinds/patterns.ts";
 import type { Attachment } from "../ports/records.ts";
 import type { Outcome, ServiceError } from "../ports/services.ts";
 import { utf8Bytes } from "./fan-in.ts";

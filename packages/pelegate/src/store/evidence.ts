@@ -7,7 +7,7 @@ import { basename, dirname, join } from "node:path";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { tolerant } from "./tolerant.ts";
-import { UUID_PATTERN } from "../kinds/common.ts";
+import { UUID_PATTERN } from "../kinds/patterns.ts";
 import { parseResultRef } from "../kinds/result-ref.ts";
 import type { Clock, IdGen, Logger } from "../ports/runtime.ts";
 import type {

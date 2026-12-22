@@ -1,7 +1,7 @@
 // Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: steer_agent description, parameters and guidance ported; agent label checked in execute; result names the record and request and states that steering does not interrupt.
 
 import { Type } from "typebox";
-import { LABEL_PATTERN } from "../kinds/common.ts";
+import { LABEL_PATTERN } from "../kinds/patterns.ts";
 import type { AgentMessageRequest, MessageReceipt } from "../ports/services.ts";
 import type { ToolDef } from "../ports/tool.ts";
 import {

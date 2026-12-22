@@ -3,7 +3,7 @@
 // Pure. `<n>` is the result record's sequence number in the agent's to-owner mailbox direction
 // (see result.ts), so refs are stable and need no separate counter.
 
-import { LABEL_PATTERN } from "./common.ts";
+import { LABEL_PATTERN } from "./patterns.ts";
 
 const LABEL_RE = new RegExp(LABEL_PATTERN);
 const LABEL_BODY = LABEL_PATTERN.replace(/^\^/, "").replace(/\$$/, "");

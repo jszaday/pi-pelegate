@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,14 +18,11 @@ import { agentLabels } from "../services/shared/hc-labels.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
 import { createJournalNotifier } from "../store/journal-notifier.ts";
 import { readJournal } from "../../test/support/journal-notices.ts";
+import { child as childProcess, pelegate } from "../../test/support/cli-process.ts";
+import { claimProcessLock } from "../store/lock.ts";
 import { STOP_BLOCK_LIMIT, waitForInjection } from "./child-hook.ts";
-import {
-  childRewake,
-  childStop,
-  openChildMcp,
-  watchChildShutdown,
-  type ChildContext,
-} from "./child-main.ts";
+import { childRewake, childStop, type ChildContext } from "./child-main.ts";
+import { openChildMcp, watchChildShutdown } from "./child-mcp.ts";
 import { parseHookInput } from "./hook.ts";
 import { createMcpServer, serveLines } from "./mcp.ts";
 
@@ -768,4 +766,26 @@ test("a child announces its writes in its own series", async (t) => {
   const kinds = series[0]!.notices.map((n) => n.kind);
   assert.ok(kinds.includes("state"), `the child's state writes were announced: ${kinds.join()}`);
   await child.close();
+});
+
+test("the real `hook rewake` is guarded by the child's mailbox, so a new session id does not arm a second watch", (t) => {
+  const c = childProcess(t);
+  c.queues.injections.append({ text: "please look", mode: "prompt", at: 0 });
+  writeFileSync(join(c.mailbox, "claude-tools-listed"), "");
+  const rewake = () =>
+    pelegate(t, ["hook", "rewake", "--timeout-ms", "2000"], {
+      ...c,
+      input: '{"session_id":"after-clear","source":"clear"}',
+    });
+  const key = createHash("sha256").update(c.mailbox).digest("hex");
+  const release = claimProcessLock(join(c.dir, "locks", `hook-${key}`), { name: "rewake watch" });
+  try {
+    const second = rewake();
+    assert.equal(second.status, 0, second.stderr);
+    assert.equal(second.stderr, "");
+    assert.equal(c.queues.injections.list().length, 1, "left to the watch that holds the guard");
+  } finally {
+    release();
+  }
+  assert.equal(rewake().status, 2, "negative control: without another watch it is delivered");
 });

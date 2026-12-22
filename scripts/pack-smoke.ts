@@ -32,9 +32,11 @@ function run(
   args: string[],
   cwd: string,
   env: Record<string, string> = {},
+  input = "",
 ): string {
   const result = spawnSync(command, args, {
     cwd,
+    input,
     encoding: "utf8",
     // A user's npm config (tokens, registries) must not leak into or change this run.
     env: { ...process.env, NPM_CONFIG_USERCONFIG: "/dev/null", ...env },
@@ -237,6 +239,39 @@ try {
   expect(
     run(bin, ["--help"], install).startsWith("pelegate - message and supervise agents"),
     "pelegate --help runs from the installed copy",
+  );
+  // These reach the modules the entry imports with `import()` (#149), whose specifiers the build must
+  // rewrite too. An empty stdin ends each server at once. No hc and no user state is touched.
+  const state = join(work, "state");
+  const mailbox = join(state, "mailboxes", "0".repeat(32));
+  mkdirSync(mailbox, { recursive: true });
+  const isolated = {
+    PELEGATE_CLI_SESSION_ID: "smoke",
+    PELEGATE_DATA_DIR: state,
+    PI_CODING_AGENT_DIR: state,
+    HC_SOCKET: join(state, "none.sock"),
+    HC_TERMINAL_SOCKET: "",
+    HC_TERMINAL_ID: "",
+  };
+  const child = {
+    ...isolated,
+    PELEGATE_CHILD: "1",
+    PELEGATE_MAILBOX: mailbox,
+    PELEGATE_RUN_ID: "11111111-1111-4111-8111-111111111111",
+    PELEGATE_OWNER_SESSION_ID: "owner",
+    PELEGATE_SCOPE: "owner",
+    PELEGATE_LABEL: "worker",
+    PELEGATE_DEPTH: "1",
+    PELEGATE_DEFINITION: "default",
+    PELEGATE_ALLOWED_DEFINITIONS: "",
+  };
+  run(bin, ["mcp"], install, isolated);
+  run(bin, ["mcp"], install, child);
+  console.log("ok: pelegate mcp starts from the installed copy, for an owner and for a child");
+  run(bin, ["hook", "stop"], install, child, '{"last_assistant_message":"done"}');
+  expect(
+    readdirSync(join(mailbox, "claude-settled")).length === 1,
+    "a child's hook stop records its turn from the installed copy",
   );
 
   const manifest = JSON.parse(

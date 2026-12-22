@@ -51,7 +51,7 @@ export interface OwnerMcpDeps extends OwnerSideDeps {
   logger: Logger;
   pelegateVersion: string;
   settings: Settings;
-  /** The process's change journal (cli/main.ts builds and closes it); its notifier is the store's sink. */
+  /** The process's change journal (cli/session-main.ts builds and closes it); its notifier is the store's sink. */
   journal: ProcessJournal;
   /** The owner's identity: role owner, the Claude session id as session and scope, depth 0. */
   identity: SelfIdentity;

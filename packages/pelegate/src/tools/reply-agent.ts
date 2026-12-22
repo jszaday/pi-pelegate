@@ -1,7 +1,7 @@
 // Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: reply_agent description and guidance ported; FM-04 caution added so the agent's question and the owner's reply are never presented as user approval.
 
 import { Type } from "typebox";
-import { LABEL_PATTERN } from "../kinds/common.ts";
+import { LABEL_PATTERN } from "../kinds/patterns.ts";
 import type { AgentMessageRequest, MessageReceipt } from "../ports/services.ts";
 import type { ToolDef } from "../ports/tool.ts";
 import {

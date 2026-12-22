@@ -1,7 +1,7 @@
 // Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: description and parameter docs ported from read_agent_transcript; entries read from the persisted pi session file; transcript text wrapped in the sender envelope.
 
 import { Type } from "typebox";
-import { LABEL_PATTERN } from "../kinds/common.ts";
+import { LABEL_PATTERN } from "../kinds/patterns.ts";
 import type { TranscriptResult } from "../ports/services.ts";
 import type { ToolDef, ToolResult } from "../ports/tool.ts";
 import { envelope, fromOutcome, invalidParameter } from "../presentation/format.ts";

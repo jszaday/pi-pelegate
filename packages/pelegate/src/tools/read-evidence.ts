@@ -1,7 +1,7 @@
 // Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: description and parameters ported from read_evidence; the line limit maximum comes from evidence.readMaxLines; evidence text wrapped in the sender envelope.
 
 import { Type } from "typebox";
-import { LABEL_PATTERN } from "../kinds/common.ts";
+import { LABEL_PATTERN } from "../kinds/patterns.ts";
 import type { EvidencePage } from "../ports/store.ts";
 import type { GateInput, ToolDef, ToolResult } from "../ports/tool.ts";
 import { envelope, fromOutcome, invalidParameter } from "../presentation/format.ts";

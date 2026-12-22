@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { LABEL_PATTERN } from "../kinds/common.ts";
+import { LABEL_PATTERN } from "../kinds/patterns.ts";
 import * as kindsRef from "../kinds/result-ref.ts";
 import type { AnyRecord } from "../ports/records.ts";
 import {

@@ -2,7 +2,7 @@
 //
 // Request/result correlation and label rules. Pure: no I/O, no time.
 
-import { UUID_PATTERN } from "../kinds/common.ts";
+import { UUID_PATTERN } from "../kinds/patterns.ts";
 import {
   formatResultRef,
   isValidLabel,

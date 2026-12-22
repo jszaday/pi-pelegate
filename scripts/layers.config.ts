@@ -62,10 +62,18 @@ export const LAYER_PATHS: Record<string, string[]> = {
     "pelegate/adapters/claude-owner-notifier.test.ts",
   ],
   adapters: ["pelegate/adapters/"],
-  // The CLI's composition root; listed before `cli` because the first match wins.
+  // The CLI's entry and the only CLI file that reads process.env; listed before `cli` because the
+  // first match wins.
   "cli-root": ["pelegate/cli/main.ts"],
-  // The delegated-child half of the CLI's composition, with fake-able dependencies (no process.env).
-  "cli-child-root": ["pelegate/cli/child-main.ts", "pelegate/cli/child-main.test.ts"],
+  // The runtime half, imported only for the commands that need one (#149); it takes the Env record.
+  "cli-session-root": ["pelegate/cli/session-main.ts"],
+  // The delegated-child half of the CLI's composition (its hooks, its MCP server), with fake-able
+  // dependencies (no process.env).
+  "cli-child-root": [
+    "pelegate/cli/child-main.ts",
+    "pelegate/cli/child-main.test.ts",
+    "pelegate/cli/child-mcp.ts",
+  ],
   // The Claude Code owner's composition, with fake-able dependencies (no process.env).
   "cli-owner-root": ["pelegate/cli/owner-main.ts", "pelegate/cli/owner-main.test.ts"],
   // The MCP adapter over the tool definitions; listed before `cli` for the same reason.
@@ -236,8 +244,18 @@ export const LAYER_RULES: Record<string, LayerRule> = {
     env: false,
     otherPackages: false,
   },
-  // The CLI composition root: wires the same concrete runtime as the owner root, minus pi.
+  // The CLI entry: reads the environment, answers what needs no runtime and imports the module that
+  // runs the command.
   "cli-root": {
+    imports: ["store", "core", "adapters", "cli", "cli-child-root", "cli-session-root"],
+    node: true,
+    pi: "none",
+    typebox: "none",
+    env: true,
+    otherPackages: false,
+  },
+  // The CLI's runtime composition: wires the same concrete runtime as the owner root, minus pi.
+  "cli-session-root": {
     imports: [
       "definitions",
       "settings",
@@ -245,7 +263,6 @@ export const LAYER_RULES: Record<string, LayerRule> = {
       "kinds",
       "backend",
       "store",
-      "core",
       "services",
       "adapters",
       "cli",
@@ -257,7 +274,7 @@ export const LAYER_RULES: Record<string, LayerRule> = {
     node: true,
     pi: "none",
     typebox: "none",
-    env: true,
+    env: false,
     otherPackages: false,
   },
   // The delegated-child composition: the same concrete runtime as the pi child root, minus pi.
