@@ -323,7 +323,7 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
         shouldDeferSettle: () =>
           (parts.side?.coalescer.pending() ?? 0) > 0 || hasOpenDelegations(stores, identity),
         onSettings: (settings) => onSnapshot(settings),
-        onRevoked: async (tool) => parts.side?.messaging.revokeBelow(tool),
+        onRevoked: async (tool) => (await parts.side?.messaging.revokeBelow(tool)) ?? [],
       });
       const rt = runtime;
       parts.runtime = rt;

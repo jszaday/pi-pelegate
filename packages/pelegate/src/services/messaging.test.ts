@@ -803,7 +803,7 @@ test("a run grant withdrawn while the answer is written is withdrawn below too",
   );
 });
 
-test("a withdrawal that did not reach every agent is an error, and the others still get it", async (t) => {
+test("a withdrawal that did not reach every agent says so, and the others still get it", async (t) => {
   const { own } = authority(() => ({ outcome: "approved" }));
   const { w, service } = build(t, undefined, own);
   const a = await addAgent(w, "a");
@@ -813,16 +813,40 @@ test("a withdrawal that did not reach every agent is an error, and the others st
     if (args[0] === a.mailbox) throw new Error("disk full");
     return await append(...args);
   }) as typeof append);
-  await assert.rejects(service.revokeBelow("bash"), /agent "a": disk full/);
+  assert.deepEqual(await service.revokeBelow("bash"), ['agent "a": disk full']);
   assert.equal(answers(w, b.mailbox).length, 1);
   failing.mock.restore();
-  await service.revokeBelow("bash");
+  assert.deepEqual(await service.revokeBelow("bash"), [], "negative control");
   assert.equal(answers(w, a.mailbox)[0]?.decision, "revoke");
-  // An agent whose state cannot be read may hold a grant: that is not a success either.
+  // An agent whose state cannot be read may hold a grant.
   const scan = w.store.scan.bind(w.store);
   t.mock.method(w.store, "scan", ((scopeId: string) => ({
     ...scan(scopeId),
     issues: [{ mailbox: "m-1", message: "state.json is not valid JSON" }],
   })) as typeof scan);
-  await assert.rejects(service.revokeBelow("bash"), /mailbox m-1: state\.json is not valid/);
+  assert.deepEqual(await service.revokeBelow("bash"), [
+    "mailbox m-1: state.json is not valid JSON",
+  ]);
+});
+
+test("a run grant whose withdrawal cannot be written is reported, not called a success", async (t) => {
+  const { own, grants } = authority(() => ({ outcome: "approved" }));
+  const { w, service } = build(t, undefined, own);
+  const agent = await addAgent(w, "ops");
+  grants.add("bash");
+  const approvalId = await holdApproval(w, agent);
+  const append = w.store.append.bind(w.store);
+  t.mock.method(w.store, "append", (async (...args: Parameters<typeof append>) => {
+    if (!grants.has("bash")) throw new Error("disk full");
+    grants.delete("bash");
+    return await append(...args);
+  }) as typeof append);
+  const out = await service.answerToolCall({
+    agent: "ops",
+    decision: "approve",
+    approvalId,
+    scope: "run",
+  });
+  assert.ok(!out.ok);
+  assert.match(out.error.message, /was approved with scope run.*disk full/);
 });

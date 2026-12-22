@@ -181,8 +181,11 @@ export interface ChildRuntimeDeps extends CommonDeps {
   backgroundTasks?: BackgroundTasks;
   sessions?: Pick<SessionReader, "locate">;
   onSettings?: (settings: Settings) => void;
-  /** The owner withdrew this agent's run-scoped grant for `tool`; awaited before the record is done. */
-  onRevoked?: (tool: string) => Promise<void>;
+  /**
+   * The owner withdrew this agent's run-scoped grant for `tool`; awaited before the record is done.
+   * Returns the causes for agents below that may keep theirs.
+   */
+  onRevoked?: (tool: string) => Promise<readonly string[]>;
   kinds?: readonly AnyKindDef[];
 }
 
@@ -358,6 +361,18 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     return (this.#readState()?.approvalGrants ?? []).includes(tool);
   }
 
+  /** Pelegate's own message to the owner about this agent, such as an expired approval. */
+  async #tellOwner(text: string, requestId: string): Promise<void> {
+    const { store, ids, session } = this.#deps;
+    await store.append(this.#mailbox, "ownerMessage", {
+      ...this.#envelope(ids.uuid()),
+      kind: "ownerMessage",
+      requestId,
+      piSessionId: session.sessionId(),
+      text: boundText(text, this.#settings.mailbox.payloadLimitBytes),
+    });
+  }
+
   /** What the approval service may do through this runtime, the single writer of state.json. */
   #approvalHost(): ConstructorParameters<typeof ToolApprovals>[0] {
     const deps = () => this.#deps;
@@ -418,15 +433,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
             : without(s, "approvalGrants");
         });
       },
-      notifyOwner: async (text, requestId) => {
-        await deps().store.append(this.#mailbox, "ownerMessage", {
-          ...this.#envelope(deps().ids.uuid()),
-          kind: "ownerMessage",
-          requestId,
-          piSessionId: deps().session.sessionId(),
-          text: boundText(text, this.#settings.mailbox.payloadLimitBytes),
-        });
-      },
+      notifyOwner: (text, requestId) => this.#tellOwner(text, requestId),
       changed: () => this.#changed(),
       warn: (message, fields) => deps().logger.warn(message, fields),
     };
@@ -1459,16 +1466,10 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
       `The ${stored.record.kind} record could not be delivered after ${count} attempts: ${errorText(error)}. It was dropped.`,
       this.#settings.mailbox.errorTextMaxBytes,
     );
-    const { record } = stored;
-    // This agent's own grant is gone by then, so sending the revoke again would be refused.
-    const action =
-      record.kind === "approvalAnswer" && record.decision === "revoke"
-        ? "The agent's own grant is withdrawn, but agents below it may still have theirs: stop them, or this agent, if they must not go on."
-        : "Send it again with the owner tools.";
     this.#deps.logger.error("child-runtime: delivery gave up", { id, error: errorText(error) });
     this.#mutate((s) => ({
       ...s,
-      lastAck: this.#ack(id, false, "delivery", `${message} ${action}`),
+      lastAck: this.#ack(id, false, "delivery", `${message} Send it again with the owner tools.`),
     }));
     await this.#mark(id);
     this.#failures.delete(id);
@@ -1560,8 +1561,16 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
           return;
         }
         // After the agent's own grant is gone, or an approval being written now could miss it; before
-        // the record is marked done, so a crash or a failure in between passes the revoke on again.
-        if (record.decision === "revoke") await this.#deps.onRevoked?.(record.toolName!);
+        // the record is marked done, so a crash in between passes the revoke on again. An agent that
+        // was missed is not tried again: later records would wait, and the others get it each time.
+        if (record.decision === "revoke") {
+          const missed = (await this.#deps.onRevoked?.(record.toolName!)) ?? [];
+          if (missed.length > 0)
+            await this.#tellOwner(
+              `Attention: you withdrew ${record.toolName} from this agent, and its own grant is gone, but agents below it may still have one: the withdrawal could not be passed on (${missed.join("; ")}). Stop this agent, or those below it, if they must not go on.`,
+              record.requestId,
+            );
+        }
         this.#mutate((s) => ({ ...s, lastActivityAt: now, lastAck: this.#ack(record.id, true) }));
         break;
       }

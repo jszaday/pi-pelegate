@@ -408,12 +408,12 @@ export class MessagingServiceImpl implements MessagingService {
    * This session's own grant for `tool` was withdrawn, so the grants it gave on the strength of it
    * end too (#403). Every live agent gets the revoke, whether or not its state shows a grant yet: an
    * answer may still be on its way, and a revoke without a grant changes nothing. Each agent passes
-   * it on in the same way. A tool this session can run outright is its own to grant. Throws, after
-   * trying every agent, when one may not have been reached: calling it again is safe.
+   * it on in the same way. A tool this session can run outright is its own to grant. Returns the
+   * causes for the agents it could not reach, or could not rule out: those may keep their grant.
    */
-  async revokeBelow(tool: string): Promise<void> {
+  async revokeBelow(tool: string): Promise<string[]> {
     const { store, identity, ownAuthority } = this.#deps;
-    if (!ownAuthority || ownAuthority.mayRun(tool)) return;
+    if (!ownAuthority || ownAuthority.mayRun(tool)) return [];
     const { entries, issues } = listOwnedAgents(store, identity);
     const missed = issues.map((issue) => `mailbox ${issue.mailbox}: ${issue.message}`);
     for (const { mailbox, state } of entries) {
@@ -428,10 +428,7 @@ export class MessagingServiceImpl implements MessagingService {
         missed.push(`agent "${state.label}": ${errorText(error)}`);
       }
     }
-    if (missed.length > 0)
-      throw new Error(
-        `the withdrawal of ${tool} could not be passed on to every agent below (${missed.join("; ")})`,
-      );
+    return missed;
   }
 
   /** The refusal naming why `approvalId` is not waiting for an answer, or undefined when it is. */
