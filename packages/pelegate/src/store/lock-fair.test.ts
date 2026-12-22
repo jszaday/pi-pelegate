@@ -30,6 +30,10 @@ after(() => {
 });
 
 const WAIT = { waitMs: 300, pollMs: 5, headPollMs: 1 };
+// The age of a ticket a claimant outwaits. The ticket expires after the same bound as the claim
+// gives up, so one planted just before the claim expires within a millisecond of that.
+const AHEAD_MS = 100;
+const HELD_MS = (WAIT.waitMs - AHEAD_MS) * 0.8;
 const FAST_MS = 100; // a claim that skips a ticket returns well inside the wait bound
 const OPTIONS = { name: "test lock", occupiedMessage: "busy" };
 
@@ -121,12 +125,9 @@ test("an uncontended claim takes the lock at once and leaves no ticket", async (
 
 test("a free lock is not taken past a live earlier ticket until that ticket expires", async () => {
   const path = lockPath();
-  plantTicket(path, process.pid, { ageMs: 1 });
+  plantTicket(path, process.pid, { ageMs: AHEAD_MS });
   const elapsed = await timed(() => claimAndRelease(path));
-  assert.ok(
-    elapsed >= WAIT.waitMs * 0.8,
-    `claimed after ${elapsed} ms, past a live earlier ticket`,
-  );
+  assert.ok(elapsed >= HELD_MS, `claimed after ${elapsed} ms, past a live earlier ticket`);
   assert.deepEqual(ticketsLeft(path), [], "the expired ticket and the queue directory are removed");
 });
 
@@ -163,14 +164,11 @@ test(
 test("a ticket that cannot be verified holds claimants back like a live one until it expires", async () => {
   const path = lockPath();
   const name = plantTicket(path, process.pid, {
-    ageMs: 1,
+    ageMs: AHEAD_MS,
     content: "{not json",
   });
   const elapsed = await timed(() => claimAndRelease(path));
-  assert.ok(
-    elapsed >= WAIT.waitMs * 0.8,
-    `claimed after ${elapsed} ms, past an unverifiable ticket`,
-  );
+  assert.ok(elapsed >= HELD_MS, `claimed after ${elapsed} ms, past an unverifiable ticket`);
   assert.ok(
     !ticketsLeft(path).includes(name),
     "an unverifiable ticket is removed once it is past the wait bound",
