@@ -287,6 +287,11 @@ test("layers: each rule flags its own violation and nothing next to it", (t) => 
   const typeOnly = /may import layer "low" only as a type/;
   const env = /process\.env (read|destructured) in layer "low"/;
   const cases: [layer: string, source: string, ...expected: RegExp[]][] = [
+    // Inline type imports: visited, and judged as type-only.
+    ["strict", 'export type A = import("../secret/x.ts").A;', secret],
+    ["strict", 'export type A = typeof import("../secret/x.ts");', secret],
+    ["strict", 'export let a: import("@pi/ai").Model[];', /import of pi package "@pi\/ai"/],
+    ["typed", 'export type A = import("../low/x.ts").A | typeof import("typebox");'],
     // Re-exports are imports.
     ["strict", 'export { a } from "../secret/x.ts";', secret],
     ["strict", 'export * from "../secret/x.ts";', secret],
@@ -309,6 +314,8 @@ test("layers: each rule flags its own violation and nothing next to it", (t) => 
     ["low", 'import { env } from "process";', /process module exposes env/],
     ["low", "export const x = global.process.env.X;", env],
     ["low", "export const x = self.process.env.X;", env],
+    ["low", "export const x = process[`env`].X;", env],
+    ["low", "export const { [`env`]: x } = process;", env],
     // Other workspace packages.
     ["strict", 'import "@x/b/low/x";'],
     ["strict", 'import "@x/b/low/deep/x";', secret],

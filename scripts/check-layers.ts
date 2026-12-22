@@ -87,18 +87,24 @@ function isTypeOnlyDecl(n: any, kindField: "importKind" | "exportKind"): boolean
 
 const GLOBAL_OBJECTS = new Set(["globalThis", "global", "self"]);
 
+/** The name a member or property key spells: `a.env`, `a["env"]` or a[`env`]; undefined when it is computed at run time. */
+function keyName(key: any, computed: boolean): unknown {
+  if (!computed) return key?.name ?? key?.value;
+  return key?.type === "TemplateLiteral" && key.expressions.length === 0
+    ? key.quasis[0].value.cooked
+    : key?.value;
+}
+
 /** `process` or `globalThis.process` (also `global`/`self`). */
 function isProcessRef(n: any): boolean {
   if (n?.type === "Identifier") return n.name === "process";
   if (n?.type !== "MemberExpression" || !n.object) return false;
-  const prop = n.computed ? n.property?.value : n.property?.name;
+  const prop = keyName(n.property, n.computed);
   return n.object.type === "Identifier" && GLOBAL_OBJECTS.has(n.object.name) && prop === "process";
 }
 
 function isEnvProperty(p: any): boolean {
-  if (p.type !== "Property") return false;
-  const key = p.computed ? p.key?.value : (p.key?.name ?? p.key?.value);
-  return key === "env";
+  return p.type === "Property" && keyName(p.key, p.computed) === "env";
 }
 
 /** The layers whose rule allows node:* imports, from the config, for the error message. */
@@ -177,6 +183,9 @@ export function checkLayers(
               ? n.exportKind === "type"
               : isTypeOnlyDecl(n, "exportKind"),
         });
+      } else if (n.type === "TSImportType") {
+        // `import("x").Y` or `typeof import("x")` in a type position; the parser rejects a non-literal specifier.
+        imports.push({ spec: n.source.value, offset: n.start, typeOnly: true });
       } else if (n.type === "ImportExpression") {
         if (n.source?.type === "Literal" && typeof n.source.value === "string") {
           imports.push({ spec: n.source.value, offset: n.start, typeOnly: false, dynamic: true });
@@ -187,8 +196,8 @@ export function checkLayers(
           );
         }
       } else if (n.type === "MemberExpression" && isProcessRef(n.object)) {
-        const prop = n.computed ? n.property?.value : n.property?.name;
-        if (prop === "env" && !rule.env) reportEnv(n.start, `process.env read`);
+        if (keyName(n.property, n.computed) === "env" && !rule.env)
+          reportEnv(n.start, `process.env read`);
       } else if (n.type === "VariableDeclarator" && isProcessRef(n.init)) {
         if (n.id?.type === "ObjectPattern" && n.id.properties.some(isEnvProperty) && !rule.env)
           reportEnv(n.start, `process.env destructured`);
