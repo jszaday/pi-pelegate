@@ -1930,6 +1930,21 @@ test("R1: /reload mid-delivery, the old instance's retry never fires and the new
   assert.equal(fx.state().lifecycle, "accepted");
 });
 
+test("delivery R4: a steer already processed is not injected again after a restart", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  const steer = await fx.send.steer(fx.firstRequest, "only once");
+  await fx.rt.poll();
+  assert.equal(fx.session.injections.length, 2);
+  assert.equal(fx.w.store.isProcessed(fx.mailbox, "child", steer.id), true);
+  await fx.rt.stop();
+  const next = new ChildRuntime({ ...fx.deps });
+  t.after(() => next.stop());
+  ready(await next.start());
+  await next.poll();
+  assert.equal(fx.session.injections.length, 2);
+});
+
 test("R1: /reload mid-run, the new instance finishes the assignment the old one started", async (t) => {
   const fx = await fixture(t);
   ready(fx.startup);

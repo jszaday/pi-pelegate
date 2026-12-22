@@ -649,6 +649,18 @@ test("gc (A9 negative control): an orphan inside its TTL, or with the TTL disabl
   assert.equal(disabled.w.hc.peek(o2.term!.address)?.state, "live");
 });
 
+test("gc (A9): an orphan is left running while either its activity or its last state write is recent", async (t) => {
+  for (const recent of ["lastActivityAt", "updatedAt"]) {
+    const { w, recovery } = setup(t);
+    const now = w.clock.now();
+    const old = now - w.settings.delegation.orphanTtlMs - 1;
+    const o = await orphan(w, { state: { updatedAt: old, lastActivityAt: old, [recent]: now } });
+    const report = await drive(w, () => recovery.collectGarbage());
+    assert.deepEqual(report.reclaimedOrphans, [], recent);
+    assert.equal(w.hc.peek(o.term!.address)?.state, "live", recent);
+  }
+});
+
 test("gc (R13): a grandchild whose owner chain leads to this session is not an orphan", async (t) => {
   const { w, recovery } = setup(t);
   await launchAgent(w, { label: "child" }); // piSessionId child-child
@@ -720,14 +732,19 @@ test("gc (FM-18/27): an orphan that showed activity after the scan is not stoppe
   const { w, recovery } = setup(t);
   const o = await orphan(w);
   w.clock.advance(w.settings.delegation.orphanTtlMs + 1);
-  // The child writes its state between the scan and the stop: simulate with a hc hook.
+  // The child writes its state between the scan and the stop: simulate with a hc hook on the
+  // lookup of this run, which follows the scan (earlier lists come before it).
   const realList = w.hc.list.bind(w.hc);
+  let lookups = 0;
   w.hc.list = async (params, signal) => {
     const out = await realList(params, signal);
+    if (params.labels?.["pelegate.run"] !== o.runId) return out;
+    lookups += 1;
     w.store.writeState(o.mailbox, { ...w.store.readState(o.mailbox)!, updatedAt: w.clock.now() });
     return out;
   };
   const report = await drive(w, () => recovery.collectGarbage());
+  assert.equal(lookups, 1, "the scan took it for silent");
   assert.deepEqual(report.reclaimedOrphans, []);
   assert.equal(w.hc.peek(o.term!.address)?.state, "live");
   assert.equal(w.hc.callsTo("terminal.kill").length, 0);

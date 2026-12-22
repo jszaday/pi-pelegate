@@ -344,6 +344,15 @@ test("R11: another label's live terminal on the same session blocks the resume",
   assert.match(err.message, /sibling/);
 });
 
+test("R11: another owner's live agent on the same session file blocks the resume, whatever its session id", async (t) => {
+  const world = await newWorld(t);
+  const first = await settledAgent(world, "worker");
+  await world.seed({ label: "sibling", sessionFile: first.info.path, owner: "someone-else" });
+  const err = expectFailure(await resume(world, "result:worker#1"), "label_taken");
+  assert.match(err.message, /sibling/);
+  assert.equal(world.runs.length, 1, "nothing launched");
+});
+
 test("R11: a mailbox held by a live claim is refused", async (t) => {
   const world = await newWorld(t);
   const first = await settledAgent(world, "worker");
