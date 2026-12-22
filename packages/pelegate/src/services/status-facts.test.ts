@@ -53,6 +53,25 @@ test("a record the child has not processed is still reported as unacknowledged",
   assert.equal(view.facts.unacknowledged?.id, request(2).id);
 });
 
+test("a late steer on an answered request is not unacknowledged, so it does not keep the agent open", async () => {
+  const mailbox = ws.store.locate("scope-session", "worker");
+  const state = agentState({ activeRequestId: uuid(1) });
+  ws.store.writeState(mailbox, state);
+  await ws.store.append(mailbox, "request", request(1));
+  await ws.store.markProcessed(mailbox, "child", uuid(1));
+  await ws.store.append(mailbox, "steer", {
+    ...request(2),
+    kind: "steer",
+    requestId: uuid(1),
+    text: "one more thing",
+  });
+  const unacknowledged = () =>
+    readMailboxView(ws.store, ws.settings, mailbox, state).facts.unacknowledged;
+  assert.equal(unacknowledged()?.id, uuid(2), "while the request is open it counts");
+  await ws.store.append(mailbox, "result", result(3, uuid(1)));
+  assert.equal(unacknowledged(), undefined);
+});
+
 // -- the record cache (#210) ------------------------------------------------------------------
 
 const RECORD_FILE = /\/\d+-[a-z-]+-[0-9a-f-]+\.json$/;

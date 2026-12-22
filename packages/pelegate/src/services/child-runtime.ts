@@ -293,6 +293,8 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
   /** Resolves when the pass in progress ends, so stop() can wait for its marks. */
   #tickDone: Promise<void> | undefined;
   #retryTimer: { cancel(): void } | undefined;
+  /** The last pass failed and its retry is pending. False while a pass runs, so no wake is lost. */
+  #backingOff = false;
   #chain: Promise<void> = Promise.resolve();
   #finishing = false;
   /** The request already nudged about running background tasks; one nudge per request. */
@@ -812,7 +814,8 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
       this.#guard.own(
         this.#deps.store.watch(
           this.#mailbox,
-          this.#guard.callback(() => this.#tick()),
+          // #414: a failed attempt's own state write also lands here; its retry keeps its pause.
+          this.#guard.callback(() => (this.#backingOff ? undefined : this.#tick())),
         ),
       );
       this.#guard.setInterval(() => this.#pulse(), this.#settings.ui.presentationMinIntervalMs);
@@ -1315,6 +1318,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
       return;
     }
     this.#ticking = true;
+    this.#backingOff = false;
     let finished!: () => void;
     this.#tickDone = new Promise<void>((resolve) => (finished = resolve));
     try {
@@ -1330,6 +1334,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
           error: errorText(error),
         });
       } catch {}
+      this.#backingOff = true;
       this.#scheduleRetry();
     } finally {
       this.#ticking = false;

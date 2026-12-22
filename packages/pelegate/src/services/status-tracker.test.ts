@@ -390,6 +390,23 @@ test("status (R5): hc removed after a kill settles through the same path", async
   assert.equal(w.store.readState(a.mailbox)?.lifecycle, "exited");
 });
 
+test("status: an hc error is no proof that a missing agent is gone; once hc confirms it, it is settled", async (t) => {
+  const { w, tracker } = setup(t, { health: { staleScanMs: 1000 } });
+  const a = await launchAgent(w);
+  await w.hc.kill(a.term!.address);
+  await w.hc.rm(a.term!.address);
+  w.hc.failAlways("terminal.get", { kind: "io", message: "socket reset" });
+  await started(tracker);
+  assert.ok(w.hc.callsTo("terminal.get").length > 0, "hc was asked");
+  assert.deepEqual(kinds(w, a.mailbox), []);
+  assert.equal(w.store.readState(a.mailbox)?.lifecycle, "running");
+  w.hc.clearFailures();
+  await w.clock.advanceAsync(1000);
+  await settle();
+  assert.equal(kinds(w, a.mailbox).length, 1);
+  assert.equal(w.store.readState(a.mailbox)?.lifecycle, "exited");
+});
+
 test("status (FM-18): a finished event of a superseded run does not touch the new run", async (t) => {
   const { w, tracker } = setup(t);
   const old = await launchAgent(w);

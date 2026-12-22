@@ -1,19 +1,22 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { FakeClock } from "../../test/support/fake-clock.ts";
 import { FakeHc } from "../../test/support/fake-hc.ts";
+import { fakeProcesses } from "../../test/support/fake-processes.ts";
 import { FakeIds } from "../../test/support/fake-ids.ts";
 import { CapturingLogger, ownerIdentity } from "../../test/support/service-harness.ts";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
 import { KINDS } from "../kinds/registry.ts";
 import type { HcRunParams } from "../ports/hc.ts";
 import type { PeerService } from "../ports/services.ts";
+import { MessagingServiceImpl } from "../services/messaging.ts";
+import { RecoveryService } from "../services/recovery.ts";
 import { TOOLS } from "../tools/registry.ts";
 import { createProcessJournal } from "../store/journal-notifier.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
@@ -25,6 +28,8 @@ import { openOwnerMcp } from "./owner-main.ts";
 const PI = "/opt/pi/bin/pi";
 const CLAUDE = "/opt/claude/bin/claude";
 const SESSION = "claude-owner-session";
+/** A bound for `until` over real file calls; reached only when the work never finishes. */
+const FILE_TURNS = 5000;
 
 const noPeers: PeerService = {
   start: async () => undefined,
@@ -45,7 +50,11 @@ function fixture(t: TestContext, options: { projectTrusted?: boolean; terminalId
   const clock = new FakeClock(1700000000000);
   const logger = new CapturingLogger();
   const settings = settingsWith();
-  const hc = new FakeHc({ now: () => clock.now(), coreId: "core-1" });
+  const hc = new FakeHc({
+    now: () => clock.now(),
+    coreId: "core-1",
+    programFor: (argv) => (argv.includes(PI) ? "pi" : "plain"),
+  });
   const store = new FileMailboxStore({
     mailboxRoot: join(agentDir, "pelegate", "mailboxes"),
     peersRoot: join(agentDir, "pelegate", "peers"),
@@ -143,9 +152,12 @@ function fixture(t: TestContext, options: { projectTrusted?: boolean; terminalId
       isError?: boolean;
       content: { text: string }[];
     };
-  /** Drives the fake clock and the event loop until `done`, as the watcher's poll would. */
-  const until = async (done: () => boolean) => {
-    for (let i = 0; i < 50 && !done(); i++) {
+  /**
+   * Drives the fake clock and the event loop until `done`, as the watcher's poll would. Work that
+   * waits on real file calls needs more `turns`: the fake clock does not hurry the disk.
+   */
+  const until = async (done: () => boolean, turns = 50) => {
+    for (let i = 0; i < turns && !done(); i++) {
       await new Promise<void>((r) => setImmediate(r));
       clock.advance(settings.mailbox.watchFallbackPollMs);
     }
@@ -162,6 +174,7 @@ function fixture(t: TestContext, options: { projectTrusted?: boolean; terminalId
     agentDir,
     cwd,
     clock,
+    settings,
     hc,
     store,
     runs,
@@ -395,10 +408,51 @@ test("project definitions load only when the project is trusted; negative contro
 
 test("close stops the services once and is idempotent", async (t) => {
   const x = fixture(t);
+  const stop = t.mock.method(MessagingServiceImpl.prototype, "stop");
   await x.owner.started;
+  assert.ok(x.clock.pending > 0, "control: the services run timers");
   await x.owner.close();
   await x.owner.close();
+  assert.equal(stop.mock.callCount(), 1);
+  assert.equal(x.clock.pending, 0, "no service is left running");
   assert.deepEqual(x.alerts, []);
+});
+
+test("a background start that fails is alerted with its cause and the action", async (t) => {
+  t.mock.method(RecoveryService.prototype, "recover", async () => {
+    throw new Error("the state directory is gone");
+  });
+  const x = fixture(t);
+  await x.owner.started;
+  assert.equal(x.alerts.length, 1);
+  assert.match(x.alerts[0]!, /^error: .*the state directory is gone.*restart/);
+});
+
+test("a Claude owner sweeps its data root and stops an agent by letting it shut down", async (t) => {
+  const x = fixture(t);
+  const signalled = fakeProcesses(t, x.hc);
+  await x.owner.started;
+  const started = await x.call("delegate_agent", {
+    definition: "generalist",
+    task: "look",
+    label: "kid",
+  });
+  assert.notEqual(started.isError, true, text(started));
+
+  // Debris of a crashed write, older than the retention period. The first sweep runs as soon as the
+  // clock moves, which nothing has done yet.
+  const debris = join(x.runs[0]!.env.PELEGATE_MAILBOX!, ".state.json.aaa.tmp");
+  writeFileSync(debris, "partial");
+  const old = (x.clock.now() - x.settings.mailbox.retentionMs - 1) / 1000;
+  utimesSync(debris, old, old);
+  await x.until(() => !existsSync(debris), FILE_TURNS);
+
+  let stopped: Awaited<ReturnType<typeof x.call>> | undefined;
+  void x.call("stop_agent", { agent: "kid" }).then((r) => (stopped = r));
+  await x.until(() => stopped !== undefined, FILE_TURNS);
+  assert.notEqual(stopped!.isError, true, text(stopped!));
+  assert.equal(signalled.length, 1);
+  assert.deepEqual(x.hc.callsTo("terminal.kill"), [], "nothing was left to kill");
 });
 
 // #254: cli/session-main.ts builds one journal per process and passes it as `journal`; the owner's stores must

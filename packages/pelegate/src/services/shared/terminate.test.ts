@@ -139,10 +139,7 @@ test("terminate: a terminal that never finishes is unverified after the verify t
   const w = serviceWorld({ settings: settingsWith({ delegation: { stopVerifyTimeoutMs: 1000 } }) });
   t.after(w.cleanup);
   const term = await launch(w, "stuck");
-  const real = w.hc.kill.bind(w.hc);
-  // The core acknowledges the kill but the terminal stays live.
-  w.hc.kill = async (id) => (await w.hc.get(id))!;
-  void real;
+  w.hc.unkillable.add(term.address);
   const r = await run(w, { terminal: term.address, runId: RUN });
   assert.equal(r.status, "unverified");
   assert.equal(r.killed, true);

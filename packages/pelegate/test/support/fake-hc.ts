@@ -106,6 +106,8 @@ export class FakeHc implements HcBackend {
   readonly calls: FakeHcCall[] = [];
   closed = false;
   connected = true;
+  /** Terminals that survive a kill: hc acknowledges it, and the terminal stays live. */
+  readonly unkillable = new Set<TerminalId>();
 
   readonly #methods: ReadonlySet<string>;
   readonly #slots = new Map<TerminalId, Slot>();
@@ -161,6 +163,13 @@ export class FakeHc implements HcBackend {
   peek(id: TerminalId): HcTerminal | undefined {
     const slot = this.#slots.get(id);
     return slot && this.#snapshotOf(slot);
+  }
+
+  /** The live terminal whose program hc reports under `pid`, or undefined. */
+  byPid(pid: number): HcTerminal | undefined {
+    for (const slot of this.#slots.values())
+      if (slot.term.pid === pid && slot.term.state === "live") return this.#snapshotOf(slot);
+    return undefined;
   }
 
   /**
@@ -363,7 +372,8 @@ export class FakeHc implements HcBackend {
   kill(terminal: TerminalId, signal?: AbortSignal): Promise<HcTerminal> {
     return this.call("terminal.kill", { terminal }, signal, () => {
       const slot = this.#lookup(terminal, "terminal.kill");
-      if (slot.term.state === "live") this.#finish(terminal, "killed", null, 1);
+      if (slot.term.state === "live" && !this.unkillable.has(terminal))
+        this.#finish(terminal, "killed", null, 1);
       return this.#snapshotOf(slot);
     });
   }

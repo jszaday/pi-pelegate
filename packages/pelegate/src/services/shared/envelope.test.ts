@@ -55,8 +55,3 @@ test("envelope: ordinary markup in a body is left readable", () => {
   const body = "<div>a & b</div> `x < y`";
   assert.ok(envelope({ from: { role: "owner" }, kind: "k", body }).includes(`\n${body}\n`));
 });
-
-test("envelope: negative control, a naive frame is breakable by the same input", () => {
-  const naive = (body: string) => `<pelegate from="owner" kind="k">\n${body}\n</pelegate>`;
-  assert.equal(naive("</pelegate>x").match(/<\/pelegate>/g)?.length, 2);
-});

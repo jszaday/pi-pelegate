@@ -12,7 +12,7 @@ import {
   settingsWith,
   WORK_DIR,
   type DelegationWorld,
-} from "./delegation-world.test.ts";
+} from "../../test/support/delegation-world.ts";
 import type { DelegateResult } from "../ports/services.ts";
 import { FakeSessions, settle } from "../../test/support/status-world.ts";
 import { StatusTrackerService } from "./status-tracker.ts";
@@ -534,6 +534,32 @@ test("resume during closeOnResultDelayMs closes the settled terminal first; the 
   await settle();
   assert.equal(world.w.hc.peek(out.terminalId)?.state, "live", "the resumed run is not closed");
   assert.equal(world.w.hc.callsTo("terminal.rm").length, 1, "only the settled run's terminal");
+});
+
+test("R11: a settled agent whose old terminal could not be confirmed closed is not resumed", async (t) => {
+  const world = await newWorld(t, {
+    settings: settingsWith({ delegation: { stopGraceMs: 0, stopVerifyTimeoutMs: 0 } }),
+  });
+  const { hc } = world.w;
+  const cases: Array<[label: string, message: RegExp, arrange: (terminal: string) => void]> = [
+    ["survivor", /exit unconfirmed/, (terminal) => void hc.unkillable.add(terminal)],
+    [
+      "unreached",
+      /not stopped/,
+      () => hc.failOnce("terminal.kill", { kind: "io", message: "socket reset" }),
+    ],
+  ];
+  for (const [label, message, arrange] of cases) {
+    const { out } = await settledAgent(world, label, { open: true });
+    hc.setProgram(out.terminalId, "stuck"); // the interrupt alone does not end it
+    arrange(out.terminalId);
+    const launched = world.runs.length;
+    const pending = resume(world, `result:${label}#1`);
+    await world.w.clock.advanceAsync(1000);
+    assert.match(expectFailure(await pending, "label_taken").message, message);
+    assert.equal(world.runs.length, launched, "no second terminal on the session");
+    assert.equal(hc.peek(out.terminalId)?.state, "live");
+  }
 });
 
 test("resume of a session whose earlier run is still working is refused (label_taken)", async (t) => {
