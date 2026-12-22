@@ -658,12 +658,13 @@ export type FairClaimWait = { waitMs: number; pollMs: number; headPollMs: number
  * than its own, a claimant (a new arrival or a releaser coming straight back) queues behind it
  * instead of taking the lock, so a waiter cannot starve behind a releaser that re-grabs. Without
  * a queue the cost is one stat and no timer. The queue is files, so it holds across processes. A
- * ticket is skipped only when its recorded owner is proven dead (PID plus start time) or it is
- * older than the wait bound, which no live waiter outlasts; one that cannot be verified still
- * counts. A waiter whose own ticket vanished (expired by a claimant whose wall clock stepped
- * forward, or removed by hand) takes a new ticket and queues again from the back rather than
- * waiting without a place. Waiters poll without jitter: the ticket order already decides who
- * claims next, so there is no stampede for jitter to spread.
+ * ticket is skipped only when its owner is proven dead (the recorded PID plus start time, or no
+ * process with the PID in its name when the record cannot be read) or it is older than the wait
+ * bound, which no live waiter outlasts; one that cannot be verified still counts. A waiter whose
+ * own ticket vanished (expired by a claimant whose wall clock stepped forward, or removed by hand)
+ * takes a new ticket and queues again from the back rather than waiting without a place. Waiters
+ * poll without jitter: the ticket order already decides who claims next, so there is no stampede
+ * for jitter to spread.
  * Rejects with ProcessLockOccupiedError once `wait.waitMs` has passed.
  * Precedent: ticket (bakery) ordering; proper-lockfile retries without ordering, which is the
  * starvation this removes.
@@ -742,6 +743,10 @@ function joinQueue(queue: string): string {
       fs.writeFileSync(join(queue, name), payload, { flag: "wx", mode: PRIVATE_FILE_MODE });
       return name;
     } catch (error) {
+      // A write that failed after creating the file (ENOSPC, say) would leave an empty ticket that
+      // counts as this live process's, and would fail the retry with EEXIST (#393). The name holds
+      // a UUID made in this call, so whatever has it is ours, on EEXIST too.
+      leaveQueue(queue, name);
       // A claimant that found the queue empty removed the directory between mkdir and the write, or
       // while mkdir (which finds it existing, then stats it) was looking at it. macOS reports the
       // create-in-a-directory-being-removed race as EINVAL (reproduced, #304); retry both.
@@ -785,7 +790,7 @@ function queueView(queue: string, own: string | undefined, waitMs: number): Queu
     if (name === own) return { head: head ?? name, ownListed: true };
     if (head !== undefined) continue; // keep scanning only to find our own ticket
     const [, time, pid, uuid] = match;
-    if (now - Number(time) > waitMs || ticketOwnerDead(queue, name, `${pid}-${uuid}`)) {
+    if (now - Number(time) > waitMs || ticketOwnerDead(queue, name, Number(pid), uuid!)) {
       leaveQueue(queue, name);
       continue;
     }
@@ -800,12 +805,21 @@ function queueView(queue: string, own: string | undefined, waitMs: number): Queu
   return { head, ownListed: false };
 }
 
-/** True only on proof: a readable record whose PID and start time no process matches. */
-function ticketOwnerDead(queue: string, name: string, owner: string): boolean {
+/**
+ * True only on proof: no process matches the record's PID and start time or, when the record proves
+ * nothing, no process has the PID in the ticket's name. A waiter killed between creating its ticket
+ * and writing the record leaves an empty one (#393). A live waiter between those two steps has a
+ * live PID, so its ticket counts; so does one whose PID was reused, until the wait bound.
+ */
+function ticketOwnerDead(queue: string, name: string, pid: number, uuid: string): boolean {
   try {
-    return !processOwnerExists(readProcessLockOwner(queue, owner, false, name));
+    return !processOwnerExists(readProcessLockOwner(queue, `${pid}-${uuid}`, false, name));
   } catch {
-    return false;
+    try {
+      return !processExists(pid);
+    } catch {
+      return false; // EPERM: the PID is in use by another user's process
+    }
   }
 }
 

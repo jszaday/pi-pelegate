@@ -16,7 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { syncBuiltinESMExports } from "node:module";
 import { setTimeout as delay } from "node:timers/promises";
-import { after, test } from "node:test";
+import { after, test, type TestContext } from "node:test";
 import {
   claimProcessLock,
   claimProcessLockFair,
@@ -175,6 +175,43 @@ test("a ticket that cannot be verified holds claimants back like a live one unti
     !ticketsLeft(path).includes(name),
     "an unverifiable ticket is removed once it is past the wait bound",
   );
+});
+
+for (const [what, content] of [
+  ["empty", ""],
+  ["cut short", '{"pid":'],
+] as const)
+  test(`a dead process's ${what} ticket is skipped and retired by the PID in its name (#393)`, async () => {
+    const path = lockPath();
+    const name = plantTicket(path, deadPid(), { ageMs: 1, content });
+    const release = tryClaimProcessLockFair(path, OPTIONS, WAIT.waitMs);
+    assert.ok(release, "the dead ticket does not hold a non-waiting claimant back");
+    release();
+    assert.ok(!ticketsLeft(path).includes(name), "dead ticket removed");
+    assert.ok(!existsSync(`${path}.queue`), "the empty queue directory is removed");
+  });
+
+test("negative control: a live process's empty ticket (created, not yet written) keeps its place (#393)", () => {
+  const path = lockPath();
+  const name = plantTicket(path, process.pid, { ageMs: 1, content: "" });
+  assert.equal(tryClaimProcessLockFair(path, OPTIONS, WAIT.waitMs), undefined);
+  assert.deepEqual(ticketsLeft(path), [name], "the live ticket is left alone");
+});
+
+test("an empty ticket whose PID cannot be signalled (EPERM) counts: the process exists (#393)", (t) => {
+  const path = lockPath();
+  const pid = deadPid();
+  const name = plantTicket(path, pid, { ageMs: 1, content: "" });
+  const kill = process.kill.bind(process);
+  let probed = 0;
+  t.mock.method(process, "kill", (target: number, signal?: NodeJS.Signals | number) => {
+    if (target !== pid) return kill(target, signal);
+    probed++;
+    throw Object.assign(new Error("EPERM: injected"), { code: "EPERM" });
+  });
+  assert.equal(tryClaimProcessLockFair(path, OPTIONS, WAIT.waitMs), undefined);
+  assert.ok(probed > 0, "the PID in the name was probed");
+  assert.deepEqual(ticketsLeft(path), [name], "the ticket is left alone");
 });
 
 test("a ticket older than the wait bound no longer holds claimants back", async () => {
@@ -360,5 +397,57 @@ test("a ticket write that macOS fails with EINVAL (directory being removed) is r
     t.mock.restoreAll();
     syncBuiltinESMExports();
     held?.(); // the lock is still held only if the test failed before releasing it
+  }
+});
+
+/** Makes the next `failures` ticket writes in `path`'s queue create the file, then fail with `code`. */
+function failTicketWrites(t: TestContext, path: string, code: string, failures: number) {
+  const write = fs.writeFileSync;
+  const injected = { count: 0 };
+  t.mock.method(fs, "writeFileSync", (file: fs.PathLike, data: string, options: object) => {
+    if (!String(file).startsWith(`${path}.queue/`) || injected.count >= failures)
+      return write(file, data, options);
+    write(file, "", options);
+    injected.count++;
+    throw Object.assign(new Error(`${code}: injected`), { code });
+  });
+  syncBuiltinESMExports();
+  return injected;
+}
+
+test("a ticket write that fails after creating the file leaves no ticket behind (#393)", async (t) => {
+  const path = lockPath();
+  const ahead = plantTicket(path, process.pid, { ageMs: 1 }); // a waiter is already queued
+  const injected = failTicketWrites(t, path, "ENOSPC", 1);
+  try {
+    await assert.rejects(claimProcessLockFair(path, OPTIONS, WAIT), /ENOSPC: injected/);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  assert.equal(injected.count, 1, "the injected failure was hit");
+  assert.deepEqual(ticketsLeft(path), [ahead], "only the waiter's own ticket is queued");
+  unlinkSync(join(`${path}.queue`, ahead));
+  const release = tryClaimProcessLockFair(path, OPTIONS, WAIT.waitMs);
+  assert.ok(release, "the next claim does not wait for a leftover ticket");
+  release();
+});
+
+test("a retried ticket write does not meet the file its failed attempt created (#393)", async (t) => {
+  const path = lockPath();
+  let held: (() => void) | undefined = claimProcessLock(path, OPTIONS);
+  const injected = failTicketWrites(t, path, "EINVAL", 2);
+  try {
+    const claim = claimProcessLockFair(path, OPTIONS, { waitMs: 5000, pollMs: 2, headPollMs: 1 });
+    // A rejected claim (EEXIST) fails the test here instead of leaving the poll to run out.
+    await Promise.race([claim, until(() => injected.count === 2, "both injected failures")]);
+    held();
+    held = undefined;
+    (await claim)();
+    assert.deepEqual(ticketsLeft(path), []);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    held?.();
   }
 });
