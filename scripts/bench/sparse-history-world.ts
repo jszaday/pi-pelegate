@@ -3,14 +3,13 @@
 // Not a scenario itself; scenarios/journal-sparse-poll.ts and scenarios/journal-sparse-watch.ts
 // drive it.
 //
-// The owner is built by the tree's own composition code, unchanged: `buildStores` and `OwnerSide`
-// from runtime/owner-side.ts, with the process journal from store/journal-notifier.ts, started with
-// `OwnerSide.start` as the pi and Claude Code owner roots start it. So the store's watch and poll,
-// the owner watcher and the status tracker's reload are measured as they
-// ship. `mode` is the owner's discovery: by default the tree's own (scan before the change
-// journal, the `journal.mode` default while that setting existed, journal once scan mode was
-// removed in #320); a mode the tree has but does not default to is the `journal.mode` setting
-// handed to that code, and one it lacks skips the run.
+// The owner is built by the tree's own composition code, unchanged (owner-world.ts), and started
+// with `OwnerSide.start` as the pi and Claude Code owner roots start it. So the store's watch and
+// poll, the owner watcher and the status tracker's reload are measured as they ship.
+// `mode` is the owner's discovery: by default the tree's own (scan before the change journal, the
+// `journal.mode` default while that setting existed, journal once scan mode was removed in #320); a
+// mode the tree has but does not default to is the `journal.mode` setting handed to that code, and
+// one it lacks skips the run.
 //
 // The tree: `idle` finished (exited) agents of the owner's own scope, each with `records` retained
 // records, all delivered and marked processed, written straight to disk an hour old (and
@@ -31,7 +30,14 @@ import fs, { mkdirSync, utimesSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { countDirents, type Counters } from "./counters.ts";
-import { importFrom } from "./load-tree.ts";
+import {
+  assertHealthy as assertHealthyOwner,
+  loadOwnerModules,
+  OWNER,
+  ownerParts,
+  SRC,
+  SUPPORT,
+} from "./owner-world.ts";
 import { countReadKinds } from "./read-kinds.ts";
 
 export interface SparseParams {
@@ -187,8 +193,6 @@ const HOUR_MS = 3_600_000;
 const FOLLOW_UP_CEILING_MS = 30_000;
 
 const uuid = (n: number): string => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
-const OWNER = "bench-owner";
-const HOST = { ok: true as const, hostId: "bench-host", hostname: "bench" };
 
 /** Deterministic offsets in [0, 1): mulberry32. */
 export function random(seed: number): () => number {
@@ -618,30 +622,14 @@ export async function openSparseWorld(
   p: SparseParams,
   options: { fakeClock: boolean; settingsPatch?: (s: any, mode: string) => void },
 ): Promise<SparseWorld | { skipped: string }> {
-  const imp = (rel: string) => importFrom(ctx.tree, rel);
-  const src = "packages/pelegate/src";
-  const support = "packages/pelegate/test/support";
-  let m: any;
-  try {
-    const [ownerSide, schema, kinds, naming, nodeClock, labels, fakeHc, fakeClock, fakeIds, value] =
-      await Promise.all([
-        imp(`${src}/runtime/owner-side.ts`),
-        imp(`${src}/settings/schema.ts`),
-        imp(`${src}/kinds/registry.ts`),
-        imp(`${src}/kinds/naming.ts`),
-        imp(`${src}/adapters/node-clock.ts`),
-        imp(`${src}/services/shared/hc-labels.ts`),
-        imp(`${support}/fake-hc.ts`),
-        imp(`${support}/fake-clock.ts`),
-        imp(`${support}/fake-ids.ts`),
-        import("typebox/value"),
-      ]);
-    m = { ownerSide, schema, kinds, naming, nodeClock, labels, fakeHc, fakeClock, fakeIds, value };
-  } catch (error) {
-    return { skipped: `modules not loadable from this tree: ${String(error).split("\n")[0]}` };
-  }
-  const notifierFile = join(ctx.tree, `${src}/store/journal-notifier.ts`);
-  const hasJournal = fs.existsSync(notifierFile);
+  const m = await loadOwnerModules(ctx.tree, {
+    naming: `${SRC}/kinds/naming.ts`,
+    labels: `${SRC}/services/shared/hc-labels.ts`,
+    fakeClock: `${SUPPORT}/fake-clock.ts`,
+  });
+  if (m.skipped !== undefined) return { skipped: m.skipped };
+  const { Value } = await import("typebox/value");
+  const hasJournal = m.journal !== undefined;
   // Every tree with the journal had the journal.mode setting until #320 removed it with scan mode,
   // so a tree with the journal and no such setting discovers by the journal alone.
   const modeField = m.schema.FIELD_BY_KEY.get("journal.mode");
@@ -654,10 +642,9 @@ export async function openSparseWorld(
     return {
       skipped: `this tree discovers by the journal only (scan mode and journal.mode were removed in #320), so it has no mode ${JSON.stringify(mode)}`,
     };
-  if (modeField !== undefined && !m.value.Value.Check(modeField.schema, mode))
+  if (modeField !== undefined && !Value.Check(modeField.schema, mode))
     return { skipped: `this tree's journal.mode does not accept ${JSON.stringify(mode)}` };
   const params = { ...p, mode };
-  const journalMod = hasJournal ? await imp(`${src}/store/journal-notifier.ts`) : undefined;
 
   const settings = structuredClone(m.schema.DEFAULTS);
   options.settingsPatch?.(settings, mode);
@@ -672,80 +659,13 @@ export async function openSparseWorld(
   const clock = options.fakeClock ? baseClock : reloads.observe(baseClock);
   const meter = new OwnerMeter(ctx.counters);
   const writerClock = excludedClock(baseClock, meter);
-  const dataRoot = join(ctx.tmpDir, "data");
-  const agentDir = join(ctx.tmpDir, "agent");
-  mkdirSync(agentDir, { recursive: true });
-  const problems: string[] = [];
-  const logger = {
-    debug() {},
-    info() {},
-    warn(message: string) {
-      problems.push(`warn: ${message}`);
-    },
-    error(message: string) {
-      problems.push(`error: ${message}`);
-    },
-  };
-  const journal = (sessionId: string, schedule?: (fn: () => void) => void, at = clock) =>
-    journalMod?.createProcessJournal({
-      dataRoot,
-      settings: () => settings,
-      clock: at,
-      logger,
-      host: () => HOST,
-      runId: () => crypto.randomUUID(),
-      pid: process.pid,
-      sessionId,
-      version: "bench",
-      ...(schedule ? { schedule } : {}),
-    });
-
-  // The owner, built as the owner roots build it.
-  const ids = new m.fakeIds.FakeIds();
-  const identity = {
-    role: "owner",
-    sessionId: OWNER,
-    scopeId: OWNER,
-    cwd: "/work",
-    agentDir,
-    dataRoot,
-    depth: 0,
-  };
-  const common = {
-    clock,
-    ids,
-    logger,
-    trace: { emit() {} },
-    settings,
-    identity,
-    pelegateVersion: "bench",
-  };
-  const ownerJournal = journal(OWNER);
-  const stores = m.ownerSide.buildStores({
-    dataRoot,
-    agentDir,
-    scopeId: OWNER,
-    settings: () => settings,
-    clock,
-    ids,
-    logger,
-    ...(ownerJournal ? { journal: ownerJournal } : {}),
-  });
+  const owner = ownerParts(m, { tmpDir: ctx.tmpDir, settings, clock });
+  const { dataRoot, problems } = owner;
 
   // The history, and the active agents' writers (other processes: their own stores and journal).
-  const writerJournal = journal("bench-children", () => undefined, writerClock);
-  const writerStore = (announce: boolean) =>
-    new (stores.store.constructor as any)({
-      mailboxRoot: join(dataRoot, "mailboxes"),
-      peersRoot: join(dataRoot, "peers"),
-      locksDir: join(dataRoot, "locks"),
-      kinds: m.kinds.KINDS,
-      settings: () => settings,
-      clock: writerClock,
-      ...(announce && writerJournal ? { notices: writerJournal.notices } : {}),
-    });
-  const announcing = writerStore(true);
-  const silent = writerStore(false);
+  const writerJournal = owner.processJournal("bench-children", writerClock, () => undefined);
+  const announcing = owner.processStore(writerClock, writerJournal);
+  const silent = owner.processStore(writerClock);
   mkdirSync(join(dataRoot, "mailboxes"), { recursive: true, mode: 0o700 });
   writeHistory(m, silent, join(dataRoot, "mailboxes"), {
     count: p.idle,
@@ -827,16 +747,7 @@ export async function openSparseWorld(
     deliver: (_n: unknown, onDelivered?: () => void) => onDelivered?.(),
     alert: (text: string) => problems.push(`alert: ${text}`),
   };
-  const side = new m.ownerSide.OwnerSide({
-    common,
-    hc,
-    stores,
-    notifier,
-    catalog: {},
-    deps: { host: {}, env: {}, claudeMainPath: "/nonexistent" },
-    ownerModel: () => undefined,
-    retention: false,
-  });
+  const side = owner.side({ hc, notifier });
 
   // Discovery: the owner watcher hands a record to the owner's notices (the coalescer, before any
   // window), and the status view shows a state write's usage.
@@ -987,15 +898,7 @@ export async function openSparseWorld(
         followedUp: followUp(a, kind, () => marks > marksBefore),
       };
     },
-    assertHealthy(scenario, allowed) {
-      const bad = problems.filter(
-        (l) => /^(alert|error):/.test(l) && !(allowed?.test(l) === true && l.startsWith("alert:")),
-      );
-      if (bad.length > 0)
-        throw new Error(
-          `${scenario}: the owner raised ${bad.length} alerts or errors, so the run did not measure a healthy owner: ${bad.slice(0, 3).join(" | ")}`,
-        );
-    },
+    assertHealthy: (scenario, allowed) => assertHealthyOwner(scenario, problems, allowed),
     journalAlerts() {
       const alerts = side.journalAlerts;
       return alerts === undefined ? undefined : { ...alerts.stats() };
@@ -1009,7 +912,7 @@ export async function openSparseWorld(
       await side.stopServices();
       await side.coalescer.stop();
       meter.excludedSync(() => writerJournal?.close());
-      ownerJournal?.close();
+      owner.journal?.close();
     },
   };
 }
