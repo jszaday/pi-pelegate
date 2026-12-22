@@ -1,7 +1,7 @@
 // Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: attach_handoff ported onto ChildRuntimeService; refs are checked in execute (no schema pattern), an empty list clears the selection.
 
 import { Type } from "typebox";
-import { LABEL_PATTERN } from "../kinds/common.ts";
+import { LABEL_PATTERN } from "../kinds/patterns.ts";
 import type { HandoffSelection } from "../ports/services.ts";
 import type { ChildToolContext, ToolDef, ToolResult } from "../ports/tool.ts";
 import { fromOutcome, invalidParameter } from "../presentation/format.ts";

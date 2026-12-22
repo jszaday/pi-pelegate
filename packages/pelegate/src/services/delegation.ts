@@ -36,7 +36,7 @@ import { deriveLabel, isValidLabel, parseResultRef } from "../core/correlation.t
 import { finishedAt } from "../core/agent-state.ts";
 import { checkDepth } from "../core/depth.ts";
 import { launchModel } from "../core/launch-args.ts";
-import { UUID_PATTERN } from "../kinds/common.ts";
+import { UUID_PATTERN } from "../kinds/patterns.ts";
 import type { AgentDefinition, DefinitionCatalog, LaunchPlan } from "../ports/definitions.ts";
 import type { HcBackend, HcTerminal, TerminalId } from "../ports/hc.ts";
 import type {

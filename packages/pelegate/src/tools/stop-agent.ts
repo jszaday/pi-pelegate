@@ -2,7 +2,7 @@
 
 import { Type } from "typebox";
 import { formatTaskIds } from "../presentation/background-tasks.ts";
-import { LABEL_PATTERN } from "../kinds/common.ts";
+import { LABEL_PATTERN } from "../kinds/patterns.ts";
 import type { StopResult } from "../ports/services.ts";
 import type { ToolDef } from "../ports/tool.ts";
 import { fromOutcome, invalidParameter } from "../presentation/format.ts";

@@ -1,7 +1,7 @@
 // Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: description and parameter docs ported from delegate_agent; terminals replace panes; label and thinking checks run in execute (no regex in schemas); supervisor, project and workspace wording dropped.
 
 import { Type } from "typebox";
-import { LABEL_PATTERN } from "../kinds/common.ts";
+import { LABEL_PATTERN } from "../kinds/patterns.ts";
 import type { DelegateRequest, DelegateResult } from "../ports/services.ts";
 import type { GateInput, ToolDef } from "../ports/tool.ts";
 import {

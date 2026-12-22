@@ -18,6 +18,12 @@ export function mailboxDirName(scopeId: string, label: string): string {
     .slice(0, MAILBOX_DIR_LENGTH);
 }
 
+/** A peer inbox is one directory named by session id; ids with separators are refused. */
+const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+/** Whether `sessionId` can name a peer inbox (non-empty, no path characters). */
+export const isSessionId = (sessionId: string): boolean => SESSION_ID.test(sessionId);
+
 /** Reads a numeric settings value by dotted key, such as `mailbox.protocolLimitBytes`. */
 export function numericSetting(settings: Settings, key: NumericSettingsKey): number {
   const [section, field] = key.split(".") as [keyof Settings, string];

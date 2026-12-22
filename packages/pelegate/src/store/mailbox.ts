@@ -67,6 +67,7 @@ import { FileSweepLease } from "./sweep-lease.ts";
 import {
   byteLength,
   isNotFound,
+  isSessionId,
   MAILBOX_DIR_PATTERN,
   mailboxDirName,
   numericSetting,
@@ -111,11 +112,6 @@ const processedFile = (side: RecipientSide) => `processed-${side}.json`;
 const MODE_BITS = 0o777; // pelegate-protocol: the permission bits of a mode, not a tunable
 const PROCESSED_ID_BYTES = 64; // pelegate-protocol: file-size bound per remembered id, not a tunable limit
 const SIDES: readonly RecipientSide[] = ["child", "owner", "peer"];
-/** A peer inbox is one directory named by session id; ids with separators are refused. */
-const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
-
-/** Whether `sessionId` can name a peer inbox (non-empty, no path characters). */
-export const isSessionId = (sessionId: string): boolean => SESSION_ID.test(sessionId);
 
 export type MailboxErrorCode =
   | "MAILBOX_CLAIM_OCCUPIED"
@@ -311,7 +307,7 @@ export class FileMailboxStore implements MailboxStore {
   }
 
   peerInbox(sessionId: string): MailboxId {
-    if (!SESSION_ID.test(sessionId))
+    if (!isSessionId(sessionId))
       throw new MailboxError(
         "PATH_UNMANAGED",
         `session id ${JSON.stringify(sessionId)} cannot name a peer inbox because it is empty or contains path characters; pass the pi session id`,

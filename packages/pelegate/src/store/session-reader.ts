@@ -3,7 +3,7 @@
 import { readdirSync, realpathSync, statSync } from "node:fs";
 import { type FileHandle, open } from "node:fs/promises";
 import { join } from "node:path";
-import { UUID_BODY } from "../kinds/common.ts";
+import { UUID_BODY } from "../kinds/patterns.ts";
 import type { Settings } from "../settings/schema.ts";
 import type {
   SessionFileInfo,

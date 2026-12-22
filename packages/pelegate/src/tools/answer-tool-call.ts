@@ -1,5 +1,5 @@
 import { Type } from "typebox";
-import { LABEL_PATTERN } from "../kinds/common.ts";
+import { LABEL_PATTERN } from "../kinds/patterns.ts";
 import type { ApprovalReceipt } from "../ports/services.ts";
 import type { ToolDef } from "../ports/tool.ts";
 import {

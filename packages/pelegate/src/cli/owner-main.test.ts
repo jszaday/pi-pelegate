@@ -91,7 +91,7 @@ function fixture(t: TestContext, options: { projectTrusted?: boolean; terminalId
     agentDir,
     ...(options.terminalId !== undefined ? { terminalId: options.terminalId } : {}),
   });
-  // The process journal cli/main.ts builds once and hands to the owner (#254); drained at once.
+  // The process journal cli/session-main.ts builds once and hands to the owner (#254); drained at once.
   const journal = createProcessJournal({
     dataRoot: join(agentDir, "pelegate"),
     settings: () => settings,
@@ -401,7 +401,7 @@ test("close stops the services once and is idempotent", async (t) => {
   assert.deepEqual(x.alerts, []);
 });
 
-// #254: cli/main.ts builds one journal per process and passes it as `journal`; the owner's stores must
+// #254: cli/session-main.ts builds one journal per process and passes it as `journal`; the owner's stores must
 // announce through it.
 test("the owner's stores announce their writes through the journal dep", async (t) => {
   const x = fixture(t);

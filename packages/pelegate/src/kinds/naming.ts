@@ -1,7 +1,7 @@
 // Record filenames: `<seq>-<prefix>-<id>.json`, with `seq` zero-padded so a lexical directory sort
 // is the sequence order. The single source for writing and parsing them.
 
-import { UUID_BODY } from "./common.ts";
+import { UUID_BODY } from "./patterns.ts";
 
 /** Digits in the padded sequence number; room for 10^12 records per mailbox direction. */
 const SEQ_DIGITS = 12; // pelegate-protocol: filename width, changing it breaks existing mailboxes

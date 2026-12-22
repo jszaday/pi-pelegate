@@ -1,0 +1,384 @@
+// The commands that need pelegate's runtime, in one place: `main.ts` (the only file that reads
+// `process.env`) parses the command, resolves the session and imports this module when the command is
+// not one it answers itself. It builds the concrete runtime (settings, hc client, file mailbox
+// store, peer service) and hands it to `runCommand`; the runtime is the same one the extension uses,
+// with a stdout Notifier in place of pi's.
+// `mcp` runs the delegated child's server (child-mcp.ts) when the PELEGATE_* child contract is in the
+// environment, else the Claude Code owner's (owner-main.ts); `hook rewake` also waits on the owner
+// wake queue; see docs/cli.md. Each server's modules are imported only by `mcp` (#149).
+// TODO(#149): an owner's `hook rewake` stays resident for up to an hour and still loads typebox here,
+// through the settings and the record schemas; current behavior: about 25 MB more than a child's watch.
+
+import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
+import { createInterface } from "node:readline";
+import { homedir, hostname } from "node:os";
+import { join } from "node:path";
+import { createHcClient } from "../backend/hc-client.ts";
+import { resolveHcEndpoint } from "../backend/hc-endpoint.ts";
+import { openOwnerWakeQueue, ownerWakeKey } from "../adapters/claude-owner-notifier.ts";
+import { createNodeLaunchHost, nodeEndpointFs, nodeIds } from "../adapters/host.ts";
+import { resolveHostIdentity } from "../adapters/host-identity.ts";
+import { BUNDLED_AGENTS_DIR } from "../definitions/bundled.ts";
+import { KINDS } from "../kinds/registry.ts";
+import type { HcBackend } from "../ports/hc.ts";
+import type { Clock, Env, LogFields, Logger } from "../ports/runtime.ts";
+import { fileReaders, loadSettings, piSettingsPaths } from "../settings/sources.ts";
+import type { Settings } from "../settings/schema.ts";
+import { PeerServiceImpl } from "../services/peers.ts";
+import { createProcessJournal } from "../store/journal-notifier.ts";
+import { FileMailboxStore } from "../store/mailbox.ts";
+import { FilePeerInboxCollector } from "../store/peer-gc.ts";
+import type { Command, OutputMode } from "./args.ts";
+import type { ChildContext } from "./child-main.ts";
+import type { ChildMcp } from "./child-mcp.ts";
+import { resolveName, type CliSession } from "./config.ts";
+import { keepPeerLabels } from "./hook.ts";
+import { FirstNoticeNotifier, withoutRefusalAlerts, withoutRefusalLogs } from "./notifier.ts";
+import { EXIT_USAGE, runCommand } from "./run.ts";
+
+/** What `main.ts` resolved before it imported this module. */
+export interface SessionInput {
+  command: Command;
+  output: OutputMode;
+  env: Env;
+  /** The PELEGATE_* child contract is in the environment. */
+  childMode: boolean;
+  session: CliSession;
+  clock: Clock;
+  cwd: string;
+  agentDir: string;
+  dataRoot: string;
+  /** pelegate's package version. */
+  version: string;
+  /** Absolute path of the CLI entry, which a Claude child's hooks and MCP server run. */
+  mainPath: string;
+  /** The single-instance guard of a rewake watch, keyed on the session id by default. */
+  claimRewakeGuard(key?: string): (() => void) | undefined;
+  /** Where stderr text goes. */
+  err(text: string): void;
+  /** Where `hook rewake` writes the delivered text. */
+  deliver(text: string): void;
+}
+
+/**
+ * The pi extension entry, when `@jszaday/pi-pelegate` is installed where this package can resolve
+ * it (a workspace checkout, or a sibling install); a pi child of a Claude owner is launched with
+ * `--extension` pointing at it. Absent otherwise: the child then relies on pi's own configuration.
+ */
+// TODO(#83): P3. Without a sibling install the flag is omitted and pi must load the extension itself.
+function piExtensionPath(): string | undefined {
+  try {
+    return createRequire(import.meta.url).resolve("@jszaday/pi-pelegate/src/index.ts");
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * This process's change-journal notifier (#254): one per process, shared by every store it builds.
+ * The host identity is resolved lazily, on the first announced write, so a process that never
+ * writes touches no state file.
+ */
+function journalNotifier(o: {
+  env: Env;
+  dataRoot: string;
+  settings: () => Settings;
+  clock: Clock;
+  logger: Logger;
+  version: string;
+  sessionId?: string;
+}) {
+  return createProcessJournal({
+    dataRoot: o.dataRoot,
+    settings: o.settings,
+    clock: o.clock,
+    logger: o.logger,
+    host: () => {
+      const name = hostname();
+      const host = resolveHostIdentity(o.env, name, homedir());
+      return host.ok ? { ok: true, hostId: host.hostId, hostname: name } : host;
+    },
+    runId: randomUUID,
+    pid: process.pid,
+    version: o.version,
+    ...(o.sessionId === undefined ? {} : { sessionId: o.sessionId }),
+  });
+}
+
+/** Runs one command over the concrete runtime and returns its exit code. */
+export async function runSession(input: SessionInput): Promise<number> {
+  const { command, output, env, childMode, clock, cwd, agentDir, dataRoot } = input;
+  const { version, mainPath, claimRewakeGuard, err, deliver } = input;
+  const ownerMcp = command.name === "mcp" && !childMode;
+  // Project settings and definitions apply to a Claude owner only when the user vouches for the
+  // project (the CLI has no trust prompt); the open question is recorded in owner-main.ts.
+  const projectTrusted = ownerMcp && env.PELEGATE_CLI_PROJECT_TRUSTED === "1";
+  const debug = env.PELEGATE_CLI_DEBUG !== undefined && env.PELEGATE_CLI_DEBUG !== "";
+  const line = (level: string, message: string, fields?: LogFields) =>
+    err(`${level}: ${message}${fields ? ` ${JSON.stringify(fields)}` : ""}`);
+  const hook = command.name === "hook";
+  const baseLogger: Logger = {
+    debug: (m, f) => debug && line("debug", m, f),
+    info: (m, f) => debug && line("info", m, f),
+    warn: (m, f) => line("warn", m, f),
+    error: (m, f) => line("error", m, f),
+  };
+  // In hook mode stderr is the wake text, so the second-message refusal must not reach it.
+  const logger = hook ? withoutRefusalLogs(baseLogger) : baseLogger;
+  // Settings come from pi's files so the CLI honours the same `pelegate` keys; the project layer
+  // is applied only for a Claude owner with PELEGATE_CLI_PROJECT_TRUSTED=1.
+  const { settings, issues } = loadSettings(
+    fileReaders({ ...piSettingsPaths(agentDir, cwd), isProjectTrusted: () => projectTrusted }),
+  );
+  for (const issue of issues)
+    if (issue.layer !== "project" || projectTrusted)
+      logger.warn(`settings ${issue.key} (${issue.layer}): ${issue.message}`);
+
+  const endpoint = resolveHcEndpoint(
+    {
+      env,
+      socketPathSetting: settings.hc.socketPath,
+      uid: process.getuid?.() ?? 0,
+      platform: process.platform,
+    },
+    nodeEndpointFs,
+  );
+  const hc = createHcClient({ endpoint, env, clock, settings: settings.hc, logger });
+  const name = resolveName(env, input.session.host, endpoint.callerTerminalId);
+  const { sessionId } = input.session;
+  if (childMode && command.name === "mcp") {
+    try {
+      return await serveChildMcp({
+        ctx: {
+          env,
+          agentDir,
+          dataRoot,
+          cwd,
+          clock,
+          sessionId: env.CLAUDE_CODE_SESSION_ID ?? sessionId,
+          ...(endpoint.callerTerminalId !== undefined
+            ? { terminalId: endpoint.callerTerminalId }
+            : {}),
+        },
+        hc,
+        logger,
+        settings,
+        version,
+      });
+    } finally {
+      await hc.close();
+    }
+  }
+  const journal = journalNotifier({
+    env,
+    dataRoot,
+    settings: () => settings,
+    clock,
+    logger,
+    version,
+    sessionId,
+  });
+  const store = new FileMailboxStore({
+    mailboxRoot: join(dataRoot, "mailboxes"),
+    peersRoot: join(dataRoot, "peers"),
+    locksDir: join(dataRoot, "locks"),
+    scopeIndexPath: join(dataRoot, "mailbox-scope-index.json"),
+    kinds: KINDS,
+    settings: () => settings,
+    clock,
+    logger,
+    notices: journal.notices,
+  });
+  const printAlert = (text: string, level: string) => err(`[${level}] ${text}`);
+  const notifier = new FirstNoticeNotifier(hook ? withoutRefusalAlerts(printAlert) : printAlert);
+  const identity = {
+    role: "owner" as const,
+    sessionId,
+    cwd,
+    agentDir,
+    dataRoot,
+    scopeId: sessionId,
+    depth: 0,
+    ...(endpoint.callerTerminalId !== undefined ? { terminalId: endpoint.callerTerminalId } : {}),
+  };
+  // The wake queue is shared by every session in this terminal (/clear changes the session id only).
+  const wakeKey = ownerWakeKey({ ...identity, hcEndpoint: endpoint.socketPath });
+  const claimWakeGuard = () => claimRewakeGuard(`wake:${wakeKey}`);
+  // TODO(#62): the peer service's error actions are written for pi users
+  // ("run /reload", "start pi inside an hc terminal"); the CLI prints them unchanged.
+  const peers = new PeerServiceImpl({
+    clock,
+    ids: nodeIds,
+    logger,
+    trace: { emit() {} },
+    settings,
+    identity,
+    pelegateVersion: version,
+    hc: hook ? keepPeerLabels(hc) : hc,
+    store,
+    notifier,
+    collector: new FilePeerInboxCollector({
+      peersRoot: join(dataRoot, "peers"),
+      dataRoot,
+      store,
+      settings: () => settings,
+    }),
+    sessionName: () => name,
+  });
+  try {
+    return await runCommand(command, output, {
+      peers,
+      notifier,
+      clock,
+      who: {
+        peerId: sessionId,
+        name,
+        ...(endpoint.callerTerminalId !== undefined
+          ? { terminalId: endpoint.callerTerminalId }
+          : {}),
+        cwd,
+        agentDir,
+        socketPath: endpoint.socketPath,
+      },
+      out: (text) => console.log(text),
+      err,
+      deliver,
+      claimRewakeGuard,
+      claimWakeGuard,
+      // Only a non-child `hook rewake` reads the owner wake queue; a failure to open it (a link
+      // under the data root) is reported by rewakeExit as one stderr line.
+      ...(hook && command.name === "hook" && command.action === "rewake"
+        ? { ownerWake: openOwnerWakeQueue(dataRoot, wakeKey, (m) => logger.warn(m)) }
+        : {}),
+      serveMcp: async () => {
+        const [{ createMcpServer, serveLines }, { mcpTools }, { openOwnerMcp }] = await Promise.all(
+          [import("./mcp.ts"), import("./mcp-tools.ts"), import("./owner-main.ts")],
+        );
+        const piExtension = piExtensionPath();
+        const owner = ownerMcp
+          ? openOwnerMcp({
+              env,
+              ...(piExtension === undefined ? {} : { extensionPath: piExtension }),
+              claudeMainPath: mainPath,
+              bundledAgentsDir: BUNDLED_AGENTS_DIR,
+              host: createNodeLaunchHost(env),
+              agentDir,
+              cwd,
+              clock,
+              ids: nodeIds,
+              logger,
+              pelegateVersion: version,
+              settings,
+              identity,
+              hc,
+              hcEndpoint: endpoint.socketPath,
+              peers,
+              projectTrusted,
+              alert: printAlert,
+              journal,
+            })
+          : undefined;
+        const server = createMcpServer({
+          tools:
+            owner?.tools ??
+            mcpTools({
+              settings,
+              identity,
+              peers,
+              clock,
+              insideHc: endpoint.callerTerminalId !== undefined,
+              log: (m) => logger.warn(m),
+            }),
+          info: { name: "pelegate", version },
+          log: (m) => logger.warn(m),
+        });
+        const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+        // The Claude session ends the server by closing stdin or by SIGTERM; both close the input,
+        // which ends the serve loop and lets the owner services stop in order below.
+        const onSignal = () => input.close();
+        process.once("SIGTERM", onSignal);
+        process.once("SIGINT", onSignal);
+        try {
+          await serveLines(
+            server,
+            input,
+            (frame) => process.stdout.write(`${frame}\n`),
+            (m) => logger.warn(m),
+          );
+        } finally {
+          process.off("SIGTERM", onSignal);
+          process.off("SIGINT", onSignal);
+          await owner?.close();
+        }
+      },
+    });
+  } finally {
+    journal.close();
+    await hc.close();
+  }
+}
+
+/** `mcp` in a delegated child (the PELEGATE_* contract is in the environment). */
+async function serveChildMcp(deps: {
+  ctx: ChildContext;
+  hc: Pick<HcBackend, "get">;
+  logger: Logger;
+  settings: Settings;
+  version: string;
+}): Promise<number> {
+  const { ctx, logger, version } = deps;
+  const [{ openChildMcp, watchChildShutdown }, { createMcpServer, serveLines }] = await Promise.all(
+    [import("./child-mcp.ts"), import("./mcp.ts")],
+  );
+  let child: ChildMcp;
+  try {
+    child = openChildMcp({
+      ctx,
+      ids: nodeIds,
+      logger,
+      pelegateVersion: version,
+      settings: deps.settings,
+      hc: deps.hc,
+      realCwd: () => nodeEndpointFs.realpath(ctx.cwd),
+      notices: (settings) =>
+        journalNotifier({
+          env: ctx.env,
+          dataRoot: ctx.dataRoot,
+          settings,
+          clock: ctx.clock,
+          logger,
+          version,
+          sessionId: ctx.sessionId,
+        }).notices,
+    });
+  } catch (error) {
+    console.error(`pelegate mcp: ${error instanceof Error ? error.message : String(error)}`);
+    return EXIT_USAGE;
+  }
+  const server = createMcpServer({
+    tools: child.tools,
+    info: { name: "pelegate", version },
+    log: (m) => logger.warn(m),
+    onToolsListed: () => child.markToolsListed(),
+  });
+  const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  watchChildShutdown({
+    signals: process,
+    stdout: process.stdout,
+    close: () => child.close(),
+    log: (text) => console.error(text),
+    exit: (code) => process.exit(code),
+  });
+  try {
+    await serveLines(
+      server,
+      input,
+      (frame) => process.stdout.write(`${frame}\n`),
+      (m) => logger.warn(m),
+    );
+  } finally {
+    await child.close();
+  }
+  return 0;
+}

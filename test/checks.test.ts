@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { checkLayers } from "../scripts/check-layers.ts";
+import { checkLayers, classify } from "../scripts/check-layers.ts";
 import { checkLiterals } from "../scripts/check-literals.ts";
 import { checkTodos } from "../scripts/check-todos.ts";
 import { formatFinding } from "../scripts/check-util.ts";
@@ -179,6 +179,15 @@ for (const form of ["destructure", "computed", "globalthis", "require", "import-
     assert.match(f[0]!.message, /layer "store"/);
   });
 }
+
+test("layers: main.ts is the only CLI file that may read process.env", async () => {
+  const { LAYER_RULES } = await import("../scripts/layers.config.ts");
+  const cli = join(here, "..", "packages", "pelegate", "src", "cli");
+  const readers = readdirSync(cli).filter(
+    (file) => !file.endsWith(".test.ts") && LAYER_RULES[classify(`cli/${file}`)!]!.env,
+  );
+  assert.deepEqual(readers, ["main.ts"]);
+});
 
 test("layers: tools may not import pi at all", () => {
   const f = layerFixture("pi-value");

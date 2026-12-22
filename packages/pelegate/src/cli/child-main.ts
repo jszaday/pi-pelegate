@@ -1,30 +1,19 @@
-// The composition of a delegated Claude Code child (docs/cli.md, "Claude Code as a delegated
-// child"), kept out of main.ts so it can be tested with fake dependencies. main.ts, the only file
-// that reads `process.env`, builds the real ones and calls in here when the PELEGATE_* contract is
-// in the environment. It mirrors runtime/child-root.ts without pi:
+// The two hooks of a delegated Claude Code child (docs/cli.md, "Claude Code as a delegated child"),
+// kept out of main.ts so they can be tested with fake dependencies. main.ts, the only file that
+// reads `process.env`, calls in here when the PELEGATE_* contract is in the environment:
 //
-// - the MCP server process runs the same `ChildRuntime` as a pi child, over a `ClaudeChildSession`
-//   whose two directions are the file queues in adapters/claude-queue.ts;
 // - `hook rewake` prints the queued requests, steers and replies and exits 2;
-// - `hook stop` records the finished turn for the runtime.
-// A child at any depth gets the child tools and `whoami` only: no owner tools, so it cannot delegate
-// onward (TODO(#76)).
+// - `hook stop` records the finished turn for the runtime in the child's MCP server (child-mcp.ts).
+//
+// Each hook is a fresh process, and the armed rewake watch stays resident, so this module imports
+// only what the queues need: no settings, record schemas or hc client, and so no typebox (#149;
+// test/cli-modules.test.ts pins the list).
 
 import { existsSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { parseChildIdentity } from "../adapters/env-reader.ts";
-import { ClaudeChildSession } from "../adapters/claude-child-session.ts";
 import { openClaudeQueues, QUEUE_MAX_BYTES, type ClaudeQueues } from "../adapters/claude-queue.ts";
-import { KINDS } from "../kinds/registry.ts";
-import type { Clock, Env, IdGen, Logger, SelfIdentity } from "../ports/runtime.ts";
-import type { ChildStartup } from "../ports/services.ts";
-import type { HcBackend } from "../ports/hc.ts";
-import type { MailboxChangeSink } from "../ports/store.ts";
-import type { Settings } from "../settings/schema.ts";
-import { ChildRuntime } from "../services/child-runtime.ts";
-import { FileEvidenceStore } from "../store/evidence.ts";
-import { FileMailboxStore } from "../store/mailbox.ts";
-import { resolveResultRef } from "../store/result-refs.ts";
+import type { Clock, Env, SelfIdentity } from "../ports/runtime.ts";
 import {
   STOP_BLOCK_LIMIT,
   blockStopOnInjections,
@@ -33,8 +22,6 @@ import {
   recordSettle,
 } from "./child-hook.ts";
 import type { HookInput } from "./hook.ts";
-import type { McpTool } from "./mcp.ts";
-import { mcpTools } from "./mcp-tools.ts";
 import { EXIT_OK, EXIT_REWAKE } from "./run.ts";
 
 /** How often `hook rewake` reads the injection queue. */
@@ -57,7 +44,10 @@ export interface ChildContext {
   clock: Clock;
   /** The session id of the process: the hook payload's, else CLAUDE_CODE_SESSION_ID. */
   sessionId: string;
-  /** hc's trusted `HC_TERMINAL_ID`; absent when the endpoint resolver did not trust it. */
+  /**
+   * hc's trusted `HC_TERMINAL_ID`; absent when the endpoint resolver did not trust it, and in a
+   * hook, which does not resolve the endpoint because it never talks to hc.
+   */
   terminalId?: string;
 }
 
@@ -77,7 +67,7 @@ export function childIdentityOf(
 }
 
 /** The file the MCP server writes once it has answered `tools/list`; it lives in the mailbox. */
-const toolsListedMarker = (mailbox: string) => join(mailbox, "claude-tools-listed");
+export const toolsListedMarker = (mailbox: string) => join(mailbox, "claude-tools-listed");
 
 function queuesOf(ctx: ChildContext, warn?: (m: string) => void): ClaudeQueues {
   const identity = childIdentityOf(ctx);
@@ -128,45 +118,6 @@ export async function childRewake(o: ChildRewake): Promise<number> {
   } finally {
     release();
   }
-}
-
-/** The slice of an event emitter the shutdown wiring needs (`process` and `process.stdout` fit). */
-export interface Emitter {
-  on(event: string, listener: (...args: any[]) => void): unknown; // eslint-disable-line @typescript-eslint/no-explicit-any
-}
-
-/**
- * Shuts a child's MCP process down cleanly: SIGTERM and SIGINT, and an async error on stdout (EPIPE
- * when Claude Code closed the pipe), run `close` (runtime stop, session dispose) once and then exit.
- * A stdout error says its cause and action on stderr first.
- */
-export function watchChildShutdown(o: {
-  signals: Emitter;
-  stdout: Emitter;
-  close(): Promise<void>;
-  log(text: string): void;
-  exit(code: number): void;
-}): void {
-  let closing = false;
-  const shutdown = (code: number) => {
-    if (closing) return;
-    closing = true;
-    void o
-      .close()
-      .catch((error: unknown) =>
-        o.log(
-          `pelegate mcp: shutdown failed: ${error instanceof Error ? error.message : String(error)}. Action: none needed unless the owner reports this agent stuck; then stop and restart it.`,
-        ),
-      )
-      .finally(() => o.exit(code));
-  };
-  for (const signal of ["SIGTERM", "SIGINT"]) o.signals.on(signal, () => shutdown(EXIT_OK));
-  o.stdout.on("error", (error: unknown) => {
-    o.log(
-      `pelegate mcp: cannot write to stdout (${error instanceof Error ? error.message : String(error)}). Action: Claude Code closed the connection; restart the MCP server from the client.`,
-    );
-    shutdown(EXIT_OK);
-  });
 }
 
 export interface ChildStop {
@@ -224,141 +175,4 @@ export function childStop(o: ChildStop): void {
     maxTextBytes: Math.min(MAX_FINAL_TEXT_BYTES, QUEUE_MAX_BYTES),
     err: o.err,
   });
-}
-
-export interface ChildMcpDeps {
-  ctx: ChildContext;
-  ids: IdGen;
-  logger: Logger;
-  pelegateVersion: string;
-  /** The local settings; the runtime replaces all but `ui` with the owner's snapshot. */
-  settings: Settings;
-  hc: Pick<HcBackend, "get">;
-  /** The canonical real path of the working directory, echoed to the owner. */
-  realCwd(): string | undefined;
-  /**
-   * Builds the change-journal notifier over the child's effective settings (the owner's snapshot
-   * once the bootstrap is read), so a `scan` owner's child writes no journal file. The child
-   * closes it. Absent: the child announces nothing.
-   */
-  notices?: (settings: () => Settings) => MailboxChangeSink & { close(): void };
-}
-
-export interface ChildMcp {
-  tools: McpTool[];
-  runtime: ChildRuntime;
-  session: ClaudeChildSession;
-  /** Resolves when startup has finished; a refusal is logged, never thrown. */
-  started: Promise<ChildStartup | undefined>;
-  /** Records that `tools/list` was answered, which releases a waiting `hook rewake`. */
-  markToolsListed(): void;
-  close(): Promise<void>;
-}
-
-/** Builds the child runtime and its tools, and starts the runtime in the background. */
-export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
-  const { ctx, logger } = deps;
-  const identity = childIdentityOf(ctx);
-  const { dataRoot } = ctx;
-  let runtime: ChildRuntime | undefined;
-  const effective = (): Settings => runtime?.effectiveSettings() ?? deps.settings;
-  const notices = deps.notices?.(effective);
-  const store = new FileMailboxStore({
-    mailboxRoot: join(dataRoot, "mailboxes"),
-    peersRoot: join(dataRoot, "peers"),
-    locksDir: join(dataRoot, "locks"),
-    kinds: KINDS,
-    settings: effective,
-    clock: ctx.clock,
-    logger,
-    ...(notices ? { notices } : {}),
-  });
-  const evidence = new FileEvidenceStore({
-    root: join(dataRoot, "evidence"),
-    settings: effective,
-    clock: ctx.clock,
-    ids: deps.ids,
-    logger,
-    resultText: (ref) => {
-      const found = resolveResultRef(store, identity.scopeId, ref);
-      return found
-        ? { text: found.record.text ?? "", createdAt: found.record.createdAt }
-        : undefined;
-    },
-  });
-  const queues = openClaudeQueues(join(dataRoot, "mailboxes"), identity.child.mailbox, (m) =>
-    logger.warn(m),
-  );
-  const session = new ClaudeChildSession({
-    sessionId: ctx.sessionId,
-    queues,
-    clock: ctx.clock,
-    logger,
-  });
-  const marker = toolsListedMarker(identity.child.mailbox);
-  rmSync(marker, { force: true }); // an earlier process's answer is not this one's
-  session.open(); // before start(): it empties the queues the request is about to enter
-  const rt = new ChildRuntime({
-    clock: ctx.clock,
-    ids: deps.ids,
-    logger,
-    trace: { emit() {} },
-    settings: deps.settings,
-    identity,
-    pelegateVersion: deps.pelegateVersion,
-    store,
-    evidence,
-    hc: deps.hc,
-    session,
-    realCwd: deps.realCwd,
-    ownTools: () => tools.map((t) => t.name),
-  });
-  runtime = rt;
-  const tools = mcpTools({
-    settings: deps.settings,
-    currentSettings: effective,
-    identity,
-    clock: ctx.clock,
-    insideHc: identity.terminalId !== undefined,
-    log: (m) => logger.warn(m),
-    child: rt,
-  });
-  const abort = new AbortController();
-  let closed: Promise<void> | undefined;
-  const started = rt
-    .start(abort.signal)
-    .then((startup) => {
-      if (startup.status === "failed")
-        logger.error(`pelegate child did not start: ${startup.message} ${startup.action}`);
-      return startup;
-    })
-    .catch((error: unknown) => {
-      if (!abort.signal.aborted)
-        logger.error(
-          `pelegate could not start this agent's runtime: ${error instanceof Error ? error.message : String(error)}. Ask the owner to stop this agent and start it again.`,
-        );
-      return undefined;
-    });
-  return {
-    tools,
-    runtime: rt,
-    session,
-    started,
-    markToolsListed() {
-      writeFileSync(marker, "", { mode: 0o600 }); // pelegate-protocol: owner-only file mode
-    },
-    close() {
-      closed ??= (async () => {
-        try {
-          abort.abort();
-          await started;
-          await rt.stop();
-          session.dispose();
-        } finally {
-          notices?.close();
-        }
-      })();
-      return closed; // once: a signal and the end of input can both ask
-    },
-  };
 }

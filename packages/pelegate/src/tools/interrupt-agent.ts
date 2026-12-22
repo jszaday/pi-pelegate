@@ -1,7 +1,7 @@
 // Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: interrupt_agent description and guidance ported; herdsman's steer fallback sentence dropped (the messaging port has no such path); result reports what hc observed, or that no terminal was live.
 
 import { Type } from "typebox";
-import { LABEL_PATTERN } from "../kinds/common.ts";
+import { LABEL_PATTERN } from "../kinds/patterns.ts";
 import type { AgentMessageRequest, InterruptReceipt } from "../ports/services.ts";
 import type { ToolDef } from "../ports/tool.ts";
 import {

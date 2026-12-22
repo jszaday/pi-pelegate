@@ -12,7 +12,7 @@
 //   when it differs from the owner's bootstrap record (amendment R19).
 
 import { join, resolve } from "node:path";
-import { LABEL_PATTERN, UUID_PATTERN } from "../kinds/common.ts";
+import { LABEL_PATTERN, UUID_PATTERN } from "../kinds/patterns.ts";
 import type { ChildContract, Env, PelegateEnvName, SelfIdentity } from "../ports/runtime.ts";
 
 const LABEL_RE = new RegExp(LABEL_PATTERN);
