@@ -10,7 +10,7 @@ import {
   SCOPE_ID,
   settingsWith,
   WORK_DIR,
-} from "./delegation-world.test.ts";
+} from "../../test/support/delegation-world.ts";
 
 /** Lets the fake clock run while `pending` settles (stop sleeps through the grace period). */
 async function drive<T>(

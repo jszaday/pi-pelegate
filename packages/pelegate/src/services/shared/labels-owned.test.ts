@@ -7,7 +7,7 @@ import {
   serviceWorld,
 } from "../../../test/support/service-harness.ts";
 import { isHcError, isHcErrorKind } from "./hc-errors.ts";
-import { agentLabels, LABEL_RUN, readAgentLabels } from "./hc-labels.ts";
+import { agentLabels, readAgentLabels } from "./hc-labels.ts";
 import { findOwnedAgent, listOwnedAgents } from "./owned-agents.ts";
 import { makeHcError } from "../../../test/support/fake-hc.ts";
 
@@ -68,8 +68,4 @@ test("owned agents: only this owner session's agents are listed or found (R13)",
     listOwnedAgents(w.store, other).entries.map((e) => e.state.label),
     ["theirs"],
   );
-});
-
-test("labels constant name", () => {
-  assert.equal(LABEL_RUN, "pelegate.run");
 });

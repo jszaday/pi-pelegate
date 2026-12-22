@@ -16,8 +16,8 @@ import {
   settingsWith,
   WORK_DIR,
   type DelegationWorld,
-} from "./delegation-world.test.ts";
-import { definition } from "./delegation-world.test.ts";
+} from "../../test/support/delegation-world.ts";
+import { definition } from "../../test/support/delegation-world.ts";
 import { Delegation } from "./delegation.ts";
 
 const delegate = (

@@ -1,10 +1,9 @@
 // Shared world for the delegation tests: the service harness plus a fake definition catalog, fake
 // session reader and host, a scripted child (what it writes to startup.json when `terminal.run`
-// returns), and helpers to seed agents. Named *.test.ts so test/ imports stay legal; its own tests
-// check that the fakes and the cleanliness assertion can fail.
+// returns), and helpers to seed agents. delegation-world.test.ts checks that the fakes and the
+// cleanliness assertion can fail.
 
 import assert from "node:assert/strict";
-import { test } from "node:test";
 import {
   ownerIdentity,
   OWNER_SESSION_ID,
@@ -12,22 +11,27 @@ import {
   serviceWorld,
   type ServiceWorld,
   type ServiceWorldOptions,
-} from "../../test/support/service-harness.ts";
-import { settingsWith } from "../../test/support/store-fixtures.ts";
+} from "./service-harness.ts";
+import { settingsWith } from "./store-fixtures.ts";
 import type {
   AgentDefinition,
   DefinitionCatalog,
   DefinitionListing,
   LaunchPlan,
   LaunchPlanOptions,
-} from "../ports/definitions.ts";
-import type { HcRunParams, HcTerminal } from "../ports/hc.ts";
-import type { AgentLifecycle, AgentState, StartupEcho, StartupStage } from "../ports/records.ts";
-import type { Outcome, ServiceError } from "../ports/services.ts";
-import type { SessionFileInfo, SessionReader, Transcript } from "../ports/store.ts";
-import { Delegation, type DelegationDeps } from "./delegation.ts";
-import type { LaunchHost } from "./launch.ts";
-import { agentLabels } from "./shared/hc-labels.ts";
+} from "../../src/ports/definitions.ts";
+import type { HcRunParams, HcTerminal } from "../../src/ports/hc.ts";
+import type {
+  AgentLifecycle,
+  AgentState,
+  StartupEcho,
+  StartupStage,
+} from "../../src/ports/records.ts";
+import type { Outcome, ServiceError } from "../../src/ports/services.ts";
+import type { SessionFileInfo, SessionReader, Transcript } from "../../src/ports/store.ts";
+import { Delegation, type DelegationDeps } from "../../src/services/delegation.ts";
+import type { LaunchHost } from "../../src/services/launch.ts";
+import { agentLabels } from "../../src/services/shared/hc-labels.ts";
 
 export { OWNER_SESSION_ID, SCOPE_ID, settingsWith };
 
@@ -401,18 +405,3 @@ export function expectOk<T>(outcome: Outcome<T>): T {
   if (!outcome.ok) throw new Error("unreachable");
   return outcome.value;
 }
-
-test("assertClean fails when a pelegate terminal is left behind (negative control)", async (t) => {
-  const world = await newWorld(t);
-  await world.seed({ label: "left" });
-  await assert.rejects(() => world.assertClean(), /no pelegate terminal may remain/);
-});
-
-test("the scripted child writes the startup outcome the owner reads", async (t) => {
-  const world = await newWorld(t);
-  const out = await world.svc.delegate({ definition: "scout", task: "go" });
-  const value = expectOk(out);
-  const startup = world.w.store.readStartup(world.w.store.locate(SCOPE_ID, value.label));
-  assert.equal(startup?.status, "ready");
-  assert.equal(startup?.runId, value.runId);
-});

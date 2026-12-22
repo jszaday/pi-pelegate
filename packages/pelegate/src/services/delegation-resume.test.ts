@@ -12,7 +12,7 @@ import {
   settingsWith,
   WORK_DIR,
   type DelegationWorld,
-} from "./delegation-world.test.ts";
+} from "../../test/support/delegation-world.ts";
 import type { DelegateResult } from "../ports/services.ts";
 import { FakeSessions, settle } from "../../test/support/status-world.ts";
 import { StatusTrackerService } from "./status-tracker.ts";
