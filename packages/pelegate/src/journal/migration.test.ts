@@ -3,7 +3,7 @@
 // processes live in store/journal-migration.test.ts.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import {
+import fs, {
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -13,8 +13,9 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { nodeJournalFs, type JournalFs } from "./fs.ts";
 import {
@@ -371,6 +372,39 @@ test("a file-system failure is reported as io, with the lock released", () => {
   assertFailure(migrate({ ...f.base(), fs: failing }), "io");
   assert.equal(f.lock.releases, 1);
   assert.equal(f.lock.owner, undefined);
+});
+
+// Mutations in `writeFileAtomic`: write in place; no file sync; no directory sync.
+test("the marker is replaced by a synced temporary file, then the directory is synced", (t) => {
+  if (process.platform === "win32") return t.skip("directories are not synced on Windows");
+  const f = fixture();
+  const old = putMarker(f);
+  const paths = new Map<number, string>();
+  const steps: string[] = [];
+  const { openSync, fsyncSync, renameSync } = fs;
+  t.mock.method(fs, "openSync", (...args: Parameters<typeof fs.openSync>) => {
+    const fd = openSync(...args);
+    paths.set(fd, String(args[0]));
+    return fd;
+  });
+  t.mock.method(fs, "fsyncSync", (fd: number) => {
+    const path = paths.get(fd)!;
+    if (path === dirname(f.marker)) steps.push(`sync directory, marker ${read(f)}`);
+    else steps.push(`sync ${readFileSync(path, "utf8")}, marker ${read(f)}`);
+    fsyncSync(fd);
+  });
+  t.mock.method(fs, "renameSync", (from: string, to: string) => {
+    steps.push("rename");
+    renameSync(from, to);
+  });
+  syncBuiltinESMExports();
+  try {
+    nodeJournalFs.writeFileAtomic(f.marker, Buffer.from("new"));
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(steps, [`sync new, marker ${old}`, "rename", "sync directory, marker new"]);
 });
 
 test("a lock that cannot be released after the commit still reports ready, with a warning", () => {

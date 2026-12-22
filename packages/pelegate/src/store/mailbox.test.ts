@@ -1558,7 +1558,10 @@ test("sweepTemporaryFiles also sweeps peer inboxes, and collect leaves temp file
 test("sweepTemporaryFiles never follows a symlinked mailbox directory", async () => {
   const outside = mkdtempSync(join(tmpdir(), "pelegate-outside-"));
   try {
-    const victim = join(outside, ".x.json.aaa.tmp");
+    // In a record directory: directly under the link, the per-directory sweep's own link check would
+    // save it. Mutation: the `isDirectory` check in `sweepTemporaryFiles` removed.
+    mkdirSync(join(outside, "to-child"));
+    const victim = join(outside, "to-child", ".x.json.aaa.tmp");
     writeFileSync(victim, "outside the data root");
     utimesSync(victim, new Date(1000), new Date(1000));
     mkdirSync(dirname(box()), { recursive: true });
@@ -2307,6 +2310,34 @@ test("collectBatches (#170): a mailbox resumed during a yield is kept", () => {
     step.value!.removed,
     boxes.filter((mb) => mb !== resumed),
   );
+});
+
+// Mutation: the `updatedAt` half of the check under the claim removed.
+test("collectBatches: a mailbox resumed and settled again during a yield is kept", () => {
+  const [mb] = expiredMailboxes(1) as [string];
+  const sweep = ws.store.collectBatches(ws.clock.now(), 5);
+  assert.equal(sweep.next().done, false, "the turn before the removal");
+  ws.store.writeState(mb, agentState({ lifecycle: "settled", updatedAt: ws.clock.now() }));
+  const step = sweep.next();
+  assert.equal(step.done, true);
+  assert.deepEqual(step.value!.removed, []);
+  assert.equal(existsSync(mb), true);
+});
+
+// Mutation: the `state.json` unlink in `#removeFiles` dropped, or moved after the recursive delete.
+test("remove: a crash before the recursive delete leaves no state, so no ghost agent is listed", (t) => {
+  const [mb] = expiredMailboxes(1) as [string];
+  t.mock.method(fs, "rmSync", () => {
+    throw new Error("crash");
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => ws.store.remove(mb), /crash/);
+  } finally {
+    restoreFs(t);
+  }
+  assert.equal(existsSync(mb), true, "the crash left the directory");
+  assert.deepEqual(ws.store.scan().entries, []);
 });
 
 function tombstones(): string[] {

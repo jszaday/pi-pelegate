@@ -486,6 +486,32 @@ test("watches follow what the poll found and close with the last hold, and a ret
   assert.equal(clock.pending, 0, "and cancels the pending poll");
 });
 
+// Mutation: `this.#watchers.clear()` removed from `#unwatch`: the closed watches still count as set
+// up, so the second hold opens none.
+test("a hold taken after the last one ended watches again, and its events poll early", (t) => {
+  const dir = journalDir(t);
+  writeMarker(dir);
+  const a = openSeries(dir, "a");
+  t.after(() => a.close());
+  const w = standIn();
+  const { follower, clock, batches } = build(dir, w.watchDir);
+  t.after(() => follower.close());
+  const release = follower.wakeOnChange();
+  follower.poll();
+  const watched = w.openDirs();
+  release();
+  assert.deepEqual(w.openDirs(), []);
+
+  follower.wakeOnChange();
+  follower.poll();
+  clock.advance(MIN_MS); // the early poll for the added watches
+  assert.deepEqual(w.openDirs(), watched);
+  a.append(notice(mailboxName(6)));
+  w.open(seriesDir(dir, "a"))[0]!.onEvent();
+  clock.advance(MIN_MS);
+  assert.deepEqual(named(batches), [mailboxName(6)], "delivered with no poll by the caller");
+});
+
 // Mutation: `watcher.on("error", onError)` removed from `nodeWatchDir`: an error event on a real
 // watcher with no listener throws (in a session, an uncaught exception that ends the process).
 test("nodeWatchDir hands a real watcher's error to onError", (t) => {
