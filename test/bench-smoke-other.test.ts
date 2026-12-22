@@ -2,4 +2,7 @@
 // says why the pass is split.
 import { smokeShard } from "./support/bench-smoke.ts";
 
-smokeShard("other");
+smokeShard("other", {
+  // The test/bench-delivery*.test.ts files run it at smoke size, with checks of what it measures.
+  coveredElsewhere: ["delivery-latency"],
+});
