@@ -291,17 +291,26 @@ export class MessagingServiceImpl implements MessagingService {
     });
     try {
       await store.append(entry.mailbox, "approvalAnswer", record);
-      // This session's own grant was withdrawn while the answer was being written: the revoke may
-      // have gone to the agent before the grant it withdraws.
-      if (passedUp && scope === "run" && !ownAuthority!.granted(tool))
+    } catch (error) {
+      return writeFailure("answer", label, error);
+    }
+    // This session's own grant was withdrawn while the answer was being written: the revoke may have
+    // gone to the agent before the grant it withdraws.
+    if (passedUp && scope === "run" && !ownAuthority!.granted(tool))
+      try {
         await store.append(
           entry.mailbox,
           "approvalAnswer",
           this.#answerRecord(state, requestId, { decision: "revoke", toolName: tool }),
         );
-    } catch (error) {
-      return writeFailure("answer", label, error);
-    }
+      } catch (error) {
+        return fail(
+          "io",
+          `The call to ${tool} of agent "${label}" was approved with scope run, but your owner withdrew its approval meanwhile, and that could not be passed on: ${errorText(error)}.`,
+          `Withdraw it with answer_tool_call (decision revoke, tool ${tool}) once inspect_agent shows the grant, or stop the agent.`,
+          { label, tool },
+        );
+      }
     return ok({
       label,
       recordId: record.id,
@@ -374,7 +383,7 @@ export class MessagingServiceImpl implements MessagingService {
         `The call to ${tool} of agent "${label}" was not approved: you cannot run ${tool} without asking, so approving it needs your own owner's approval, and ${up.cause}.`,
         up.outcome === "denied"
           ? "Deny the call with answer_tool_call and give the reason, so the agent does not wait for its deadline."
-          : "If the agent still waits, answer it again with answer_tool_call, or deny it with a reason.",
+          : "If the cause can pass, answer it again with answer_tool_call; otherwise deny it with the cause as the reason, so the agent can do the work another way.",
         { label, tool },
       );
     // The wait may have been long: the agent may have ended, moved on or given up.
@@ -399,12 +408,15 @@ export class MessagingServiceImpl implements MessagingService {
    * This session's own grant for `tool` was withdrawn, so the grants it gave on the strength of it
    * end too (#403). Every live agent gets the revoke, whether or not its state shows a grant yet: an
    * answer may still be on its way, and a revoke without a grant changes nothing. Each agent passes
-   * it on in the same way. A tool this session can run outright is its own to grant.
+   * it on in the same way. A tool this session can run outright is its own to grant. Throws, after
+   * trying every agent, when one may not have been reached: calling it again is safe.
    */
   async revokeBelow(tool: string): Promise<void> {
-    const { store, identity, ownAuthority, logger } = this.#deps;
+    const { store, identity, ownAuthority } = this.#deps;
     if (!ownAuthority || ownAuthority.mayRun(tool)) return;
-    for (const { mailbox, state } of listOwnedAgents(store, identity).entries) {
+    const { entries, issues } = listOwnedAgents(store, identity);
+    const missed = issues.map((issue) => `mailbox ${issue.mailbox}: ${issue.message}`);
+    for (const { mailbox, state } of entries) {
       if (!LIVE_STATES.includes(state.lifecycle) || state.activeRequestId === undefined) continue;
       try {
         await store.append(
@@ -413,13 +425,13 @@ export class MessagingServiceImpl implements MessagingService {
           this.#answerRecord(state, state.activeRequestId, { decision: "revoke", toolName: tool }),
         );
       } catch (error) {
-        logger.error("messaging: a withdrawn approval could not be passed on", {
-          label: state.label,
-          tool,
-          error: errorText(error),
-        });
+        missed.push(`agent "${state.label}": ${errorText(error)}`);
       }
     }
+    if (missed.length > 0)
+      throw new Error(
+        `the withdrawal of ${tool} could not be passed on to every agent below (${missed.join("; ")})`,
+      );
   }
 
   /** The refusal naming why `approvalId` is not waiting for an answer, or undefined when it is. */

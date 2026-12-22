@@ -760,7 +760,10 @@ test("a withdrawn run grant withdraws what was given on the strength of it", asy
   const { own, grants } = authority(() => ({ outcome: "approved" }));
   const { w, service } = build(t, undefined, own);
   const agent = await addAgent(w, "ops");
-  await addAgent(w, "done", { lifecycle: "settled", state: { activeRequestId: undefined } });
+  const done = await addAgent(w, "done", {
+    lifecycle: "settled",
+    state: { activeRequestId: undefined },
+  });
   const revokes = () =>
     answers(w, agent.mailbox).flatMap((r) => (r.decision === "revoke" ? [r.toolName] : []));
   grants.add("bash");
@@ -776,6 +779,7 @@ test("a withdrawn run grant withdraws what was given on the strength of it", asy
   grants.delete("bash");
   await service.revokeBelow("bash");
   assert.deepEqual(revokes(), ["bash"]);
+  assert.deepEqual(answers(w, done.mailbox), [], "an agent that ended gets nothing");
   await service.revokeBelow("read");
   assert.deepEqual(revokes(), ["bash"], "a tool it runs alone is its own to grant");
 });
@@ -797,4 +801,28 @@ test("a run grant withdrawn while the answer is written is withdrawn below too",
     answers(w, agent.mailbox).map((r) => r.decision),
     ["approve", "revoke"],
   );
+});
+
+test("a withdrawal that did not reach every agent is an error, and the others still get it", async (t) => {
+  const { own } = authority(() => ({ outcome: "approved" }));
+  const { w, service } = build(t, undefined, own);
+  const a = await addAgent(w, "a");
+  const b = await addAgent(w, "b");
+  const append = w.store.append.bind(w.store);
+  const failing = t.mock.method(w.store, "append", (async (...args: Parameters<typeof append>) => {
+    if (args[0] === a.mailbox) throw new Error("disk full");
+    return await append(...args);
+  }) as typeof append);
+  await assert.rejects(service.revokeBelow("bash"), /agent "a": disk full/);
+  assert.equal(answers(w, b.mailbox).length, 1);
+  failing.mock.restore();
+  await service.revokeBelow("bash");
+  assert.equal(answers(w, a.mailbox)[0]?.decision, "revoke");
+  // An agent whose state cannot be read may hold a grant: that is not a success either.
+  const scan = w.store.scan.bind(w.store);
+  t.mock.method(w.store, "scan", ((scopeId: string) => ({
+    ...scan(scopeId),
+    issues: [{ mailbox: "m-1", message: "state.json is not valid JSON" }],
+  })) as typeof scan);
+  await assert.rejects(service.revokeBelow("bash"), /mailbox m-1: state\.json is not valid/);
 });

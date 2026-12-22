@@ -229,6 +229,7 @@ for (const [name, definition] of [
     const atRoot = await l.ask(l.root, "make deploy");
     assert.match(atRoot.text, /agent "leaf" below it wants to run bash/);
     assert.match(atRoot.text, /definition is leaf/);
+    assert.match(atRoot.text, /Scope run lets "mid" decide bash for the agents below it/);
     const seen = (await l.world.drive(l.root.pi.callTool("inspect_agent", { agent: "mid" }))) as {
       text: string;
     };
@@ -321,4 +322,26 @@ test("a middle agent with bash of its own approves alone", async (t) => {
     false,
     "the root was not asked",
   );
+});
+
+test("a middle agent interrupted while it waits for the root approves nothing", async (t) => {
+  const l = await threeLevels(t, { tools: ["read"] });
+  const held = l.callBash("make");
+  const atMid = await l.ask(l.mid, "make");
+  const abort = new AbortController();
+  const waiting = l.mid.pi.callTool(
+    "answer_tool_call",
+    { agent: "leaf", decision: "approve", approvalId: atMid.approvalId },
+    abort.signal,
+  );
+  const atRoot = await l.ask(l.root, "make");
+  abort.abort();
+  const result = await l.world.drive(waiting);
+  assert.equal(result.isError, true);
+  assert.match(result.text, /interrupted or stopped/);
+  const late = (await l.world.drive(
+    l.answer(l.root, { agent: "mid", decision: "approve", approvalId: atRoot.approvalId }),
+  )) as { isError: boolean };
+  assert.equal(late.isError, true, "the root's answer comes too late");
+  assert.equal(held.verdict, "pending");
 });

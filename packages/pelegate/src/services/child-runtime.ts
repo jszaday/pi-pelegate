@@ -1459,10 +1459,16 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
       `The ${stored.record.kind} record could not be delivered after ${count} attempts: ${errorText(error)}. It was dropped.`,
       this.#settings.mailbox.errorTextMaxBytes,
     );
+    const { record } = stored;
+    // This agent's own grant is gone by then, so sending the revoke again would be refused.
+    const action =
+      record.kind === "approvalAnswer" && record.decision === "revoke"
+        ? "The agent's own grant is withdrawn, but agents below it may still have theirs: stop them, or this agent, if they must not go on."
+        : "Send it again with the owner tools.";
     this.#deps.logger.error("child-runtime: delivery gave up", { id, error: errorText(error) });
     this.#mutate((s) => ({
       ...s,
-      lastAck: this.#ack(id, false, "delivery", `${message} Send it again with the owner tools.`),
+      lastAck: this.#ack(id, false, "delivery", `${message} ${action}`),
     }));
     await this.#mark(id);
     this.#failures.delete(id);
@@ -1553,7 +1559,8 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
           this.#changed();
           return;
         }
-        // Before the record is marked done: a crash in between applies the revoke again.
+        // After the agent's own grant is gone, or an approval being written now could miss it; before
+        // the record is marked done, so a crash or a failure in between passes the revoke on again.
         if (record.decision === "revoke") await this.#deps.onRevoked?.(record.toolName!);
         this.#mutate((s) => ({ ...s, lastActivityAt: now, lastAck: this.#ack(record.id, true) }));
         break;

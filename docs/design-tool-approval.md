@@ -96,10 +96,10 @@ An agent's approval carries no more authority than the agent has. When an agent 
 
 - **One mechanism.** The approver's wait is an ordinary hold in its own `ToolApprovals` (`passUp`), under its own assignment: the same record, state field, notices, interrupt handling and one-at-a-time rule as a call of its own. `MessagingServiceImpl` reaches it through the `OwnAuthority` port, which only the child root supplies; a top-level owner, a Claude Code one included, answers as before.
 - **The owner sees whose call it is.** The request carries `onBehalfOf`: the label path below the asking agent (`leaf`, `m2/leaf`), and that agent's definition and directory, as the asking agent reports them. The notice and `inspect_agent` show it.
-- **The deadline is the first caller's.** The wait ends at the held call's own `expiresAt` when that is sooner than `approval.waitMs`, so nobody is asked about a call that was already denied. All levels share the first wait.
+- **The deadline is the first caller's.** The wait ends at the held call's own `expiresAt` when that is sooner than `approval.waitMs`, so nobody is asked past the point where the call was denied anyway. All levels share the first wait. When the first caller is interrupted or dies earlier, the levels above are not told and wait on until then.
 - **After the wait everything is checked again**: the agent is live, on the same request, and still holds that call.
 - **No, no answer, or an interrupt** leaves the call held and writes nothing. The approver is told the cause and can deny the call with a reason; otherwise it expires by itself.
-- **Run-scoped grants.** A run grant the approver holds lets it approve that tool for the agents below it without asking again, and run it itself if it has it; the notice says so. An approver whose owner approved one call cannot hand out more: `scope: run` is then written as `once`, and the receipt says so. When a grant is withdrawn, the agent passes the revoke to each of its live children before it marks the record done, and each does the same.
+- **Run-scoped grants.** A run grant the approver holds lets it approve that tool for the agents below it without asking again, and run it itself if it has it; the notice says so. An approver whose owner approved one call cannot hand out more: `scope: run` is then written as `once`, and the receipt says so. When a grant is withdrawn, the agent passes the revoke to each of its live children before it marks the record done, and each does the same. If a child cannot be reached, the record is retried like any failed delivery; after the last attempt the owner is told that agents below may still have their grant.
 
 What this does not do:
 
@@ -107,7 +107,7 @@ What this does not do:
 - The test reads pi's active set when the agent answers. A tool the agent can reach only from a codemode script is not in it (pi's default for MCP tools), so its approval passes up: one question too many, not one too few. If the set cannot be read, it passes up.
 - Tools are compared by name, as for `"*"`.
 - While an approver waits, it runs no other tool, so its other children's questions wait too, at most until the held call's deadline.
-- A run grant given while the approver had the tool outright stays when the approver is later resumed with that tool gated.
+- A run grant given while the approver had the tool outright stays when the approver is later resumed with that tool gated. So does one an agent below holds when its approver crashed and is resumed: the new run has no grant of its own to withdraw. Stop the agent below to end it.
 - The check runs in the approver's own process. An approver with an ungated shell or write tool can get round it, like the gate itself.
 
 ## Claude Code children (follow-up)

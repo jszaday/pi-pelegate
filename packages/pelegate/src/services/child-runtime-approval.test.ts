@@ -309,4 +309,17 @@ test("approval: a revoke is passed on before it is marked done, and again when t
   await fx.rt.poll();
   assert.equal(fx.w.store.isProcessed(fx.mailbox, "child", id), true);
   assert.ok(revoked.length >= 2 && revoked.every((tool) => tool === "bash"));
+  // It never succeeds: the owner is told what may still be granted, not to send the same again.
+  fail = true;
+  const lost = await answerCall(fx, "", {
+    decision: "revoke",
+    toolName: "bash",
+    approvalId: undefined,
+  });
+  for (let i = 0; i < fx.rt.effectiveSettings().mailbox.resultWriteMaxAttempts; i++)
+    await fx.rt.poll();
+  const ack = fx.state().lastAck;
+  assert.equal(ack?.recordId, lost);
+  assert.equal(ack?.accepted, false);
+  assert.match(ack?.message ?? "", /scan failed.*agents below it may still have theirs/);
 });

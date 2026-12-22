@@ -28,7 +28,7 @@ const answerParameters = Type.Object(
     approvalId: Type.Optional(
       Type.String({
         minLength: 1,
-        description: "Approval id from the notice or inspect_agent. For approve and deny.",
+        description: "Id from the notice or inspect_agent. For approve and deny.",
       }),
     ),
     tool: Type.Optional(
@@ -44,7 +44,8 @@ const answerParameters = Type.Object(
     ),
     scope: Type.Optional(
       stringEnum(SCOPES, {
-        description: "approve only. once (default), or run: the tool until this assignment ends.",
+        description:
+          "approve only. once (default), or run: the tool, here and below, until this assignment ends.",
       }),
     ),
   },

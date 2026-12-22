@@ -95,7 +95,7 @@ Parameters:
 - `approvalId` (string): the approval id from the notice, `list_agents` or `inspect_agent`. Required for approve and deny; refused with revoke.
 - `tool` (string): the tool whose grant to withdraw. Required for revoke only.
 - `reason` (string, optional): why; shown to the agent with a denial.
-- `scope` (`once` | `run`, optional, approve only): `once` (default) covers this call; `run` lets later calls to the same tool run without asking until the agent's current assignment ends (a new assignment clears it). Argument patterns are not supported (#238).
+- `scope` (`once` | `run`, optional, approve only): `once` (default) covers this call; `run` lets later calls to the same tool run without asking until the agent's current assignment ends (a new assignment clears it), and lets the agent approve that tool alone for the agents below it (#403). Argument patterns are not supported (#238).
 
 An approval by a delegated agent for a tool it cannot run without asking (gated for it, or not among its tools) waits for that agent's own owner first, at most until the held call's deadline, and is written only when that owner approves (#403). The owner's notice names the agent that made the call. If the owner approved that call only, `scope: run` is written as `once`. A revoke also withdraws the grants the agent gave on the strength of the withdrawn one.
 
