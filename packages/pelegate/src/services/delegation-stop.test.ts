@@ -10,7 +10,7 @@ import {
   SCOPE_ID,
   settingsWith,
   WORK_DIR,
-} from "./delegation-world.test.ts";
+} from "../../test/support/delegation-world.ts";
 
 /** Lets the fake clock run while `pending` settles (stop sleeps through the grace period). */
 async function drive<T>(
@@ -446,7 +446,7 @@ test("stop: an agent whose kill is not confirmed is reported with its tasks as u
   const world = await newWorld(t, { settings: fast() });
   const a = await world.seed({ label: "worker", backgroundTasks: HELD });
   world.w.hc.setProgram(a.terminal!.address, "stuck");
-  world.w.hc.kill = async (id) => (await world.w.hc.get(id))!;
+  world.w.hc.unkillable.add(a.terminal!.address);
   signaller(world, undefined);
   const out = expectOk(await drive(world, world.svc.stop("worker")));
   assert.deepEqual(out.stopped, []);

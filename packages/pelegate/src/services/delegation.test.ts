@@ -16,8 +16,8 @@ import {
   settingsWith,
   WORK_DIR,
   type DelegationWorld,
-} from "./delegation-world.test.ts";
-import { definition } from "./delegation-world.test.ts";
+} from "../../test/support/delegation-world.ts";
+import { definition } from "../../test/support/delegation-world.ts";
 import { Delegation } from "./delegation.ts";
 
 const delegate = (
@@ -640,12 +640,7 @@ test("rollback that cannot confirm the exit keeps the mailbox and says kill sent
     }),
   });
   world.child = "silent";
-  const realGet = world.w.hc.get.bind(world.w.hc);
-  // After kill hc keeps reporting the terminal live: `finished` never arrives.
-  world.w.hc.get = async (id, signal) => {
-    const found = await realGet(id, signal);
-    return found && found.labels["pelegate.run"] ? { ...found, state: "live" } : found;
-  };
+  world.onRun = (terminal) => void world.w.hc.unkillable.add(terminal.address);
   const pending = delegate(world, { label: "zombie" });
   await world.w.clock.advanceAsync(1500);
   await world.w.clock.advanceAsync(2000);
@@ -656,6 +651,19 @@ test("rollback that cannot confirm the exit keeps the mailbox and says kill sent
   const mailbox = world.w.store.locate(SCOPE_ID, "zombie");
   assert.equal(world.w.store.readState(mailbox)?.lifecycle, "starting", "not marked exited");
   world.w.store.claim(mailbox)();
+});
+
+test("rollback that cannot list hc's terminals keeps the mailbox, since the child may still run (FM-20)", async (t) => {
+  const world = await newWorld(t);
+  world.child = "failed";
+  world.onRun = () =>
+    world.w.hc.failAlways("terminal.list", { kind: "timeout", message: "list timed out" });
+  const err = expectFailure(await delegate(world, { label: "unseen" }), "launch_failed");
+  assert.match(err.message, /hc could not be listed/);
+  assert.match(err.message, /the mailbox was kept/);
+  assert.equal(world.w.hc.peek("t2")?.state, "live", "nothing stopped it");
+  const mailbox = world.w.store.locate(SCOPE_ID, "unseen");
+  assert.equal(world.w.store.readState(mailbox)?.lifecycle, "starting");
 });
 
 test("io: a mailbox write failure releases the claim and removes what was written", async (t) => {

@@ -60,6 +60,13 @@ test("start: verifies identity, claims, writes state, injects the request and re
   assert.equal(startup?.runId, RUN);
 });
 
+test("start: records the session file the agent can be resumed from", async (t) => {
+  const file = "/sessions/child.jsonl";
+  const fx = await fixture(t, { session: new ScriptedChildSession("child-session", file) });
+  ready(fx.startup);
+  assert.equal(fx.state().piSessionFile, file);
+});
+
 test("start: the ready outcome echoes the effective model, real cwd and session id", async (t) => {
   const fx = await fixture(t, { deps: { realCwd: () => "/real/work" } });
   ready(fx.startup);
@@ -1117,6 +1124,22 @@ test("settle #33: a resultError from an earlier failed append is cleared once th
   assert.equal(fx.state().resultError, undefined, "state must not say the result was lost");
 });
 
+test("settle: another settle while the state write is being retried appends no second result", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  fx.faults.writeState = 1;
+  await fx.settle({ aborted: false, finalText: "the answer" });
+  assert.equal(fx.state().activeRequestId, fx.firstRequest, "the state write is still to come");
+  await fx.settle({ aborted: false, finalText: "a later turn" });
+  await fx.w.clock.advanceAsync(fx.rt.effectiveSettings().mailbox.childRetryMs);
+  await fx.rt.whenIdle();
+  assert.deepEqual(
+    fx.results().map((r) => r.text),
+    ["the answer"],
+  );
+  assert.equal(fx.state().lifecycle, "settled");
+});
+
 test("settle #33 negative control: healthy writes append one result and no notice", async (t) => {
   const fx = await fixture(t);
   ready(fx.startup);
@@ -1820,6 +1843,21 @@ test("R1: /reload mid-run, the new instance finishes the assignment the old one 
   await next.whenIdle();
   assert.equal(fx.results().length, 1);
   assert.equal(fx.results()[0]!.text, "finished after reload");
+});
+
+test("R1: /reload mid-interrupt, the new instance drops the marker and runs the assignment on", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  fx.session.idle = false;
+  await fx.send.interrupt(fx.firstRequest, "go elsewhere");
+  await fx.rt.poll();
+  assert.ok(fx.state().pendingInterrupt, "the abort is not settled yet");
+  await fx.rt.stop();
+  const next = new ChildRuntime({ ...fx.deps });
+  t.after(() => next.stop());
+  ready(await next.start());
+  assert.equal(fx.state().pendingInterrupt, undefined);
+  assert.equal(fx.state().activeRequestId, fx.firstRequest);
 });
 
 test("R1: /reload mid result retry, the old timer is dead and a restart does not duplicate or lose state", async (t) => {
