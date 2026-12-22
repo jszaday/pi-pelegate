@@ -10,7 +10,8 @@
 // meter itself, and a window in which the owner has nothing to write), a message is found only by
 // its own marker, a state write is discovered once its usage or a higher one is shown, the count of
 // undiscovered writes is live, latency stays within the poll schedule, a mode or an owner side method
-// the tree lacks is skipped, and bad parameters are refused. The grid over tree sizes is scripts/bench/sparse-history-report.ts's job.
+// the tree lacks is skipped, and bad parameters are refused. The grid over tree sizes is
+// scripts/bench/sparse-history-report.ts's job.
 //
 // CPU budget (#375): each bench child costs about 1 s of CPU at smoke size (it loads the production
 // modules; the scenario runs on a fake clock and waits on no real time) against the suite's 10 s
