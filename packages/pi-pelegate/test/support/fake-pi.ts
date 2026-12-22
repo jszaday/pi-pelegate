@@ -79,6 +79,8 @@ export class FakePiHost implements PiRootHost {
       getSessionFile: () => options.sessionFile,
       getSessionName: () => undefined,
       getCwd: () => options.cwd ?? "/",
+      getEntries: () => [],
+      getBranch: () => [],
     };
     this.sessionManager = options.sessionManager ?? sessionManager;
     this.ctx = {
@@ -119,22 +121,27 @@ export class FakePiHost implements PiRootHost {
     return n;
   }
 
-  /** Runs every handler of `type`; `ctx` overrides the context pi passes (default `this.ctx`). */
+  /**
+   * Runs every handler of `type`; `ctx` overrides the context pi passes (default `this.ctx`).
+   * Resolves to what the last handler that answered returned.
+   */
   async emit(
     type: string,
     payload: Record<string, unknown> = {},
     ctx: ExtensionContext = this.ctx,
-  ): Promise<void> {
+  ): Promise<unknown> {
+    let answer: unknown;
     for (const handler of Array.from(this.handlers.get(type) ?? []))
-      await handler({ type, ...payload }, ctx);
+      answer = (await handler({ type, ...payload }, ctx)) ?? answer;
+    return answer;
   }
 
-  start(reason = "startup"): Promise<void> {
-    return this.emit("session_start", { reason });
+  async start(reason = "startup"): Promise<void> {
+    await this.emit("session_start", { reason });
   }
 
-  shutdown(reason = "quit"): Promise<void> {
-    return this.emit("session_shutdown", { reason });
+  async shutdown(reason = "quit"): Promise<void> {
+    await this.emit("session_shutdown", { reason });
   }
 
   registerTool(tool: ToolDefinition<any, any, any>): void {

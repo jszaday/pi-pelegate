@@ -11,7 +11,7 @@
 //   await world.drive(owner.pi.callTool("delegate_agent", { definition: "poet", task: "go" }));
 //   await world.until(() => owner.pi.messageTexts().some((m) => m.includes("echo")));
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { BUNDLED_AGENTS_DIR } from "@jszaday/pelegate/definitions/bundled";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -158,6 +158,10 @@ export class RootWorld {
   script: (child: RootProcess, text: string) => void | Promise<void> = () => undefined;
   /** Builds each hc connection; a test may return a subclass that misbehaves. */
   makeView: (hc: FakeHc) => HcView = (hc) => new HcView(hc);
+  /** Whether pi trusts the project (`workDir`) in every process installed from now on. */
+  projectTrusted = false;
+  /** Children run the root's own session adapter (PiChildSession), driven by pi events, not `script`. */
+  productionSessions = false;
   /** Runs before each process's first session_start (for example to break its pi UI). */
   beforeStart: (process: RootProcess) => void = () => undefined;
   /** What a process does when a notice reaches it (pi would start a turn). */
@@ -190,9 +194,13 @@ export class RootWorld {
     writeFileSync(join(this.agentDir, "settings.json"), JSON.stringify({ pelegate: settings }));
   }
 
-  /** Writes a global definition `<agentDir>/pelegate/agents/<name>.md`. */
-  writeDefinition(name: string, frontmatter: Record<string, unknown>, body = ""): void {
-    const dir = join(this.agentDir, "pelegate", "agents");
+  /** Writes a definition `<name>.md`, global (`<agentDir>/pelegate/agents`) unless `dir` is given. */
+  writeDefinition(
+    name: string,
+    frontmatter: Record<string, unknown>,
+    body = "",
+    dir = join(this.agentDir, "pelegate", "agents"),
+  ): void {
     mkdirSync(dir, { recursive: true });
     const lines = Object.entries({ name, description: `${name} agent`, ...frontmatter }).map(
       ([k, v]) => `${k}: ${JSON.stringify(v)}`,
@@ -221,7 +229,7 @@ export class RootWorld {
       },
       host: {
         resolveCommand: async (command) => (command === "pi" ? PI_PATH : undefined),
-        pathKind: async (path) => (path === this.workDir ? "directory" : "missing"),
+        pathKind: async (path) => (existsSync(path) ? "directory" : "missing"),
       },
       argv,
     };
@@ -270,6 +278,7 @@ export class RootWorld {
       sessionId,
       sessionFile,
       cwd: this.workDir,
+      trusted: this.projectTrusted,
       ...(sessionManager ? { sessionManager } : {}),
     });
     const logger = new CapturingLogger();
@@ -297,7 +306,7 @@ export class RootWorld {
       setImmediate(() => this.#run(() => this.onNotice(proc, content)));
     };
     const deps = this.deps(env, argv, logger, views);
-    if (role === "child")
+    if (role === "child" && !this.productionSessions)
       deps.childSession = (_pi, options) => {
         proc.sessionOptions.push(options);
         proc.session = new ScriptedPiSession(this.hc, terminal, sessionId, sessionFile, (text) => {

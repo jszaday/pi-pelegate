@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import test from "node:test";
 import { createProcessSignaler, type ProcessSignalHost } from "./process-signal.ts";
 
@@ -108,3 +110,19 @@ test("signaler: a stat that becomes unreadable after the environ read is refused
   assert.match((out as { reason: string }).reason, /re-read[\s\S]*ENOENT/);
   assert.deepEqual(killed, []);
 });
+
+test(
+  "signaler: the real host proves a process by its own environment before it signals it",
+  { skip: process.platform !== "linux" && "pids are only verified on Linux" },
+  async (t) => {
+    const child = spawn("sleep", ["5"], { env: { ...process.env, PELEGATE_RUN_ID: RUN } });
+    t.after(() => void child.kill("SIGKILL"));
+    const exited = once(child, "exit");
+    await once(child, "spawn");
+    const signal = createProcessSignaler();
+    const other = signal(child.pid!, "SIGTERM", "22222222-2222-4222-8222-222222222222");
+    assert.equal(other.sent, false, "another run's process is left alone");
+    assert.deepEqual(signal(child.pid!, "SIGTERM", RUN), { sent: true });
+    assert.deepEqual(await exited, [null, "SIGTERM"]);
+  },
+);

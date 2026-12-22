@@ -165,6 +165,13 @@ export class FakeHc implements HcBackend {
     return slot && this.#snapshotOf(slot);
   }
 
+  /** The live terminal whose program hc reports under `pid`, or undefined. */
+  byPid(pid: number): HcTerminal | undefined {
+    for (const slot of this.#slots.values())
+      if (slot.term.pid === pid && slot.term.state === "live") return this.#snapshotOf(slot);
+    return undefined;
+  }
+
   /**
    * The program reports a status (OSC 7501); emits a `status` event. Like real hc (measured: an
    * Esc to an idle pi changes nothing), `status_ms` moves only when the state word changes.
