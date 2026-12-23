@@ -249,6 +249,24 @@ test("receipt: every merged notice's receipt fires, in order, only when the inne
   assert.deepEqual(order, ["one", "two"], "once each");
 });
 
+test("receipt: a notice queued by a receipt that fires inside the delivery is sent next, not taken for sent", (t) => {
+  const { w, notifier, windowMs } = build(t);
+  const received: string[] = [];
+  notifier.deliver(notice({ content: "one" }), () => {
+    received.push("one");
+    notifier.deliver(notice({ content: "two" }), () => received.push("two"));
+  });
+  w.clock.advance(windowMs);
+  assert.deepEqual(received, ["one"], "no receipt for what was not sent");
+  assert.equal(notifier.pending(), 1);
+  w.clock.advance(windowMs);
+  assert.deepEqual(
+    w.notifier.delivered.map((n) => n.content),
+    ["one", "two"],
+  );
+  assert.deepEqual(received, ["one", "two"]);
+});
+
 test("receipt: a rejected flush gives none until the retry is accepted; coalescing off passes the receipt through", (t) => {
   const { w, notifier, windowMs } = build(t);
   const order: string[] = [];

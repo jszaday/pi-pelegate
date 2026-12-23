@@ -208,9 +208,9 @@ export class CoalescingNotifier implements Notifier, Lifecycle {
   /** Throws when the wrapped notifier does; the notices stay queued. */
   #flush(): void {
     if (this.#pending.length === 0) return;
-    const queued = this.#pending;
+    const queued = [...this.#pending]; // a copy: a receipt that re-enters `deliver` adds to the queue
     const merged = mergeNotices(queued.map((q) => q.notice));
-    // A receipt may fire inside `inner.deliver` and re-enter `deliver`, so drop only what was sent.
+    // A receipt may fire inside `inner.deliver`, so settle and drop only what was sent.
     // Exactly one of receipt and failure is forwarded, once.
     let settled = false;
     const forward = (what: string, call: (q: Queued) => void) => {
