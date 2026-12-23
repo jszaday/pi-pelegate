@@ -1534,8 +1534,9 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     this.#markError = undefined;
     try {
       // No state: the owner removed the mailbox (stop_agent), and a mark would recreate it as an
-      // orphan; or one read missed it. So the marks stay owed, but only a wake tries them again.
-      if (!this.#readState()) return;
+      // orphan; or one read missed it. So the marks stay owed, and the retry looks again: nothing
+      // else would wake an idle child whose next request waits for them.
+      if (!this.#readState()) return this.#scheduleRetry();
       for (const id of this.#unmarked) {
         await this.#deps.store.markProcessed(this.#mailbox, "child", id);
         this.#unmarked.delete(id);

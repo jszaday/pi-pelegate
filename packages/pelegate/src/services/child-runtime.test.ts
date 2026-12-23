@@ -1008,7 +1008,7 @@ test("delivery #425: owed marks do not recreate a mailbox the owner removed", as
   assert.equal(retries.length, 1, "the failed mark itself; the removed mailbox is not reported");
 });
 
-test("delivery #425: one read that finds no state does not forget an owed mark, so a finished request never runs again", async (t) => {
+test("delivery #425: one read that finds no state neither forgets an owed mark nor strands the request waiting for it", async (t) => {
   const { fx, marks, retryMs, marked, wake } = await watchedChild(t);
   await fx.settle();
   const second = await fx.send.request("the second thing");
@@ -1018,17 +1018,17 @@ test("delivery #425: one read that finds no state does not forget an owed mark, 
   assert.equal(fx.state().completedRequestId, second);
   assert.equal(marked(second), false);
 
+  const third = await fx.send.request("the third thing");
+  await wake();
   const { store } = fx.w;
   const readState = store.readState.bind(store);
   store.readState = () => undefined;
   await fx.w.clock.advanceAsync(retryMs);
   store.readState = readState;
-  const third = await fx.send.request("the third thing");
-  await wake();
   assert.equal(fx.state().activeRequestId, undefined, "the third waits for the owed mark");
   marks.down = false;
-  await fx.w.clock.advanceAsync(retryMs);
-  assert.equal(marked(second), true);
+  await fx.w.clock.advanceAsync(retryMs * 2); // no wake from the mailbox
+  assert.equal(marked(second), true, "a finished request must not run again after a restart");
   assert.equal(fx.state().activeRequestId, third);
 
   await fx.rt.stop();
