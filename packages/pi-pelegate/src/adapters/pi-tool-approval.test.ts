@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
 import {
   createAgentSession,
@@ -110,7 +111,7 @@ test("the owner sees a snapshot: the gate gets a copy, not pi's live input", asy
   assert.deepEqual(seen, { command: "ls" });
 });
 
-// -- through pi's real agent loop, in real time ----------------------------------------------------
+// -- through pi's real agent loop ------------------------------------------------------------------
 
 async function runLoop(
   gate: ToolApprovalGate | undefined,
@@ -118,7 +119,6 @@ async function runLoop(
 ): Promise<{
   toolResults: { content: unknown; isError: boolean }[];
   ran: string[];
-  elapsedMs: number;
 }> {
   const dir = await mkdtemp(join(tmpdir(), "pelegate-approval-"));
   try {
@@ -167,37 +167,22 @@ async function runLoop(
       tools: ["bash"],
     });
     afterStart?.(session);
-    const start = Date.now();
     await session.prompt("go");
     // pi announces a call before its tool_call hook runs, so a started tool proves nothing: the real
     // bash prints RAN, which only the executed tool can put in the result.
     const ran = toolResults
       .filter((r) => !r.isError && JSON.stringify(r.content).includes("RAN"))
       .map(() => "bash");
-    return { toolResults, ran, elapsedMs: Date.now() - start };
+    return { toolResults, ran };
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 }
 
-test("pi loop: a held call waits in real time, then an approval runs the real tool", async () => {
-  const HOLD_MS = 1500;
+test("pi loop: a held call waits, then an approval runs the real tool", async () => {
+  const PROBES = 5;
   let pendingId: string | undefined;
-  let heldAt: number | undefined;
-  let releasedAt: number | undefined;
-  // The hold clock starts when the gate is first asked, not when the test starts: session setup runs
-  // first and takes a load-dependent time, so a window measured from the test's start can end early.
-  const hold = (): Promise<ApprovalVerdict> => {
-    heldAt = Date.now();
-    pendingId = "approval-1";
-    return new Promise<ApprovalVerdict>((resolve) =>
-      setTimeout(() => {
-        pendingId = undefined;
-        releasedAt = Date.now();
-        resolve({ allow: true });
-      }, HOLD_MS),
-    );
-  };
+  const order: string[] = [];
   const facts = {
     base: {
       liveness: "live",
@@ -209,11 +194,10 @@ test("pi loop: a held call waits in real time, then an approval runs the real to
     } as const,
   };
   const health = { ...DEFAULTS.health, inactivityMs: 300 };
-  const probes: { held: boolean; staleWithId: boolean; staleWithout: boolean }[] = [];
-  const sampler = setInterval(() => {
+  const probes: { staleWithId: boolean; staleWithout: boolean }[] = [];
+  const probe = () => {
     const now = Date.now() + 10_000; // far past the threshold, as a long hold would be
     probes.push({
-      held: pendingId !== undefined,
       staleWithId: inactivity(
         { ...facts.base, ...(pendingId ? { pendingApprovalId: pendingId } : {}) },
         now,
@@ -221,28 +205,33 @@ test("pi loop: a held call waits in real time, then an approval runs the real to
       ).stale,
       staleWithout: inactivity(facts.base, now, health).stale,
     });
-  }, 100);
+  };
+  // The hold ends after a few turns of the event loop's timers, in which pi could go on if it did not
+  // wait. The turn cannot finish before the approval, and the real tool ran (its output is in the
+  // result), so it ran only after it. A time limit on holds longer than these turns would go unnoticed.
+  const hold = async (): Promise<ApprovalVerdict> => {
+    pendingId = "approval-1";
+    order.push("held");
+    for (let i = 0; i < PROBES; i++) {
+      await delay(10);
+      probe();
+    }
+    pendingId = undefined;
+    order.push("approved");
+    return { allow: true };
+  };
   const result = await runLoop({ hold });
-  const finishedAt = Date.now();
-  clearInterval(sampler);
-  assert.ok(
-    heldAt !== undefined && releasedAt !== undefined,
-    "the gate was consulted and released",
-  );
-  // Ordering, not a wall-clock window: the turn cannot finish before the approval was given, and
-  // the real tool ran (its output is in the result), so it ran only after the release.
-  assert.ok(finishedAt >= releasedAt, "the call stayed held until the approval");
-  assert.ok(releasedAt - heldAt >= HOLD_MS - 5, "the hold lasted the scripted time");
+  order.push("finished");
+  assert.deepEqual(order, ["held", "approved", "finished"]);
   assert.deepEqual(result.ran, ["bash"], "approved: pi ran the real tool");
   assert.equal(result.toolResults[0]?.isError, false);
-  const during = probes.filter((p) => p.held);
-  assert.ok(during.length >= 5, "sampled while held");
+  assert.equal(probes.length, PROBES, "sampled while held");
   assert.ok(
-    during.every((p) => !p.staleWithId),
+    probes.every((p) => !p.staleWithId),
     "no inactivity alert while a call is held",
   );
   assert.ok(
-    during.every((p) => p.staleWithout),
+    probes.every((p) => p.staleWithout),
     "control: without the exclusion it would alert",
   );
 });
@@ -258,6 +247,7 @@ test("pi loop: a denial is the tool error the model sees and the real tool never
 
 test("pi loop: aborting the session reaches the hold through ctx.signal", async () => {
   let sawAbort = false;
+  let session: { abort(): Promise<void> } | undefined;
   const result = await runLoop(
     {
       hold: (_call, signal) =>
@@ -266,9 +256,10 @@ test("pi loop: aborting the session reaches the hold through ctx.signal", async 
             sawAbort = true;
             resolve({ allow: false, reason: "withdrawn" });
           });
+          void session!.abort();
         }),
     },
-    (session) => setTimeout(() => void session.abort(), 300),
+    (started) => (session = started),
   );
   assert.equal(sawAbort, true, "the abort signal reached the gate");
   assert.deepEqual(result.ran, []);

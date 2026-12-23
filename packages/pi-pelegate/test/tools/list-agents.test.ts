@@ -138,6 +138,7 @@ test("list_agents: definitions show origin and enabled state; models and warning
     value: listing({
       definitions: [
         { name: "reviewer", origin: "builtin", enabled: true, harness: "pi" },
+        { name: "quick", origin: "global", enabled: true, harness: "pi", model: "q/n" },
         { name: "ship", origin: "project", enabled: false, harness: "claude", model: "p/m" },
       ],
       models: ["p/m", "q/n"],
@@ -146,6 +147,7 @@ test("list_agents: definitions show origin and enabled state; models and warning
   });
   const run = await registerOne(listAgents, { ctx: h.ctx }).run({});
   assert.match(run.text, /^- reviewer \(builtin, harness pi\)$/m);
+  assert.match(run.text, /^- quick \(harness pi, model q\/n\)$/m);
   assert.match(run.text, /^Disabled: ship\.$/m);
   assert.doesNotMatch(run.text, /^- ship/m);
   assert.doesNotMatch(run.text, /enabled/);

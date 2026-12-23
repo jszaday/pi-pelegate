@@ -571,23 +571,25 @@ test("R6: a child that exits during startup fails fast with a screen excerpt, no
   await world.assertClean("crash");
 });
 
-test("R6: a child that exits while its startup is awaited fails fast, from hc's finished event", async (t) => {
-  const world = await newWorld(t);
-  world.child = "silent";
-  let terminal = "";
-  world.onRun = ({ address }) => void (terminal = address);
-  const pending = delegate(world, { label: "crash" });
-  let done = false;
-  void pending.finally(() => (done = true));
-  const { statusPollMs } = world.w.settings.launch;
-  await world.w.clock.advanceAsync(statusPollMs * 2);
-  assert.equal(done, false, "the wait has begun");
-  world.w.hc.exit(terminal, { exit_code: 3 });
-  await world.w.clock.advanceAsync(statusPollMs * 2);
-  assert.equal(done, true, "it does not wait for the timeout");
-  assert.match(expectFailure(await pending, "launch_failed").message, /exited with code 3/);
-  await world.assertClean("crash");
-});
+for (const events of ["from hc's finished event", "by asking hc while its event stream is down"])
+  test(`R6: a child that exits while its startup is awaited fails fast, ${events}`, async (t) => {
+    const world = await newWorld(t);
+    world.child = "silent";
+    let terminal = "";
+    world.onRun = ({ address }) => void (terminal = address);
+    const pending = delegate(world, { label: "crash" });
+    let done = false;
+    void pending.finally(() => (done = true));
+    const { statusPollMs } = world.w.settings.launch;
+    await world.w.clock.advanceAsync(statusPollMs * 2);
+    assert.equal(done, false, "the wait has begun");
+    if (events.includes("down")) world.w.hc.disconnect();
+    world.w.hc.exit(terminal, { exit_code: 3 });
+    await world.w.clock.advanceAsync(statusPollMs * 2);
+    assert.equal(done, true, "it does not wait for the timeout");
+    assert.match(expectFailure(await pending, "launch_failed").message, /exited with code 3/);
+    await world.assertClean("crash");
+  });
 
 test("the screen excerpt is bounded by the diagnostic limits and keeps the tail", async (t) => {
   const world = await newWorld(t, { settings: settingsWith({ launch: { diagnosticBytes: 256 } }) });

@@ -344,6 +344,7 @@ test("toViewRow: a working row carries its request; recovery and staleness appea
   assert.equal(row.model, "m");
   assert.equal(row.contextPercent, 12);
   assert.equal(row.task, "t");
+  assert.equal(row.startedAt, 3);
   assert.equal("stale" in row, false);
 
   const old = mailbox({}, { lastActivityAt: NOW - settings.inactivityMs });
@@ -361,6 +362,14 @@ test("toViewRow: a working row carries its request; recovery and staleness appea
   const irow = toViewRow(mergeStatus(interrupting, hc()), interrupting, NOW, settings);
   assert.equal(irow.interruptRecovery?.phase, "awaiting_settlement");
   assert.equal("stale" in irow, false, "an interrupt in flight is not inactivity");
+
+  const unread = mailbox({ unacknowledged: { id: "i", kind: "interrupt", createdAt: NOW - 1 } });
+  const urow = toViewRow(mergeStatus(unread, hc()), unread, NOW, settings);
+  assert.equal(urow.interruptRecovery?.phase, "awaiting_ack");
+
+  const held = mailbox({}, { pendingApproval: { id: "appr", tool: "bash", expiresAt: 99 } });
+  const hrow = toViewRow(mergeStatus(held, hc()), held, NOW, settings);
+  assert.deepEqual(hrow.pendingApproval, { id: "appr", tool: "bash", expiresAt: 99 });
 });
 
 test("toViewRow: no recovery or request for a settling or lost agent", () => {
@@ -372,6 +381,24 @@ test("toViewRow: no recovery or request for a settling or lost agent", () => {
   assert.equal(row.state, "settling");
   assert.equal(row.interruptRecovery, undefined);
   assert.equal(row.activeRequestId, undefined);
+  const failed = mailbox(
+    {},
+    {
+      resultError: {
+        code: "write_failure",
+        message: "disk full",
+        requestId: REQ,
+        attempts: 3,
+        failedAt: 1,
+      },
+      pendingInterrupt: { recordId: "i", requestId: REQ, acceptedAt: 1 },
+    },
+  );
+  assert.equal(
+    toViewRow(mergeStatus(failed, hc()), failed, NOW, settings).interruptRecovery,
+    undefined,
+    "a run whose result failed is not recovering from an interrupt",
+  );
   const lost = toViewRow(
     mergeStatus(mailbox(), hc({ liveness: "finished" })),
     mailbox(),

@@ -162,6 +162,19 @@ test("rewakeExit turns a thrown error into one line with cause and action and ex
   assert.match(lines[0]!, /^pelegate hook: lock owner cannot be verified\. remove it Action: /);
 });
 
+test("rewakeExit still prints a message taken before the error: its record is already marked done", async () => {
+  const lines: string[] = [];
+  const code = await rewakeExit(
+    async ({ deliver }) => {
+      deliver("the result");
+      throw new Error("bad. Action: do x");
+    },
+    (t) => lines.push(t),
+  );
+  assert.equal(code, 0);
+  assert.deepEqual(lines, ["the result", "pelegate hook: bad. Action: do x"]);
+});
+
 test("rewakeExit keeps an error's own action and handles a non-Error throw", async () => {
   const lines: string[] = [];
   await rewakeExit(

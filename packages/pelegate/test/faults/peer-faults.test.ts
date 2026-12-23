@@ -440,6 +440,7 @@ test("send to a path-like peer id: the action says what is wrong with the peer, 
 
 test("unreadable inbox directory on the recipient: a poll tick survives it and delivery recovers when permissions return", async (t) => {
   // Source: FM-12 (permission loss under a running service).
+  if (process.getuid?.() === 0) return t.skip("root ignores the file mode this relies on");
   const p = peerWorld(t);
   const alice = await p.session(ALICE, "alice");
   const bob = await p.session(BOB, "bob");

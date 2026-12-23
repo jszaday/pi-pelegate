@@ -141,6 +141,7 @@ test("malformed fields are rejected with the field name and rule", () => {
     ["model", [], /model.*must be a non-empty string/],
     ["thinking", 1, /thinking.*must be one of/],
     ["systemPromptMode", false, /systemPromptMode.*must be append or replace/],
+    ["systemPromptMode", "prepend", /systemPromptMode.*must be append or replace/],
     ["bodyMode", "merge", /bodyMode.*must be append or replace/],
     ["description", 3, /description.*must be a string/],
     ["harness", "codex", /field harness: must be one of pi, claude/],

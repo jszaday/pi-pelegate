@@ -195,6 +195,18 @@ test("an invalid file is skipped with its path, cause and action; valid files st
   assert.ok(warnings.some((w) => /field name: must be a non-empty string/.test(w)));
 });
 
+test("frontmatter a parser reads as a list is skipped as not a mapping", async (t) => {
+  // pi's YAML parser returns the list; the neutral parser above refuses it first.
+  const fx = await fixture(t, {
+    parseFrontmatter: () => ({ frontmatter: ["a"] as never, body: "" }),
+  });
+  const path = await put(fx.global, "list-root.md", "---\n- a\n---\n");
+  const { definitions, warnings } = await fx.catalog.list(fx.dir);
+  assert.deepEqual(definitions, []);
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0]!.includes(path) && /must be a YAML mapping/.test(warnings[0]!));
+});
+
 test("a bad overlay is skipped and the base stays in effect", async (t) => {
   const fx = await fixture(t);
   await put(fx.bundled, "a.md", md("name: a\ndescription: base"));

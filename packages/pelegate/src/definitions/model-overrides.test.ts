@@ -19,6 +19,7 @@ test("patterns: * matches any run including /, everything else is literal and ca
   assert.equal(matchesModelPattern("a/*/c", "a/b/b/c"), true);
   assert.equal(matchesModelPattern("a*b*c", "acb"), false);
   assert.equal(matchesModelPattern("a*ab*b", "ab"), false, "parts may not overlap");
+  assert.equal(matchesModelPattern("ab*ba", "aba"), false, "nor may the two ends");
   assert.equal(
     matchesModelPattern("a*bb*b", "axbb"),
     false,

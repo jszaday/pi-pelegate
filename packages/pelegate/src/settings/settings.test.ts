@@ -390,6 +390,24 @@ test("fileReaders: missing files are defaults; broken JSON becomes an issue nami
     const r = loadSettings(readers);
     assert.deepEqual(r.settings, DEFAULTS);
     assert.match(msgs(r), /settings\.json is not valid JSON/);
+
+    const { globalPath, projectPath } = piSettingsPaths(agentDir, project);
+    writeFileSync(globalPath, "{}");
+    writeFileSync(projectPath, "{nope");
+    const broken = loadSettings(readers);
+    assert.deepEqual(
+      broken.issues.map((i) => i.layer),
+      ["project"],
+    );
+    assert.ok(msgs(broken).includes(`${projectPath} is not valid JSON`), msgs(broken));
+
+    // An invalid value names the file it is in, too.
+    const invalid = JSON.stringify({ pelegate: { peers: { enabled: "no" } } });
+    writeFileSync(globalPath, invalid);
+    writeFileSync(projectPath, invalid);
+    const [inGlobal, inProject] = loadSettings(readers).issues;
+    assert.ok(inGlobal!.message.includes(globalPath), inGlobal!.message);
+    assert.ok(inProject!.message.includes(projectPath), inProject!.message);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -193,6 +193,28 @@ test("serveLines frames one response per line, skips blanks and notifications, s
   assert.deepEqual(parsed.map((p) => p.id).sort(), [1, 2, null]);
 });
 
+test("serveLines answers a call still running when the input ends", async () => {
+  let finish!: () => void;
+  const running = new Promise<void>((resolve) => (finish = resolve));
+  const slow: McpTool = {
+    ...echo,
+    call: async () => (await running, { text: "done", isError: false }),
+  };
+  const server = createMcpServer({
+    tools: [slow],
+    info: { name: "pelegate", version: "9.9.9" },
+    log: () => undefined,
+  });
+  const out: string[] = [];
+  async function* input() {
+    yield JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "echo" } });
+    setImmediate(finish);
+  }
+  await serveLines(server, input(), (f) => out.push(f));
+  assert.equal(out.length, 1);
+  assert.match(out[0]!, /done/);
+});
+
 test("serveLines logs a failed write with cause and action, stops serving and resolves", async () => {
   const { server } = make();
   const written: string[] = [];

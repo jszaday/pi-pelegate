@@ -53,6 +53,7 @@ test("malformed frontmatter fails with the line, field and an action", () => {
       "name: a\ntools: [read, bash",
       /line 3 field tools: the \[ list is not closed.*Add the closing/,
     ],
+    ["name: a\ntools: [read] bash", /line 3 field tools: the \[ list is not closed/],
     ['name: "open', /line 2 field name: a double-quoted string is not closed/],
     ["name: a\nmodel: x: y", /line 3 field model: the value "x: y" is not supported/],
     ["name: a\ncontext:\n  deep: 1", /line 3 field context: a nested mapping.*not supported/],

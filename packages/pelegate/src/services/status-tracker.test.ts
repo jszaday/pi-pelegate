@@ -992,8 +992,13 @@ test("attention (R10): blocked longer than blockedAttentionMs sends a bounded sc
   // Unblocking resets the episode.
   w.hc.setStatus(a.term!.address, { state: "working" });
   w.hc.bumpTurn(a.term!.address);
-  await w.clock.advanceAsync(w.settings.health.attentionFirstRepeatMs * 2);
+  await w.clock.advanceAsync(w.settings.health.attentionFirstRepeatMs / 2);
   assert.equal(w.notifier.delivered.filter((n) => n.details?.reason === "blocked").length, 1);
+  // A second prompt in the same assignment is a new one, not a repeat to be spaced out.
+  w.hc.setStatus(a.term!.address, { state: "blocked", kind: "permission" });
+  await w.clock.advanceAsync(w.settings.health.blockedAttentionMs + 1000);
+  await settle();
+  assert.equal(w.notifier.delivered.filter((n) => n.details?.reason === "blocked").length, 2);
 });
 
 test("attention (R10 negative control): a blocked agent that asked via await_owner is not reported", async (t) => {
