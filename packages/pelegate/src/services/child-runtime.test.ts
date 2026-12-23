@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import {
@@ -812,12 +812,14 @@ async function watchedChild(t: TestContext) {
   const marks = {
     /** The record whose mark cannot be saved. */
     broken: undefined as string | undefined,
+    /** No mark can be saved: they share one file. */
+    down: false,
     attempts: 0,
     /** When set, every mark waits for it. */
     gate: undefined as Promise<void> | undefined,
   };
   store.markProcessed = async (mailbox, side, id) => {
-    if (id === marks.broken) {
+    if (marks.down || id === marks.broken) {
       marks.attempts += 1;
       throw new Error("the mark could not be saved");
     }
@@ -885,6 +887,123 @@ test("delivery #414 negative control: waiting for a compacting host is no failur
   fx.session.takesMessages = true;
   await wake();
   assert.equal(marked(steer.id), true);
+});
+
+test("interrupt #425: takes effect within childRetryMs although no mark can be saved, once, and in order", async (t) => {
+  const { fx, marks, retryMs, marked, wake } = await watchedChild(t);
+  fx.session.idle = false;
+  marks.down = true;
+  const steer = await fx.send.steer(fx.firstRequest, "adjust");
+  await wake();
+  const interrupt = await fx.send.interrupt(fx.firstRequest, "stop that");
+  const later = await fx.send.steer(fx.firstRequest, "and then");
+  await wake();
+  await fx.w.clock.advanceAsync(retryMs);
+  assert.equal(fx.session.aborts, 1, "the run is aborted");
+  assert.equal(fx.state().pendingInterrupt?.recordId, interrupt);
+  assert.deepEqual(
+    fx.session.injections.slice(1).map((i) => /adjust|and then/.exec(i.text)?.[0]),
+    ["adjust", "and then"],
+    "both steers went in, in order",
+  );
+
+  await fx.settle({ aborted: true });
+  fx.session.idle = false; // the interrupt's text started a new run
+  assert.ok(fx.session.injections.at(-1)!.text.includes("stop that"));
+  const attempts = marks.attempts;
+  for (let i = 0; i < 40; i++) await fx.w.clock.advanceAsync(retryMs / 10);
+  assert.equal(marks.attempts, attempts + 4, "one attempt per childRetryMs, however many are owed");
+  marks.down = false;
+  await fx.w.clock.advanceAsync(retryMs);
+  for (const id of [steer.id, interrupt, later.id]) assert.equal(marked(id), true);
+  await wake();
+  assert.equal(fx.session.aborts, 1, "the continued run is never aborted again");
+  assert.equal(fx.session.injections.length, 4, "request, two steers and the interrupt, once each");
+  assert.equal(fx.results().length, 0);
+});
+
+test("interrupt #425: its own failing mark neither delays the abort nor repeats it", async (t) => {
+  const { fx, marks, retryMs, marked, wake } = await watchedChild(t);
+  fx.session.idle = false;
+  const interrupt = await fx.send.interrupt(fx.firstRequest, "stop that");
+  marks.broken = interrupt;
+  await wake();
+  assert.equal(fx.session.aborts, 1, "aborted by the attempt whose mark failed");
+  await fx.w.clock.advanceAsync(retryMs * 3);
+  await fx.settle({ aborted: true });
+  fx.session.idle = false;
+  await fx.w.clock.advanceAsync(retryMs * 3);
+  assert.equal(marks.attempts > 3, true, "the mark is still being retried");
+  assert.equal(marked(interrupt), false);
+  assert.equal(fx.session.aborts, 1);
+  assert.equal(fx.session.injections.length, 2, "the replacement text went in once");
+});
+
+test("interrupt #425: a /reload mid-interrupt with its marks unsaved applies the records again in order, once", async (t) => {
+  const { fx, marks, retryMs, marked, wake } = await watchedChild(t);
+  fx.session.idle = false;
+  marks.down = true;
+  const steer = await fx.send.steer(fx.firstRequest, "adjust");
+  const interrupt = await fx.send.interrupt(fx.firstRequest, "stop that");
+  await wake();
+  assert.equal(fx.session.aborts, 1);
+  await fx.rt.stop();
+  const attempts = marks.attempts;
+  await fx.w.clock.advanceAsync(retryMs * 4);
+  assert.equal(marks.attempts, attempts, "the stopped instance retries nothing");
+
+  const next = new ChildRuntime({ ...fx.deps });
+  t.after(() => next.stop());
+  ready(await next.start());
+  await fx.w.clock.advanceAsync(retryMs * 4);
+  assert.equal(fx.session.aborts, 2, "at least once: one abort per process, not one per retry");
+  assert.equal(fx.state().pendingInterrupt?.recordId, interrupt);
+  fx.session.settle({ aborted: true });
+  await next.whenIdle();
+  assert.deepEqual(
+    fx.session.injections.slice(1).map((i) => /adjust|stop that/.exec(i.text)?.[0]),
+    ["adjust", "adjust", "stop that"],
+    "the interrupt has the last word",
+  );
+  marks.down = false;
+  await fx.w.clock.advanceAsync(retryMs);
+  assert.equal(marked(steer.id) && marked(interrupt), true);
+});
+
+test("delivery #425: a new assignment, and an interrupt for it, wait until the marks before them are saved", async (t) => {
+  const { fx, marks, retryMs, marked, wake } = await watchedChild(t);
+  marks.down = true;
+  const steer = await fx.send.steer(fx.firstRequest, "adjust");
+  await wake();
+  await fx.settle();
+  assert.equal(fx.state().completedRequestId, fx.firstRequest);
+  const second = await fx.send.request("the second thing");
+  const interrupt = await fx.send.interrupt(second, "stop the second");
+  await wake();
+  await fx.w.clock.advanceAsync(retryMs * 4);
+  assert.equal(fx.session.injections.length, 2, "the first request and its steer");
+  assert.equal(fx.state().activeRequestId, undefined);
+  assert.notEqual(fx.state().lastAck?.recordId, interrupt, "held, not refused as stale");
+
+  marks.down = false;
+  await fx.w.clock.advanceAsync(retryMs);
+  assert.equal(fx.state().activeRequestId, second, "started by the retry that saved the marks");
+  assert.deepEqual(
+    fx.session.injections.slice(2).map((i) => /the second thing|stop the second/.exec(i.text)?.[0]),
+    ["the second thing", "stop the second"],
+  );
+  for (const id of [steer.id, second, interrupt]) assert.equal(marked(id), true);
+});
+
+test("delivery #425: owed marks do not recreate a mailbox the owner removed", async (t) => {
+  const { fx, marks, retryMs, wake } = await watchedChild(t);
+  marks.down = true;
+  await fx.send.steer(fx.firstRequest, "adjust");
+  await wake();
+  fx.w.store.remove(fx.mailbox);
+  marks.down = false;
+  await fx.w.clock.advanceAsync(retryMs * 3);
+  assert.equal(existsSync(fx.mailbox), false);
 });
 
 test("delivery: a poll while a mark is being saved injects nothing twice, and stop waits for the mark (#190)", async (t) => {

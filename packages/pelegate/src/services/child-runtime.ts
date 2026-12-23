@@ -304,6 +304,12 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
   #selection: { requestId: string; bindings: ResultBinding[] } | undefined;
   readonly #injected = new Set<string>();
   readonly #processed = new Set<string>();
+  /**
+   * Done in this process, but the processed mark is not saved yet (#425); all go to one file, so
+   * they fail and are retried together. They stay in `#processed`: nothing takes effect twice.
+   */
+  readonly #unmarked = new Set<string>();
+  #markError: unknown;
   readonly #retired = new Set<string>();
   readonly #listeners = new Set<() => void>();
   #askPending = false;
@@ -1321,11 +1327,20 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     this.#backingOff = false;
     let finished!: () => void;
     this.#tickDone = new Promise<void>((resolve) => (finished = resolve));
+    // One attempt per tick: a mark that fails during this tick waits for the next one.
+    let owed = this.#unmarked.size > 0;
     try {
       do {
         this.#tickAgain = false;
         await this.#pass();
+        if (owed && !this.#guard.disposed) {
+          owed = false;
+          await this.#saveOwedMarks();
+          // A request may have waited for them.
+          this.#tickAgain = true;
+        }
       } while (this.#tickAgain && !this.#guard.disposed);
+      if (this.#unmarked.size > 0) throw this.#markError;
     } catch (error) {
       // R4: nothing was marked for the failing record, so the next tick retries it. A broken logger
       // must not reject the pass (poll and start await it), nor cost the retry.
@@ -1384,7 +1399,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         this.#tickAgain = true;
         return;
       }
-      // Accepted by an earlier pass whose mark did not land: the state already names it. The owner's
+      // Accepted before a restart, and its mark did not land: the state already names it. The owner's
       // initial state (lifecycle starting) also names the request it just appended, and that one still
       // has to be injected.
       if (
@@ -1440,6 +1455,9 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         this.#scheduleRetry();
         return;
       }
+      // #425: a new assignment waits until every mark is saved. After a restart the state names only
+      // the newest request, so an older one still unmarked could run again.
+      if (stored.record.kind === "request" && this.#unmarked.size > 0) return;
       try {
         await this.#deliver(stored.record as OwnerToChildRecord | ApprovalAnswerRecord);
         this.#failures.delete(stored.record.id);
@@ -1488,10 +1506,33 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     return true;
   }
 
+  /**
+   * `id` is done: it took effect, or was refused. Never rejects: a mark that cannot be saved is owed,
+   * so it neither repeats the record nor stops the ones after it (#425). While one is owed the next
+   * are owed at once, so an interrupt does not wait for a save (say, on a busy lock) that would fail.
+   */
   async #mark(id: string): Promise<void> {
-    await this.#deps.store.markProcessed(this.#mailbox, "child", id);
+    if (this.#unmarked.size > 0) this.#unmarked.add(id);
+    else
+      try {
+        await this.#deps.store.markProcessed(this.#mailbox, "child", id);
+      } catch (error) {
+        this.#unmarked.add(id);
+        this.#markError = error;
+      }
     this.#processed.add(id);
     this.#injected.delete(id);
+  }
+
+  /** Saves the owed marks, oldest first; the first failure ends it and leaves the rest owed. */
+  async #saveOwedMarks(): Promise<void> {
+    // The owner removed the mailbox (stop_agent); a mark would recreate it as an orphan.
+    if (!this.#readState()) return this.#unmarked.clear();
+    for (const id of this.#unmarked) {
+      await this.#deps.store.markProcessed(this.#mailbox, "child", id);
+      this.#unmarked.delete(id);
+      if (this.#guard.disposed) return;
+    }
   }
 
   #ack(
