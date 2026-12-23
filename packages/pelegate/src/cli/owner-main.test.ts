@@ -406,15 +406,22 @@ test("project definitions load only when the project is trusted; negative contro
   }
 });
 
-test("close stops the services once and is idempotent", async (t) => {
+test("close stops the services once, is idempotent and hands on a notice still being held", async (t) => {
   const x = fixture(t);
   const stop = t.mock.method(MessagingServiceImpl.prototype, "stop");
   await x.owner.started;
+  x.owner.side.coalescer.deliver({ kind: "result", content: "kid is done", wake: true });
+  assert.deepEqual(x.owner.wake.list(), [], "control: held for others that may join it");
   assert.ok(x.clock.pending > 0, "control: the services run timers");
   await x.owner.close();
   await x.owner.close();
   assert.equal(stop.mock.callCount(), 1);
   assert.equal(x.clock.pending, 0, "no service is left running");
+  assert.deepEqual(
+    x.owner.wake.list().map((entry) => entry.value.text),
+    ["kid is done"],
+    "the next hook wakes Claude with it",
+  );
   assert.deepEqual(x.alerts, []);
 });
 

@@ -58,7 +58,7 @@ async function ownerSession(t: TestContext, extraEnv: Record<string, string>) {
   );
   write(
     join(project, ".pi", "settings.json"),
-    JSON.stringify({ pelegate: { peers: { enabled: false } } }),
+    JSON.stringify({ pelegate: { peers: { enabled: false, nope: 1 } } }),
   );
   write(
     join(project, ".pi", "pelegate", "agents", "planted.md"),
@@ -168,6 +168,22 @@ async function ownerSession(t: TestContext, extraEnv: Record<string, string>) {
   };
   return {
     run,
+    stderr: () => stderr,
+    /** Every label change hc was asked for: true for one that takes pelegate's peer labels off. */
+    labelRemovals: () =>
+      hc.seen
+        .filter((s) => s.method === "terminal.label")
+        .map((s) =>
+          Object.values((s.params as { labels: Record<string, string> }).labels).every(
+            (value) => value === "",
+          ),
+        ),
+    /** Ends the server the way Claude Code does; resolves to its exit code and signal. */
+    async terminate() {
+      const closed = once(server, "close");
+      server.kill("SIGTERM");
+      return closed;
+    },
     /** The child of the only launch answers its request. */
     async answer(text: string) {
       const params = runs[0]!;
@@ -230,13 +246,23 @@ test("a Claude owner that vouches for the project loads its settings and definit
   await x.answer("found it in src/a.ts");
   assert.equal(await code, 2, `the hook wakes Claude: ${delivered}`);
   assert.match(delivered, /found it in src\/a\.ts/);
+  assert.match(
+    x.stderr(),
+    /settings .*nope.*\(project\)/,
+    "a mistake in the settings it uses is reported",
+  );
+  // The next message for this session waits in its inbox until the hook is armed again.
+  assert.ok(x.labelRemovals().length > 0, "control: the hook took the peer labels");
+  assert.ok(!x.labelRemovals().includes(true), "and leaves them on the terminal");
 });
 
-test("a Claude owner that does not vouch for the project loads neither", async (t) => {
+test("a Claude owner that does not vouch for the project loads neither, and SIGTERM closes it", async (t) => {
   const x = await ownerSession(t, {});
   const tools = await x.tools();
   assert.ok(tools.includes("list_peers"), "the project's peers.enabled is ignored");
   const out = await x.delegate("planted");
   assert.equal(out.isError, true, out.text);
   assert.match(out.text, /No enabled agent definition/);
+  assert.doesNotMatch(x.stderr(), /\(project\)/, "settings it does not use are not reported");
+  assert.deepEqual(await x.terminate(), [0, null], `it shuts down in order: ${x.stderr()}`);
 });
