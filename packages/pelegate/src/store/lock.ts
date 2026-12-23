@@ -1,6 +1,6 @@
 // Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: storage-path coupling replaced by an explicit locks directory, coordinator admission dropped (out of scope), tunable wait/poll lifted to settings, numeric literals named and annotated (herdsman lock.ts used no proper-lockfile).
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
-import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { basename, dirname, join } from "node:path";
 import { HOST_ID_RULE, isHostId, isRunId, staleHostRecovery } from "../journal/format.ts";
@@ -53,24 +53,6 @@ export type ProcessLockClaim = { pid: number; id: string };
  * records stay exactly {pid, id} (plus linuxBirth) and an older build never meets another shape.
  */
 export type JournalLockOwner = { runId: string; hostId: string };
-
-/** Lock directories live directly under `locksDir`, which the caller owns and resolves. */
-export function sessionActivationLockPath(locksDir: string, canonicalSessionPath: string): string {
-  return join(
-    locksDir,
-    `session-${createHash("sha256").update(canonicalSessionPath).digest("hex")}`,
-  );
-}
-
-export function claimSessionActivationLock(
-  locksDir: string,
-  canonicalSessionPath: string,
-): () => void {
-  return claimProcessLock(sessionActivationLockPath(locksDir, canonicalSessionPath), {
-    name: "session activation",
-    occupiedMessage: "The exact Pi session is already being activated",
-  });
-}
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
