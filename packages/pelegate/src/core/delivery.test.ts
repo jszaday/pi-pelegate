@@ -170,6 +170,18 @@ test("an approval answer for another call is stale; after the answer the pending
     ["stale"],
     "no call is held: stale",
   );
+  const twice = planDelivery(
+    [approvalAnswer(1, uuid(45), PENDING), approvalAnswer(2, uuid(46), PENDING)],
+    "child",
+    kinds,
+    state,
+    new Set(),
+  );
+  assert.deepEqual(ids(twice.deliver), [uuid(45)], "the first decision wins");
+  assert.deepEqual(
+    twice.dropped.map((d) => d.reason),
+    ["stale"],
+  );
 });
 
 test("a reply is stale unless it answers the pending ask", () => {
@@ -190,6 +202,18 @@ test("a reply is stale unless it answers the pending ask", () => {
     ).dropped.length,
     1,
     "no pending ask: stale",
+  );
+  const twice = planDelivery(
+    [reply(1, uuid(14)), reply(2, uuid(15))],
+    "child",
+    kinds,
+    state,
+    new Set(),
+  );
+  assert.deepEqual(ids(twice.deliver), [uuid(14)], "the question is answered once");
+  assert.deepEqual(
+    twice.dropped.map((d) => d.reason),
+    ["stale"],
   );
 });
 
