@@ -160,6 +160,23 @@ test("approval: a late answer after the expiry is refused as stale and applies n
   assert.equal(fx.state().approvalGrants, undefined);
 });
 
+test("approval: a state write that fails as the hold ends neither hangs the call nor lets a late answer in", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  const { verdict, id } = await holdCall(fx);
+  fx.faults.writeState = 1;
+  await fx.w.clock.advanceAsync(fx.rt.effectiveSettings().approval.waitMs);
+  assert.equal(fx.faults.writeState, 0, "the write that ends the hold failed");
+  assert.equal((await verdict).allow, false, "the call still ends");
+  assert.equal(fx.state().pendingApproval?.id, id, "the state still shows it held");
+  const late = await answerCall(fx, id, { scope: "run" });
+  await fx.rt.poll();
+  assert.equal(fx.state().lastAck?.recordId, late);
+  assert.equal(fx.state().lastAck?.accepted, false, "the owner hears that it was too late");
+  assert.equal(fx.w.store.isProcessed(fx.mailbox, "child", late), true, "and it is not retried");
+  assert.equal(fx.state().approvalGrants, undefined);
+});
+
 test("approval: a duplicate answer is refused once the first settled the call", async (t) => {
   const fx = await fixture(t);
   ready(fx.startup);

@@ -15,7 +15,7 @@ import fs, {
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { nodeJournalFs, type JournalFs } from "./fs.ts";
 import {
@@ -30,6 +30,7 @@ const HOST = "host-a";
 const OTHER = "host-b";
 const EPOCH_A = "a".repeat(32);
 const EPOCH_B = "b".repeat(32);
+const EPOCH_C = "c".repeat(32);
 
 const roots: string[] = [];
 after(() => {
@@ -400,11 +401,59 @@ test("the marker is replaced by a synced temporary file, then the directory is s
   syncBuiltinESMExports();
   try {
     nodeJournalFs.writeFileAtomic(f.marker, Buffer.from("new"));
+    // A segment is built this way before it is linked into place.
+    nodeJournalFs.createFile(join(f.journalDir, "segment"), Buffer.from("header"));
   } finally {
     t.mock.restoreAll();
     syncBuiltinESMExports();
   }
-  assert.deepEqual(steps, [`sync new, marker ${old}`, "rename", "sync directory, marker new"]);
+  assert.deepEqual(steps, [
+    `sync new, marker ${old}`,
+    "rename",
+    "sync directory, marker new",
+    "sync header, marker new",
+  ]);
+});
+
+test("a new or removed epoch directory is synced before a marker that relies on it is written", () => {
+  const f = fixture();
+  const calls: string[] = [];
+  const name = (path: string) => (path === f.journalDir ? "journal" : basename(path));
+  const record =
+    (step: string, real: (path: string) => void) =>
+    (path: string): void => {
+      calls.push(`${step} ${name(path)}`);
+      real(path);
+    };
+  const watched: JournalFs = {
+    ...nodeJournalFs,
+    mkdir: record("mkdir", nodeJournalFs.mkdir),
+    removeDir: record("remove", nodeJournalFs.removeDir),
+    fsyncDir: record("sync", nodeJournalFs.fsyncDir),
+    writeFileAtomic: (path, data) => {
+      calls.push(`marker ${(JSON.parse(Buffer.from(data).toString()) as { state: string }).state}`);
+      nodeJournalFs.writeFileAtomic(path, data);
+    },
+  };
+  // Recovers the epoch a dead run on this host left half made, then migrates.
+  putMarker(f, { state: "migrating" });
+  mkdirSync(join(f.journalDir, EPOCH_A));
+  const r = migrate({ ...f.base(), fs: watched, newEpoch: () => EPOCH_B });
+  assert.equal(r.status, "ready", JSON.stringify(r));
+  assert.deepEqual(calls, [
+    `remove ${EPOCH_A}`,
+    "sync journal",
+    "mkdir journal",
+    "marker migrating",
+    `mkdir ${EPOCH_B}`,
+    "sync journal",
+    "marker ready",
+  ]);
+
+  calls.length = 0;
+  const b = bump({ ...f.base(), fs: watched, expectedEpoch: EPOCH_B, newEpoch: () => EPOCH_C });
+  assert.equal(b.status, "bumped", JSON.stringify(b));
+  assert.deepEqual(calls, [`mkdir ${EPOCH_C}`, "sync journal", "marker ready"]);
 });
 
 test("a lock that cannot be released after the commit still reports ready, with a warning", () => {

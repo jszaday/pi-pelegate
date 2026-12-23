@@ -194,30 +194,23 @@ test("a grandchild respawned while stopping is reaped, not left as a survivor (F
   const b = await world.seed({ label: "kid", owner: "s-worker", sessionId: "s-kid", depth: 2 });
   const realKill = world.w.hc.kill.bind(world.w.hc);
   let late: string | undefined;
+  let mailbox: string | undefined;
+  let fenced = false;
   world.w.hc.kill = async (id, signal) => {
+    if (id === late) fenced = world.w.store.readState(mailbox!)?.stoppingAt !== undefined;
     const result = await realKill(id, signal);
     // The kid, still alive while its parent dies, starts one more agent after the first walk.
     if (id === a.terminal!.address) {
-      const t2 = await world.w.hc.run({
-        argv: ["pi"],
-        cwd: WORK_DIR,
-        env: {},
-        labels: agentLabels({
-          runId: world.w.ids.uuid(),
-          ownerSessionId: "s-kid",
-          scopeId: SCOPE_ID,
-          label: "latecomer",
-        }),
-        outlive_parent: true,
-        no_notify: true,
-      });
-      late = t2.address;
+      const seeded = await world.seed({ label: "latecomer", owner: "s-kid", depth: 3 });
+      late = seeded.terminal!.address;
+      mailbox = seeded.mailbox;
     }
     return result;
   };
   const out = expectOk(await drive(world, world.svc.stop("worker")));
   assert.deepEqual(out.stopped, ["worker", "kid", "latecomer"]);
   assert.equal(world.w.hc.peek(late!), undefined, "the latecomer was reaped and removed");
+  assert.equal(fenced, true, "it was told of the stop before it was killed, like the first walk's");
   assert.deepEqual(
     world.w.hc.callsTo("terminal.kill").map((c) => c.params.terminal),
     [a.terminal!.address, b.terminal!.address, late],

@@ -1550,6 +1550,13 @@ test("notifyOwner: failure classes", async (t) => {
   controller.abort();
   const aborted = await fx.rt.notifyOwner({ text: "x", files: ["/tmp/none"] }, controller.signal);
   assert.ok(!aborted.ok && aborted.error.code === "aborted");
+  const append = fx.w.store.append.bind(fx.w.store);
+  fx.w.store.append = async () => {
+    throw new Error("disk full");
+  };
+  const unwritten = await fx.rt.notifyOwner({ text: "x" });
+  assert.ok(!unwritten.ok && unwritten.error.code === "io", "shortening it would not help");
+  fx.w.store.append = append;
   await fx.settle();
   const settled = await fx.rt.notifyOwner({ text: "late" });
   assert.ok(!settled.ok && settled.error.code === "not_live");
@@ -2247,6 +2254,19 @@ test("delivery R4: a record whose text already went in is never refused as undel
   assert.equal(fx.session.injections.filter((i) => i.text.includes("went in")).length, 1);
   assert.equal(fx.state().lastAck?.recordId, steer.id);
   assert.equal(fx.state().lastAck?.accepted, true);
+
+  // The same when the state can be written and the mark cannot: the owner is not told it was dropped.
+  const mark = fx.w.store.markProcessed.bind(fx.w.store);
+  fx.w.store.markProcessed = async () => {
+    throw new Error("the mark could not be saved");
+  };
+  const second = await fx.send.steer(fx.firstRequest, "went in too");
+  await fx.rt.poll();
+  await fx.w.clock.advanceAsync(fx.rt.effectiveSettings().mailbox.childRetryMs * 5);
+  assert.equal(fx.session.injections.filter((i) => i.text.includes("went in too")).length, 1);
+  assert.equal(fx.state().lastAck?.recordId, second.id);
+  assert.equal(fx.state().lastAck?.accepted, true);
+  fx.w.store.markProcessed = mark;
 });
 
 test("delivery: a steer that arrives while the result is being built is refused, not started on top of it", async (t) => {
