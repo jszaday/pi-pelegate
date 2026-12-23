@@ -1,6 +1,7 @@
 // Environment helpers for `scripts/pack-smoke.ts`, kept apart so `test/pack-env.test.ts` can exercise them.
-import { realpathSync } from "node:fs";
+import { mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 /**
  * A copy of `env` without the variables that carry a caller's pelegate or hc context (`PELEGATE_*`,
@@ -17,18 +18,29 @@ export function withoutAgentContext(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 const SHORT_BASE = "/tmp";
 
 /**
- * The directory to create the smoke's work directory in: `/tmp` resolved to a real path (`/private/tmp` on
- * macOS), because the hc sockets the installed CLI is given live under it and a default macOS `TMPDIR`
- * (`/var/folders/..`) leaves too little room for them. Falls back to `os.tmpdir()`, resolved, where `/tmp`
- * is absent. Real paths on both sides keep path comparisons exact when `TMPDIR` is a symlink.
+ * Creates the smoke's work directory `<base>/<prefix>XXXXXX` under the first candidate base where that
+ * works, and returns its real path. The default candidates are `/tmp` (`/private/tmp` on macOS), then
+ * `os.tmpdir()`: the hc sockets the installed CLI is given live under the directory, and a default macOS
+ * `TMPDIR` (`/var/folders/..`) leaves too little room for them. A candidate that is missing, unreadable or
+ * read-only is skipped; if none works, the last error is thrown with the candidates named. Real paths keep
+ * path comparisons exact when a base is a symlink.
+ *
+ * This does not reuse `shortRoot` (`packages/pelegate/test/support/short-root.ts`): that helper needs a test
+ * context for cleanup and falls back to an unresolved `os.tmpdir()`, and scripts must not import test support.
  */
-export function shortBase(): string {
-  for (const candidate of [SHORT_BASE, tmpdir()]) {
+export function shortWorkDir(
+  prefix: string,
+  candidates: readonly string[] = [SHORT_BASE, tmpdir()],
+): string {
+  let last: unknown;
+  for (const candidate of candidates) {
     try {
-      return realpathSync(candidate);
-    } catch {
-      // try the next
+      return realpathSync(mkdtempSync(join(realpathSync(candidate), prefix)));
+    } catch (error) {
+      last = error;
     }
   }
-  return tmpdir();
+  throw new Error(
+    `cannot create a work directory under ${candidates.join(" or ")}: ${String(last)}. Action: make one of them writable, or set TMPDIR to a writable directory.`,
+  );
 }

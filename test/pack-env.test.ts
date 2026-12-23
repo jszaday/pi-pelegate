@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { shortBase, withoutAgentContext } from "../scripts/pack-env.ts";
+import { shortWorkDir, withoutAgentContext } from "../scripts/pack-env.ts";
 
 test("withoutAgentContext removes PELEGATE_* and HC_* and keeps the rest", () => {
   const scrubbed = withoutAgentContext({
@@ -24,20 +24,49 @@ test("withoutAgentContext does not modify its argument; negative control", () =>
   assert.equal(env.PELEGATE_MAILBOX, "/x");
 });
 
-test("shortBase is a real path, short enough for a socket, even under a symlinked or long TMPDIR", (t) => {
-  const before = process.env.TMPDIR;
-  const real = realpathSync(mkdtempSync(join(tmpdir(), "pe-")));
+function scratch(t: test.TestContext): string {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "pe-")));
   t.after(() => {
-    if (before === undefined) delete process.env.TMPDIR;
-    else process.env.TMPDIR = before;
-    rmSync(real, { recursive: true, force: true });
+    chmodSync(dir, 0o700);
+    rmSync(dir, { recursive: true, force: true });
   });
-  const long = join(real, "a".repeat(80));
-  mkdirSync(long);
-  const link = join(real, "link");
-  symlinkSync(long, link);
-  process.env.TMPDIR = `${link}/`;
-  const base = shortBase();
-  assert.equal(base, realpathSync(base), "a real path");
-  assert.ok(base.length < 20, `short: ${base}`);
+  return dir;
+}
+
+test("shortWorkDir returns the real path of a symlinked base", (t) => {
+  const dir = scratch(t);
+  const real = join(dir, "real");
+  mkdirSync(real);
+  const link = join(dir, "link");
+  symlinkSync(real, link);
+  const work = shortWorkDir("w-", [`${link}/`]);
+  assert.ok(work.startsWith(`${real}/w-`), work);
+  assert.equal(work, realpathSync(work));
+});
+
+test("shortWorkDir skips a missing base and uses the next", (t) => {
+  const dir = scratch(t);
+  const work = shortWorkDir("w-", [join(dir, "missing"), dir]);
+  assert.ok(work.startsWith(`${dir}/w-`), work);
+});
+
+test("shortWorkDir skips an unwritable base and uses the next", (t) => {
+  if (process.getuid?.() === 0) return t.skip("root can write to a read-only directory");
+  const dir = scratch(t);
+  const locked = join(dir, "locked");
+  mkdirSync(locked);
+  chmodSync(locked, 0o500);
+  const work = shortWorkDir("w-", [locked, dir]);
+  assert.ok(work.startsWith(`${dir}/w-`), work);
+});
+
+test("shortWorkDir names the candidates and an action when none works", (t) => {
+  const dir = scratch(t);
+  assert.throws(() => shortWorkDir("w-", [join(dir, "a"), join(dir, "b")]), /a or .*b.*Action:/s);
+});
+
+test("shortWorkDir defaults to a short base", (t) => {
+  const work = shortWorkDir("pe-");
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  assert.ok(work.length < 40, work);
 });

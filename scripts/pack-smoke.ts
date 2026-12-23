@@ -12,7 +12,6 @@ import { spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
   readdirSync,
   realpathSync,
@@ -22,12 +21,12 @@ import {
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { shortBase, withoutAgentContext } from "./pack-env.ts";
+import { shortWorkDir, withoutAgentContext } from "./pack-env.ts";
 import { missingTargets } from "./pack-rewrite.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 // Under a short real base, not the default macOS TMPDIR: the hc sockets given to the installed CLI live here.
-const work = mkdtempSync(join(shortBase(), "pelegate-pack-smoke-"));
+const work = shortWorkDir("pelegate-pack-smoke-");
 // The caller's pelegate and hc context (set when this runs inside a delegated agent) must not reach the
 // installed CLI; the checks below name the variables they need.
 const baseEnv = withoutAgentContext(process.env);
