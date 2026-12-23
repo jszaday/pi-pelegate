@@ -254,6 +254,7 @@ function chain(notifier: CoalescingNotifier): string[] {
   const received: string[] = [];
   notifier.deliver(notice({ content: "one" }), () => {
     received.push("one");
+    if (received.length > 1) return; // a repeated receipt queues nothing, as in the peer service
     notifier.deliver(notice({ content: "two" }), () => received.push("two"));
   });
   return received;
