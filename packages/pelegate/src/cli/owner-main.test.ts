@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { shortRoot } from "../../test/support/short-root.ts";
 import { FakeClock } from "../../test/support/fake-clock.ts";
 import { FakeHc } from "../../test/support/fake-hc.ts";
 import { fakeProcesses } from "../../test/support/fake-processes.ts";
@@ -344,8 +345,7 @@ function runRewakeHook(dir: string, terminalId: string, sessionId: string, timeo
 }
 
 test("the real hook rewake, given a new session id in the same terminal, delivers the server's notice", async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "pelegate-hook-clear-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = shortRoot(t);
   // What the owner server (spawned under the old session) queued, keyed as it keys it.
   const queue = openOwnerWakeQueue(
     join(dir, "agent", "pelegate"),
@@ -359,8 +359,7 @@ test("the real hook rewake, given a new session id in the same terminal, deliver
 });
 
 test("the real hook rewake in another terminal does not read the notice; negative control", async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "pelegate-hook-clear-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = shortRoot(t);
   const queue = openOwnerWakeQueue(
     join(dir, "agent", "pelegate"),
     ownerWakeKey({ sessionId: SESSION, terminalId: "t1", hcEndpoint: join(dir, "hc.sock") }),

@@ -95,8 +95,6 @@ jobs:
       - run: npm run validate
         env:
           PELEGATE_V040_TREE: ${{ runner.temp }}/v040/node_modules/@jszaday/pelegate
-          # The runner's default TMPDIR is a long /var/folders path, and a Unix socket path on macOS is limited to 104 bytes (NUL included).
-          TMPDIR: /private/tmp
         timeout-minutes: 10
 
   # What a user installs: pack both workspace packages, install the tarballs into an empty directory
