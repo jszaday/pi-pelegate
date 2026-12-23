@@ -56,27 +56,17 @@ export interface PrepareOptions {
    * token is not embedded.
    */
   boundary: string;
-  /** Unique marker for the file at an index; enables `transportText`. See `makeMarker`. */
-  markerFor?: (index: number) => string;
 }
 
 export interface PreparedAttachment {
   name: string;
   inline: boolean;
   text?: string;
-  marker?: string;
 }
 
 export interface PreparedMessage {
   text: string;
-  /** Like `text`, with each embedded file's content replaced by its marker. */
-  transportText?: string;
   attachments: PreparedAttachment[];
-}
-
-/** A control marker that stands for one attachment's bytes in transport text. */
-export function makeMarker(uuid: string): string {
-  return `pelegate-attachment-${uuid}`;
 }
 
 const HEX = 16; // pelegate-protocol: radix of the &#x..; character reference
@@ -176,7 +166,6 @@ export function prepareMessage(
       { actual: measure(base), limit: options.limitBytes },
     );
   }
-  const transport = [...sections];
   const attachments: PreparedAttachment[] = files.map((file) => ({
     name: escapeMessageName(file.name),
     inline: false,
@@ -228,23 +217,16 @@ export function prepareMessage(
       if (failure) return failure;
       continue;
     }
-    const marker = options.markerFor?.(index);
-    transport[index] = renderMessageFile(file, {
-      content: marker ?? content,
-      boundary: options.boundary,
-    });
     attachments[index] = {
       name: attachments[index]!.name,
       inline: true,
       text: content,
-      ...(marker !== undefined ? { marker } : {}),
     };
   }
   return {
     ok: true,
     value: {
       text: assemble(heading, text, sections, order),
-      ...(options.markerFor ? { transportText: assemble(heading, text, transport, order) } : {}),
       attachments,
     },
   };

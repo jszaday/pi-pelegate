@@ -7,26 +7,17 @@ import {
   serviceWorld,
 } from "../../../test/support/service-harness.ts";
 import { isHcError, isHcErrorKind } from "./hc-errors.ts";
-import { agentLabels, readAgentLabels } from "./hc-labels.ts";
+import { agentLabels } from "./hc-labels.ts";
 import { findOwnedAgent, listOwnedAgents } from "./owned-agents.ts";
 import { makeHcError } from "../../../test/support/fake-hc.ts";
 
-test("hc labels round-trip; any missing or empty label yields undefined", () => {
-  const values = { runId: RUN_ID, ownerSessionId: "o", scopeId: "s", label: "w" };
-  const labels = agentLabels(values);
-  assert.deepEqual(Object.keys(labels).sort(), [
-    "pelegate.label",
-    "pelegate.owner",
-    "pelegate.run",
-    "pelegate.scope",
-  ]);
-  assert.deepEqual(readAgentLabels(labels), values);
-  for (const key of Object.keys(labels)) {
-    assert.equal(readAgentLabels({ ...labels, [key]: "" }), undefined, key);
-    const { [key]: _drop, ...rest } = labels;
-    assert.equal(readAgentLabels(rest), undefined, key);
-  }
-  assert.equal(readAgentLabels(undefined), undefined);
+test("agentLabels writes each value under its own hc label", () => {
+  assert.deepEqual(agentLabels({ runId: RUN_ID, ownerSessionId: "o", scopeId: "s", label: "w" }), {
+    "pelegate.run": RUN_ID,
+    "pelegate.owner": "o",
+    "pelegate.scope": "s",
+    "pelegate.label": "w",
+  });
 });
 
 test("isHcError recognises the structural error only", () => {

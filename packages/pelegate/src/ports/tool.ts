@@ -120,10 +120,3 @@ export interface CommandDef<C extends CommandContext = CommandContext> {
   complete?: (prefix: string) => readonly CommandCompletion[] | null;
   run(args: string, ctx: C, signal: AbortSignal | undefined): Promise<CommandResult>;
 }
-
-/**
- * Builds the context for one call. Called at execute time, not registration time, because
- * services start in `session_start`. Throws an Error with cause and action ("pelegate is not
- * started in this session; run /reload") when the runtime is not ready.
- */
-export type MakeContext<C, Info> = (info: Info) => C;

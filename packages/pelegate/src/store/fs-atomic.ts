@@ -9,7 +9,6 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
-  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -192,43 +191,12 @@ const TEMPORARY_FILE = /^\..+\.tmp$/;
 /**
  * Delete leftover `.<name>.<uuid>.tmp` regular files in `directory` last modified before
  * `olderThan` (epoch ms), the debris of a crash between temp creation and rename. A temp file
- * newer than the cutoff may be mid-write and is never touched; symlinks are never followed, and
- * a `directory` that is itself a symlink or not a directory is skipped (no names removed).
- * Returns the names removed.
+ * newer than the cutoff may be mid-write and is never touched; symlinks are never followed
+ * (lstat, never stat), and a `directory` that is itself a symlink or not a directory is skipped
+ * (no names removed). Returns the names removed. Every call returns to the event loop, so a long
+ * sweep never holds the main thread; `signal` ends the sweep early.
  * TODO(#48): the directory check runs once, then each name is unlinked by path, so a directory
  * swapped to a symlink in between could redirect an unlink; accepted while directories are private.
- */
-export function sweepStaleTemporaryFiles(directory: string, olderThan: number): string[] {
-  let names: string[];
-  try {
-    if (!lstatSync(directory).isDirectory()) return [];
-    names = readdirSync(directory);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
-  }
-  const removed: string[] = [];
-  for (const name of names) {
-    if (!TEMPORARY_FILE.test(name)) continue;
-    const path = join(directory, name);
-    try {
-      const info = lstatSync(path);
-      if (!info.isFile() || info.mtimeMs >= olderThan) continue;
-      unlinkSync(path);
-      removed.push(name);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-  }
-  return removed;
-}
-
-/**
- * `sweepStaleTemporaryFiles` on `node:fs/promises`: every call returns to the event loop, so a long
- * sweep never holds the main thread. Same rules: only regular `.<name>.<uuid>.tmp` files last modified
- * before `olderThan`, nothing through a symlink (lstat, never stat), and a `directory` that is a
- * link or not a directory is skipped. A directory swapped to a link between the check and an unlink
- * is the accepted race of #48, no wider than in the synchronous version. `signal` ends the sweep early.
  */
 export async function sweepStaleTemporaryFilesAsync(
   directory: string,

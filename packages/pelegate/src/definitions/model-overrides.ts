@@ -7,13 +7,6 @@ export type ModelOverrideSettings = Pick<
   "allowAgentModelOverrides" | "allowedAgentModels"
 >;
 
-export interface ModelRef {
-  provider: string;
-  id: string;
-}
-
-export const modelToken = (model: ModelRef): string => `${model.provider}/${model.id}`;
-
 /**
  * Whether `model` matches an `allowedAgentModels` pattern. `*` matches any run of characters,
  * `/` included (`anthropic/*`, `*haiku*`); every other character is literal and the match is
@@ -39,34 +32,6 @@ export function matchesModelPattern(pattern: string, model: string): boolean {
 /** Whether the allowlist admits `model`: any model when it is empty, else one pattern must match. */
 const listAllows = (patterns: readonly string[], model: string): boolean =>
   patterns.length === 0 || patterns.some((pattern) => matchesModelPattern(pattern, model));
-
-/**
- * Models an assignment may request. Empty when overrides are off. Tokens that collide
- * case-insensitively are dropped (pi compares model references case-insensitively, so a public
- * token could not pick one). With `allowedAgentModels` set, only tokens matching one of its
- * patterns remain; otherwise the pi-scoped models (`scoped`, empty means no scope) bound the choice.
- */
-export function allowedOverrideModels(
-  available: readonly ModelRef[],
-  scoped: readonly ModelRef[],
-  settings: ModelOverrideSettings,
-): ModelRef[] {
-  if (!settings.allowAgentModelOverrides) return [];
-  const configured = settings.allowedAgentModels;
-  const tokenCounts = new Map<string, number>();
-  for (const model of available) {
-    const token = modelToken(model).toLowerCase();
-    tokenCounts.set(token, (tokenCounts.get(token) ?? 0) + 1);
-  }
-  return available.filter((model) => {
-    const token = modelToken(model);
-    if (tokenCounts.get(token.toLowerCase()) !== 1) return false;
-    return configured.length > 0
-      ? listAllows(configured, token)
-      : scoped.length === 0 ||
-          scoped.some(({ provider, id }) => provider === model.provider && id === model.id);
-  });
-}
 
 /**
  * Throws unless an assignment may request `model` under `settings`. This checks the settings gate

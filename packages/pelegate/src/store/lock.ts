@@ -1,6 +1,6 @@
 // Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: storage-path coupling replaced by an explicit locks directory, coordinator admission dropped (out of scope), tunable wait/poll lifted to settings, numeric literals named and annotated (herdsman lock.ts used no proper-lockfile).
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
-import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { basename, dirname, join } from "node:path";
 import { HOST_ID_RULE, isHostId, isRunId, staleHostRecovery } from "../journal/format.ts";
@@ -53,67 +53,6 @@ export type ProcessLockClaim = { pid: number; id: string };
  * records stay exactly {pid, id} (plus linuxBirth) and an older build never meets another shape.
  */
 export type JournalLockOwner = { runId: string; hostId: string };
-
-/** Lock directories live directly under `locksDir`, which the caller owns and resolves. */
-export function assignmentLockPath(locksDir: string, mailbox: string): string {
-  return join(locksDir, `assignment-${createHash("sha256").update(mailbox).digest("hex")}`);
-}
-
-export function sessionActivationLockPath(locksDir: string, canonicalSessionPath: string): string {
-  return join(
-    locksDir,
-    `session-${createHash("sha256").update(canonicalSessionPath).digest("hex")}`,
-  );
-}
-
-export function claimAssignmentLock(locksDir: string, mailbox: string): () => void {
-  return claimProcessLock(assignmentLockPath(locksDir, mailbox), {
-    name: "managed assignment",
-    occupiedMessage: "Managed assignment is already changing",
-  });
-}
-
-export function tryClaimAssignmentLock(
-  locksDir: string,
-  mailbox: string,
-): (() => void) | undefined {
-  try {
-    return claimAssignmentLock(locksDir, mailbox);
-  } catch (error) {
-    if (error instanceof ProcessLockOccupiedError) return undefined;
-    throw error;
-  }
-}
-
-/** Wait bounds come from `lock.assignmentWaitMs` and `lock.assignmentPollMs`. */
-export type AssignmentWaitOptions = { waitMs: number; pollMs: number };
-
-export async function waitForAssignmentLock(
-  locksDir: string,
-  mailbox: string,
-  wait: AssignmentWaitOptions,
-  signal?: AbortSignal,
-): Promise<(() => void) | undefined> {
-  const deadline = performance.now() + wait.waitMs;
-  while (true) {
-    signal?.throwIfAborted();
-    const release = tryClaimAssignmentLock(locksDir, mailbox);
-    if (release) return release;
-    const remaining = deadline - performance.now();
-    if (remaining <= 0) return undefined;
-    await delay(Math.min(wait.pollMs, remaining), undefined, { signal });
-  }
-}
-
-export function claimSessionActivationLock(
-  locksDir: string,
-  canonicalSessionPath: string,
-): () => void {
-  return claimProcessLock(sessionActivationLockPath(locksDir, canonicalSessionPath), {
-    name: "session activation",
-    occupiedMessage: "The exact Pi session is already being activated",
-  });
-}
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
@@ -445,11 +384,6 @@ export function readJournalLockStatus(
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw new ProcessLockUnverifiableError(`Unable to verify ${name}`, { cause: error });
   }
-}
-
-/** Observe an optional lock beneath an already validated Manager authority path. */
-export function readManagerLockStatus(path: string, name = "Manager supervision lease") {
-  return readOptionalProcessLockStatus(path, name, true);
 }
 
 export function acquireProcessLock(
