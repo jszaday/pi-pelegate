@@ -65,6 +65,7 @@ function expect(condition: boolean, message: string): void {
 async function registryInstall(version: string, pelegateTarball: string): Promise<void> {
   const stub = spawn(process.execPath, [join(root, "scripts", "registry-stub.ts")], {
     stdio: ["ignore", "pipe", "inherit"],
+    env: baseEnv,
   });
   try {
     const url = await new Promise<string>((resolve, reject) => {

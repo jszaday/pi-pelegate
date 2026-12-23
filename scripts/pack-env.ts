@@ -22,7 +22,7 @@ const SHORT_BASE = "/tmp";
  * works, and returns its real path. The default candidates are `/tmp` (`/private/tmp` on macOS), then
  * `os.tmpdir()`: the hc sockets the installed CLI is given live under the directory, and a default macOS
  * `TMPDIR` (`/var/folders/..`) leaves too little room for them. A candidate that is missing, unreadable or
- * read-only is skipped; if none works, the last error is thrown with the candidates named. Real paths keep
+ * read-only is skipped; if none works, an error names every candidate with its cause. Real paths keep
  * path comparisons exact when a base is a symlink.
  *
  * This does not reuse `shortRoot` (`packages/pelegate/test/support/short-root.ts`): that helper needs a test
@@ -32,15 +32,15 @@ export function shortWorkDir(
   prefix: string,
   candidates: readonly string[] = [SHORT_BASE, tmpdir()],
 ): string {
-  let last: unknown;
+  const errors: string[] = [];
   for (const candidate of candidates) {
     try {
       return realpathSync(mkdtempSync(join(realpathSync(candidate), prefix)));
     } catch (error) {
-      last = error;
+      errors.push(`${candidate}: ${String(error)}`);
     }
   }
   throw new Error(
-    `cannot create a work directory under ${candidates.join(" or ")}: ${String(last)}. Action: make one of them writable, or set TMPDIR to a writable directory.`,
+    `cannot create a work directory under any of ${candidates.join(", ")} (${errors.join("; ")}). Action: make /tmp writable, or set TMPDIR to a writable directory if /tmp is unavailable.`,
   );
 }

@@ -60,13 +60,32 @@ test("shortWorkDir skips an unwritable base and uses the next", (t) => {
   assert.ok(work.startsWith(`${dir}/w-`), work);
 });
 
-test("shortWorkDir names the candidates and an action when none works", (t) => {
+test("shortWorkDir names every candidate with its cause, and an action, when none works", (t) => {
   const dir = scratch(t);
-  assert.throws(() => shortWorkDir("w-", [join(dir, "a"), join(dir, "b")]), /a or .*b.*Action:/s);
+  assert.throws(
+    () => shortWorkDir("w-", [join(dir, "a"), join(dir, "b")]),
+    (error: Error) =>
+      /a: .*ENOENT/.test(error.message) &&
+      /b: .*ENOENT/.test(error.message) &&
+      /Action: make \/tmp writable, or set TMPDIR/.test(error.message),
+  );
 });
 
-test("shortWorkDir defaults to a short base", (t) => {
+test("shortWorkDir defaults to /tmp even when TMPDIR names another directory", (t) => {
+  let tmp: string;
+  try {
+    tmp = realpathSync("/tmp");
+  } catch {
+    return t.skip("/tmp does not exist on this host");
+  }
+  const dir = scratch(t);
+  const before = process.env.TMPDIR;
+  process.env.TMPDIR = dir;
+  t.after(() => {
+    if (before === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = before;
+  });
   const work = shortWorkDir("pe-");
   t.after(() => rmSync(work, { recursive: true, force: true }));
-  assert.ok(work.length < 40, work);
+  assert.ok(work.startsWith(`${tmp}/pe-`), work);
 });
