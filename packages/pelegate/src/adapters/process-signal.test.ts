@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
+import { setImmediate as yieldToLoop } from "node:timers/promises";
 import test from "node:test";
 import { createProcessSignaler, type ProcessSignalHost } from "./process-signal.ts";
 
@@ -111,6 +113,26 @@ test("signaler: a stat that becomes unreadable after the environ read is refused
   assert.deepEqual(killed, []);
 });
 
+/**
+ * Node emits `spawn` once the child's exec has begun, not once it has finished: a `/proc/<pid>/environ`
+ * read in that window is empty (the new address space has no environment yet) or still the parent's,
+ * so the signaler rightly refuses an unproven process (#438). Wait, bounded, until the child's own
+ * environment is readable.
+ */
+async function untilExecuted(pid: number, runId: string): Promise<void> {
+  const deadline = Date.now() + 10_000; // test-only bound, far above the microseconds exec takes
+  for (;;) {
+    try {
+      const environ = readFileSync(`/proc/${pid}/environ`, "latin1");
+      if (environ.split("\0").includes(`PELEGATE_RUN_ID=${runId}`)) return;
+    } catch {
+      // not readable yet
+    }
+    assert.ok(Date.now() < deadline, `pid ${pid} did not finish exec within the bound`);
+    await yieldToLoop();
+  }
+}
+
 test(
   "signaler: the real host proves a process by its own environment before it signals it",
   { skip: process.platform !== "linux" && "pids are only verified on Linux" },
@@ -119,6 +141,7 @@ test(
     t.after(() => void child.kill("SIGKILL"));
     const exited = once(child, "exit");
     await once(child, "spawn");
+    await untilExecuted(child.pid!, RUN);
     const signal = createProcessSignaler();
     const other = signal(child.pid!, "SIGTERM", "22222222-2222-4222-8222-222222222222");
     assert.equal(other.sent, false, "another run's process is left alone");
