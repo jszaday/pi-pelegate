@@ -15,7 +15,7 @@ export function launchModel(argv: readonly string[]): string | undefined {
   return found;
 }
 
-// TODO(#367): remove the launch marker once pi subscribes its interactive mode to the agent before
+// TODO(#435): remove the launch marker once pi subscribes its interactive mode to the agent before
 // it binds extensions at startup. Until then a child's first turn, if started from `session_start`,
 // runs before pi's status reporter listens, so pi reports `idle` (OSC 7501) for that whole turn.
 /**

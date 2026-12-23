@@ -40,7 +40,7 @@
 //   disposed adapter keeps
 //   answering the marker (`handled`, or the text the runtime already gave, which stays unmarked and
 //   may come again), unless it yields to another live copy (`dispose({ yieldLaunch: true })`).
-//   TODO(#367): remove once pi subscribes to the agent before binding extensions at startup.
+//   TODO(#435): remove once pi subscribes to the agent before binding extensions at startup.
 // - The model is reported as `provider/id`, as pi's `--model` flag spells it.
 // - Usage is summed over every entry of the session file the way pi's footer and `/session` sum
 //   it (`getSessionStats`, core/usage-totals.js in pi 1.8.0): assistant messages, tool results
