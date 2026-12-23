@@ -24,13 +24,3 @@ export function agentLabels(values: AgentLabelValues): HcLabels {
     [LABEL_LABEL]: values.label,
   };
 }
-
-/** The parsed set, or `undefined` when any of the four labels is missing or empty. */
-export function readAgentLabels(labels: HcLabels | undefined): AgentLabelValues | undefined {
-  const runId = labels?.[LABEL_RUN];
-  const ownerSessionId = labels?.[LABEL_OWNER];
-  const scopeId = labels?.[LABEL_SCOPE];
-  const label = labels?.[LABEL_LABEL];
-  if (!runId || !ownerSessionId || !scopeId || !label) return undefined;
-  return { runId, ownerSessionId, scopeId, label };
-}

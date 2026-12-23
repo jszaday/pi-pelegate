@@ -67,6 +67,28 @@ test("approval: a held call writes a request with the full args and the state fi
   assert.equal(fx.session.injections.length, 1, "an answer is never injected into the session");
 });
 
+test("approval #425: an answer releases its call once although no mark can be saved", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  const { verdict, id } = await holdCall(fx);
+  const real = fx.w.store.markProcessed.bind(fx.w.store);
+  fx.w.store.markProcessed = async () => {
+    throw new Error("the mark could not be saved");
+  };
+  await fx.send.steer(fx.firstRequest, "adjust");
+  await fx.rt.poll();
+  const answer = await answerCall(fx, id, { scope: "once" });
+  await fx.rt.poll();
+  assert.deepEqual(await verdict, { allow: true });
+  const { childRetryMs } = fx.rt.effectiveSettings().mailbox;
+  await fx.w.clock.advanceAsync(childRetryMs * 3);
+  assert.equal(fx.state().lastAck?.recordId, answer);
+  assert.equal(fx.state().lastAck?.accepted, true, "a retry does not turn it into a refusal");
+  fx.w.store.markProcessed = real;
+  await fx.w.clock.advanceAsync(childRetryMs);
+  assert.equal(fx.w.store.isProcessed(fx.mailbox, "child", answer), true);
+});
+
 test("approval R2: an answer is not held behind an earlier queued prompt-type record", async (t) => {
   const fx = await fixture(t);
   ready(fx.startup);
