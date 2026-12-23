@@ -1002,8 +1002,88 @@ test("delivery #425: owed marks do not recreate a mailbox the owner removed", as
   await wake();
   fx.w.store.remove(fx.mailbox);
   marks.down = false;
-  await fx.w.clock.advanceAsync(retryMs * 3);
+  await fx.w.clock.advanceAsync(retryMs * 20);
   assert.equal(existsSync(fx.mailbox), false);
+  const retries = fx.w.logger.at("warn").filter((l) => /delivery failed, retrying/.test(l.message));
+  assert.equal(retries.length, 1, "the failed mark itself; the removed mailbox is not reported");
+});
+
+test("delivery #425: one read that finds no state does not forget an owed mark, so a finished request never runs again", async (t) => {
+  const { fx, marks, retryMs, marked, wake } = await watchedChild(t);
+  await fx.settle();
+  const second = await fx.send.request("the second thing");
+  marks.down = true;
+  await wake();
+  await fx.settle();
+  assert.equal(fx.state().completedRequestId, second);
+  assert.equal(marked(second), false);
+
+  const { store } = fx.w;
+  const readState = store.readState.bind(store);
+  store.readState = () => undefined;
+  await fx.w.clock.advanceAsync(retryMs);
+  store.readState = readState;
+  const third = await fx.send.request("the third thing");
+  await wake();
+  assert.equal(fx.state().activeRequestId, undefined, "the third waits for the owed mark");
+  marks.down = false;
+  await fx.w.clock.advanceAsync(retryMs);
+  assert.equal(marked(second), true);
+  assert.equal(fx.state().activeRequestId, third);
+
+  await fx.rt.stop();
+  const next = new ChildRuntime({ ...fx.deps });
+  t.after(() => next.stop());
+  ready(await next.start());
+  await next.poll();
+  assert.equal(fx.session.injections.length, 3, "three requests, once each");
+});
+
+test("delivery #425: an owed mark is saved although a later record keeps failing", async (t) => {
+  const { fx, marks, retryMs, marked, wake } = await watchedChild(t);
+  const first = await fx.send.steer(fx.firstRequest, "adjust");
+  marks.down = true;
+  await wake();
+  marks.down = false;
+  fx.faults.writeState = Number.POSITIVE_INFINITY;
+  const second = await fx.send.steer(fx.firstRequest, "and then");
+  await fx.w.clock.advanceAsync(retryMs * 3);
+  assert.equal(marked(second.id), false, "its state write still fails");
+  assert.equal(marked(first.id), true);
+  fx.faults.writeState = 0;
+  await fx.w.clock.advanceAsync(retryMs);
+  assert.equal(marked(second.id), true);
+  assert.equal(fx.session.injections.length, 3, "request and two steers, once each");
+});
+
+test("interrupt #425: while a mark is owed, the abort does not wait for the interrupt's own save", async (t) => {
+  const { fx, marks, retryMs, wake } = await watchedChild(t);
+  fx.session.idle = false;
+  const steer = await fx.send.steer(fx.firstRequest, "adjust");
+  marks.broken = steer.id;
+  await wake();
+  let open!: () => void;
+  marks.gate = new Promise((resolve) => (open = resolve)); // a save that is slow, not failing
+  t.after(open);
+  await fx.send.interrupt(fx.firstRequest, "stop that");
+  await fx.w.clock.advanceAsync(retryMs);
+  assert.equal(fx.session.aborts, 1);
+});
+
+test("delivery #425: a failed mark is retried with no wake from the mailbox", async (t) => {
+  const fx = await fixture(t, { start: false });
+  const { store, clock } = fx.w;
+  store.watch = () => () => undefined;
+  ready(await fx.rt.start());
+  const real = store.markProcessed.bind(store);
+  store.markProcessed = async () => {
+    throw new Error("the mark could not be saved");
+  };
+  const steer = await fx.send.steer(fx.firstRequest, "adjust");
+  await fx.rt.poll();
+  store.markProcessed = real;
+  await clock.advanceAsync(fx.rt.effectiveSettings().mailbox.childRetryMs);
+  assert.equal(store.isProcessed(fx.mailbox, "child", steer.id), true);
 });
 
 test("delivery: a poll while a mark is being saved injects nothing twice, and stop waits for the mark (#190)", async (t) => {

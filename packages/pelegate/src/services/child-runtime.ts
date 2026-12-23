@@ -309,6 +309,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
    * they fail and are retried together. They stay in `#processed`: nothing takes effect twice.
    */
   readonly #unmarked = new Set<string>();
+  /** Why the last save failed; set while a retry of the owed marks is due. */
   #markError: unknown;
   readonly #retired = new Set<string>();
   readonly #listeners = new Set<() => void>();
@@ -1332,15 +1333,19 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     try {
       do {
         this.#tickAgain = false;
-        await this.#pass();
-        if (owed && !this.#guard.disposed) {
-          owed = false;
-          await this.#saveOwedMarks();
-          // A request may have waited for them.
-          this.#tickAgain = true;
+        try {
+          await this.#pass();
+        } finally {
+          // Also after a failed pass: the record that fails now is not the one that is owed.
+          if (owed && !this.#guard.disposed) {
+            owed = false;
+            await this.#saveOwedMarks();
+            // A request may have waited for them.
+            if (this.#unmarked.size === 0) this.#tickAgain = true;
+          }
         }
       } while (this.#tickAgain && !this.#guard.disposed);
-      if (this.#unmarked.size > 0) throw this.#markError;
+      if (this.#markError !== undefined) throw this.#markError;
     } catch (error) {
       // R4: nothing was marked for the failing record, so the next tick retries it. A broken logger
       // must not reject the pass (poll and start await it), nor cost the retry.
@@ -1524,14 +1529,20 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     this.#injected.delete(id);
   }
 
-  /** Saves the owed marks, oldest first; the first failure ends it and leaves the rest owed. */
+  /** Saves the owed marks, oldest first. The first failure leaves the rest owed. Never rejects. */
   async #saveOwedMarks(): Promise<void> {
-    // The owner removed the mailbox (stop_agent); a mark would recreate it as an orphan.
-    if (!this.#readState()) return this.#unmarked.clear();
-    for (const id of this.#unmarked) {
-      await this.#deps.store.markProcessed(this.#mailbox, "child", id);
-      this.#unmarked.delete(id);
-      if (this.#guard.disposed) return;
+    this.#markError = undefined;
+    try {
+      // No state: the owner removed the mailbox (stop_agent), and a mark would recreate it as an
+      // orphan; or one read missed it. So the marks stay owed, but only a wake tries them again.
+      if (!this.#readState()) return;
+      for (const id of this.#unmarked) {
+        await this.#deps.store.markProcessed(this.#mailbox, "child", id);
+        this.#unmarked.delete(id);
+        if (this.#guard.disposed) return;
+      }
+    } catch (error) {
+      this.#markError = error;
     }
   }
 
