@@ -7,9 +7,7 @@ import {
   chooseLabel,
   correlate,
   deriveLabel,
-  findAsk,
   formatResultRef,
-  hasResult,
   isValidLabel,
   LABEL_MAX_LENGTH,
   parseResultRef,
@@ -128,10 +126,6 @@ test("correlate groups records by request id and keeps the latest result", () =>
   assert.equal(thread.request?.id, REQ);
   assert.equal(thread.others.length, 2);
   assert.equal(thread.result?.createdAt, 10, "an older replayed result does not replace a newer");
-  assert.equal(hasResult(thread), true);
-  assert.equal(findAsk(thread, ASK)?.question, "q");
-  assert.equal(findAsk(thread, REQ), undefined);
-  assert.equal(hasResult(undefined), false);
 });
 
 test("requestIdOf: a request is its own id, peers have none", () => {

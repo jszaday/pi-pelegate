@@ -55,54 +55,11 @@ export type ProcessLockClaim = { pid: number; id: string };
 export type JournalLockOwner = { runId: string; hostId: string };
 
 /** Lock directories live directly under `locksDir`, which the caller owns and resolves. */
-export function assignmentLockPath(locksDir: string, mailbox: string): string {
-  return join(locksDir, `assignment-${createHash("sha256").update(mailbox).digest("hex")}`);
-}
-
 export function sessionActivationLockPath(locksDir: string, canonicalSessionPath: string): string {
   return join(
     locksDir,
     `session-${createHash("sha256").update(canonicalSessionPath).digest("hex")}`,
   );
-}
-
-export function claimAssignmentLock(locksDir: string, mailbox: string): () => void {
-  return claimProcessLock(assignmentLockPath(locksDir, mailbox), {
-    name: "managed assignment",
-    occupiedMessage: "Managed assignment is already changing",
-  });
-}
-
-export function tryClaimAssignmentLock(
-  locksDir: string,
-  mailbox: string,
-): (() => void) | undefined {
-  try {
-    return claimAssignmentLock(locksDir, mailbox);
-  } catch (error) {
-    if (error instanceof ProcessLockOccupiedError) return undefined;
-    throw error;
-  }
-}
-
-/** Wait bounds come from `lock.assignmentWaitMs` and `lock.assignmentPollMs`. */
-export type AssignmentWaitOptions = { waitMs: number; pollMs: number };
-
-export async function waitForAssignmentLock(
-  locksDir: string,
-  mailbox: string,
-  wait: AssignmentWaitOptions,
-  signal?: AbortSignal,
-): Promise<(() => void) | undefined> {
-  const deadline = performance.now() + wait.waitMs;
-  while (true) {
-    signal?.throwIfAborted();
-    const release = tryClaimAssignmentLock(locksDir, mailbox);
-    if (release) return release;
-    const remaining = deadline - performance.now();
-    if (remaining <= 0) return undefined;
-    await delay(Math.min(wait.pollMs, remaining), undefined, { signal });
-  }
 }
 
 export function claimSessionActivationLock(
@@ -445,11 +402,6 @@ export function readJournalLockStatus(
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw new ProcessLockUnverifiableError(`Unable to verify ${name}`, { cause: error });
   }
-}
-
-/** Observe an optional lock beneath an already validated Manager authority path. */
-export function readManagerLockStatus(path: string, name = "Manager supervision lease") {
-  return readOptionalProcessLockStatus(path, name, true);
 }
 
 export function acquireProcessLock(

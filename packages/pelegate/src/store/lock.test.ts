@@ -1,4 +1,4 @@
-// Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: assignment calls take an explicit locks directory, wait-lock tests added.
+// Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: assignment-lock tests removed with the assignment lock.
 import assert, { deepEqual, equal, throws } from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import {
@@ -19,14 +19,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test, type TestContext } from "node:test";
 import {
-  claimAssignmentLock,
-  waitForAssignmentLock,
   acquireProcessLock,
   claimProcessLock,
   ProcessLockOccupiedError,
   ProcessLockUnverifiableError,
   readLiveProcessLock,
-  readManagerLockStatus,
   readOptionalProcessLockStatus,
   readProcessLockStatus,
 } from "./lock.ts";
@@ -681,7 +678,7 @@ test("an empty lock directory with unsafe mode fails closed for integrity-verifi
     mkdirSync(path, 0o700);
     chmodSync(path, 0o777);
     throws(() => acquireProcessLock(path, { verifyIntegrity: true }), /Unable to verify/);
-    throws(() => readManagerLockStatus(path), /Unable to verify/);
+    throws(() => readOptionalProcessLockStatus(path, "lock", true), /Unable to verify/);
     lstatSync(path);
     chmodSync(path, 0o700);
     acquireProcessLock(path, { verifyIntegrity: true }).release();
@@ -762,70 +759,6 @@ function assertOccupied(path: string): void {
   );
 }
 
-test("waitForAssignmentLock acquires once the holder releases", async () => {
-  const locks = mkdtempSync(join(tmpdir(), "pelegate-wait-"));
-  try {
-    const release = claimAssignmentLock(locks, "mailbox-a");
-    setTimeout(release, 30);
-    const acquired = await waitForAssignmentLock(locks, "mailbox-a", {
-      waitMs: 5000,
-      pollMs: 5,
-    });
-    equal(typeof acquired, "function");
-    acquired!();
-  } finally {
-    rmSync(locks, { recursive: true, force: true });
-  }
-});
-
-test("waitForAssignmentLock returns undefined after waitMs while the lock stays held", async () => {
-  const locks = mkdtempSync(join(tmpdir(), "pelegate-wait-"));
-  const release = claimAssignmentLock(locks, "mailbox-b");
-  try {
-    const started = performance.now();
-    equal(
-      await waitForAssignmentLock(locks, "mailbox-b", {
-        waitMs: 50,
-        pollMs: 5,
-      }),
-      undefined,
-    );
-    equal(performance.now() - started >= 40, true);
-  } finally {
-    release();
-    rmSync(locks, { recursive: true, force: true });
-  }
-});
-
-test("waitForAssignmentLock honors abort", async () => {
-  const locks = mkdtempSync(join(tmpdir(), "pelegate-wait-"));
-  const release = claimAssignmentLock(locks, "mailbox-c");
-  try {
-    const controller = new AbortController();
-    setTimeout(() => controller.abort(), 20);
-    await assert.rejects(
-      waitForAssignmentLock(locks, "mailbox-c", { waitMs: 5000, pollMs: 5 }, controller.signal),
-      { name: "AbortError" },
-    );
-  } finally {
-    release();
-    rmSync(locks, { recursive: true, force: true });
-  }
-});
-
-test("assignment locks for different mailboxes are independent", () => {
-  const locks = mkdtempSync(join(tmpdir(), "pelegate-wait-"));
-  try {
-    const first = claimAssignmentLock(locks, "one");
-    const second = claimAssignmentLock(locks, "two");
-    throws(() => claimAssignmentLock(locks, "one"), ProcessLockOccupiedError);
-    first();
-    second();
-  } finally {
-    rmSync(locks, { recursive: true, force: true });
-  }
-});
-
 for (const [stage, afterListing] of [
   ["before listing", false],
   ["after listing", true],
@@ -876,7 +809,7 @@ test("a crash between retiring the stale owner and removing the directory strand
     );
     deepEqual(readdirSync(path), []);
     // Optional readers see no holder; only the claim-returning readers fail closed.
-    equal(readManagerLockStatus(path), undefined);
+    equal(readOptionalProcessLockStatus(path, "lock", true), undefined);
     equal(readOptionalProcessLockStatus(path), undefined);
     throws(() => readLiveProcessLock(path), /Unable to verify/);
     claimProcessLock(path)();

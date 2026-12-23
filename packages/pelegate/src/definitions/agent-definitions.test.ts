@@ -6,7 +6,6 @@ import {
   approvalToolNames,
   approvalWildcardProblem,
   asLeaf,
-  checkAgentReferences,
   composeFrontmatter,
   configuredThinking,
   configuredToolPolicy,
@@ -317,15 +316,6 @@ test("enabled defaults to true; summaries carry origin and model", () => {
   assert.equal(withDefaults(def({})).frontmatter.harness, "pi");
   assert.equal(withDefaults(def({ harness: "claude" })).frontmatter.harness, "claude");
   assert.equal("model" in summarize(withDefaults(def({ model: "  " }))), false);
-});
-
-test("agent references report missing and disabled targets", () => {
-  const all = [def({}, "scout"), def({ enabled: false }, "off")];
-  assert.deepEqual(checkAgentReferences(def({ agents: ["scout", "off", "ghost"] }), all), {
-    missing: ["ghost"],
-    disabled: ["off"],
-  });
-  assert.deepEqual(checkAgentReferences(def({}), all), { missing: [], disabled: [] });
 });
 
 test("harness accepts pi and claude and is a known field", () => {

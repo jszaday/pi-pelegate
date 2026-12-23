@@ -5,7 +5,6 @@ import { DEFAULTS } from "../settings/schema.ts";
 import {
   escapeMessageName,
   FILE_HANDOFF_GUIDANCE,
-  makeMarker,
   prepareMessage,
   renderMessageFile,
   summarizeAttachments,
@@ -125,23 +124,6 @@ test("the measure option decides what counts as fitting (serialized size)", () =
   const doubled = { ...options, limitBytes: 100, measure: (t: string) => t.length * 2 };
   assert.equal(prepareMessage("Task", "x".repeat(60), [], doubled).ok, false);
   assert.equal(prepareMessage("Task", "x".repeat(40), [], doubled).ok, true);
-});
-
-test("markers replace embedded content in transport text only", () => {
-  const prepared = ok(
-    prepareMessage("Task", "t", [file("/a", "secret body")], {
-      ...options,
-      markerFor: (i) => makeMarker(`id-${i}`),
-    }),
-  );
-  assert.ok(prepared.text.includes("secret body"));
-  assert.ok(prepared.transportText?.includes("pelegate-attachment-id-0"));
-  assert.ok(!prepared.transportText?.includes("secret body"));
-  assert.equal(prepared.attachments[0]?.marker, "pelegate-attachment-id-0");
-  assert.equal(
-    ok(prepareMessage("Task", "t", [file("/a", "b")], options)).transportText,
-    undefined,
-  );
 });
 
 test("names are escaped so a path cannot forge message structure", () => {
