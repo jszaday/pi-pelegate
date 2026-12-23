@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { createMigrationLock, journalMigrationLockPath } from "./journal-lock.ts";
-import { assignmentLockPath, sessionActivationLockPath } from "./lock.ts";
+import { assignmentLockPath } from "./lock.ts";
 
 const HOST = "host-a";
 const TICKET_WAIT_MS = 1000;
@@ -38,9 +38,8 @@ test("the migration lock name sits directly under the locks directory and matche
   const name = basename(path);
   assert.equal(name, "journal-migration");
   assert.notEqual(name, "retention-sweep");
-  assert.ok(!name.startsWith("assignment-") && !name.startsWith("session-"));
+  assert.ok(!name.startsWith("assignment-"));
   assert.notEqual(path, assignmentLockPath(locks, "journal-migration"));
-  assert.notEqual(path, sessionActivationLockPath(locks, "journal-migration"));
 });
 
 test("a claim stamps the run, a second claimant is busy, and release frees the lock", () => {
