@@ -20,6 +20,7 @@ All notable changes to this project are documented in this file. The format foll
 - CI runs `npm run validate` on macOS with Node 24 as an advisory job, so failures from native file watching and temp paths show up on a pull request without blocking it. (#139)
 - CI runs shellcheck and a denylist of GNU-only flags (`readlink -f`, `sed -i` without a suffix, `date -d`, `grep -P`, `xargs -r`) over the repository's shell scripts (`scripts/lint-shell.sh`). (#133)
 - CI lists the slowest test files, slowest first, in the log and the job summary of each `validate` run, so a file-level slowdown shows before it times out; each file is charged with the duration the runner reports for it, including tests that a shared helper registers, and a file that timed out or failed to load (which can get no such report) is listed with its file-level failure's duration, or else the sum of its top-level tests, marked as a lower bound that excludes tests a shared helper registers. The table is written when the test run ends, so a run that never ends (on Node 24, a hanging test that keeps the process alive) and is stopped by the job timeout has none. The test log is now in the spec format on both Node versions (Node 22 printed TAP when its output is not a terminal). (#120)
+- The cross-repo pi smoke installs `fd` and `rg` on the runner before it starts pi, so pi has nothing to download at first start; the harness could send its prompt while pi was downloading them, and the run timed out. (#169)
 
 ### Changed
 

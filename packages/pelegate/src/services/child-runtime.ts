@@ -452,7 +452,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
 
   start(signal?: AbortSignal): Promise<ChildStartup> {
     if (this.#startPromise) return this.#startPromise;
-    // TODO(#367): remove the launch turn once pi subscribes to the agent before binding extensions.
+    // TODO(#435): remove the launch turn once pi subscribes to the agent before binding extensions.
     // Registered before the first await, so a host that asks early finds it.
     const turn: LaunchTurn = {
       take: () => this.#launchText(),
@@ -1599,7 +1599,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
   #inject(record: OwnerToChildRecord, mode: "prompt" | "steer"): boolean {
     if (this.#injected.has(record.id)) return true;
     const text = injectedText(record, this.#deps.identity.depth);
-    // TODO(#367): the first record goes to the launch turn while pi's startup order needs it.
+    // TODO(#435): the first record goes to the launch turn while pi's startup order needs it.
     const slot = this.#launch;
     if (slot?.state === "open") return this.#holdForLaunch(slot, record, text);
     this.#deps.session.sendUserMessage(text, mode);

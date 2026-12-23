@@ -54,6 +54,15 @@ jobs:
           install -m 755 "$RUNNER_TEMP/hc/herdr-core" "$HOME/.local/bin/herdr-core"
           ln -sf herdr-core "$HOME/.local/bin/hc"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      # pi downloads `fd` and `rg` at first start when it finds neither, and the smoke harness can send
+      # its prompt before that finishes, which loses the prompt (#169). pi accepts `fd` or `fdfind` and
+      # `rg` on PATH (`systemBinaryNames` in its tools-manager), so installing them skips the download.
+      - name: Install fd and rg so pi has nothing to download at start
+        timeout-minutes: 3
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fd-find ripgrep
+          fdfind --version && rg --version
       - run: hc --version && pi --version
       - run: npm run smoke:pi-bg
         timeout-minutes: 8
