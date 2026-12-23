@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
-import { setImmediate as yieldToLoop } from "node:timers/promises";
+import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 import { createProcessSignaler, type ProcessSignalHost } from "./process-signal.ts";
 
@@ -114,22 +114,26 @@ test("signaler: a stat that becomes unreadable after the environ read is refused
 });
 
 /**
- * Node emits `spawn` once the child's exec has begun, not once it has finished: a `/proc/<pid>/environ`
- * read in that window is empty (the new address space has no environment yet) or still the parent's,
- * so the signaler rightly refuses an unproven process (#438). Wait, bounded, until the child's own
- * environment is readable.
+ * Observed (#438): one `/proc/<pid>/environ` read right after `spawn` came back empty, so the signaler
+ * refused a matching run id. Likely the child's exec was still in progress. Wait, bounded, until the
+ * child's own environment carries the run id; the assertion reports the last read if it never does.
  */
 async function untilExecuted(pid: number, runId: string): Promise<void> {
   const deadline = Date.now() + 10_000; // test-only bound, far above the microseconds exec takes
+  let last = "unreadable";
   for (;;) {
     try {
       const environ = readFileSync(`/proc/${pid}/environ`, "latin1");
       if (environ.split("\0").includes(`PELEGATE_RUN_ID=${runId}`)) return;
-    } catch {
-      // not readable yet
+      last = environ === "" ? "empty" : `${environ.length} bytes without the run id`;
+    } catch (error) {
+      last = `unreadable (${error instanceof Error ? error.message : String(error)})`;
     }
-    assert.ok(Date.now() < deadline, `pid ${pid} did not finish exec within the bound`);
-    await yieldToLoop();
+    assert.ok(
+      Date.now() < deadline,
+      `pid ${pid} did not carry the run id within the bound; last environ read: ${last}`,
+    );
+    await sleep(5);
   }
 }
 
