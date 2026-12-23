@@ -101,6 +101,7 @@ test("assertIsolated refuses each leak with a cause and an action", (t) => {
 // boundary on this platform: the longest session name hc-endpoint accepts passes the guard, one
 // byte more is refused by both.
 test("assertIsolated and hc-endpoint accept and refuse the same socket path lengths", (t) => {
+  useShortTmpdir(t);
   const iso = isolatedEnv(parent, 1000);
   t.after(() => rmSync(iso.dirs.base, { recursive: true, force: true }));
   const fs = {
