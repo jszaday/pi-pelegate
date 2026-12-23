@@ -256,7 +256,7 @@ test("a Claude owner that vouches for the project loads its settings and definit
   assert.ok(!x.labelRemovals().includes(true), "and leaves them on the terminal");
 });
 
-test("a Claude owner that does not vouch for the project loads neither, and SIGTERM closes it", async (t) => {
+test("a Claude owner that does not vouch for the project loads neither, and SIGTERM ends it cleanly", async (t) => {
   const x = await ownerSession(t, {});
   const tools = await x.tools();
   assert.ok(tools.includes("list_peers"), "the project's peers.enabled is ignored");
@@ -264,5 +264,5 @@ test("a Claude owner that does not vouch for the project loads neither, and SIGT
   assert.equal(out.isError, true, out.text);
   assert.match(out.text, /No enabled agent definition/);
   assert.doesNotMatch(x.stderr(), /\(project\)/, "settings it does not use are not reported");
-  assert.deepEqual(await x.terminate(), [0, null], `it shuts down in order: ${x.stderr()}`);
+  assert.deepEqual(await x.terminate(), [0, null], `it exits cleanly: ${x.stderr()}`);
 });

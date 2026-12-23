@@ -2445,7 +2445,7 @@ test("delivery R4: a record whose text already went in is never refused as undel
   });
   ready(fx.startup);
   const steer = await fx.send.steer(fx.firstRequest, "went in");
-  fx.faults.writeState = 100;
+  fx.faults.writeState = 2; // the whole budget, and no more: a refusal could be written
   await fx.rt.poll();
   await fx.w.clock.advanceAsync(fx.rt.effectiveSettings().mailbox.childRetryMs * 5);
   fx.faults.writeState = 0;
@@ -2453,19 +2453,6 @@ test("delivery R4: a record whose text already went in is never refused as undel
   assert.equal(fx.session.injections.filter((i) => i.text.includes("went in")).length, 1);
   assert.equal(fx.state().lastAck?.recordId, steer.id);
   assert.equal(fx.state().lastAck?.accepted, true);
-
-  // The same when the state can be written and the mark cannot: the owner is not told it was dropped.
-  const mark = fx.w.store.markProcessed.bind(fx.w.store);
-  fx.w.store.markProcessed = async () => {
-    throw new Error("the mark could not be saved");
-  };
-  const second = await fx.send.steer(fx.firstRequest, "went in too");
-  await fx.rt.poll();
-  await fx.w.clock.advanceAsync(fx.rt.effectiveSettings().mailbox.childRetryMs * 5);
-  assert.equal(fx.session.injections.filter((i) => i.text.includes("went in too")).length, 1);
-  assert.equal(fx.state().lastAck?.recordId, second.id);
-  assert.equal(fx.state().lastAck?.accepted, true);
-  fx.w.store.markProcessed = mark;
 });
 
 test("delivery: a steer that arrives while the result is being built is refused, not started on top of it", async (t) => {

@@ -208,7 +208,7 @@ test("pi loop: a held call waits, then an approval runs the real tool", async ()
   };
   // The hold ends after a few turns of the event loop's timers, in which pi could go on if it did not
   // wait. The turn cannot finish before the approval, and the real tool ran (its output is in the
-  // result), so it ran only after it.
+  // result), so it ran only after it. A time limit on holds longer than these turns would go unnoticed.
   const hold = async (): Promise<ApprovalVerdict> => {
     pendingId = "approval-1";
     order.push("held");
