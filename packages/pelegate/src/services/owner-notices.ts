@@ -121,6 +121,7 @@ export class CoalescingNotifier implements Notifier, Lifecycle {
     this.#timer = undefined;
     this.#check?.cancel();
     this.#check = undefined;
+    this.#guard.dispose(); // before the flush, so a notice that its receipt queues is sent at once
     try {
       this.#flush();
     } catch (error) {
@@ -131,7 +132,6 @@ export class CoalescingNotifier implements Notifier, Lifecycle {
       this.#deps.logger.error(text);
       this.#deps.inner.alert(text, "error");
     }
-    this.#guard.dispose();
   }
 
   /**
@@ -208,9 +208,10 @@ export class CoalescingNotifier implements Notifier, Lifecycle {
   /** Throws when the wrapped notifier does; the notices stay queued. */
   #flush(): void {
     if (this.#pending.length === 0) return;
-    const queued = [...this.#pending]; // a copy: a receipt that re-enters `deliver` adds to the queue
+    // Taken before the call: a receipt may fire inside `inner.deliver` and re-enter `deliver`.
+    const queued = this.#pending;
+    this.#pending = [];
     const merged = mergeNotices(queued.map((q) => q.notice));
-    // A receipt may fire inside `inner.deliver`, so settle and drop only what was sent.
     // Exactly one of receipt and failure is forwarded, once.
     let settled = false;
     const forward = (what: string, call: (q: Queued) => void) => {
@@ -226,12 +227,16 @@ export class CoalescingNotifier implements Notifier, Lifecycle {
         }
       }
     };
-    this.#deps.inner.deliver(
-      merged,
-      () => forward("receipt", (q) => q.onDelivered?.()),
-      (error) => forward("failure", (q) => q.onFailed?.(error)),
-    );
-    this.#pending = this.#pending.slice(queued.length);
+    try {
+      this.#deps.inner.deliver(
+        merged,
+        () => forward("receipt", (q) => q.onDelivered?.()),
+        (error) => forward("failure", (q) => q.onFailed?.(error)),
+      );
+    } catch (error) {
+      this.#pending = [...queued, ...this.#pending];
+      throw error;
+    }
     this.#attempts = 0;
   }
 

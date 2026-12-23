@@ -249,13 +249,33 @@ test("receipt: every merged notice's receipt fires, in order, only when the inne
   assert.deepEqual(order, ["one", "two"], "once each");
 });
 
-test("receipt: a notice queued by a receipt that fires inside the delivery is sent next, not taken for sent", (t) => {
-  const { w, notifier, windowMs } = build(t);
+/** Delivers "one", whose receipt delivers "two" as the peer service does; gives the receipts seen. */
+function chain(notifier: CoalescingNotifier): string[] {
   const received: string[] = [];
   notifier.deliver(notice({ content: "one" }), () => {
     received.push("one");
     notifier.deliver(notice({ content: "two" }), () => received.push("two"));
   });
+  return received;
+}
+
+test("receipt: a notice queued by a receipt inside the delivery is sent once with coalescing off, and by a stop", async (t) => {
+  for (const stopped of [false, true]) {
+    const { w, notifier } = build(t, stopped ? {} : { mailbox: { noticeCoalesceMs: 0 } });
+    const received = chain(notifier);
+    if (stopped) await notifier.stop();
+    assert.deepEqual(
+      w.notifier.delivered.map((n) => n.content),
+      ["one", "two"],
+    );
+    assert.deepEqual(received, ["one", "two"]);
+    assert.equal(notifier.pending(), 0);
+  }
+});
+
+test("receipt: a notice queued by a receipt that fires inside the delivery is sent next, not taken for sent", (t) => {
+  const { w, notifier, windowMs } = build(t);
+  const received = chain(notifier);
   w.clock.advance(windowMs);
   assert.deepEqual(received, ["one"], "no receipt for what was not sent");
   assert.equal(notifier.pending(), 1);
