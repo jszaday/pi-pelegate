@@ -441,22 +441,6 @@ export function summarize(definition: ResolvedDefinition): DefinitionSummary {
   };
 }
 
-/** Names in `agents` that no definition in `all` provides. Disabled ones are reported separately. */
-export function checkAgentReferences(
-  definition: AgentDefinition,
-  all: readonly AgentDefinition[],
-): { missing: string[]; disabled: string[] } {
-  const byName = new Map(all.map((candidate) => [candidate.name, candidate]));
-  const missing: string[] = [];
-  const disabled: string[] = [];
-  for (const reference of definition.frontmatter.agents ?? []) {
-    const target = byName.get(reference);
-    if (!target) missing.push(reference);
-    else if (!definitionEnabled(target)) disabled.push(reference);
-  }
-  return { missing, disabled };
-}
-
 export function configuredModel(frontmatter: DefinitionFrontmatter): string | undefined {
   return typeof frontmatter.model === "string" && frontmatter.model.trim()
     ? frontmatter.model

@@ -2,32 +2,19 @@
 //
 // Request/result correlation and label rules. Pure: no I/O, no time.
 
-import { UUID_PATTERN } from "../kinds/patterns.ts";
 import {
   formatResultRef,
   isValidLabel,
   parseResultRef,
   type ResultRef,
 } from "../kinds/result-ref.ts";
-import type {
-  AnyRecord,
-  ApprovalRequestRecord,
-  AskRecord,
-  RequestRecord,
-  ResultRecord,
-} from "../ports/records.ts";
+import type { AnyRecord, RequestRecord, ResultRecord } from "../ports/records.ts";
 
 /** Longest agent label. Must agree with LABEL_PATTERN (a test pins that). */
 export const LABEL_MAX_LENGTH = 32; // pelegate-protocol: the label pattern allows 1 + 31 characters
 
-const UUID_RE = new RegExp(UUID_PATTERN);
-
 // One implementation of the ref format lives in kinds/result-ref.ts; core re-exports it.
 export { formatResultRef, isValidLabel, parseResultRef, type ResultRef };
-
-export function isRequestId(value: unknown): value is string {
-  return typeof value === "string" && UUID_RE.test(value);
-}
 
 /**
  * Turns a definition name into a label base: lowercase, runs of other characters become `-`,
@@ -67,9 +54,6 @@ export interface RequestThread {
   request?: RequestRecord;
   /** Every non-request, non-result record that names this request, in input order. */
   others: AnyRecord[];
-  asks: AskRecord[];
-  /** The approval requests of held tool calls raised under this request. */
-  approvals: ApprovalRequestRecord[];
   result?: ResultRecord;
 }
 
@@ -89,34 +73,13 @@ export function correlate(records: readonly AnyRecord[]): Map<string, RequestThr
     const requestId = requestIdOf(record);
     if (requestId === undefined) continue;
     let thread = threads.get(requestId);
-    if (!thread)
-      threads.set(requestId, (thread = { requestId, others: [], asks: [], approvals: [] }));
+    if (!thread) threads.set(requestId, (thread = { requestId, others: [] }));
     if (record.kind === "request") thread.request = record;
     else if (record.kind === "result") {
       if (!thread.result || record.createdAt >= thread.result.createdAt) thread.result = record;
     } else {
       thread.others.push(record);
-      if (record.kind === "ask") thread.asks.push(record);
-      if (record.kind === "approvalRequest") thread.approvals.push(record);
     }
   }
   return threads;
-}
-
-/** True when the request has a settled result. */
-export function hasResult(thread: RequestThread | undefined): boolean {
-  return thread?.result !== undefined;
-}
-
-/** The approval request an answer's `approvalId` names, from this thread's approvals. */
-export function findApproval(
-  thread: RequestThread | undefined,
-  approvalId: string,
-): ApprovalRequestRecord | undefined {
-  return thread?.approvals.find((approval) => approval.id === approvalId);
-}
-
-/** The ask a reply `askId` answers, from this thread's asks. */
-export function findAsk(thread: RequestThread | undefined, askId: string): AskRecord | undefined {
-  return thread?.asks.find((ask) => ask.id === askId);
 }

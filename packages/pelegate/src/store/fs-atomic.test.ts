@@ -23,7 +23,6 @@ import {
   makeDirectoryDurable,
   readBoundedRegularFile,
   realpathAllowingMissing,
-  sweepStaleTemporaryFiles,
   sweepStaleTemporaryFilesAsync,
   writeFileAtomically,
 } from "./fs-atomic.ts";
@@ -119,22 +118,7 @@ test("realpathAllowingMissing resolves a symlinked ancestor and keeps the missin
   assert.notEqual(join(dir, "link", "a", "b"), expected, "control: the spellings differ");
 });
 
-test("sweepStaleTemporaryFiles removes only old regular temp files", () => {
-  const old = new Date(1000);
-  const stale = join(dir, ".a.json.1111.tmp");
-  const fresh = join(dir, ".a.json.2222.tmp");
-  const notTemp = join(dir, "a.json");
-  const link = join(dir, ".a.json.3333.tmp.link.tmp");
-  for (const file of [stale, fresh, notTemp]) writeFileSync(file, "x");
-  utimesSync(stale, old, old);
-  utimesSync(notTemp, old, old);
-  symlinkSync(notTemp, link);
-  assert.deepEqual(sweepStaleTemporaryFiles(dir, 2000), [".a.json.1111.tmp"]);
-  assert.deepEqual(readdirSync(dir).sort(), [basename(fresh), basename(link), "a.json"].sort());
-  assert.deepEqual(sweepStaleTemporaryFiles(join(dir, "missing"), 2000), []);
-});
-
-test("sweepStaleTemporaryFilesAsync removes only old regular temp files, like the synchronous sweep", async () => {
+test("sweepStaleTemporaryFilesAsync removes only old regular temp files", async () => {
   const old = new Date(1000);
   const stale = join(dir, ".a.json.1111.tmp");
   const fresh = join(dir, ".a.json.2222.tmp");
@@ -173,31 +157,6 @@ test("sweepStaleTemporaryFilesAsync skips a symlinked directory and stops on abo
       await sweepStaleTemporaryFilesAsync(real, 2000),
       [".x.tmp"],
       "control: it sweeps",
-    );
-  } finally {
-    rmSync(outside, { recursive: true, force: true });
-  }
-});
-
-test("sweepStaleTemporaryFiles skips a directory argument that is a symlink, and sweeps a real one", () => {
-  const outside = mkdtempSync(join(tmpdir(), "pelegate-outside-"));
-  try {
-    const victim = join(outside, ".x.tmp");
-    writeFileSync(victim, "x");
-    utimesSync(victim, new Date(1000), new Date(1000));
-    const linked = join(dir, "linked");
-    symlinkSync(outside, linked);
-    assert.deepEqual(sweepStaleTemporaryFiles(linked, 2000), []);
-    assert.deepEqual(readdirSync(outside), [".x.tmp"], "a file outside the directory is kept");
-    const real = join(dir, "real");
-    mkdirSync(real);
-    const stale = join(real, ".x.tmp");
-    writeFileSync(stale, "x");
-    utimesSync(stale, new Date(1000), new Date(1000));
-    assert.deepEqual(
-      sweepStaleTemporaryFiles(real, 2000),
-      [".x.tmp"],
-      "control: a real directory is swept",
     );
   } finally {
     rmSync(outside, { recursive: true, force: true });
