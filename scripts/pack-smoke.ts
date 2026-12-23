@@ -15,17 +15,22 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { shortBase, withoutAgentContext } from "./pack-env.ts";
 import { missingTargets } from "./pack-rewrite.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const work = mkdtempSync(join(tmpdir(), "pelegate-pack-smoke-"));
+// Under a short real base, not the default macOS TMPDIR: the hc sockets given to the installed CLI live here.
+const work = mkdtempSync(join(shortBase(), "pelegate-pack-smoke-"));
+// The caller's pelegate and hc context (set when this runs inside a delegated agent) must not reach the
+// installed CLI; the checks below name the variables they need.
+const baseEnv = withoutAgentContext(process.env);
 
 function run(
   command: string,
@@ -39,7 +44,7 @@ function run(
     input,
     encoding: "utf8",
     // A user's npm config (tokens, registries) must not leak into or change this run.
-    env: { ...process.env, NPM_CONFIG_USERCONFIG: "/dev/null", ...env },
+    env: { ...baseEnv, NPM_CONFIG_USERCONFIG: "/dev/null", ...env },
   });
   if (result.status !== 0)
     throw new Error(
@@ -106,7 +111,7 @@ async function registryInstall(version: string, pelegateTarball: string): Promis
     const refused = spawnSync("npm", ["publish", "-w", "@jszaday/pelegate", "--registry", url], {
       cwd: root,
       encoding: "utf8",
-      env: { ...process.env, ...env },
+      env: { ...baseEnv, ...env },
     });
     expect(
       refused.status !== 0 && /Refusing to publish the package directory/.test(refused.stderr),
@@ -336,8 +341,10 @@ try {
   const piDir = join(install, "node_modules", "@jszaday", "pi-pelegate");
   const fromPi = createRequire(join(piDir, "package.json"));
   const resolved = fromPi.resolve("@jszaday/pelegate/cli/main");
+  // Real paths on both sides: a symlinked temp root (macOS /tmp -> /private/tmp) shows up in only one.
   expect(
-    resolved === join(install, "node_modules", "@jszaday", "pelegate", "dist", "cli", "main.js"),
+    realpathSync(resolved) ===
+      realpathSync(join(install, "node_modules", "@jszaday", "pelegate", "dist", "cli", "main.js")),
     "pi-pelegate resolves @jszaday/pelegate/cli/main to the installed pelegate",
   );
   expect(

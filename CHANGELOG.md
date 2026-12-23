@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Fixed
+
+- `npm run pack:smoke` and the test suite pass on macOS with the default `TMPDIR` and from inside a delegated agent (#437). The smoke runs the installed CLI without the caller's `PELEGATE_*` and `HC_*` variables, creates its work directory under a short real path (the hc socket it hands the CLI was over the Unix socket limit under `/var/folders`), and compares the realpaths of `pi-pelegate`'s resolution of `pelegate` (a symlinked `TMPDIR` such as `/tmp/` failed it). Two tests that built socket paths under a long `TMPDIR` now use a short root. No product code changed.
+
 ## [0.5.0] - 2026-12-22
 
 ### Added
