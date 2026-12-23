@@ -59,13 +59,6 @@ export function assignmentLockPath(locksDir: string, mailbox: string): string {
   return join(locksDir, `assignment-${createHash("sha256").update(mailbox).digest("hex")}`);
 }
 
-export function sessionActivationLockPath(locksDir: string, canonicalSessionPath: string): string {
-  return join(
-    locksDir,
-    `session-${createHash("sha256").update(canonicalSessionPath).digest("hex")}`,
-  );
-}
-
 export function claimAssignmentLock(locksDir: string, mailbox: string): () => void {
   return claimProcessLock(assignmentLockPath(locksDir, mailbox), {
     name: "managed assignment",
@@ -103,16 +96,6 @@ export async function waitForAssignmentLock(
     if (remaining <= 0) return undefined;
     await delay(Math.min(wait.pollMs, remaining), undefined, { signal });
   }
-}
-
-export function claimSessionActivationLock(
-  locksDir: string,
-  canonicalSessionPath: string,
-): () => void {
-  return claimProcessLock(sessionActivationLockPath(locksDir, canonicalSessionPath), {
-    name: "session activation",
-    occupiedMessage: "The exact Pi session is already being activated",
-  });
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
