@@ -1533,17 +1533,70 @@ test("#385: an interrupt continuation waits for a compaction that began when the
   assert.equal(fx.state().pendingInterrupt, undefined);
 });
 
-test("interrupt: a run that finished normally despite the interrupt still reports its result", async (t) => {
+test("interrupt #478: a run that ends normally still gets the text before the request settles", async (t) => {
   const fx = await fixture(t);
   ready(fx.startup);
   fx.session.idle = false;
-  await fx.send.interrupt(fx.firstRequest, "never mind");
+  await fx.send.interrupt(fx.firstRequest, "do this instead");
   await fx.rt.poll();
-  await fx.settle({ aborted: false, finalText: "already finished" });
-  const [result] = fx.results();
-  assert.equal(result!.outcome, "completed");
+  await fx.settle({ aborted: false, finalText: "made without the correction" });
+  assert.equal(fx.results().length, 0);
+  assert.equal(fx.session.injections.length, 2);
+  assert.match(fx.session.injections[1]!.text, /do this instead/);
   assert.equal(fx.state().pendingInterrupt, undefined);
-  assert.equal(fx.state().lifecycle, "settled");
+  assert.deepEqual(fx.owner(), [], "sent, so the owner is told nothing");
+
+  await fx.settle({ aborted: false, finalText: "corrected" });
+  assert.equal(fx.session.injections.length, 2);
+  assert.deepEqual(
+    fx.results().map((r) => (r as ResultRecord).text),
+    ["corrected"],
+  );
+});
+
+test("interrupt #478: an interrupt during a question's run is sent when the run after the reply ends", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  const ask = await fx.rt.awaitOwner({ text: "which one?" });
+  assert.ok(ask.ok);
+  fx.session.idle = false;
+  await fx.send.interrupt(fx.firstRequest, "do this instead");
+  await fx.rt.poll();
+  await fx.settle({ aborted: true });
+  fx.session.idle = true;
+  await fx.send.reply(fx.firstRequest, ask.value.askId, "the first");
+  await fx.rt.poll();
+  fx.session.idle = false;
+  await fx.settle({ aborted: false, finalText: "made without the correction" });
+  assert.equal(fx.results().length, 0);
+  assert.match(fx.session.injections.at(-1)!.text, /do this instead/);
+});
+
+test("interrupt #478: a record not yet seen when the run ends is sent, not refused", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  await fx.send.interrupt(fx.firstRequest, "do this instead");
+  await fx.settle({ aborted: false, finalText: "made without the correction" });
+  assert.equal(fx.results().length, 0);
+  assert.match(fx.session.injections.at(-1)!.text, /do this instead/);
+});
+
+test("interrupt #478: after the text was sent, a normal end settles even with the marker left", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  fx.session.idle = false;
+  await fx.send.interrupt(fx.firstRequest, "do this instead");
+  await fx.rt.poll();
+  const send = fx.session.sendUserMessage.bind(fx.session);
+  fx.session.sendUserMessage = (text, mode) => {
+    send(text, mode);
+    fx.faults.writeState = 1; // the write that clears the marker
+  };
+  await fx.settle({ aborted: true });
+  assert.ok(fx.state().pendingInterrupt);
+  await fx.settle({ aborted: false, finalText: "corrected" });
+  assert.equal(fx.results().length, 1);
+  assert.equal(fx.session.injections.length, 2);
 });
 
 test("interrupt: a bare abort with no interrupt record is an interrupted result", async (t) => {

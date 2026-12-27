@@ -1931,12 +1931,15 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
       return;
     }
     const marker = state.pendingInterrupt;
-    if (marker && this.#interrupt?.recordId === marker.recordId && info.aborted) {
+    // #478: a run that ends normally with the text unsent has not been told yet either: the text is
+    // the next turn, as a steer that waits at the end of a run is, and the result comes after it.
+    const live = this.#interrupt;
+    if (marker && live?.recordId === marker.recordId && (info.aborted || !live.sent)) {
       this.#continueInterrupt();
       return;
     }
-    if (info.aborted && !marker) {
-      // hc's Esc can land before the watcher saw the interrupt record: process it now.
+    if (!marker) {
+      // The run can end, hc's Esc included, before the watcher saw the record: process it now.
       const queued = this.#deps.store
         .list(this.#mailbox, ["interrupt"])
         .find(

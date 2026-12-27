@@ -58,7 +58,7 @@ Failure cases: a malformed `agent` label or an empty `message` (`invalid_request
 
 ### `interrupt_agent`
 
-Purpose: request cancellation of a live agent's current pi operation and continuation of the same assignment with replacement direction. `terminal.interrupt` is sent to the agent's terminal (Escape for a status-reporting pi) and an interrupt record is written for the agent's own bookkeeping. Acceptance does not prove the agent settled or continued.
+Purpose: request cancellation of a live agent's current pi operation and continuation of the same assignment with replacement direction. `terminal.interrupt` is sent to the agent's terminal (Escape for a status-reporting pi) and an interrupt record is written for the agent's own bookkeeping. Acceptance does not prove the agent settled or continued. A run that ends by itself before the direction was delivered is continued with it, and the result comes from that turn.
 
 Parameters:
 
