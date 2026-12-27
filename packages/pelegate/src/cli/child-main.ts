@@ -260,6 +260,31 @@ function confirmBlocked(queues: ClaudeQueues, err: (text: string) => void): void
 }
 
 /**
+ * Records an interrupted turn as ended, for the server. No Stop hook will confirm a block of that
+ * turn, so it is settled here: what `hook stop` recorded as printed counts as taken in, and any
+ * other block entry, whose print may not have happened, is queued again (a repeat, not a loss).
+ */
+export function endInterruptedTurn(
+  queues: ClaudeQueues,
+  at: number,
+  err: (text: string) => void,
+): void {
+  for (const queue of [queues.injections, queues.reports]) {
+    try {
+      const printedAt = queues.marks.blockPrintedAt();
+      const blocked = (id: string) => id.startsWith(BLOCK_DELIVERY_PREFIX);
+      queue.acknowledge((id, since) => blocked(id) && since === printedAt);
+      queue.requeue((_since, id) => blocked(id));
+    } catch (error) {
+      err(
+        `pelegate could not settle the messages of an interrupted turn in ${queue.directory}. Action: check that the mailbox directory is writable; a message may arrive twice. Cause: ${JSON.stringify(error instanceof Error ? error.message : String(error))}`,
+      );
+    }
+  }
+  queues.marks.noteTurnEnded(at);
+}
+
+/**
  * `hook stop` in a child. With injections queued (a steer or reply that arrived mid-turn) it blocks
  * the stop with their text and records no settle; otherwise it records the finished turn where the
  * MCP server's runtime reads it. After `STOP_BLOCK_LIMIT` blocks in a row (`stop_hook_active` says
@@ -268,7 +293,7 @@ function confirmBlocked(queues: ClaudeQueues, err: (text: string) => void): void
  * stdout with a synchronous write, so a closed pipe throws before the turn is recorded as going on.
  *
  * The order of the writes is what a kill at any point depends on. A block: turn ended, entries in
- * flight, print, turn started. A settle: waiting mark, settle, turn ended, so that no end is
+ * flight, print, printed mark, turn started. A settle: waiting mark, settle, turn ended, so that no end is
  * recorded without its result.
  */
 export function childStop(o: ChildStop): void {
@@ -295,6 +320,7 @@ export function childStop(o: ChildStop): void {
       err: o.err,
     })
   ) {
+    queues.marks.noteBlockPrinted(at); // the write returned: an interrupt may count it as taken in
     // The turn goes on. Later than the end even within one clock tick, so that it reads as running.
     queues.marks.noteTurnStarted(Math.max(o.ctx.clock.now(), at + 1));
     writeFileSync(counter, String(inARow + 1), { mode: 0o600 }); // pelegate-protocol: owner-only file mode

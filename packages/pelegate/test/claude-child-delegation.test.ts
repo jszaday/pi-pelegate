@@ -884,6 +884,80 @@ function scenarios(wake: OpenChildWake): void {
     h.verdict("final");
   });
 
+  /** A turn that a steer is about to keep going: its Stop block holds the text. */
+  async function blockedOnSteer(t: TestContext) {
+    const h = await harness(t, wake);
+    await h.begin();
+    await h.pass(1000);
+    await h.steer("STEER-S");
+    assert.match(h.hookStop("first answer") ?? "", /STEER-S/);
+    return h;
+  }
+
+  /** The same with a child's report in the block. */
+  async function blockedOnReport(t: TestContext) {
+    const h = await harness(t, wake);
+    await h.begin();
+    const a = await h.delegate("kid-a");
+    await h.taken(a, await h.report(a, "REPORT-A"));
+    assert.match(h.hookStop("first answer") ?? "", /REPORT-A/);
+    return h;
+  }
+
+  for (const [queue, blocked, text] of [
+    ["a steer", blockedOnSteer, "STEER-S"],
+    ["a report", blockedOnReport, "REPORT-A"],
+  ] as const) {
+    test(`F6e ${queue} printed by a Stop block is not delivered again after an interrupt`, async (t) => {
+      const h = await blocked(t);
+      await interrupt(h);
+      const woken = await h.rewake();
+      assert.match(woken.text, /do this instead/);
+      h.notYet();
+      await h.stop("final");
+      h.verdict("final");
+      await h.pass(60_000);
+      await h.rewake();
+      assert.equal(h.count(text), 1);
+    });
+
+    test(`F6f ${queue} in a block not recorded as printed is delivered again after an interrupt`, async (t) => {
+      const h = await blocked(t);
+      // A hook killed before its print returned leaves no printed mark.
+      rmSync(join(h.mailbox, "claude-stop-printed"));
+      await interrupt(h);
+      const woken = await h.rewake();
+      assert.match(woken.text, /do this instead/);
+      assert.match(woken.text, new RegExp(text));
+    });
+  }
+
+  test("F6g an interrupt that did not land, before the block: the block's text is confirmed once", async (t) => {
+    const h = await harness(t, wake);
+    await h.begin();
+    await interrupt(h, false);
+    assert.match(h.hookStop("old answer") ?? "", /do this instead/);
+    await h.stop("final");
+    h.verdict("final");
+    await h.pass(60_000);
+    await h.rewake();
+    assert.equal(h.count("do this instead"), 1);
+  });
+
+  test("F6h the end of an interrupted turn cannot be written and hc is away: the owner is still told", async (t) => {
+    const h = await harness(t, wake);
+    await h.begin();
+    h.killWatch();
+    t.mock.method(h.w.hc, "get", () => Promise.reject(new Error("hc is away")));
+    const end = join(h.mailbox, "claude-turn-ended");
+    rmSync(end, { force: true });
+    mkdirSync(end);
+    await interrupt(h);
+    rmSync(end, { recursive: true });
+    await h.pass(h.w.settings.health.blockedAttentionMs * 2);
+    assert.match(h.messages().at(-1)?.text ?? "", /not read/);
+  });
+
   test("F7 children that finish after the turn ended yield one result, from the last turn", async (t) => {
     const h = await harness(t, wake);
     await h.begin();

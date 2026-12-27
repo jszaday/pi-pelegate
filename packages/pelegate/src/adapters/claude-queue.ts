@@ -18,7 +18,8 @@
 //
 // Marker files stand beside the queues: `claude-watch` names the newest rewake watch, the only one
 // that reads; `claude-turn-started` and `claude-turn-ended` hold when the
-// last turn began and was recorded as ended, and `claude-waiting` exists while the child is idle
+// last turn began and was recorded as ended, `claude-stop-printed` holds which Stop block
+// was last printed, and `claude-waiting` exists while the child is idle
 // with its result held for its children.
 //
 // Decisions:
@@ -281,9 +282,9 @@ export class FileQueue<T> {
   }
 
   /** Puts back the entries in flight that are `overdue`; their text may arrive yet (repeat). */
-  requeue(overdue: (since: number) => boolean): void {
-    for (const { file, name, since } of this.#entryFiles()) {
-      if (since !== undefined && overdue(since)) this.#putBack(file, name);
+  requeue(overdue: (since: number, id: string) => boolean): void {
+    for (const { file, name, id, since } of this.#entryFiles()) {
+      if (since !== undefined && overdue(since, id!)) this.#putBack(file, name);
     }
   }
 
@@ -432,6 +433,9 @@ export interface ChildMarks {
   turnEndedAt(): number | undefined;
   /** The last recorded start is later than the last recorded end. */
   turnRunning(): boolean;
+  /** `at` of the last Stop block whose print returned. */
+  noteBlockPrinted(at: number): void;
+  blockPrintedAt(): number | undefined;
   waiting(): boolean;
   setWaiting(waiting: boolean): void;
   /** Takes the watch over: an older one finds another id and stops. */
@@ -444,6 +448,7 @@ function childMarks(mailbox: string): ChildMarks {
   const ended = join(mailbox, claudeFile("turn-ended"));
   const waiting = join(mailbox, claudeFile("waiting"));
   const watch = join(mailbox, claudeFile("watch"));
+  const printed = join(mailbox, claudeFile("stop-printed"));
   const read = (path: string): string | undefined => {
     try {
       return readBoundedRegularFile(path, QUEUE_MAX_BYTES).bytes.toString("utf8");
@@ -465,6 +470,8 @@ function childMarks(mailbox: string): ChildMarks {
       const start = time(started);
       return start !== undefined && start > (time(ended) ?? Number.NEGATIVE_INFINITY);
     },
+    noteBlockPrinted: (at) => writeFileAtomically(printed, String(at)),
+    blockPrintedAt: () => time(printed),
     waiting: () => read(waiting) !== undefined,
     setWaiting(on) {
       if (on) writeFileAtomically(waiting, "");

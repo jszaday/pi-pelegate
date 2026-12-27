@@ -30,7 +30,13 @@ import { ChildRuntime } from "../services/child-runtime.ts";
 import { FileEvidenceStore } from "../store/evidence.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
 import { resolveResultRef } from "../store/result-refs.ts";
-import { childIdentityOf, otherRun, toolsListedMarker, type ChildContext } from "./child-main.ts";
+import {
+  childIdentityOf,
+  endInterruptedTurn,
+  otherRun,
+  toolsListedMarker,
+  type ChildContext,
+} from "./child-main.ts";
 import type { McpTool } from "./mcp.ts";
 import {
   MCP_CHILD_TOOL_DEFS,
@@ -211,8 +217,18 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
     logger,
     takeOver: () => wake.takeOver(),
     turnRunning: () => wake.turnRunning(),
-    endTurn: () => queues.marks.noteTurnEnded(ctx.clock.now()),
+    endTurn: () => {
+      const turn = queues.marks.turnStartedAt();
+      try {
+        endInterruptedTurn(queues, ctx.clock.now(), (m) => logger.warn(m));
+      } catch (error) {
+        unrecordedEnd = { turn };
+        throw error;
+      }
+    },
   });
+  /** The interrupted turn whose end could not be recorded: it still reads as running. */
+  let unrecordedEnd: { turn: number | undefined } | undefined;
   // `hook stop` sets the waiting mark with each settle. It is cleared here once that settle is
   // resolved: the request is finished, however it finished, or none is open at all.
   const writeState = store.writeState.bind(store);
@@ -444,7 +460,8 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
   async function watchStuck(): Promise<void> {
     const since = wake.pendingSince();
     if (since === undefined || since === toldSince) return;
-    if (wake.turnRunning()) return;
+    const interrupted = unrecordedEnd && unrecordedEnd.turn === queues.marks.turnStartedAt();
+    if (wake.turnRunning() && !interrupted) return;
     const quietFrom = Math.max(since, queues.marks.turnEndedAt() ?? since);
     if (ctx.clock.now() - quietFrom <= effective().health.blockedAttentionMs) return;
     const text = `This agent has ${wake.pendingCount()} message(s) it has not read, and it is not waking to read them. Nothing was stopped or dropped. Check it with inspect_agent; typing any prompt in its terminal lets it continue, or stop it and start it again.`;
