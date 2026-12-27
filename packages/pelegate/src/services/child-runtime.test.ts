@@ -1986,6 +1986,95 @@ test("attachHandoff: a cleared selection leaves the result without attachments, 
   assert.ok(!after.ok && after.error.code === "not_live");
 });
 
+/** A stored result of another agent, for the handoff tests to select. */
+async function scoutResult(fx: Awaited<ReturnType<typeof fixture>>): Promise<string> {
+  const other = fx.w.store.locate(SCOPE_ID, "scout");
+  fx.w.store.claim(other)();
+  const stored = await fx.w.store.append(other, "result", {
+    version: 1,
+    id: fx.w.ids.uuid(),
+    runId: "66666666-6666-4666-8666-666666666666",
+    ownerSessionId: OWNER_SESSION_ID,
+    scopeId: SCOPE_ID,
+    label: "scout",
+    createdAt: 1,
+    kind: "result",
+    requestId: "77777777-7777-4777-8777-777777777777",
+    piSessionId: "x",
+    outcome: "completed",
+    text: "findings",
+    completedAt: 1,
+  });
+  return `result:scout#${stored.seq}`;
+}
+
+test("#35: the handoff selection survives a /reload", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  const ref = await scoutResult(fx);
+  assert.ok((await fx.rt.attachHandoff({ refs: [ref] })).ok);
+  const next = await reload(t, fx);
+  fx.session.settle({ aborted: false, finalText: "report" });
+  await next.whenIdle();
+  const [result] = fx.results();
+  assert.deepEqual(
+    result!.attachments?.map((a) => a.type === "result" && a.binding.ref),
+    [ref],
+  );
+  assert.equal(fx.state().handoffSelection, undefined, "the settle ends the selection");
+});
+
+test("#35: a selection cleared before a /reload stays cleared", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  const ref = await scoutResult(fx);
+  await fx.rt.attachHandoff({ refs: [ref] });
+  await fx.rt.attachHandoff({ refs: [] });
+  const next = await reload(t, fx);
+  fx.session.settle({ aborted: false, finalText: "report" });
+  await next.whenIdle();
+  assert.equal(fx.results()[0]!.attachments, undefined);
+});
+
+test("#35: another assignment does not inherit the selection", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  const ref = await scoutResult(fx);
+  await fx.rt.attachHandoff({ refs: [ref] });
+  const stale = fx.state().handoffSelection!;
+  await fx.settle({ aborted: false, finalText: "first" });
+  const second = await fx.send.request("and again");
+  await fx.rt.poll();
+  // As an older build's rewrite would leave it: kept, but for the earlier request.
+  fx.w.store.writeState(fx.mailbox, { ...fx.state(), handoffSelection: stale });
+  await fx.settle({ aborted: false, finalText: "second" });
+  const last = fx.results().at(-1) as ResultRecord;
+  assert.equal(last.requestId, second);
+  assert.equal(last.attachments, undefined);
+});
+
+test("#35: a selection that cannot be saved is refused and the previous one stays", async (t) => {
+  const settings = settingsWith({ mailbox: { stateLimitBytes: 4096 } });
+  const fx = await fixture(t, { settings });
+  ready(fx.startup);
+  const ref = await scoutResult(fx);
+  await fx.rt.attachHandoff({ refs: [ref] });
+  const before = fx.state().handoffSelection;
+
+  fx.faults.writeState = 1;
+  const unsaved = await fx.rt.attachHandoff({ refs: [] });
+  assert.ok(!unsaved.ok && unsaved.error.code === "io");
+  assert.match(unsaved.error.message, /could not be saved: state.json is read-only/);
+  assert.match(unsaved.error.action, /attach_handoff/);
+
+  const many: string[] = [];
+  for (let i = 0; i < 40; i++) many.push(await scoutResult(fx));
+  const tooLarge = await fx.rt.attachHandoff({ refs: many });
+  assert.ok(!tooLarge.ok && tooLarge.error.code === "too_large");
+  assert.match(tooLarge.error.action, /fewer results/);
+  assert.deepEqual(fx.state().handoffSelection, before);
+});
+
 // ---- retirement (M2) --------------------------------------------------------------------------
 
 /** The pi side of the retirement policy: scripted events in, recorded calls out. */

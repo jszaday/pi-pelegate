@@ -134,6 +134,8 @@ export interface RetirementHost {
   guidanceVisible(customType: string, sessionId: string): boolean;
 }
 
+const SELECTION_STATE_DIVISOR = 2; // pelegate-protocol: the handoff selection's share of state.json, the rest stays for the runtime
+
 /** The mailbox record version this build reads and writes (ports/records.ts `RecordVersion`). */
 const RECORD_VERSION = 1;
 
@@ -308,7 +310,6 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
   #nudgedRequestId: string | undefined;
   #pending: PendingResult | undefined;
   #interrupt: LiveInterrupt | undefined;
-  #selection: { requestId: string; bindings: ResultBinding[] } | undefined;
   readonly #injected = new Set<string>();
   readonly #processed = new Set<string>();
   /**
@@ -1681,13 +1682,19 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
       case "request": {
         if (!this.#inject(record, "prompt")) return;
         this.#mutate((s) => ({
-          ...without(s, "pendingAskId", "pendingInterrupt", "resultError", "approvalGrants"),
+          ...without(
+            s,
+            "pendingAskId",
+            "pendingInterrupt",
+            "resultError",
+            "approvalGrants",
+            "handoffSelection",
+          ),
           activeRequestId: record.id,
           lifecycle: "accepted",
           lastActivityAt: now,
           ...this.#sequenced(record.id),
         }));
-        this.#selection = undefined;
         this.#askPending = false;
         break;
       }
@@ -2012,7 +2019,8 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         evidence: this.#deps.evidence,
         logger: this.#deps.logger,
         settings: this.#settings,
-        handoff: this.#selection?.requestId === requestId ? this.#selection.bindings : [],
+        handoff:
+          state.handoffSelection?.requestId === requestId ? state.handoffSelection.bindings : [],
       });
       const now = this.#deps.clock.now();
       const tasks = this.#deps.backgroundTasks?.running() ?? [];
@@ -2117,7 +2125,6 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         requestId: pending.record.requestId,
       });
       this.#pending = undefined;
-      this.#selection = undefined;
       this.#changed();
       return;
     }
@@ -2138,6 +2145,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
           "lastActivityAt",
           "resultError",
           "backgroundTasks",
+          "handoffSelection",
         ),
         completedRequestId: pending.record.requestId,
         lifecycle: "settled",
@@ -2175,7 +2183,6 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
       }
     }
     this.#pending = undefined;
-    this.#selection = undefined;
     this.#changed();
     await this.#tick();
   }
@@ -2421,11 +2428,40 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         selected.push(ref);
         bindings.push(binding.value);
       }
-      // TODO(#35): P3. The selection lives in memory, so a /reload between
-      // attach_handoff and the settle drops it. Current behavior: the result then has no handoff.
-      this.#selection = bindings.length > 0 ? { requestId, bindings } : undefined;
+      const saved = this.#saveSelection(requestId, bindings);
+      if (!saved.ok) return saved;
       return ok({ requestId, selected });
     });
+  }
+
+  /** Keeps the selection in state.json, so a /reload before the settle does not drop it (#35). */
+  #saveSelection(requestId: string, bindings: ResultBinding[]): Outcome<true> {
+    const selection = { requestId, bindings };
+    const limit = Math.floor(this.#settings.mailbox.stateLimitBytes / SELECTION_STATE_DIVISOR);
+    const actual = utf8Bytes(JSON.stringify(selection));
+    if (actual > limit)
+      return fail(
+        "too_large",
+        `The selection would take ${actual} bytes of the agent state; the limit is ${limit} bytes.`,
+        "Call attach_handoff again with fewer results; the earlier selection is unchanged.",
+        { limit, actual },
+      );
+    try {
+      this.#mutate((s) => {
+        if (s.activeRequestId !== requestId)
+          throw new Error("the assignment changed while the selection was being saved");
+        return bindings.length > 0
+          ? { ...s, handoffSelection: selection }
+          : without(s, "handoffSelection");
+      });
+    } catch (error) {
+      return fail(
+        "io",
+        `The selection could not be saved: ${errorText(error)}`,
+        "Call attach_handoff again; if it repeats, ask the owner to restart the agent.",
+      );
+    }
+    return ok(true);
   }
 
   async #append<K extends "ask" | "ownerMessage">(
