@@ -924,15 +924,19 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
       const redelivered = !marked(marker.recordId);
       const earlier = (marker.earlier ?? []).filter(marked);
       if (redelivered && earlier.length === 0) return undefined;
-      // `settledAt` is written just before the send, so with it the send may have happened.
-      const fate =
-        marker.settledAt === undefined ? "was not delivered" : "may not have been delivered";
+      // `settledAt` is written just before the send, so with it the send may have happened, and a
+      // host that queues texts on disk (Claude Code) may still deliver it.
+      const unsent = marker.settledAt === undefined;
+      const fate = unsent ? "was not delivered" : "may not have been delivered";
       const lost = redelivered
-        ? `The latest one is delivered again, but the text of each earlier one ${fate} and is not replayed.`
-        : `Its text ${fate}, and it is not replayed.${earlier.length > 0 ? " The same holds for the earlier interrupts sent with it." : ""}`;
+        ? `The latest one is delivered again, but the text of each earlier one ${fate}.`
+        : `Its text ${fate}.${earlier.length > 0 ? " The same holds for the earlier interrupts sent with it." : ""}`;
+      const action = unsent
+        ? "It is not replayed. If it still applies, send it again with interrupt_agent."
+        : "It is not sent again, but a copy already handed to the session may still arrive: check with inspect_agent before you send it again with interrupt_agent.";
       return {
         requestId: marker.requestId,
-        text: `This agent restarted while your interrupt was pending. ${lost} If it still applies, send it again with interrupt_agent.`,
+        text: `This agent restarted while your interrupt was pending. ${lost} ${action}`,
       };
     } catch (error) {
       this.#deps.logger.warn(

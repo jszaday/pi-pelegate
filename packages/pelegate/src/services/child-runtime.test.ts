@@ -840,6 +840,7 @@ test("interrupt #468: a restart that drops an unsent interrupt tells the owner i
   assert.equal(notices.length, 1);
   assert.equal(notices[0]!.requestId, fx.firstRequest);
   assert.match(notices[0]!.text, /restarted .*was not delivered.*send it again/is);
+  assert.doesNotMatch(notices[0]!.text, /may still arrive/, "nothing was handed to the session");
 });
 
 test("interrupt #468: after a failed send the notice does not claim to know the outcome", async (t) => {
@@ -853,7 +854,14 @@ test("interrupt #468: after a failed send the notice does not claim to know the 
   await fx.settle({ aborted: true });
   assert.ok(fx.state().pendingInterrupt?.settledAt, "a send was attempted");
   await reload(t, fx);
-  assert.match((fx.owner() as OwnerMessageRecord[])[0]!.text, /may not have been delivered/);
+  const { text } = (fx.owner() as OwnerMessageRecord[])[0]!;
+  assert.match(text, /may not have been delivered/);
+  assert.match(
+    text,
+    /may still arrive.*inspect_agent.*interrupt_agent/is,
+    "a resend can double it",
+  );
+  assert.doesNotMatch(text, /not replayed/);
 });
 
 test("interrupt #468: no notice for an interrupt that was sent, or that the restart delivers again", async (t) => {
