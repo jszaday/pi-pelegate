@@ -14,7 +14,7 @@
   "packages/pelegate/src/store/mailbox-scope-index.test.ts": 3,
   "packages/pelegate/src/store/mailbox-state-cache.test.ts": 1,
   "packages/pelegate/src/store/mailbox.test.ts": 5,
-  "packages/pelegate/src/store/peer-gc.test.ts": 2,
+  "packages/pelegate/src/store/peer-gc.test.ts": 6,
   "packages/pelegate/src/store/sweep-lease.test.ts": 1,
   "packages/pelegate/test/cli-owner-session.test.ts": 1,
   "packages/pelegate/test/faults/lock-faults.test.ts": 3,
