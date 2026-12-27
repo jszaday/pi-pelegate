@@ -23,6 +23,7 @@ import {
 import { CONTEXT_RETIREMENT_INSTRUCTION, CONTEXT_RETIREMENT_REMINDER } from "./child-text.ts";
 import { CoalescingNotifier } from "./owner-notices.ts";
 import { agentLabels } from "./shared/hc-labels.ts";
+import { readMailboxView } from "./status-facts.ts";
 import { OWNER_ENVELOPE_NOTICE } from "./shared/envelope.ts";
 import {
   assertEnvelope,
@@ -887,6 +888,23 @@ test("delivery #414 negative control: waiting for a compacting host is no failur
   fx.session.takesMessages = true;
   await wake();
   assert.equal(marked(steer.id), true);
+});
+
+test("#432: the owner's view does not call an applied, unmarked interrupt unacknowledged once a later steer is accepted", async (t) => {
+  const { fx, marks, retryMs, marked, wake } = await watchedChild(t);
+  fx.session.idle = false;
+  marks.down = true;
+  const unacknowledged = () =>
+    readMailboxView(fx.w.store, fx.rt.effectiveSettings(), fx.mailbox, fx.state()).facts
+      .unacknowledged;
+  const interrupt = await fx.send.interrupt(fx.firstRequest, "stop that");
+  await wake();
+  const later = await fx.send.steer(fx.firstRequest, "and then");
+  await wake();
+  await fx.w.clock.advanceAsync(retryMs);
+  assert.equal(fx.state().lastAck?.recordId, later.id);
+  assert.equal(marked(interrupt), false);
+  assert.equal(unacknowledged(), undefined);
 });
 
 test("interrupt #425: takes effect within childRetryMs although no mark can be saved, once, and in order", async (t) => {

@@ -72,6 +72,80 @@ test("a late steer on an answered request is not unacknowledged, so it does not 
   assert.equal(unacknowledged(), undefined);
 });
 
+// -- records before the last accepted one (#432) ------------------------------------------------
+
+const directive = <K extends "steer" | "interrupt">(n: number, kind: K, runId?: string) => ({
+  ...request(n),
+  ...(runId !== undefined ? { runId } : {}),
+  kind,
+  requestId: uuid(1),
+  text: `direction ${n}`,
+});
+
+const ack = (n: number, accepted = true) => ({
+  recordId: uuid(n),
+  accepted,
+  acknowledgedAt: 1700000000000 + n,
+});
+
+/** An accepted and marked request, then an interrupt whose mark was never saved. */
+async function unmarkedInterrupt(runId?: string) {
+  const mailbox = ws.store.locate("scope-session", "worker");
+  const state = agentState({ activeRequestId: uuid(1) });
+  ws.store.writeState(mailbox, state);
+  await ws.store.append(mailbox, "request", request(1));
+  await ws.store.markProcessed(mailbox, "child", uuid(1));
+  await ws.store.append(mailbox, "interrupt", directive(2, "interrupt", runId));
+  const unacknowledged = (lastAck: ReturnType<typeof ack>) =>
+    readMailboxView(ws.store, ws.settings, mailbox, { ...state, lastAck }).facts.unacknowledged?.id;
+  return { mailbox, unacknowledged };
+}
+
+test("#432: an unmarked record sent before the last accepted one is acknowledged", async () => {
+  const { mailbox, unacknowledged } = await unmarkedInterrupt();
+  await ws.store.append(mailbox, "steer", directive(3, "steer"));
+  assert.equal(unacknowledged(ack(3)), undefined);
+});
+
+test("#432 negative control: a record sent after the last accepted one is still unacknowledged", async () => {
+  const { mailbox, unacknowledged } = await unmarkedInterrupt();
+  await ws.store.append(mailbox, "steer", directive(3, "steer"));
+  assert.equal(unacknowledged(ack(1)), uuid(2));
+});
+
+test("#432: a later refusal proves nothing, since stale records are refused first", async () => {
+  const { mailbox, unacknowledged } = await unmarkedInterrupt();
+  await ws.store.append(mailbox, "steer", directive(3, "steer"));
+  assert.equal(unacknowledged(ack(3, false)), uuid(2));
+});
+
+for (const decision of ["approve", "revoke"] as const)
+  test(`#432: an accepted ${decision} proves nothing, since it overtakes held records`, async () => {
+    const { mailbox, unacknowledged } = await unmarkedInterrupt();
+    const { version, id, runId, ownerSessionId, scopeId, label, createdAt } = request(3);
+    await ws.store.append(mailbox, "approvalAnswer", {
+      version,
+      id,
+      runId,
+      ownerSessionId,
+      scopeId,
+      label,
+      createdAt,
+      kind: "approvalAnswer",
+      requestId: uuid(1),
+      decision,
+      ...(decision === "approve" ? { approvalId: uuid(9) } : { toolName: "bash" }),
+      decidedBy: "owner-session",
+    });
+    assert.equal(unacknowledged(ack(3)), uuid(2));
+  });
+
+test("#432: a record of an earlier run is not covered by this run's acknowledgements", async () => {
+  const { mailbox, unacknowledged } = await unmarkedInterrupt(uuid(7));
+  await ws.store.append(mailbox, "steer", directive(3, "steer"));
+  assert.equal(unacknowledged(ack(3)), uuid(2));
+});
+
 // -- the record cache (#210) ------------------------------------------------------------------
 
 const RECORD_FILE = /\/\d+-[a-z-]+-[0-9a-f-]+\.json$/;

@@ -56,12 +56,22 @@ export function readMailboxView(
       !isProcessed("owner", s.record.id),
   );
 
+  // #432: the child can act on a record and then fail to save its mark. It accepts the listed kinds
+  // in sequence order, so those sent before the last one it accepted are done too. A refusal shows
+  // no such thing (stale records are refused ahead of the deliveries of the same pass), nor does an
+  // approval answer, which overtakes held records and is left out of VIEW_KINDS for that reason.
+  const last = state.lastAck;
+  const acceptedSeq = last?.accepted
+    ? records.find((s) => s.record.id === last.recordId)?.seq
+    : undefined;
+
   let unacknowledged: UnacknowledgedFact | undefined;
-  for (const { record } of records) {
+  for (const { seq, record } of records) {
     if (record.kind === "result") continue;
     const requestId = record.kind === "request" ? record.id : record.requestId;
     if (answered.has(requestId)) continue; // the assignment already ended; the record is moot
     if (state.lastAck?.recordId === record.id) continue; // acknowledged, even if refused
+    if (acceptedSeq !== undefined && seq < acceptedSeq && record.runId === state.runId) continue;
     if (isProcessed("child", record.id)) continue;
     unacknowledged = {
       id: record.id,
