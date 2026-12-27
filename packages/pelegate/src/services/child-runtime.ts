@@ -134,6 +134,7 @@ export interface RetirementHost {
   guidanceVisible(customType: string, sessionId: string): boolean;
 }
 
+const NOTICE_BACKOFF = 2; // pelegate-protocol: growth of the delay between failed notice writes
 const SELECTION_STATE_DIVISOR = 2; // pelegate-protocol: the handoff selection's share of state.json, the rest stays for the runtime
 
 /** The mailbox record version this build reads and writes (ports/records.ts `RecordVersion`). */
@@ -331,6 +332,8 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
   /** The dropped-interrupt notice this process wrote, should clearing it from the state fail. */
   #noticeWritten: string | undefined;
   #noticeSending: Promise<void> | undefined;
+  /** The owed notice that last failed: warned about once, and tried again with a growing delay. */
+  #noticeRetry: { text: string; delay: number; timer: TimerHandle } | undefined;
   /** The last run that ended by itself with an interrupt's text still to be sent (#478). */
   #endedRun: Parameters<Parameters<ChildSession["onSettled"]>[0]>[0] | undefined;
   readonly #injected = new Set<string>();
@@ -975,20 +978,43 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
   }
 
   async #writeNotice(notice: NonNullable<AgentState["interruptNotice"]>): Promise<void> {
+    const failed = this.#noticeRetry?.text === notice.text ? this.#noticeRetry : undefined;
     try {
       if (this.#noticeWritten !== notice.text) {
         await this.#tellOwner(notice.text, notice.requestId);
         this.#noticeWritten = notice.text;
       }
-      this.#mutate((s) => without(s, "interruptNotice"));
+      // A notice added during the write is in the same field and still owed.
+      let added = false;
+      this.#mutate((s) => {
+        added = s.interruptNotice !== undefined && s.interruptNotice.text !== notice.text;
+        return added ? s : without(s, "interruptNotice");
+      });
+      this.#noticeRetry?.timer.cancel();
+      this.#noticeRetry = undefined;
+      if (added) this.#scheduleRetry();
     } catch (error) {
-      this.#deps.logger.warn(
-        "child-runtime: the owner could not yet be told that an interrupt was dropped; it is tried again, or send the interrupt again",
-        { requestId: notice.requestId, error: errorText(error) },
-      );
-      // An idle child may see no other wake.
-      this.#scheduleRetry();
+      if (!failed)
+        this.#deps.logger.warn(
+          "child-runtime: the owner could not yet be told that an interrupt was dropped; it is tried again, or send the interrupt again",
+          { requestId: notice.requestId, error: errorText(error) },
+        );
+      this.#retryNotice(notice.text, failed?.delay);
     }
+  }
+
+  /**
+   * An idle child may see no other wake. The delay doubles up to the health scan's interval; a pass
+   * that another wake starts still tries at once.
+   */
+  #retryNotice(text: string, last: number | undefined): void {
+    const first = this.#settings.mailbox.childRetryMs;
+    const delay =
+      last === undefined
+        ? first
+        : Math.min(last * NOTICE_BACKOFF, Math.max(first, this.#settings.health.staleScanMs));
+    this.#noticeRetry?.timer.cancel();
+    this.#noticeRetry = { text, delay, timer: this.#guard.setTimeout(() => this.#tick(), delay) };
   }
 
   #refuse(message: string, action: string): ChildStartup {
@@ -1761,6 +1787,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
           ...this.#sequenced(record.id),
         }));
         this.#askPending = false;
+        this.#endedRun = undefined; // an earlier request's run is never this one's report
         break;
       }
       case "steer": {
@@ -1873,8 +1900,9 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
           this.#deps.logger.error("child-runtime: interrupt continuation failed", {
             error: errorText(error),
           });
-          if (this.#endedRun)
-            this.#settleWithoutInterrupt(this.#endedRun, live.requestId, errorText(error));
+          const ended = this.#endedRun;
+          this.#endedRun = undefined;
+          if (ended) this.#settleWithoutInterrupt(ended, live.requestId, errorText(error));
           else this.#queueFinish({ aborted: true });
           return;
         }

@@ -3365,3 +3365,147 @@ test("settle: a late turn's error is cut to the same cap as its text", async (t)
   assert.ok(late, "the late error is reported");
   assert.ok(new TextEncoder().encode(late.text).length <= 1024);
 });
+
+/** An interrupt while idle whose every send fails, until the request is given up. */
+async function failInterrupt(fx: Awaited<ReturnType<typeof fixture>>, session: FlakySession) {
+  session.idle = true;
+  session.failSends = Number.MAX_SAFE_INTEGER;
+  await fx.send.interrupt(fx.state().activeRequestId!, "and this too");
+  await fx.rt.poll();
+  await exhaustSends(fx);
+  session.failSends = 0;
+}
+
+test("interrupt #478: a report kept for a failed send is not given to a later request", async (t) => {
+  const session = new FlakySession("child-session");
+  const fx = await fixture(t, { session });
+  ready(fx.startup);
+  session.idle = false;
+  await fx.send.interrupt(fx.firstRequest, "do this instead");
+  await fx.rt.poll();
+  session.failSends = Number.MAX_SAFE_INTEGER;
+  await fx.settle({ aborted: false, finalText: "the first report" });
+  await exhaustSends(fx);
+  session.failSends = 0;
+  await fx.send.request("the next task");
+  await fx.rt.poll();
+  await failInterrupt(fx, session);
+  const results = fx.results() as ResultRecord[];
+  assert.equal(results.length, 2);
+  assert.equal(results[1]!.outcome, "interrupted");
+  assert.equal(results[1]!.text, undefined);
+});
+
+for (const [first, fails] of [
+  ["given up", true],
+  ["sent", false],
+] as const)
+  test(`interrupt #478: the run before an interrupt that was ${first} is not reported for the next one`, async (t) => {
+    const session = new FlakySession("child-session");
+    let working = true;
+    const fx = await fixture(t, { session, deps: { shouldDeferSettle: () => working } });
+    ready(fx.startup);
+    session.idle = false;
+    await fx.send.interrupt(fx.firstRequest, "do this instead");
+    await fx.rt.poll();
+    if (fails) session.failSends = Number.MAX_SAFE_INTEGER;
+    await fx.settle({ aborted: false, finalText: "an old report" });
+    await exhaustSends(fx);
+    // The request is still open, its result held for delegated work.
+    if (!fails) await fx.settle({ aborted: false, finalText: "a held report" });
+    assert.equal(fx.results().length, 0);
+    await failInterrupt(fx, session);
+    const [result] = fx.results() as ResultRecord[];
+    assert.equal(result!.outcome, "interrupted");
+    assert.equal(result!.text, undefined);
+  });
+
+/** Holds the first owner message until released; counts the attempts to write one. */
+function gateNotices(fx: Awaited<ReturnType<typeof fixture>>, fail = false) {
+  const append = fx.w.store.append.bind(fx.w.store);
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  const seen = { attempts: 0, release: () => release() };
+  fx.w.store.append = async (mailbox, kind, record) => {
+    if (kind !== "ownerMessage") return append(mailbox, kind, record);
+    seen.attempts++;
+    if (fail) throw new Error("disk full");
+    await held;
+    return append(mailbox, kind, record);
+  };
+  return seen;
+}
+
+const settled = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+test("interrupt #468: a notice added while an older one is written is sent too", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  const owe = (text: string) =>
+    fx.w.store.writeState(fx.mailbox, {
+      ...fx.state(),
+      interruptNotice: { requestId: fx.firstRequest, text },
+    });
+  const gate = gateNotices(fx);
+  owe("an older notice");
+  const pass = fx.rt.poll();
+  await settled();
+  assert.equal(gate.attempts, 1);
+  owe("an older notice\n\na newer one");
+  gate.release();
+  await pass;
+  assert.ok(fx.state().interruptNotice, "still owed");
+  await fx.w.clock.advanceAsync(fx.rt.effectiveSettings().mailbox.childRetryMs);
+  assert.match((fx.owner().at(-1) as OwnerMessageRecord).text, /a newer one/);
+  assert.equal(fx.state().interruptNotice, undefined);
+});
+
+test("interrupt #468: a settle and a pass that both find a notice owed write it once", async (t) => {
+  const session = new FlakySession("child-session");
+  const fx = await fixture(t, { session });
+  ready(fx.startup);
+  session.idle = false;
+  await fx.send.interrupt(fx.firstRequest, "do this instead");
+  await fx.rt.poll();
+  session.failSends = Number.MAX_SAFE_INTEGER;
+  const gate = gateNotices(fx);
+  await fx.settle({ aborted: false, finalText: "the report" });
+  const { childRetryMs, resultWriteMaxAttempts } = fx.rt.effectiveSettings().mailbox;
+  for (let i = 0; i <= resultWriteMaxAttempts && gate.attempts === 0; i++)
+    await fx.w.clock.advanceAsync(childRetryMs);
+  assert.equal(gate.attempts, 1, "the settle is writing it");
+  const pass = fx.rt.poll();
+  await settled();
+  const attempts = gate.attempts;
+  gate.release(); // before any assertion: a held write would keep the teardown waiting
+  await pass;
+  await fx.rt.whenIdle();
+  assert.equal(attempts, 1, "the pass leaves it to the settle");
+  assert.equal(fx.owner().length, 1);
+});
+
+test("interrupt #468: a notice that keeps failing is logged once and tried ever less often", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  await fx.rt.stop();
+  fx.w.store.writeState(fx.mailbox, {
+    ...fx.state(),
+    interruptNotice: { requestId: fx.firstRequest, text: "not delivered" },
+  });
+  const gate = gateNotices(fx, true);
+  // No file watch: only the notice's own timer may cause an attempt here.
+  fx.w.store.watch = () => () => {};
+  await reload(t, fx);
+  const { childRetryMs } = fx.rt.effectiveSettings().mailbox;
+  const { staleScanMs } = fx.rt.effectiveSettings().health;
+  for (let i = 0; i < 16; i++) await fx.w.clock.advanceAsync(childRetryMs);
+  assert.equal(gate.attempts, 5, "at 0, 1, 3, 7 and 15 intervals");
+  assert.equal(
+    fx.w.logger.at("warn").filter((l) => /could not yet be told/.test(l.message)).length,
+    1,
+  );
+  await fx.w.clock.advanceAsync(staleScanMs * 4);
+  const before = gate.attempts;
+  await fx.w.clock.advanceAsync(staleScanMs);
+  assert.equal(gate.attempts, before + 1, "capped at the scan interval");
+});
