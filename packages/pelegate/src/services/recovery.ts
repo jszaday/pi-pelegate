@@ -40,6 +40,7 @@ import type {
   MailboxEntry,
   MailboxIssue,
   MailboxStore,
+  GoneTerminals,
   OwnerPresence,
   OwnerVerdict,
   RecipientSide,
@@ -133,6 +134,7 @@ export class RecoveryService implements Recovery {
     const report: RecoveryReport = { reattached: [], exited: [], unknownTerminals: [], issues: [] };
     // Before hc is read: an owner that cannot reach hc now is alive all the same.
     this.#claimOwnSession(report.issues);
+    // And again with the core id, once read, so the record can name this process's terminal.
     const owned = listOwnedAgents(store, identity);
     for (const issue of owned.issues) report.issues.push(issue.message);
 
@@ -140,6 +142,7 @@ export class RecoveryService implements Recovery {
     let coreId: string;
     try {
       coreId = (await hc.serverStatus(signal)).core.id;
+      this.#claimOwnSession(report.issues, coreId);
       terminals = (
         await hc.list({ all: true, labels: { [LABEL_OWNER]: identity.sessionId } }, signal)
       ).terminals;
@@ -333,7 +336,7 @@ export class RecoveryService implements Recovery {
       issues: [],
     };
     const cutoff = clock.now() - settings.mailbox.retentionMs;
-    this.#claimOwnSession(report.issues);
+    this.#claimOwnSession(report.issues, await this.#ownCoreId(signal));
 
     // Orphan work is per-session safety work and always runs, since it acts only on this hc core's
     // terminals. Store-wide work (every scope's mailboxes, peer inboxes and evidence) runs in one
@@ -485,11 +488,48 @@ export class RecoveryService implements Recovery {
     return report;
   }
 
-  #claimOwnSession(issues: string[]): void {
+  #claimOwnSession(issues: string[], coreId?: string): void {
+    const { owners, identity } = this.#d;
+    const { terminalId } = identity;
+    const own =
+      terminalId === undefined || coreId === undefined ? undefined : { terminalId, coreId };
     try {
-      this.#d.owners?.claim(this.#d.identity.sessionId);
+      owners?.claim(identity.sessionId, own);
     } catch (error) {
-      issues.push(describe(error));
+      const issue = describe(error);
+      if (!issues.includes(issue)) issues.push(issue);
+    }
+  }
+
+  /** The core of this session's terminal; undefined outside hc or when hc cannot be read now. */
+  async #ownCoreId(signal?: AbortSignal): Promise<string | undefined> {
+    if (this.#d.owners === undefined || this.#d.identity.terminalId === undefined) return undefined;
+    try {
+      return (await this.#d.hc.serverStatus(signal)).core.id;
+    } catch (error) {
+      if (isAbortError(error) || signal?.aborted) throw error;
+      this.#d.logger.debug("owner record: hc core not read", { error: describe(error) });
+      return undefined;
+    }
+  }
+
+  /** Which of the owner's recorded terminals are not live now; undefined unless hc answered for all. */
+  async #goneTerminals(owner: string, signal?: AbortSignal): Promise<GoneTerminals | undefined> {
+    const { owners, hc, logger } = this.#d;
+    if (owners === undefined) return undefined;
+    try {
+      const coreId = (await hc.serverStatus(signal)).core.id;
+      const gone = new Set<string>();
+      for (const id of owners.terminals(owner, coreId))
+        if ((await hc.get(id, signal))?.state !== "live") gone.add(id);
+      return { coreId, gone };
+    } catch (error) {
+      if (isAbortError(error) || signal?.aborted) throw error;
+      logger.debug("owner's terminals not read, so they prove nothing", {
+        owner,
+        error: describe(error),
+      });
+      return undefined;
     }
   }
 
@@ -736,7 +776,7 @@ export class RecoveryService implements Recovery {
       if (runs === undefined || runs.length === 0) {
         const parent = term.parent ?? undefined;
         if (parent !== undefined && (await hc.get(parent, sig))?.state === "live") return false;
-        return this.#provenGone(owner, parent !== undefined);
+        return this.#provenGone(owner, parent !== undefined, sig);
       }
       // A resumed session has several runs: the one still running, else the latest, decides.
       const current =
@@ -784,15 +824,16 @@ export class RecoveryService implements Recovery {
       const found = await this.#d.hc.get(parent, signal);
       if (found?.state === "live") return true;
     }
-    return !this.#provenGone(owner, parent !== undefined);
+    return !(await this.#provenGone(owner, parent !== undefined, signal));
   }
 
   /**
    * The verdict once no live `parent` terminal speaks for the owner. TODO(#26) P3: settling the same
    * agent from two processes is not atomic.
    */
-  #provenGone(owner: string, hadTerminal: boolean): boolean {
-    const verdict: OwnerVerdict = this.#d.owners?.judge(owner) ?? "unrecorded";
+  async #provenGone(owner: string, hadTerminal: boolean, signal?: AbortSignal): Promise<boolean> {
+    const hc = await this.#goneTerminals(owner, signal);
+    const verdict: OwnerVerdict = this.#d.owners?.judge(owner, hc) ?? "unrecorded";
     if (verdict === "dead" || (verdict === "unrecorded" && hadTerminal)) return true;
     if (verdict !== "alive")
       this.#d.logger.debug("agent kept: its owner cannot be proven gone", {

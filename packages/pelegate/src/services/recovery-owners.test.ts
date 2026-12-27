@@ -27,6 +27,7 @@ function processes() {
       ...(pidNamespace === undefined ? {} : { pidNamespace }),
     }),
     runs: (identity) => live.has(identity.pid),
+    present: (p) => live.has(p),
   });
   return { live, probe };
 }
@@ -325,4 +326,159 @@ test("the real probe: this process is alive; a pid with other start ticks is a r
       assert.equal(owners.judge(OWNER), "dead");
     },
   );
+});
+
+/** The core id of the service world's fake hc. */
+const CORE = "fake-core";
+
+/**
+ * An owner in hc under one host identifier, whose child is this test's `kid`, judged by a sweeper
+ * under another. The owner's terminal has exited and its process is gone unless a test says not.
+ */
+async function renamedHost(
+  t: test.TestContext,
+  change: {
+    coreId?: string;
+    terminal?: "live" | "none";
+    pidInUse?: boolean;
+    ns?: string;
+    /** The child's parent is another terminal, one that is gone. */
+    otherParent?: boolean;
+  } = {},
+  boot: { record?: string; sweeper?: string } = {},
+) {
+  const world = setup(t);
+  const { w, table, root } = world;
+  const birth = (bootId: string | undefined) =>
+    bootId === undefined ? {} : { linuxBirth: { bootId, startTicks: "1" } };
+  const probe = (pid: number, bootId: string | undefined, ns?: string): ProcessProbe => {
+    const base = table.probe(pid, ns);
+    return { ...base, self: () => ({ ...base.self(), ...birth(bootId) }) };
+  };
+  const terminal =
+    change.terminal === "live"
+      ? (
+          await w.hc.run({
+            argv: ["pi"],
+            cwd: "/work",
+            env: {},
+            labels: {},
+            no_notify: true,
+            outlive_parent: true,
+          })
+        ).address
+      : await goneTerminal(w);
+  new FileOwnerPresence({
+    root,
+    hostId: () => "old-name",
+    probe: probe(2000, boot.record, change.ns),
+  }).claim(
+    OWNER,
+    change.terminal === "none"
+      ? undefined
+      : { terminalId: terminal, coreId: change.coreId ?? CORE },
+  );
+  if (change.pidInUse) table.live.add(2000);
+  const owners = new FileOwnerPresence({
+    root,
+    hostId: () => "new-name",
+    probe: probe(1000, boot.sweeper),
+  });
+  const recovery = new RecoveryService({
+    ...w.deps,
+    hc: w.hc,
+    store: w.store,
+    evidence: w.evidence,
+    sessions: new FakeSessions(),
+    notifier: w.notifier,
+    owners,
+  });
+  const parent = change.otherParent ? await goneTerminal(w) : terminal;
+  await child(w, change.terminal === "none" ? undefined : parent);
+  return { w, owners, recovery, terminal };
+}
+
+test("an owner that crashed in hc is reclaimed although the host identifier changed since", async (t) => {
+  const { w, recovery } = await renamedHost(t);
+  assert.deepEqual(await gc(w, recovery), ["kid"]);
+});
+
+const KEPT = {
+  "a detached process that outlived its terminal": { pidInUse: true },
+  "a record of another core": { coreId: "another-core" },
+  "a record with no terminal": { terminal: "none" },
+  "a record of another pid namespace": { ns: "pid:[2]" },
+} as const;
+
+for (const [name, change] of Object.entries(KEPT))
+  test(`another host identifier: ${name} is not proven gone`, async (t) => {
+    const { w, owners, recovery } = await renamedHost(t, change);
+    assert.deepEqual(await gc(w, recovery), []);
+    assert.notEqual(owners.judge(OWNER, { coreId: CORE, gone: new Set(["t1"]) }), "dead");
+  });
+
+test("another host identifier: a live terminal or a record of another boot proves nothing", async (t) => {
+  const live = await renamedHost(t, { terminal: "live" });
+  // The child's own parent terminal is the live one here, so ask the record directly too.
+  assert.deepEqual(await gc(live.w, live.recovery), []);
+  const rebooted = await renamedHost(t, {}, { record: "boot-1", sweeper: "boot-2" });
+  assert.deepEqual(await gc(rebooted.w, rebooted.recovery), []);
+  const sameBoot = await renamedHost(t, {}, { record: "boot-1", sweeper: "boot-1" });
+  assert.deepEqual(await gc(sameBoot.w, sameBoot.recovery), ["kid"]);
+});
+
+test("another host identifier: a live owner terminal keeps a child that has another parent", async (t) => {
+  const { w, owners, recovery, terminal } = await renamedHost(t, {
+    terminal: "live",
+    otherParent: true,
+  });
+  assert.deepEqual(owners.terminals(OWNER, CORE), [terminal]);
+  assert.deepEqual(await gc(w, recovery), []);
+});
+
+test("another host identifier: a read of hc that fails proves nothing", async (t) => {
+  for (const method of ["server.status", "terminal.get"]) {
+    const { w, recovery, terminal } = await renamedHost(t);
+    // The child's parent is read first; only the reads for the proof fail.
+    const get = w.hc.get.bind(w.hc);
+    const status = w.hc.serverStatus.bind(w.hc);
+    let statuses = 0;
+    let gets = 0;
+    w.hc.get = async (id, signal) => {
+      if (method === "terminal.get" && id === terminal && ++gets > 1)
+        throw new Error("hc went away");
+      return get(id, signal);
+    };
+    w.hc.serverStatus = async (signal) => {
+      // The sweep's own core read comes first and must succeed.
+      if (method === "server.status" && ++statuses > 1) throw new Error("hc went away");
+      return status(signal);
+    };
+    assert.deepEqual(await gc(w, recovery), [], method);
+  }
+});
+
+test("an owner in hc records its terminal and core, at recovery and on a retention round", async (t) => {
+  const { w, root, table } = setup(t);
+  table.live.add(5000);
+  for (const run of ["recover", "collectGarbage"] as const) {
+    const owners = new FileOwnerPresence({
+      root,
+      hostId: () => "host-a",
+      probe: table.probe(5000),
+    });
+    const identity = { ...w.identity, sessionId: run, terminalId: "t9" };
+    const recovery = new RecoveryService({
+      ...w.deps,
+      identity,
+      hc: w.hc,
+      store: w.store,
+      evidence: w.evidence,
+      sessions: new FakeSessions(),
+      notifier: w.notifier,
+      owners,
+    });
+    await drive<unknown>(w, () => recovery[run]());
+    assert.deepEqual(owners.terminals(run, CORE), ["t9"], run);
+  }
 });

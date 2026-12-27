@@ -5,6 +5,18 @@
 // - hc cannot show an owner that runs outside it, so recovery needs its own proof of death. The
 //   proof is the lock code's process identity (pid, plus boot id and start ticks on Linux), judged
 //   only on the host that wrote it (host identity) and, on Linux, in the same pid namespace.
+// - A record whose host identifier does not match (hostname, PELEGATE_HOST_ID or the state directory
+//   changed, or none) is still proven gone when all of these hold: the hc terminal its process ran
+//   in is not live on the core it recorded, which is the core read now; no process here has its pid;
+//   and the pid namespace and, on Linux, the boot id are the same. The terminal alone proves
+//   nothing, since a detached process outlives it; the pid alone proves nothing on another machine.
+// - That the same core means the same machine: the id compared is the connected core's own
+//   (server.status), never that of a machine added to it, whose terminals are addressed
+//   `machine/tN` and whose processes read their own core's id (HC_TERMINAL_ID is trusted only with
+//   that core's socket). hc keeps the id with a machine id and makes a new one on another machine
+//   (seen in hc 0.1.23), so a shared state directory does not repeat it. Machines cloned with the
+//   same machine id and state would, and on macOS, which has no boot id, nothing else tells them
+//   apart.
 // - Anything doubtful is `unproven`, which keeps the owner's children: another or an unknown host,
 //   another pid namespace, an unreadable record, a probe that fails.
 // - One file per process, because several may hold one session id at once. The owner is `dead` only
@@ -18,9 +30,9 @@
 //   session, stays.
 // - Removal unlinks single files and then an empty directory, never a tree (R18), and nothing behind
 //   a symlink is read or removed.
-// - An owner in `hc` that crashed and whose host identifier no longer matches (hostname,
-//   PELEGATE_HOST_ID or the state directory changed, or none) is unproven, so its agents are kept.
-//   Its terminal being gone does not prove the process is: a detached process outlives it.
+// - Left unproven, so their agents are kept, among records of another host identifier: after a
+//   reboot on Linux (another boot id), a pid since taken by another process, and a record with no
+//   terminal (an owner outside hc, or one that never read its core).
 // - On /reload the record reads as left between the old services' `leave` and the new claim. A sweep
 //   in that moment may stop an agent of an owner outside `hc` already silent past the TTL.
 // - Without start ticks (macOS) a reused pid reads as alive: the children are kept until that
@@ -29,7 +41,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync, readlinkSync, rmdirSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { OwnerPresence, OwnerVerdict } from "../ports/store.ts";
+import type { GoneTerminals, OwnerPresence, OwnerTerminal, OwnerVerdict } from "../ports/store.ts";
 import { makeDirectoryDurable, PRIVATE_DIR_MODE, writeFileAtomically } from "./fs-atomic.ts";
 import { processOwnerExists, readLinuxBirth } from "./lock.ts";
 import { isNotFound } from "./paths.ts";
@@ -49,6 +61,9 @@ interface OwnerRecord extends ProcessIdentity {
   version: 1;
   sessionId: string;
   hostId?: string;
+  /** The process's own hc terminal, and that core's id. */
+  terminalId?: string;
+  coreId?: string;
   left?: boolean;
 }
 
@@ -57,6 +72,8 @@ export interface ProcessProbe {
   self(): ProcessIdentity;
   /** Whether the process still runs; throws when that cannot be told. */
   runs(identity: ProcessIdentity & { id: string }): boolean;
+  /** Whether any process has this pid; throws when that cannot be told. */
+  present(pid: number): boolean;
 }
 
 export const nodeProcessProbe: ProcessProbe = {
@@ -69,6 +86,17 @@ export const nodeProcessProbe: ProcessProbe = {
     };
   },
   runs: (identity) => processOwnerExists(identity),
+  present: (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      const { code } = error as NodeJS.ErrnoException;
+      if (code === "ESRCH") return false;
+      if (code === "EPERM") return true; // another user's process
+      throw error;
+    }
+  },
 };
 
 export interface FileOwnerPresenceOptions {
@@ -90,6 +118,7 @@ export class FileOwnerPresence implements OwnerPresence {
   readonly #id = randomUUID();
   readonly #claimed = new Set<string>();
   #left = false;
+  #own: OwnerTerminal | undefined;
 
   constructor(options: FileOwnerPresenceOptions) {
     this.#root = options.root;
@@ -97,8 +126,9 @@ export class FileOwnerPresence implements OwnerPresence {
     this.#probe = options.probe ?? nodeProcessProbe;
   }
 
-  claim(sessionId: string): void {
+  claim(sessionId: string, own?: OwnerTerminal): void {
     if (this.#left) return;
+    this.#own = own ?? this.#own;
     const directory = this.#directory(sessionId);
     try {
       makeDirectoryDurable(directory, dirname(this.#root), PRIVATE_DIR_MODE);
@@ -131,8 +161,21 @@ export class FileOwnerPresence implements OwnerPresence {
     this.#claimed.clear();
   }
 
-  judge(sessionId: string): OwnerVerdict {
-    return this.#judgeDirectory(this.#directory(sessionId));
+  terminals(sessionId: string, coreId: string): string[] {
+    let records;
+    try {
+      records = this.#records(this.#directory(sessionId));
+    } catch {
+      return []; // No terminal to ask about; `judge` reports what the folder is.
+    }
+    const named = records.flatMap(({ record }) =>
+      record?.coreId === coreId && record.terminalId !== undefined ? [record.terminalId] : [],
+    );
+    return [...new Set(named)];
+  }
+
+  judge(sessionId: string, hc?: GoneTerminals): OwnerVerdict {
+    return this.#judgeDirectory(this.#directory(sessionId), hc);
   }
 
   prune(owning: ReadonlySet<string>, olderThan: number): void {
@@ -194,6 +237,7 @@ export class FileOwnerPresence implements OwnerPresence {
       sessionId,
       ...this.#probe.self(),
       ...(hostId === undefined ? {} : { hostId }),
+      ...this.#own,
       ...(left ? { left } : {}),
     };
     writeFileAtomically(
@@ -214,35 +258,44 @@ export class FileOwnerPresence implements OwnerPresence {
       });
   }
 
-  #judgeDirectory(directory: string): OwnerVerdict {
+  #judgeDirectory(directory: string, hc?: GoneTerminals): OwnerVerdict {
     let records;
     try {
       records = this.#records(directory);
     } catch (error) {
       return isNotFound(error) ? "unrecorded" : "unproven";
     }
-    return this.#judge(records);
-  }
-
-  #judge(records: readonly { record: OwnerRecord | undefined }[]): OwnerVerdict {
     if (records.length === 0) return "unrecorded";
     const verdicts = records.map(({ record }) =>
-      record === undefined ? "unproven" : this.#judgeOne(record),
+      record === undefined ? "unproven" : this.#judgeOne(record, hc),
     );
     if (verdicts.includes("alive")) return "alive";
     return verdicts.includes("unproven") ? "unproven" : "dead";
   }
 
-  #judgeOne(record: OwnerRecord): "alive" | "dead" | "unproven" {
+  #judgeOne(record: OwnerRecord, hc?: GoneTerminals): "alive" | "dead" | "unproven" {
     if (record.left === true) return "dead";
     const hostId = this.#hostId();
-    if (hostId === undefined || record.hostId !== hostId) return "unproven";
     try {
+      if (hostId === undefined || record.hostId !== hostId)
+        return this.#goneWithTerminal(record, hc) ? "dead" : "unproven";
       if (record.pidNamespace !== this.#probe.self().pidNamespace) return "unproven";
       return this.#probe.runs({ ...record, id: this.#id }) ? "alive" : "dead";
     } catch {
       return "unproven";
     }
+  }
+
+  /** The proof for a record of another host identifier (see the header). */
+  #goneWithTerminal(record: OwnerRecord, hc: GoneTerminals | undefined): boolean {
+    if (hc === undefined || record.coreId !== hc.coreId) return false;
+    if (record.terminalId === undefined || !hc.gone.has(record.terminalId)) return false;
+    const self = this.#probe.self();
+    return (
+      record.pidNamespace === self.pidNamespace &&
+      record.linuxBirth?.bootId === self.linuxBirth?.bootId &&
+      !this.#probe.present(record.pid)
+    );
   }
 }
 
