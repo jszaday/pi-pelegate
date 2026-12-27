@@ -249,6 +249,8 @@ interface PendingResult {
 
 interface LiveInterrupt {
   recordId: string;
+  requestId: string;
+  /** Every interrupt text not yet sent, oldest first, joined (#160). */
   text: string;
   attempts: number;
   /** The continuation text reached the session; it must never be sent again. */
@@ -758,6 +760,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         existing.activeRequestId !== undefined && this.#resultLogged(existing.activeRequestId)
           ? existing.activeRequestId
           : undefined;
+      await this.#reportDroppedInterrupt(existing, answered);
       this.#mutate((s) => {
         let next: AgentState = {
           ...s,
@@ -894,6 +897,32 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
       this.#releaseClaim();
       this.#changed();
       return { status: "failed", message: failure.message, action: failure.action };
+    }
+  }
+
+  /**
+   * The start drops an interrupt an earlier process had not finished and does not replay it (below),
+   * so the owner is told (#468). Not for a request the start ends, nor for a record still unmarked,
+   * which is delivered again.
+   */
+  async #reportDroppedInterrupt(state: AgentState, answered: string | undefined): Promise<void> {
+    const marker = state.pendingInterrupt;
+    if (!marker || state.resultError) return;
+    if (answered !== undefined && state.activeRequestId === answered) return;
+    try {
+      if (!this.#deps.store.isProcessed(this.#mailbox, "child", marker.recordId)) return;
+      // `settledAt` is written just before the send, so with it the send may have happened.
+      const fate =
+        marker.settledAt === undefined ? "was not delivered" : "may not have been delivered";
+      await this.#tellOwner(
+        `This agent restarted while your interrupt was pending, so its text ${fate}, and it is not replayed. The same holds for an earlier interrupt still waiting with it. If it still applies, send it again with interrupt_agent.`,
+        marker.requestId,
+      );
+    } catch (error) {
+      this.#deps.logger.warn(
+        "child-runtime: the owner could not be told that an interrupt was dropped; send the interrupt again",
+        { recordId: marker.recordId, error: errorText(error) },
+      );
     }
   }
 
@@ -1674,6 +1703,14 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         break;
       }
       case "interrupt": {
+        // An earlier one still waiting to be continued is marked done with this one in the same
+        // pass, so its text goes along rather than being replaced (#160). Refusing this one
+        // instead would turn away the newer correction.
+        const waiting = this.#interrupt;
+        const earlier =
+          waiting && !waiting.sent && waiting.requestId === record.requestId
+            ? `${waiting.text}\n\n`
+            : "";
         this.#mutate((s) => ({
           ...s,
           pendingInterrupt: { recordId: record.id, requestId: record.requestId, acceptedAt: now },
@@ -1682,7 +1719,8 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         }));
         this.#interrupt = {
           recordId: record.id,
-          text: injectedText(record),
+          requestId: record.requestId,
+          text: earlier + injectedText(record),
           attempts: 0,
           sent: false,
           clearAttempts: 0,

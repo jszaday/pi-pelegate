@@ -10,7 +10,7 @@ import {
 } from "../../test/support/service-harness.ts";
 import { settle, trackUnhandledRejections } from "../../test/support/status-world.ts";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
-import type { ResultRecord } from "../ports/records.ts";
+import type { OwnerMessageRecord, ResultRecord } from "../ports/records.ts";
 import type { Unsubscribe } from "../ports/runtime.ts";
 import type { Settings } from "../settings/schema.ts";
 import {
@@ -740,6 +740,116 @@ test("interrupt: aborts the run, records the marker and ack, continues the same 
 
   await fx.settle({ aborted: false, finalText: "did the other thing" });
   assert.equal(fx.results()[0]!.outcome, "completed");
+});
+
+test("interrupt #160: two interrupts in one pass reach the session together, in order, once", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  fx.session.idle = false;
+  await fx.send.interrupt(fx.firstRequest, "first correction");
+  const second = await fx.send.interrupt(fx.firstRequest, "second correction");
+  await fx.rt.poll();
+  assert.equal(fx.state().pendingInterrupt?.recordId, second);
+
+  await fx.settle({ aborted: true });
+  assert.equal(fx.session.injections.length, 2, "one continuation carries both texts");
+  const text = fx.session.injections[1]!.text;
+  assert.deepEqual(text.match(/first correction|second correction/g), [
+    "first correction",
+    "second correction",
+  ]);
+  assert.equal(text.match(/<pelegate /g)?.length, 2, "each keeps its own sender envelope");
+  assert.equal(fx.state().pendingInterrupt, undefined);
+});
+
+test("interrupt #160: a text that already reached the session is not sent again with the next one", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  fx.session.idle = false;
+  await fx.send.interrupt(fx.firstRequest, "first correction");
+  await fx.rt.poll();
+  await fx.settle({ aborted: true });
+  fx.session.idle = false;
+  await fx.send.interrupt(fx.firstRequest, "second correction");
+  await fx.rt.poll();
+  await fx.settle({ aborted: true });
+  assert.equal(fx.session.injections.length, 3);
+  assert.doesNotMatch(fx.session.injections[2]!.text, /first correction/);
+});
+
+/** Stops the runtime and starts a new one over the same mailbox, as a /reload does. */
+async function reload(t: TestContext, fx: Awaited<ReturnType<typeof fixture>>) {
+  await fx.rt.stop();
+  const next = new ChildRuntime({ ...fx.deps });
+  t.after(() => next.stop());
+  ready(await next.start());
+  return next;
+}
+
+test("interrupt #468: a restart that drops an unsent interrupt tells the owner it was not delivered", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  fx.session.idle = false;
+  await fx.send.interrupt(fx.firstRequest, "go elsewhere");
+  await fx.rt.poll();
+  assert.deepEqual(fx.owner(), []);
+  await reload(t, fx);
+  assert.equal(fx.session.injections.length, 1, "the text is not replayed");
+  const notices = fx.owner() as OwnerMessageRecord[];
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0]!.requestId, fx.firstRequest);
+  assert.match(notices[0]!.text, /restarted .*was not delivered.*send it again/is);
+});
+
+test("interrupt #468: after a failed send the notice does not claim to know the outcome", async (t) => {
+  const session = new FlakySession("child-session");
+  const fx = await fixture(t, { session });
+  ready(fx.startup);
+  session.idle = false;
+  await fx.send.interrupt(fx.firstRequest, "go elsewhere");
+  await fx.rt.poll();
+  session.failSends = 1;
+  await fx.settle({ aborted: true });
+  assert.ok(fx.state().pendingInterrupt?.settledAt, "a send was attempted");
+  await reload(t, fx);
+  assert.match((fx.owner() as OwnerMessageRecord[])[0]!.text, /may not have been delivered/);
+});
+
+test("interrupt #468: no notice for an interrupt that was sent, or that the restart delivers again", async (t) => {
+  const sent = await fixture(t);
+  ready(sent.startup);
+  sent.session.idle = false;
+  await sent.send.interrupt(sent.firstRequest, "go elsewhere");
+  await sent.rt.poll();
+  await sent.settle({ aborted: true });
+  await reload(t, sent);
+  assert.deepEqual(sent.owner(), []);
+
+  const unmarked = await fixture(t);
+  ready(unmarked.startup);
+  unmarked.session.idle = false;
+  unmarked.w.store.markProcessed = async () => {
+    throw new Error("the sequence lock is busy");
+  };
+  await unmarked.send.interrupt(unmarked.firstRequest, "go elsewhere");
+  await unmarked.rt.poll();
+  await reload(t, unmarked);
+  assert.deepEqual(unmarked.owner(), []);
+});
+
+test("interrupt #468: a notice that cannot be written does not fail the start", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  fx.session.idle = false;
+  await fx.send.interrupt(fx.firstRequest, "go elsewhere");
+  await fx.rt.poll();
+  const append = fx.w.store.append.bind(fx.w.store);
+  fx.w.store.append = async (mailbox, kind, record) => {
+    if (kind === "ownerMessage") throw new Error("disk full");
+    return append(mailbox, kind, record);
+  };
+  await reload(t, fx);
+  assert.equal(fx.state().pendingInterrupt, undefined);
 });
 
 /** Holds every processed mark until the returned `open()` runs. */
