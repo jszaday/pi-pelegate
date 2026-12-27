@@ -121,7 +121,10 @@ test("--approve follows launch.approveProject", () => {
 test("the owner model is added only when the plan did not choose one (D1)", () => {
   const withPlan = buildLaunch(
     input(
-      { definitionArgs: ["--model", "x/definition"], ownerModel: "anthropic/opus" },
+      {
+        definitionArgs: ["--model", "x/definition"],
+        ownerModel: "anthropic/opus",
+      },
       { cleanEnv: false },
     ),
   ).params.argv;
@@ -164,7 +167,9 @@ test("env carries the contract, the pi variables and the allowlisted owner varia
           "BAD-NAME": "x",
         },
       },
-      { envPassthrough: ["PATH", "*_API_KEY", "LC_*", "PI_*", "BAD-*", "PELEGATE_*", "HC_*"] },
+      {
+        envPassthrough: ["PATH", "*_API_KEY", "LC_*", "PI_*", "BAD-*", "PELEGATE_*", "HC_*"],
+      },
     ),
   );
   assert.equal(env.PATH, "/bin");
@@ -193,6 +198,48 @@ test("env carries the contract, the pi variables and the allowlisted owner varia
   assert.match(warnings[0]!, /BAD-NAME.*launch\.envPassthrough/);
 });
 
+test("#58: a pi child stops unadopted pi-bg leftovers unless the user set PI_BG_LEFTOVERS", () => {
+  assert.equal(childEnv(input()).env.PI_BG_LEFTOVERS, "stop");
+  // An empty value is unset to pi-bg, so it is unset here.
+  assert.equal(childEnv(input({ ownerEnv: { PI_BG_LEFTOVERS: "" } })).env.PI_BG_LEFTOVERS, "stop");
+  // The user's value is kept, also when launch.envPassthrough would not forward it. An invalid one
+  // is passed on for pi-bg to warn about.
+  for (const value of ["report", "stop", "nonsense"])
+    for (const envPassthrough of [["PATH"], ["PI_*"]]) {
+      const user = input({ ownerEnv: { PI_BG_LEFTOVERS: value } }, { envPassthrough });
+      assert.equal(childEnv(user).env.PI_BG_LEFTOVERS, value);
+    }
+  // cleanEnv names the variable, so env -i does not drop it; a resumed child gets it too.
+  for (const session of [
+    { mode: "fresh", sessionId: "child-session" },
+    { mode: "resume", file: "/agent/sessions/x/1_abc.jsonl" },
+  ] as const) {
+    const { params } = buildLaunch(input({ session }));
+    assert.equal(params.env.PI_BG_LEFTOVERS, "stop", session.mode);
+    assert.match(params.argv[2]!, / PI_BG_LEFTOVERS=\$\{PI_BG_LEFTOVERS\}( |$)/);
+  }
+});
+
+test("#58: a grandchild inherits the policy its parent was launched with", () => {
+  for (const [ownerEnv, expected] of [
+    [{}, "stop"],
+    [{ PI_BG_LEFTOVERS: "report" }, "report"],
+  ] as const) {
+    const child = childEnv(input({ ownerEnv })).env;
+    assert.equal(childEnv(input({ ownerEnv: child })).env.PI_BG_LEFTOVERS, expected);
+  }
+});
+
+test("#58: a Claude child gets no default, and carries the user's value to its own children", () => {
+  const claude = (ownerEnv: Record<string, string>) =>
+    childEnv(input({ harness: "claude", ownerEnv }, { envPassthrough: ["PATH"] })).env;
+  assert.equal(claude({}).PI_BG_LEFTOVERS, undefined);
+  assert.equal(claude({ PI_BG_LEFTOVERS: "" }).PI_BG_LEFTOVERS, undefined);
+  const carried = claude({ PI_BG_LEFTOVERS: "report" });
+  assert.equal(carried.PI_BG_LEFTOVERS, "report");
+  assert.equal(childEnv(input({ ownerEnv: carried })).env.PI_BG_LEFTOVERS, "report");
+});
+
 test("cleanEnv wraps argv in env -i and keeps secret values out of argv (R2)", () => {
   const secret = "sk-very-secret-value";
   const { params } = buildLaunch(input({ ownerEnv: { OPENAI_API_KEY: secret } }));
@@ -212,7 +259,10 @@ test("cleanEnv wraps argv in env -i and keeps secret values out of argv (R2)", (
 test("R2 for real: a sentinel in the core's env never reaches the child; hc's terminal variables do", () => {
   const { params } = buildLaunch(
     input(
-      { piPath: "/usr/bin/env", ownerEnv: { PATH: "/usr/bin:/bin", API_KEY_X: "kept" } },
+      {
+        piPath: "/usr/bin/env",
+        ownerEnv: { PATH: "/usr/bin:/bin", API_KEY_X: "kept" },
+      },
       {
         envPassthrough: ["PATH"],
       },
@@ -288,7 +338,10 @@ test("hostile values reach the child byte-exact, with no extra variable or argum
   };
   const { params } = buildLaunch(
     input(
-      { piPath: "/usr/bin/env", ownerEnv: { PATH: "/usr/bin:/bin", ...hostile } },
+      {
+        piPath: "/usr/bin/env",
+        ownerEnv: { PATH: "/usr/bin:/bin", ...hostile },
+      },
       { envPassthrough: ["PATH", ...Object.keys(hostile)] },
     ),
   );
@@ -320,6 +373,7 @@ test("hostile values reach the child byte-exact, with no extra variable or argum
     "TERM",
     ...Object.keys(contractEnv(contract)),
     "PELEGATE_DATA_DIR",
+    "PI_BG_LEFTOVERS",
     "PI_CODING_AGENT_DIR",
     "PI_PROGRAM_STATUS",
     "PI_SUBAGENT_CHILD",
@@ -480,14 +534,20 @@ test("a harness-less input is the pi launch (explicit pi equals absent)", () => 
 
 test("approval tools: the contract env carries the gated names, and the child reads exactly them", () => {
   assert.equal(APPROVAL_TOOLS_ENV, READER_ENV, "the writer and the reader name one variable");
-  const env = contractEnv({ ...contract, approvalTools: ["bash", "mcp__srv__t"] });
+  const env = contractEnv({
+    ...contract,
+    approvalTools: ["bash", "mcp__srv__t"],
+  });
   assert.equal(env[APPROVAL_TOOLS_ENV], "bash,mcp__srv__t");
   assert.deepEqual(approvalToolsFromEnv(env), ["bash", "mcp__srv__t"]);
 });
 
 test("approval tools off: no variable is set, so a child's environment is what it was", () => {
   for (const approvalTools of [undefined, []]) {
-    const env = contractEnv({ ...contract, ...(approvalTools ? { approvalTools } : {}) });
+    const env = contractEnv({
+      ...contract,
+      ...(approvalTools ? { approvalTools } : {}),
+    });
     assert.equal(APPROVAL_TOOLS_ENV in env, false);
     assert.deepEqual(approvalToolsFromEnv(env), []);
   }

@@ -16,6 +16,9 @@ import {
   BG_FINAL_PREFIX,
   BG_UNEXPECTED,
   decideBg,
+  leftoverCheckCommand,
+  leftoverCommand,
+  LEFTOVERS_OK,
   loggedPids,
   NOT_FINAL,
   taskCommand,
@@ -73,8 +76,53 @@ test("the root's final report carries the stop report", () => {
   assert.ok(text.includes("held 1 task (bg1)"), text);
 });
 
+const leftoverResult = toolResult(
+  "bash",
+  "adopt-pid 11\nleave-pid 12\n\nAction: adopt one as a background task with bg_adopt (id bg1 and the pid) until the end of your next turn, or stop them.",
+);
+const adoptResult = toolResult(
+  "bg_adopt",
+  "Adopted pid 11 of bg1 as bg2. It runs in the background.",
+);
+const checkResult = toolResult("bash", LEFTOVERS_OK);
+const killResult = toolResult("bg_kill", "killed bg2");
+
+test("#58: the worker adopts one leftover, checks both, then kills the adopted one", () => {
+  const call = (...history: ScriptMessage[]) => decideBg(1, [user("task"), ...history], LOG)[0];
+  assert.deepEqual(call(), {
+    type: "toolCall",
+    name: "bash",
+    arguments: { command: leftoverCommand(LOG), description: "smoke leftovers" },
+  });
+  assert.deepEqual(call(leftoverResult), {
+    type: "toolCall",
+    name: "bg_adopt",
+    arguments: { id: "bg1", pid: 11 },
+  });
+  assert.deepEqual(call(leftoverResult, adoptResult), {
+    type: "toolCall",
+    name: "bash",
+    arguments: { command: leftoverCheckCommand(LOG, "11", "12"), description: "smoke check" },
+  });
+  assert.deepEqual(call(leftoverResult, adoptResult, checkResult), {
+    type: "toolCall",
+    name: "bg_kill",
+    arguments: { id: "bg2" },
+  });
+  // Negative controls: no report to adopt from, and a refused adoption, end the turn.
+  assert.deepEqual(call(toolResult("bash", "adopt-pid 11\nleave-pid 12")), {
+    type: "text",
+    text: NOTED,
+  });
+  assert.deepEqual(call(leftoverResult, toolResult("bg_adopt", "refused"), checkResult), {
+    type: "text",
+    text: NOTED,
+  });
+});
+
 test("the worker starts a background task that traps TERM and logs a clean exit", () => {
-  const [block] = decideBg(1, [user("task")], LOG);
+  const history = [user("task"), leftoverResult, adoptResult, checkResult, killResult];
+  const [block] = decideBg(1, history, LOG);
   assert.equal(block?.type, "toolCall");
   if (block?.type !== "toolCall") return;
   assert.equal(block.name, "bash");
@@ -130,7 +178,7 @@ test("the task logs the pids of its shell and its sleep, and TERM ends both clea
 });
 
 test("the worker ends its turn with the task running, and ignores pelegate's nudge", () => {
-  const history = [user("task"), toolResult("bash")];
+  const history = [user("task"), killResult, toolResult("bash")];
   assert.deepEqual(decideBg(1, history, LOG), [{ type: "text", text: WORKER_DONE }]);
   const nudged = [...history, user("You are about to hand back your result ...")];
   assert.deepEqual(decideBg(1, nudged, LOG), [{ type: "text", text: NOTED }]);

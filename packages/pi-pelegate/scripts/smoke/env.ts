@@ -190,6 +190,9 @@ export function isolatedEnv(
   const session = `${SMOKE.sessionPrefix}${process.pid}-${randomBytes(SMOKE.sessionRandBytes).toString("hex")}`;
   const env: NodeJS.ProcessEnv = { ...parent };
   for (const name of REMOVED_VARS) delete env[name];
+  // The pi-bg scenario asserts the default pelegate sets for children (#58), so a value the caller
+  // exported must not replace it.
+  delete env.PI_BG_LEFTOVERS;
   for (const name of Object.keys(env)) if (name.startsWith("PELEGATE_")) delete env[name];
   Object.assign(env, {
     HC_SESSION: session,

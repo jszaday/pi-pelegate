@@ -53,6 +53,9 @@ The second command lists `pelegate` and `pelegate-settings`. Usage reference: [d
 | A child that ends its turn with tasks running is asked once to wait for, stop or keep them                                                            | No          | No             | Yes                                                   |
 | A child's result lists tasks still running, and its terminal stays open until they end (up to `delegation.closeOnResultHoldMs`, 5 minutes by default) | No          | No             | Yes                                                   |
 | `bg_wait` ends early when pelegate delivers a message                                                                                                 | No          | No             | Yes                                                   |
+| In a child, a process that outlives its task and is not adopted is stopped (pi-bg 0.4.0 or later)                                                     | No          | No             | Yes, by default                                       |
+
+**Leftover processes in children.** When a task exits and leaves a process running, pi-bg reports it to the agent, which can adopt it with `bg_adopt` until the end of its next turn. What happens to one nobody adopts is pi-bg's `leftovers` setting: `report` (leave it running until the session ends) or `stop`. Your own sessions keep pi-bg's default, `report`. pelegate starts every pi child with `PI_BG_LEFTOVERS=stop`, which overrides the `leftovers` setting in pi-bg's config files. To turn this off, set `PI_BG_LEFTOVERS=report` in the environment of the session that delegates (for example `PI_BG_LEFTOVERS=report pi`); children, grandchildren and resumed children then get your value. A definition with its own `tools` list needs `bg_adopt` in it, or its child cannot keep such a process. pi-bg before 0.4.0 ignores the variable.
 
 ```sh
 pi install npm:@jszaday/pi-bg

@@ -46,6 +46,13 @@ test("isolatedEnv removes inherited hc and pelegate variables and puts the socke
   assert.equal(socketFor(iso.env), iso.socket);
 });
 
+test("#58: isolatedEnv drops the caller's PI_BG_LEFTOVERS, so the scenario sees pelegate's default", (t) => {
+  useShortTmpdir(t);
+  const iso = isolatedEnv({ ...parent, PI_BG_LEFTOVERS: "report" }, 1000);
+  t.after(() => rmSync(iso.dirs.base, { recursive: true, force: true }));
+  assert.equal(iso.env.PI_BG_LEFTOVERS, undefined);
+});
+
 test("assertIsolated refuses each leak with a cause and an action", (t) => {
   useShortTmpdir(t);
   const iso = isolatedEnv(parent, 1000);
