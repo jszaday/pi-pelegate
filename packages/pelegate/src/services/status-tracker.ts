@@ -232,6 +232,8 @@ export class StatusTrackerService implements StatusTracker {
   readonly #interrupted = new Set<string>();
   readonly #turnBaseline = new Map<string, number>();
   readonly #settling = new Set<string>();
+  /** The last settle failure logged for a run, so a failure that stays is logged once. */
+  readonly #settleFailed = new Map<string, string>();
   readonly #lossBatch = new Map<string, { agent: ResumableAgent; reason: string }>();
   #lossTimer: { cancel(): void } | undefined;
   #scanning = false;
@@ -301,6 +303,7 @@ export class StatusTrackerService implements StatusTracker {
     this.#lastProgress.clear();
     this.#blockedSince.clear();
     this.#settling.clear();
+    this.#settleFailed.clear();
     this.#scanning = false;
     this.#loadKey = undefined;
     this.#changed.clear();
@@ -1543,9 +1546,23 @@ export class StatusTrackerService implements StatusTracker {
       );
       if (outcome.marked && dead.reason != null && HOLDER_LOSS_REASONS.includes(dead.reason))
         this.#addToLossBatch(state, dead.reason);
+      this.#settleFailed.delete(state.runId);
       // A view that was not finished for good but whose fresh read was is stale (its state write
       // has not been read yet): read again, or a normal finish shows as a crash until then.
       return settleChanged(outcome) || !finishedForGood(state);
+    } catch (error) {
+      if (isAbortError(error) || this.#guard?.signal.aborted) throw error;
+      // One agent's failure must not stop the pass: the others still settle and get their notices.
+      const cause = describe(error);
+      if (this.#settleFailed.get(state.runId) !== cause) {
+        this.#settleFailed.set(state.runId, cause);
+        this.#d.logger.warn(
+          `could not settle agent "${state.label}" (${cause}); it is left as it was and a later scan retries. If it stays, fix what the error names`,
+          { label: state.label, error: cause },
+        );
+      }
+      // It may have written before it failed.
+      return true;
     } finally {
       this.#settling.delete(state.runId);
     }

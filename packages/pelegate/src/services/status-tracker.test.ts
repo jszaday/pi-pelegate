@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 import {
   ownerIdentity,
@@ -1770,4 +1772,28 @@ test("status: a lingering finished row leaves the view at its linger end, with a
   assert.ok(changes > 0, "the view announces the row leaving");
   assert.equal(tracker.snapshot().agents.length, 0);
   assert.ok(w.settings.health.staleScanMs > lingerMs, "not the periodic scan");
+});
+
+test("status (#26): one agent that cannot be settled does not stop the others' settles and notices", async (t) => {
+  const { w, tracker } = setup(t);
+  const damaged = await launchAgent(w, { label: "a-damaged" });
+  const dead = await launchAgent(w, { label: "b-dead" });
+  const quiet = await launchAgent(w, { label: "c-quiet" });
+  w.hc.setStatus(quiet.term!.address, { state: "working" });
+  writeFileSync(join(damaged.mailbox, ".settling"), "not a claim directory");
+  w.hc.exit(damaged.term!.address);
+  w.hc.exit(dead.term!.address);
+  await started(tracker);
+  const { staleScanMs, inactivityMs } = w.settings.health;
+  await w.clock.advanceAsync(inactivityMs + staleScanMs * 3);
+  assert.equal(w.store.readState(dead.mailbox)?.lifecycle, "exited");
+  assert.equal(w.store.readState(damaged.mailbox)?.lifecycle, "running");
+  const stale = w.notifier.delivered.filter((n) => n.details?.reason === "stale");
+  assert.deepEqual(
+    stale.map((n) => n.from),
+    ["c-quiet"],
+  );
+  const logged = w.logger.at("warn").filter((l) => /could not settle agent/.test(l.message));
+  assert.equal(logged.length, 1, "once, not once per scan");
+  assert.match(logged[0]!.message, /"a-damaged".*delete it and the next scan/);
 });

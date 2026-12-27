@@ -43,6 +43,7 @@ import type {
   RecordName,
   RejectedRecord,
   Release,
+  SettleClaimHeld,
   SweepLeaseOutcome,
   StateReadOptions,
 } from "../ports/store.ts";
@@ -443,17 +444,28 @@ export class FileMailboxStore implements MailboxStore {
     return this.#claimLock(path);
   }
 
-  claimSettle(mailbox: MailboxId): Release | undefined {
+  claimSettle(mailbox: MailboxId): Release | SettleClaimHeld {
     const path = this.#assertManaged(mailbox);
     // Nothing to settle, and the claim's own mkdir would bring a removed mailbox back.
     if (!existsSync(path)) return () => {};
+    const claim = join(path, SETTLE_CLAIM_FILE);
     try {
-      return claimProcessLock(join(path, SETTLE_CLAIM_FILE), { name: "mailbox settle claim" });
+      return claimProcessLock(claim, { name: "mailbox settle claim" });
     } catch (error) {
-      if (error instanceof ProcessLockOccupiedError) return undefined;
+      // EPERM: another user's process has the holder's pid. A process exists, so it stays held.
+      const eperm =
+        error instanceof ProcessLockUnverifiableError &&
+        (error.cause as NodeJS.ErrnoException | undefined)?.code === "EPERM";
+      if (error instanceof ProcessLockOccupiedError || eperm) {
+        // The owner entry is named `<pid>-<uuid>`.
+        const pid = listNames(claim)
+          .map((name) => Number(name.split("-")[0]))
+          .find(Number.isInteger);
+        return { claim, pid };
+      }
       if (error instanceof ProcessLockUnverifiableError)
         throw new Error(
-          `${error.message}: the claim directory ${join(path, SETTLE_CLAIM_FILE)} is unreadable or damaged; delete it and the next scan settles the agent`,
+          `${error.message}: the claim directory ${claim} is unreadable or damaged; delete it and the next scan settles the agent`,
           { cause: error.cause ?? error },
         );
       throw error;

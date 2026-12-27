@@ -18,6 +18,14 @@ import type { Unsubscribe } from "./runtime.ts";
  */
 export type MailboxId = string;
 
+/** A settle claim that another process holds. */
+export interface SettleClaimHeld {
+  /** The claim directory. */
+  claim: string;
+  /** The process it names, when the record could be read. */
+  pid: number | undefined;
+}
+
 /** The side that consumes a record; selects the dedupe cursor. */
 export type RecipientSide = "child" | "owner" | "peer";
 
@@ -178,11 +186,13 @@ export interface MailboxStore {
    */
   claim(mailbox: MailboxId): Release;
   /**
-   * Take the claim under which one process settles a dead agent; undefined while a live process
-   * holds it, and a dead holder's is recovered. Separate from the startup claim, so a child process
-   * that outlives its terminal does not put off the settle. An absent mailbox is not created.
+   * Take the claim under which one process settles a dead agent; says who holds it while a
+   * process has the holder's pid (another user's too), and recovers a dead holder's. Where the
+   * platform records no start time (not Linux), a reused pid counts as the holder. Separate from
+   * the startup claim, so a child process that outlives its terminal does not put off the settle.
+   * An absent mailbox is not created.
    */
-  claimSettle(mailbox: MailboxId): Release | undefined;
+  claimSettle(mailbox: MailboxId): Release | SettleClaimHeld;
   /** Remove every record and state file, keeping the directory and the claim. */
   reset(mailbox: MailboxId): void;
   /**

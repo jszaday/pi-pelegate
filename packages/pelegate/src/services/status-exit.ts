@@ -120,13 +120,14 @@ async function lastScreen(
 
 /** The settle claim, or undefined while a live process holds it (logged with what to do). */
 function claimForSettle(deps: SettleDeps, mailbox: MailboxId): Release | undefined {
-  const release = deps.store.claimSettle(mailbox);
-  if (release === undefined)
-    deps.logger.info(
-      "agent not settled yet: another process holds its settle claim, so it is left for a later pass; if this repeats, end that process",
-      { mailbox },
-    );
-  return release;
+  const taken = deps.store.claimSettle(mailbox);
+  if (typeof taken === "function") return taken;
+  const holder = taken.pid === undefined ? "another process" : `process ${taken.pid}`;
+  deps.logger.info(
+    `agent not settled yet: ${holder} holds its settle claim ${taken.claim}, so it is left for a later pass; if this repeats, end that process, or, if it is not a pelegate process (it took over a dead holder's pid), delete that directory`,
+    { mailbox, claim: taken.claim, pid: taken.pid },
+  );
+  return undefined;
 }
 
 /** Whether an exited state still names work that nothing will do. */

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { serviceWorld, type ServiceWorld } from "../../test/support/service-harness.ts";
@@ -84,7 +84,10 @@ test("a second settler leaves the agent to the first, so it is not resumed under
   assert.deepEqual(await settleWith(w, otherStore(w), agent), { marked: false, skipped: "busy" });
   // Still live, so a resume, which refuses a live agent, cannot start here.
   assert.deepEqual(w.store.readState(agent.mailbox), agent.state);
-  assert.match(w.logger.at("info").at(-1)?.message ?? "", /settle claim.*end that process/);
+  assert.match(
+    w.logger.at("info").at(-1)?.message ?? "",
+    new RegExp(`process ${process.pid} holds its settle claim .*\\.settling.*end that process`),
+  );
   slow.resume();
   assert.equal((await first).marked, true);
 });
@@ -130,7 +133,8 @@ test("a held claim puts off clearing what an exited agent still names (#26)", as
   const put = await settleWith(w, w.store, agent);
   assert.deepEqual(put, { marked: false, skipped: "busy" });
   assert.deepEqual(w.store.readState(agent.mailbox), agent.state);
-  release!();
+  assert.ok(typeof release === "function");
+  release();
   assert.equal((await settleWith(w, w.store, agent)).cleared, true);
 });
 
@@ -166,3 +170,90 @@ for (const step of ["append", "writeState"] as const)
     assert.equal(results(w, agent.mailbox).length, 1);
     assert.equal(w.store.readState(agent.mailbox)?.lifecycle, "exited");
   });
+
+/** Whether no process holds the settle claim now. */
+function claimFree(w: ServiceWorld, mailbox: string): boolean {
+  const taken = otherStore(w).claimSettle(mailbox);
+  if (typeof taken !== "function") return false;
+  taken();
+  return true;
+}
+
+test("the last screen is read before the settle claim is taken, which is released after (#26)", async (t) => {
+  const w = setup(t);
+  const agent = await launchAgent(w);
+  w.hc.exit(agent.term!.address);
+  const free: boolean[] = [];
+  const read = w.hc.read.bind(w.hc);
+  w.hc.read = (...args) => {
+    free.push(claimFree(w, agent.mailbox));
+    return read(...args);
+  };
+  const outcome = await settleDeadAgent(
+    { ...w.deps, hc: w.hc, store: w.store },
+    agent.mailbox,
+    agent.runId,
+    { gone: false, terminalId: agent.term!.address, coreId: "fake-core" },
+  );
+  assert.equal(outcome.marked, true);
+  assert.deepEqual(free, [true]);
+  assert.ok(claimFree(w, agent.mailbox));
+});
+
+test("a settle that fails, or only clears leftovers, releases its claim (#26)", async (t) => {
+  const w = setup(t);
+  const agent = await launchAgent(w, { withTerminal: false });
+  const failing = pausedAtAppend(w.store);
+  failing.store.append = async () => {
+    throw new Error("disk full");
+  };
+  await assert.rejects(settleWith(w, failing.store, agent), /disk full/);
+  assert.ok(claimFree(w, agent.mailbox));
+  const exited = await launchAgent(w, {
+    label: "done",
+    withTerminal: false,
+    lifecycle: "exited",
+    withRequest: false,
+    state: { pendingAskId: w.ids.uuid() },
+  });
+  assert.equal((await settleWith(w, w.store, exited)).cleared, true);
+  assert.ok(claimFree(w, exited.mailbox));
+});
+
+test("claiming the settle of an absent mailbox does not create it (#26)", (t) => {
+  const w = setup(t);
+  const mailbox = w.store.locate(w.identity.scopeId, "gone");
+  const taken = w.store.claimSettle(mailbox);
+  assert.ok(typeof taken === "function");
+  taken();
+  assert.equal(existsSync(mailbox), false);
+});
+
+test("a damaged settle claim is reported with its path and what to do (#26)", async (t) => {
+  const w = setup(t);
+  const agent = await launchAgent(w, { withTerminal: false });
+  writeFileSync(join(agent.mailbox, ".settling"), "not a claim directory");
+  await assert.rejects(
+    settleWith(w, w.store, agent),
+    /\.settling is unreadable or damaged; delete it and the next scan settles the agent/,
+  );
+  rmSync(join(agent.mailbox, ".settling"));
+  assert.equal((await settleWith(w, w.store, agent)).marked, true);
+});
+
+test("a holder's pid taken by another user's process keeps the settle claim held (#26)", async (t) => {
+  const w = setup(t);
+  const agent = await launchAgent(w, { withTerminal: false });
+  // A pid above any platform's limit, so only the mock decides what a signal to it says.
+  const pid = 2 ** 30;
+  const id = "11111111-1111-4111-8111-111111111111";
+  mkdirSync(join(agent.mailbox, ".settling"));
+  writeFileSync(join(agent.mailbox, ".settling", `${pid}-${id}`), JSON.stringify({ pid, id }));
+  const kill = process.kill.bind(process);
+  t.mock.method(process, "kill", (target: number, signal?: string | number) => {
+    if (target === pid) throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+    return kill(target, signal);
+  });
+  assert.deepEqual(await settleWith(w, w.store, agent), { marked: false, skipped: "busy" });
+  assert.match(w.logger.at("info").at(-1)?.message ?? "", new RegExp(`process ${pid} holds`));
+});
