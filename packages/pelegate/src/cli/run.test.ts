@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import test from "node:test";
@@ -766,6 +766,11 @@ test("outside hc a watch delivers and marks no session, so the turn hooks write 
   x.session.noteTurn("ended", 2);
   assert.equal(x.session.confirms(), false);
   assert.equal(existsSync(x.session.directory), false);
+  // Nor does a long delivery with more behind it.
+  wake.append(wakeRecord("a".repeat(50_000)));
+  wake.append(wakeRecord("behind"));
+  assert.equal(await runCommand(rewakeCmd(), "json", { ...x.deps, owner }), EXIT_REWAKE);
+  assert.equal(existsSync(x.session.directory), false);
 });
 
 /** The processed peer messages of the CLI session. */
@@ -821,4 +826,47 @@ test("a watch saves the processed mark at its start, and while it waits", async 
   assert.equal(await finish(await watch()), EXIT_OK);
   assert.equal(marks(x), 2);
   assert.deepEqual(x.session.delivered(), [], "and its record is gone");
+});
+
+test("owner hook rewake bounds one delivery, and the rest follows without a waking notice", async (t) => {
+  const x = await world(t, { hook: true });
+  const { wake } = x.deps.owner!;
+  const first = "a".repeat(30_000);
+  const second = "b".repeat(30_000);
+  wake.append(wakeRecord(first));
+  wake.append(wakeRecord(second, false));
+  assert.equal(await runCommand(rewakeCmd(), "json", x.deps), EXIT_REWAKE);
+  assert.deepEqual(texts(x.err), [first]);
+  x.err.length = 0;
+  assert.equal(await runCommand(rewakeCmd(), "json", x.deps), EXIT_REWAKE);
+  assert.deepEqual(texts(x.err), [second], "left behind, so it was due");
+  // Once the next arm has found both queues empty, a notice that does not wake waits again.
+  x.err.length = 0;
+  const quiet = runCommand(rewakeCmd(5_000), "json", x.deps);
+  await x.tick();
+  wake.append(wakeRecord("fyi", false));
+  x.w.clock.advance(5_000);
+  assert.equal(await quiet, EXIT_OK);
+  assert.deepEqual(x.err, []);
+});
+
+test("owner hook rewake cuts a single text over the limit and says where the whole text is", async (t) => {
+  const x = await world(t, { hook: true });
+  const { wake } = x.deps.owner!;
+  const exact = "c".repeat(40_000);
+  wake.append(wakeRecord(exact));
+  assert.equal(await runCommand(rewakeCmd(), "json", x.deps), EXIT_REWAKE);
+  assert.deepEqual(texts(x.err), [exact], "a text at the limit is not cut");
+  x.err.length = 0;
+  const long = `<pelegate from="agent:kid" kind="result">\n${"d".repeat(60_000)}\nTHE END\n</pelegate>`;
+  wake.append(wakeRecord(long));
+  assert.equal(await runCommand(rewakeCmd(), "json", x.deps), EXIT_REWAKE);
+  const [text = ""] = texts(x.err);
+  assert.ok(text.length <= 40_000, String(text.length));
+  assert.ok(text.startsWith(long.slice(0, 30_000)));
+  assert.doesNotMatch(text, /THE END/);
+  assert.match(text, /\n<\/pelegate>\n\n\[pelegate: this text is \d+ characters, over the 40000/);
+  const path = /The whole text is in (.+); read that file\.\]$/.exec(text)![1]!;
+  assert.equal(readFileSync(path, "utf8"), long);
+  assert.deepEqual(wake.list(), []);
 });

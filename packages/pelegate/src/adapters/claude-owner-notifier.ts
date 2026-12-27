@@ -28,7 +28,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { Clock, Logger, Notifier, OwnerNotice } from "../ports/runtime.ts";
-import { readBoundedRegularFile, realpathAllowingMissing } from "../store/fs-atomic.ts";
+import {
+  readBoundedRegularFile,
+  realpathAllowingMissing,
+  writeFileAtomically,
+} from "../store/fs-atomic.ts";
 import {
   FileQueue,
   parseInjection,
@@ -37,6 +41,7 @@ import {
   type ClaudeQueues,
   type InjectionRecord,
   type OwnerWakeRecord,
+  type ClaimedEntry,
 } from "./claude-queue.ts";
 
 export { parseOwnerWake, type OwnerWakeRecord };
@@ -113,7 +118,8 @@ export interface ClaudeOwnerNotifierOptions {
 
 // TODO(#78): nothing here is collected. Current behavior: every session keeps its directory (marks,
 // `wake-dir`, `done-` records, and the `peer/` entries that a `/clear` left behind) and every wake
-// queue its `session-start-` file, until removed by hand. No hook lists the sessions.
+// queue its `session-start-` file, until removed by hand; so do the `full/` copies and the
+// `claude-backlog` record in a queue directory. No hook lists the sessions.
 const SESSIONS_ROOT = "owner-sessions";
 const SESSION_START = "session-start-";
 /** Hex digits of a session's tag, which names its directory and starts its delivery ids. */
@@ -126,6 +132,35 @@ const QUEUE_DIRECTORY = /^[0-9a-f]{64}$/;
 const DONE = "done-";
 const TURN_HOOKS = "turn-hooks";
 const REQUEUED = "requeued";
+const HIGH_SURROGATE_FIRST = 0xd800; // pelegate-protocol: UTF-16 high surrogate range
+const HIGH_SURROGATE_LAST = 0xdbff; // pelegate-protocol: UTF-16 high surrogate range
+
+/** Saves `text` under `directory`, once, and says in a sentence where, or why it could not. */
+function keepWhole(directory: string, text: string): string {
+  const digest = createHash("sha256").update(text).digest("hex").slice(0, TAG_DIGITS);
+  const path = join(directory, `${digest}.txt`);
+  try {
+    mkdirSync(directory, { recursive: true, mode: 0o700 }); // pelegate-protocol: owner-only directory mode
+    if (!existsSync(path)) writeFileAtomically(path, text);
+    return `The whole text is in ${path}; read that file.`;
+  } catch (error) {
+    const cause = (error instanceof Error ? error.message : String(error)).replaceAll("\n", " ");
+    return `No full copy could be saved: ${cause} Action: check that ${directory} is writable and has space; for the rest, inspect the agent or ask the sender to send it again.`;
+  }
+}
+
+/** The start of a text that is over `max`, and where the rest is; `max` characters at most. */
+export function shortened(text: string, max: number, whole: string): string {
+  const note = `\n\n[pelegate: this text is ${text.length} characters, over the ${max} that one delivery carries, so it was cut here. ${whole}]`;
+  const close = "\n</pelegate>";
+  let end = Math.max(0, max - note.length - close.length);
+  const last = text.charCodeAt(end - 1);
+  if (last >= HIGH_SURROGATE_FIRST && last <= HIGH_SURROGATE_LAST) end -= 1;
+  const start = text.slice(0, end);
+  // Relayed bodies have their tags escaped, so these are the envelope's own.
+  const open = start.split("<pelegate ").length > start.split("</pelegate>").length;
+  return `${start}${open ? close : ""}${note}`;
+}
 
 function readText(path: string): string | undefined {
   try {
@@ -148,7 +183,7 @@ function filesIn(directory: string): string[] {
 /** A queue of one session or terminal, as recovery and confirmation use it. */
 type OwnerQueue = Pick<
   FileQueue<OwnerWakeRecord>,
-  "acknowledge" | "requeue" | "recoverClaims" | "has"
+  "acknowledge" | "requeue" | "recoverClaims" | "has" | "directory"
 >;
 
 export class OwnerSession {
@@ -243,6 +278,52 @@ export class OwnerSession {
       queue?.recoverClaims();
       queue?.requeue(overdue);
     }
+  }
+
+  /**
+   * `queue` as one delivery of at most `max` characters reads it (#480): a longer text is cut to
+   * its start and says where the whole text is, or that it could not be saved. Never a reason to
+   * hold back the delivery: what waits behind it would wait with it.
+   */
+  bounded<T extends { text: string }>(queue: FileQueue<T>, max: number) {
+    // By entry name, so that a waiting entry is hashed and saved once, not at every poll.
+    const cuts = new Map<string, string>();
+    return {
+      list: () =>
+        queue.list().map(({ name, value }) => {
+          if (value.text.length <= max) return { name, value };
+          let text = cuts.get(name);
+          if (text === undefined) {
+            const whole = keepWhole(join(queue.directory, "full"), value.text);
+            cuts.set(name, (text = shortened(value.text, max, whole)));
+          }
+          return { name, value: { ...value, text } };
+        }),
+      claim: (name: string) => queue.claim(name),
+      release: (entry: ClaimedEntry, outcome: "delivered" | "restore") =>
+        queue.release(entry, outcome),
+      launch: (entry: ClaimedEntry, id: string, since: number) => queue.launch(entry, id, since),
+    };
+  }
+
+  /**
+   * Whether a delivery left texts behind for its size; they then go out without a waking one. The
+   * record stands in the wake queue's directory, so that a watch outside hc keeps nothing here.
+   */
+  backlog(wake: OwnerQueue) {
+    const marker = join(wake.directory, "claude-backlog");
+    return {
+      left: () => {
+        if (readText(marker) === undefined) return false;
+        if (this.peer.has(() => true) || wake.has(() => true)) return true;
+        rmSync(marker, { force: true });
+        return false;
+      },
+      note: () => {
+        mkdirSync(wake.directory, { recursive: true, mode: 0o700 }); // pelegate-protocol: owner-only directory mode
+        this.#write(marker, "1");
+      },
+    };
   }
 
   /** Deletes what is in flight under the delivery ids that are `arrived`. */

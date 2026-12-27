@@ -23,6 +23,7 @@ import {
   ownerStop,
   parseOwnerWake,
   OWNER_REQUEUE_AFTER_MS,
+  shortened,
 } from "./claude-owner-notifier.ts";
 import { openClaudeQueues } from "./claude-queue.ts";
 
@@ -513,4 +514,45 @@ test("another session's start does not end the wait for this session's own runni
   assert.equal(x.queue.list().length, 0, "its own turn still runs");
   other.recover(OWNER_REQUEUE_AFTER_MS * 2, x.queue);
   assert.equal(x.queue.list().length, 1, "negative control: for the other it has ended");
+});
+
+test("a shortened text keeps within the limit and does not split a character", () => {
+  for (let max = 400; max < 404; max++) {
+    const text = shortened(
+      "\u{1F600}".repeat(400),
+      max,
+      "The whole text is in /full.txt; read that file.",
+    );
+    assert.ok(text.length <= max);
+    // A lone surrogate does not survive UTF-8.
+    assert.equal(Buffer.from(text, "utf8").toString("utf8"), text, String(max));
+    assert.doesNotMatch(text, /<\/pelegate>/, "no envelope was open");
+  }
+});
+
+test("a long entry whose whole text cannot be kept goes out cut and says so, ahead of the rest", (t) => {
+  const root = dataRoot(t);
+  const session = new OwnerSession(root, "s-1");
+  const queue = openOwnerWakeQueue(root, "terminal:x");
+  queue.append({ text: "x".repeat(2000), wake: true, kind: "result", at: 1 });
+  queue.append({ text: "short question", wake: true, kind: "result", at: 2 });
+  // A file where the directory of whole texts belongs.
+  writeFileSync(join(queue.directory, "full"), "");
+  const source = session.bounded(queue, 1000);
+  const [long, short] = source.list();
+  assert.match(long!.value.text, /^x+\n\n\[pelegate: .*No full copy could be saved: .*Action: /);
+  assert.ok(long!.value.text.length <= 1000);
+  assert.equal(short!.value.text, "short question");
+  source.launch(source.claim(long!.name)!, "abc", 1);
+});
+
+test("a long entry that waits is saved once, not at every poll", (t) => {
+  const root = dataRoot(t);
+  const queue = openOwnerWakeQueue(root, "terminal:x");
+  queue.append({ text: "x".repeat(2000), wake: false, kind: "result", at: 1 });
+  const source = new OwnerSession(root, "s-1").bounded(queue, 1000);
+  const first = source.list()[0]!.value.text;
+  rmSync(join(queue.directory, "full"), { recursive: true });
+  assert.equal(source.list()[0]!.value.text, first);
+  assert.equal(existsSync(join(queue.directory, "full")), false, "not saved a second time");
 });

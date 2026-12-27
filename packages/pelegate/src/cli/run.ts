@@ -262,11 +262,13 @@ async function rewake(timeoutMs: number, deps: RunDeps): Promise<number> {
       return EXIT_OK;
     }
     // Loaded here: every command loads this module, and only a watch needs the delivery rules.
-    const { waitForInjection } = await import("./child-hook.ts");
+    const { waitForInjection, DELIVERY_MAX_CHARS } = await import("./child-hook.ts");
     let delivery = "";
     const outcome = await waitForInjection({
-      source: session.peer,
-      ...(wake === undefined ? {} : { reports: wake }),
+      // One delivery is bounded, since Claude Code shortens a longer hook text (#480).
+      source: session.bounded(session.peer, DELIVERY_MAX_CHARS),
+      ...(wake === undefined ? {} : { reports: session.bounded(wake, DELIVERY_MAX_CHARS) }),
+      ...(wake === undefined ? {} : { backlog: session.backlog(wake) }),
       deliveryId: () => (delivery = session.newDeliveryId()),
       recover: () => {
         session.recover(clock.now(), wake);
