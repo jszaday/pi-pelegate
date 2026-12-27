@@ -127,3 +127,29 @@ test("a result is held while a report that does not wake waits for the next deli
   await f.h.pass(1000);
   assert.equal(f.queued(), 1, "no watch takes it");
 });
+
+test("a report sent from the backlog and never taken in is queued again and holds the result", async (t) => {
+  const f = await child(t);
+  const wake = openChildWake({
+    queues: f.queues,
+    dataRoot: "",
+    mailbox: f.h.mailbox,
+    clock: f.h.w.clock,
+    logger: f.h.w.logger,
+    alert: () => {},
+  });
+  f.report(text("LOUD"));
+  f.report(text("QUIET"), false);
+  await f.h.rewake();
+  assert.match((await f.h.rewake({ enter: false })).text, /end-QUIET/);
+  assert.equal(f.queued(), 0, "only in flight");
+  f.h.prompt("a person looks in"); // a watch reads the queues while nothing is queued
+  await f.h.pass(1000);
+  await f.h.stop("noted");
+  assert.equal(wake.mustHold(undefined), true);
+  const again = await f.h.rewake({ enter: false }); // with no turn running it is put back
+  assert.match(again.text, /end-QUIET/);
+  assert.equal(wake.mustHold(undefined), true);
+  await f.h.enter(again.text);
+  assert.equal(wake.mustHold(undefined), false);
+});

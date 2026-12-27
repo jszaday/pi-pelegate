@@ -172,8 +172,8 @@ export interface WaitForInjection {
 }
 
 /**
- * Waits for queued injections and prints all that are queued at once under one delivery id. Nothing
- * is deleted: the entries stay in flight until `hook prompt` sees the id in the conversation
+ * Waits for queued texts and prints what one delivery takes (`deliverQueued`) under one delivery id.
+ * Nothing is deleted: the entries stay in flight until `hook prompt` sees the id in the conversation
  * (at-least-once). Returns "delivered" (the caller exits 2), "superseded" (exit 0, nothing read) or
  * "timeout", which is returned only if no newer watch existed at the last read.
  */

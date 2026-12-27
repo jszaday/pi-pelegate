@@ -20,6 +20,9 @@
 // - A notice with `wake: false` is queued like any other and carries `wake: false`; the reader
 //   delivers it with the next waking notice but does not wake Claude for it alone (a Claude turn
 //   costs more than a pi follow-up, and pi shows such a notice only when the owner next runs too).
+//   A delegated child differs while a delivery's size bound has left a backlog (`claude-backlog`,
+//   cli/child-hook.ts): such a report is then delivered, and holds the result, without a waking one.
+//   A text is "due" when it wakes or a backlog is left; every injection wakes.
 
 import { createHash } from "node:crypto";
 import { join } from "node:path";
@@ -127,9 +130,9 @@ export interface ChildWake {
   notifier: Notifier;
   /** Called once when a new MCP server process takes the queues over: nothing is cleared. */
   takeOver(): void;
-  /** True while a turn that ended at settledAt must not become this child's result: a waking text is queued, claimed or in flight, or a later turn has started. */
+  /** True while a turn that ended at settledAt must not become this child's result: a due text is queued, claimed or in flight, or a later turn has started. */
   mustHold(settledAt: number | undefined): boolean;
-  /** When the oldest waking text still pending was queued; undefined when none is. */
+  /** When the oldest due text still pending was queued; undefined when none is. */
   pendingSince(): number | undefined;
   /** How many texts are pending, counted as for `pendingSince`. */
   pendingCount(): number;
