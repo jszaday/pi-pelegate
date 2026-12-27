@@ -17,7 +17,7 @@ import type { ChildRuntimeService, PeerService } from "../ports/services.ts";
 import { CHILD_TOOLS } from "../child-tools/registry.ts";
 import { COMMON_TOOLS } from "../tools/common-registry.ts";
 import { TOOLS } from "../tools/registry.ts";
-import { formatServiceError } from "../presentation/format.ts";
+import { formatServiceError, unexpectedFailureText } from "../presentation/format.ts";
 import type { Settings } from "../settings/schema.ts";
 import { listPeers } from "../tools/list-peers.ts";
 import { messagePeer } from "../tools/message-peer.ts";
@@ -127,7 +127,11 @@ export function mcpTools(deps: McpToolDeps): McpTool[] {
             deps.log(`${def.name} threw: ${String(error)}`);
             return {
               isError: true,
-              text: `${def.name} failed unexpectedly: ${error instanceof Error ? error.message : String(error)}\nAction: retry; if it persists, run the server with PELEGATE_CLI_DEBUG=1 and read stderr.`,
+              text: unexpectedFailureText(
+                def.name,
+                error,
+                "retry; if it persists, run the server with PELEGATE_CLI_DEBUG=1 and read stderr.",
+              ),
             };
           }
         },

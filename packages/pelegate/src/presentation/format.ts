@@ -48,6 +48,15 @@ export function formatServiceError(error: ServiceError): ToolResult {
   };
 }
 
+/**
+ * The text for a tool that threw. The error may quote a stored file that another session wrote, so
+ * tags in it are made inert.
+ */
+export function unexpectedFailureText(tool: string, error: unknown, action: string): string {
+  const cause = error instanceof Error ? error.message : String(error);
+  return neutralizeTags(`${tool} failed unexpectedly: ${cause}\nAction: ${action}`);
+}
+
 /** A `Warning:` line. Its lines are joined: a warning can quote a multi-line parse error. */
 export function warningLine(warning: string): string {
   const lines = warning.split("\n").map((line) => line.trim());
