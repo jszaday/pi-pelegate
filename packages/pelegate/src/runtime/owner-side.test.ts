@@ -4,12 +4,24 @@ import { join } from "node:path";
 import test from "node:test";
 import { serviceWorld, type ServiceWorld } from "../../test/support/service-harness.ts";
 import type { MailboxChange } from "../ports/store.ts";
+import { asLeaf } from "../definitions/agent-definitions.ts";
+import { claudeLaunchArgs } from "../definitions/claude-launch-args.ts";
+import type { AgentDefinition, DefinitionFrontmatter } from "../ports/definitions.ts";
+import { DEFAULTS } from "../settings/schema.ts";
+import { TOOLS } from "../tools/registry.ts";
 import { OWNER_SESSION_ID } from "../../test/support/service-harness.ts";
 import { agentState, result, uuid } from "../../test/support/store-fixtures.ts";
 import { randomUUID } from "node:crypto";
 import { createProcessJournal } from "../store/journal-notifier.ts";
 import { FileOwnerPresence } from "../store/owner-presence.ts";
-import { buildStores, hasOpenDelegations, OwnerSide, type OwnerSideInput } from "./owner-side.ts";
+import {
+  buildStores,
+  hasOpenDelegations,
+  OwnerSide,
+  PEER_TOOL_NAMES,
+  requiredToolsFor,
+  type OwnerSideInput,
+} from "./owner-side.ts";
 
 /** The process journal a composition root builds, over the world's data root. */
 function processJournal(t: { after(fn: () => unknown): void }, w: ServiceWorld) {
@@ -180,4 +192,69 @@ test("open delegations: a working child and an unread result are open, a read on
   assert.equal(open(), true, "unread result");
   await w.store.markProcessed(box, "owner", uuid(2));
   assert.equal(open(), false, "read result");
+});
+
+const DENY_DELEGATE = "mcp__pelegate__delegate_agent";
+const OWNER_TOOLS = TOOLS.map((tool) => tool.name).filter((name) => !PEER_TOOL_NAMES.has(name));
+
+const claudeDefinition = (frontmatter: DefinitionFrontmatter): AgentDefinition => ({
+  name: "c",
+  path: "/c.md",
+  origin: "global",
+  frontmatter: { name: "c", harness: "claude", ...frontmatter },
+  body: "Be brief.",
+});
+
+/** The arguments a launch builds, with the required tools the composition roots pass. */
+function claudeLaunch(definition: AgentDefinition) {
+  const requiredTools = requiredToolsFor(DEFAULTS, definition);
+  const argv = claudeLaunchArgs(definition, { requiredTools });
+  const value = (flag: string) =>
+    argv.includes(flag) ? argv[argv.indexOf(flag) + 1]!.split(",") : [];
+  return {
+    owner: OWNER_TOOLS.filter((name) => requiredTools.includes(name)),
+    tools: value("--tools"),
+    denied: value("--disallowedTools"),
+  };
+}
+
+test("claude delegation: a closed tool list keeps the owner tools only with agents", () => {
+  for (const tools of [["read"], ["read", "delegate_agent"]]) {
+    const delegating = claudeLaunch(claudeDefinition({ tools, agents: ["scout"] }));
+    assert.deepEqual(delegating.owner, OWNER_TOOLS);
+    assert.deepEqual(delegating.tools, ["Read"]);
+    assert.equal(
+      delegating.denied.some((name) => name.startsWith("mcp__pelegate")),
+      false,
+    );
+  }
+  assert.deepEqual(claudeLaunch(claudeDefinition({ tools: ["read"] })).owner, []);
+  assert.throws(
+    () => claudeLaunch(claudeDefinition({ tools: ["delegate_agent"] })),
+    /field tools: .*may not delegate/,
+  );
+});
+
+test("claude delegation: a definition with agents that takes delegation away is denied it", () => {
+  const taken: DefinitionFrontmatter[] = [
+    { noTools: true },
+    { tools: [] },
+    { excludeTools: ["delegate_agent"] },
+    { tools: ["-delegate_agent"] },
+  ];
+  for (const frontmatter of taken) {
+    const launched = claudeLaunch(claudeDefinition({ ...frontmatter, agents: ["scout"] }));
+    const label = JSON.stringify(frontmatter);
+    assert.deepEqual(launched.owner, [], label);
+    assert.ok(launched.denied.includes(DENY_DELEGATE), label);
+  }
+});
+
+test("claude delegation: at the depth limit the agent is a leaf with no owner tools", () => {
+  const leaf = claudeLaunch(
+    asLeaf(claudeDefinition({ tools: ["read", "delegate_agent"], agents: ["scout"] })),
+  );
+  assert.deepEqual(leaf.owner, []);
+  assert.deepEqual(leaf.tools, ["Read"]);
+  assert.equal(leaf.denied.includes(DENY_DELEGATE), false);
 });

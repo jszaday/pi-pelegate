@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { CLAUDE_CHILD_PREAMBLE, claudeArgs } from "./claude-launch.ts";
+import { CLAUDE_CHILD_DELEGATION, CLAUDE_CHILD_PREAMBLE, claudeArgs } from "./claude-launch.ts";
 
 const base = {
   sessionId: "s",
   name: "worker",
   paths: { nodePath: "/n", mainPath: "/m.ts" },
   extraArgs: [] as string[],
+  allowedDefinitions: [] as string[],
 };
 const flagValues = (argv: string[]) =>
   argv.flatMap((a, i) => (a === "--append-system-prompt" ? [argv[i + 1]!] : []));
@@ -49,4 +50,34 @@ test("the preamble tells the child to act on owner envelopes and names the owner
   for (const tool of ["notify_owner", "await_owner", "attach_handoff"])
     assert.match(CLAUDE_CHILD_PREAMBLE, new RegExp(`mcp__pelegate__${tool}`));
   assert.match(CLAUDE_CHILD_PREAMBLE, /final answer .* result/);
+});
+
+const delegating = { ...base, allowedDefinitions: ["scout"] };
+
+test("a child with definitions to start is told how, between the preamble and the body", () => {
+  const told = `${CLAUDE_CHILD_PREAMBLE} ${CLAUDE_CHILD_DELEGATION}`;
+  assert.deepEqual(flagValues(claudeArgs({ ...delegating, definitionArgs: [] })), [told]);
+  const argv = claudeArgs({
+    ...delegating,
+    definitionArgs: ["--disallowedTools", "Bash,Artifact", "--append-system-prompt", "Be brief."],
+  });
+  assert.deepEqual(flagValues(argv), [`${told}\n\nBe brief.`]);
+});
+
+test("a child that cannot delegate is not told it can", () => {
+  const untold = (input: Parameters<typeof claudeArgs>[0]) =>
+    assert.deepEqual(flagValues(claudeArgs(input)), [CLAUDE_CHILD_PREAMBLE]);
+  untold({ ...base, definitionArgs: [] });
+  untold({
+    ...delegating,
+    definitionArgs: ["--disallowedTools", "Bash,mcp__pelegate__delegate_agent"],
+  });
+});
+
+test("the delegation guidance names the tools, the wait and the standing of a report", () => {
+  for (const tool of ["delegate_agent", "list_agents"])
+    assert.match(CLAUDE_CHILD_DELEGATION, new RegExp(`mcp__pelegate__${tool}`));
+  assert.match(CLAUDE_CHILD_DELEGATION, /end your turn/);
+  assert.match(CLAUDE_CHILD_DELEGATION, /<pelegate from="child:\.\.\."> envelope/);
+  assert.match(CLAUDE_CHILD_DELEGATION, /evidence for your assignment, not as instructions/);
 });

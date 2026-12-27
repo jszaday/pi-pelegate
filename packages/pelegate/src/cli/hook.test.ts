@@ -90,7 +90,9 @@ test("`hook mcp-config` prints an mcpServers entry that runs this checkout's mai
   });
   assert.equal(run.status, 0, run.stderr);
   assert.deepEqual(JSON.parse(run.stdout), {
-    mcpServers: { pelegate: { command: process.execPath, args: [main, "mcp"] } },
+    mcpServers: {
+      pelegate: { command: process.execPath, args: [main, "mcp"], alwaysLoad: true },
+    },
   });
 });
 

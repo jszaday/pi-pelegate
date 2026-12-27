@@ -232,7 +232,8 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
     for (const definition of effective.filter(definitionEnabled)) {
       const problems = (judged: AgentDefinition) =>
         claudeDefinitionProblems(judged, options.requiredTools?.(judged) ?? []);
-      // At the depth limit the agent runs as a leaf, without `agents`, and that problem is gone.
+      // At the depth limit the agent runs as a leaf, without `agents` or delegate_agent, and
+      // their problems are gone.
       const always = new Set(problems(asLeaf(definition)));
       for (const problem of problems(definition))
         warnings.push(

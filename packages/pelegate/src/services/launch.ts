@@ -225,6 +225,7 @@ export function buildLaunch(input: LaunchInput): LaunchBuild {
       paths: input.claudeRuntime,
       ...(input.ownerModel === undefined ? {} : { ownerModel: input.ownerModel }),
       definitionArgs: input.definitionArgs,
+      allowedDefinitions: input.contract.allowedDefinitions,
       extraArgs: launch.extraArgs,
     });
   } else {

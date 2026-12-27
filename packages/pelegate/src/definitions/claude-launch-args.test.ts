@@ -130,7 +130,7 @@ const OUTCOMES = {
   ],
   agents: [
     [[], []],
-    [["scout"], /field agents: not supported.*cannot delegate yet/],
+    [["scout"], []],
   ],
   inheritGlobalContext: [
     [true, []],
@@ -213,7 +213,7 @@ test("a tool name that cannot be honoured is refused with its own fix", () => {
     ["Bash(git log)", /permission rule.*Claude Code settings/],
     ["mcp__github__search", /no MCP server but its own/],
     ["AskUserQuestion", /waits for a person.*await_owner/],
-    ["delegate_agent", /not a tool pelegate knows/],
+    ["delegate_agent", /may not delegate.*non-empty agents list.*remove delegate_agent/],
   ];
   for (const [name, reason] of bad) assert.throws(() => args({ tools: ["read", name] }), reason);
   // Excluding a tool that waits for a person is a real restriction.

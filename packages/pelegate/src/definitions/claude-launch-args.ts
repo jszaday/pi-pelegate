@@ -8,6 +8,7 @@ import {
   configuredModel,
   configuredThinking,
   DEFINITION_FIELDS,
+  definitionDelegationEnabled,
   DELEGATION_TOOL,
   isArrayModifier,
   normalizedToolNames,
@@ -179,10 +180,12 @@ interface ToolSelection {
  * noBuiltinTools closes the set; otherwise Claude Code's default set stays, minus what is excluded.
  */
 function selectTools(
-  { frontmatter, removals = [] }: AgentDefinition,
+  definition: AgentDefinition,
   requiredTools: readonly string[],
   refuse: Refuse,
 ): ToolSelection {
+  const { frontmatter, removals = [] } = definition;
+  const delegates = definitionDelegationEnabled(definition);
   const entries = normalizedToolNames(frontmatter.tools);
   const closed =
     frontmatter.noTools === true ||
@@ -199,6 +202,13 @@ function selectTools(
 
   const grant = (name: string) => {
     if (isOwn(name)) return; // always granted
+    if (name === DELEGATION_TOOL && !delegates) {
+      refuse(
+        "tools",
+        `it grants ${JSON.stringify(name)}, but this definition may not delegate. Give it a non-empty agents list without excluding ${name}, or remove ${name} from tools.`,
+      );
+      return;
+    }
     const tool = claudeTool(name);
     if (INTERACTIVE_TOOLS.includes(tool))
       refuse(
@@ -217,7 +227,7 @@ function selectTools(
       );
       return [];
     }
-    if (name === DELEGATION_TOOL) return []; // the child does not have it
+    if (name === DELEGATION_TOOL) return []; // denied below when the definition has agents
     const tool = claudeTool(name);
     if (MCP_NAME.test(name) || CLAUDE_TOOLS.includes(tool))
       return [tool, ...(SAME_POWER.get(tool) ?? [])];
@@ -276,6 +286,10 @@ function selectTools(
     else if (!CLAUDE_TOOLS.includes(tool) && !MCP_NAME.test(tool))
       refuse("excludeTools", unknownTool(name));
   }
+  // --tools does not cover MCP and pelegate's server is allowed as a whole, so a definition that
+  // lists agents and takes delegation away (excludeTools, "-", noTools) is denied the tool itself.
+  if ((frontmatter.agents?.length ?? 0) > 0 && !delegates)
+    denied.add(`${OWN_MCP_PREFIX}${DELEGATION_TOOL}`);
   if (closed ? !granted.has("Artifact") : denied.has("Artifact")) denied.add(ARTIFACTS_SERVER);
   if (closed)
     for (const name of [
@@ -356,11 +370,7 @@ const FIELD_RULES = {
     frontmatter.noExtensions === true
       ? unsupported("noExtensions", ": your Claude Code plugins would still load")
       : undefined,
-  // TODO(#76): a Claude child has no delegation tools. asLeaf removes `agents` at the depth limit.
-  agents: ({ frontmatter }) =>
-    (frontmatter.agents?.length ?? 0) > 0
-      ? unsupported("agents", ": a Claude Code child cannot delegate yet")
-      : undefined,
+  agents: neutral,
   inheritGlobalContext: contextRule("inheritGlobalContext"),
   inheritAncestorContext: contextRule("inheritAncestorContext"),
   inheritProjectContext: contextRule("inheritProjectContext"),

@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
 import { approvalToolsFromEnv, APPROVAL_TOOLS_ENV as READER_ENV } from "../adapters/env-reader.ts";
-import { CLAUDE_CHILD_PREAMBLE } from "../core/claude-launch.ts";
+import { CLAUDE_CHILD_DELEGATION, CLAUDE_CHILD_PREAMBLE } from "../core/claude-launch.ts";
 import { hasLaunchMarker, launchModel, PI_LAUNCH_MARKER } from "../core/launch-args.ts";
 import {
   buildLaunch,
@@ -450,6 +450,7 @@ test("a claude launch builds the frozen argv, with inline JSON that parses back 
       pelegate: {
         command: claudePaths.nodePath,
         args: [claudePaths.mainPath, "mcp"],
+        alwaysLoad: true,
       },
     },
   });
@@ -460,11 +461,22 @@ test("a claude launch builds the frozen argv, with inline JSON that parses back 
     "--model",
     "opus",
     "--append-system-prompt",
-    CLAUDE_CHILD_PREAMBLE,
+    // The contract of this launch allows definitions, so the child is told it can start them.
+    `${CLAUDE_CHILD_PREAMBLE} ${CLAUDE_CHILD_DELEGATION}`,
     "--verbose",
   ]);
   for (const pi of ["--extension", "--approve", "--thinking", "--skill"])
     assert.ok(!a.includes(pi));
+});
+
+test("a claude launch with no allowed definitions does not tell the child it can delegate", () => {
+  const { params } = buildLaunch(
+    claudeInput({ contract: { ...contract, allowedDefinitions: [] } }, { cleanEnv: false }),
+  );
+  assert.equal(
+    params.argv[params.argv.indexOf("--append-system-prompt") + 1],
+    CLAUDE_CHILD_PREAMBLE,
+  );
 });
 
 test("a claude launch adds the owner model when the plan chose none, and quotes paths for sh", () => {
