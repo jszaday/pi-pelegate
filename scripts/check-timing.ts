@@ -13,11 +13,17 @@ import { type Finding, isTestFile, lineCol, walk } from "./check-util.ts";
 // A flagged site either moves to FakeClock / waitFor or carries `// pelegate-real-time: <reason>` in a real
 // comment (not inside a string literal) on its line, on the own-line comment directly above it, or likewise on
 // the first line of the statement that contains it, so one annotation above a call wrapped over several lines
-// covers it. Sites that predate the check sit in check-timing.baseline.json, a ratchet that may only shrink.
+// covers it. Sites that predate the check sit in check-timing.baseline.json, a ratchet that may only shrink (`--shrink-baseline`);
+// `--refresh-baseline` rewrites it to the tree's counts, for sites that main added.
 //
 // Limits, by design (a syntactic check cannot do better without type or data-flow analysis):
 // - The baseline counts sites per file, so swapping one baselined site for another in the same file is not
 //   caught; only the count is.
+// - A subtraction with a wall-clock read on the left and a constant on the right (a numeric literal, an
+//   UPPER_SNAKE_CASE identifier or member such as `HOUR` or `cfg.MAX_AGE`, or an arithmetic expression of
+//   those alone: `Date.now() - 10 * HOUR`) backdates a timestamp and is not flagged. A lowercase operand
+//   (`Date.now() - ms`, `Date.now() - start`) is not provably constant, so it stays flagged: annotate it, or
+//   name the constant in UPPER_SNAKE_CASE.
 // - Elapsed time computed from stored timestamps (`const t0 = Date.now(); ...; const t1 = Date.now(); t1 - t0`)
 //   is not caught: a plain Date.now() is a legitimate timestamp, and only a direct operand is flagged.
 // - Names are matched by spelling and import, not by scope: a shadowed `setTimeout` is still a timer, and a
@@ -39,6 +45,32 @@ export const BASELINE_PATH = "scripts/check-timing.baseline.json";
 const HINT =
   "use FakeClock (packages/pelegate/test/support/fake-clock.ts) for time, or waitFor (packages/pelegate/test/support/wait.ts) to wait on a condition; " +
   "a site that must use real time carries `// pelegate-real-time: <reason>` on its line or the line above";
+
+const CONSTANT_NAME = /^[A-Z][A-Z0-9_]*$/;
+const CONSTANT_OPERATORS = new Set(["+", "-", "*", "/", "%", "**"]);
+
+/** A numeric literal, an UPPER_SNAKE_CASE identifier or member, or arithmetic over those alone. */
+function isConstantOperand(node: any): boolean {
+  const n = unwrap(node);
+  switch (n?.type) {
+    case "Literal":
+      return typeof n.value === "number" || typeof n.value === "bigint";
+    case "Identifier":
+      return CONSTANT_NAME.test(n.name);
+    case "MemberExpression":
+      return !n.computed && CONSTANT_NAME.test(n.property?.name ?? "");
+    case "UnaryExpression":
+      return (n.operator === "-" || n.operator === "+") && isConstantOperand(n.argument);
+    case "BinaryExpression":
+      return (
+        CONSTANT_OPERATORS.has(n.operator) &&
+        isConstantOperand(n.left) &&
+        isConstantOperand(n.right)
+      );
+    default:
+      return false;
+  }
+}
 
 const COMPARISONS = new Set(["<", "<=", ">", ">="]);
 const GLOBAL_OBJECTS = new Set(["globalThis", "global", "self"]);
@@ -388,6 +420,9 @@ export function scanTimingSource(file: string, source: string): Finding[] {
           : "waits on a real deadline, which stretches under load";
       for (const side of [unwrap(n.left), unwrap(n.right)]) {
         const read = wallClockRead(side);
+        // `Date.now() - HOUR` backdates a timestamp; it measures nothing.
+        if (read && n.operator === "-" && side === unwrap(n.left) && isConstantOperand(n.right))
+          continue;
         if (read) add(side.start, `${read} in ${use} ${why}; ${HINT}`);
       }
     } else if (n.type === "CallExpression") {
@@ -460,7 +495,7 @@ export function applyRatchet(root: string, findings: Finding[], baseline: Baseli
       file: join(root, rel),
       line: mine[0]!.line,
       col: mine[0]!.col,
-      message: `${count} unmarked real-time use(s), the baseline allows ${allowed}; fix the new one(s) or annotate them. All unmarked in this file are listed next`,
+      message: `${count} unmarked real-time use(s), the baseline allows ${allowed}; fix the new one(s) or annotate them with \`// pelegate-real-time: <reason>\`; if they came from main (after a rebase or merge), run \`node scripts/check-timing.ts --refresh-baseline\` (only for sites main added: the baseline may not grow against the merge base for your own). All unmarked in this file are listed next`,
     });
     out.push(...mine);
   }
@@ -532,6 +567,14 @@ export function checkTiming(
   return out;
 }
 
+/** The baseline rewritten to the tree's current per-file counts, raising and lowering, zero entries dropped. */
+export function refreshedBaseline(root: string): Baseline {
+  const counts = countByFile(root, scanTiming(root));
+  const next: Baseline = {};
+  for (const rel of Object.keys(counts).sort()) next[rel] = counts[rel]!;
+  return next;
+}
+
 /** The baseline with counts lowered to the tree and zero entries dropped; throws naming a file that would rise. */
 export function shrunkBaseline(root: string, baseline: Baseline): Baseline {
   const counts = countByFile(root, scanTiming(root));
@@ -552,9 +595,13 @@ export function shrunkBaseline(root: string, baseline: Baseline): Baseline {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const root = resolve(fileURLToPath(import.meta.url), "..", "..");
-  if (process.argv[2] === "--shrink-baseline") {
+  const mode = process.argv[2];
+  if (mode === "--shrink-baseline" || mode === "--refresh-baseline") {
     try {
-      const next = shrunkBaseline(root, readBaseline(root));
+      const next =
+        mode === "--shrink-baseline"
+          ? shrunkBaseline(root, readBaseline(root))
+          : refreshedBaseline(root);
       writeFileSync(join(root, BASELINE_PATH), `${JSON.stringify(next, null, 2)}\n`);
       const total = Object.values(next).reduce((a, b) => a + b, 0);
       console.log(
@@ -565,7 +612,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       process.exit(1);
     }
   } else {
-    console.error("usage: node scripts/check-timing.ts --shrink-baseline");
+    console.error("usage: node scripts/check-timing.ts --shrink-baseline | --refresh-baseline");
     process.exit(2);
   }
 }

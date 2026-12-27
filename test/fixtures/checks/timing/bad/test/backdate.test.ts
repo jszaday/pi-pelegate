@@ -1,0 +1,12 @@
+declare const t0: number, start: number, ms: number, n: number, deadline2: number;
+declare const key: string, cfg: Record<string, number>;
+const HOUR = 3_600_000;
+export const a = Date.now() - t0;
+export const b = Date.now() - start;
+export const c = HOUR - Date.now();
+export const d = Date.now() - ms;
+export const e = Date.now() - HOUR * n;
+export const f = Date.now() - HOUR < deadline2;
+export const g = performance.now() - HOUR;
+export const h = Date.now() > HOUR;
+export const i = Date.now() - cfg[key];

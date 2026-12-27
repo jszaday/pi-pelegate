@@ -1,0 +1,9 @@
+const HOUR = 3_600_000;
+const cfg = { MAX_AGE: 90_000 };
+export const a = Date.now() - HOUR;
+export const b = Date.now() - 5_000;
+export const c = Date.now() - 10 * HOUR;
+export const d = (Date.now() - 86_400_000) / 1000;
+export const e = Date.now() - cfg.MAX_AGE;
+export const f = new Date().getTime() - (HOUR + 30 * 60_000);
+export const g = Date.now() - -HOUR;

@@ -11,6 +11,7 @@ import {
   baselineGrowth,
   checkTiming,
   scanTiming,
+  refreshedBaseline,
   scanTimingSource,
   shrunkBaseline,
 } from "../scripts/check-timing.ts";
@@ -130,6 +131,9 @@ test("timing: bad fixture flags each real-time form with file:line:col and a fix
   assert.deepEqual(byFile("b.ts"), [3, 4]);
   // Wall-clock operands of comparisons, destructured and dynamically loaded timers, Atomics.wait timeouts.
   assert.deepEqual(byFile("patterns.test.ts"), [2, 3, 4, 5, 6, 8, 10, 12, 14, 15, 17, 18]);
+  // Date.now() minus a variable, a variable minus Date.now(), a lowercase or non-constant operand, comparisons
+  // and performance.now() are flagged; line 9 (Date.now() - HOUR < deadline2) is exempt: a constant backdate.
+  assert.deepEqual(byFile("backdate.test.ts"), [4, 5, 6, 7, 8, 10, 11, 12]);
   // A timers/promises setTimeout import replaces the global one, so its delay is the first argument.
   assert.deepEqual(byFile("promise-set-timeout.test.ts"), [2]);
   // A pseudo-annotation inside a string literal exempts nothing.
@@ -185,6 +189,18 @@ test("timing: the ok patterns fixture fails once its annotations are removed (ne
   assert.deepEqual(
     scanTimingSource(okFile, stripped).map((f) => f.line),
     [6, 7, 8, 11, 12],
+  );
+});
+
+test("timing: backdating fixture passes, and fails once its constants become variables (negative control)", () => {
+  const okFile = join(timingFixture("ok"), "test", "backdate.test.ts");
+  const source = readFileSync(okFile, "utf8");
+  assert.deepEqual(scanTimingSource(okFile, source), []);
+  const lowered = source.replace(/\bHOUR\b/g, "hour").replace(/MAX_AGE/g, "maxAge");
+  // a, c, e, f, g reference a name; b and d keep their literals and stay exempt.
+  assert.deepEqual(
+    scanTimingSource(okFile, lowered).map((f) => f.line),
+    [3, 5, 7, 8, 9],
   );
 });
 
@@ -273,6 +289,23 @@ test("timing: each rule flags its own violation and nothing next to it", () => {
     ["const t = new Date().getTime();"],
     ["const d = new Date(5).getTime() - start;"],
     ["const d = other.getTime() - start;"],
+    // A wall-clock read minus a constant backdates a timestamp; any other operand may be elapsed time.
+    ["const t = Date.now() - HOUR;"],
+    ["const t = Date.now() - 5_000;"],
+    ["const t = Date.now() - 10 * HOUR;"],
+    ["const t = (Date.now() - 86_400_000) / 1000;"],
+    ["const t = Date.now() - cfg.MAX_AGE;"],
+    ["const t = new Date().getTime() - 2 * HOUR;"],
+    ["const t = Date.now() - (HOUR + 1);"],
+    ["if (Date.now() - HOUR < deadline) {}"],
+    ["const d = Date.now() - t0;", /Date\.now\(\) in a subtraction/],
+    ["const d = Date.now() - ms;", /Date\.now\(\) in a subtraction/],
+    ["const d = Date.now() - HOUR * n;", /Date\.now\(\) in a subtraction/],
+    ["const d = Date.now() - cfg[KEY];", /Date\.now\(\) in a subtraction/],
+    ["const d = HOUR - Date.now();", /Date\.now\(\) in a subtraction/],
+    ["const d = new Date().getTime() - start;", /new Date\(\)\.getTime\(\) in a subtraction/],
+    ["const d = performance.now() - HOUR;", /performance\.now\(\)/],
+    ["if (Date.now() > HOUR) {}", /Date\.now\(\) in a comparison/],
     // Destructured performance.now and process.hrtime.
     ["const { now } = performance;\nnow();", /performance\.now\(\)/],
     ["const { now: n = 0 } = globalThis.performance;\nn();", /performance\.now\(\)/],
@@ -432,6 +465,31 @@ test("timing ratchet: shrinking lowers counts and drops zeros, and refuses to ra
     () => shrunkBaseline(root, {}),
     /test\/a\.test\.ts has 1 unmarked.*above its baseline of 0/,
   );
+});
+
+test("timing ratchet: --refresh-baseline rewrites to the tree's counts, raising and lowering", (t) => {
+  const root = tempTree(t, {
+    "test/a.test.ts": "setTimeout(() => {}, 5);\nsetTimeout(() => {}, 6);\n",
+    "test/b.test.ts": "const t = Date.now();\n",
+    "test/c.test.ts": "setTimeout(() => {}, 5);\n",
+  });
+  assert.deepEqual(refreshedBaseline(root), { "test/a.test.ts": 2, "test/c.test.ts": 1 });
+  // Where shrunkBaseline refuses (a has 2 above its 1), the refresh raises a and lowers the rest.
+  assert.throws(() => shrunkBaseline(root, { "test/a.test.ts": 1 }), /above its baseline of 1/);
+  assert.deepEqual(applyRatchet(root, scanTiming(root), refreshedBaseline(root)), []);
+});
+
+test("timing ratchet: the over-baseline message offers fixing, annotating and the refresh command", (t) => {
+  const root = tempTree(t, { "test/a.test.ts": "setTimeout(() => {}, 5);\n" });
+  const text = messages(applyRatchet(root, scanTiming(root), {}));
+  assert.match(
+    text,
+    /fix the new one\(s\) or annotate them with `\/\/ pelegate-real-time: <reason>`/,
+  );
+  assert.match(text, /came from main \(after a rebase or merge\)/);
+  assert.match(text, /node scripts\/check-timing\.ts --refresh-baseline/);
+  assert.match(text, /only for sites main added/);
+  assert.deepEqual(applyRatchet(root, scanTiming(root), { "test/a.test.ts": 1 }), []);
 });
 
 const layerFixture = (name: string, pkg = "pelegate") =>
