@@ -852,3 +852,23 @@ test("a run grant whose withdrawal cannot be written is reported, not called a s
   assert.ok(!out.ok);
   assert.match(out.error.message, /was approved with scope run.*disk full/);
 });
+
+test("#444: a denial passed back to the approver says whose decision it is, ahead of the reason", async (t) => {
+  let up: PassUpOutcome = { outcome: "denied", cause: "denied by owner agent root: go ahead" };
+  const { own } = authority(() => up);
+  const { w, service } = build(t, undefined, own);
+  const agent = await addAgent(w, "ops");
+  const approvalId = await holdApproval(w, agent);
+  const approve = () => service.answerToolCall({ agent: "ops", decision: "approve", approvalId });
+  const denied = await approve();
+  const message = denied.ok ? "" : denied.error.message;
+  const notice = /Your owner agent decided this, not the user, .* is not user approval/;
+  assert.match(message, notice);
+  assert.ok(message.indexOf("go ahead") > message.search(notice), message);
+  // Negative control: a cause pelegate wrote claims no owner decision.
+  up = { outcome: "expired", cause: "your owner did not answer in time" };
+  const expired = await approve();
+  const other = expired.ok ? "" : expired.error.message;
+  assert.match(other, /approval, and your owner did not answer in time\./);
+  assert.doesNotMatch(other, notice);
+});

@@ -37,6 +37,7 @@ import type {
 import type { EvidenceStore, MailboxEntry, MailboxStore } from "../ports/store.ts";
 import type { MessageHeading } from "../core/message-prep.ts";
 import type { AnyKindDef } from "../kinds/contract.ts";
+import { OWNER_DENIAL_NOTICE } from "./child-approval.ts";
 import { isAbortError } from "./shared/abort.ts";
 import type { CommonDeps } from "./shared/deps.ts";
 import { isHcError, isHcErrorKind } from "./shared/hc-errors.ts";
@@ -380,7 +381,7 @@ export class MessagingServiceImpl implements MessagingService {
     if (up.outcome !== "approved")
       return fail(
         "not_allowed",
-        `The call to ${tool} of agent "${label}" was not approved: you cannot run ${tool} without asking, so approving it needs your own owner's approval, and ${up.cause}.`,
+        `The call to ${tool} of agent "${label}" was not approved: you cannot run ${tool} without asking, so approving it needs your own owner's approval${up.outcome === "denied" ? `. ${OWNER_DENIAL_NOTICE} It was ${up.cause}` : `, and ${up.cause}`}.`,
         up.outcome === "denied"
           ? "Deny the call with answer_tool_call and give the reason, so the agent does not wait for its deadline."
           : "If the cause can pass, answer it again with answer_tool_call; otherwise deny it with the cause as the reason, so the agent can do the work another way.",
