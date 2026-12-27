@@ -4,7 +4,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { basename, join } from "node:path";
 import test from "node:test";
 import { serviceWorld, type ServiceWorld } from "../../test/support/service-harness.ts";
-import { FakeSessions, launchAgent } from "../../test/support/status-world.ts";
+import { FakeSessions, goneTerminal, launchAgent } from "../../test/support/status-world.ts";
 import { agentState, settingsWith } from "../../test/support/store-fixtures.ts";
 // pelegate-real-time: recovery races the production clock against real process exits
 import { createNodeClock } from "../adapters/node-clock.ts";
@@ -105,8 +105,14 @@ test("recover (S1): a child launched with outlive_parent is found by labels alth
 
 test("recover (R5, FM-23): a finished terminal is marked exited with one synthetic result and one resume notice", async (t) => {
   const { w, sessions, recovery } = setup(t);
-  const a = await launchAgent(w, { label: "alpha", state: { piSessionFile: "/s/alpha.jsonl" } });
-  const b = await launchAgent(w, { label: "beta", state: { piSessionFile: "/s/beta.jsonl" } });
+  const a = await launchAgent(w, {
+    label: "alpha",
+    state: { piSessionFile: "/s/alpha.jsonl" },
+  });
+  const b = await launchAgent(w, {
+    label: "beta",
+    state: { piSessionFile: "/s/beta.jsonl" },
+  });
   sessions.add("/s/alpha.jsonl");
   w.hc.exit(a.term!.address, { exit_code: 2 });
   w.hc.exit(b.term!.address);
@@ -178,7 +184,11 @@ test("recover (FM-19): a state written before terminal.run (crash at that step) 
 
 test("recover (FM-19): a labelled live terminal the owner never recorded is reattached; a stalled launch is flagged", async (t) => {
   const { w, recovery } = setup(t);
-  await launchAgent(w, { lifecycle: "starting", recordTerminal: false, childAccepted: false });
+  await launchAgent(w, {
+    lifecycle: "starting",
+    recordTerminal: false,
+    childAccepted: false,
+  });
   const quick = await recovery.recover();
   assert.deepEqual(quick.reattached, ["worker"]);
   assert.deepEqual(quick.issues, [], "still inside the startup window");
@@ -193,7 +203,10 @@ test("recover (FM-19): a labelled live terminal the owner never recorded is reat
 
 test("recover (FM-21): a starting agent whose terminal finished frees its capacity slot", async (t) => {
   const { w, recovery } = setup(t);
-  const a = await launchAgent(w, { lifecycle: "starting", childAccepted: false });
+  const a = await launchAgent(w, {
+    lifecycle: "starting",
+    childAccepted: false,
+  });
   w.hc.exit(a.term!.address, { exit_code: 1 });
   await recovery.recover();
   const state = w.store.readState(a.mailbox)!;
@@ -252,7 +265,10 @@ test("recover (234): one unreadable mailbox is an issue and does not stop its si
 
 test("recover (R13): another owner session's mailboxes are never touched", async (t) => {
   const { w, recovery } = setup(t);
-  const theirs = await launchAgent(w, { label: "theirs", ownerSessionId: "previous-session" });
+  const theirs = await launchAgent(w, {
+    label: "theirs",
+    ownerSessionId: "previous-session",
+  });
   w.hc.exit(theirs.term!.address);
   const report = await recovery.recover();
   assert.deepEqual(report.exited, []);
@@ -264,7 +280,10 @@ test("recover: hc unreachable is a cause-and-action issue, not a throw, and noth
   const { w, recovery } = setup(t);
   const a = await launchAgent(w);
   w.hc.exit(a.term!.address);
-  w.hc.failAlways("server.status", { kind: "connect", message: "no hc socket" });
+  w.hc.failAlways("server.status", {
+    kind: "connect",
+    message: "no hc socket",
+  });
   const report = await recovery.recover();
   assert.deepEqual(report.exited, []);
   assert.equal(report.issues.length, 1);
@@ -371,7 +390,10 @@ test("gc: settled and exited mailboxes past retention are removed; fresh and run
     withTerminal: false,
     state: { activeRequestId: undefined },
   });
-  const running = await launchAgent(w, { label: "running", state: { updatedAt: old } });
+  const running = await launchAgent(w, {
+    label: "running",
+    state: { updatedAt: old },
+  });
   const report = await drive(w, () => recovery.collectGarbage());
   assert.equal(report.removedMailboxes, 2);
   assert.equal(w.store.readState(settledOld.mailbox), undefined);
@@ -469,11 +491,13 @@ test("gc (R18): symlinks in the mailbox and evidence roots are refused; files ou
 
 // -- orphans -----------------------------------------------------------------------------------
 
+// Its owner had a terminal and hc no longer has it, which proves that owner gone (#26).
 async function orphan(w: ServiceWorld, patch: Parameters<typeof launchAgent>[1] = {}) {
   return launchAgent(w, {
     label: "orphan",
     ownerSessionId: "old-session",
     scopeId: "old-session",
+    ...("parent" in patch ? {} : { parent: await goneTerminal(w) }),
     ...patch,
   });
 }
@@ -541,7 +565,9 @@ test("gc (#204): a lease that fails still lets the session reclaim its orphans a
 
 test("gc (#204): a session that does not hold the lease still reclaims its orphans, and skips the store-wide cleanup", async (t) => {
   // A long interval, so the fake clock that `drive` advances while terminals stop never ages the stamp out.
-  const { w, recovery: first } = setup(t, { mailbox: { gcIntervalMs: 86_400_000 } });
+  const { w, recovery: first } = setup(t, {
+    mailbox: { gcIntervalMs: 86_400_000 },
+  });
   const lease = w.store;
   const holder = new RecoveryService({
     ...w.deps,
@@ -655,7 +681,9 @@ test("gc (A9): an orphan is left running while either its activity or its last s
     const { w, recovery } = setup(t);
     const now = w.clock.now();
     const old = now - w.settings.delegation.orphanTtlMs - 1;
-    const o = await orphan(w, { state: { updatedAt: old, lastActivityAt: old, [recent]: now } });
+    const o = await orphan(w, {
+      state: { updatedAt: old, lastActivityAt: old, [recent]: now },
+    });
     const report = await drive(w, () => recovery.collectGarbage());
     assert.deepEqual(report.reclaimedOrphans, [], recent);
     assert.equal(w.hc.peek(o.term!.address)?.state, "live", recent);
@@ -665,7 +693,10 @@ test("gc (A9): an orphan is left running while either its activity or its last s
 test("gc (R13): a grandchild whose owner chain leads to this session is not an orphan", async (t) => {
   const { w, recovery } = setup(t);
   await launchAgent(w, { label: "child" }); // piSessionId child-child
-  const grand = await launchAgent(w, { label: "grand", ownerSessionId: "child-child" });
+  const grand = await launchAgent(w, {
+    label: "grand",
+    ownerSessionId: "child-child",
+  });
   w.clock.advance(w.settings.delegation.orphanTtlMs + 1);
   const report = await drive(w, () => recovery.collectGarbage());
   assert.deepEqual(report.reclaimedOrphans, []);
@@ -693,10 +724,23 @@ test("gc: an orphan whose launch terminal is still alive elsewhere is left to it
   assert.deepEqual(after.reclaimedOrphans, ["orphan"]);
 });
 
+test("gc (#26): a child of an owner outside hc, which hc lists nowhere, is not reaped on silence", async (t) => {
+  const { w, recovery } = setup(t);
+  const o = await orphan(w, { parent: undefined });
+  assert.equal(w.hc.peek(o.term!.address)?.parent ?? undefined, undefined, "owner has no terminal");
+  w.clock.advance(w.settings.delegation.orphanTtlMs + 1);
+  const report = await drive(w, () => recovery.collectGarbage());
+  assert.deepEqual(report.reclaimedOrphans, []);
+  assert.equal(w.hc.peek(o.term!.address)?.state, "live");
+});
+
 test("gc (R3/R17): an orphan launched under another core, or with no recorded core, is neither stopped nor settled", async (t) => {
   const { w, recovery } = setup(t, undefined, { coreId: "core-2" });
   const foreign = await orphan(w, { coreId: "core-1" });
-  const unrecorded = await orphan(w, { label: "orphan2", state: { coreId: undefined } });
+  const unrecorded = await orphan(w, {
+    label: "orphan2",
+    state: { coreId: undefined },
+  });
   // Its terminal is absent from this core's list: that proves nothing on another core.
   await w.hc.kill(foreign.term!.address);
   await w.hc.rm(foreign.term!.address);
@@ -741,7 +785,10 @@ test("gc (FM-18/27): an orphan that showed activity after the scan is not stoppe
     const out = await realList(params, signal);
     if (params.labels?.["pelegate.run"] !== o.runId) return out;
     lookups += 1;
-    w.store.writeState(o.mailbox, { ...w.store.readState(o.mailbox)!, updatedAt: w.clock.now() });
+    w.store.writeState(o.mailbox, {
+      ...w.store.readState(o.mailbox)!,
+      updatedAt: w.clock.now(),
+    });
     return out;
   };
   const report = await drive(w, () => recovery.collectGarbage());
@@ -796,9 +843,19 @@ test("gc: an hc failure while reclaiming is an issue, and the other cleanups sti
 
 test("sweep: a grandchild left live under an exited owner is fenced, reaped and reported once", async (t) => {
   const { w, recovery } = setup(t, { delegation: { stopGraceMs: 0 } });
-  await launchAgent(w, { label: "lead", lifecycle: "exited", withTerminal: false });
-  const grand = await launchAgent(w, { label: "grand", ownerSessionId: "child-lead" });
-  const deeper = await launchAgent(w, { label: "deeper", ownerSessionId: "child-grand" });
+  await launchAgent(w, {
+    label: "lead",
+    lifecycle: "exited",
+    withTerminal: false,
+  });
+  const grand = await launchAgent(w, {
+    label: "grand",
+    ownerSessionId: "child-lead",
+  });
+  const deeper = await launchAgent(w, {
+    label: "deeper",
+    ownerSessionId: "child-grand",
+  });
   // Outside this scope: never touched, even with the same dead owner.
   const foreign = await launchAgent(w, {
     label: "foreign",
@@ -824,7 +881,10 @@ test("sweep: a grandchild left live under an exited owner is fenced, reaped and 
 test("sweep negative control: a grandchild whose owner still runs is left alone", async (t) => {
   const { w, recovery } = setup(t, { delegation: { stopGraceMs: 0 } });
   await launchAgent(w, { label: "lead" });
-  const grand = await launchAgent(w, { label: "grand", ownerSessionId: "child-lead" });
+  const grand = await launchAgent(w, {
+    label: "grand",
+    ownerSessionId: "child-lead",
+  });
   await drive(w, () => recovery.recover());
   assert.equal(w.hc.peek(grand.term!.address)?.state, "live");
   assert.equal(w.hc.callsTo("terminal.kill").length, 0);
@@ -848,8 +908,15 @@ test("sweep: a grandchild whose live owner has an unreadable state is left alone
 
 test("sweep: GC runs it too and lists the closed agents", async (t) => {
   const { w, recovery } = setup(t, { delegation: { stopGraceMs: 0 } });
-  await launchAgent(w, { label: "lead", lifecycle: "exited", withTerminal: false });
-  const grand = await launchAgent(w, { label: "grand", ownerSessionId: "child-lead" });
+  await launchAgent(w, {
+    label: "lead",
+    lifecycle: "exited",
+    withTerminal: false,
+  });
+  const grand = await launchAgent(w, {
+    label: "grand",
+    ownerSessionId: "child-lead",
+  });
   const report = await drive(w, () => recovery.collectGarbage());
   assert.deepEqual(report.reclaimedOrphans, ["grand"]);
   assert.equal(w.hc.peek(grand.term!.address), undefined);
@@ -859,14 +926,20 @@ test("owner start finishes a stop a restart cut short: fenced live agents are re
   const { w, recovery } = setup(t, { delegation: { stopGraceMs: 0 } });
   // A crash mid-stop, before this process started: worker and its child fenced, both live.
   const before = w.clock.now() - 1;
-  const worker = await launchAgent(w, { label: "worker", state: { stoppingAt: before } });
+  const worker = await launchAgent(w, {
+    label: "worker",
+    state: { stoppingAt: before },
+  });
   const kid = await launchAgent(w, {
     label: "kid",
     ownerSessionId: "child-worker",
     state: { stoppingAt: before },
   });
   // A fence this process set (a stop it is running now) is left to that stop.
-  const current = await launchAgent(w, { label: "current", state: { stoppingAt: w.clock.now() } });
+  const current = await launchAgent(w, {
+    label: "current",
+    state: { stoppingAt: w.clock.now() },
+  });
   // Negative control: an unfenced sibling is left running.
   const other = await launchAgent(w, { label: "other" });
   await drive(w, () => recovery.recover());
@@ -935,7 +1008,10 @@ test("owner start: finishing a cut-short stop drains the fenced agents too; no s
   );
   wref = w;
   const before = w.clock.now() - 1;
-  const worker = await launchAgent(w, { label: "worker", state: { stoppingAt: before } });
+  const worker = await launchAgent(w, {
+    label: "worker",
+    state: { stoppingAt: before },
+  });
   w.hc.setProgram(worker.term!.address, "stuck");
   log.terminals.push(worker.term!);
   await drive(w, () => recovery.recover());
@@ -1030,7 +1106,11 @@ const OTHER_SCOPE = "scope-other";
 /** `n` running mailboxes (nothing to remove, no orphan candidate) on a fake clock. */
 async function runningStore(w: ServiceWorld, n: number): Promise<void> {
   for (let i = 0; i < n; i++)
-    await launchAgent(w, { label: `run${i}`, withTerminal: false, scopeId: OTHER_SCOPE });
+    await launchAgent(w, {
+      label: `run${i}`,
+      withTerminal: false,
+      scopeId: OTHER_SCOPE,
+    });
 }
 
 /** Counts every store scan the pass takes, however it is spelled (`scan` or its stepped form). */

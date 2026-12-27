@@ -24,6 +24,26 @@ export type RecipientSide = "child" | "owner" | "peer";
 /** Releases a claim. Idempotent. */
 export type Release = () => void;
 
+/**
+ * What is known about the processes that claimed an owner session (#26): `dead` only when every one
+ * of them left or is proven gone; `unproven` when one can be judged neither way (another host or
+ * process namespace, an unreadable record); `unrecorded` when none claimed it (an older build).
+ */
+export type OwnerVerdict = "alive" | "dead" | "unproven" | "unrecorded";
+
+/** Which processes own which sessions, so that another session can tell a dead owner from one hc cannot see. */
+export interface OwnerPresence {
+  /** Records that this process owns `sessionId`; a no-op after `leave`. */
+  claim(sessionId: string): void;
+  /** This process no longer owns what it claimed. */
+  leave(): void;
+  judge(sessionId: string): OwnerVerdict;
+  /** Sessions whose verdict is `dead`. */
+  departed(): string[];
+  /** Removes the records of `sessionId` if its verdict is still `dead`. */
+  forget(sessionId: string): void;
+}
+
 export interface MailboxEntry {
   mailbox: MailboxId;
   state: AgentState;

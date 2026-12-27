@@ -152,6 +152,20 @@ export async function launchAgent(w: ServiceWorld, options: LaunchOptions = {}):
   };
 }
 
+/** A terminal that has exited, as an owner's whose process is over (#26): the parent of its children. */
+export async function goneTerminal(w: ServiceWorld): Promise<string> {
+  const request = {
+    argv: ["pi"],
+    cwd: "/work",
+    env: {},
+    labels: {},
+    no_notify: true,
+  };
+  const terminal = await w.hc.run({ ...request, outlive_parent: true });
+  w.hc.exit(terminal.address);
+  return terminal.address;
+}
+
 /**
  * Waits, in real time and at most `timeoutMs`, for a condition that depends on a store write that
  * had to queue behind another writer's: a contended mailbox lock is retried on a real timer.

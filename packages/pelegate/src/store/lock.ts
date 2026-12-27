@@ -160,7 +160,7 @@ function readProcessLockOwner(
   return { ...claim, ...journalFields };
 }
 
-function readLinuxBirth(pid: number): NonNullable<LockOwner["linuxBirth"]> | undefined {
+export function readLinuxBirth(pid: number): NonNullable<LockOwner["linuxBirth"]> | undefined {
   const bootId = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
   let stat: string;
   try {
@@ -186,7 +186,8 @@ function readLinuxBirth(pid: number): NonNullable<LockOwner["linuxBirth"]> | und
   return { bootId, startTicks };
 }
 
-function processOwnerExists(owner: LockOwner): boolean {
+/** Whether the process that wrote `owner` still runs; throws when that cannot be told. */
+export function processOwnerExists(owner: LockOwner): boolean {
   let exists: boolean;
   try {
     exists = processExists(owner.pid);

@@ -34,6 +34,7 @@ import { StatusTrackerService } from "../services/status-tracker.ts";
 import { FileEvidenceStore } from "../store/evidence.ts";
 import { claimProcessLock, ProcessLockOccupiedError } from "../store/lock.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
+import { FileOwnerPresence } from "../store/owner-presence.ts";
 import { FilePeerInboxCollector } from "../store/peer-gc.ts";
 import { resolveResultRef } from "../store/result-refs.ts";
 import { FileSessionReader } from "../store/session-reader.ts";
@@ -225,6 +226,7 @@ export class OwnerSide {
   /** The session's reconcile scheduler and its journal alerts (#281). */
   readonly #reconcile: ReconcileScheduler;
   readonly #alerts: JournalAlerts;
+  readonly #owners: FileOwnerPresence;
 
   /** The journal alerts (#281), for diagnostics and the bench. */
   get journalAlerts(): JournalAlerts {
@@ -324,7 +326,12 @@ export class OwnerSide {
       onMarked: (mailbox) => this.status.noteMailboxChange(mailbox),
       ...(input.ownAuthority ? { ownAuthority: input.ownAuthority } : {}),
     });
+    this.#owners = new FileOwnerPresence({
+      root: join(stores.dataRoot, "owners"),
+      hostId: () => journal.hostId(),
+    });
     this.recovery = new RecoveryService({
+      owners: this.#owners,
       ...common,
       ...(signalProcess ? { signalProcess } : {}),
       hc,
@@ -411,6 +418,7 @@ export class OwnerSide {
       ["stop the reconcile scan", () => this.#reconcile.stop()],
       ["stop the journal alerts", () => this.#alerts.stop()],
       ["stop the status tracker", () => this.status.stop()],
+      ["release the owner record", () => this.#owners.leave()],
     ]);
   }
 }

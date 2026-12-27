@@ -7,6 +7,7 @@ import type { MailboxChange } from "../ports/store.ts";
 import { agentState } from "../../test/support/store-fixtures.ts";
 import { randomUUID } from "node:crypto";
 import { createProcessJournal } from "../store/journal-notifier.ts";
+import { FileOwnerPresence } from "../store/owner-presence.ts";
 import { buildStores, OwnerSide, type OwnerSideInput } from "./owner-side.ts";
 
 /** The process journal a composition root builds, over the world's data root. */
@@ -127,4 +128,34 @@ test("owner side: the retention lifecycle runs the process journal's sweep", asy
   // The store's sweep runs first on real files, which the fake clock cannot flush.
   await retention.whenIdle();
   assert.equal(sweeps, 1);
+});
+
+// #26: the composition root wires the owner records, or no owner outside hc is ever proven gone.
+test("owner side: it claims its session on recovery and releases it when the services stop", async (t) => {
+  const w = serviceWorld();
+  t.after(w.cleanup);
+  const side = new OwnerSide({
+    common: w.deps,
+    hc: w.hc,
+    stores: {
+      dataRoot: w.dir,
+      store: w.store,
+      evidence: w.evidence,
+      sessions: {} as never,
+      journal: processJournal(t, w),
+    },
+    notifier: w.notifier,
+    catalog: {} as never,
+    deps: { host: {} } as never,
+    ownerModel: () => undefined,
+    retention: false,
+  } satisfies OwnerSideInput);
+  const another = new FileOwnerPresence({
+    root: join(w.dir, "owners"),
+    hostId: () => "host-a",
+  });
+  await side.recovery.recover();
+  assert.equal(another.judge(w.identity.sessionId), "alive");
+  await side.stopServices();
+  assert.equal(another.judge(w.identity.sessionId), "dead");
 });
