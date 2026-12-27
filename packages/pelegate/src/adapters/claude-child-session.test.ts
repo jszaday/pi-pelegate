@@ -341,3 +341,26 @@ test("a turn the hooks report makes the session busy, and abort closes it once",
   assert.deepEqual(settles, [true]);
   assert.equal(session.isIdle(), true);
 });
+
+for (const running of [false, true]) {
+  test(`abort with a settle already queued delivers it and no aborted one (turn running: ${running})`, (t) => {
+    const { queues, clock, logger } = make(t);
+    let ended = 0;
+    const session = new ClaudeChildSession({
+      sessionId: "sid",
+      queues,
+      clock,
+      logger,
+      turnRunning: () => running,
+      endTurn: () => ended++,
+    });
+    const seen: SettledInfo[] = [];
+    session.onSettled((info) => seen.push(info));
+    session.sendUserMessage("do it", "prompt");
+    queues.settled.append({ sessionId: "sid", stopHookActive: false, at: 900, finalText: "done" });
+    session.abort();
+    assert.deepEqual(seen, [{ aborted: false, finalText: "done" }]);
+    assert.equal(session.settledAt(), 900);
+    assert.equal(ended, running ? 1 : 0);
+  });
+}

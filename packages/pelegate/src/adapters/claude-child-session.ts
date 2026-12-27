@@ -16,13 +16,16 @@
 //   hook does not run on a user interrupt, so an interrupted turn writes no event. `abort()`, which
 //   the runtime calls when the owner interrupts a non-idle session (after hc has sent the terminal
 //   its interrupt), reports that turn itself as one `onSettled({ aborted: true })` and records the
-//   turn as ended. The event is
+//   turn as ended. A turn whose settle
+//   is already queued is not one: `abort()` delivers that settle and reports no aborted one, so the
+//   runtime sends the text as the next turn, as for a run that ends with an interrupt pending.
+// - A settle event is
 //   removed after the listeners ran and remembered by name, so a failed removal is not replayed.
 // - A settle listener that throws leaves its event in the queue and is retried by the next poll, up
 //   to MAX_SETTLE_ATTEMPTS, after which the event is dropped with an error (a deterministic failure
 //   must not loop forever). Delivery is at-least-once.
-// - `open()` empties the injection queue (entries left by an earlier process are not this run's: the
-//   runtime re-injects every unprocessed record itself) but NOT the settled queue. If Claude Code
+// - `open()` drops nothing: entries left by an earlier process stay queued, and a record that the
+//   runtime injects again is not queued twice. Settled events are kept too. If Claude Code
 //   restarts the MCP server mid-session, a Stop hook may have written a settle in the gap; that turn
 //   really ended, so it is delivered. An event the previous process already processed was removed
 //   then; a leftover whose removal failed is the one residual replay, and the runtime ignores a
@@ -90,7 +93,13 @@ export class ClaudeChildSession implements ChildSession {
 
   /** Reads the settled queue now. Failures are logged and retried by the next poll. */
   poll(): void {
-    if (this.#listeners.size === 0) return;
+    this.#readSettled();
+  }
+
+  /** True when a settle was handed to the listeners. */
+  #readSettled(): boolean {
+    if (this.#listeners.size === 0) return false;
+    let delivered = false;
     try {
       for (const { name, value } of this.#o.queues.settled.list()) {
         if (!this.#seen.has(name)) {
@@ -98,6 +107,7 @@ export class ClaudeChildSession implements ChildSession {
             aborted: false,
             ...(value.finalText !== undefined ? { finalText: value.finalText } : {}),
           };
+          delivered = true;
           this.#idle = true;
           this.#settledAt = value.at;
           let threw = false;
@@ -142,6 +152,7 @@ export class ClaudeChildSession implements ChildSession {
         error: error instanceof Error ? error.message : String(error),
       });
     }
+    return delivered;
   }
 
   sendUserMessage(text: string, mode: InjectMode, id?: string): void {
@@ -166,19 +177,20 @@ export class ClaudeChildSession implements ChildSession {
    * will come from it: report the aborted settle here, which makes the runtime send its
    * continuation text. If the interrupt did not land, the turn goes on, takes that text in (as a
    * block decision if it is about to stop) and its Stop settle is handled as any other.
+   *
+   * A settle already queued is delivered in place of the aborted one: that turn ended by itself. A
+   * turn still marked as running is a later one, which the interrupt stopped, so it is recorded as
+   * ended.
    */
   abort(): void {
     if (this.isIdle()) return; // the port contract: a no-op when idle, which also dedupes a repeat
+    if (this.#readSettled()) {
+      if (this.#o.turnRunning?.() === true) this.#endTurn();
+      return;
+    }
     this.#idle = true;
     this.#settledAt = undefined; // no turn end was recorded for this settle
-    try {
-      this.#o.endTurn?.();
-    } catch (error) {
-      this.#o.logger.warn(
-        "claude-child-session: could not record the interrupted turn as ended. Action: check that the mailbox directory is writable.",
-        { error: error instanceof Error ? error.message : String(error) },
-      );
-    }
+    this.#endTurn();
     const info: SettledInfo = { aborted: true };
     for (const listener of this.#listeners) {
       try {
@@ -188,6 +200,17 @@ export class ClaudeChildSession implements ChildSession {
           error: error instanceof Error ? error.message : String(error),
         });
       }
+    }
+  }
+
+  #endTurn(): void {
+    try {
+      this.#o.endTurn?.();
+    } catch (error) {
+      this.#o.logger.warn(
+        "claude-child-session: could not record the interrupted turn as ended. Action: check that the mailbox directory is writable.",
+        { error: error instanceof Error ? error.message : String(error) },
+      );
     }
   }
 
