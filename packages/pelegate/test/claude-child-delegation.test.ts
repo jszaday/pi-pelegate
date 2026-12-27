@@ -1987,3 +1987,13 @@ test("a withdrawn run grant is passed on to the agents below", async (t) => {
   await scans(h, 2);
   assert.deepEqual(revoked, ["bash"]);
 });
+
+// After a failed start or a dead server the owner record says "left", so while the session lives only
+// this parent terminal keeps another session from stopping its agents as orphans (recovery.ts).
+test("an agent of the child is launched with the child's own terminal as its parent", async (t) => {
+  const h = await harness(t, openChildWake);
+  await h.begin();
+  const a = await h.delegate("kid-a");
+  assert.notEqual(h.ctx.terminalId, undefined);
+  assert.equal(a.run.parent, h.ctx.terminalId);
+});
