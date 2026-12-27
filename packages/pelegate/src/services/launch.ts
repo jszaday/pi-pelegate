@@ -221,6 +221,7 @@ export function buildLaunch(input: LaunchInput): LaunchBuild {
       );
     piArgs = claudeArgs({
       sessionId: input.session.sessionId,
+      name: input.contract.label,
       paths: input.claudeRuntime,
       ...(input.ownerModel === undefined ? {} : { ownerModel: input.ownerModel }),
       definitionArgs: input.definitionArgs,
@@ -231,6 +232,9 @@ export function buildLaunch(input: LaunchInput): LaunchBuild {
     piArgs = withLaunchMarker([
       ...(input.extensionPath === undefined ? [] : ["--extension", input.extensionPath]),
       ...sessionArgs(input.session),
+      // The label as the session name, so the child's terminal title shows it (#470).
+      "--name",
+      input.contract.label,
       ...(launch.approveProject ? ["--approve"] : []),
       ...(modelFromPlan || input.ownerModel === undefined ? [] : ["--model", input.ownerModel]),
       ...input.definitionArgs,

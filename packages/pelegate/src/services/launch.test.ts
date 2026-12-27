@@ -60,6 +60,8 @@ test("fresh launch argv follows design 4.3 in order, with clean env off", () => 
     "/opt/pelegate/src/index.ts",
     "--session-id",
     "child-session",
+    "--name",
+    "worker",
     "--approve",
     "--model",
     "anthropic/opus",
@@ -403,8 +405,8 @@ test("a claude launch builds the frozen argv, with inline JSON that parses back 
   );
   const a = params.argv;
   assert.equal(a[0], "/opt/claude/bin/claude");
-  assert.deepEqual(a.slice(1, 3), ["--session-id", "child-session"]);
-  assert.equal(a[3], "--settings");
+  assert.deepEqual(a.slice(1, 5), ["--session-id", "child-session", "--name", "worker"]);
+  assert.equal(a[5], "--settings");
   const node = `'${claudePaths.nodePath}'`;
   const main = `'${claudePaths.mainPath}'`;
   const rewake = {
@@ -413,7 +415,7 @@ test("a claude launch builds the frozen argv, with inline JSON that parses back 
     asyncRewake: true,
     timeout: 3600,
   };
-  assert.deepEqual(JSON.parse(a[4]!), {
+  assert.deepEqual(JSON.parse(a[6]!), {
     hooks: {
       SessionStart: [{ hooks: [rewake] }],
       Stop: [
@@ -430,8 +432,8 @@ test("a claude launch builds the frozen argv, with inline JSON that parses back 
       ],
     },
   });
-  assert.equal(a[5], "--mcp-config");
-  assert.deepEqual(JSON.parse(a[6]!), {
+  assert.equal(a[7], "--mcp-config");
+  assert.deepEqual(JSON.parse(a[8]!), {
     mcpServers: {
       pelegate: {
         command: claudePaths.nodePath,
@@ -439,7 +441,7 @@ test("a claude launch builds the frozen argv, with inline JSON that parses back 
       },
     },
   });
-  assert.deepEqual(a.slice(7), [
+  assert.deepEqual(a.slice(9), [
     "--strict-mcp-config",
     "--allowedTools",
     "mcp__pelegate__*",
@@ -464,7 +466,7 @@ test("a claude launch adds the owner model when the plan chose none, and quotes 
     ),
   );
   assert.equal(params.argv[params.argv.indexOf("--model") + 1], "anthropic/opus");
-  const settings = JSON.parse(params.argv[4]!) as {
+  const settings = JSON.parse(params.argv[params.argv.indexOf("--settings") + 1]!) as {
     hooks: { SessionStart: { hooks: { command: string }[] }[] };
   };
   assert.equal(
@@ -538,4 +540,26 @@ test("approval tools off: no variable is set, so a child's environment is what i
     "bash",
     "write",
   ]);
+});
+
+test("#470: a pi child is named by its label, fresh and resumed, so its terminal title shows it", () => {
+  for (const session of [
+    { mode: "fresh", sessionId: "child-session" },
+    { mode: "resume", file: "/s/child.jsonl" },
+  ] as const) {
+    const argv = buildLaunch(
+      input({ session, contract: { ...contract, label: "titled" } }, { cleanEnv: false }),
+    ).params.argv;
+    assert.equal(argv.filter((a) => a === "--name").length, 1);
+    assert.equal(argv[argv.indexOf("--name") + 1], "titled");
+    assert.ok(argv.indexOf("--name") < argv.indexOf("--"));
+  }
+});
+
+test("#470: a claude child is named by its label, so its terminal title shows it", () => {
+  const argv = buildLaunch(
+    claudeInput({ contract: { ...contract, label: "titled" } }, { cleanEnv: false }),
+  ).params.argv;
+  assert.equal(argv.filter((a) => a === "--name").length, 1);
+  assert.equal(argv[argv.indexOf("--name") + 1], "titled");
 });

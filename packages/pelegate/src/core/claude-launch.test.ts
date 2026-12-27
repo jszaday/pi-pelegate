@@ -4,6 +4,7 @@ import { CLAUDE_CHILD_PREAMBLE, claudeArgs } from "./claude-launch.ts";
 
 const base = {
   sessionId: "s",
+  name: "worker",
   paths: { nodePath: "/n", mainPath: "/m.ts" },
   extraArgs: [] as string[],
 };

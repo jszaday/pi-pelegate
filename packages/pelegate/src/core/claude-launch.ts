@@ -83,6 +83,8 @@ function withPreamble(definitionArgs: readonly string[]): string[] {
 /** The Claude argv after the executable: session, inline config, tool allowlist, model. */
 export function claudeArgs(input: {
   sessionId: string;
+  /** The display name, which Claude Code also puts in the terminal title (#470): the agent label. */
+  name: string;
   paths: ClaudeRuntimePaths;
   /** Added as `--model` unless the definition args already carry one; in Claude Code's spelling. */
   ownerModel?: string;
@@ -98,6 +100,8 @@ export function claudeArgs(input: {
   return [
     "--session-id",
     input.sessionId,
+    "--name",
+    input.name,
     "--settings",
     JSON.stringify(claudeSettings(input.paths)),
     "--mcp-config",
