@@ -777,6 +777,47 @@ test("interrupt #160: a text that already reached the session is not sent again 
   assert.doesNotMatch(fx.session.injections[2]!.text, /first correction/);
 });
 
+test("interrupt #160: a sent text whose marker could not be cleared does not go with the next one", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  fx.session.idle = false;
+  await fx.send.interrupt(fx.firstRequest, "first correction");
+  await fx.rt.poll();
+  const send = fx.session.sendUserMessage.bind(fx.session);
+  fx.session.sendUserMessage = (text, mode) => {
+    send(text, mode);
+    fx.faults.writeState = 1; // the write that clears the marker
+  };
+  await fx.settle({ aborted: true });
+  assert.ok(fx.state().pendingInterrupt, "the marker is still there");
+  fx.session.sendUserMessage = send;
+  fx.session.idle = false;
+  await fx.send.interrupt(fx.firstRequest, "second correction");
+  await fx.rt.poll();
+  assert.equal(fx.state().pendingInterrupt?.earlier, undefined);
+  await fx.settle({ aborted: true });
+  assert.doesNotMatch(fx.session.injections.at(-1)!.text, /first correction/);
+});
+
+test("interrupt #160: a text still waiting for an earlier request does not go with a later one", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  fx.session.idle = false;
+  await fx.send.interrupt(fx.firstRequest, "first correction");
+  await fx.rt.poll();
+  // The assignment ended without a settle reaching this process.
+  const { activeRequestId: _, pendingInterrupt: __, ...ended } = fx.state();
+  fx.w.store.writeState(fx.mailbox, { ...ended, lifecycle: "settled" });
+  const request = await fx.send.request("another task");
+  await fx.rt.poll();
+  await fx.send.interrupt(request, "second correction");
+  await fx.rt.poll();
+  await fx.settle({ aborted: true });
+  const text = fx.session.injections.at(-1)!.text;
+  assert.match(text, /second correction/);
+  assert.doesNotMatch(text, /first correction/);
+});
+
 /** Stops the runtime and starts a new one over the same mailbox, as a /reload does. */
 async function reload(t: TestContext, fx: Awaited<ReturnType<typeof fixture>>) {
   await fx.rt.stop();
@@ -836,6 +877,50 @@ test("interrupt #468: no notice for an interrupt that was sent, or that the rest
   await reload(t, unmarked);
   assert.deepEqual(unmarked.owner(), []);
 });
+
+for (const end of ["its result is logged", "its result could not be written"] as const)
+  test(`interrupt #468: no notice for a request the start ends because ${end}`, async (t) => {
+    const fx = await fixture(t);
+    ready(fx.startup);
+    fx.session.idle = false;
+    await fx.send.interrupt(fx.firstRequest, "go elsewhere");
+    await fx.rt.poll();
+    await fx.rt.stop();
+    if (end === "its result is logged")
+      await fx.w.store.append(fx.mailbox, "result", {
+        version: 1,
+        id: fx.w.ids.uuid(),
+        runId: RUN,
+        ownerSessionId: OWNER_SESSION_ID,
+        scopeId: SCOPE_ID,
+        label: LABEL,
+        createdAt: fx.w.clock.now(),
+        kind: "result",
+        requestId: fx.firstRequest,
+        piSessionId: "child-session",
+        outcome: "completed",
+        text: "done",
+        completedAt: fx.w.clock.now(),
+      });
+    else
+      fx.w.store.writeState(fx.mailbox, {
+        ...fx.state(),
+        resultError: {
+          code: "write_failure",
+          message: "disk full",
+          requestId: fx.firstRequest,
+          attempts: 1,
+          failedAt: fx.w.clock.now(),
+        },
+      });
+    const next = new ChildRuntime({ ...fx.deps });
+    t.after(() => next.stop());
+    await next.start();
+    await next.poll();
+    assert.equal(fx.state().pendingInterrupt, undefined);
+    assert.equal(fx.state().interruptNotice, undefined);
+    assert.deepEqual(fx.owner(), []);
+  });
 
 test("interrupt #468: a redelivered interrupt does not hide the earlier text the restart drops", async (t) => {
   const fx = await fixture(t);
