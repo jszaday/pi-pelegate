@@ -16,6 +16,12 @@
 // - Outcomes: `completed` (assistant text), `failed` (error, or no text), `interrupted` (the run
 //   was aborted and not continued: a bare abort, or an interrupt whose continuation could not be
 //   sent). An interrupt record normally continues the same assignment with its text instead.
+// - A settle that carries an id is one the host keeps until its handling resolves (#453): when the
+//   result is written, or when no result is to be written (held for this agent's own agents, a
+//   question pending, a late turn reported as a message). The record written for it takes that id,
+//   so a settle handed out again after a restart writes nothing twice.
+// - A run that ended with an interrupt's text unsent keeps its settle unhandled until the text is
+//   sent, a later run or a new request takes the run's place, or its own result is durable.
 // - The launch turn (#367): when the session says its host starts the first turn itself
 //   (`onLaunchTurn`), the first record to inject is held for that turn instead of sent, and nothing
 //   else is delivered until the host has taken it and reported its run started. The record is
@@ -62,6 +68,7 @@ import type { HcBackend } from "../ports/hc.ts";
 import type {
   BackgroundTasks,
   ChildSession,
+  KeptSettle,
   LaunchTurn,
   TimerHandle,
   Unsubscribe,
@@ -267,6 +274,10 @@ interface PendingResult {
   attempts: number;
   /** The result append landed; a retry only repeats the state write, never the append. */
   appended?: boolean;
+  /** The attempts ran out and the state records that the result could not be written. */
+  givenUp?: boolean;
+  /** Resolves when this result needs no more writes; false when nothing on disk tells of it. */
+  written: Deferred;
 }
 
 interface LiveInterrupt {
@@ -305,6 +316,39 @@ interface LaunchSlot {
   timer?: TimerHandle;
 }
 
+interface Deferred {
+  promise: Promise<boolean>;
+  resolve(durable: boolean): void;
+}
+
+function deferred(): Deferred {
+  let resolve!: Deferred["resolve"];
+  const promise = new Promise<boolean>((r) => (resolve = r));
+  return { promise, resolve };
+}
+
+/** The last run that ended by itself, whose result may still have to be handed back (#478). */
+interface EndedRun {
+  info: Parameters<Parameters<ChildSession["onSettled"]>[0]>[0];
+  /** For a host that keeps the settle: the event's identity (#453). */
+  kept: KeptSettle | undefined;
+  /** Set where the kept settle waits on this run: resolves when it may be forgotten. */
+  handled?: Deferred;
+  /** Set once its settle was queued again, so that a wait for the interrupt does not repeat that. */
+  settling?: boolean;
+}
+
+/** Whether a settle may be forgotten: at once, or when the write it waits for ends. */
+interface SettleHandling {
+  done: boolean | Promise<boolean>;
+}
+
+const HANDLED: SettleHandling = { done: true };
+
+/** For a settle handed out again whose request was given up before its result was written. */
+const UNANSWERED_TURN_PREFIX =
+  "The agent took a turn for a request that was closed without a result (it could not be written). Its outcome:\n";
+
 const LATE_TURN_PREFIX =
   "The agent took another turn after its result was handed back (for example when a background task it left running ended). Its outcome:\n";
 
@@ -337,8 +381,8 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
   #noticeSending: Promise<void> | undefined;
   /** The owed notice that last failed: warned about once, and tried again with a growing delay. */
   #noticeRetry: { text: string; delay: number; timer: TimerHandle } | undefined;
-  /** The last run that ended by itself with an interrupt's text still to be sent (#478). */
-  #endedRun: Parameters<Parameters<ChildSession["onSettled"]>[0]>[0] | undefined;
+  /** Set while an interrupt's text is unsent, or its run's result is held (#478). */
+  #endedRun: EndedRun | undefined;
   readonly #injected = new Set<string>();
   readonly #processed = new Set<string>();
   /**
@@ -817,6 +861,10 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
             completedRequestId: answered,
             lifecycle: "settled",
           };
+        // A write failed with attempts left and the settle that writes it is still queued (#453):
+        // the request stays open for it.
+        else if (next.resultError && next.activeRequestId && this.#settleWillRetry(next))
+          next = without(next, "resultError");
         // A restart after the retry budget ran out: the request cannot be completed any more.
         else if (next.resultError && next.activeRequestId)
           next = {
@@ -854,7 +902,9 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
       if (signal?.aborted)
         throw new StartupFailure(stage, "Startup was aborted.", "Start the agent again.");
       this.#guard.own(
-        this.#deps.session.onSettled(this.#guard.callback((info) => this.#queueSettle(info))),
+        this.#deps.session.onSettled((info, kept) =>
+          this.#guard.disposed ? Promise.resolve(false) : this.#queueSettle(info, kept),
+        ),
       );
       const beforeSettle = this.#deps.session.onBeforeSettle?.(() => {
         if (this.#guard.disposed) return undefined;
@@ -1035,7 +1085,22 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     return { status: "failed", message, action };
   }
 
-  /** Whether the mailbox already holds a result for `requestId`. Read at startup only. */
+  /** Whether a failed result write of the active request has attempts and a queued settle left. */
+  #settleWillRetry(state: AgentState): boolean {
+    return (
+      state.resultError!.attempts < this.#settings.mailbox.resultWriteMaxAttempts &&
+      this.#deps.session.keptSettle?.(state.activeRequestId!) === true
+    );
+  }
+
+  /** Whether an earlier handling of the settle `id` already wrote its record. Names only. */
+  #settleLogged(id: string): boolean {
+    return this.#deps.store
+      .recordNames(this.#mailbox, ["result", "ownerMessage"])
+      .some((name) => name.id === id);
+  }
+
+  /** Whether the mailbox already holds a result for `requestId`. Reads the results: not a hot path. */
   #resultLogged(requestId: string): boolean {
     return this.#deps.store
       .list(this.#mailbox, ["result"])
@@ -1800,7 +1865,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
           ...this.#sequenced(record.id),
         }));
         this.#askPending = false;
-        this.#endedRun = undefined; // an earlier request's run is never this one's report
+        this.#replaceEndedRun(undefined); // an earlier request's run is never this one's report
         break;
       }
       case "steer": {
@@ -1904,7 +1969,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         // this send never overtakes a launch turn.
         this.#deps.session.sendUserMessage(live.text, "prompt");
         live.sent = true;
-        this.#endedRun = undefined;
+        this.#replaceEndedRun(undefined);
       } catch (error) {
         live.attempts++;
         if (live.attempts >= max) {
@@ -1951,29 +2016,83 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
 
   // -- settle -------------------------------------------------------------------------------
 
-  #queueSettle(info: Parameters<Parameters<ChildSession["onSettled"]>[0]>[0]): void {
-    this.#clearGuidance();
-    this.#chain = this.#chain
-      .then(() => (this.#guard.disposed ? undefined : this.#onSettled(info)))
-      .catch((error: unknown) =>
-        this.#deps.logger.error("child-runtime: settle handling failed", {
-          error: errorText(error),
-        }),
-      );
+  /** Puts `next` in the ended run's place, and with it ends the wait of that run's kept settle. */
+  #replaceEndedRun(next: EndedRun | undefined): void {
+    const last = this.#endedRun;
+    // The same run again is its settle, handled again, finding an interrupt: still waiting.
+    if (last && last.info !== next?.info) last.handled?.resolve(true);
+    this.#endedRun = next;
   }
 
-  async #onSettled(info: Parameters<Parameters<ChildSession["onSettled"]>[0]>[0]): Promise<void> {
+  /** Remembers a run that ended by itself until the interrupt's text is sent or given up. */
+  #holdEndedRun(info: EndedRun["info"], kept: KeptSettle | undefined): SettleHandling {
+    if (info.aborted) {
+      this.#replaceEndedRun(undefined);
+      return HANDLED;
+    }
+    const handled = kept ? deferred() : undefined;
+    this.#replaceEndedRun({ info, kept, ...(handled ? { handled } : {}) });
+    return handled ? { done: handled.promise } : HANDLED;
+  }
+
+  /** Handles the ended run's settle after all; its kept one is done with once that is durable. */
+  #settleEndedRun(ended: EndedRun): void {
+    ended.settling = true;
+    void this.#queueSettle(ended.info, ended.kept).then((done) => ended.handled?.resolve(done));
+  }
+
+  /**
+   * The interrupt was not delivered at once. Should it be dropped instead, nothing else would end
+   * the wait of `ended`'s kept settle, which holds back every later one.
+   */
+  #awaitInterrupt(ended: EndedRun, requestId: string): void {
+    this.#guard.setTimeout(() => {
+      // Released, settled already, or a live text whose send or give-up takes care of it.
+      if (this.#endedRun !== ended || ended.settling || this.#interrupt?.sent === false) return;
+      if (this.#unseenInterrupt(requestId, false)) this.#awaitInterrupt(ended, requestId);
+      else this.#settleEndedRun(ended);
+    }, this.#settings.mailbox.childRetryMs);
+  }
+
+  /** Resolves as ports/runtime.ts `onSettled` says; the chain itself waits for one attempt only. */
+  #queueSettle(
+    info: Parameters<Parameters<ChildSession["onSettled"]>[0]>[0],
+    kept: KeptSettle | undefined,
+  ): Promise<boolean> {
+    this.#clearGuidance();
+    const handled = this.#chain
+      .then(() => (this.#guard.disposed ? { done: false } : this.#onSettled(info, kept)))
+      .catch((error: unknown): SettleHandling => {
+        this.#deps.logger.error("child-runtime: settle handling failed", {
+          error: errorText(error),
+        });
+        return { done: false };
+      });
+    this.#chain = handled.then(() => undefined);
+    return handled.then((handling) => handling.done);
+  }
+
+  async #onSettled(
+    info: Parameters<Parameters<ChildSession["onSettled"]>[0]>[0],
+    kept: KeptSettle | undefined,
+  ): Promise<SettleHandling> {
+    const id = kept?.id;
     const state = this.#readState();
     if (!state) {
       this.#deps.logger.warn("child-runtime: the mailbox is gone, so the settle was not recorded");
-      return;
+      return HANDLED;
     }
+    // Handed out again after a restart: its record is written, so it must not answer anything else.
+    if (id !== undefined && this.#settleLogged(id)) return HANDLED;
     try {
       this.#pulse();
     } catch (error) {
       this.#deps.logger.warn("child-runtime: metadata write failed", { error: errorText(error) });
     }
+    // A turn that ended under another request than the open one never answers the open one.
+    const earlier = kept?.requestId !== undefined && kept.requestId !== state.activeRequestId;
     if (
+      !earlier &&
       state.lifecycle === "starting" &&
       state.activeRequestId !== undefined &&
       !this.#injected.has(state.activeRequestId)
@@ -1981,49 +2100,59 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
       // #367: a run before the first request reached the session (another extension's, which also
       // declines the launch turn) is not the assignment's; the request goes in once pi is idle.
       await this.#tick();
-      return;
+      return HANDLED;
     }
-    if (!state.activeRequestId) {
+    if (earlier || !state.activeRequestId) {
       // A turn after the hand-back (pi-bg waking the child when a task it left running ends) has no
       // request to answer; the closed request gets no second result, so its text goes to the owner
       // as a message instead of being dropped (#55).
-      await this.#reportLateTurn(info, state);
+      const reported = await this.#reportLateTurn(info, state, kept);
       await this.#tick();
-      return;
+      return { done: reported };
     }
-    if (this.#pending || this.#finishing) return;
+    if (this.#pending) {
+      // A turn that can be handed out again waits for the result being written, then is a late one.
+      if (id === undefined) return HANDLED;
+      return {
+        done: this.#pending.written.promise.then(() => this.#queueSettle(info, kept)),
+      };
+    }
+    if (this.#finishing) return HANDLED;
     if (state.pendingAskId) {
       if (state.lifecycle !== "awaiting-owner")
         this.#mutate((s) => ({ ...s, lifecycle: "awaiting-owner" }));
       this.#changed();
       // A reply held while the session was busy can go in now.
       await this.#tick();
-      return;
+      return HANDLED;
     }
     const marker = state.pendingInterrupt;
     // #478: a run that ends normally with the text unsent has not been told yet either: the text is
     // the next turn, as a steer that waits at the end of a run is, and the result comes after it.
     const live = this.#interrupt;
     if (marker && live?.recordId === marker.recordId && (info.aborted || !live.sent)) {
-      this.#endedRun = info.aborted ? undefined : info;
+      const handling = this.#holdEndedRun(info, kept);
       this.#continueInterrupt();
-      return;
+      return handling;
     }
     if (!marker) {
       // The run can end, hc's Esc included, before the watcher saw the record: process it now.
       if (this.#unseenInterrupt(state.activeRequestId, info.aborted)) {
-        this.#endedRun = info.aborted ? undefined : info;
+        const handling = this.#holdEndedRun(info, kept);
+        const ended = this.#endedRun;
         await this.#tick();
-        return;
+        if (ended?.handled) this.#awaitInterrupt(ended, state.activeRequestId);
+        return handling;
       }
     }
     if (this.#deps.shouldDeferSettle?.()) {
-      // #478: finished work that is held stays the report if a later interrupt cannot be sent.
-      this.#endedRun = info.aborted ? undefined : info;
-      return;
+      // #478: finished work that is held stays the report if a later interrupt cannot be sent. The
+      // settle is done with, so that the later turn that ends the request is handed out (#453).
+      this.#replaceEndedRun(info.aborted ? undefined : { info, kept });
+      return HANDLED;
     }
     this.#interrupt = undefined;
-    await this.#finish(info, state);
+    return this.#finish(info, state, id);
   }
 
   /** Whether an interrupt for `requestId` is in the mailbox that no pass has delivered yet. */
@@ -2047,11 +2176,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
    * The text of an interrupt could not be sent after a run that had ended by itself: that run's
    * result is handed back, as it would have been, and the owner is told the text is not in it.
    */
-  #settleWithoutInterrupt(
-    ended: Parameters<Parameters<ChildSession["onSettled"]>[0]>[0],
-    requestId: string,
-    cause: string,
-  ): void {
+  #settleWithoutInterrupt(ended: EndedRun, requestId: string, cause: string): void {
     const notice = {
       requestId,
       text: boundText(
@@ -2081,24 +2206,35 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
           error: errorText(error),
         }),
       );
-    this.#queueSettle(ended);
+    this.#settleEndedRun(ended);
   }
 
-  /** Tells the owner what a turn concluded after the result was already written; no new record kind. */
+  /**
+   * Tells the owner what a turn concluded after the result was already written; no new record kind.
+   * False when the message could not be written.
+   */
   async #reportLateTurn(
     info: Parameters<Parameters<ChildSession["onSettled"]>[0]>[0],
     state: AgentState,
-  ): Promise<void> {
-    const requestId = state.completedRequestId;
-    if (!requestId || state.pendingAskId || info.aborted) return;
+    kept: KeptSettle | undefined,
+  ): Promise<boolean> {
+    const requestId = kept?.requestId ?? state.completedRequestId;
+    // A question pending under the open request says nothing about an earlier turn.
+    const asking = state.activeRequestId === undefined && state.pendingAskId !== undefined;
+    if (!requestId || asking || info.aborted) return true;
     try {
+      // A host that repeats no settle only gets here after a hand-back.
+      const prefix =
+        kept === undefined || this.#resultLogged(requestId)
+          ? LATE_TURN_PREFIX
+          : UNANSWERED_TURN_PREFIX;
       // The prefix is added after the cut, so reserve it: the record must fit the payload limit and
       // the owner's injection cap, as a result's text does.
       const maxBytes =
         Math.min(
           this.#settings.mailbox.resultInjectMaxBytes,
           this.#settings.mailbox.payloadLimitBytes,
-        ) - new TextEncoder().encode(LATE_TURN_PREFIX).length;
+        ) - new TextEncoder().encode(prefix).length;
       const draft = await buildResult({
         info,
         label: state.label,
@@ -2115,16 +2251,16 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
           : draft.error?.code === "execution_error"
             ? draft.error.message
             : undefined;
-      if (!full) return;
+      if (!full) return true;
       // The completed text is already cut (with its evidence notice); an error is only bounded by
       // mailbox.errorTextMaxBytes, so one final cut covers both.
       const body = cutToBytes(full, maxBytes).text;
       const record: OwnerMessageRecord = {
-        ...this.#envelope(this.#deps.ids.uuid()),
+        ...this.#envelope(kept?.id ?? this.#deps.ids.uuid()),
         kind: "ownerMessage",
         requestId,
         piSessionId: this.#deps.session.sessionId(),
-        text: `${LATE_TURN_PREFIX}${body}`,
+        text: `${prefix}${body}`,
         ...(draft.attachments.length > 0 ? { attachments: draft.attachments } : {}),
       };
       const written = await this.#append("ownerMessage", record);
@@ -2133,11 +2269,13 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
           requestId,
           error: written.error.message,
         });
+      return written.ok;
     } catch (error) {
       this.#deps.logger.error("child-runtime: a turn after the hand-back could not be reported", {
         requestId,
         error: errorText(error),
       });
+      return false;
     }
   }
 
@@ -2173,7 +2311,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         const state = this.#readState();
         if (this.#guard.disposed || !state?.activeRequestId || this.#pending || this.#finishing)
           return;
-        return this.#finish(info, state);
+        return this.#finish(info, state).then(() => undefined);
       })
       .catch((error: unknown) =>
         this.#deps.logger.error("child-runtime: finishing the request failed", {
@@ -2185,8 +2323,10 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
   async #finish(
     info: Parameters<Parameters<ChildSession["onSettled"]>[0]>[0],
     state: AgentState,
-  ): Promise<void> {
+    id?: string,
+  ): Promise<SettleHandling> {
     this.#finishing = true;
+    const written = deferred();
     try {
       const requestId = state.activeRequestId!;
       const draft = await buildResult({
@@ -2203,7 +2343,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
       const tasks = this.#deps.backgroundTasks?.running() ?? [];
       const usage = info.contextUsage ?? this.#deps.session.contextUsage();
       const record: ResultRecord = {
-        ...this.#envelope(this.#deps.ids.uuid()),
+        ...this.#envelope(id ?? this.#deps.ids.uuid()),
         kind: "result",
         requestId,
         piSessionId: this.#deps.session.sessionId(),
@@ -2218,11 +2358,12 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         ...(draft.outcome === "interrupted" ? this.#runningAgents() : {}),
         completedAt: now,
       };
-      this.#pending = { draft, record, attempts: 0 };
+      this.#pending = { draft, record, attempts: 0, written };
     } finally {
       this.#finishing = false;
     }
     await this.#flush();
+    return { done: written.promise };
   }
 
   /** The child's own agents an interrupted result names; a failure to list them never loses it. */
@@ -2270,6 +2411,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         ...(notice ? { interruptNotice: owedNotice(s, notice) } : {}),
         resultError: record,
       }));
+      if (exhausted) pending.givenUp = true;
     } catch (stateError) {
       this.#deps.logger.error("child-runtime: the result write failure could not be recorded", {
         error: errorText(stateError),
@@ -2322,16 +2464,21 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     const pending = this.#pending;
     if (!pending || this.#guard.disposed) return;
     let stage: "result" | "state" = "result";
-    if (!this.#readState()) {
-      // The owner removed the mailbox (stop_agent); writing now would recreate it as an orphan.
-      this.#deps.logger.warn("child-runtime: the mailbox is gone, so the result was not written", {
-        requestId: pending.record.requestId,
-      });
-      this.#pending = undefined;
-      this.#changed();
-      return;
-    }
     try {
+      // Inside the try: a read that fails is a failed attempt, so the retry stays scheduled.
+      if (!this.#readState()) {
+        // The owner removed the mailbox (stop_agent); writing now would recreate it as an orphan.
+        this.#deps.logger.warn(
+          "child-runtime: the mailbox is gone, so the result was not written",
+          {
+            requestId: pending.record.requestId,
+          },
+        );
+        this.#pending = undefined;
+        pending.written.resolve(true);
+        this.#changed();
+        return;
+      }
       if (!pending.appended) {
         await this.#deps.store.append(this.#mailbox, "result", pending.record);
         pending.appended = true;
@@ -2386,6 +2533,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
       }
     }
     this.#pending = undefined;
+    pending.written.resolve(pending.appended === true || pending.givenUp === true);
     this.#changed();
     await this.#tick();
   }

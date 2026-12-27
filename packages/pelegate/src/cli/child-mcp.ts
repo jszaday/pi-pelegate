@@ -210,12 +210,21 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
   let ownerFailure: string | undefined;
   // Every child needs it: without an owner side too, a late owner message holds the result.
   const wake = openWake();
+  /** Startup is done, so the runtime hears settles and knows about this agent's own agents. */
+  let listening = false;
   const session = new ClaudeChildSession({
     sessionId: ctx.sessionId,
     queues,
     clock: ctx.clock,
     logger,
     takeOver: () => wake.takeOver(),
+    // Not before the runtime listens: an event only the listener below heard would be lost.
+    ready: () => listening && closed === undefined,
+    // As long as a result write is tried: a late turn's message has no other retry.
+    retry: () => ({
+      delayMs: effective().mailbox.childRetryMs,
+      attempts: effective().mailbox.resultWriteMaxAttempts,
+    }),
     turnRunning: () => wake.turnRunning(),
     endTurn: () => {
       const turn = queues.marks.turnStartedAt();
@@ -324,6 +333,7 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
       } else {
         refusal = undefined;
         if (owner && !abort.signal.aborted) await startOwner(owner);
+        listening = true;
       }
       return startup;
     })

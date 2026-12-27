@@ -18,18 +18,24 @@
 //   its interrupt), reports that turn itself as one `onSettled({ aborted: true })` and records the
 //   turn as ended. A turn whose settle
 //   is already queued is not one: `abort()` delivers that settle and reports no aborted one, so the
-//   runtime sends the text as the next turn, as for a run that ends with an interrupt pending.
+//   runtime sends the text as the next turn, as for a run that ends with an interrupt pending. Not
+//   for a queued settle of an earlier request, which sends nothing: the aborted one follows it.
 // - A settle event is
-//   removed after the listeners ran and remembered by name, so a failed removal is not replayed.
-// - A settle listener that throws leaves its event in the queue and is retried by the next poll, up
-//   to MAX_SETTLE_ATTEMPTS, after which the event is dropped with an error (a deterministic failure
-//   must not loop forever). Delivery is at-least-once.
+//   removed once the listeners finished with it and remembered by name, so a failed removal is not
+//   replayed.
+// - A listener may return a promise (ports/runtime.ts `onSettled`): the event stays on disk until it
+//   resolves, so a server that dies meanwhile reads it again (#453). Until then no further event is
+//   handed out, which keeps the order of turns. So the event of a run that ended with an
+//   interrupt's text unsent stays until a restart can no longer lose that run's result.
+// - A settle listener that throws, or resolves `false`, leaves its event in the queue. It is retried
+//   as `retry` says (MAX_SETTLE_ATTEMPTS polls without it), after which the event is dropped with an
+//   error (a deterministic failure must not loop forever). Later events wait for it. Delivery is
+//   at-least-once; the event's id (the UUID in its file name) lets the runtime tell a repeat.
 // - `open()` drops nothing: entries left by an earlier process stay queued, and a record that the
 //   runtime injects again is not queued twice. Settled events are kept too. If Claude Code
 //   restarts the MCP server mid-session, a Stop hook may have written a settle in the gap; that turn
-//   really ended, so it is delivered. An event the previous process already processed was removed
-//   then; a leftover whose removal failed is the one residual replay, and the runtime ignores a
-//   settle when no request is active.
+//   really ended, so it is delivered. So is an event the previous process had not finished with, or
+//   could not remove; the runtime recognizes one it already wrote a record for.
 // - What Claude Code does not tell the MCP server is reported as unknown: no session file, usage,
 //   context usage or model, so none is published and the owner's model check cannot run.
 
@@ -37,6 +43,7 @@ import type {
   Clock,
   ChildSession,
   InjectMode,
+  KeptSettle,
   Logger,
   SettledInfo,
   TimerHandle,
@@ -58,6 +65,13 @@ export interface ClaudeChildSessionOptions {
   logger: Logger;
   /** A delegating child's wake: called once by `open` to put back what dead hooks had claimed. */
   takeOver?(): void;
+  /** False while the listener that keeps the result is not there yet; events then stay queued. */
+  ready?(): boolean;
+  /**
+   * How a settle that could not be handled is retried: not before `delayMs`, and `attempts` times
+   * in all. Absent: at the next poll, MAX_SETTLE_ATTEMPTS times.
+   */
+  retry?(): { delayMs: number; attempts: number };
   /** True while the hooks say a turn runs, including one this session did not start (a child report). */
   turnRunning?(): boolean;
   /** Records the running turn as ended, for an interrupted one that no hook will record. */
@@ -66,9 +80,13 @@ export interface ClaudeChildSessionOptions {
 
 export class ClaudeChildSession implements ChildSession {
   readonly #o: ClaudeChildSessionOptions;
-  readonly #listeners = new Set<(info: SettledInfo) => void>();
+  readonly #listeners = new Set<(info: SettledInfo, kept?: KeptSettle) => unknown>();
   readonly #seen = new Set<string>();
   readonly #attempts = new Map<string, number>();
+  /** An event's listeners have not finished; no event is handed out meanwhile. */
+  #handling = false;
+  /** No event is handed out before this: the last one failed. */
+  #retryAt = 0;
   #idle = true;
   #settledAt: number | undefined;
   #timer: TimerHandle | undefined;
@@ -96,56 +114,54 @@ export class ClaudeChildSession implements ChildSession {
     this.#readSettled();
   }
 
-  /** True when a settle was handed to the listeners. */
-  #readSettled(): boolean {
-    if (this.#listeners.size === 0) return false;
-    let delivered = false;
+  /** The request of each settle handed to the listeners; undefined where an event names none. */
+  #readSettled(): (string | undefined)[] {
+    const delivered: (string | undefined)[] = [];
+    if (this.#listeners.size === 0 || this.#handling || this.#o.ready?.() === false)
+      return delivered;
+    if (this.#o.clock.now() < this.#retryAt) return delivered;
     try {
       for (const { name, value } of this.#o.queues.settled.list()) {
-        if (!this.#seen.has(name)) {
-          const info: SettledInfo = {
-            aborted: false,
-            ...(value.finalText !== undefined ? { finalText: value.finalText } : {}),
-          };
-          delivered = true;
-          this.#idle = true;
-          this.#settledAt = value.at;
-          let threw = false;
-          for (const listener of this.#listeners) {
-            try {
-              listener(info);
-            } catch (error) {
-              threw = true;
-              this.#o.logger.error("claude-child-session: a settle listener threw", {
-                name,
-                error: error instanceof Error ? error.message : String(error),
-              });
-            }
-          }
-          const attempts = (this.#attempts.get(name) ?? 0) + 1;
-          if (threw && attempts < MAX_SETTLE_ATTEMPTS) {
-            this.#attempts.set(name, attempts); // keep the entry: the next poll retries it
-            continue;
-          }
-          if (threw)
-            this.#o.logger.error(
-              "claude-child-session: dropping a settle event its listener rejected",
-              {
-                name,
-                attempts,
-              },
-            );
-          this.#attempts.delete(name);
-          this.#seen.add(name);
+        if (this.#seen.has(name)) {
+          this.#remove(name);
+          continue;
         }
-        try {
-          this.#o.queues.settled.remove(name);
-        } catch (error) {
-          this.#o.logger.warn("claude-child-session: could not remove a settled event", {
-            name,
-            error: error instanceof Error ? error.message : String(error),
+        const kept: KeptSettle = {
+          id: name.slice(name.indexOf("-") + 1, name.lastIndexOf(".")),
+          ...(value.requestId !== undefined ? { requestId: value.requestId } : {}),
+        };
+        const info: SettledInfo = {
+          aborted: false,
+          ...(value.finalText !== undefined ? { finalText: value.finalText } : {}),
+        };
+        delivered.push(value.requestId);
+        this.#idle = true;
+        this.#settledAt = value.at;
+        let threw = false;
+        const waits: PromiseLike<unknown>[] = [];
+        for (const listener of this.#listeners) {
+          try {
+            const returned = listener(info, kept);
+            if (returned instanceof Promise) waits.push(returned);
+          } catch (error) {
+            threw = true;
+            this.#o.logger.error("claude-child-session: a settle listener threw", {
+              name,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
+        if (waits.length > 0) {
+          this.#handling = true;
+          void Promise.all(waits).then((results) => {
+            this.#handling = false;
+            // The next event is taken at once; a failed one waits for the next poll.
+            if (this.#conclude(name, threw || results.includes(false))) this.poll();
           });
+          return delivered;
         }
+        // A kept event is retried before any later one.
+        if (!this.#conclude(name, threw)) return delivered;
       }
     } catch (error) {
       this.#o.logger.warn("claude-child-session: could not read the settled queue", {
@@ -153,6 +169,37 @@ export class ClaudeChildSession implements ChildSession {
       });
     }
     return delivered;
+  }
+
+  /** Removes a handled event, or keeps a failed one for a retry; false when it is kept. */
+  #conclude(name: string, failed: boolean): boolean {
+    const attempts = (this.#attempts.get(name) ?? 0) + 1;
+    const retry = failed ? this.#o.retry?.() : undefined;
+    if (failed && attempts < (retry?.attempts ?? MAX_SETTLE_ATTEMPTS)) {
+      this.#attempts.set(name, attempts);
+      this.#retryAt = this.#o.clock.now() + (retry?.delayMs ?? 0);
+      return false;
+    }
+    if (failed)
+      this.#o.logger.error(
+        "claude-child-session: dropping a settle event its listener could not handle; the turn's result may be missing. Action: check that the mailbox directory is writable, then ask the child again.",
+        { name, attempts },
+      );
+    this.#attempts.delete(name);
+    this.#seen.add(name);
+    this.#remove(name);
+    return true;
+  }
+
+  #remove(name: string): void {
+    try {
+      this.#o.queues.settled.remove(name);
+    } catch (error) {
+      this.#o.logger.warn("claude-child-session: could not remove a settled event", {
+        name,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   sendUserMessage(text: string, mode: InjectMode, id?: string): void {
@@ -180,11 +227,12 @@ export class ClaudeChildSession implements ChildSession {
    *
    * A settle already queued is delivered in place of the aborted one: that turn ended by itself. A
    * turn still marked as running is a later one, which the interrupt stopped, so it is recorded as
-   * ended.
+   * ended. That needs the settle to be the next event handed out; behind an earlier one, the aborted
+   * settle is reported after all.
    */
   abort(): void {
     if (this.isIdle()) return; // the port contract: a no-op when idle, which also dedupes a repeat
-    if (this.#readSettled()) {
+    if (this.#readSettled().some((requestId) => this.#isCurrent(requestId))) {
       if (this.#o.turnRunning?.() === true) this.#endTurn();
       return;
     }
@@ -200,6 +248,19 @@ export class ClaudeChildSession implements ChildSession {
           error: error instanceof Error ? error.message : String(error),
         });
       }
+    }
+  }
+
+  /**
+   * Whether a settle of `requestId` is of the open request. One of an earlier request is only
+   * reported to the owner, so it cannot stand for the interrupted turn.
+   */
+  #isCurrent(requestId: string | undefined): boolean {
+    if (requestId === undefined) return true;
+    try {
+      return requestId === this.#o.queues.marks.currentRequest();
+    } catch {
+      return false; // the aborted settle sends the text either way
     }
   }
 
@@ -223,9 +284,15 @@ export class ClaudeChildSession implements ChildSession {
     return this.#settledAt;
   }
 
-  onSettled(listener: (info: SettledInfo) => void): Unsubscribe {
+  onSettled(listener: (info: SettledInfo, kept?: KeptSettle) => unknown): Unsubscribe {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
+  }
+
+  keptSettle(requestId: string): boolean {
+    return this.#o.queues.settled.has(
+      (event) => event.requestId === undefined || event.requestId === requestId,
+    );
   }
 
   sessionId(): string {

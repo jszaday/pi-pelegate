@@ -200,6 +200,17 @@ export type InjectMode =
   /** Steering: delivered into the running turn (deliverAs `steer`), or a new turn when idle. */
   | "steer";
 
+/** A settle the host keeps until it is handled, and may hand out again. */
+export interface KeptSettle {
+  /**
+   * A UUID that stays the same each time the settle is handed out, also after a restart; records
+   * written for the settle take it as theirs.
+   */
+  id: string;
+  /** The request open when the turn ended, else the last finished one; absent when unknown. */
+  requestId?: string;
+}
+
 /** What the child's last run produced, reported on pi's `agent_settled`. */
 export interface SettledInfo {
   aborted: boolean;
@@ -236,8 +247,18 @@ export interface ChildSession {
   /** Abort the current agent operation; no-op when idle. */
   abort(): void;
   isIdle(): boolean;
-  /** Called on every pi `agent_settled`. */
-  onSettled(listener: (info: SettledInfo) => void): Unsubscribe;
+  /**
+   * Called on every pi `agent_settled`. A listener may return a promise that resolves once what it
+   * does with the settle is durable, `false` when that failed and the settle should be handed out
+   * again. A host that keeps no settle events ignores the return value. The promise never rejects.
+   * `kept` is absent when the host cannot repeat a settle.
+   */
+  onSettled(listener: (info: SettledInfo, kept?: KeptSettle) => unknown): Unsubscribe;
+  /**
+   * Whether a settle of `requestId`'s turn, or of a turn whose request is unknown, is still to be
+   * handed out. Optional; absent for a host that keeps no settle events.
+   */
+  keptSettle?(requestId: string): boolean;
   /**
    * Called when pi is about to settle a run (`agent_before_settle`, not fired for an aborted run).
    * A listener returning text asks pi for one more turn that starts with that text as a visible

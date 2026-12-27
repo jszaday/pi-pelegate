@@ -304,6 +304,8 @@ export interface RecordSettle {
   sink: SettleSink;
   /** When the turn ended. */
   at: number;
+  /** The request the turn belongs to (`SettledEvent.requestId`). */
+  requestId?: string;
   /** Largest final text to record, in bytes. */
   maxTextBytes: number;
   err(text: string): void;
@@ -325,6 +327,7 @@ export function recordSettle(o: RecordSettle): void {
       "pelegate hook stop: the Stop payload had no last_assistant_message, so the turn is recorded without text and the owner will see an empty result. Action: none needed if the turn really ended without text; otherwise ask the owner to re-ask.",
     );
   o.sink.append({
+    ...(o.requestId !== undefined ? { requestId: o.requestId } : {}),
     sessionId: input.sessionId ?? o.fallbackSessionId,
     stopHookActive: input.stopHookActive === true,
     at: o.at,

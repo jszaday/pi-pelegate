@@ -85,6 +85,8 @@ export interface SettledEvent {
   stopHookActive: boolean;
   /** `Clock.now()` when the hook ran. */
   at: number;
+  /** The request open when the turn ended, else the last finished one; absent when unknown. */
+  requestId?: string;
 }
 
 /** One owner notice waiting for a hook to print it. */
@@ -154,17 +156,19 @@ export function parseOwnerWake(raw: unknown): OwnerWakeRecord | undefined {
 
 export function parseSettled(raw: unknown): SettledEvent | undefined {
   if (!isObject(raw)) return undefined;
-  const { finalText, sessionId, transcriptPath, stopHookActive, at } = raw;
+  const { finalText, sessionId, transcriptPath, stopHookActive, at, requestId } = raw;
   if (typeof sessionId !== "string" || typeof stopHookActive !== "boolean") return undefined;
   if (typeof at !== "number") return undefined;
   if (finalText !== undefined && typeof finalText !== "string") return undefined;
   if (transcriptPath !== undefined && typeof transcriptPath !== "string") return undefined;
+  if (requestId !== undefined && typeof requestId !== "string") return undefined;
   return {
     sessionId,
     stopHookActive,
     at,
     ...(finalText !== undefined ? { finalText } : {}),
     ...(transcriptPath !== undefined ? { transcriptPath } : {}),
+    ...(requestId !== undefined ? { requestId } : {}),
   };
 }
 
@@ -565,6 +569,11 @@ export interface ChildMarks {
   /** Takes the watch over: an older one finds another id and stops. */
   armWatch(id: string): void;
   watch(): string | undefined;
+  /**
+   * The request the mailbox state names as open, else as last finished; undefined when it names
+   * none or there is no state. Throws when the state cannot be read.
+   */
+  currentRequest(): string | undefined;
 }
 
 function childMarks(mailbox: string): ChildMarks {
@@ -609,6 +618,13 @@ function childMarks(mailbox: string): ChildMarks {
     },
     armWatch: (id) => writeFileAtomically(watch, id),
     watch: () => read(watch),
+    currentRequest() {
+      const text = read(join(mailbox, "state.json"));
+      if (text === undefined) return undefined;
+      const state = JSON.parse(text) as { activeRequestId?: unknown; completedRequestId?: unknown };
+      const id = state.activeRequestId ?? state.completedRequestId;
+      return typeof id === "string" ? id : undefined;
+    },
   };
 }
 

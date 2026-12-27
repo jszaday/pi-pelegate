@@ -2903,6 +2903,51 @@ test("R1: /reload mid result retry, the old timer is dead and a restart does not
   assert.equal(fx.state().lifecycle, "settled");
 });
 
+for (const queued of [true, false]) {
+  test(`#453: a restart ${queued ? "keeps a request whose settle is still queued" : "gives up a request with no queued settle"} after a failed result write`, async (t) => {
+    const fx = await fixture(t, {
+      settings: settingsWith({ mailbox: { resultWriteMaxAttempts: 5 } }),
+    });
+    ready(fx.startup);
+    fx.faults.appendResult = 1;
+    await fx.settle();
+    await fx.rt.stop();
+    const asked: string[] = [];
+    fx.deps.session.keptSettle = (requestId) => {
+      asked.push(requestId);
+      return queued;
+    };
+    const next = new ChildRuntime({ ...fx.deps });
+    t.after(() => next.stop());
+    ready(await next.start());
+    assert.deepEqual(asked, [fx.firstRequest]);
+    assert.equal(fx.state().activeRequestId, queued ? fx.firstRequest : undefined);
+    assert.equal(fx.state().resultError?.attempts, queued ? undefined : 1);
+  });
+}
+
+test("#453: a result retry whose state read fails is tried again", async (t) => {
+  const fx = await fixture(t, {
+    settings: settingsWith({ mailbox: { resultWriteMaxAttempts: 5 } }),
+  });
+  ready(fx.startup);
+  fx.faults.appendResult = 1;
+  await fx.settle();
+  const read = fx.w.store.readState.bind(fx.w.store);
+  let failures = 1;
+  t.mock.method(fx.w.store, "readState", (...args: Parameters<typeof read>) => {
+    // The read at the top of the retry itself, not one of the delivery passes around it.
+    const fromFlush = /at #readState .*\n\s*at #flush /.test(new Error().stack!);
+    if (fromFlush && failures-- > 0) throw new Error("EIO");
+    return read(...args);
+  });
+  const retry = fx.rt.effectiveSettings().mailbox.childRetryMs;
+  await fx.w.clock.advanceAsync(retry);
+  await fx.w.clock.advanceAsync(retry);
+  assert.ok(failures < 1, "setup: the read failed");
+  assert.equal(fx.results().length, 1);
+});
+
 // ---- deferrals ------------------------------------------------------------------------------
 
 test(

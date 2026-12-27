@@ -343,10 +343,20 @@ export function childStop(o: ChildStop): void {
   rmSync(counter, { force: true });
   // Not before the last start, which a block may have put a tick ahead of the clock.
   const endedAt = Math.max(at, queues.marks.turnStartedAt() ?? at);
+  // Read before the settle is queued: what the server writes for it must not count.
+  let requestId: string | undefined;
+  try {
+    requestId = queues.marks.currentRequest();
+  } catch (error) {
+    o.err(
+      `pelegate hook stop: could not read which request this turn belongs to: ${error instanceof Error ? error.message : String(error)} Action: check that the mailbox state file is readable; if the MCP server restarts before handling this turn, it may be taken for a newer request's.`,
+    );
+  }
   // Every settle may be held. Set first, so the server's clearing it cannot come before.
   queues.marks.setWaiting(true);
   recordSettle({
     at: endedAt,
+    ...(requestId !== undefined ? { requestId } : {}),
     input: o.input,
     fallbackSessionId: o.ctx.sessionId,
     sink: queues.settled,
