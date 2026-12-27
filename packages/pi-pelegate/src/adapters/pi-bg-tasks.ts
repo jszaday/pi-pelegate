@@ -30,14 +30,28 @@ export class PiBgTasks implements BackgroundTasks {
     this.#bus = bus;
   }
 
-  running(): readonly BackgroundTask[] {
+  /** The running list of pi-bg's answer; `undefined` when no usable answer came. */
+  #answer(): unknown[] | undefined {
     try {
       const query: { v: 1; reply?: unknown } = { v: CONTRACT_VERSION };
       this.#bus.emit(PI_BG_QUERY_CHANNEL, query);
       const reply = query.reply as { v?: unknown; running?: unknown } | undefined;
-      if (!reply || reply.v !== CONTRACT_VERSION || !Array.isArray(reply.running)) return [];
+      if (!reply || reply.v !== CONTRACT_VERSION || !Array.isArray(reply.running)) return undefined;
+      return reply.running as unknown[];
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Whether an enabled pi-bg answers: it does so from the end of its own session_start. */
+  present(): boolean {
+    return this.#answer() !== undefined;
+  }
+
+  running(): readonly BackgroundTask[] {
+    try {
       const tasks: BackgroundTask[] = [];
-      for (const raw of reply.running as unknown[]) {
+      for (const raw of this.#answer() ?? []) {
         const task = raw as Record<string, unknown> | null;
         if (
           !task ||

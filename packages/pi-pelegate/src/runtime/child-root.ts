@@ -56,7 +56,7 @@ import { TOOLS } from "@jszaday/pelegate/tools/registry";
 import { createChildStatusWidget, type StatusWidgetController } from "../ui/index.ts";
 import { approvalToolsFromEnv, parseChildIdentity } from "@jszaday/pelegate/adapters/env-reader";
 import type { ProcessJournal } from "@jszaday/pelegate/store/journal-notifier";
-import { announceLeftovers, leftoverNotice } from "../adapters/pi-bg-leftovers.ts";
+import { installLeftoverNotice, type NoticeHost } from "../adapters/pi-bg-leftovers.ts";
 import { PiBgTasks } from "../adapters/pi-bg-tasks.ts";
 import { PiChildSession, type PiChildSessionOptions } from "../adapters/pi-child-session.ts";
 import { installToolApprovalGate } from "../adapters/pi-tool-approval.ts";
@@ -104,6 +104,8 @@ export interface ChildSessionHandle extends ChildSession {
   dispose(options?: { yieldLaunch?: boolean }): void;
   /** The pi events and calls the retirement policy uses; absent disables retirement. */
   retirement?: RetirementHost;
+  /** Hidden notices to the model; absent sends none. */
+  notices?: NoticeHost;
 }
 
 export interface ChildRootDeps extends RootDeps {
@@ -406,11 +408,7 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
           base.notifier,
         );
         current.tools.refresh();
-        // After the refresh, so the active tools are the child's own (#58).
-        const notice = leftoverNotice(deps.env.PI_BG_LEFTOVERS, pi, (p) =>
-          deps.endpointFs.readText(p),
-        );
-        announceLeftovers(session.retirement, identity.sessionId, notice);
+        installLeftoverNotice(pi, deps.env.PI_BG_LEFTOVERS, identity.sessionId, session.notices); // #58
         parts.widget?.refresh();
       };
 

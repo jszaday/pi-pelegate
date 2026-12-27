@@ -1,95 +1,79 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { ToolInfo } from "@earendil-works/pi-coding-agent";
 import {
   ADOPT_NOTICE,
-  announceLeftovers,
+  installLeftoverNotice,
   LEFTOVER_NOTICE_TYPE,
-  leftoverNotice,
   STOP_ONLY_NOTICE,
-  WITHDRAWN_NOTICE,
   type NoticeHost,
 } from "./pi-bg-leftovers.ts";
 import type { HiddenMessage } from "./pi-child-session.ts";
 
-const manifest = (version: string, name = "@jszaday/pi-bg") => JSON.stringify({ name, version });
-const PACKAGE = "/pkg/pi-bg/package.json";
-
-function notice(
-  over: { policy?: string; tools?: string[]; active?: string[]; package?: string | undefined } = {},
-) {
-  const tools = over.tools ?? ["bash", "bg_adopt"];
-  const pi = {
-    getActiveTools: () => over.active ?? tools,
-    getAllTools: () =>
-      tools.map(
-        (name) =>
-          ({ name, sourceInfo: { path: "/pkg/pi-bg/src/index.ts" } }) as unknown as ToolInfo,
-      ),
-  };
-  const text = "package" in over ? over.package : manifest("0.4.0");
-  return leftoverNotice("policy" in over ? over.policy : "stop", pi, (path) =>
-    path === PACKAGE ? text : undefined,
-  );
+interface Setup {
+  policy?: string | undefined;
+  active?: string[];
+  /** What answers `pi-bg:query`; `null` is no answer. */
+  reply?: unknown;
+  visible?: boolean;
 }
 
-test("#58: a child with stop and pi-bg's bg_adopt is told to adopt, detached processes included", () => {
-  assert.equal(notice(), ADOPT_NOTICE);
-  assert.equal(notice({ package: manifest("1.0.0") }), ADOPT_NOTICE);
-  assert.match(ADOPT_NOTICE, /adopt it with bg_adopt.*detached.*server.*surviving/u);
-});
-
-test("#58: without the stop policy nothing is said", () => {
-  for (const policy of [undefined, "", "report", "nonsense"])
-    assert.equal(notice({ policy }), undefined, String(policy));
-});
-
-test("#58: a pi-bg before 0.4.0, an unreadable one and another extension are not spoken for", () => {
-  for (const text of [manifest("0.3.0"), manifest("0.4.0", "other"), "not json", undefined])
-    assert.equal(notice({ package: text }), undefined, String(text));
-});
-
-test("#58: without pi-bg nothing is said", () => {
-  assert.equal(notice({ tools: ["read"] }), undefined);
-});
-
-test("#58: pi-bg without an active bg_adopt is only said to stop them", () => {
-  assert.equal(notice({ tools: ["bash"] }), STOP_ONLY_NOTICE);
-  assert.equal(notice({ active: ["bash"] }), STOP_ONLY_NOTICE);
-  assert.doesNotMatch(STOP_ONLY_NOTICE, /bg_adopt|adopt/u);
-});
-
-function host(visible: boolean) {
-  const sent: HiddenMessage[] = [];
+function setup(over: Setup = {}) {
+  const starts: (() => HiddenMessage | undefined)[] = [];
   const providers: (() => HiddenMessage | undefined)[] = [];
-  const value: NoticeHost = {
-    onContext: (provide) => providers.push(provide),
-    sendHidden: (message) => sent.push(message),
-    guidanceVisible: () => visible,
+  const reply = "reply" in over ? over.reply : { v: 1, running: [] };
+  const pi = {
+    getActiveTools: () => over.active ?? ["bash", "bg_adopt"],
+    events: {
+      emit: (_channel: string, query: unknown) => {
+        if (reply !== null) (query as { reply?: unknown }).reply = reply;
+      },
+    },
   };
-  return { value, sent, providers };
+  const host: NoticeHost = {
+    onRunStart: (provide) => starts.push(provide),
+    onContext: (provide) => providers.push(provide),
+    guidanceVisible: () => over.visible ?? false,
+  };
+  installLeftoverNotice(
+    pi as unknown as Parameters<typeof installLeftoverNotice>[0],
+    "policy" in over ? over.policy : "stop",
+    "s",
+    host,
+  );
+  const run = () => starts[0]?.();
+  return { run, providers };
 }
 
-test("#58: the notice is stored and offered again for a request that lacks it", () => {
-  const h = host(false);
-  announceLeftovers(h.value, "s", ADOPT_NOTICE);
+test("#58: a child with stop, pi-bg and bg_adopt is told once, and again after compaction", () => {
+  const { run, providers } = setup();
   const message = {
     customType: LEFTOVER_NOTICE_TYPE,
     content: ADOPT_NOTICE,
     details: { sessionId: "s" },
   };
-  assert.deepEqual(h.sent, [message]);
-  assert.deepEqual(h.providers[0]?.(), message);
+  assert.deepEqual(run(), message);
+  assert.equal(run(), undefined);
+  assert.deepEqual(providers[0]?.(), message);
+  assert.match(ADOPT_NOTICE, /may be stopped.*detached.*server.*bg_adopt.*session ends/u);
 });
 
-test("#58: a resumed session that no longer stops withdraws the notice it holds, and only then", () => {
-  const held = host(true);
-  announceLeftovers(held.value, "s", undefined);
-  assert.deepEqual(
-    held.sent.map((m) => m.content),
-    [WITHDRAWN_NOTICE],
-  );
-  const never = host(false);
-  announceLeftovers(never.value, "s", undefined);
-  assert.deepEqual([never.sent, never.providers], [[], []]);
+test("#58: without an active bg_adopt the notice does not name it", () => {
+  assert.equal(setup({ active: ["bash"] }).run()?.content, STOP_ONLY_NOTICE);
+  assert.doesNotMatch(STOP_ONLY_NOTICE, /bg_adopt|adopt/u);
+});
+
+test("#58: without the stop policy nothing is said", () => {
+  for (const policy of [undefined, "", "report", "nonsense"])
+    assert.equal(setup({ policy }).run(), undefined, String(policy));
+});
+
+test("#58: without an answer from pi-bg nothing is said, whatever tools are named", () => {
+  for (const reply of [null, { v: 2, running: [] }, { v: 1 }])
+    assert.equal(setup({ reply }).run(), undefined, JSON.stringify(reply));
+});
+
+test("#58: a resumed session that holds the notice gets no second copy", () => {
+  const { run, providers } = setup({ visible: true });
+  assert.equal(run(), undefined);
+  assert.equal(providers.length, 1);
 });

@@ -521,6 +521,21 @@ export class PiChildSession implements ChildSession {
     return () => this.#contextProviders.delete(provide);
   }
 
+  /**
+   * `provide` is asked before each run; a message it returns starts that run with it, hidden. The
+   * pi handler is added here, so a child that asks for nothing has none.
+   */
+  onRunStart(provide: () => HiddenMessage | undefined): Unsubscribe {
+    const off = this.#pi.on("before_agent_start", (_event, ctx) => {
+      if (this.#disposed) return undefined;
+      this.#ctx = ctx;
+      const message = provide();
+      return message ? { message: { ...message, display: false } } : undefined;
+    });
+    this.#off.push(off);
+    return off;
+  }
+
   /** Stores a hidden message in the session without starting a turn. */
   sendHidden(message: HiddenMessage): void {
     this.#pi.sendMessage(
@@ -545,6 +560,11 @@ export class PiChildSession implements ChildSession {
         (sourceEntry.details as { sessionId?: string } | undefined)?.sessionId === sessionId &&
         messages.length > 0,
     );
+  }
+
+  /** What a hidden notice to the model needs from this adapter. */
+  get notices(): this {
+    return this;
   }
 
   /** The retirement policy's view of this adapter (see the child runtime's `RetirementHost`). */
