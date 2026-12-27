@@ -11,11 +11,11 @@
 //   data root can be shared with another core (a shared home directory, a second core on this
 //   machine) whose sessions this one cannot see (#379, the rule R17 states for terminals). So each
 //   session's service writes the id of its core to `core.json` in its inbox at start (creating the
-//   inbox) and again before every sweep (`markCore`), which also keeps a live session's inbox recent for the other cores.
-//   An inbox with another id, or none that can be read (an older build, one a sender just created),
-//   is kept for the longer `mailbox.retentionMs`, so storage stays bounded when a core is gone for
-//   good. The write takes no lock: it only ever delays a removal, and a removal decided before it
-//   would have been just as valid an instant earlier.
+//   inbox) and again before every sweep (`markCore`), which also keeps a live session's inbox recent
+//   for the other cores. An inbox with another id, or none that can be read (an older build, one a
+//   sender just created), is kept for the longer `mailbox.retentionMs`, so storage stays bounded
+//   when a core is gone for good. The write takes no lock: the session is live on the core it names,
+//   and the sweep reads the id again under the inbox's locks.
 // - Confinement: the peers root must resolve (realpath) inside the data root's realpath and must
 //   not itself be a symlink; otherwise nothing is touched and the sweep reports why. Every entry is
 //   checked with lstat: a symlink is refused and reported, never followed or removed (the user
