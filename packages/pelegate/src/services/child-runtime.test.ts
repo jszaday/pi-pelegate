@@ -1030,6 +1030,38 @@ test("#432: the owner's view does not call an applied, unmarked interrupt unackn
   assert.equal(unacknowledged(), undefined);
 });
 
+for (const later of ["refusal", "approval answer"] as const)
+  test(`#466: an applied, unmarked interrupt stays acknowledged after a later ${later}`, async (t) => {
+    const { fx, marks, retryMs, marked, wake } = await watchedChild(t);
+    fx.session.idle = false;
+    marks.down = true;
+    const interrupt = await fx.send.interrupt(fx.firstRequest, "stop that");
+    await wake();
+    if (later === "refusal") await fx.send.steer("99999999-9999-4999-8999-999999999999", "stale");
+    else
+      await fx.w.store.append(fx.mailbox, "approvalAnswer", {
+        version: 1,
+        id: fx.w.ids.uuid(),
+        runId: fx.state().runId,
+        ownerSessionId: fx.state().ownerSessionId,
+        scopeId: fx.state().scopeId,
+        label: fx.state().label,
+        createdAt: fx.w.clock.now(),
+        kind: "approvalAnswer",
+        requestId: fx.firstRequest,
+        decision: "revoke",
+        toolName: "bash",
+        decidedBy: "owner-session",
+      });
+    await wake();
+    await fx.w.clock.advanceAsync(retryMs);
+    assert.notEqual(fx.state().lastAck?.recordId, interrupt, "the later record took lastAck");
+    assert.equal(fx.state().lastSequencedId, interrupt);
+    assert.equal(marked(interrupt), false);
+    const view = readMailboxView(fx.w.store, fx.rt.effectiveSettings(), fx.mailbox, fx.state());
+    assert.equal(view.facts.unacknowledged, undefined);
+  });
+
 test("interrupt #425: takes effect within childRetryMs although no mark can be saved, once, and in order", async (t) => {
   const { fx, marks, retryMs, marked, wake } = await watchedChild(t);
   fx.session.idle = false;

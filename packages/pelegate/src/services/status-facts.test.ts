@@ -270,3 +270,36 @@ test("a reload of an unchanged mailbox parses no record, and a new record parses
     reads.stop();
   }
 });
+
+// -- the last record accepted in sequence order (#466) ------------------------------------------
+
+test("#466: the last sequenced record and those before it stay acknowledged after a refusal", async () => {
+  const { mailbox } = await unmarkedInterrupt();
+  await ws.store.append(mailbox, "steer", directive(3, "steer"));
+  const state = agentState({ activeRequestId: uuid(1), lastAck: ack(4, false) });
+  const unacknowledged = (lastSequencedId?: string) =>
+    readMailboxView(ws.store, ws.settings, mailbox, {
+      ...state,
+      ...(lastSequencedId !== undefined ? { lastSequencedId } : {}),
+    }).facts.unacknowledged?.id;
+  assert.equal(unacknowledged(uuid(3)), undefined);
+  assert.equal(unacknowledged(uuid(2)), uuid(3), "a later record is still unacknowledged");
+  assert.equal(unacknowledged(), uuid(2), "a state file without the field reads as before");
+});
+
+test("#466: an accepted record after the last sequenced one still counts", async () => {
+  // An older child keeps the field it does not know while it moves lastAck on.
+  const { mailbox } = await unmarkedInterrupt();
+  await ws.store.append(mailbox, "steer", directive(3, "steer"));
+  const state = agentState({ activeRequestId: uuid(1), lastAck: ack(3), lastSequencedId: uuid(2) });
+  assert.equal(
+    readMailboxView(ws.store, ws.settings, mailbox, state).facts.unacknowledged,
+    undefined,
+  );
+});
+
+test("#466: the field survives the state file", () => {
+  const mailbox = ws.store.locate("scope-session", "worker");
+  ws.store.writeState(mailbox, agentState({ lastSequencedId: uuid(2) }));
+  assert.equal(ws.store.readState(mailbox)?.lastSequencedId, uuid(2));
+});

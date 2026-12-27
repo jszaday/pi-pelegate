@@ -57,14 +57,17 @@ export function readMailboxView(
   );
 
   // #432: the child can act on a record and then fail to save its mark. It accepts the listed kinds
-  // in sequence order, so those sent before the last one it accepted are done too. A refusal shows
-  // no such thing (stale records are refused ahead of the deliveries of the same pass), nor does an
-  // approval answer, which overtakes held records and is left out of VIEW_KINDS for that reason.
-  // TODO(#466): `lastAck` holds only the latest acknowledgement, so a refusal or approval answer after the accepted record brings the earlier one back.
+  // in sequence order, so the last one it accepted and those sent before it are done too. A refusal
+  // shows no such thing (stale records are refused ahead of the deliveries of the same pass), nor
+  // does an approval answer, which overtakes held records and is left out of VIEW_KINDS for that
+  // reason. Both replace `lastAck`, so the child also keeps `lastSequencedId` (#466). An older
+  // child writes only `lastAck`, so the later of the two counts.
   const last = state.lastAck;
-  const acceptedSeq = last?.accepted
-    ? records.find((s) => s.record.id === last.recordId)?.seq
-    : undefined;
+  const accepted = [state.lastSequencedId, last?.accepted ? last.recordId : undefined];
+  const doneSeq = records.reduce(
+    (max, s) => (accepted.includes(s.record.id) ? Math.max(max, s.seq) : max),
+    0,
+  );
 
   let unacknowledged: UnacknowledgedFact | undefined;
   for (const { seq, record } of records) {
@@ -72,7 +75,7 @@ export function readMailboxView(
     const requestId = record.kind === "request" ? record.id : record.requestId;
     if (answered.has(requestId)) continue; // the assignment already ended; the record is moot
     if (state.lastAck?.recordId === record.id) continue; // acknowledged, even if refused
-    if (acceptedSeq !== undefined && seq < acceptedSeq && record.runId === state.runId) continue;
+    if (seq <= doneSeq && record.runId === state.runId) continue;
     if (isProcessed("child", record.id)) continue;
     unacknowledged = {
       id: record.id,

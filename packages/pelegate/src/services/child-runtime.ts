@@ -1603,6 +1603,11 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     };
   }
 
+  /** The state fields for accepting a record of a kind that is delivered in sequence order. */
+  #sequenced(recordId: string): Pick<AgentState, "lastAck" | "lastSequencedId"> {
+    return { lastAck: this.#ack(recordId, true), lastSequencedId: recordId };
+  }
+
   /** A record that refers to something that is no longer current: acknowledged as refused, then done. */
   async #refuseRecord(stored: StoredRecord, state: AgentState): Promise<void> {
     const id = stored.record.id;
@@ -1680,7 +1685,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
           activeRequestId: record.id,
           lifecycle: "accepted",
           lastActivityAt: now,
-          lastAck: this.#ack(record.id, true),
+          ...this.#sequenced(record.id),
         }));
         this.#selection = undefined;
         this.#askPending = false;
@@ -1688,7 +1693,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
       }
       case "steer": {
         if (!this.#inject(record, "steer")) return;
-        this.#mutate((s) => ({ ...s, lastActivityAt: now, lastAck: this.#ack(record.id, true) }));
+        this.#mutate((s) => ({ ...s, lastActivityAt: now, ...this.#sequenced(record.id) }));
         break;
       }
       case "reply": {
@@ -1697,7 +1702,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
           ...without(s, "pendingAskId"),
           lifecycle: "running",
           lastActivityAt: now,
-          lastAck: this.#ack(record.id, true),
+          ...this.#sequenced(record.id),
         }));
         this.#askPending = false;
         break;
@@ -1715,7 +1720,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
           ...s,
           pendingInterrupt: { recordId: record.id, requestId: record.requestId, acceptedAt: now },
           lastActivityAt: now,
-          lastAck: this.#ack(record.id, true),
+          ...this.#sequenced(record.id),
         }));
         this.#interrupt = {
           recordId: record.id,

@@ -310,6 +310,11 @@ export interface AgentState {
     message?: string;
     acknowledgedAt: number;
   };
+  /**
+   * The last request, steer, reply or interrupt the child accepted, in sequence order (#466).
+   * `lastAck` moves on to refusals and approval answers, which say nothing about earlier records.
+   */
+  lastSequencedId?: string;
   resultError?: {
     code: "write_failure";
     message: string;
