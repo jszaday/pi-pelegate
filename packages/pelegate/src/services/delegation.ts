@@ -11,7 +11,9 @@
 //   3. `terminal.run` with the labels, then a wait for the child's startup outcome that races hc
 //      `finished`/`removed` (fail fast, R6) and `launch.startupTimeoutMs`.
 //   4. any failure, abort or timeout rolls back through the shared `terminate` (no interrupt) and
-//      restores the mailbox, so nothing is left behind (A9).
+//      restores the mailbox, so nothing is left behind (A9). A cut-off `terminal.run` with no
+//      terminal to stop (hc may still create it, #158) revokes the launch: the mailbox is restored
+//      only under the startup claim, so a late child finds nothing to start from.
 //
 // Decisions:
 // - Not a Lifecycle (R1 does not apply), but every wait goes through Clock and an AbortSignal, and
@@ -1066,15 +1068,18 @@ export class Delegation implements DelegationService {
     );
   }
 
-  /** Undoes the mailbox writes of a launch: remove a fresh mailbox, restore a resumed one. */
-  #restoreMailbox(r: Reserved): void {
+  /**
+   * Undoes the mailbox writes of a launch: remove a fresh mailbox, restore a resumed one. A failure
+   * is logged and returned as its cause.
+   */
+  #restoreMailbox(r: Reserved): string | undefined {
     const { store, logger } = this.#d;
     try {
       if (r.target.mode === "fresh") {
         store.remove(r.mailbox);
-        return;
+        return undefined;
       }
-      if (!r.prior) return;
+      if (!r.prior) return undefined;
       store.delete(r.mailbox, "request", r.requestId);
       // A result for the rolled-back request (a synthetic one written when the kill reported
       // `finished`) answers nothing the owner asked for.
@@ -1083,11 +1088,13 @@ export class Delegation implements DelegationService {
           store.delete(r.mailbox, "result", stored.record.id);
       if (r.prior.bootstrap) store.writeBootstrap(r.mailbox, r.prior.bootstrap);
       store.writeState(r.mailbox, r.prior.state);
+      return undefined;
     } catch (error) {
       logger.warn(
         `Could not restore mailbox ${r.mailbox} after a failed launch of ${r.label}: ${errorText(error)}. Remove it by hand if it blocks the label.`,
         { label: r.label },
       );
+      return errorText(error);
     }
   }
 
@@ -1207,18 +1214,22 @@ export class Delegation implements DelegationService {
     }
     const rolled = await this.#rollback(r, uncertain);
     if (unexpected) throw unexpected.error;
+    const revoked = rolled.revoked
+      ? ` If hc still creates this run's terminal, the child refuses to start and runs no task, but the terminal stays open: once hc answers, look for it with \`hc list\` (label pelegate.run=${r.runId}) and close it.`
+      : "";
     const suffix = rolled.notes.length
       ? ` Cleanup is incomplete and the mailbox was kept: ${rolled.notes.join(" ")} Run stop_agent for ${r.label} to retry; run id ${r.runId}.`
       : "";
     const base = failure ?? this.#aborted();
     // The echo mismatch says what to check; whether the launch is gone is known only now.
-    const action =
-      r.echoMismatch && !rolled.notes.length
-        ? `${base.error.action} The launch was rolled back and nothing is left running.`
-        : base.error.action;
+    let action = base.error.action;
+    if (r.echoMismatch && !rolled.notes.length)
+      action = `${action} The launch was rolled back and nothing is left running.`;
+    // A revoked launch may still leave a terminal, so an abort cannot say nothing was left.
+    else if (aborted && rolled.revoked) action = "Call the tool again if you still want it.";
     return {
       ok: false,
-      error: { ...base.error, message: base.error.message + suffix, action },
+      error: { ...base.error, message: base.error.message + revoked + suffix, action },
     };
   }
 
@@ -1235,7 +1246,7 @@ export class Delegation implements DelegationService {
     const timeout = error.kind === "timeout";
     return fail(
       "launch_failed",
-      `${describeHc(error)}${live}${timeout ? " The terminal may exist anyway; pelegate looked it up by label and rolled back what it found." : ""}`,
+      `${describeHc(error)}${live}${timeout ? " The terminal may exist anyway; pelegate rolled back what it could." : ""}`,
       timeout
         ? "Check that the core is responsive with `hc server status`, then retry."
         : "Fix the cause hc names (for example a missing program or a full core), then retry.",
@@ -1245,9 +1256,11 @@ export class Delegation implements DelegationService {
   /**
    * Kills and removes whatever carries this run's label, then restores the mailbox. Runs without
    * the startup claim, so the invariant is: the mailbox is restored or removed only after
-   * `terminate` proved every terminal dead (notes stay empty); otherwise it is kept.
+   * `terminate` proved every terminal dead (notes stay empty), or, when a cut-off run left no
+   * terminal to stop, under the claim, which proves no child holds it; otherwise it is kept.
+   * `revoked`: the latter happened, so a terminal hc creates late starts nothing (#158).
    */
-  async #rollback(r: Reserved, uncertain: boolean): Promise<{ notes: string[] }> {
+  async #rollback(r: Reserved, uncertain: boolean): Promise<{ notes: string[]; revoked: boolean }> {
     const { hc, clock, logger, settings } = this.#d;
     const notes: string[] = [];
     let listed = true;
@@ -1270,7 +1283,7 @@ export class Delegation implements DelegationService {
       await list();
       if (listed && terminals.length === 0)
         logger.warn(
-          `terminal.run for ${r.label} did not complete and no terminal carries pelegate.run=${r.runId}; if one appears later recovery and orphan cleanup will find it by that label.`,
+          `terminal.run for ${r.label} did not complete and no terminal carries pelegate.run=${r.runId}; if one appears later, the revoked launch gives its child nothing to start; close it from \`hc list\`.`,
           { label: r.label, runId: r.runId },
         );
     }
@@ -1294,11 +1307,31 @@ export class Delegation implements DelegationService {
             : `Terminal ${t} could not be stopped (${done.status}) and may still be running.`,
       );
     }
-    if (!listed) notes.push("hc could not be listed, so a terminal of this run may still exist.");
-    if (notes.length === 0) this.#restoreMailbox(r);
+    const unseen = uncertain && terminals.length === 0;
+    if (!listed && !unseen)
+      notes.push("hc could not be listed, so a terminal of this run may still exist.");
+    if (unseen) {
+      try {
+        // A child holds this for as long as it runs, so claiming it proves none has started.
+        r.release = this.#d.store.claim(r.mailbox);
+      } catch (error) {
+        notes.push(
+          (error as { code?: string }).code === "MAILBOX_CLAIM_OCCUPIED"
+            ? "A process already holds the mailbox, so the child may be running."
+            : `The launch could not be revoked because the mailbox could not be claimed (${errorText(error)}); check that the pelegate data directory is writable, or a late child may run the task.`,
+        );
+      }
+    }
+    if (notes.length === 0) {
+      const failed = this.#restoreMailbox(r);
+      if (unseen && failed !== undefined)
+        notes.push(
+          `The launch could not be revoked (${failed}); check that the pelegate data directory is writable, or a late child may run the task.`,
+        );
+    }
     this.#finishReservation(r);
     await this.#disposePlan(r.plan);
-    return { notes };
+    return { notes, revoked: unseen && notes.length === 0 };
   }
 
   // ---- the startup wait -----------------------------------------------------------------------
