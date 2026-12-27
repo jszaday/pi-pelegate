@@ -221,7 +221,7 @@ Failure cases: an empty `message` (`invalid_request`); oversized text or attachm
 
 ### `attach_handoff`
 
-Purpose: select verified result refs to attach to the child's eventual completion. It sends nothing now; the selection is delivered with the final result. An empty list clears the selection. The selection is held in memory, so a `/reload` before completion loses it.
+Purpose: select verified result refs to attach to the child's eventual completion. It sends nothing now; the selection is delivered with the final result. An empty list clears the selection. The selection is kept in the agent's state, bound to its request, so a `/reload` before completion keeps it.
 
 Parameters:
 
@@ -229,7 +229,7 @@ Parameters:
 
 Result: the number of refs selected, or a note that the selection was cleared.
 
-Failure cases: a ref that is not an exact result ref, or a duplicate (`invalid_request`); a ref the child may not hand off (`not_found`).
+Failure cases: a ref that is not an exact result ref, or a duplicate (`invalid_request`); a ref the child may not hand off (`not_found`); a selection that would take more than half of `mailbox.stateLimitBytes` (`too_large`); a selection that could not be saved (`io`). A refused call leaves the earlier selection as it was.
 
 ## Common tools
 

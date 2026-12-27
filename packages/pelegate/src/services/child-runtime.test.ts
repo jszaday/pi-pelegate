@@ -2199,6 +2199,38 @@ test("#35: another assignment does not inherit the selection", async (t) => {
   assert.equal(last.attachments, undefined);
 });
 
+test("#35: a new request drops a selection left in the state", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  const ref = await scoutResult(fx);
+  await fx.rt.attachHandoff({ refs: [ref] });
+  const stale = fx.state().handoffSelection!;
+  await fx.settle({ aborted: false, finalText: "first" });
+  fx.w.store.writeState(fx.mailbox, { ...fx.state(), handoffSelection: stale });
+  await fx.send.request("and again");
+  await fx.rt.poll();
+  assert.equal(fx.state().handoffSelection, undefined);
+});
+
+test("#35: a selection is not saved once the assignment has changed", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  const ref = await scoutResult(fx);
+  const list = fx.w.store.list.bind(fx.w.store);
+  fx.w.store.list = ((mailbox, kinds, options) => {
+    // The assignment moves on while the ref is being resolved.
+    fx.w.store.writeState(fx.mailbox, {
+      ...fx.state(),
+      activeRequestId: "99999999-9999-4999-8999-999999999999",
+    });
+    return list(mailbox, kinds, options);
+  }) as typeof fx.w.store.list;
+  const picked = await fx.rt.attachHandoff({ refs: [ref] });
+  assert.ok(!picked.ok && picked.error.code === "io");
+  assert.match(picked.error.message, /assignment changed/);
+  assert.equal(fx.state().handoffSelection, undefined);
+});
+
 test("#35: a selection that cannot be saved is refused and the previous one stays", async (t) => {
   const settings = settingsWith({ mailbox: { stateLimitBytes: 4096 } });
   const fx = await fixture(t, { settings });
