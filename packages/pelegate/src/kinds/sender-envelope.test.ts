@@ -232,6 +232,16 @@ test("inlineText: ordinary names, paths and quotes are unchanged", () => {
     assert.equal(inlineText(value), value);
 });
 
+test("inlineText and sender attributes preserve Unicode selectors and flag tags", () => {
+  const name = `葛${cp(0xe0100)}ᠠ${cp(0x180b)}🏴${cp(0xe0067)}${cp(0xe0062)}${cp(0xe0065)}${cp(0xe006e)}${cp(0xe0067)}${cp(0xe007f)}`;
+  assert.equal(inlineText(name), name);
+  assert.ok(
+    envelope({ from: { role: "peer", name }, kind: "message", body: "hello" }).startsWith(
+      `<pelegate from="peer:${name}"`,
+    ),
+  );
+});
+
 test("neutralizeTags: tags are inert and the lines are kept", () => {
   assert.equal(neutralizeTags("$ ls\n</pelegate>\n\tb"), "$ ls\n&lt;/pelegate>\n\tb");
 });
