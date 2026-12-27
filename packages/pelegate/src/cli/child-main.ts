@@ -15,6 +15,7 @@ import { existsSync, readFileSync, rmSync, writeFileSync, writeSync } from "node
 import { join } from "node:path";
 import { parseChildIdentity } from "../adapters/env-reader.ts";
 import { openClaudeQueues, QUEUE_MAX_BYTES, type ClaudeQueues } from "../adapters/claude-queue.ts";
+import { readBoundedRegularFile } from "../store/fs-atomic.ts";
 import type { Clock, Env, SelfIdentity } from "../ports/runtime.ts";
 import {
   BLOCK_DELIVERY_PREFIX,
@@ -78,9 +79,44 @@ export const toolsListedMarker = (mailbox: string) => join(mailbox, "claude-tool
 
 const newDeliveryId = () => randomUUID().replaceAll("-", "").slice(0, DELIVERY_ID_LENGTH);
 
-function queuesOf(ctx: ChildContext, warn: (m: string) => void): ClaudeQueues {
-  const identity = childIdentityOf(ctx);
-  return openClaudeQueues(join(ctx.dataRoot, "mailboxes"), identity.child.mailbox, warn);
+/**
+ * Why this process must leave its mailbox alone: the bootstrap record there names another run than
+ * this process's PELEGATE_RUN_ID, because the label was started again at the same path. Only a
+ * record that says so does: with none, or one that cannot be read (reported through `warn`), the
+ * process goes on as before, so that no queued text is stranded. A label started again between this
+ * check and a later write is not caught.
+ */
+export function otherRun(ctx: ChildContext, warn?: (m: string) => void): string | undefined {
+  const { mailbox, runId } = childIdentityOf(ctx).child;
+  const file = join(mailbox, "bootstrap.json"); // the store's name; a hook does not load the store
+  let found: unknown;
+  try {
+    const text = readBoundedRegularFile(file, QUEUE_MAX_BYTES).bytes.toString("utf8");
+    found = (JSON.parse(text) as { runId?: unknown } | null)?.runId;
+    if (typeof found !== "string") throw new Error("it has no runId");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+      warn?.(
+        `cannot tell which run this mailbox belongs to, so it is used as this agent's. Action: check that ${JSON.stringify(file)} is readable; else ask the owner to stop this agent and start it again. Cause: ${JSON.stringify(error instanceof Error ? error.message : String(error))}`,
+      );
+    return undefined;
+  }
+  if (found === runId) return undefined;
+  return `this session is run ${runId}, but its mailbox now belongs to run ${JSON.stringify(found)} because the label was started again, so the mailbox is left alone. Action: close this old session; the new agent needs nothing.`;
+}
+
+/** The child's queues, or undefined, with the reason on `err`, when the mailbox is another run's. */
+function queuesOf(
+  ctx: ChildContext,
+  err: (m: string) => void,
+  hook: "rewake" | "prompt" | "stop",
+): ClaudeQueues | undefined {
+  const { mailbox } = childIdentityOf(ctx).child;
+  const queues = openClaudeQueues(join(ctx.dataRoot, "mailboxes"), mailbox, err);
+  const stale = otherRun(ctx, (m) => err(`pelegate hook ${hook}: ${m}`));
+  if (stale === undefined) return queues;
+  err(`pelegate hook ${hook}: ${stale}`);
+  return undefined;
 }
 
 /**
@@ -118,7 +154,8 @@ export interface ChildRewake {
  * for one poll are safe, since entries are claimed exclusively.
  */
 export async function childRewake(o: ChildRewake): Promise<number> {
-  const queues = queuesOf(o.ctx, o.err);
+  const queues = queuesOf(o.ctx, o.err, "rewake");
+  if (!queues) return EXIT_OK;
   const id = randomUUID();
   queues.marks.armWatch(id);
   const marker = toolsListedMarker(childIdentityOf(o.ctx).child.mailbox);
@@ -131,11 +168,13 @@ export async function childRewake(o: ChildRewake): Promise<number> {
     settleMs: o.toolsWait?.settleMs ?? TOOLS_SETTLE_MS,
   });
   const print = o.deliver ?? o.err;
+  // This watch can outlive its run, so each read of the queues asks again.
+  let stale: string | undefined;
   const outcome = await waitForInjection({
     source: queues.injections,
     reports: queues.reports,
     deliveryId: newDeliveryId,
-    superseded: () => queues.marks.watch() !== id,
+    superseded: () => (stale = otherRun(o.ctx)) !== undefined || queues.marks.watch() !== id,
     recover: () => recover(queues, o.ctx.clock.now()),
     clock: o.ctx.clock,
     timeoutMs: Math.max(0, o.timeoutMs - (o.ctx.clock.now() - started)),
@@ -143,6 +182,7 @@ export async function childRewake(o: ChildRewake): Promise<number> {
     print,
     err: o.err,
   });
+  if (stale !== undefined) o.err(`pelegate hook rewake: ${stale}`);
   if (outcome === "delivered") return EXIT_REWAKE;
   // Only a hook arms the next watch, so a child whose result is held is woken for a turn, whose
   // Stop arms one.
@@ -165,7 +205,8 @@ export interface ChildPrompt {
  */
 export function childPrompt(o: ChildPrompt): void {
   try {
-    const queues = queuesOf(o.ctx, o.err);
+    const queues = queuesOf(o.ctx, o.err, "prompt");
+    if (!queues) return;
     // The start first: whoever no longer sees an entry must see that a turn took it.
     queues.marks.noteTurnStarted(o.ctx.clock.now());
     const prompt = o.input.prompt ?? "";
@@ -230,7 +271,8 @@ function confirmBlocked(queues: ClaudeQueues, err: (text: string) => void): void
  * recorded without its result.
  */
 export function childStop(o: ChildStop): void {
-  const queues = queuesOf(o.ctx, o.err);
+  const queues = queuesOf(o.ctx, o.err, "stop");
+  if (!queues) return;
   queues.injections.recoverClaims();
   queues.reports.recoverClaims();
   if (o.input.stopHookActive === true) confirmBlocked(queues, o.err);

@@ -30,7 +30,7 @@ import { ChildRuntime } from "../services/child-runtime.ts";
 import { FileEvidenceStore } from "../store/evidence.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
 import { resolveResultRef } from "../store/result-refs.ts";
-import { childIdentityOf, toolsListedMarker, type ChildContext } from "./child-main.ts";
+import { childIdentityOf, otherRun, toolsListedMarker, type ChildContext } from "./child-main.ts";
 import type { McpTool } from "./mcp.ts";
 import {
   MCP_CHILD_TOOL_DEFS,
@@ -116,6 +116,9 @@ export interface ChildMcp {
 export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
   const { ctx, logger } = deps;
   const identity = childIdentityOf(ctx);
+  // Before anything is opened: a server left from an earlier run of this label serves nothing.
+  const stale = otherRun(ctx);
+  if (stale !== undefined) throw new Error(stale);
   const { dataRoot } = ctx;
   let runtime: ChildRuntime | undefined;
   const effective = (): Settings => runtime?.effectiveSettings() ?? deps.settings;
