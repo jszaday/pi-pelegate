@@ -123,7 +123,21 @@ test("timing: bad fixture flags each real-time form with file:line:col and a fix
   const byFile = (name: string) => findings.filter((f) => f.file.endsWith(name)).map((f) => f.line);
   assert.deepEqual(byFile("a.test.ts"), [1, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17]);
   assert.deepEqual(byFile("b.ts"), [3, 4]);
+  // Wall-clock operands of comparisons, destructured and dynamically loaded timers, Atomics.wait timeouts.
+  assert.deepEqual(byFile("patterns.test.ts"), [2, 3, 4, 5, 6, 8, 10, 12, 14, 15, 17, 18]);
+  // A timers/promises setTimeout import replaces the global one, so its delay is the first argument.
+  assert.deepEqual(byFile("promise-set-timeout.test.ts"), [2]);
+  // A pseudo-annotation inside a string literal exempts nothing.
+  assert.deepEqual(byFile("string-annotation.test.ts"), [1]);
+  // Child-process fixtures under src/ and test-workers/ are test code.
+  assert.deepEqual(byFile("host.fixture.ts"), [1]);
+  assert.deepEqual(byFile("test-workers/worker.ts"), [1]);
   const text = messages(findings);
+  assert.match(text, /Date\.now\(\) in a comparison/);
+  assert.match(text, /new Date\(\)\.getTime\(\) in a subtraction/);
+  assert.match(text, /new Date\(\)\.getTime\(\) in a comparison/);
+  assert.match(text, /Atomics\.wait\(\) sleeps on real time/);
+  assert.match(text, /timers setTimeout\(\) sleeps/);
   assert.match(text, /setTimeout\(\) sleeps on real time/);
   assert.match(text, /setInterval\(\) sleeps on real time/);
   assert.match(text, /timers\/promises setTimeout\(\)/);
@@ -137,12 +151,15 @@ test("timing: bad fixture flags each real-time form with file:line:col and a fix
   assert.match(text, /support\/wait\.ts/);
   assert.match(text, /pelegate-real-time: <reason>/);
   assert.match(
-    formatFinding(findings[0]!, here),
+    formatFinding(
+      findings.find((f) => f.file.endsWith("bad/test/a.test.ts"))!,
+      here,
+    ),
     /^fixtures\/checks\/timing\/bad\/test\/a\.test\.ts:1:\d+: /,
   );
 });
 
-test("timing: annotated sites, plain Date.now timestamps, delay 0 and fakes pass; test/fixtures is skipped", () => {
+test("timing: annotated sites, wrapped statements, plain timestamps, delay 0 and fakes pass; test/fixtures is skipped", () => {
   assert.deepEqual(scanTiming(timingFixture("ok")), []);
 });
 
@@ -152,6 +169,18 @@ test("timing: the ok fixture fails once its annotations are removed (negative co
   assert.deepEqual(scanTimingSource(okFile, source), []);
   const stripped = source.replace(/\/\/ pelegate-real-time:[^\n]*/g, "");
   assert.equal(scanTimingSource(okFile, stripped).length, 4);
+});
+
+test("timing: the ok patterns fixture fails once its annotations are removed (negative control)", () => {
+  const okFile = join(timingFixture("ok"), "test", "patterns.test.ts");
+  const source = readFileSync(okFile, "utf8");
+  assert.deepEqual(scanTimingSource(okFile, source), []);
+  const stripped = source.replace(/\/\/ pelegate-real-time:[^\n]*/g, "");
+  // Date.now() <, new Date().getTime() >, now(), and the two calls inside the wrapped statement.
+  assert.deepEqual(
+    scanTimingSource(okFile, stripped).map((f) => f.line),
+    [6, 7, 8, 11, 12],
+  );
 });
 
 test("timing: an annotation with an empty reason does not exempt", () => {
@@ -207,6 +236,91 @@ test("timing: each rule flags its own violation and nothing next to it", () => {
     ["// pelegate-real-time: why\n\nsetTimeout(() => {}, 5);", /setTimeout\(\) sleeps/],
     ["const a = 1; // pelegate-real-time: why\nsetTimeout(() => {}, 5);", /setTimeout\(\) sleeps/],
     ["setTimeout(() => {}, 5); // pelegate-protocol: wrong tag", /setTimeout\(\) sleeps/],
+    // An annotation covers the whole statement that contains the finding, not only the finding's line.
+    ["// pelegate-real-time: why\nconst x = [\n  1,\n  setTimeout(() => {}, 5),\n];"],
+    [
+      "// pelegate-real-time: why\nconst a = 1;\nconst x = [\n  setTimeout(() => {}, 5),\n];",
+      /setTimeout\(\) sleeps/,
+    ],
+    [
+      "const a = 1; // pelegate-real-time: why\nconst x = [\n  setTimeout(() => {}, 5),\n];",
+      /setTimeout\(\) sleeps/,
+    ],
+    [
+      "// pelegate-real-time: why\ntest('t', () => {\n  setTimeout(() => {}, 5);\n});",
+      /setTimeout\(\) sleeps/,
+    ],
+    // Annotations are comments: the same text in a string or template literal exempts nothing.
+    ['setTimeout(() => {}, 5, "// pelegate-real-time: why");', /setTimeout\(\) sleeps/],
+    ["setTimeout(() => {}, 5, `// pelegate-real-time: why`);", /setTimeout\(\) sleeps/],
+    ['const s = "// pelegate-real-time: why";\nsetTimeout(() => {}, 5);', /setTimeout\(\) sleeps/],
+    ["setTimeout(() => {}, 5); /* pelegate-real-time: why */", /setTimeout\(\) sleeps/],
+    // Wall-clock reads as operands of comparisons, and new Date().getTime() as an operand.
+    ["if (Date.now() < deadline) {}", /Date\.now\(\) in a comparison/],
+    ["if (deadline <= Date.now()) {}", /Date\.now\(\) in a comparison/],
+    ["if ((Date.now()) > deadline) {}", /Date\.now\(\) in a comparison/],
+    ["if (deadline >= Date.now()) {}", /Date\.now\(\) in a comparison/],
+    ["if (Date.now() === deadline) {}"],
+    ["if (Date.now() + 5 < deadline) {}"],
+    ["if (performance.now() < deadline) {}", /performance\.now\(\) reads real elapsed time/],
+    ["const d = new Date().getTime() - start;", /new Date\(\)\.getTime\(\) in a subtraction/],
+    ["if (start < new Date().getTime()) {}", /new Date\(\)\.getTime\(\) in a comparison/],
+    ["const t = new Date().getTime();"],
+    ["const d = new Date(5).getTime() - start;"],
+    ["const d = other.getTime() - start;"],
+    // Destructured performance.now and process.hrtime.
+    ["const { now } = performance;\nnow();", /performance\.now\(\)/],
+    ["const { now: n = 0 } = globalThis.performance;\nn();", /performance\.now\(\)/],
+    ["const { performance: p } = globalThis;\np.now();", /performance\.now\(\)/],
+    ["const { now } = performance;\nconst t = 1;"],
+    ["const { now } = other;\nnow();"],
+    ["const { hrtime } = process;\nhrtime.bigint();", /process\.hrtime\.bigint\(\)/],
+    // Timers loaded through import() and require().
+    [
+      'const { setTimeout: sleep } = await import("node:timers/promises");\nawait sleep(9);',
+      /timers\/promises sleep\(\)/,
+    ],
+    ['const { setTimeout: sleep } = await import("node:timers/promises");\nawait sleep(0);'],
+    [
+      'const t = await import("timers/promises");\nawait t.setTimeout(9);',
+      /timers\/promises setTimeout\(\)/,
+    ],
+    [
+      'const t = await import("node:timers/promises");\nawait t.scheduler.wait(9);',
+      /scheduler\.wait\(\)/,
+    ],
+    [
+      'await (await import("node:timers/promises")).setTimeout(9);',
+      /timers\/promises setTimeout\(\)/,
+    ],
+    [
+      'const t = require("node:timers");\nt.setTimeout(() => {}, 9);',
+      /timers setTimeout\(\) sleeps/,
+    ],
+    ['const { setInterval: i } = require("timers");\ni(() => {}, 9);', /i\(\) sleeps/],
+    [
+      'import * as t from "node:timers";\nt.setTimeout(() => {}, 9);',
+      /timers setTimeout\(\) sleeps/,
+    ],
+    ['const { performance: p } = require("node:perf_hooks");\np.now();', /performance\.now\(\)/],
+    [
+      'const perf = await import("node:perf_hooks");\nperf.performance.now();',
+      /performance\.now\(\)/,
+    ],
+    ['const t = require("./not-timers.ts");\nt.setTimeout(() => {}, 9);'],
+    ['const { setTimeout: s } = require("node:timers/promises");\ns(0);'],
+    // A timers/promises setTimeout import replaces the global: the delay is its first argument.
+    [
+      'import { setTimeout } from "node:timers/promises";\nawait setTimeout(9);',
+      /timers\/promises setTimeout\(\)/,
+    ],
+    // Atomics.wait and waitAsync sleep only with a nonzero finite timeout.
+    ["Atomics.wait(cells, 0, 0, 50);", /Atomics\.wait\(\) sleeps/],
+    ["globalThis.Atomics.waitAsync(cells, 0, 0, ms);", /Atomics\.waitAsync\(\) sleeps/],
+    ["Atomics.wait(cells, 0, 0);"],
+    ["Atomics.wait(cells, 0, 0, 0);"],
+    ["Atomics.wait(cells, 0, 0, Infinity);"],
+    ["Atomics.notify(cells, 0, 1);"],
     ["export const = 1;", /parse error/],
   ];
   for (const [source, ...expected] of cases) {
@@ -214,13 +328,17 @@ test("timing: each rule flags its own violation and nothing next to it", () => {
   }
 });
 
-test("timing: scope is *.test.ts and test/ directories, not test/fixtures or other source", (t) => {
+test("timing: scope is *.test.ts, *.fixture.ts, test/ and test-workers/, not root test/fixtures or other source", (t) => {
   const call = "setTimeout(() => {}, 5);\n";
   const root = tempTree(t, {
     "test/a.ts": call,
     "test/fixtures/b.ts": call,
     "packages/p/src/c.test.ts": call,
     "packages/p/src/d.ts": call,
+    "packages/p/src/h.fixture.ts": call,
+    "packages/p/scripts/test-workers/w.ts": call,
+    "packages/p/scripts/i.ts": call,
+    "packages/p/src/test-workers-not/j.ts": call,
     "packages/p/test/sub/e.ts": call,
     "packages/p/test/fixtures/f.ts": call,
     "packages/p/node_modules/x/test/g.ts": call,
@@ -228,7 +346,9 @@ test("timing: scope is *.test.ts and test/ directories, not test/fixtures or oth
   });
   const found = scanTiming(root).map((f) => relative(root, f.file).split(sep).join("/"));
   assert.deepEqual(found, [
+    "packages/p/scripts/test-workers/w.ts",
     "packages/p/src/c.test.ts",
+    "packages/p/src/h.fixture.ts",
     "packages/p/test/fixtures/f.ts",
     "packages/p/test/sub/e.ts",
     "test/a.ts",

@@ -1,0 +1,18 @@
+const start = 0;
+export const lateA = Date.now() < start;
+export const lateB = start >= Date.now();
+export const lateC = performance.now() > start;
+export const viaGetTime = new Date().getTime() - start;
+export const viaGetTimeCmp = start <= new Date().getTime();
+const { now } = performance;
+export const destructured = now();
+const timersP = await import("node:timers/promises");
+export const dynNs = timersP.setTimeout(25);
+const { setTimeout: nap } = await import("node:timers/promises");
+export const dynNamed = nap(30);
+const req = require("node:timers");
+export const reqNs = req.setTimeout(() => undefined, 40);
+export const direct = (await import("node:timers/promises")).setTimeout(50);
+const { setInterval: tick } = require("node:timers");
+export const reqNamed = tick(() => undefined, 60);
+export const park = Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 70);

@@ -4,16 +4,32 @@ import { fileURLToPath } from "node:url";
 import { parseSync } from "oxc-parser";
 import { type Finding, isTestFile, lineCol, walk } from "./check-util.ts";
 
-// Flags real time in test code: sleeps, elapsed-time reads and the production node clock. A flagged site
-// either moves to FakeClock / waitFor or carries `// pelegate-real-time: <reason>` on its line or the line
-// above. Sites that predate the check sit in check-timing.baseline.json, a ratchet that may only shrink.
+// Flags real time in test code: sleeps (timers, timers/promises, scheduler.wait, Atomics.wait with a timeout),
+// elapsed-time reads (performance.now, process.hrtime, Date.now() or new Date().getTime() as an operand of a
+// subtraction or a < <= > >= comparison) and the production node clock. Timer modules are followed through
+// static imports, import() and require(), and `const { now } = performance` style destructuring.
+//
+// A flagged site either moves to FakeClock / waitFor or carries `// pelegate-real-time: <reason>` in a real
+// comment (not inside a string literal) on its line, on the own-line comment directly above it, or likewise on
+// the first line of the statement that contains it, so one annotation above a call wrapped over several lines
+// covers it. Sites that predate the check sit in check-timing.baseline.json, a ratchet that may only shrink.
+//
+// Limits, by design (a syntactic check cannot do better without type or data-flow analysis):
+// - The baseline counts sites per file, so swapping one baselined site for another in the same file is not
+//   caught; only the count is.
+// - Elapsed time computed from stored timestamps (`const t0 = Date.now(); ...; const t1 = Date.now(); t1 - t0`)
+//   is not caught: a plain Date.now() is a legitimate timestamp, and only a direct operand is flagged.
+// - Names are matched by spelling and import, not by scope: a shadowed `setTimeout` is still a timer, and a
+//   timer or clock reached through an alias the check does not follow (a callback passed in, a re-export) is
+//   not seen.
 
-const ANNOTATION = /\/\/\s*pelegate-real-time:\s*\S/;
+const ANNOTATION_BODY = /^\s*pelegate-real-time:\s*\S/;
 export const BASELINE_PATH = "scripts/check-timing.baseline.json";
 const HINT =
   "use FakeClock (packages/pelegate/test/support/fake-clock.ts) for time, or waitFor (packages/pelegate/test/support/wait.ts) to wait on a condition; " +
   "a site that must use real time carries `// pelegate-real-time: <reason>` on its line or the line above";
 
+const COMPARISONS = new Set(["<", "<=", ">", ">="]);
 const GLOBAL_OBJECTS = new Set(["globalThis", "global", "self"]);
 const PROMISE_TIMER_MODULES = new Set(["node:timers/promises", "timers/promises"]);
 const TIMER_MODULES = new Set(["node:timers", "timers"]);
@@ -44,7 +60,16 @@ const exists = (dir: string) => {
 
 const posixRel = (root: string, file: string) => relative(root, file).split(sep).join("/");
 
-/** Test code: every *.test.ts and file under a test/ directory in packages/*, plus the root test/ (not test/fixtures). */
+/** Test-only code in a package: *.test.ts, *.fixture.ts (child-process fixtures), and files under test/ or test-workers/. */
+const isPackageTestCode = (rel: string, file: string) =>
+  isTestFile(file) ||
+  file.endsWith(".fixture.ts") ||
+  rel
+    .split("/")
+    .slice(0, -1)
+    .some((seg) => seg === "test" || seg === "test-workers");
+
+/** Test code: test-only code in packages/* (see isPackageTestCode), plus the root test/ (not test/fixtures). */
 export function listTimingFiles(root: string): string[] {
   const files: string[] = [];
   const rootTest = join(root, "test");
@@ -59,7 +84,7 @@ export function listTimingFiles(root: string): string[] {
       if (!pkg.isDirectory()) continue;
       for (const f of tsFiles(join(packagesDir, pkg.name))) {
         const rel = posixRel(join(packagesDir, pkg.name), f);
-        if (isTestFile(f) || rel.split("/").slice(0, -1).includes("test")) files.push(f);
+        if (isPackageTestCode(rel, f)) files.push(f);
       }
     }
   }
@@ -75,7 +100,13 @@ interface Names {
   schedulers: Set<string>;
   /** Namespace/default imports of node:timers/promises (`timers.setTimeout`, `timers.scheduler.wait`). */
   promiseNamespaces: Set<string>;
+  /** Namespace/default imports of node:timers (`timers.setTimeout`). */
+  callbackNamespaces: Set<string>;
   performance: Set<string>;
+  /** Namespace/default imports of node:perf_hooks (`perf.performance.now`). */
+  perfNamespaces: Set<string>;
+  /** Local names bound to `performance.now` by destructuring (`const { now } = performance`). */
+  perfNow: Set<string>;
   process: Set<string>;
   hrtime: Set<string>;
 }
@@ -86,7 +117,10 @@ function collectNames(program: any): Names {
     promiseTimers: new Set(),
     schedulers: new Set(),
     promiseNamespaces: new Set(),
+    callbackNamespaces: new Set(),
     performance: new Set(["performance"]),
+    perfNamespaces: new Set(),
+    perfNow: new Set(),
     process: new Set(["process"]),
     hrtime: new Set(),
   };
@@ -95,26 +129,72 @@ function collectNames(program: any): Names {
     const source = String(node.source?.value ?? "");
     for (const spec of node.specifiers ?? []) {
       const local = spec.local?.name as string;
-      const imported = spec.imported?.name ?? spec.imported?.value;
-      if (spec.type !== "ImportSpecifier") {
-        if (PROMISE_TIMER_MODULES.has(source)) names.promiseNamespaces.add(local);
-        else if (PROCESS_MODULES.has(source)) names.process.add(local);
-        continue;
-      }
-      if (PROMISE_TIMER_MODULES.has(source)) {
-        if (imported === "setTimeout" || imported === "setInterval") names.promiseTimers.add(local);
-        else if (imported === "scheduler") names.schedulers.add(local);
-      } else if (TIMER_MODULES.has(source)) {
-        if (imported === "setTimeout" || imported === "setInterval")
-          names.callbackTimers.add(local);
-      } else if (PERF_MODULES.has(source)) {
-        if (imported === "performance") names.performance.add(local);
-      } else if (PROCESS_MODULES.has(source)) {
-        if (imported === "hrtime") names.hrtime.add(local);
-      }
+      if (spec.type === "ImportSpecifier") {
+        bindNamed(names, source, spec.imported?.name ?? spec.imported?.value, local);
+      } else bindNamespace(names, source, local);
     }
   }
+  // import()/require() bindings and destructured members, anywhere in the file, after the imports so that
+  // `const { now } = performance` sees an imported `performance`.
+  walk(program, (n) => {
+    if (n.type !== "VariableDeclarator") return;
+    const init = unwrap(n.init?.type === "AwaitExpression" ? n.init.argument : n.init);
+    const source = moduleOf(init);
+    if (source !== undefined) {
+      if (n.id?.type === "Identifier") bindNamespace(names, source, n.id.name);
+      else for (const [key, local] of destructured(n.id)) bindNamed(names, source, key, local);
+    } else if (n.id?.type === "ObjectPattern") {
+      for (const [key, local] of destructured(n.id)) bindMember(names, init, key, local);
+    }
+  });
   return names;
+}
+
+/** Bind `import { imported as local } from source` (or its destructured import()/require() form). */
+function bindNamed(names: Names, source: string, imported: string, local: string): void {
+  if (PROMISE_TIMER_MODULES.has(source)) {
+    if (imported === "setTimeout" || imported === "setInterval") {
+      names.promiseTimers.add(local);
+      names.callbackTimers.delete(local);
+    } else if (imported === "scheduler") names.schedulers.add(local);
+  } else if (TIMER_MODULES.has(source)) {
+    if (imported === "setTimeout" || imported === "setInterval") names.callbackTimers.add(local);
+  } else if (PERF_MODULES.has(source)) {
+    if (imported === "performance") names.performance.add(local);
+  } else if (PROCESS_MODULES.has(source)) {
+    if (imported === "hrtime") names.hrtime.add(local);
+  }
+}
+
+/** Bind a namespace/default import (or `const ns = await import(source)`) of one of the modules. */
+function bindNamespace(names: Names, source: string, local: string): void {
+  if (PROMISE_TIMER_MODULES.has(source)) names.promiseNamespaces.add(local);
+  else if (TIMER_MODULES.has(source)) names.callbackNamespaces.add(local);
+  else if (PERF_MODULES.has(source)) names.perfNamespaces.add(local);
+  else if (PROCESS_MODULES.has(source)) names.process.add(local);
+}
+
+/** Bind `const { key: local } = object` where `object` is a global scope, performance or process. */
+function bindMember(names: Names, object: any, key: string, local: string): void {
+  if (isGlobalObject(object)) {
+    if (key === "setTimeout" || key === "setInterval") names.callbackTimers.add(local);
+    else if (key === "performance") names.performance.add(local);
+  } else if (isId(object, names.performance) || isGlobalPerformance(object)) {
+    if (key === "now") names.perfNow.add(local);
+  } else if (isId(object, names.process) && key === "hrtime") names.hrtime.add(local);
+}
+
+/** The [key, local name] pairs of an object destructuring pattern; computed and rest elements are skipped. */
+function destructured(pattern: any): [string, string][] {
+  const out: [string, string][] = [];
+  if (pattern?.type !== "ObjectPattern") return out;
+  for (const p of pattern.properties ?? []) {
+    if (p.type !== "Property" || p.computed) continue;
+    const key = p.key?.name ?? p.key?.value;
+    const target = p.value?.type === "AssignmentPattern" ? p.value.left : p.value;
+    if (typeof key === "string" && target?.type === "Identifier") out.push([key, target.name]);
+  }
+  return out;
 }
 
 const isId = (n: any, names: Set<string>) => n?.type === "Identifier" && names.has(n.name);
@@ -122,8 +202,32 @@ const propName = (m: any): string | undefined =>
   m?.type === "MemberExpression" && !m.computed ? m.property?.name : undefined;
 const unwrap = (n: any): any => (n?.type === "ParenthesizedExpression" ? unwrap(n.expression) : n);
 
+/** The module specifier of `import("m")`, `await import("m")` or `require("m")`, or undefined. */
+function moduleOf(expr: any): string | undefined {
+  let n = unwrap(expr);
+  if (n?.type === "AwaitExpression") n = unwrap(n.argument);
+  let source: any;
+  if (n?.type === "ImportExpression") source = n.source;
+  else if (
+    n?.type === "CallExpression" &&
+    n.callee?.type === "Identifier" &&
+    n.callee.name === "require" &&
+    n.arguments?.length === 1
+  )
+    source = n.arguments[0];
+  return source?.type === "Literal" && typeof source.value === "string" ? source.value : undefined;
+}
+
 /** `globalThis.x` / `global.x` or a bare `x`: the object of a member callee that is the global scope. */
 const isGlobalObject = (n: any) => n?.type === "Identifier" && GLOBAL_OBJECTS.has(n.name);
+const isGlobalPerformance = (n: any) => propName(n) === "performance" && isGlobalObject(n.object);
+
+/** A namespace of the module set: a bound namespace name, or a direct import()/require() of it. */
+const isModuleNs = (n: any, bound: Set<string>, modules: Set<string>) => {
+  if (isId(n, bound)) return true;
+  const source = moduleOf(n);
+  return source !== undefined && modules.has(source);
+};
 
 function isDateNow(call: any): boolean {
   const c = call?.callee;
@@ -135,6 +239,27 @@ function isDateNow(call: any): boolean {
   );
 }
 
+/** `new Date().getTime()`. */
+function isNewDateGetTime(call: any): boolean {
+  const c = call?.callee;
+  const o = unwrap(c?.object);
+  return (
+    call?.type === "CallExpression" &&
+    propName(c) === "getTime" &&
+    o?.type === "NewExpression" &&
+    o.callee?.type === "Identifier" &&
+    o.callee.name === "Date" &&
+    (o.arguments?.length ?? 0) === 0
+  );
+}
+
+/** A wall-clock read that is only a problem as an operand of an elapsed-time computation or a deadline comparison. */
+function wallClockRead(n: any): string | undefined {
+  if (isDateNow(n)) return "Date.now()";
+  if (isNewDateGetTime(n)) return "new Date().getTime()";
+  return undefined;
+}
+
 /** What the call is, as a short description for the message, or undefined. Delay-bearing calls report their delay arg. */
 function sleepKind(call: any, names: Names): { label: string; delay: number } | undefined {
   const c = call.callee;
@@ -143,14 +268,27 @@ function sleepKind(call: any, names: Names): { label: string; delay: number } | 
   const prop = propName(c);
   if (prop === "setTimeout" || prop === "setInterval") {
     if (isGlobalObject(c.object)) return { label: `${c.object.name}.${prop}()`, delay: 1 };
-    if (isId(c.object, names.promiseNamespaces))
+    if (isModuleNs(c.object, names.promiseNamespaces, PROMISE_TIMER_MODULES))
       return { label: `timers/promises ${prop}()`, delay: 0 };
+    if (isModuleNs(c.object, names.callbackNamespaces, TIMER_MODULES))
+      return { label: `timers ${prop}()`, delay: 1 };
   }
   if (prop === "wait") {
     const o = c.object;
     if (isId(o, names.schedulers)) return { label: "scheduler.wait()", delay: 0 };
-    if (propName(o) === "scheduler" && isId(o.object, names.promiseNamespaces))
+    if (
+      propName(o) === "scheduler" &&
+      isModuleNs(o.object, names.promiseNamespaces, PROMISE_TIMER_MODULES)
+    )
       return { label: "scheduler.wait()", delay: 0 };
+  }
+  if (prop === "wait" || prop === "waitAsync") {
+    const o = c.object;
+    if (
+      (o?.type === "Identifier" && o.name === "Atomics") ||
+      (propName(o) === "Atomics" && isGlobalObject(o.object))
+    )
+      return { label: `Atomics.${prop}()`, delay: 3 };
   }
   return undefined;
 }
@@ -159,9 +297,11 @@ function timeKind(call: any, names: Names): string | undefined {
   const c = call.callee;
   if (propName(c) === "now") {
     const o = c.object;
-    if (isId(o, names.performance)) return "performance.now()";
-    if (propName(o) === "performance" && isGlobalObject(o.object)) return "performance.now()";
+    if (isId(o, names.performance) || isGlobalPerformance(o)) return "performance.now()";
+    if (propName(o) === "performance" && isModuleNs(o.object, names.perfNamespaces, PERF_MODULES))
+      return "performance.now()";
   }
+  if (isId(c, names.perfNow)) return "performance.now()";
   if (isId(c, names.hrtime)) return "process.hrtime()";
   if (propName(c) === "hrtime" && isId(c.object, names.process)) return "process.hrtime()";
   if (propName(c) === "bigint") {
@@ -186,11 +326,34 @@ export function scanTimingSource(file: string, source: string): Finding[] {
     });
   }
   const names = collectNames(result.program);
+  // Annotations are real line comments only, so a `// pelegate-real-time:` inside a string never exempts.
+  const annotated = new Set<number>();
+  const annotatedOwnLine = new Set<number>();
+  for (const c of result.comments ?? []) {
+    if (c.type !== "Line" || !ANNOTATION_BODY.test(c.value)) continue;
+    const { line, col } = lineCol(source, c.start);
+    annotated.add(line);
+    if ((lines[line - 1] ?? "").slice(0, col - 1).trim() === "") annotatedOwnLine.add(line);
+  }
+  const covered = (line: number) => annotated.has(line) || annotatedOwnLine.has(line - 1);
+  // The statements, smallest first wins: an annotation above a wrapped call covers the whole statement.
+  const statements: { start: number; end: number }[] = [];
+  walk(result.program, (n) => {
+    if (/(Statement|Declaration)$/.test(n.type) && n.type !== "BlockStatement") statements.push(n);
+  });
+  const statementLine = (offset: number): number => {
+    let best: { start: number; end: number } | undefined;
+    for (const st of statements) {
+      if (st.start > offset || st.end <= offset) continue;
+      if (!best || st.end - st.start < best.end - best.start) best = st;
+    }
+    return best ? lineCol(source, best.start).line : 0;
+  };
   const add = (offset: number, message: string) => {
     const { line, col } = lineCol(source, offset);
-    const above = (lines[line - 2] ?? "").trim();
-    if (ANNOTATION.test(lines[line - 1] ?? "")) return;
-    if (above.startsWith("//") && ANNOTATION.test(above)) return;
+    if (covered(line)) return;
+    const first = statementLine(offset);
+    if (first > 0 && covered(first)) return;
     findings.push({ file, line, col, message });
   };
   walk(result.program, (n) => {
@@ -202,14 +365,19 @@ export function scanTimingSource(file: string, source: string): Finding[] {
           `createNodeClock imported: a test on the production clock measures real time; ${HINT}`,
         );
       }
-    } else if (n.type === "BinaryExpression" && n.operator === "-") {
+    } else if (
+      n.type === "BinaryExpression" &&
+      (n.operator === "-" || COMPARISONS.has(n.operator))
+    ) {
+      // performance.now() is flagged wherever it appears, so only the wall-clock reads need an operand rule.
+      const use = n.operator === "-" ? "a subtraction" : "a comparison";
+      const why =
+        n.operator === "-"
+          ? "measures elapsed real time, which stretches under load"
+          : "waits on a real deadline, which stretches under load";
       for (const side of [unwrap(n.left), unwrap(n.right)]) {
-        if (isDateNow(side)) {
-          add(
-            side.start,
-            `Date.now() in a subtraction measures elapsed real time, which stretches under load; ${HINT}`,
-          );
-        }
+        const read = wallClockRead(side);
+        if (read) add(side.start, `${read} in ${use} ${why}; ${HINT}`);
       }
     } else if (n.type === "CallExpression") {
       if (propName(n.callee) === "createNodeClock") {
@@ -222,7 +390,12 @@ export function scanTimingSource(file: string, source: string): Finding[] {
       const sleep = sleepKind(n, names);
       if (sleep) {
         const arg = n.arguments?.[sleep.delay];
-        if (arg === undefined || (arg.type === "Literal" && arg.value === 0)) return;
+        if (
+          arg === undefined ||
+          (arg.type === "Literal" && arg.value === 0) ||
+          (arg.type === "Identifier" && arg.name === "Infinity")
+        )
+          return;
         add(n.start, `${sleep.label} sleeps on real time: the margin shrinks under load; ${HINT}`);
         return;
       }
