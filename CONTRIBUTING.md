@@ -9,7 +9,7 @@ Everyone taking part in this project, in issues, pull requests and discussions, 
 
 ## Claiming an issue
 
-An issue with an assignee is being worked on. An unassigned one is free unless someone has already claimed it in a comment: comment on it before you start, and a maintainer assigns it to you. If you can't finish, say so there, so that someone else can take it.
+An issue with an assignee is being worked on. One with no assignee and no claim in a comment is free. Comment to claim it before you start, and a maintainer will assign it to you. If you can't finish, say so there, so that someone else can take it.
 
 Maintainers and their agents assign an issue before starting on it, or when filing it if they mean to fix it the same day, and unassign it when the work stops or is deferred. If two people still end up with the same fix, the maintainer explains which version is merged and why, and credits what is used from the other.
 
