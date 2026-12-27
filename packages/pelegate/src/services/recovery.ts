@@ -828,8 +828,7 @@ export class RecoveryService implements Recovery {
   }
 
   /**
-   * The verdict once no live `parent` terminal speaks for the owner. TODO(#26) P3: settling the same
-   * agent from two processes is not atomic.
+   * The verdict once no live `parent` terminal speaks for the owner.
    */
   async #provenGone(owner: string, hadTerminal: boolean, signal?: AbortSignal): Promise<boolean> {
     const hc = await this.#goneTerminals(owner, signal);

@@ -177,6 +177,12 @@ export interface MailboxStore {
    * `code === "MAILBOX_CLAIM_OCCUPIED"` when a live process holds it.
    */
   claim(mailbox: MailboxId): Release;
+  /**
+   * Take the claim under which one process settles a dead agent; undefined while a live process
+   * holds it, and a dead holder's is recovered. Separate from the startup claim, so a child process
+   * that outlives its terminal does not put off the settle. An absent mailbox is not created.
+   */
+  claimSettle(mailbox: MailboxId): Release | undefined;
   /** Remove every record and state file, keeping the directory and the claim. */
   reset(mailbox: MailboxId): void;
   /**

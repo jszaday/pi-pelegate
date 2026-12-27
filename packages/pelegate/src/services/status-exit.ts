@@ -3,11 +3,15 @@
 // `result` with `outcome: "exited"` for the unanswered request and marks the state `exited`, so the
 // owner is always told and the slot frees. Shared by StatusTracker (hc `finished`/`removed`),
 // Recovery (owner start) and orphan GC; idempotent across restarts and duplicate events.
+//
+// Two owner processes can reach one dead agent (#26). Every write here is made under the mailbox's
+// settle claim and after a fresh read, so one settler checks, appends and writes at a time. One
+// that finds the claim held does not wait: it leaves the agent for a later pass.
 
 import type { HcBackend } from "../ports/hc.ts";
 import type { Clock, IdGen, Logger } from "../ports/runtime.ts";
 import type { AgentState, ResultRecord } from "../ports/records.ts";
-import type { MailboxId, MailboxStore } from "../ports/store.ts";
+import type { MailboxId, MailboxStore, Release } from "../ports/store.ts";
 import type { Settings } from "../settings/schema.ts";
 import { isAbortError } from "./shared/abort.ts";
 import { fenceScreen, tailBytes } from "./screen-excerpt.ts";
@@ -18,7 +22,7 @@ export interface SettleDeps {
   logger: Logger;
   settings: Pick<Settings, "inspect">;
   hc: Pick<HcBackend, "read">;
-  store: Pick<MailboxStore, "readState" | "writeState" | "list" | "append">;
+  store: Pick<MailboxStore, "readState" | "writeState" | "list" | "append" | "claimSettle">;
 }
 
 /** What is known about how the terminal ended. */
@@ -49,14 +53,18 @@ export interface SettleResult {
    * by this call: a state write that `marked` does not report.
    */
   cleared?: true;
-  /** Why nothing was done: another run owns the mailbox, or the agent was already settled. */
+  /**
+   * Why nothing was done: another run owns the mailbox, the agent was already settled, or
+   * (`busy`) another process is settling it and a later pass looks again.
+   */
   skipped?:
     | "superseded"
     | "already_exited"
     | "already_settled"
     | "missing"
     | "core_unknown"
-    | "core_mismatch";
+    | "core_mismatch"
+    | "busy";
 }
 
 const RUNNING_LIFECYCLES = ["starting", "accepted", "running", "awaiting-owner"];
@@ -110,6 +118,27 @@ async function lastScreen(
   }
 }
 
+/** The settle claim, or undefined while a live process holds it (logged with what to do). */
+function claimForSettle(deps: SettleDeps, mailbox: MailboxId): Release | undefined {
+  const release = deps.store.claimSettle(mailbox);
+  if (release === undefined)
+    deps.logger.info(
+      "agent not settled yet: another process holds its settle claim, so it is left for a later pass; if this repeats, end that process",
+      { mailbox },
+    );
+  return release;
+}
+
+/** Whether an exited state still names work that nothing will do. */
+function hasLeftovers(state: AgentState): boolean {
+  return (
+    state.activeRequestId !== undefined ||
+    state.pendingAskId !== undefined ||
+    state.pendingApproval !== undefined ||
+    state.pendingInterrupt !== undefined
+  );
+}
+
 /**
  * An exited agent keeps no active request, pending ask or interrupt: delegation's stop marks it
  * exited without clearing them, which would make every scan revisit it. The request becomes the
@@ -118,13 +147,7 @@ async function lastScreen(
 function clearExitedLeftovers(deps: SettleDeps, mailbox: MailboxId, runId: string): boolean {
   const state = deps.store.readState(mailbox);
   if (!state || state.runId !== runId || state.lifecycle !== "exited") return false;
-  if (
-    state.activeRequestId === undefined &&
-    state.pendingAskId === undefined &&
-    state.pendingApproval === undefined &&
-    state.pendingInterrupt === undefined
-  )
-    return false;
+  if (!hasLeftovers(state)) return false;
   const next: AgentState = { ...state, updatedAt: deps.clock.now() };
   if (state.activeRequestId !== undefined) next.completedRequestId = state.activeRequestId;
   delete next.activeRequestId;
@@ -156,8 +179,19 @@ export async function settleDeadAgent(
     before.lifecycle === "exited" &&
     unansweredRequestId(deps.store, mailbox, before) === undefined
   ) {
-    const cleared = clearExitedLeftovers(deps, mailbox, runId);
-    return { marked: false, skipped: "already_exited", ...(cleared ? { cleared } : {}) };
+    if (!hasLeftovers(before)) return { marked: false, skipped: "already_exited" };
+    const release = claimForSettle(deps, mailbox);
+    if (release === undefined) return { marked: false, skipped: "busy" };
+    try {
+      const cleared = clearExitedLeftovers(deps, mailbox, runId);
+      return {
+        marked: false,
+        skipped: "already_exited",
+        ...(cleared ? { cleared } : {}),
+      };
+    } finally {
+      release();
+    }
   }
   // A settled agent whose terminal closed (close on result, or a stop after it settled) finished
   // normally: it stays settled, so it reads as done rather than as an exit.
@@ -167,18 +201,32 @@ export async function settleDeadAgent(
   )
     return { marked: false, skipped: "already_settled" };
 
-  // The only await sits before the check-and-append below, which is synchronous, so two settlers
-  // in this process cannot both append for one request.
+  // The screen is read before the claim, so a slow hc never holds it.
   const screen = await lastScreen(deps, facts, signal);
+  const release = claimForSettle(deps, mailbox);
+  if (release === undefined) return { marked: false, skipped: "busy" };
+  try {
+    return await settleClaimed(deps, mailbox, runId, facts, screen);
+  } finally {
+    release();
+  }
+}
 
+/** The check, the stand-in result and the state write of `settleDeadAgent`, under the claim. */
+async function settleClaimed(
+  deps: SettleDeps,
+  mailbox: MailboxId,
+  runId: string,
+  facts: DeadFacts,
+  screen: string | undefined,
+): Promise<SettleResult> {
   const state = deps.store.readState(mailbox);
   if (!state) return { marked: false, skipped: "missing" };
   if (state.runId !== runId) return { marked: false, skipped: "superseded" };
   const now = deps.clock.now();
   // TODO(#38) P3: a delegation stop (not a launch rollback: the tracker skips a
   // `starting` agent through its rollback, and a resume rollback deletes results of its request)
-  // may still remove the mailbox or request right after this check; the state and request are
-  // re-read here, immediately before the append, but no marker stops that race.
+  // may still remove the mailbox or request right after this check, without taking a claim.
   const requestId = unansweredRequestId(deps.store, mailbox, state);
   let syntheticRecordId: string | undefined;
   if (requestId !== undefined) {
@@ -221,7 +269,11 @@ export async function settleDeadAgent(
       ...(cleared ? { cleared } : {}),
     };
   }
-  const next: AgentState = { ...state, lifecycle: "exited", updatedAt: now };
+  // Read again: the append may have waited, and a stop or a resume takes no settle claim.
+  const latest = deps.store.readState(mailbox);
+  if (!latest) return { marked: false, skipped: "missing" };
+  if (latest.runId !== runId) return { marked: false, skipped: "superseded" };
+  const next: AgentState = { ...latest, lifecycle: "exited", updatedAt: now };
   if (facts.terminalId !== undefined && next.terminalId === undefined)
     next.terminalId = facts.terminalId;
   if (requestId !== undefined) next.completedRequestId = requestId;
