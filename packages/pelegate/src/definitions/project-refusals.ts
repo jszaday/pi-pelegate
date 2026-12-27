@@ -39,6 +39,13 @@ function refused(path: string, name: string): DefinitionRefusal {
   };
 }
 
+/** What stands between the `---` fences, found as pi finds it; undefined without a closed block. */
+function frontmatterBlock(content: string): string | undefined {
+  const text = content.replace(/^\u{FEFF}/u, "").replace(/\r\n?/gu, "\n");
+  const end = text.startsWith("---") ? text.indexOf("\n---", "---".length) : -1;
+  return end < 0 ? undefined : text.slice("---".length, end);
+}
+
 /**
  * The name of a file the parser refused, from its one unindented `name:` line; undefined when that
  * does not settle it.
@@ -77,14 +84,27 @@ async function scan(root: string, o: ProjectRefusalOptions): Promise<Scan> {
   for (const path of paths) {
     let content: string | undefined;
     try {
-      const { size } = await stat(path);
+      const info = await stat(path);
+      // pi skips a directory, or a link to one: it defines no agent.
+      if (info.isDirectory()) continue;
+      const { size } = info;
       if (size > o.maxFileBytes())
         throw new Error(`it is ${size} bytes, over delegation.definitionFileMaxBytes`);
       content = await readFile(path, "utf8");
       const { name } = o.parseFrontmatter(content).frontmatter;
-      // A file that parses and names nothing defines no agent.
       if (typeof name === "string" && name) names.set(name, refused(path, name));
+      // A `name` line this parser lost, or did not read as a string, may still name an agent to pi.
+      // Without such a line, a file that parses and names nothing defines no agent.
+      else if (/^(?:name|"name"|'name')[ \t]*:/mu.test(frontmatterBlock(content) ?? ""))
+        return {
+          names,
+          all: unreadable(path, new Error("its name line does not give a name that can be told")),
+        };
     } catch (error) {
+      // A dangling link, such as an editor's lock file, or a file removed since the walk.
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      // Without `name` anywhere in its frontmatter a file can name no agent.
+      if (content !== undefined && frontmatterBlock(content)?.includes("name") === false) continue;
       const name = content === undefined ? undefined : nameLine(content, o.parseFrontmatter);
       if (name === undefined) return { names, all: unreadable(path, error) };
       names.set(name, refused(path, name));

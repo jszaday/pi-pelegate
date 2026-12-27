@@ -3,7 +3,15 @@
 
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -211,6 +219,51 @@ test("an unreadable project file refuses every name", { skip: AS_ROOT }, async (
   assert.ok(!out.ok);
   assert.match(out.error.message, /could not all be read.*EACCES/);
   assert.equal(c.launched.length, 0);
+});
+
+for (const [how, content] of [
+  // The parser takes `[it's]` for a list that runs on over the lines below it.
+  [
+    "swallows its name line",
+    "---\ntags: [it's]\nname:\tgeneralist\nenabled:\tfalse\no:\tx's]\n---\n",
+  ],
+  ["gives no string name", "---\nname: 5\n---\n"],
+] as const) {
+  test(`a project file that parses but ${how} refuses every name`, async (t) => {
+    const c = await child(t);
+    const path = c.project("mine.md", content);
+    const out = await c.delegate("generalist");
+    assert.ok(!out.ok);
+    assert.ok(out.error.message.includes(path), out.error.message);
+    assert.notEqual(out.error.action, "");
+    assert.equal(c.launched.length, 0);
+  });
+}
+
+for (const [what, add] of [
+  ["a dangling symlink", (dir: string) => symlinkSync("gone@host.1:2", join(dir, ".#mine.md"))],
+  ["a symlink to a directory", (dir: string) => symlinkSync(dir, join(dir, "loop.md"))],
+  ["a directory", (dir: string) => mkdirSync(join(dir, "folder.md"))],
+  [
+    "prose between --- rules",
+    (dir: string) => writeFileSync(join(dir, "README.md"), "---\n\nNotes on agents.\n\n---\n"),
+  ],
+] as const) {
+  test(`${what} among the project files refuses nothing`, async (t) => {
+    const c = await child(t);
+    mkdirSync(c.projectDir, { recursive: true });
+    add(c.projectDir);
+    assert.deepEqual((await c.listing()).warnings, []);
+    assert.ok((await c.delegate("generalist")).ok);
+  });
+}
+
+test("a project file over the size limit refuses every name", async (t) => {
+  const c = await child(t);
+  c.project("big.md", "x".repeat(c.w.settings.delegation.definitionFileMaxBytes + 1));
+  const out = await c.delegate("generalist");
+  assert.ok(!out.ok);
+  assert.match(out.error.message, /definitionFileMaxBytes/);
 });
 
 for (const [fields, expected] of [
