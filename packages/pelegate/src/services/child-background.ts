@@ -79,9 +79,9 @@ export function runningAgentsNotice(
   const labels = record.runningAgents;
   if (!labels || labels.length === 0) return [];
   const total = labels.length + (record.runningAgentsOmitted ?? 0);
-  const header = `Warning: this agent was interrupted while ${total} of its own agent(s) were still running. They were not stopped:`;
+  const header = `Warning: this agent was interrupted while ${total} of its own agent(s) were still running. The interrupt did not stop them:`;
   const footer =
-    "Their reports are not part of this result. Check this agent with inspect_agent before you give it more work or stop it.";
+    "Their reports are not part of this result. They stop when this agent's terminal closes (stop_agent, or close on result when it is on). Check this agent with inspect_agent before you give it more work.";
   const lines = labels.map((label) => `- ${inlineText(label)}`);
   return fitLines(header, lines, total, footer, maxBytes);
 }

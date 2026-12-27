@@ -43,9 +43,9 @@ const interrupted = (patch: Record<string, unknown>): StoredRecord<"result"> => 
 
 test("runningAgentsNotice: one agent, and none", () => {
   assert.deepEqual(runningAgentsNotice({ runningAgents: ["scout"] }), [
-    "Warning: this agent was interrupted while 1 of its own agent(s) were still running. They were not stopped:",
+    "Warning: this agent was interrupted while 1 of its own agent(s) were still running. The interrupt did not stop them:",
     "- scout",
-    "Their reports are not part of this result. Check this agent with inspect_agent before you give it more work or stop it.",
+    "Their reports are not part of this result. They stop when this agent's terminal closes (stop_agent, or close on result when it is on). Check this agent with inspect_agent before you give it more work.",
   ]);
   assert.deepEqual(runningAgentsNotice({}), []);
   assert.deepEqual(runningAgentsNotice({ runningAgents: [] }), []);
