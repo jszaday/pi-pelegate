@@ -309,6 +309,8 @@ export interface AgentState {
     requestId: string;
     acceptedAt: number;
     settledAt?: number;
+    /** Interrupts whose texts are sent along with this one's, oldest first (#160). */
+    earlier?: string[];
   };
   lastAck?: {
     recordId: string;

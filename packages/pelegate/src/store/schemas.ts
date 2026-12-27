@@ -89,6 +89,7 @@ export const AgentStateSchema = Type.Object(
           requestId: Uuid(),
           acceptedAt: Timestamp(),
           settledAt: Type.Optional(Timestamp()),
+          earlier: Type.Optional(Type.Array(Uuid())),
         },
         Strict,
       ),

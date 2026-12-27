@@ -255,6 +255,8 @@ interface PendingResult {
 interface LiveInterrupt {
   recordId: string;
   requestId: string;
+  /** The interrupts before `recordId` whose texts `text` also holds, oldest first. */
+  earlier: string[];
   /** Every interrupt text not yet sent, oldest first, joined (#160). */
   text: string;
   attempts: number;
@@ -906,20 +908,26 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
 
   /**
    * The start drops an interrupt an earlier process had not finished and does not replay it (below),
-   * so the owner is told (#468). Not for a request the start ends, nor for a record still unmarked,
-   * which is delivered again.
+   * so the owner is told (#468). Not for a request the start ends. A record still unmarked is
+   * delivered again, but the marked ones whose texts went with it are not.
    */
   async #reportDroppedInterrupt(state: AgentState, answered: string | undefined): Promise<void> {
     const marker = state.pendingInterrupt;
     if (!marker || state.resultError) return;
     if (answered !== undefined && state.activeRequestId === answered) return;
     try {
-      if (!this.#deps.store.isProcessed(this.#mailbox, "child", marker.recordId)) return;
+      const marked = (id: string) => this.#deps.store.isProcessed(this.#mailbox, "child", id);
+      const redelivered = !marked(marker.recordId);
+      const earlier = (marker.earlier ?? []).filter(marked);
+      if (redelivered && earlier.length === 0) return;
       // `settledAt` is written just before the send, so with it the send may have happened.
       const fate =
         marker.settledAt === undefined ? "was not delivered" : "may not have been delivered";
+      const lost = redelivered
+        ? `The latest one is delivered again, but the text of each earlier one ${fate} and is not replayed.`
+        : `Its text ${fate}, and it is not replayed.${earlier.length > 0 ? " The same holds for the earlier interrupts sent with it." : ""}`;
       await this.#tellOwner(
-        `This agent restarted while your interrupt was pending, so its text ${fate}, and it is not replayed. The same holds for an earlier interrupt still waiting with it. If it still applies, send it again with interrupt_agent.`,
+        `This agent restarted while your interrupt was pending. ${lost} If it still applies, send it again with interrupt_agent.`,
         marker.requestId,
       );
     } catch (error) {
@@ -1722,20 +1730,25 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         // pass, so its text goes along rather than being replaced (#160). Refusing this one
         // instead would turn away the newer correction.
         const waiting = this.#interrupt;
-        const earlier =
-          waiting && !waiting.sent && waiting.requestId === record.requestId
-            ? `${waiting.text}\n\n`
-            : "";
+        const carried =
+          waiting && !waiting.sent && waiting.requestId === record.requestId ? waiting : undefined;
+        const earlier = carried ? [...carried.earlier, carried.recordId] : [];
         this.#mutate((s) => ({
           ...s,
-          pendingInterrupt: { recordId: record.id, requestId: record.requestId, acceptedAt: now },
+          pendingInterrupt: {
+            recordId: record.id,
+            requestId: record.requestId,
+            acceptedAt: now,
+            ...(carried ? { earlier } : {}),
+          },
           lastActivityAt: now,
           ...this.#sequenced(record.id),
         }));
         this.#interrupt = {
           recordId: record.id,
           requestId: record.requestId,
-          text: earlier + injectedText(record),
+          earlier,
+          text: (carried ? `${carried.text}\n\n` : "") + injectedText(record),
           attempts: 0,
           sent: false,
           clearAttempts: 0,

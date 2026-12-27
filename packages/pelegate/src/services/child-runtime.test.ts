@@ -837,6 +837,30 @@ test("interrupt #468: no notice for an interrupt that was sent, or that the rest
   assert.deepEqual(unmarked.owner(), []);
 });
 
+test("interrupt #468: a redelivered interrupt does not hide the earlier text the restart drops", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  fx.session.idle = false;
+  const first = await fx.send.interrupt(fx.firstRequest, "first correction");
+  const second = await fx.send.interrupt(fx.firstRequest, "second correction");
+  const mark = fx.w.store.markProcessed.bind(fx.w.store);
+  fx.w.store.markProcessed = async (mailbox, side, id) => {
+    if (id === second) throw new Error("the sequence lock is busy");
+    await mark(mailbox, side, id);
+  };
+  await fx.rt.poll();
+  assert.equal(fx.w.store.isProcessed(fx.mailbox, "child", first), true);
+  const next = await reload(t, fx);
+  const notices = fx.owner() as OwnerMessageRecord[];
+  assert.equal(notices.length, 1);
+  assert.match(notices[0]!.text, /latest one is delivered again.*earlier .*was not delivered/is);
+  fx.session.settle({ aborted: true });
+  await next.whenIdle();
+  const text = fx.session.injections.at(-1)!.text;
+  assert.match(text, /second correction/);
+  assert.doesNotMatch(text, /first correction/);
+});
+
 test("interrupt #468: a notice that cannot be written does not fail the start", async (t) => {
   const fx = await fixture(t);
   ready(fx.startup);
