@@ -90,7 +90,7 @@ import { fail, ok } from "./shared/outcome.ts";
 import { traced } from "./shared/trace.ts";
 import type { CommonDeps } from "./shared/deps.ts";
 import { sameSummary, summarizeTasks } from "../kinds/background-tasks.ts";
-import { backgroundNudge, noteRunningTasks } from "./child-background.ts";
+import { backgroundNudge, noteRunningAgents, noteRunningTasks } from "./child-background.ts";
 import { ToolApprovals } from "./child-approval.ts";
 import { buildResult, failedTooLarge, type ResultDraft } from "./child-result.ts";
 import {
@@ -163,6 +163,8 @@ const OWNER_TO_CHILD: readonly KindName[] = [
  * - `backgroundTasks`: what still runs in this process (pi-bg). A turn that ends with tasks running
  *   gets one nudge per request; a result handed back with tasks running carries them. Absent means
  *   none.
+ * - `runningDelegations`: labels of this child's own agents that are still working, read only when
+ *   a request ends as interrupted; its result carries them. Absent means none.
  * - `sessions`: reads this child's own pi session file, so a retirement recorded before a /reload
  *   still refuses delegation (#51); absent, only a retirement this instance saw counts.
  * - `onSettings`: called with the effective settings once the bootstrap snapshot is applied.
@@ -179,6 +181,7 @@ export interface ChildRuntimeDeps extends CommonDeps {
   ownTools?: () => string[];
   shouldDeferSettle?: () => boolean;
   backgroundTasks?: BackgroundTasks;
+  runningDelegations?: () => readonly string[];
   sessions?: Pick<SessionReader, "locate">;
   onSettings?: (settings: Settings) => void;
   /**
@@ -1987,6 +1990,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         ...(tasks.length > 0
           ? noteRunningTasks(tasks, this.#settings.mailbox.errorTextMaxBytes)
           : {}),
+        ...(draft.outcome === "interrupted" ? this.#runningAgents() : {}),
         completedAt: now,
       };
       this.#pending = { draft, record, attempts: 0 };
@@ -1994,6 +1998,22 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
       this.#finishing = false;
     }
     await this.#flush();
+  }
+
+  /** The child's own agents an interrupted result names; a failure to list them never loses it. */
+  #runningAgents(): ReturnType<typeof noteRunningAgents> {
+    try {
+      return noteRunningAgents(
+        this.#deps.runningDelegations?.() ?? [],
+        this.#settings.mailbox.errorTextMaxBytes,
+      );
+    } catch (error) {
+      this.#deps.logger.warn(
+        "child-runtime: this agent's running agents could not be listed, so its interrupted result does not name them; check the mailbox files under the data root and look at the agent with inspect_agent",
+        { error: errorText(error) },
+      );
+      return {};
+    }
   }
 
   #recordResultError(pending: PendingResult, error: unknown, exhausted: boolean): void {

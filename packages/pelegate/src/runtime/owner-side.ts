@@ -21,6 +21,7 @@ import type {
   SignalProcess,
 } from "../ports/runtime.ts";
 import type { Outcome, PeerService } from "../ports/services.ts";
+import type { MailboxEntry } from "../ports/store.ts";
 import { RegistryAttribution } from "../store/journal-attribution.ts";
 import type { ReconcileScheduler } from "../ports/journal-reconcile.ts";
 import { createReconcileScheduler } from "../services/journal-reconcile.ts";
@@ -175,6 +176,20 @@ export const LIVE: ReadonlySet<string> = new Set([
   "awaiting-owner",
 ]);
 
+/** An agent with a request it is still working on. */
+const isWorking = (entry: MailboxEntry): boolean =>
+  entry.state.activeRequestId !== undefined && LIVE.has(entry.state.lifecycle);
+
+/** The labels of the agents this child launched that are still working. */
+export function runningDelegations(
+  stores: Pick<Stores, "store">,
+  identity: Pick<SelfIdentity, "scopeId" | "sessionId">,
+): string[] {
+  return listOwnedAgents(stores.store, identity)
+    .entries.filter(isWorking)
+    .map((entry) => entry.state.label);
+}
+
 /** True while an agent this child launched is still working or its result is not yet delivered. */
 export function hasOpenDelegations(
   stores: Pick<Stores, "store">,
@@ -183,7 +198,7 @@ export function hasOpenDelegations(
   const { store } = stores;
   return listOwnedAgents(store, identity).entries.some(
     (entry) =>
-      (entry.state.activeRequestId !== undefined && LIVE.has(entry.state.lifecycle)) ||
+      isWorking(entry) ||
       store
         .list(entry.mailbox, ["result"])
         .some((r) => !store.isProcessed(entry.mailbox, "owner", r.record.id)),

@@ -168,6 +168,13 @@ export interface ResultRecord extends RecordEnvelope {
   runningTasks?: RunningTaskNote[];
   /** Tasks beyond the bounded `runningTasks` list. */
   runningTasksOmitted?: number;
+  /**
+   * Labels of the child's own agents still working when this request ended as interrupted; they
+   * were not stopped. Absent means none, or that the host cannot say.
+   */
+  runningAgents?: string[];
+  /** Agents beyond the bounded `runningAgents` list. */
+  runningAgentsOmitted?: number;
   completedAt: number;
 }
 

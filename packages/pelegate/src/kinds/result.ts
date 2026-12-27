@@ -56,6 +56,8 @@ export const ResultSchema = Type.Object(
       ),
     ),
     runningTasksOmitted: Type.Optional(Type.Integer({ minimum: 1 })),
+    runningAgents: Type.Optional(Type.Array(NonEmpty())),
+    runningAgentsOmitted: Type.Optional(Type.Integer({ minimum: 1 })),
     completedAt: Timestamp(),
   },
   { additionalProperties: false },

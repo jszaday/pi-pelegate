@@ -15,7 +15,7 @@ import type {
   StoredRecord,
 } from "../ports/records.ts";
 import type { OwnerNotice } from "../ports/runtime.ts";
-import { runningTasksNotice } from "./child-background.ts";
+import { runningAgentsNotice, runningTasksNotice } from "./child-background.ts";
 import { envelope } from "./shared/envelope.ts";
 
 export interface FormatContext {
@@ -63,6 +63,31 @@ const OUTCOME_LINE: Record<ResultRecord["outcome"], string> = {
     "ended without writing a result (its terminal exited); the text below is what pelegate knows",
 };
 
+/**
+ * The warning blocks of a result, sharing one budget. With both, the running-agents notice gets half
+ * of it, or more when the whole tasks warning leaves more free; the tasks warning gets the rest.
+ */
+function warningTexts(record: ResultRecord, ctx: FormatContext): string[] {
+  const budget = Math.floor(ctx.resultMaxBytes / WARNING_SHARE_DIVISOR);
+  const holdMs = ctx.closeHoldMs ?? 0;
+  const allTasks = runningTasksNotice(record, undefined, holdMs).join("\n");
+  const agents = runningAgentsNotice(
+    record,
+    allTasks
+      ? Math.max(
+          Math.floor(budget / WARNING_SHARE_DIVISOR),
+          budget - bytesOf(allTasks) - bytesOf("\n"),
+        )
+      : budget,
+  ).join("\n");
+  const tasks = runningTasksNotice(
+    record,
+    agents ? budget - bytesOf(agents) - bytesOf("\n") : budget,
+    holdMs,
+  ).join("\n");
+  return [tasks, agents].filter((text) => text !== "");
+}
+
 function formatResult(stored: StoredRecord<"result">, ctx: FormatContext): OwnerNotice {
   const record: ResultRecord = stored.record;
   const ref = formatResultRef(ctx.label, stored.seq);
@@ -72,19 +97,13 @@ function formatResult(stored: StoredRecord<"result">, ctx: FormatContext): Owner
       `Its request ${record.requestId} is not in the mailbox any more, so this result cannot be matched to a task.`,
     );
   }
-  // The warning comes first so a long result cannot bury it; it gets at most half the budget so it
-  // cannot bury the result either (its task lines are dropped to fit; a record written outside the
-  // store is not bounded at write time), and its bytes count against the budget.
+  // The warnings come first so a long result cannot bury them; together they get at most half the
+  // budget so they cannot bury the result either (their list lines are dropped to fit; a record
+  // written outside the store is not bounded at write time), and their bytes count against it.
   let remaining = ctx.resultMaxBytes;
-  const warning = runningTasksNotice(
-    record,
-    Math.floor(remaining / WARNING_SHARE_DIVISOR),
-    ctx.closeHoldMs ?? 0,
-  );
-  if (warning.length > 0) {
-    const warningText = warning.join("\n");
-    parts.push(warningText);
-    remaining = Math.max(0, remaining - bytesOf(warningText));
+  for (const warning of warningTexts(record, ctx)) {
+    parts.push(warning);
+    remaining = Math.max(0, remaining - bytesOf(warning));
   }
   const text = record.text ?? "";
   if (text !== "") {

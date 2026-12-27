@@ -1,6 +1,10 @@
 // What a child says about background tasks (pi-bg) still running when its turn ends: the one nudge
 // it gets before handing back, and the note a result carries when it hands back anyway.
 //
+// It also says which of the child's own agents were still working when a request was interrupted.
+// An interrupt stops none of them and they are not background tasks (nothing asked the child to wait,
+// and the tasks' closing advice does not fit), so they have their own field and notice.
+//
 // Decisions:
 // - The note lists tasks until `budgetBytes` of text is used (the first task is always listed), then
 //   counts the rest, so a child with hundreds of tasks cannot make a result unwritable.
@@ -10,6 +14,7 @@
 
 import type { ResultRecord, RunningTaskNote } from "../ports/records.ts";
 import type { BackgroundTask } from "../ports/runtime.ts";
+import { inlineText } from "../kinds/sender-envelope.ts";
 import { boundText, sanitizeErrorText } from "./child-text.ts";
 
 const encoder = new TextEncoder();
@@ -41,6 +46,70 @@ export function noteRunningTasks(
   }
   const omitted = tasks.length - notes.length;
   return { runningTasks: notes, ...(omitted > 0 ? { runningTasksOmitted: omitted } : {}) };
+}
+
+/** Bounded `labels`, plus how many did not fit; the first is always listed. */
+export function noteRunningAgents(
+  labels: readonly string[],
+  budgetBytes: number,
+): { runningAgents?: string[]; runningAgentsOmitted?: number } {
+  const listed: string[] = [];
+  let used = 0;
+  for (const label of labels) {
+    const bounded = boundText(label, budgetBytes);
+    const size = encoder.encode(bounded).length;
+    if (listed.length > 0 && used + size > budgetBytes) break;
+    listed.push(bounded);
+    used += size;
+  }
+  if (listed.length === 0) return {};
+  const omitted = labels.length - listed.length;
+  return { runningAgents: listed, ...(omitted > 0 ? { runningAgentsOmitted: omitted } : {}) };
+}
+
+/**
+ * The owner-facing lines for an interrupted result whose agent left agents of its own working;
+ * empty when none. With `maxBytes` the label lines are dropped from the end (counted in the "and N
+ * more" line) until the notice fits; the header and the footer always stay.
+ */
+export function runningAgentsNotice(
+  record: Pick<ResultRecord, "runningAgents" | "runningAgentsOmitted">,
+  maxBytes = Number.POSITIVE_INFINITY,
+): string[] {
+  const labels = record.runningAgents;
+  if (!labels || labels.length === 0) return [];
+  const total = labels.length + (record.runningAgentsOmitted ?? 0);
+  const header = `Warning: this agent was interrupted while ${total} of its own agent(s) were still running. They were not stopped:`;
+  const footer =
+    "Their reports are not part of this result. Check this agent with inspect_agent before you give it more work or stop it.";
+  const lines = labels.map((label) => `- ${inlineText(label)}`);
+  return fitLines(header, lines, total, footer, maxBytes);
+}
+
+/**
+ * `header`, as many of `lines` (one per listed item, of `total` items) as fit `maxBytes`, an "and N
+ * more" line for the rest, and `footer`.
+ */
+function fitLines(
+  header: string,
+  lines: readonly string[],
+  total: number,
+  footer: string,
+  maxBytes: number,
+): string[] {
+  let used = encoder.encode(`${header}\n${footer}`).length;
+  const moreBytes = encoder.encode(`\n- ... and ${total} more`).length;
+  const shown: string[] = [];
+  for (const [i, line] of lines.entries()) {
+    const size = encoder.encode(`\n${line}`).length;
+    // Room for the "and N more" line is kept unless this is the last item and nothing was omitted.
+    const reserve = i < total - 1 ? moreBytes : 0;
+    if (used + size + reserve > maxBytes) break;
+    used += size;
+    shown.push(line);
+  }
+  const rest = total - shown.length;
+  return [header, ...shown, ...(rest > 0 ? [`- ... and ${rest} more`] : []), footer];
 }
 
 function taskLines(notes: readonly RunningTaskNote[], omitted: number | undefined): string[] {
@@ -80,16 +149,5 @@ export function runningTasksNotice(
       ? `While its terminal is live, it is held open until they end or delegation.closeOnResultHoldMs expires, then closed; closing stops the tasks. A turn the agent takes meanwhile reaches you as a separate message.`
       : "Closing its terminal (stop_agent, or close on result when it is on) stops them. A turn the agent takes meanwhile reaches you as a separate message.";
   const footer = `They may change the outcome. ${hold} Check with inspect_agent or resume_agent (using the result ref) before relying on this result.`;
-  let used = encoder.encode(`${header}\n${footer}`).length;
-  const moreBytes = encoder.encode(`\n- ... and ${total} more`).length;
-  const shown: RunningTaskNote[] = [];
-  for (const [i, note] of notes.entries()) {
-    const size = encoder.encode(`\n${taskLines([note], undefined)[0]}`).length;
-    // Room for the "and N more" line is kept unless this is the last task and nothing was omitted.
-    const reserve = i < total - 1 ? moreBytes : 0;
-    if (used + size + reserve > maxBytes) break;
-    used += size;
-    shown.push(note);
-  }
-  return [header, ...taskLines(shown, total - shown.length || undefined), footer];
+  return fitLines(header, taskLines(notes, undefined), total, footer, maxBytes);
 }
