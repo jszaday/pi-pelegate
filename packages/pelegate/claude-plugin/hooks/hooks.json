@@ -6,9 +6,21 @@
           {
             "type": "command",
             "command": "${CLAUDE_PLUGIN_ROOT}/scripts/pelegate-run",
-            "args": ["hook", "rewake"],
+            "args": ["hook", "rewake", "--turn-hooks"],
             "asyncRewake": true,
             "timeout": 3600
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/scripts/pelegate-run",
+            "args": ["hook", "prompt"],
+            "timeout": 30
           }
         ]
       }
@@ -19,7 +31,13 @@
           {
             "type": "command",
             "command": "${CLAUDE_PLUGIN_ROOT}/scripts/pelegate-run",
-            "args": ["hook", "rewake"],
+            "args": ["hook", "stop"],
+            "timeout": 30
+          },
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/scripts/pelegate-run",
+            "args": ["hook", "rewake", "--turn-hooks"],
             "asyncRewake": true,
             "timeout": 3600
           }

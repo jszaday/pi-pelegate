@@ -35,6 +35,7 @@ import {
   promptExit,
   rewakeExit,
   stopExit,
+  type RewakeIo,
 } from "./hook.ts";
 import { EXIT_USAGE } from "./run.ts";
 
@@ -73,6 +74,7 @@ async function main(): Promise<number> {
     return rewakeExit(
       (io) => run(argv, io.err, io.deliver),
       (t) => console.error(t),
+      () => flushStreams([process.stderr]),
     );
   // `hook stop` always exits 0 (it blocks a stop only to deliver queued injections); a failure says so on one stderr line.
   if (isStopInvocation(argv))
@@ -93,7 +95,7 @@ async function main(): Promise<number> {
 async function run(
   argv: string[],
   err: (text: string) => void = (text) => console.error(text),
-  deliver: (text: string, noticed?: boolean) => void = err,
+  deliver: RewakeIo["deliver"] = err,
 ): Promise<number> {
   const version = packageVersion();
   const parsed = parseArgs(argv, version);
@@ -121,10 +123,13 @@ async function run(
   }
   const env = readProcessEnv();
   const childMode = hasChildContract(env);
-  // Outside a delegated child there is nothing to record when a turn ends.
-  if (command.name === "hook" && command.action === "stop" && !childMode) return 0;
-  // Outside a delegated child there is no delivery to confirm when a prompt enters.
-  if (command.name === "hook" && command.action === "prompt" && !childMode) return 0;
+  // An owner's (or any other session's) turn hooks only mark the turn and confirm delivered texts.
+  if (
+    command.name === "hook" &&
+    (command.action === "stop" || command.action === "prompt") &&
+    !childMode
+  )
+    return runOwnerTurn(command.action, env);
   // TODO(#65): `/clear` gives the session a new id; a rewake armed under it leaves
   // messages addressed to the old id in the old inbox. Current behavior: left until collection.
   const hookInput = command.name === "hook" ? parseHookInput(await readHookStdin()) : {};
@@ -186,6 +191,30 @@ async function run(
     claimRewakeGuard,
     err,
     deliver,
+    ...(hookInput.source === undefined ? {} : { hookSource: hookInput.source }),
+  });
+}
+
+/**
+ * `hook prompt` and `hook stop` outside a delegated child (owner-hook.ts). Without a session id there
+ * is nothing to mark, and nothing is said.
+ */
+async function runOwnerTurn(
+  action: "prompt" | "stop",
+  env: ReturnType<typeof readProcessEnv>,
+): Promise<number> {
+  const input = parseHookInput(await readHookStdin());
+  const session = resolveHookSession(env, input.sessionId);
+  if (!session.ok || !isSessionId(session.value.sessionId)) return 0;
+  const { ownerTurn } = await load(import("./owner-hook.ts"));
+  const home = homedir();
+  return ownerTurn({
+    action,
+    dataRoot: resolveDataRoot(env, resolveAgentDir(env, home), { home, cwd: process.cwd() }),
+    sessionId: session.value.sessionId,
+    prompt: input.prompt ?? "",
+    now: createNodeClock().now(),
+    err: (text) => console.error(text),
   });
 }
 

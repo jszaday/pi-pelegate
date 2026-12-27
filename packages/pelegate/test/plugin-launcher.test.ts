@@ -61,6 +61,60 @@ test("the launcher follows a pelegate symlink chain on PATH with a readlink that
   assert.equal(result.stdout.trim(), "cli-entry-ran x,y");
 });
 
+test("the plugin's turn hooks step aside in a delegated child, which has its own", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "pelegate-launcher-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const main = join(root, "main.js");
+  writeFileSync(main, 'console.log("cli-entry-ran");\n');
+  const run = (action: string, child: Record<string, string>) => {
+    const result = spawnSync("/bin/sh", [LAUNCHER, "hook", action], {
+      encoding: "utf8",
+      env: {
+        PATH: "/usr/bin:/bin",
+        PELEGATE_NODE: process.execPath,
+        PELEGATE_MAIN: main,
+        ...child,
+      },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  for (const action of ["prompt", "stop"]) {
+    assert.equal(run(action, { PELEGATE_CHILD: "1" }), "", action);
+    assert.equal(run(action, {}), "cli-entry-ran", action);
+  }
+  assert.equal(run("rewake", { PELEGATE_CHILD: "1" }), "cli-entry-ran");
+});
+
+test("the plugin's watch says that the turn hooks are registered, and no other command does", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "pelegate-launcher-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const main = join(root, "main.js");
+  writeFileSync(
+    main,
+    'console.log(process.argv.slice(2).join(" "), process.env.PELEGATE_TURN_HOOKS ?? "unset");\n',
+  );
+  const hooks = JSON.parse(
+    readFileSync(new URL("../claude-plugin/hooks/hooks.json", import.meta.url), "utf8"),
+  ) as { hooks: Record<string, { hooks: { args: string[] }[] }[]> };
+  const seen = Object.values(hooks.hooks)
+    .flatMap((groups) => groups.flatMap((group) => group.hooks))
+    .map(({ args }) => {
+      const result = spawnSync("/bin/sh", [LAUNCHER, ...args], {
+        encoding: "utf8",
+        env: { PATH: "/usr/bin:/bin", PELEGATE_NODE: process.execPath, PELEGATE_MAIN: main },
+      });
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout.trim();
+    });
+  assert.deepEqual(seen.sort(), [
+    "hook prompt unset",
+    "hook rewake 1",
+    "hook rewake 1",
+    "hook stop unset",
+  ]);
+});
+
 function LAUNCHER_SOURCE(): string {
   return readFileSync(LAUNCHER, "utf8");
 }

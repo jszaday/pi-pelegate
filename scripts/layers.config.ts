@@ -76,6 +76,8 @@ export const LAYER_PATHS: Record<string, string[]> = {
   ],
   // The Claude Code owner's composition, with fake-able dependencies (no process.env).
   "cli-owner-root": ["pelegate/cli/owner-main.ts", "pelegate/cli/owner-main.test.ts"],
+  // A person's session's `hook prompt` and `hook stop`: the owner's files and nothing else.
+  "cli-owner-hook-root": ["pelegate/cli/owner-hook.ts", "pelegate/cli/owner-hook.test.ts"],
   // The MCP adapter over the tool definitions; listed before `cli` for the same reason.
   "cli-mcp-tools": ["pelegate/cli/mcp-tools.ts"],
   cli: ["pelegate/cli/"],
@@ -247,7 +249,15 @@ export const LAYER_RULES: Record<string, LayerRule> = {
   // The CLI entry: reads the environment, answers what needs no runtime and imports the module that
   // runs the command.
   "cli-root": {
-    imports: ["store", "core", "adapters", "cli", "cli-child-root", "cli-session-root"],
+    imports: [
+      "store",
+      "core",
+      "adapters",
+      "cli",
+      "cli-child-root",
+      "cli-owner-hook-root",
+      "cli-session-root",
+    ],
     node: true,
     pi: "none",
     typebox: "none",
@@ -271,6 +281,15 @@ export const LAYER_RULES: Record<string, LayerRule> = {
       "cli-owner-root",
       "claude-adapters",
     ],
+    node: true,
+    pi: "none",
+    typebox: "none",
+    env: false,
+    otherPackages: false,
+  },
+  // A person's session's turn hooks: files only, loaded in every turn.
+  "cli-owner-hook-root": {
+    imports: ["claude-adapters"],
     node: true,
     pi: "none",
     typebox: "none",

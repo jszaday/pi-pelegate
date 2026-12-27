@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   rmSync,
@@ -17,7 +18,11 @@ import {
   ClaudeOwnerNotifier,
   openChildWake,
   openOwnerWakeQueue,
+  OwnerSession,
+  ownerPrompt,
+  ownerStop,
   parseOwnerWake,
+  OWNER_REQUEUE_AFTER_MS,
 } from "./claude-owner-notifier.ts";
 import { openClaudeQueues } from "./claude-queue.ts";
 
@@ -248,3 +253,264 @@ test(
     assert.equal(wake.pendingSince(), 0);
   },
 );
+
+// ---- what an owner's hooks share about a session (#452) ------------------------------------------
+
+/** One entry of the wake queue in flight since `since` under a delivery id of `session`. */
+function inFlight(
+  queue: ReturnType<typeof openOwnerWakeQueue>,
+  session: OwnerSession,
+  since: number,
+) {
+  const name = queue.append({ text: "printed", wake: true, kind: "result", at: since });
+  const id = session.newDeliveryId();
+  queue.launch(queue.claim(name)!, id, since);
+  return id;
+}
+
+const queued = (queue: ReturnType<typeof openOwnerWakeQueue>) => queue.list().length;
+
+test("an entry in flight is queued again only when no turn runs, and that withdraws the marks", (t) => {
+  const root = dataRoot(t);
+  const session = new OwnerSession(root, "s-1");
+  const queue = openOwnerWakeQueue(root, "terminal:x");
+  session.begin(queue.directory, undefined, 0);
+  session.noteTurn("started", 1);
+  session.noteTurn("ended", 2);
+  session.noteTurn("started", 3);
+  inFlight(queue, session, 1000);
+  session.recover(1000 + 60_000, queue);
+  assert.equal(queued(queue), 0, "a running turn may still take it in");
+  session.noteTurn("ended", 70_000);
+  session.recover(70_000 + 29_999, queue);
+  assert.equal(queued(queue), 0, "the wait counts from the turn end too");
+  assert.equal(session.confirms(), true);
+  session.recover(70_000 + 30_000, queue);
+  assert.equal(queued(queue), 1);
+  assert.equal(session.confirms(), false, "the next print is deleted once written");
+});
+
+test("a SessionStart withdraws its own session's marks only, and compact keeps them", (t) => {
+  const root = dataRoot(t);
+  const queue = openOwnerWakeQueue(root, "terminal:x");
+  const marked = (id: string) => {
+    const session = new OwnerSession(root, id);
+    session.begin(queue.directory, undefined, 0);
+    session.noteTurn("started", 1);
+    session.noteTurn("ended", 2);
+    return session;
+  };
+  const first = marked("first");
+  // A second or nested session in the same terminal.
+  new OwnerSession(root, "nested").begin(queue.directory, "startup", 10);
+  assert.equal(first.confirms(), true);
+  first.begin(queue.directory, "compact", 11);
+  assert.equal(first.confirms(), true);
+  first.begin(queue.directory, "resume", 12);
+  assert.equal(first.confirms(), false);
+});
+
+test("a turn left running by an earlier session of the wake queue does not hold its texts", (t) => {
+  const root = dataRoot(t);
+  const queue = openOwnerWakeQueue(root, "terminal:x");
+  const old = new OwnerSession(root, "old");
+  old.begin(queue.directory, "startup", 0);
+  old.noteTurn("started", 1);
+  old.noteTurn("ended", 2);
+  old.noteTurn("started", 3);
+  inFlight(queue, old, 1000);
+  const next = new OwnerSession(root, "new");
+  next.begin(queue.directory, "compact", 10);
+  next.recover(1000 + 60_000, queue);
+  assert.equal(queued(queue), 0, "as far as is known, the turn still runs");
+  next.begin(queue.directory, "clear", 10);
+  next.recover(1000 + 60_000, queue);
+  assert.equal(queued(queue), 1);
+});
+
+test("one mark alone does not make a session confirming", (t) => {
+  for (const edge of ["started", "ended"] as const) {
+    const root = dataRoot(t);
+    const session = new OwnerSession(root, "s-1");
+    session.begin(openOwnerWakeQueue(root, "terminal:x").directory, "startup", 0);
+    session.noteTurn(edge, 1);
+    assert.equal(session.confirms(), false, edge);
+  }
+});
+
+test("what a dead hook had claimed is put back, in both queues", (t) => {
+  const root = dataRoot(t);
+  const session = new OwnerSession(root, "s-1");
+  const queue = openOwnerWakeQueue(root, "terminal:x");
+  session.begin(queue.directory, "startup", 0);
+  const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+  const strand = (directory: string, name: string) =>
+    renameSync(
+      join(directory, name),
+      join(directory, `${name}.claimed-${dead}-00000000-0000-4000-8000-000000000000`),
+    );
+  strand(queue.directory, queue.append({ text: "notice", wake: true, kind: "result", at: 1 }));
+  strand(session.peer.directory, session.peer.append({ text: "hi", mode: "prompt", at: 1 }));
+  assert.deepEqual([queue.list().length, session.peer.list().length], [0, 0], "setup");
+  session.recover(1, queue);
+  assert.deepEqual([queue.list().length, session.peer.list().length], [1, 1]);
+});
+
+/** A session with one peer message and one notice in flight under one delivery id. */
+function delivery(t: TestContext) {
+  const root = dataRoot(t);
+  const session = new OwnerSession(root, "s-1");
+  const queue = openOwnerWakeQueue(root, "terminal:x");
+  session.begin(queue.directory, "startup", 0);
+  const name = session.peer.append({ text: "hi", mode: "prompt", at: 1, id: "record-1" });
+  const id = inFlight(queue, session, 1);
+  session.peer.launch(session.peer.claim(name)!, id, 1);
+  return { root, session, queue, id };
+}
+
+test("a hook killed between the record of a confirmed peer message and its removal repeats nothing", (t) => {
+  for (const next of ["watch", "mark"] as const) {
+    const x = delivery(t);
+    const acknowledge = x.session.peer.acknowledge.bind(x.session.peer);
+    x.session.peer.acknowledge = () => {
+      throw new Error("killed");
+    };
+    assert.throws(() => x.session.confirm((id) => id === x.id, x.queue), /killed/);
+    x.session.peer.acknowledge = acknowledge;
+    assert.ok(
+      x.session.peer.has(() => true),
+      "setup: still in flight",
+    );
+    if (next === "watch") x.session.recover(1 + 60_000, x.queue);
+    else x.session.marked("record-1", x.queue);
+    assert.equal(
+      x.session.peer.has(() => true),
+      false,
+      next,
+    );
+    assert.equal(
+      x.queue.has(() => true),
+      false,
+      next,
+    );
+  }
+});
+
+test("a prompt confirms even when the turn start cannot be marked", (t) => {
+  const x = delivery(t);
+  // A directory where the mark belongs: the write fails.
+  mkdirSync(join(x.session.directory, "turn-started"));
+  assert.throws(() =>
+    ownerPrompt({
+      dataRoot: x.root,
+      sessionId: "s-1",
+      prompt: `message ${x.id} follows`,
+      now: 2,
+      warn: assert.fail,
+    }),
+  );
+  assert.equal(
+    x.queue.has(() => true),
+    false,
+  );
+  assert.deepEqual(x.session.delivered(), ["record-1"]);
+});
+
+test("the turn hooks write nothing for a session that no watch served", (t) => {
+  const root = dataRoot(t);
+  ownerPrompt({ dataRoot: root, sessionId: "s-1", prompt: "hi", now: 1, warn: assert.fail });
+  ownerStop({ dataRoot: root, sessionId: "s-1", now: 2 });
+  assert.equal(existsSync(root), false);
+});
+
+test("a prompt deletes what it holds the delivery id of, and nothing else", (t) => {
+  const root = dataRoot(t);
+  const session = new OwnerSession(root, "s-1");
+  const queue = openOwnerWakeQueue(root, "terminal:x");
+  session.begin(queue.directory, "startup", 0);
+  const id = inFlight(queue, session, 1);
+  const prompt = (text: string) =>
+    ownerPrompt({ dataRoot: root, sessionId: "s-1", prompt: text, now: 2, warn: assert.fail });
+  prompt("something else");
+  assert.ok(queue.has(() => true));
+  prompt(`pelegate: delivered message ${id} follows`);
+  assert.equal(
+    queue.has(() => true),
+    false,
+  );
+});
+
+test("a confirmed peer message is remembered for its processed mark", (t) => {
+  const root = dataRoot(t);
+  const session = new OwnerSession(root, "s-1");
+  session.begin(openOwnerWakeQueue(root, "terminal:x").directory, undefined, 0);
+  const name = session.peer.append({ text: "hi", mode: "prompt", at: 1, id: "record-1" });
+  const id = session.newDeliveryId();
+  session.peer.launch(session.peer.claim(name)!, id, 1);
+  assert.equal(session.holds("record-1"), true);
+  assert.deepEqual(session.delivered(), []);
+  session.confirm((other) => other === id, undefined);
+  assert.deepEqual(session.delivered(), ["record-1"]);
+  assert.equal(session.holds("record-1"), true, "not queued again before its mark is saved");
+  session.marked("record-1", undefined);
+  assert.equal(session.holds("record-1"), false);
+});
+
+/** A registered session with one text in flight that it printed at time 10. */
+function registered(t: TestContext) {
+  const root = dataRoot(t);
+  const session = new OwnerSession(root, "s-1");
+  const queue = openOwnerWakeQueue(root, "terminal:x");
+  session.begin(queue.directory, "startup", 0, true);
+  queue.append({ text: "hi", wake: true, kind: "result", at: 1 });
+  const print = () => {
+    const id = session.newDeliveryId();
+    queue.launch(queue.claim(queue.list()[0]!.name)!, id, 10);
+    return id;
+  };
+  return { root, session, queue, id: print(), print };
+}
+
+test("a registered session keeps a text from the first turn on; an old registration does not", (t) => {
+  const x = registered(t);
+  assert.equal(x.session.confirms(), true);
+  x.session.begin(x.queue.directory, undefined, 1, false);
+  assert.equal(x.session.confirms(), false, "old registration");
+});
+
+for (const hooks of ["neither", "stop only"] as const)
+  test(`registered with ${hooks} of the turn hooks, a text is repeated once and not for ever`, (t) => {
+    const x = registered(t);
+    if (hooks === "stop only") x.session.noteTurn("ended", 20);
+    x.session.recover(OWNER_REQUEUE_AFTER_MS + 100, x.queue);
+    assert.equal(x.queue.list().length, 1, "queued again");
+    x.session.begin(x.queue.directory, undefined, 2, true);
+    assert.equal(x.session.confirms(), false, "so it is deleted once written");
+    x.session.begin(x.queue.directory, "compact", 3, true);
+    assert.equal(x.session.confirms(), false, "compaction is the same session");
+    x.session.begin(x.queue.directory, "clear", 4, true);
+    assert.equal(x.session.confirms(), true, "a new conversation starts over");
+  });
+
+test("in the first turn of a registered session a started turn holds its texts", (t) => {
+  const x = registered(t);
+  x.session.noteTurn("started", 20);
+  x.session.recover(OWNER_REQUEUE_AFTER_MS * 2, x.queue);
+  assert.equal(x.queue.list().length, 0, "still in flight");
+  x.session.noteTurn("ended", 30);
+  x.session.recover(OWNER_REQUEUE_AFTER_MS * 2, x.queue);
+  assert.equal(x.queue.list().length, 1, "negative control: the turn ended");
+});
+
+test("another session's start does not end the wait for this session's own running turn", (t) => {
+  const x = registered(t);
+  x.session.noteTurn("started", 20);
+  x.session.noteTurn("ended", 30);
+  x.session.noteTurn("started", 40);
+  const other = new OwnerSession(x.root, "s-2");
+  other.begin(x.queue.directory, "startup", 50, true);
+  x.session.recover(OWNER_REQUEUE_AFTER_MS * 2, x.queue);
+  assert.equal(x.queue.list().length, 0, "its own turn still runs");
+  other.recover(OWNER_REQUEUE_AFTER_MS * 2, x.queue);
+  assert.equal(x.queue.list().length, 1, "negative control: for the other it has ended");
+});

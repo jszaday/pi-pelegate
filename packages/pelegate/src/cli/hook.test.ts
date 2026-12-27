@@ -47,28 +47,43 @@ test("shellQuote survives a shell round trip, including spaces and single quotes
   }
 });
 
-test("hookSettings arms rewake on SessionStart and Stop with absolute, quoted paths", () => {
+test("hookSettings arms rewake and the turn hooks with absolute, quoted paths", () => {
   const settings = hookSettings({
     nodePath: "/opt/my node/bin/node",
     mainPath: "/w/src/cli/main.ts",
   }) as {
     hooks: Record<string, { hooks: Record<string, unknown>[] }[]>;
   };
-  assert.deepEqual(Object.keys(settings.hooks).sort(), ["SessionStart", "Stop"]);
-  for (const event of ["SessionStart", "Stop"]) {
-    assert.deepEqual(settings.hooks[event], [
-      {
-        hooks: [
-          {
-            type: "command",
-            command: "'/opt/my node/bin/node' '/w/src/cli/main.ts' hook rewake",
-            asyncRewake: true,
-            timeout: 3600,
-          },
-        ],
-      },
-    ]);
-  }
+  const base = "'/opt/my node/bin/node' '/w/src/cli/main.ts' hook";
+  const rewake = {
+    type: "command",
+    command: `PELEGATE_TURN_HOOKS=1 ${base} rewake`,
+    asyncRewake: true,
+    timeout: 3600,
+  };
+  // A delegated child has its own turn hooks, so these two step aside there.
+  const turn = (name: string) => ({
+    type: "command",
+    command: `[ -n "\${PELEGATE_CHILD:-}" ] || ${base} ${name}`,
+    timeout: 30,
+  });
+  assert.deepEqual(settings.hooks, {
+    SessionStart: [{ hooks: [rewake] }],
+    UserPromptSubmit: [{ hooks: [turn("prompt")] }],
+    Stop: [{ hooks: [turn("stop"), rewake] }],
+  });
+});
+
+test("the printed turn hooks run nothing in a delegated child, and run in any other session", () => {
+  const settings = hookSettings({ nodePath: "/bin/echo", mainPath: "/m" }) as {
+    hooks: Record<string, { hooks: { command: string }[] }[]>;
+  };
+  const command = settings.hooks.UserPromptSubmit![0]!.hooks[0]!.command;
+  const run = (env: Record<string, string>) =>
+    spawnSync("sh", ["-c", command], { encoding: "utf8", env });
+  const child = run({ PELEGATE_CHILD: "1" });
+  assert.deepEqual([child.status, child.stdout], [0, ""]);
+  assert.equal(run({}).stdout, "/m hook prompt\n");
 });
 
 test("`hook settings` prints settings whose command runs this checkout's main.ts", () => {
@@ -79,7 +94,10 @@ test("`hook settings` prints settings whose command runs this checkout's main.ts
   });
   assert.equal(run.status, 0, run.stderr);
   const command = JSON.parse(run.stdout).hooks.SessionStart[0].hooks[0].command as string;
-  assert.equal(command, `${shellQuote(process.execPath)} ${shellQuote(main)} hook rewake`);
+  assert.equal(
+    command,
+    `PELEGATE_TURN_HOOKS=1 ${shellQuote(process.execPath)} ${shellQuote(main)} hook rewake`,
+  );
 });
 
 test("`hook mcp-config` prints an mcpServers entry that runs this checkout's main.ts mcp", () => {
@@ -120,6 +138,24 @@ test("isRewakeInvocation matches `hook rewake` even with bad flags, and nothing 
   assert.equal(isRewakeInvocation(["hook", "settings"]), false);
   assert.equal(isRewakeInvocation(["watch"]), false);
   assert.equal(isRewakeInvocation([]), false);
+});
+
+test("rewakeExit says a text is written only once stderr has drained", async () => {
+  const order: string[] = [];
+  let drained = () => {};
+  const code = rewakeExit(
+    async ({ deliver }) => {
+      deliver("text", true, () => order.push("written"));
+      return 2;
+    },
+    () => order.push("print"),
+    () => new Promise<void>((resolve) => (drained = resolve)),
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(order, ["print"]);
+  drained();
+  assert.equal(await code, 2);
+  assert.deepEqual(order, ["print", "written"]);
 });
 
 test("rewakeExit passes exit 2 (a delivery) and 0 through", async () => {
@@ -465,6 +501,9 @@ test("`hook rewake` spawned as an owner leads a queued wake with WAKE_NOTICE, th
     },
   });
   assert.equal(run.status, 2, run.stderr);
-  assert.equal(run.stderr.split("\n")[0], WAKE_NOTICE);
+  // An owner's notice names its delivery id, as a child's does (#452).
+  const [notice = ""] = run.stderr.split("\n");
+  assert.equal(notice.replace(/ [0-9a-f]+ follows/, " follows"), WAKE_NOTICE);
+  assert.notEqual(notice, WAKE_NOTICE);
   assert.ok(run.stderr.includes(ENVELOPE), run.stderr);
 });

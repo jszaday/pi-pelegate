@@ -88,8 +88,6 @@ const SEQUENCE_DIGITS = 10; // pelegate-protocol: queue file name format
 
 const NAME = new RegExp(`^[0-9]{${SEQUENCE_DIGITS}}-[0-9a-f-]{36}\\.json$`);
 const REJECTED = ".rejected";
-// TODO(#72): a claim left by a hard kill is restored by `recoverClaims`, which only a child's
-// queues call. Current behavior: a top-level owner's claimed notice is lost.
 const CLAIMED = ".claimed-";
 const IN_FLIGHT = ".flight-";
 /** `<entry>.claimed-<reader's pid>-<uuid>` or `<entry>.flight-<delivery id>-<since>`. */
@@ -279,6 +277,26 @@ export class FileQueue<T> {
     for (const { file, id, since } of this.#entryFiles()) {
       if (id !== undefined && arrived(id, since!)) this.#unlink(file);
     }
+  }
+
+  /** The values and delivery ids of the entries in flight under a delivery id that is `wanted`. */
+  inFlight(wanted: (id: string) => boolean): { id: string; value: T }[] {
+    const values: { id: string; value: T }[] = [];
+    for (const { file, id } of this.#entryFiles()) {
+      if (id === undefined || !wanted(id)) continue;
+      try {
+        const text = readBoundedRegularFile(
+          join(this.#o.directory, file),
+          QUEUE_MAX_BYTES,
+        ).bytes.toString("utf8");
+        const value = this.#o.parse(JSON.parse(text));
+        if (value !== undefined) values.push({ id, value });
+      } catch (error) {
+        const { code } = error as NodeJS.ErrnoException;
+        if (code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
+      }
+    }
+    return values;
   }
 
   /** Puts back the entries in flight that are `overdue`; their text may arrive yet (repeat). */

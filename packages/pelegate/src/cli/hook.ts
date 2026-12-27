@@ -51,22 +51,42 @@ export function shellQuote(word: string): string {
   return `'${word.replaceAll("'", `'\\''`)}'`;
 }
 
+/** The shell expansion of the variable that marks a delegated child's processes. */
+const PELEGATE_CHILD_REF = "${PELEGATE_CHILD:-}";
+
+/** Set on `hook rewake` by a registration that also has the two turn hooks; old ones lack it. */
+export const TURN_HOOKS_ENV = "PELEGATE_TURN_HOOKS";
+
+/** The timeout of the two hooks a turn waits for, which only write a mark in the usual case. */
+const TURN_HOOK_TIMEOUT_SECONDS = 30; // pelegate-protocol: Claude Code hook `timeout` is in seconds
+
 /**
- * The settings object that arms `hook rewake` on SessionStart and Stop. Absolute paths mean the
- * hook does not depend on the PATH Claude Code gives it (it has no `node`).
+ * The settings object that arms `hook rewake` on SessionStart and Stop, and registers `hook prompt`
+ * and `hook stop`, by which a delivered text is confirmed. Absolute paths mean the hooks do not
+ * depend on the PATH Claude Code gives them (it has no `node`).
  */
 export function hookSettings(paths: { nodePath: string; mainPath: string }): object {
-  const entry = {
-    hooks: [
-      {
-        type: "command",
-        command: `${shellQuote(paths.nodePath)} ${shellQuote(paths.mainPath)} hook rewake`,
-        asyncRewake: true,
-        timeout: HOOK_TIMEOUT_SECONDS,
-      },
-    ],
+  const base = `${shellQuote(paths.nodePath)} ${shellQuote(paths.mainPath)} hook`;
+  const rewake = {
+    type: "command",
+    command: `${TURN_HOOKS_ENV}=1 ${base} rewake`,
+    asyncRewake: true,
+    timeout: HOOK_TIMEOUT_SECONDS,
   };
-  return { hooks: { SessionStart: [entry], Stop: [entry] } };
+  // A delegated child gets its own two hooks from its launch, so these stay out of its way: a child
+  // also reads the user's settings, and a second `hook stop` would report the turn twice.
+  const turn = (name: "prompt" | "stop") => ({
+    type: "command",
+    command: `[ -n "${PELEGATE_CHILD_REF}" ] || ${base} ${name}`,
+    timeout: TURN_HOOK_TIMEOUT_SECONDS,
+  });
+  return {
+    hooks: {
+      SessionStart: [{ hooks: [rewake] }],
+      UserPromptSubmit: [{ hooks: [turn("prompt")] }],
+      Stop: [{ hooks: [turn("stop"), rewake] }],
+    },
+  };
 }
 
 export type PeerHc = Pick<HcBackend, "get" | "list" | "label" | "serverStatus">;
@@ -116,8 +136,11 @@ export function wakeNotice(id?: string): string {
 /** The two stderr sinks `hook rewake` writes to, for an owner and a child alike: `err` for everything but the delivered text, `deliver` for that text. */
 export interface RewakeIo {
   err(text: string): void;
-  /** `noticed`: the text starts with its own notice line, so `WAKE_NOTICE` is not added. */
-  deliver(text: string, noticed?: boolean): void;
+  /**
+   * `noticed`: the text starts with its own notice line, so `WAKE_NOTICE` is not added. `written`
+   * runs once the text is out on a delivery; a hook killed before that keeps the text.
+   */
+  deliver(text: string, noticed?: boolean, written?: () => void): void;
 }
 
 /**
@@ -133,28 +156,42 @@ export interface RewakeIo {
 export async function rewakeExit(
   run: (io: RewakeIo) => Promise<number>,
   err: (text: string) => void,
+  /** Resolves once what was given to `err` has left the process. */
+  drain: () => Promise<void> = async () => {},
 ): Promise<number> {
-  const held: string[] = [];
+  const held: { text: string; written?: () => void }[] = [];
   let noticed = false;
-  const flush = (code: number): number => {
-    if (code === EXIT_REWAKE && held.length > 0 && !noticed) err(WAKE_NOTICE);
-    for (const text of held.splice(0)) err(text);
+  const flush = async (code: number): Promise<number> => {
+    const texts = held.splice(0);
+    if (code === EXIT_REWAKE && texts.length > 0 && !noticed) err(WAKE_NOTICE);
+    for (const { text } of texts) err(text);
+    if (code !== EXIT_REWAKE) return code;
+    await drain();
+    for (const { written } of texts) {
+      try {
+        written?.();
+      } catch (error) {
+        err(
+          `pelegate hook: could not remove a delivered message: ${error instanceof Error ? error.message : String(error)} Action: none needed unless it appears again; then ignore the repeat.`,
+        );
+      }
+    }
     return code;
   };
   try {
-    return flush(
+    return await flush(
       (await run({
         err,
-        deliver: (text, own) => {
+        deliver: (text, own, written) => {
           noticed ||= own === true;
-          held.push(text);
+          held.push({ text, ...(written ? { written } : {}) });
         },
       })) === EXIT_REWAKE
         ? EXIT_REWAKE
         : EXIT_OK,
     );
   } catch (error) {
-    flush(EXIT_OK);
+    await flush(EXIT_OK);
     const cause = (error instanceof Error ? error.message : String(error)).replaceAll("\n", " ");
     err(
       `pelegate hook: ${cause}${cause.includes("Action:") ? "" : " Action: fix the cause above; the hook re-arms on the next Stop or SessionStart."}`,

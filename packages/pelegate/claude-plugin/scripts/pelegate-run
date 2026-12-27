@@ -14,6 +14,20 @@ fail() {
 rc=1
 if [ "${1:-}" = hook ]; then rc=0; fi
 
+# This plugin also registers `hook prompt` and `hook stop`, and says so to the watch. In the
+# environment, so that an older pelegate found on PATH ignores it instead of rejecting an option.
+if [ "${1:-} ${2:-} ${3:-}" = "hook rewake --turn-hooks" ]; then
+  shift 3
+  set -- hook rewake "$@"
+  export PELEGATE_TURN_HOOKS=1
+fi
+
+# A delegated child has its own prompt and stop hooks from its launch. The plugin's copies stay out
+# of its way: a second stop hook would report the turn twice.
+case "${1:-} ${2:-}" in
+  "hook prompt" | "hook stop") [ -z "${PELEGATE_CHILD:-}" ] || exit 0 ;;
+esac
+
 main=${PELEGATE_MAIN:-}
 [ -n "$main" ] || { [ -f "$here/../../src/cli/main.ts" ] && main="$here/../../src/cli/main.ts"; }
 [ -n "$main" ] || { [ -f "$here/../../dist/cli/main.js" ] && main="$here/../../dist/cli/main.js"; }

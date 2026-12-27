@@ -287,7 +287,7 @@ const SPECS = {
     args: "",
     summary: "Wait for a message or notice and wake Claude Code (run by the hook)",
     description:
-      'Run by Claude Code\'s asyncRewake hook, not by hand: wait for a peer message or an owner notice, then exit 2 with it on stderr so Claude Code wakes. A delivery is led by a fixed notice, immediately before the delivered text, that a delivered message follows and is not an error (Claude Code labels every asyncRewake exit 2 a "Stop hook blocking error"); the envelope follows unchanged. In a delegated child the notice also names a delivery id, by which `hook prompt` confirms the text. Warnings, log lines and alerts reach stderr as they happen, ahead of the notice; only the delivered text waits for the exit code. A failure never exits nonzero except 2, because a hook failure must not disturb the session: it exits 0 with at most one stderr line.',
+      'Run by Claude Code\'s asyncRewake hook, not by hand: wait for a peer message or an owner notice, then exit 2 with it on stderr so Claude Code wakes. A delivery is led by a fixed notice, immediately before the delivered text, that a delivered message follows and is not an error (Claude Code labels every asyncRewake exit 2 a "Stop hook blocking error"); the envelope follows unchanged. The notice also names a delivery id, by which `hook prompt` confirms that the text entered the conversation; until then the text is kept. Warnings, log lines and alerts reach stderr as they happen, ahead of the notice; only the delivered text waits for the exit code. A failure never exits nonzero except 2, because a hook failure must not disturb the session: it exits 0 with at most one stderr line.',
     group: "claude",
     experimental: true,
     hidden: true,
@@ -314,7 +314,7 @@ const SPECS = {
     args: "",
     summary: "Confirm delivered text as a turn starts (run by the hook)",
     description:
-      "Run by Claude Code's UserPromptSubmit hook, not by hand: in a delegated child, record that a turn started and delete the delivered text the prompt holds; otherwise do nothing. Prints nothing on stdout and always exits 0, with at most one stderr line on failure.",
+      "Run by Claude Code's UserPromptSubmit hook, not by hand: record that a turn started and delete the delivered text the prompt holds (in a session that no `hook rewake` served, do nothing). Prints nothing on stdout and always exits 0, with at most one stderr line on failure.",
     group: "claude",
     experimental: true,
     hidden: true,
@@ -330,9 +330,9 @@ const SPECS = {
     key: "hook stop",
     path: ["hook", "stop"],
     args: "",
-    summary: "Record a finished turn for the owner (run by the hook)",
+    summary: "Record that a turn ended (run by the hook)",
     description:
-      "Run by Claude Code's Stop hook, not by hand: in a delegated child, record the finished turn for the owner; otherwise do nothing. Always exits 0, with at most one stderr line on failure.",
+      "Run by Claude Code's Stop hook, not by hand: in a delegated child, record the finished turn for the owner; elsewhere, record that the session's turn ended. Always exits 0, with at most one stderr line on failure.",
     group: "claude",
     experimental: true,
     hidden: true,

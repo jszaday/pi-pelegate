@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import test from "node:test";
@@ -14,12 +15,13 @@ import {
 } from "../../test/support/service-harness.ts";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
 import { rewakeExit } from "./hook.ts";
-import { FirstNoticeNotifier, withoutRefusalAlerts, withoutRefusalLogs } from "./notifier.ts";
+import { FirstNoticeNotifier } from "./notifier.ts";
 import {
   EXIT_OK,
   EXIT_REWAKE,
   EXIT_SERVICE,
   EXIT_TIMEOUT,
+  HandoffNotifier,
   runCommand,
   type RunDeps,
 } from "./run.ts";
@@ -30,7 +32,7 @@ import {
   ProcessLockUnverifiableError,
 } from "../store/lock.ts";
 import type { WhoamiInfo } from "./format.ts";
-import { openOwnerWakeQueue } from "../adapters/claude-owner-notifier.ts";
+import { openOwnerWakeQueue, OwnerSession } from "../adapters/claude-owner-notifier.ts";
 
 type T = { after(fn: () => unknown): void };
 
@@ -46,7 +48,7 @@ const unavailable: Outcome<never> = {
 };
 
 /** A real runtime on the fake hc: a pi-like peer (recording notifier) and the CLI side. */
-async function world(t: T) {
+async function world(t: T, o: { hook?: boolean } = {}) {
   const settings = settingsWith();
   const w = serviceWorld({ settings, startTime: Date.now() });
   const store = new FileMailboxStore({
@@ -72,7 +74,7 @@ async function world(t: T) {
   async function peer(
     id: string,
     name: string,
-    notifier: RecordingNotifier | FirstNoticeNotifier,
+    notifier: RecordingNotifier | FirstNoticeNotifier | HandoffNotifier,
     hc: PeerHc = w.hc,
     logger?: Logger,
   ) {
@@ -106,7 +108,8 @@ async function world(t: T) {
   const pi = await peer(PI_ID, "pelegate", new RecordingNotifier());
   await pi.svc.start();
   const notifier = new FirstNoticeNotifier(() => {});
-  const cli = await peer(CLI_ID, "claude-t9", notifier);
+  const handoff = new HandoffNotifier(() => {});
+  const cli = await peer(CLI_ID, "claude-t9", o.hook ? handoff : notifier);
   const out: string[] = [];
   const err: string[] = [];
   const who: WhoamiInfo = {
@@ -129,8 +132,19 @@ async function world(t: T) {
     },
     claimRewakeGuard: () => () => {},
   };
+  const session = new OwnerSession(w.dir, CLI_ID);
+  const inbox = store.peerInbox(CLI_ID);
+  /** `hook rewake`'s owner side; each hook process builds its own notifier. */
+  const owner = (held: HandoffNotifier = handoff): NonNullable<RunDeps["owner"]> => ({
+    session,
+    wake: openOwnerWakeQueue(w.dir, "owner-1"),
+    notifier: held,
+    markPeer: (id) => store.markProcessed(inbox, "peer", id),
+    inTerminal: true,
+  });
+  if (o.hook) deps.owner = owner();
   const tick = () => new Promise<void>((r) => setImmediate(r));
-  return { w, pi, cli, deps, out, err, settings, tick, peer };
+  return { w, pi, cli, deps, out, err, settings, tick, peer, store, session, owner };
 }
 
 test("whoami prints the identity without touching the service", async (t) => {
@@ -305,7 +319,7 @@ function lockGuard(dir: string): RunDeps["claimRewakeGuard"] {
 }
 
 test("hook rewake delivers a message as exit 2 with the envelope on stderr and nothing on stdout", async (t) => {
-  const x = await world(t);
+  const x = await world(t, { hook: true });
   const done = runCommand(rewakeCmd(), "json", x.deps);
   await x.tick();
   await x.pi.svc.message({ peer: CLI_ID, message: "the build is green" });
@@ -319,7 +333,7 @@ test("hook rewake delivers a message as exit 2 with the envelope on stderr and n
 });
 
 test("hook rewake exits 0 silently on timeout, never 2 without a message", async (t) => {
-  const x = await world(t);
+  const x = await world(t, { hook: true });
   const done = runCommand(rewakeCmd(5_000), "json", x.deps);
   await x.tick();
   x.w.clock.advance(5_000);
@@ -329,7 +343,7 @@ test("hook rewake exits 0 silently on timeout, never 2 without a message", async
 });
 
 test("hook rewake exits 0 with a one-line cause and action when peers are unavailable", async (t) => {
-  const x = await world(t);
+  const x = await world(t, { hook: true });
   let stopped = 0;
   const failing = {
     list: async () => unavailable,
@@ -337,7 +351,12 @@ test("hook rewake exits 0 with a one-line cause and action when peers are unavai
     start: async () => {},
     stop: async () => void stopped++,
   } satisfies PeerService;
-  const code = await runCommand(rewakeCmd(), "json", { ...x.deps, peers: failing });
+  // With the wake queue to itself the watch would go on waiting for a notice.
+  const code = await runCommand(rewakeCmd(), "json", {
+    ...x.deps,
+    peers: failing,
+    claimWakeGuard: () => undefined,
+  });
   assert.equal(code, EXIT_OK);
   assert.equal(x.err.length, 1);
   assert.match(
@@ -349,7 +368,7 @@ test("hook rewake exits 0 with a one-line cause and action when peers are unavai
 });
 
 test("hook rewake exits 0 quietly without waiting when another watch holds the guard", async (t) => {
-  const x = await world(t);
+  const x = await world(t, { hook: true });
   let started = 0;
   const counting = {
     list: (...a: Parameters<PeerService["list"]>) => x.deps.peers.list(...a),
@@ -368,7 +387,7 @@ test("hook rewake exits 0 quietly without waiting when another watch holds the g
 
 test("two concurrent hook rewakes for one session run one watch; without the guard they run two", async (t) => {
   for (const guarded of [true, false]) {
-    const x = await world(t);
+    const x = await world(t, { hook: true });
     let started = 0;
     const counting: PeerService = {
       list: (...a) => x.deps.peers.list(...a),
@@ -395,7 +414,7 @@ test("two concurrent hook rewakes for one session run one watch; without the gua
 });
 
 test("hook rewake releases the guard on every path, so the next re-arm can claim it", async (t) => {
-  const x = await world(t);
+  const x = await world(t, { hook: true });
   const deps: RunDeps = { ...x.deps, claimRewakeGuard: lockGuard(x.w.dir) };
   const done = runCommand(rewakeCmd(), "json", deps);
   await x.tick();
@@ -408,7 +427,7 @@ test("hook rewake releases the guard on every path, so the next re-arm can claim
 });
 
 test("hook rewake delivers the second of two back-to-back messages on the next arm", async (t) => {
-  const x = await world(t);
+  const x = await world(t, { hook: true });
   const first = runCommand(rewakeCmd(), "json", x.deps);
   await x.tick();
   await x.pi.svc.message({ peer: CLI_ID, message: "first" });
@@ -418,13 +437,13 @@ test("hook rewake delivers the second of two back-to-back messages on the next a
   assert.match(x.err[0]!, /first/);
   assert.doesNotMatch(x.err.join(""), /second/);
   // Every `pelegate hook rewake` process builds its own service and notifier.
-  const notifier = new FirstNoticeNotifier(() => {});
+  const notifier = new HandoffNotifier(() => {});
   const cli = await x.peer(CLI_ID, "claude-t9", notifier);
   const err: string[] = [];
   const next = runCommand(rewakeCmd(), "json", {
     ...x.deps,
     peers: cli.svc,
-    notifier,
+    owner: x.owner(notifier),
     err: (s) => err.push(s),
   });
   await x.tick();
@@ -435,15 +454,16 @@ test("hook rewake delivers the second of two back-to-back messages on the next a
 
 test("hook mode leaves the peer labels on exit so a send in the re-arm gap resolves; plain watch unlabels", async (t) => {
   for (const hookMode of [true, false]) {
-    const x = await world(t);
+    const x = await world(t, { hook: true });
     const notifier = new FirstNoticeNotifier(() => {});
+    const handoff = new HandoffNotifier(() => {});
     const cli = await x.peer(
       CLI_ID,
       "claude-t9",
-      notifier,
+      hookMode ? handoff : notifier,
       hookMode ? keepPeerLabels(x.w.hc) : x.w.hc,
     );
-    const deps: RunDeps = { ...x.deps, peers: cli.svc, notifier };
+    const deps: RunDeps = { ...x.deps, peers: cli.svc, notifier, owner: x.owner(handoff) };
     const done = runCommand(
       hookMode ? rewakeCmd() : { name: "watch", timeoutMs: 60_000 },
       "text",
@@ -463,81 +483,71 @@ test("hook mode leaves the peer labels on exit so a send in the re-arm gap resol
   }
 });
 
-test("the envelope is printed before the message is marked processed, and a failed print leaves it unprocessed", async (t) => {
-  const x = await world(t);
+test("a failed print keeps the message for the next arm, and it is marked processed only once it is out", async (t) => {
+  const x = await world(t, { hook: true });
   const inbox = x.w.store.peerInbox(CLI_ID);
   const processed = () =>
     x.w.store
       .list(inbox, ["peerMessage"])
       .filter((r) => x.w.store.isProcessed(inbox, "peer", r.record.id)).length;
-  const seenAtPrint: number[] = [];
-  let failures = 1;
-  const done = runCommand(rewakeCmd(), "json", {
+  const failed = runCommand(rewakeCmd(), "json", {
     ...x.deps,
-    err: (text) => {
-      seenAtPrint.push(processed());
-      if (failures-- > 0) throw new Error("EPIPE: stderr closed");
-      x.err.push(text);
+    err: () => {
+      throw new Error("EPIPE: stderr closed");
     },
   });
+  failed.catch(() => {});
   await x.tick();
   await x.pi.svc.message({ peer: CLI_ID, message: "the build is green" });
   x.w.clock.advance(x.settings.mailbox.watchFallbackPollMs);
-  x.w.clock.advance(x.settings.mailbox.deliveryRetryMs); // the service retries the failed print
-  assert.equal(await done, EXIT_REWAKE);
-  assert.deepEqual(seenAtPrint, [0, 0], "nothing is marked processed while the print is pending");
-  assert.match(x.err[0]!, /the build is green/);
-  assert.equal(processed(), 1, "marked processed only after the print succeeded");
-});
-
-test("hook rewake prints only the delivered envelope when a second message is refused", async (t) => {
-  for (const quiet of [true, false]) {
-    const x = await world(t);
+  await assert.rejects(failed, /EPIPE/);
+  assert.equal(processed(), 0);
+  // The next two arms: the first prints it, the second finds it through and saves the mark.
+  const arm = async () => {
+    const notifier = new HandoffNotifier(() => {});
+    const cli = await x.peer(CLI_ID, "claude-t9", notifier);
     const err: string[] = [];
-    const logs: Logger = {
-      debug() {},
-      info() {},
-      warn: (m, f) => err.push(`warn: ${m} ${JSON.stringify(f)}`),
-      error: (m) => err.push(`error: ${m}`),
-    };
-    const alert = (text: string, level: string) => err.push(`[${level}] ${text}`);
-    const notifier = new FirstNoticeNotifier(quiet ? withoutRefusalAlerts(alert) : alert);
-    const cli = await x.peer(
-      CLI_ID,
-      "claude-t9",
-      notifier,
-      x.w.hc,
-      quiet ? withoutRefusalLogs(logs) : logs,
-    );
-    const done = runCommand(rewakeCmd(), "json", {
+    const done = runCommand(rewakeCmd(5_000), "json", {
       ...x.deps,
       peers: cli.svc,
-      notifier,
-      err: (s) => err.push(s),
+      owner: x.owner(notifier),
+      err: (s) => {
+        assert.equal(processed(), 0, "nothing is marked processed while the print is pending");
+        err.push(s);
+      },
     });
     await x.tick();
-    await x.pi.svc.message({ peer: CLI_ID, message: `first-${quiet}` });
-    await x.pi.svc.message({ peer: CLI_ID, message: `second-${quiet}` });
-    x.w.clock.advance(x.settings.mailbox.watchFallbackPollMs);
-    assert.equal(await done, EXIT_REWAKE);
-    if (quiet) {
-      assert.equal(err.length, 1, "only the envelope reaches stderr");
-      assert.match(err[0]!, /first-true/);
-    } else {
-      assert.match(err.join("\n"), /already received/, "negative control: unfiltered, it leaks");
-    }
-    const inbox = x.w.store.peerInbox(CLI_ID);
-    const pending = x.w.store
-      .list(inbox, ["peerMessage"])
-      .filter((r) => !x.w.store.isProcessed(inbox, "peer", r.record.id))
-      .map((r) => (r.record as { text: string }).text);
-    assert.ok(pending.includes(`second-${quiet}`), "the second message stays for the next arm");
-    await cli.svc.stop();
-  }
+    x.w.clock.advance(5_000);
+    return { code: await done, err };
+  };
+  const printed = await arm();
+  assert.equal(printed.code, EXIT_REWAKE);
+  assert.match(printed.err[0]!, /the build is green/);
+  assert.equal((await arm()).code, EXIT_OK, "not repeated");
+  assert.equal(processed(), 1);
+});
+
+test("hook rewake prints one peer message at a time, and nothing about the one that waits", async (t) => {
+  const x = await world(t, { hook: true });
+  const done = runCommand(rewakeCmd(), "json", x.deps);
+  await x.tick();
+  await x.pi.svc.message({ peer: CLI_ID, message: "first of two" });
+  await x.pi.svc.message({ peer: CLI_ID, message: "second of two" });
+  x.w.clock.advance(x.settings.mailbox.watchFallbackPollMs);
+  assert.equal(await done, EXIT_REWAKE);
+  assert.equal(x.err.length, 1, "only the envelope reaches stderr");
+  assert.match(x.err[0]!, /first of two/);
+  assert.doesNotMatch(x.err[0]!, /second of two/);
+  const inbox = x.w.store.peerInbox(CLI_ID);
+  const pending = x.w.store
+    .list(inbox, ["peerMessage"])
+    .filter((r) => !x.w.store.isProcessed(inbox, "peer", r.record.id))
+    .map((r) => (r.record as { text: string }).text);
+  assert.ok(pending.includes("second of two"), "it stays for the next arm");
 });
 
 test("hook rewake with a guard that cannot verify its lock throws, and rewakeExit turns that into exit 0 with cause and action", async (t) => {
-  const x = await world(t);
+  const x = await world(t, { hook: true });
   const err: string[] = [];
   const code = await rewakeExit(
     () =>
@@ -557,7 +567,7 @@ test("hook rewake with a guard that cannot verify its lock throws, and rewakeExi
 });
 
 test("hook rewake exits 0 with cause and action when the session id is malformed (MailboxError)", async (t) => {
-  const x = await world(t);
+  const x = await world(t, { hook: true });
   const err: string[] = [];
   const bad = await x.peer("../bad/id", "claude-bad", new FirstNoticeNotifier(() => {}));
   const code = await rewakeExit(
@@ -573,108 +583,115 @@ test("hook rewake exits 0 with cause and action when the session id is malformed
 
 const wakeRecord = (text: string, wake = true) => ({ text, wake, kind: "result", at: 1 });
 
-/** The owner wake queue of the world, with the stderr length seen at each removal. */
-function ownerWake(x: Awaited<ReturnType<typeof world>>) {
-  const queue = openOwnerWakeQueue(x.w.dir, "owner-1");
-  const removedAfter: number[] = [];
-  const source: RunDeps["ownerWake"] = {
-    list: () => queue.list(),
-    remove: (name) => {
-      removedAfter.push(x.err.length);
-      queue.remove(name);
-    },
-  };
-  return { queue, source, removedAfter };
-}
+/** The delivered texts without their notice line, which every delivery leads with. */
+const texts = (err: string[]) =>
+  err.map((s) => {
+    const [notice = "", ...rest] = s.split("\n");
+    assert.match(notice, /^pelegate: delivered message [0-9a-f]+ follows; this is not an error\.$/);
+    return rest.join("\n");
+  });
 
-test("owner hook rewake delivers a queued notice: printed first, removed after, exit 2", async (t) => {
-  const x = await world(t);
-  const wake = ownerWake(x);
-  wake.queue.append(wakeRecord("agent kid finished: the answer"));
-  const code = await runCommand(rewakeCmd(), "json", { ...x.deps, ownerWake: wake.source });
+test("owner hook rewake delivers a queued notice: in flight while printed, gone after, exit 2", async (t) => {
+  const x = await world(t, { hook: true });
+  const { wake } = x.deps.owner!;
+  wake.append(wakeRecord("agent kid finished: the answer"));
+  const atPrint: boolean[] = [];
+  const code = await runCommand(rewakeCmd(), "json", {
+    ...x.deps,
+    err: (text) => {
+      atPrint.push(wake.has(() => true));
+      x.err.push(text);
+    },
+  });
   assert.equal(code, EXIT_REWAKE);
-  assert.deepEqual(x.err, ["agent kid finished: the answer"]);
-  assert.deepEqual(wake.removedAfter, [1], "the text was on stderr before the entry was removed");
-  assert.deepEqual(wake.queue.list(), []);
+  assert.deepEqual(texts(x.err), ["agent kid finished: the answer"]);
+  assert.deepEqual(atPrint, [true], "the entry was still there when the text went out");
+  assert.equal(
+    wake.has(() => true),
+    false,
+  );
   assert.equal(x.out.length, 0);
 });
 
 test("owner hook rewake writes the delivered text to `deliver` when one is given, and nothing else there", async (t) => {
-  const x = await world(t);
-  const wake = ownerWake(x);
-  wake.queue.append(wakeRecord("agent kid finished: the answer"));
+  const x = await world(t, { hook: true });
+  const { wake } = x.deps.owner!;
+  wake.append(wakeRecord("agent kid finished: the answer"));
   const delivered: string[] = [];
+  const written: (() => void)[] = [];
   const code = await runCommand(rewakeCmd(), "json", {
     ...x.deps,
-    ownerWake: wake.source,
-    deliver: (text) => delivered.push(text),
+    deliver: (text, noticed, done) => {
+      assert.equal(noticed, true);
+      delivered.push(text);
+      written.push(done);
+    },
   });
   assert.equal(code, EXIT_REWAKE);
-  assert.deepEqual(delivered, ["agent kid finished: the answer"]);
+  assert.deepEqual(texts(delivered), ["agent kid finished: the answer"]);
   assert.deepEqual(x.err, [], "the delivery does not go through the pass-through sink");
+  assert.ok(
+    wake.has(() => true),
+    "kept until the writer says it is out",
+  );
+  written[0]!();
+  assert.equal(
+    wake.has(() => true),
+    false,
+  );
 });
 
 test("owner hook rewake wakes on a notice queued while it waits, and prints all queued text in order", async (t) => {
-  const x = await world(t);
-  const wake = ownerWake(x);
-  const done = runCommand(rewakeCmd(), "json", { ...x.deps, ownerWake: wake.source });
+  const x = await world(t, { hook: true });
+  const { wake } = x.deps.owner!;
+  const done = runCommand(rewakeCmd(), "json", x.deps);
   await x.tick();
-  wake.queue.append(wakeRecord("first"));
-  wake.queue.append(wakeRecord("second"));
+  wake.append(wakeRecord("first"));
+  wake.append(wakeRecord("second"));
   x.w.clock.advance(250);
   assert.equal(await done, EXIT_REWAKE);
-  assert.deepEqual(x.err, ["first\n\nsecond"]);
-  assert.deepEqual(wake.queue.list(), []);
+  assert.deepEqual(texts(x.err), ["first\n\nsecond"]);
+  assert.deepEqual(wake.list(), []);
 });
 
 test("owner hook rewake still delivers a peer message and leaves the wake queue alone", async (t) => {
-  const x = await world(t);
-  const wake = ownerWake(x);
-  const done = runCommand(rewakeCmd(), "json", { ...x.deps, ownerWake: wake.source });
+  const x = await world(t, { hook: true });
+  const { wake } = x.deps.owner!;
+  const done = runCommand(rewakeCmd(), "json", x.deps);
   await x.tick();
   await x.pi.svc.message({ peer: CLI_ID, message: "ping from a peer" });
   x.w.clock.advance(x.settings.mailbox.watchFallbackPollMs);
   assert.equal(await done, EXIT_REWAKE);
   assert.match(x.err.join("\n"), /ping from a peer/);
   // A notice queued after the peer message won stays for the next arm.
-  wake.queue.append(wakeRecord("later"));
-  assert.equal(wake.queue.list().length, 1);
-  assert.deepEqual(wake.removedAfter, []);
+  wake.append(wakeRecord("later"));
+  assert.equal(wake.list().length, 1);
 });
 
 test("owner hook rewake leaves the wake queue to the hook holding its guard, and releases the guard after", async (t) => {
-  const x = await world(t);
-  const wake = ownerWake(x);
-  wake.queue.append(wakeRecord("for the live session"));
+  const x = await world(t, { hook: true });
+  const { wake } = x.deps.owner!;
+  wake.append(wakeRecord("for the live session"));
   let held = true;
   let released = 0;
   const claimWakeGuard = () => (held ? undefined : () => void released++);
   // Another hook (the old session's, after /clear) reads the queue: this one must not consume it.
-  const blocked = runCommand(rewakeCmd(5_000), "json", {
-    ...x.deps,
-    ownerWake: wake.source,
-    claimWakeGuard,
-  });
+  const blocked = runCommand(rewakeCmd(5_000), "json", { ...x.deps, claimWakeGuard });
   await x.tick();
   x.w.clock.advance(5_000);
   assert.equal(await blocked, EXIT_OK);
   assert.deepEqual(x.err, []);
-  assert.equal(wake.queue.list().length, 1, "left for the reader that holds the guard");
+  assert.equal(wake.list().length, 1, "left for the reader that holds the guard");
   held = false;
-  const code = await runCommand(rewakeCmd(), "json", {
-    ...x.deps,
-    ownerWake: wake.source,
-    claimWakeGuard,
-  });
+  const code = await runCommand(rewakeCmd(), "json", { ...x.deps, claimWakeGuard });
   assert.equal(code, EXIT_REWAKE);
-  assert.deepEqual(x.err, ["for the live session"]);
+  assert.deepEqual(texts(x.err), ["for the live session"]);
   assert.equal(released, 1);
 });
 
 test("owner hook rewake exits 0 silently on timeout with the queue empty", async (t) => {
-  const x = await world(t);
-  const wake = ownerWake(x);
-  const done = runCommand(rewakeCmd(5_000), "json", { ...x.deps, ownerWake: wake.source });
+  const x = await world(t, { hook: true });
+  const done = runCommand(rewakeCmd(5_000), "json", x.deps);
   await x.tick();
   x.w.clock.advance(5_000);
   assert.equal(await done, EXIT_OK);
@@ -682,58 +699,43 @@ test("owner hook rewake exits 0 silently on timeout with the queue empty", async
 });
 
 test("owner hook rewake: a notice with wake false alone does not wake; it rides with the next waking one", async (t) => {
-  const x = await world(t);
-  const wake = ownerWake(x);
-  wake.queue.append(wakeRecord("fyi only", false));
-  const quiet = runCommand(rewakeCmd(5_000), "json", { ...x.deps, ownerWake: wake.source });
+  const x = await world(t, { hook: true });
+  const { wake } = x.deps.owner!;
+  wake.append(wakeRecord("fyi only", false));
+  const quiet = runCommand(rewakeCmd(5_000), "json", x.deps);
   await x.tick();
   x.w.clock.advance(5_000);
   assert.equal(await quiet, EXIT_OK);
   assert.deepEqual(x.err, []);
-  assert.equal(wake.queue.list().length, 1, "kept for the next waking notice");
-  wake.queue.append(wakeRecord("result ready"));
-  assert.equal(
-    await runCommand(rewakeCmd(), "json", { ...x.deps, ownerWake: wake.source }),
-    EXIT_REWAKE,
-  );
-  assert.deepEqual(x.err, ["fyi only\n\nresult ready"]);
-  assert.deepEqual(wake.queue.list(), []);
+  assert.equal(wake.list().length, 1, "kept for the next waking notice");
+  wake.append(wakeRecord("result ready"));
+  assert.equal(await runCommand(rewakeCmd(), "json", x.deps), EXIT_REWAKE);
+  assert.deepEqual(texts(x.err), ["fyi only\n\nresult ready"]);
+  assert.deepEqual(wake.list(), []);
 });
 
-test("negative control: without the owner wake source a queued notice is not delivered", async (t) => {
+test("negative control: without the owner side `hook rewake` delivers nothing", async (t) => {
   const x = await world(t);
-  const wake = ownerWake(x);
-  wake.queue.append(wakeRecord("never read"));
-  const done = runCommand(rewakeCmd(5_000), "json", x.deps);
-  await x.tick();
-  x.w.clock.advance(5_000);
-  assert.equal(await done, EXIT_OK);
-  assert.equal(wake.queue.list().length, 1);
+  const wake = x.owner().wake;
+  wake.append(wakeRecord("never read"));
+  assert.equal(await runCommand(rewakeCmd(5_000), "json", x.deps), EXIT_OK);
+  assert.equal(wake.list().length, 1);
 });
 
 test("owner hook rewake still delivers the wake queue when peers are unavailable, and says why only when nothing arrives", async (t) => {
-  const x = await world(t);
-  const wake = ownerWake(x);
+  const x = await world(t, { hook: true });
   const failing = {
     list: async () => unavailable,
     message: async () => unavailable,
     start: async () => {},
     stop: async () => {},
   } satisfies PeerService;
-  wake.queue.append(wakeRecord("still reaches you"));
-  const woke = await runCommand(rewakeCmd(), "json", {
-    ...x.deps,
-    peers: failing,
-    ownerWake: wake.source,
-  });
+  x.deps.owner!.wake.append(wakeRecord("still reaches you"));
+  const woke = await runCommand(rewakeCmd(), "json", { ...x.deps, peers: failing });
   assert.equal(woke, EXIT_REWAKE);
-  assert.deepEqual(x.err, ["still reaches you"]);
+  assert.deepEqual(texts(x.err), ["still reaches you"]);
   x.err.length = 0;
-  const done = runCommand(rewakeCmd(5_000), "json", {
-    ...x.deps,
-    peers: failing,
-    ownerWake: wake.source,
-  });
+  const done = runCommand(rewakeCmd(5_000), "json", { ...x.deps, peers: failing });
   await x.tick();
   x.w.clock.advance(5_000);
   assert.equal(await done, EXIT_OK);
@@ -741,22 +743,82 @@ test("owner hook rewake still delivers the wake queue when peers are unavailable
 });
 
 test("owner hook rewake: a wake queue that cannot be read throws, and rewakeExit maps it to exit 0 with cause and action", async (t) => {
-  const x = await world(t);
+  const x = await world(t, { hook: true });
   const err: string[] = [];
+  x.deps.owner!.wake.list = () => {
+    throw new Error("EACCES: permission denied");
+  };
   const code = await rewakeExit(
-    () =>
-      runCommand(rewakeCmd(), "json", {
-        ...x.deps,
-        err: (s) => err.push(s),
-        ownerWake: {
-          list: () => {
-            throw new Error("EACCES: permission denied");
-          },
-          remove: () => {},
-        },
-      }),
+    () => runCommand(rewakeCmd(), "json", { ...x.deps, err: (s) => err.push(s) }),
     (s) => err.push(s),
   );
   assert.equal(code, EXIT_OK);
   assert.match(err.join("\n"), /EACCES.*Action: /);
+});
+
+test("outside hc a watch delivers and marks no session, so the turn hooks write nothing", async (t) => {
+  const x = await world(t, { hook: true });
+  const { wake } = x.deps.owner!;
+  wake.append(wakeRecord("a result"));
+  const owner = { ...x.deps.owner!, inTerminal: false };
+  assert.equal(await runCommand(rewakeCmd(), "json", { ...x.deps, owner }), EXIT_REWAKE);
+  x.session.noteTurn("started", 1);
+  x.session.noteTurn("ended", 2);
+  assert.equal(x.session.confirms(), false);
+  assert.equal(existsSync(x.session.directory), false);
+});
+
+/** The processed peer messages of the CLI session. */
+const marks = (x: Awaited<ReturnType<typeof world>>) => {
+  const inbox = x.w.store.peerInbox(CLI_ID);
+  return x.w.store
+    .list(inbox, ["peerMessage"])
+    .filter((r) => x.w.store.isProcessed(inbox, "peer", r.record.id)).length;
+};
+
+test("a watch saves the processed mark at its start, and while it waits", async (t) => {
+  const x = await world(t, { hook: true });
+  x.session.begin(x.deps.owner!.wake.directory, "startup", 0);
+  x.session.noteTurn("started", 1);
+  x.session.noteTurn("ended", 2);
+  const watch = async () => {
+    const notifier = new HandoffNotifier(() => {});
+    const cli = await x.peer(CLI_ID, "claude-t9", notifier, keepPeerLabels(x.w.hc));
+    const done = runCommand(rewakeCmd(5_000), "json", {
+      ...x.deps,
+      peers: cli.svc,
+      owner: x.owner(notifier),
+    });
+    await x.tick();
+    // Boxed, so that awaiting the arm does not await the watch.
+    return { done };
+  };
+  const finish = async ({ done }: { done: Promise<number> }) => {
+    await x.w.clock.advanceAsync(5_000);
+    return done;
+  };
+  // Printed, and kept in flight: the session confirms.
+  const first = await watch();
+  await x.tick();
+  await x.pi.svc.message({ peer: CLI_ID, message: "one" });
+  x.w.clock.advance(x.settings.mailbox.watchFallbackPollMs);
+  assert.equal(await first.done, EXIT_REWAKE);
+  assert.equal(marks(x), 0);
+  // Confirmed while the next watch waits: it saves the mark without ending.
+  const waiting = await watch();
+  await x.tick();
+  x.session.confirm(() => true, undefined);
+  x.w.clock.advance(1_000);
+  await x.tick();
+  await x.tick();
+  assert.equal(marks(x), 1, "saved during the watch");
+  assert.equal(await finish(waiting), EXIT_OK);
+  // Confirmed with no watch running: the next one saves it at its start.
+  assert.equal((await x.pi.svc.message({ peer: CLI_ID, message: "two" })).ok, true, "setup");
+  assert.equal(await finish(await watch()), EXIT_REWAKE);
+  x.session.confirm(() => true, undefined);
+  assert.equal(marks(x), 1, "setup");
+  assert.equal(await finish(await watch()), EXIT_OK);
+  assert.equal(marks(x), 2);
+  assert.deepEqual(x.session.delivered(), [], "and its record is gone");
 });

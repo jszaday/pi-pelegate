@@ -89,11 +89,29 @@ test("help, version, usage errors and the static hook output load the entry's mo
     [["no-such-command"], 64],
     [["hook", "settings"], 0],
     [["hook", "mcp-config"], 0],
-    [["hook", "stop"], 0], // outside a delegated child there is nothing to record
   ] as const) {
     const r = pelegate(t, [...args]);
     assert.equal(r.status, status, `${args.join(" ")}: ${r.stderr}`);
     assert.deepEqual(r.loaded, ENTRY, args.join(" "));
+  }
+});
+
+test("a person's own `hook stop` and `hook prompt` load the owner's files alone, and say nothing", (t) => {
+  // Every turn waits for these two: no settings, hc client, store or typebox.
+  for (const action of ["stop", "prompt"]) {
+    const r = pelegate(t, ["hook", action], { input: STOP_INPUT });
+    assert.deepEqual([r.status, r.stdout, r.stderr], [0, "", ""], action);
+    assert.deepEqual(
+      r.loaded,
+      [
+        ...ENTRY,
+        "adapters/claude-owner-notifier.ts",
+        "adapters/claude-queue.ts",
+        "cli/owner-hook.ts",
+        "store/fs-atomic.ts",
+      ].sort(),
+      action,
+    );
   }
 });
 

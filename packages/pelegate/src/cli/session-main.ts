@@ -17,7 +17,11 @@ import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import { createHcClient } from "../backend/hc-client.ts";
 import { resolveHcEndpoint } from "../backend/hc-endpoint.ts";
-import { openOwnerWakeQueue, ownerWakeKey } from "../adapters/claude-owner-notifier.ts";
+import {
+  openOwnerWakeQueue,
+  OwnerSession,
+  ownerWakeKey,
+} from "../adapters/claude-owner-notifier.ts";
 import { createNodeLaunchHost, nodeEndpointFs, nodeIds } from "../adapters/host.ts";
 import { resolveHostIdentity } from "../adapters/host-identity.ts";
 import { BUNDLED_AGENTS_DIR } from "../definitions/bundled.ts";
@@ -34,9 +38,10 @@ import type { Command, OutputMode } from "./args.ts";
 import type { ChildContext } from "./child-main.ts";
 import type { ChildMcp } from "./child-mcp.ts";
 import { resolveName, type CliSession } from "./config.ts";
-import { keepPeerLabels } from "./hook.ts";
+import { keepPeerLabels, TURN_HOOKS_ENV } from "./hook.ts";
 import { FirstNoticeNotifier, withoutRefusalAlerts, withoutRefusalLogs } from "./notifier.ts";
-import { EXIT_USAGE, runCommand } from "./run.ts";
+import { EXIT_USAGE, HandoffNotifier, runCommand, type RunDeps } from "./run.ts";
+import type { RewakeIo } from "./hook.ts";
 
 /** What `main.ts` resolved before it imported this module. */
 export interface SessionInput {
@@ -59,7 +64,9 @@ export interface SessionInput {
   /** Where stderr text goes. */
   err(text: string): void;
   /** Where `hook rewake` writes the delivered text. */
-  deliver(text: string): void;
+  deliver: RewakeIo["deliver"];
+  /** SessionStart's `source`, from the hook payload. */
+  hookSource?: string;
 }
 
 /**
@@ -207,6 +214,11 @@ export async function runSession(input: SessionInput): Promise<number> {
   // The wake queue is shared by every session in this terminal (/clear changes the session id only).
   const wakeKey = ownerWakeKey({ ...identity, hcEndpoint: endpoint.socketPath });
   const claimWakeGuard = () => claimRewakeGuard(`wake:${wakeKey}`);
+  // Only a non-child `hook rewake` reads the owner wake queue and takes peer messages over.
+  const handoff =
+    command.name === "hook" && command.action === "rewake"
+      ? new HandoffNotifier(withoutRefusalAlerts(printAlert))
+      : undefined;
   // TODO(#62): the peer service's error actions are written for pi users
   // ("run /reload", "start pi inside an hc terminal"); the CLI prints them unchanged.
   const peers = new PeerServiceImpl({
@@ -219,7 +231,7 @@ export async function runSession(input: SessionInput): Promise<number> {
     pelegateVersion: version,
     hc: hook ? keepPeerLabels(hc) : hc,
     store,
-    notifier,
+    notifier: handoff ?? notifier,
     collector: new FilePeerInboxCollector({
       peersRoot: join(dataRoot, "peers"),
       dataRoot,
@@ -227,6 +239,17 @@ export async function runSession(input: SessionInput): Promise<number> {
       settings: () => settings,
     }),
     sessionName: () => name,
+  });
+  // A failure to open the queues (a link under the data root) is reported by rewakeExit as one
+  // stderr line.
+  const ownerDelivery = (notifier: HandoffNotifier): NonNullable<RunDeps["owner"]> => ({
+    session: new OwnerSession(dataRoot, sessionId, (m) => logger.warn(m)),
+    wake: openOwnerWakeQueue(dataRoot, wakeKey, (m) => logger.warn(m)),
+    notifier,
+    markPeer: (id) => store.markProcessed(store.peerInbox(sessionId), "peer", id),
+    inTerminal: endpoint.callerTerminalId !== undefined,
+    ...(env[TURN_HOOKS_ENV] === "1" ? { turnHooks: true } : {}),
+    ...(input.hookSource === undefined ? {} : { source: input.hookSource }),
   });
   try {
     return await runCommand(command, output, {
@@ -248,11 +271,7 @@ export async function runSession(input: SessionInput): Promise<number> {
       deliver,
       claimRewakeGuard,
       claimWakeGuard,
-      // Only a non-child `hook rewake` reads the owner wake queue; a failure to open it (a link
-      // under the data root) is reported by rewakeExit as one stderr line.
-      ...(hook && command.name === "hook" && command.action === "rewake"
-        ? { ownerWake: openOwnerWakeQueue(dataRoot, wakeKey, (m) => logger.warn(m)) }
-        : {}),
+      ...(handoff ? { owner: ownerDelivery(handoff) } : {}),
       serveMcp: async () => {
         const [{ createMcpServer, serveLines }, { mcpTools }, { openOwnerMcp }] = await Promise.all(
           [import("./mcp.ts"), import("./mcp-tools.ts"), import("./owner-main.ts")],
