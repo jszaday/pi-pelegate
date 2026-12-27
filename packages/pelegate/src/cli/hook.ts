@@ -66,7 +66,7 @@ export function hookSettings(paths: { nodePath: string; mainPath: string }): obj
   return { hooks: { SessionStart: [entry], Stop: [entry] } };
 }
 
-export type PeerHc = Pick<HcBackend, "get" | "list" | "label">;
+export type PeerHc = Pick<HcBackend, "get" | "list" | "label" | "serverStatus">;
 
 /**
  * The hc handle `hook rewake` gives the peer service: label removals become no-ops, so the
@@ -81,6 +81,7 @@ export function keepPeerLabels(hc: PeerHc): PeerHc {
   return {
     get: (terminal, signal) => hc.get(terminal, signal),
     list: (params, signal) => hc.list(params, signal),
+    serverStatus: (signal) => hc.serverStatus(signal),
     async label(terminal, labels, signal) {
       if (Object.values(labels).every((value) => value === "")) {
         const live = await hc.get(terminal, signal);

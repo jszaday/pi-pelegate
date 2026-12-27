@@ -1,11 +1,21 @@
 // Peer-inbox retention (amendments M5, R3, R18). `MailboxStore.collect` covers agent mailboxes only;
 // this sweeps `<dataRoot>/peers`: it deletes processed peer messages older than the cutoff from the
 // inboxes of live peers, and removes whole inboxes of sessions with no live labelled terminal once
-// nothing was written to them for `peers.deadInboxGraceMs`.
+// nothing was written to them for `peers.deadInboxGraceMs`, or for `mailbox.retentionMs` when the
+// session is not known to have run under the sweeping hc core.
 //
 // Decisions:
 // - Liveness comes from the caller (PeerService lists hc), because store/ may not talk to hc. The
 //   caller always includes its own session id, so a session never removes its own inbox.
+// - A session missing from the list is only known to be gone if it ran under the listed core: a
+//   data root can be shared with another core (a shared home directory, a second core on this
+//   machine) whose sessions this one cannot see (#379, the rule R17 states for terminals). So each
+//   session's service writes the id of its core to `core.json` in its inbox at start (creating the
+//   inbox) and again before every sweep (`markCore`), which also keeps a live session's inbox recent for the other cores.
+//   An inbox with another id, or none that can be read (an older build, one a sender just created),
+//   is kept for the longer `mailbox.retentionMs`, so storage stays bounded when a core is gone for
+//   good. The write takes no lock: it only ever delays a removal, and a removal decided before it
+//   would have been just as valid an instant earlier.
 // - Confinement: the peers root must resolve (realpath) inside the data root's realpath and must
 //   not itself be a symlink; otherwise nothing is touched and the sweep reports why. Every entry is
 //   checked with lstat: a symlink is refused and reported, never followed or removed (the user
@@ -24,18 +34,32 @@
 //   written to a peer that is still starting (not yet labelled) is not removed under it.
 
 import { lstatSync, readdirSync, realpathSync } from "node:fs";
-import { join, relative, isAbsolute } from "node:path";
+import { basename, dirname, join, relative, isAbsolute } from "node:path";
 import { peerMessage } from "../kinds/peer-message.ts";
 import type { MailboxStore } from "../ports/store.ts";
 import type { Settings } from "../settings/schema.ts";
+import {
+  makeDirectoryDurable,
+  PRIVATE_DIR_MODE,
+  readBoundedRegularFile,
+  writeFileAtomically,
+} from "./fs-atomic.ts";
 import { isNotFound } from "./paths.ts";
+
+/** In a peer inbox: `{ version: 1, coreId }`, the hc core its session last ran under. */
+export const PEER_CORE_FILE = "core.json";
 
 export interface PeerGcInput {
   /** Session ids with a live terminal carrying `pelegate.peer`, plus the caller's own. */
   liveSessionIds: ReadonlySet<string>;
+  /** hc's id for the core that `liveSessionIds` was read from. */
+  coreId: string;
   /** Processed messages created before this epoch-ms time are deleted (`mailbox.retentionMs`). */
   olderThan: number;
-  /** Inboxes of dead sessions last written before this epoch-ms time are removed. */
+  /**
+   * Inboxes of dead sessions of core `coreId` last written before this epoch-ms time are removed;
+   * those of any other core only when also last written before `olderThan`.
+   */
   deadBefore: number;
 }
 
@@ -74,6 +98,27 @@ export class FilePeerInboxCollector {
 
   constructor(options: FilePeerInboxCollectorOptions) {
     this.#o = options;
+  }
+
+  /**
+   * Records the hc core `sessionId` runs under in its inbox, creating the inbox when it has no
+   * message yet. Returns a cause-and-action message when it could not.
+   */
+  markCore(sessionId: string, coreId: string): string | undefined {
+    let path = this.#o.peersRoot;
+    try {
+      makeDirectoryDurable(path, dirname(path), PRIVATE_DIR_MODE);
+      let problem: string | undefined;
+      const root = this.#confinedRoot((message) => (problem = message));
+      if (root === undefined) return problem;
+      path = join(root, basename(this.#o.store.peerInbox(sessionId)));
+      makeDirectoryDurable(path, root, PRIVATE_DIR_MODE);
+      if (lstatSync(path).isSymbolicLink()) return undefined; // The sweep reports it.
+      writeFileAtomically(join(path, PEER_CORE_FILE), JSON.stringify({ version: 1, coreId }));
+      return undefined;
+    } catch (error) {
+      return `Marking peer inbox ${path} with its hc core failed (${describe(error)}), so another hc core on this data directory may remove it early; fix its permissions or free disk space.`;
+    }
   }
 
   collect(input: PeerGcInput): PeerGcReport {
@@ -207,15 +252,31 @@ export class FilePeerInboxCollector {
 
   #removeDead(sessionId: string, path: string, input: PeerGcInput, report: PeerGcReport): void {
     const paths = [path, join(path, peerMessage.storage.directory)];
-    const newest = newestMtime(paths, this.#latest());
-    if (newest >= input.deadBefore) return;
+    const dead = () =>
+      newestMtime(paths, this.#latest()) <
+      (this.#coreOf(path) === input.coreId
+        ? input.deadBefore
+        : Math.min(input.deadBefore, input.olderThan));
+    if (!dead()) return;
     // Re-checked under the inbox's sequence locks: a sender that appended after the check above
-    // (the peer re-registered) makes the inbox newer, and it is kept; so is an inbox whose lock is busy.
-    const removed = this.#o.store.remove(
-      this.#o.store.peerInbox(sessionId),
-      () => newestMtime(paths, this.#latest()) < input.deadBefore,
-    );
+    // (the peer re-registered) makes the inbox newer, and it is kept; so is an inbox whose lock is
+    // busy, and one its session marked for another core meanwhile.
+    const removed = this.#o.store.remove(this.#o.store.peerInbox(sessionId), dead);
     if (removed) report.removedInboxes.push(sessionId);
+  }
+
+  /** The core id recorded in the inbox; undefined when there is none or it cannot be read. */
+  #coreOf(path: string): string | undefined {
+    try {
+      const { bytes } = readBoundedRegularFile(
+        join(path, PEER_CORE_FILE),
+        this.#o.settings().peers.recordMaxBytes,
+      );
+      const value = JSON.parse(bytes.toString("utf8")) as { coreId?: unknown } | null;
+      return typeof value?.coreId === "string" ? value.coreId : undefined;
+    } catch {
+      return undefined; // Unknown keeps the inbox longer, never shorter.
+    }
   }
 }
 
