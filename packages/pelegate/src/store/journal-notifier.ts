@@ -30,7 +30,7 @@ import type { JournalSweepReport } from "../ports/journal-sweep.ts";
 import type { MailboxChange, MailboxChangeSink } from "../ports/store.ts";
 import type { Clock, Logger, TimerHandle } from "../ports/runtime.ts";
 import type { Settings } from "../settings/schema.ts";
-import { createJournalFollower } from "./journal-follower.ts";
+import { createJournalFollower, type WatchDir } from "./journal-follower.ts";
 import { createMigrationLock, journalSeriesLockPath } from "./journal-lock.ts";
 import { emptySweepReport, nodeSeriesLocks, sweepJournal } from "./journal-sweep.ts";
 import { claimProcessLock } from "./lock.ts";
@@ -93,6 +93,8 @@ export interface JournalNotifierOptions {
   /** The pelegate build version, recorded on the registry record. */
   version: string;
   fs?: JournalFs;
+  /** Starts the follower's directory watches (`nodeWatchDir` by default); a test injects a counting wrapper. */
+  watchDir?: WatchDir;
   /**
    * Runs `fn` later, off the store write's call stack: it drains the announce queue. Default
    * `setImmediate`, so the drain runs on the next turn after the write's I/O callbacks. Tests and the
@@ -185,6 +187,7 @@ export function createProcessJournal(options: JournalNotifierOptions): ProcessJo
     clock: options.clock,
     ...(options.logger ? { logger: options.logger } : {}),
     ...(options.fs ? { fs: options.fs } : {}),
+    ...(options.watchDir ? { watchDir: options.watchDir } : {}),
   });
   return {
     notices,

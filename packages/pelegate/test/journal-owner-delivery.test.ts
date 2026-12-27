@@ -10,6 +10,7 @@ import test from "node:test";
 import { KINDS } from "../src/kinds/registry.ts";
 import { createReconcileScheduler } from "../src/services/journal-reconcile.ts";
 import { OwnerWatcher } from "../src/services/owner-watcher.ts";
+import { nodeWatchDir, type WatchDir } from "../src/store/journal-follower.ts";
 import { createProcessJournal } from "../src/store/journal-notifier.ts";
 import { FileMailboxStore } from "../src/store/mailbox.ts";
 import { appendWakesEarly } from "./support/journal-series-fixtures.ts";
@@ -17,11 +18,23 @@ import { addAgent, writeResult } from "./support/messaging-world.ts";
 import { serviceWorld, type ServiceWorld } from "./support/service-harness.ts";
 import { settle } from "./support/status-world.ts";
 import { settingsWith } from "./support/store-fixtures.ts";
+import { waitFor } from "./support/wait.ts";
 
 type Hooks = { after(fn: () => unknown): void };
 
 async function session(t: Hooks) {
   const settings = settingsWith();
+  // Counts the follower's directory-watch events, so a test can wait for one instead of for time.
+  let watchEvents = 0;
+  const watchDir: WatchDir = (dir, onEvent, onError) =>
+    nodeWatchDir(
+      dir,
+      () => {
+        watchEvents++;
+        onEvent();
+      },
+      onError,
+    );
   const base = serviceWorld({ settings });
   t.after(base.cleanup);
   const journal = createProcessJournal({
@@ -33,6 +46,7 @@ async function session(t: Hooks) {
     pid: process.pid,
     version: "test",
     schedule: (fn) => fn(),
+    watchDir,
   });
   t.after(() => journal.close());
   const storeWith = (notices?: typeof journal.notices) =>
@@ -76,6 +90,7 @@ async function session(t: Hooks) {
   const poll = settings.mailbox.watchFallbackPollMs;
   return {
     w,
+    watchEvents: () => watchEvents,
     unannounced,
     agent,
     poll,
@@ -116,15 +131,19 @@ test("an announced result is delivered before the poll interval, through the sam
   await settle();
   const start = s.w.clock.now();
   const bound = s.poll - 2 * step;
+  const eventsBefore = s.watchEvents();
   await writeResult(s.w, s.agent, { text: "announced" });
   if (appendWakesEarly) {
-    // Real time for the watch event to arrive; owner time moves one early-poll spacing at a time.
-    for (let i = 0; i < 100 && s.w.notifier.delivered.length === 0; i++) {
-      await new Promise((r) => setTimeout(r, 20));
-      if (s.w.clock.now() - start + step > bound) break;
-      s.w.clock.advance(i % 5 === 4 ? step : 0);
-      await settle();
-    }
+    // Owner time stands still until the follower's watch reports the append, however long that takes
+    // (the wait is for the event, not for a duration); then one early-poll spacing runs the poll it
+    // asked for, and delivery (real file reads) is awaited. Only owner time is asserted below.
+    await waitFor(() => s.watchEvents() > eventsBefore, {
+      what: "the watch event for the appended notice",
+    });
+    s.w.clock.advance(step);
+    await waitFor(() => s.w.notifier.delivered.length > 0, {
+      what: "the early poll the watch event asked for to deliver the result",
+    });
   } else {
     await s.tick();
   }
