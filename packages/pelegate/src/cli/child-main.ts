@@ -16,6 +16,7 @@ import { join } from "node:path";
 import { parseChildIdentity } from "../adapters/env-reader.ts";
 import { openClaudeQueues, QUEUE_MAX_BYTES, type ClaudeQueues } from "../adapters/claude-queue.ts";
 import { readBoundedRegularFile } from "../store/fs-atomic.ts";
+import { claudeFile } from "../store/paths.ts";
 import type { Clock, Env, SelfIdentity } from "../ports/runtime.ts";
 import {
   BLOCK_DELIVERY_PREFIX,
@@ -75,7 +76,7 @@ export function childIdentityOf(
 }
 
 /** The file the MCP server writes once it has answered `tools/list`; it lives in the mailbox. */
-export const toolsListedMarker = (mailbox: string) => join(mailbox, "claude-tools-listed");
+export const toolsListedMarker = (mailbox: string) => join(mailbox, claudeFile("tools-listed"));
 
 const newDeliveryId = () => randomUUID().replaceAll("-", "").slice(0, DELIVERY_ID_LENGTH);
 
@@ -228,7 +229,7 @@ export interface ChildStop {
 }
 
 /** The consecutive-block counter of `hook stop`; a file in the mailbox, since each hook is a process. */
-const stopBlocksFile = (mailbox: string) => join(mailbox, "claude-stop-blocks");
+const stopBlocksFile = (mailbox: string) => join(mailbox, claudeFile("stop-blocks"));
 
 function readStopBlocks(file: string): number {
   try {

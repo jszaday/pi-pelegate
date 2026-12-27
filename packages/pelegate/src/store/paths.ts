@@ -18,6 +18,15 @@ export function mailboxDirName(scopeId: string, label: string): string {
     .slice(0, MAILBOX_DIR_LENGTH);
 }
 
+/**
+ * What the names of a Claude Code child's own files in its mailbox start with: its queues and marks
+ * (adapters/claude-queue.ts, cli/child-main.ts). A label started again drops every such file.
+ */
+export const CLAUDE_FILE_PREFIX = "claude-";
+
+/** The name of one such file or directory. */
+export const claudeFile = (name: string): string => `${CLAUDE_FILE_PREFIX}${name}`;
+
 /** A peer inbox is one directory named by session id; ids with separators are refused. */
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 

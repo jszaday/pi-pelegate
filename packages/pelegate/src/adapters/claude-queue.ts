@@ -37,6 +37,7 @@ import { randomUUID } from "node:crypto";
 import { lstatSync, readdirSync, renameSync, rmSync, unlinkSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import type { InjectMode } from "../ports/runtime.ts";
+import { claudeFile } from "../store/paths.ts";
 import {
   makeDirectoryDurable,
   readBoundedRegularFile,
@@ -439,10 +440,10 @@ export interface ChildMarks {
 }
 
 function childMarks(mailbox: string): ChildMarks {
-  const started = join(mailbox, "claude-turn-started");
-  const ended = join(mailbox, "claude-turn-ended");
-  const waiting = join(mailbox, "claude-waiting");
-  const watch = join(mailbox, "claude-watch");
+  const started = join(mailbox, claudeFile("turn-started"));
+  const ended = join(mailbox, claudeFile("turn-ended"));
+  const waiting = join(mailbox, claudeFile("waiting"));
+  const watch = join(mailbox, claudeFile("watch"));
   const read = (path: string): string | undefined => {
     try {
       return readBoundedRegularFile(path, QUEUE_MAX_BYTES).bytes.toString("utf8");
@@ -503,21 +504,21 @@ export function openClaudeQueues(
   const real = join(realpathAllowingMissing(dirname(path)), basename(path));
   return {
     injections: new FileQueue({
-      directory: join(real, "claude-injections"),
+      directory: join(real, claudeFile("injections")),
       parse: parseInjection,
       anchor: real,
       keepUnreadable: true,
       ...(warn ? { warn } : {}),
     }),
     settled: new FileQueue({
-      directory: join(real, "claude-settled"),
+      directory: join(real, claudeFile("settled")),
       parse: parseSettled,
       anchor: real,
       keepUnreadable: true,
       ...(warn ? { warn } : {}),
     }),
     reports: new FileQueue({
-      directory: join(real, "claude-reports"),
+      directory: join(real, claudeFile("reports")),
       parse: parseOwnerWake,
       anchor: real,
       keepUnreadable: true,

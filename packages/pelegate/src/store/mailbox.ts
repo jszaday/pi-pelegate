@@ -66,6 +66,7 @@ import {
 } from "./lock.ts";
 import { FileSweepLease } from "./sweep-lease.ts";
 import {
+  CLAUDE_FILE_PREFIX,
   byteLength,
   isNotFound,
   isSessionId,
@@ -501,6 +502,10 @@ export class FileMailboxStore implements MailboxStore {
       for (const name of listNames(join(path, directory)))
         if (parseRecordFileName(name)) unlinkIfPresent(join(path, directory, name));
     }
+    // A Claude child's queues and marks: its texts, reports and turn marks are the earlier run's.
+    for (const name of listNames(path))
+      if (name.startsWith(CLAUDE_FILE_PREFIX))
+        rmSync(join(path, name), { recursive: true, force: true });
     // A fresh start: the rejected records were already reported when they were quarantined.
     rmSync(join(path, REJECTED_DIR), { recursive: true, force: true });
     this.#announce(path, { kind: "reset" }, performance.now());
