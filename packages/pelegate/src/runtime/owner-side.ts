@@ -11,7 +11,15 @@ import { KINDS } from "../kinds/registry.ts";
 import type { AgentDefinition, DefinitionCatalog, OwnerTools } from "../ports/definitions.ts";
 import type { OwnAuthority } from "../ports/approval.ts";
 import type { HcBackend } from "../ports/hc.ts";
-import type { Clock, Env, IdGen, Logger, Notifier, SignalProcess } from "../ports/runtime.ts";
+import type {
+  Clock,
+  Env,
+  IdGen,
+  Logger,
+  Notifier,
+  SelfIdentity,
+  SignalProcess,
+} from "../ports/runtime.ts";
 import type { Outcome, PeerService } from "../ports/services.ts";
 import { RegistryAttribution } from "../store/journal-attribution.ts";
 import type { ReconcileScheduler } from "../ports/journal-reconcile.ts";
@@ -30,6 +38,7 @@ import { RecoveryService } from "../services/recovery.ts";
 import { RetentionLifecycle } from "../services/retention.ts";
 import type { CommonDeps } from "../services/shared/deps.ts";
 import { fail } from "../services/shared/outcome.ts";
+import { listOwnedAgents } from "../services/shared/owned-agents.ts";
 import { StatusTrackerService } from "../services/status-tracker.ts";
 import { FileEvidenceStore } from "../store/evidence.ts";
 import { claimProcessLock, ProcessLockOccupiedError } from "../store/lock.ts";
@@ -156,6 +165,46 @@ export function peersForChildren(): PeerService {
       ),
     );
   return { start: async () => undefined, stop: async () => undefined, list: out, message: out };
+}
+
+/** Lifecycles in which an agent with an active request is still working. */
+export const LIVE: ReadonlySet<string> = new Set([
+  "starting",
+  "accepted",
+  "running",
+  "awaiting-owner",
+]);
+
+/** True while an agent this child launched is still working or its result is not yet delivered. */
+export function hasOpenDelegations(
+  stores: Pick<Stores, "store">,
+  identity: Pick<SelfIdentity, "scopeId" | "sessionId">,
+): boolean {
+  const { store } = stores;
+  return listOwnedAgents(store, identity).entries.some(
+    (entry) =>
+      (entry.state.activeRequestId !== undefined && LIVE.has(entry.state.lifecycle)) ||
+      store
+        .list(entry.mailbox, ["result"])
+        .some((r) => !store.isProcessed(entry.mailbox, "owner", r.record.id)),
+  );
+}
+
+/**
+ * Whether this child gets the owner tools and services (R19): only the owner's bootstrap decides
+ * its depth. Without a readable bootstrap it fails closed and says why.
+ */
+export function ownerToolsAllowed(
+  bootstrap: { depth: number } | undefined,
+  settings: Pick<Settings, "delegation">,
+): { allowed: boolean; problem?: string } {
+  if (bootstrap === undefined)
+    return {
+      allowed: false,
+      problem:
+        "pelegate could not read the owner's bootstrap record for this agent, so its depth is unknown and it may not delegate. Ask the owner to stop this agent and start it again.",
+    };
+  return { allowed: bootstrap.depth < settings.delegation.maxAgentDepth };
 }
 
 // TODO(#44): P3. A crashed holder's `delivery-<sha>` lock directory stays when its mailbox is collected before the next claim (bounded by crashes). Act when locks/ growth is observed, or when a locks sweep is added for assignment locks too.

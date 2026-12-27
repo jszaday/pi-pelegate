@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ownerToolsAllowed } from "../src/runtime/child-root.ts";
+import { ownerToolsAllowed } from "@jszaday/pelegate/runtime/owner-side";
 import { DEFAULTS } from "@jszaday/pelegate/settings/schema";
 
 test("owner tools follow the owner's bootstrap depth, never a fallback (R19)", () => {

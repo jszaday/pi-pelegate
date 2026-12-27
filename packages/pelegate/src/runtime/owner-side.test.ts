@@ -4,11 +4,12 @@ import { join } from "node:path";
 import test from "node:test";
 import { serviceWorld, type ServiceWorld } from "../../test/support/service-harness.ts";
 import type { MailboxChange } from "../ports/store.ts";
-import { agentState } from "../../test/support/store-fixtures.ts";
+import { OWNER_SESSION_ID } from "../../test/support/service-harness.ts";
+import { agentState, result, uuid } from "../../test/support/store-fixtures.ts";
 import { randomUUID } from "node:crypto";
 import { createProcessJournal } from "../store/journal-notifier.ts";
 import { FileOwnerPresence } from "../store/owner-presence.ts";
-import { buildStores, OwnerSide, type OwnerSideInput } from "./owner-side.ts";
+import { buildStores, hasOpenDelegations, OwnerSide, type OwnerSideInput } from "./owner-side.ts";
 
 /** The process journal a composition root builds, over the world's data root. */
 function processJournal(t: { after(fn: () => unknown): void }, w: ServiceWorld) {
@@ -158,4 +159,25 @@ test("owner side: it claims its session on recovery and releases it when the ser
   assert.equal(another.judge(w.identity.sessionId), "alive");
   await side.stopServices();
   assert.equal(another.judge(w.identity.sessionId), "dead");
+});
+
+test("open delegations: a working child and an unread result are open, a read one is not", async (t) => {
+  const w = serviceWorld();
+  t.after(w.cleanup);
+  const { scopeId } = w.identity;
+  const box = w.store.locate(scopeId, "worker");
+  w.store.claim(box)();
+  const state = agentState({ ownerSessionId: OWNER_SESSION_ID, scopeId });
+  const open = () => hasOpenDelegations({ store: w.store }, w.identity);
+  assert.equal(open(), false, "no children");
+
+  w.store.writeState(box, { ...state, lifecycle: "running", activeRequestId: uuid(1) });
+  assert.equal(open(), true, "working child");
+  w.store.writeState(box, { ...state, lifecycle: "settled" });
+  assert.equal(open(), false, "settled child without a result");
+
+  await w.store.append(box, "result", { ...result(2, uuid(1)), scopeId });
+  assert.equal(open(), true, "unread result");
+  await w.store.markProcessed(box, "owner", uuid(2));
+  assert.equal(open(), false, "read result");
 });

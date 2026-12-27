@@ -31,13 +31,7 @@
 
 import { CHILD_TOOLS } from "@jszaday/pelegate/child-tools/registry";
 import { hasLaunchMarker, launchModel, PI_LAUNCH_MARKER } from "@jszaday/pelegate/core/launch-args";
-import type {
-  BackgroundTasks,
-  ChildSession,
-  Clock,
-  Logger,
-  SelfIdentity,
-} from "@jszaday/pelegate/ports/runtime";
+import type { BackgroundTasks, ChildSession, Clock, Logger } from "@jszaday/pelegate/ports/runtime";
 import type { AgentView } from "@jszaday/pelegate/ports/services";
 import type {
   ChildToolContext,
@@ -50,7 +44,6 @@ import type { Settings } from "@jszaday/pelegate/settings/schema";
 import { ChildRuntime, type RetirementHost } from "@jszaday/pelegate/services/child-runtime";
 import type { CommonDeps } from "@jszaday/pelegate/services/shared/deps";
 import { fail } from "@jszaday/pelegate/services/shared/outcome";
-import { listOwnedAgents } from "@jszaday/pelegate/services/shared/owned-agents";
 import { COMMON_TOOLS } from "@jszaday/pelegate/tools/common-registry";
 import { TOOLS } from "@jszaday/pelegate/tools/registry";
 import { createChildStatusWidget, type StatusWidgetController } from "../ui/index.ts";
@@ -70,6 +63,8 @@ import {
   defaultRuntimeKey,
   alertingLogger,
   boundedWait,
+  hasOpenDelegations,
+  ownerToolsAllowed,
   runSteps,
   startFailed,
   stayInactive,
@@ -92,7 +87,6 @@ import {
   type PiRootHost,
   type RootDeps,
   type SessionBase,
-  type Stores,
 } from "./owner-root.ts";
 
 /** The child's pi session as the root needs it: the port plus teardown and pre-compaction events. */
@@ -118,8 +112,6 @@ export interface ChildRootDeps extends RootDeps {
   backgroundTasks?(pi: PiRootHost): BackgroundTasks;
 }
 
-const LIVE = new Set(["starting", "accepted", "running", "awaiting-owner"]);
-
 /** Services a child at the depth limit hands its tools: every call says why it cannot delegate. */
 function depthLimited(): OwnerServices {
   const out = async () =>
@@ -141,38 +133,6 @@ function depthLimited(): OwnerServices {
     inspection: { listAgents: out, inspect: out, transcript: out, readEvidence: out },
     peers: peersForChildren(),
   };
-}
-
-/** True while an agent this child launched is still working or its result is not yet delivered. */
-export function hasOpenDelegations(
-  stores: Pick<Stores, "store">,
-  identity: Pick<SelfIdentity, "scopeId" | "sessionId">,
-): boolean {
-  const { store } = stores;
-  return listOwnedAgents(store, identity).entries.some(
-    (entry) =>
-      (entry.state.activeRequestId !== undefined && LIVE.has(entry.state.lifecycle)) ||
-      store
-        .list(entry.mailbox, ["result"])
-        .some((r) => !store.isProcessed(entry.mailbox, "owner", r.record.id)),
-  );
-}
-
-/**
- * Whether this child gets the owner tools and services (R19): only the owner's bootstrap decides
- * its depth. Without a readable bootstrap it fails closed and says why.
- */
-export function ownerToolsAllowed(
-  bootstrap: { depth: number } | undefined,
-  settings: Pick<Settings, "delegation">,
-): { allowed: boolean; problem?: string } {
-  if (bootstrap === undefined)
-    return {
-      allowed: false,
-      problem:
-        "pelegate could not read the owner's bootstrap record for this agent, so its depth is unknown and it may not delegate. Ask the owner to stop this agent and start it again.",
-    };
-  return { allowed: bootstrap.depth < settings.delegation.maxAgentDepth };
 }
 
 interface ChildParts {

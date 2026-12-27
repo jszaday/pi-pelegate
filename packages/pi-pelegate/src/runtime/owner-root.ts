@@ -97,6 +97,8 @@ export {
   buildStores,
   deliveryClaimer,
   deliveryLockPath,
+  hasOpenDelegations,
+  ownerToolsAllowed,
   peersForChildren,
   prefixed,
   ownerToolsFor,
