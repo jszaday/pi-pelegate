@@ -6,6 +6,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { LEFTOVER_NOTICE_TYPE } from "../../src/adapters/pi-bg-leftovers.ts";
 import { SMOKE, SMOKE_BG } from "./config.ts";
 import type { IsolatedEnv } from "./env.ts";
 import { check, entryText, readJsonl, walk, type SessionEntry } from "./files.ts";
@@ -92,6 +93,15 @@ export async function runBgScenario(ctx: BgContext): Promise<void> {
     `the stop report does not say the worker exited without being killed: ${stopText}`,
   );
   log(`stop report ok: names ${taskId}, worker not killed`);
+
+  // The worker was told that unadopted leftovers are stopped, and that it may adopt them (#58).
+  const told = walk(join(iso.dirs.agentDir, "sessions"), ".jsonl")
+    .flatMap(readJsonl)
+    .some(
+      (e) =>
+        e.customType === LEFTOVER_NOTICE_TYPE && entryText(e).includes("adopt it with bg_adopt"),
+    );
+  check(told, `no session holds pelegate's ${LEFTOVER_NOTICE_TYPE} notice naming bg_adopt`);
 
   // The task ran its TERM trap.
   check(existsSync(ctx.logFile), `the task never wrote ${ctx.logFile}: its command did not start`);

@@ -56,6 +56,7 @@ import { TOOLS } from "@jszaday/pelegate/tools/registry";
 import { createChildStatusWidget, type StatusWidgetController } from "../ui/index.ts";
 import { approvalToolsFromEnv, parseChildIdentity } from "@jszaday/pelegate/adapters/env-reader";
 import type { ProcessJournal } from "@jszaday/pelegate/store/journal-notifier";
+import { announceLeftovers, leftoverNotice } from "../adapters/pi-bg-leftovers.ts";
 import { PiBgTasks } from "../adapters/pi-bg-tasks.ts";
 import { PiChildSession, type PiChildSessionOptions } from "../adapters/pi-child-session.ts";
 import { installToolApprovalGate } from "../adapters/pi-tool-approval.ts";
@@ -405,6 +406,11 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
           base.notifier,
         );
         current.tools.refresh();
+        // After the refresh, so the active tools are the child's own (#58).
+        const notice = leftoverNotice(deps.env.PI_BG_LEFTOVERS, pi, (p) =>
+          deps.endpointFs.readText(p),
+        );
+        announceLeftovers(session.retirement, identity.sessionId, notice);
         parts.widget?.refresh();
       };
 
