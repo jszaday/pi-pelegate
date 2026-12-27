@@ -1687,6 +1687,75 @@ test("interrupt #478: after the text was sent, a normal end settles even with th
   assert.equal(fx.session.injections.length, 2);
 });
 
+test("interrupt #478: an unreadable interrupt listing at a normal end does not lose the result", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  const list = fx.w.store.list.bind(fx.w.store);
+  let failures = 1;
+  fx.w.store.list = ((mailbox, kinds, options) => {
+    if (kinds?.join() === "interrupt" && failures-- > 0) throw new Error("input/output error");
+    return list(mailbox, kinds, options);
+  }) as typeof fx.w.store.list;
+  await fx.settle({ aborted: false, finalText: "the answer" });
+  assert.deepEqual(
+    fx.results().map((r) => (r as ResultRecord).text),
+    ["the answer"],
+  );
+});
+
+/** Lets every retry of a continuation that cannot be sent run out. */
+async function exhaustSends(fx: Awaited<ReturnType<typeof fixture>>): Promise<void> {
+  const { childRetryMs, resultWriteMaxAttempts } = fx.rt.effectiveSettings().mailbox;
+  for (let i = 0; i <= resultWriteMaxAttempts; i++) {
+    await fx.w.clock.advanceAsync(childRetryMs);
+    await fx.rt.whenIdle();
+  }
+}
+
+for (const seen of ["seen before", "first seen when"] as const)
+  test(`interrupt #478: a text ${seen} the run ends and never sent leaves the run its result`, async (t) => {
+    const session = new FlakySession("child-session");
+    const fx = await fixture(t, { session });
+    ready(fx.startup);
+    session.failSends = Number.MAX_SAFE_INTEGER;
+    if (seen === "seen before") {
+      session.idle = false;
+      await fx.send.interrupt(fx.firstRequest, "do this instead");
+      await fx.rt.poll();
+      session.idle = true;
+    } else await fx.send.interrupt(fx.firstRequest, "do this instead");
+    await fx.settle({ aborted: false, finalText: "made without the correction" });
+    await exhaustSends(fx);
+    const [result, ...rest] = fx.results() as ResultRecord[];
+    assert.deepEqual(rest, []);
+    assert.equal(result!.outcome, "completed");
+    assert.equal(result!.text, "made without the correction");
+    const notices = fx.owner() as OwnerMessageRecord[];
+    assert.equal(notices.length, 1);
+    assert.match(notices[0]!.text, /was not applied.*without it.*resume_agent/is);
+    assert.equal(fx.state().pendingInterrupt, undefined);
+    assert.equal(fx.state().interruptNotice, undefined);
+  });
+
+test("interrupt #478: a run's result kept after a failed send still waits for delegated work", async (t) => {
+  const session = new FlakySession("child-session");
+  let working = true;
+  const fx = await fixture(t, { session, deps: { shouldDeferSettle: () => working } });
+  ready(fx.startup);
+  session.failSends = Number.MAX_SAFE_INTEGER;
+  session.idle = false;
+  await fx.send.interrupt(fx.firstRequest, "do this instead");
+  await fx.rt.poll();
+  session.idle = true;
+  await fx.settle({ aborted: false, finalText: "made without the correction" });
+  await exhaustSends(fx);
+  assert.equal(fx.results().length, 0);
+  assert.equal(fx.owner().length, 1, "the owner is told without waiting");
+  working = false;
+  await fx.settle({ aborted: false, finalText: "with the reports" });
+  assert.equal((fx.results()[0] as ResultRecord).text, "with the reports");
+});
+
 test("interrupt: a bare abort with no interrupt record is an interrupted result", async (t) => {
   const fx = await fixture(t);
   ready(fx.startup);

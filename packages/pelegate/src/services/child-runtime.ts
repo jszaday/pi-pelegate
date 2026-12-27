@@ -330,6 +330,9 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
   #interrupt: LiveInterrupt | undefined;
   /** The dropped-interrupt notice this process wrote, should clearing it from the state fail. */
   #noticeWritten: string | undefined;
+  #noticeSending: Promise<void> | undefined;
+  /** The last run that ended by itself with an interrupt's text still to be sent (#478). */
+  #endedRun: Parameters<Parameters<ChildSession["onSettled"]>[0]>[0] | undefined;
   readonly #injected = new Set<string>();
   readonly #processed = new Set<string>();
   /**
@@ -964,7 +967,14 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
    * Writes the owed notice. A failure leaves it in the state for the next pass or start and holds
    * nothing else up. A clear that fails after the write repeats the message at most once per process.
    */
-  async #sendInterruptNotice(notice: NonNullable<AgentState["interruptNotice"]>): Promise<void> {
+  #sendInterruptNotice(notice: NonNullable<AgentState["interruptNotice"]>): Promise<void> {
+    // A pass and a settle may both find it owed: it is written by one of them.
+    return (this.#noticeSending ??= this.#writeNotice(notice).finally(
+      () => (this.#noticeSending = undefined),
+    ));
+  }
+
+  async #writeNotice(notice: NonNullable<AgentState["interruptNotice"]>): Promise<void> {
     try {
       if (this.#noticeWritten !== notice.text) {
         await this.#tellOwner(notice.text, notice.requestId);
@@ -1854,6 +1864,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         // this send never overtakes a launch turn.
         this.#deps.session.sendUserMessage(live.text, "prompt");
         live.sent = true;
+        this.#endedRun = undefined;
       } catch (error) {
         live.attempts++;
         if (live.attempts >= max) {
@@ -1862,7 +1873,9 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
           this.#deps.logger.error("child-runtime: interrupt continuation failed", {
             error: errorText(error),
           });
-          this.#queueFinish({ aborted: true });
+          if (this.#endedRun)
+            this.#settleWithoutInterrupt(this.#endedRun, live.requestId, errorText(error));
+          else this.#queueFinish({ aborted: true });
           return;
         }
         this.#guard.setTimeout(
@@ -1950,17 +1963,14 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     // the next turn, as a steer that waits at the end of a run is, and the result comes after it.
     const live = this.#interrupt;
     if (marker && live?.recordId === marker.recordId && (info.aborted || !live.sent)) {
+      this.#endedRun = info.aborted ? undefined : info;
       this.#continueInterrupt();
       return;
     }
     if (!marker) {
       // The run can end, hc's Esc included, before the watcher saw the record: process it now.
-      const queued = this.#deps.store
-        .list(this.#mailbox, ["interrupt"])
-        .find(
-          (s) => !this.#isProcessed(s.record.id) && s.record.requestId === state.activeRequestId,
-        );
-      if (queued) {
+      if (this.#unseenInterrupt(state.activeRequestId, info.aborted)) {
+        this.#endedRun = info.aborted ? undefined : info;
         await this.#tick();
         return;
       }
@@ -1968,6 +1978,64 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     if (this.#deps.shouldDeferSettle?.()) return;
     this.#interrupt = undefined;
     await this.#finish(info, state);
+  }
+
+  /** Whether an interrupt for `requestId` is in the mailbox that no pass has delivered yet. */
+  #unseenInterrupt(requestId: string, aborted: boolean): boolean {
+    try {
+      return this.#deps.store
+        .list(this.#mailbox, ["interrupt"])
+        .some((s) => !this.#isProcessed(s.record.id) && s.record.requestId === requestId);
+    } catch (error) {
+      // An aborted run has no result to lose, and settling it would end a request still to continue.
+      if (aborted) throw error;
+      this.#deps.logger.warn(
+        "child-runtime: the interrupts could not be read at the end of a run, so its result is handed back; an interrupt still waiting is refused, and the owner can start a new request",
+        { requestId, error: errorText(error) },
+      );
+      return false;
+    }
+  }
+
+  /**
+   * The text of an interrupt could not be sent after a run that had ended by itself: that run's
+   * result is handed back, as it would have been, and the owner is told the text is not in it.
+   */
+  #settleWithoutInterrupt(
+    ended: Parameters<Parameters<ChildSession["onSettled"]>[0]>[0],
+    requestId: string,
+    cause: string,
+  ): void {
+    const notice = {
+      requestId,
+      text: boundText(
+        `Your interrupt was not applied: its text could not be sent to this agent, and the result of the request is from the run without it. If it still applies, send it as a new request with resume_agent. Cause: ${cause}`,
+        this.#settings.mailbox.payloadLimitBytes,
+      ),
+    };
+    try {
+      this.#mutate((s) => ({
+        ...without(s, "pendingInterrupt"),
+        interruptNotice: owedNotice(s, notice),
+      }));
+    } catch (error) {
+      this.#deps.logger.warn(
+        "child-runtime: the owner could not be told that an interrupt was not applied; send it as a new request",
+        { requestId, error: errorText(error) },
+      );
+    }
+    // The notice first: an owner may close this agent as soon as it has the result.
+    this.#chain = this.#chain
+      .then(async () => {
+        const owed = this.#readState()?.interruptNotice;
+        if (owed) await this.#sendInterruptNotice(owed);
+      })
+      .catch((error: unknown) =>
+        this.#deps.logger.error("child-runtime: finishing the request failed", {
+          error: errorText(error),
+        }),
+      );
+    this.#queueSettle(ended);
   }
 
   /** Tells the owner what a turn concluded after the result was already written; no new record kind. */
