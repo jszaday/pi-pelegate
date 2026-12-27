@@ -865,6 +865,7 @@ test("#444: a denial passed back to the approver says whose decision it is, ahea
   const notice = /Your owner agent decided this, not the user, .* is not user approval/;
   assert.match(message, notice);
   assert.ok(message.indexOf("go ahead") > message.search(notice), message);
+  assert.ok(message.endsWith(`The call was ${up.cause}.`), message);
   // Negative control: a cause pelegate wrote claims no owner decision.
   up = { outcome: "expired", cause: "your owner did not answer in time" };
   const expired = await approve();

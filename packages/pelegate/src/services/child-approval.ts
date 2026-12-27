@@ -149,7 +149,7 @@ export class ToolApprovals implements ToolApprovalGate {
         return { allow: true };
       case "denied":
         return deny(
-          `The call to ${tool} was not run. ${OWNER_DENIAL_NOTICE} It was ${decidedText("denied", end.by)}: ${end.reason}. Do not retry the same call; do the work another way, or ask your owner with await_owner if you need it.`,
+          `The call to ${tool} was not run. Do not retry the same call; do the work another way, or ask your owner with await_owner if you need it. ${OWNER_DENIAL_NOTICE} The call was ${decidedText("denied", end.by)}: ${end.reason}`,
         );
       case "expired":
         return deny(
@@ -169,7 +169,11 @@ export class ToolApprovals implements ToolApprovalGate {
       case "approved":
         return { outcome: "approved" };
       case "denied":
-        return { outcome: "denied", cause: `${decidedText("denied", end.by)}: ${end.reason}` };
+        // Quoted: the caller's action line follows this cause, so the reason needs a visible end.
+        return {
+          outcome: "denied",
+          cause: `${decidedText("denied", end.by)}: ${JSON.stringify(end.reason)}`,
+        };
       case "expired":
         return {
           outcome: "expired",

@@ -269,7 +269,7 @@ for (const [name, definition, leafApproval] of [
     );
     await l.world.until(() => refused !== undefined);
     assert.equal(refused!.isError, true);
-    assert.match(refused!.text, /denied by owner agent .*: keep it/);
+    assert.match(refused!.text, /denied by owner agent .*: "keep it"/);
     assert.equal(next.verdict, "pending");
     await l.world.drive(
       l.answer(l.mid, { agent: "leaf", decision: "deny", approvalId: second.approvalId }),

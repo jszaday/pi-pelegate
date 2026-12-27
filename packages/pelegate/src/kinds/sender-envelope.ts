@@ -72,7 +72,9 @@ const INVISIBLE = String.raw`\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u{2800
 // - the two joiners (emoji sequences, Persian and Indic spelling);
 // - the two selectors that pick the text or emoji form of a character;
 // - one variation selector right after the letter it varies, a Han character or a Mongolian letter.
-//   A selector anywhere else, or a second one, shows nothing and could carry hidden data;
+//   A selector anywhere else, or a second one, shows nothing and could carry hidden data.
+//   Accepted limit: one selector after each of many such characters still passes, so a long enough
+//   name can carry hidden data that way; telling which pairs are registered would take a table;
 // - the tag characters that spell the flags of England, Scotland and Wales, only as those whole
 //   sequences (FLAG). Tag characters mirror ASCII, so elsewhere they can hide text.
 const UNPRINTABLE = String.raw`(?![\u{200c}\u{200d}\u{fe0e}\u{fe0f}]|(?<=\p{Script=Han})[\u{fe00}-\u{fe02}\u{e0100}-\u{e01ef}]|(?<=(?![\u{180b}-\u{180f}])\p{Script=Mongolian})[\u{180b}-\u{180d}\u{180f}])[${INVISIBLE}\p{Zl}\p{Zp}]`;
