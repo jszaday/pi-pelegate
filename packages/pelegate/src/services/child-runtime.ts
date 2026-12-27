@@ -189,12 +189,12 @@ export interface ChildRuntimeDeps extends CommonDeps {
   kinds?: readonly AnyKindDef[];
 }
 
-/** A startup refusal: the stage it belongs to, its cause and the action. */
 const NO_BOOTSTRAP =
   "The mailbox has no bootstrap record, so there is nothing to start from; the owner may have withdrawn this launch.";
 const NO_BOOTSTRAP_ACTION =
   "If it did, close this terminal; otherwise ask the owner to stop this agent and start it again.";
 
+/** A startup refusal: the stage it belongs to, its cause and the action. */
 class StartupFailure extends Error {
   readonly stage: StartupStage;
   readonly action: string;

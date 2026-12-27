@@ -15,6 +15,7 @@ import {
   lifecycleWorld,
   type LifecycleWorld,
 } from "../support/lifecycle-world.ts";
+import { definition } from "../support/delegation-world.ts";
 import { entryOf, mailboxes, recordsOf } from "./support/crash2-world.ts";
 
 /** hc stalls: the next `terminal.run` times out unperformed; `resume` then performs it, late. */
@@ -189,12 +190,13 @@ async function useNamedTools(
   world: LifecycleWorld,
   error: { message: string; action: string },
   result: boolean,
+  harness: "pi" | "claude" = "pi",
 ) {
   await world.flush(8);
   const text = `${error.message} ${error.action}`;
   assert.deepEqual([...new Set(text.match(/\b[a-z]+(?:_[a-z]+)*_agents?(?:_[a-z]+)?\b/g))].sort(), [
     "list_agents",
-    "read_agent_transcript",
+    ...(harness === "pi" ? ["read_agent_transcript"] : []),
     ...(result ? [] : ["stop_agent"]),
   ]);
   assert.match(text, /list_agents with include_finished: true/);
@@ -206,8 +208,11 @@ async function useNamedTools(
     entries: [],
     truncated: false,
   });
-  const transcript = expectOk(await world.drive(inspection.transcript("late")));
-  assert.equal(transcript.label, "late");
+  if (harness === "pi") {
+    assert.match(text, /if a session file was saved/);
+    const transcript = expectOk(await world.drive(inspection.transcript("late")));
+    assert.equal(transcript.label, "late");
+  }
   const listing = expectOk(
     await world.drive(inspection.listAgents(undefined, { includeFinished: true })),
   );
@@ -706,3 +711,18 @@ test("a withdrawn resume's late child of another version leaves the earlier outc
   assert.deepEqual(child.session.injections, []);
   assert.deepEqual(world.w.store.readStartup(mailbox), outcome);
 });
+
+for (const ran of ["finished", "started"] as const)
+  test(`a kept Claude Code child names no transcript tool (${ran})`, async (t) => {
+    const world = await startedWorld(t);
+    world.catalog.defs.set("claudey", definition("claudey", { harness: "claude" }));
+    loseReplyListed(world, ran, "finished");
+    const error = expectFailure(
+      await world.drive(
+        world.owner.delegation.delegate({ definition: "claudey", task: "job", label: "late" }),
+      ),
+      "launch_failed",
+    );
+    assert.match(error.message, /The agent ran/);
+    await useNamedTools(world, error, ran === "finished", "claude");
+  });

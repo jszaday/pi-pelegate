@@ -179,16 +179,25 @@ interface StartSign {
 
 /**
  * What the failure says about a kept mailbox. Rollback removed the terminal, so inspect_agent
- * cannot read it, and list_agents hides an agent whose result was delivered unless asked.
+ * cannot read it, and list_agents hides an agent whose result was delivered unless asked. A Claude
+ * Code child has no session file for read_agent_transcript (#74).
  */
-function keptNotice(r: { label: string; runId: string }, started: StartSign): string {
+function keptNotice(r: Reserved, started: StartSign): string {
   const { label, runId } = r;
   if (started.unsure)
     return ` The agent may have run before this failure: ${started.found}. The launch was not withdrawn and its mailbox is kept. Run id ${runId}.`;
+  const transcript =
+    r.target.definition.frontmatter.harness === "claude"
+      ? ""
+      : `read_agent_transcript ${label} shows what it did if a session file was saved.`;
   const left = started.result
-    ? `Its result is kept and reaches you as a result:${label} message; read_agent_transcript ${label} shows what it did.`
-    : `It left no result; read_agent_transcript ${label} shows what it did. If list_agents with include_finished: true shows it as still working, run stop_agent for ${label}.`;
-  return ` The agent ran before this failure: a child of this run had already started (${started.found}), so the launch was not withdrawn and its mailbox is kept. ${left} Run id ${runId}.`;
+    ? [`Its result is kept and reaches you as a result:${label} message.`, transcript]
+    : [
+        "It left no result.",
+        transcript,
+        `If list_agents with include_finished: true shows it as still working, run stop_agent for ${label}.`,
+      ];
+  return ` The agent ran before this failure: a child of this run had already started (${started.found}), so the launch was not withdrawn and its mailbox is kept. ${left.filter(Boolean).join(" ")} Run id ${runId}.`;
 }
 
 /** What a launch has reserved, for the wait and for rollback. */

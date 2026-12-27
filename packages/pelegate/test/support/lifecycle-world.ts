@@ -404,7 +404,11 @@ export class LifecycleWorld {
   ): DelegationDeps {
     const host: LaunchHost = {
       resolveCommand: async (command) =>
-        command === this.w.settings.launch.piCommand ? PI_PATH : undefined,
+        command === this.w.settings.launch.piCommand
+          ? PI_PATH
+          : command === this.w.settings.launch.claudeCommand
+            ? "/opt/claude/bin/claude"
+            : undefined,
       pathKind: async (path) =>
         path === WORK_DIR || path === this.sessionDir ? "directory" : "missing",
     };
@@ -420,6 +424,7 @@ export class LifecycleWorld {
       host,
       ownerEnv: { PATH: "/usr/bin" },
       extensionPath: EXTENSION_PATH,
+      claudeRuntime: { nodePath: "/usr/bin/node", mainPath: "/opt/pelegate/src/cli/main.ts" },
       asLeaf: (d) => {
         const { agents: _agents, ...rest } = d.frontmatter;
         return { ...d, frontmatter: rest };
