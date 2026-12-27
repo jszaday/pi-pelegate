@@ -89,7 +89,13 @@ import type { JournalBatch, JournalFollower } from "../ports/journal-follower.ts
 import type { ReconcileScan, ReconcileScheduler } from "../ports/journal-reconcile.ts";
 import type { AgentLifecycle, AgentState, UsageTotals } from "../ports/records.ts";
 import type { Notifier, TimerHandle } from "../ports/runtime.ts";
-import type { MailboxEntry, MailboxId, MailboxStore, SessionReader } from "../ports/store.ts";
+import type {
+  MailboxEntry,
+  MailboxId,
+  SettleClaimHeld,
+  MailboxStore,
+  SessionReader,
+} from "../ports/store.ts";
 import type {
   AgentStatus,
   AgentViewRow,
@@ -117,7 +123,12 @@ import {
   type ResumableAgent,
   spendNotice,
 } from "./status-attention.ts";
-import { type DeadFacts, settleChanged, settleDeadAgent } from "./status-exit.ts";
+import {
+  type DeadFacts,
+  describeHeldClaim,
+  settleChanged,
+  settleDeadAgent,
+} from "./status-exit.ts";
 import { type MailboxView, readMailboxView } from "./status-facts.ts";
 import { MailboxRecordCache } from "./status-records.ts";
 
@@ -232,8 +243,12 @@ export class StatusTrackerService implements StatusTracker {
   readonly #interrupted = new Set<string>();
   readonly #turnBaseline = new Map<string, number>();
   readonly #settling = new Set<string>();
-  /** The last settle failure logged for a run, so a failure that stays is logged once. */
-  readonly #settleFailed = new Map<string, string>();
+  /** Runs whose settle failure is logged: its text can change at every try (a temporary name). */
+  readonly #settleFailed = new Set<string>();
+  /** Runs whose owner has been told that the settle does not get through. */
+  readonly #settleAlerted = new Set<string>();
+  /** Runs whose settle claim is held, by whom and since when. */
+  readonly #settleHeld = new Map<string, { pid: number | undefined; since: number }>();
   readonly #lossBatch = new Map<string, { agent: ResumableAgent; reason: string }>();
   #lossTimer: { cancel(): void } | undefined;
   #scanning = false;
@@ -304,6 +319,8 @@ export class StatusTrackerService implements StatusTracker {
     this.#blockedSince.clear();
     this.#settling.clear();
     this.#settleFailed.clear();
+    this.#settleAlerted.clear();
+    this.#settleHeld.clear();
     this.#scanning = false;
     this.#loadKey = undefined;
     this.#changed.clear();
@@ -1546,7 +1563,8 @@ export class StatusTrackerService implements StatusTracker {
       );
       if (outcome.marked && dead.reason != null && HOLDER_LOSS_REASONS.includes(dead.reason))
         this.#addToLossBatch(state, dead.reason);
-      this.#settleFailed.delete(state.runId);
+      if (outcome.held === undefined) this.#settleHeld.delete(state.runId);
+      else this.#noteHeldSettle(state, outcome.held);
       // A view that was not finished for good but whose fresh read was is stale (its state write
       // has not been read yet): read again, or a normal finish shows as a crash until then.
       return settleChanged(outcome) || !finishedForGood(state);
@@ -1554,17 +1572,44 @@ export class StatusTrackerService implements StatusTracker {
       if (isAbortError(error) || this.#guard?.signal.aborted) throw error;
       // One agent's failure must not stop the pass: the others still settle and get their notices.
       const cause = describe(error);
-      if (this.#settleFailed.get(state.runId) !== cause) {
-        this.#settleFailed.set(state.runId, cause);
-        this.#d.logger.warn(
-          `could not settle agent "${state.label}" (${cause}); it is left as it was and a later scan retries. If it stays, fix what the error names`,
-          { label: state.label, error: cause },
-        );
+      const text = `could not settle agent "${state.label}" (${cause}); its result is not recorded yet and a later scan retries. If it stays, fix what the error names`;
+      if (!this.#settleFailed.has(state.runId)) {
+        this.#settleFailed.add(state.runId);
+        this.#d.logger.warn(text, { label: state.label, error: cause });
       }
+      this.#alertSettle(state.runId, text);
       // It may have written before it failed.
       return true;
     } finally {
       this.#settling.delete(state.runId);
+    }
+  }
+
+  /**
+   * Two settlers overlap for a moment in normal use, so the owner is told only once the same
+   * process has held the claim for longer than a settle may wait for its mailbox
+   * (`lock.assignmentWaitMs`).
+   */
+  #noteHeldSettle(state: AgentState, held: SettleClaimHeld): void {
+    const now = this.#d.clock.now();
+    const first = this.#settleHeld.get(state.runId);
+    if (first === undefined || first.pid !== held.pid)
+      this.#settleHeld.set(state.runId, { pid: held.pid, since: now });
+    else if (now - first.since > this.#d.settings.lock.assignmentWaitMs)
+      this.#alertSettle(
+        state.runId,
+        `agent "${state.label}" is not settled, so its result is not recorded: ${describeHeldClaim(held)}`,
+      );
+  }
+
+  /** Tells the owner once per run; a pi session shows neither `info` nor `warn` log lines. */
+  #alertSettle(runId: string, text: string): void {
+    if (this.#settleAlerted.has(runId)) return;
+    try {
+      this.#d.notifier.alert(`pelegate ${text}.`, "warning");
+      this.#settleAlerted.add(runId);
+    } catch (error) {
+      this.#d.logger.warn("alert about a settle failed", { error: describe(error) });
     }
   }
 

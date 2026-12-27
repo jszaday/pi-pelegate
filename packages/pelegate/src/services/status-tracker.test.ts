@@ -1796,4 +1796,49 @@ test("status (#26): one agent that cannot be settled does not stop the others' s
   const logged = w.logger.at("warn").filter((l) => /could not settle agent/.test(l.message));
   assert.equal(logged.length, 1, "once, not once per scan");
   assert.match(logged[0]!.message, /"a-damaged".*delete it and the next scan/);
+  assert.equal(w.notifier.alerts.length, 1, "the owner is told, once");
+  assert.match(w.notifier.alerts[0]!.text, /"a-damaged".*delete it and the next scan/);
+});
+
+test("status (#26): a settle failure whose text changes at each try is logged and told once", async (t) => {
+  const { w, tracker } = setup(t, { health: { staleScanMs: 1000 } });
+  const agent = await launchAgent(w);
+  let tries = 0;
+  w.store.append = async () => {
+    throw new Error(`ENOSPC: no space left, open '/data/.tmp-${(tries += 1)}'`);
+  };
+  w.hc.exit(agent.term!.address);
+  await started(tracker);
+  await w.clock.advanceAsync(w.settings.health.staleScanMs * 5);
+  assert.ok(tries > 2, "the settle is retried");
+  const logged = w.logger.at("warn").filter((l) => /could not settle agent/.test(l.message));
+  assert.equal(logged.length, 1);
+  assert.equal(w.notifier.alerts.length, 1);
+});
+
+test("status (#26): a settle claim held briefly tells nobody; one held for long tells the owner once", async (t) => {
+  const { w, tracker } = setup(t, {
+    health: { staleScanMs: 1000 },
+    lock: { assignmentWaitMs: 5000 },
+  });
+  const brief = await launchAgent(w, { label: "brief" });
+  const stuck = await launchAgent(w, { label: "stuck" });
+  const overlap = w.store.claimSettle(brief.mailbox);
+  const held = w.store.claimSettle(stuck.mailbox);
+  assert.ok(typeof overlap === "function" && typeof held === "function");
+  t.after(held);
+  w.hc.exit(brief.term!.address);
+  w.hc.exit(stuck.term!.address);
+  await started(tracker);
+  await w.clock.advanceAsync(2000);
+  overlap();
+  await w.clock.advanceAsync(2000);
+  assert.equal(w.store.readState(brief.mailbox)?.lifecycle, "exited");
+  assert.equal(w.notifier.alerts.length, 0, "neither has been held for long");
+  await w.clock.advanceAsync(10000);
+  assert.equal(w.notifier.alerts.length, 1);
+  assert.match(
+    w.notifier.alerts[0]!.text,
+    new RegExp(`"stuck" is not settled.*process ${process.pid} holds .*delete that directory`),
+  );
 });

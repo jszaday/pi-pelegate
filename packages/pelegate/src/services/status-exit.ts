@@ -11,7 +11,7 @@
 import type { HcBackend } from "../ports/hc.ts";
 import type { Clock, IdGen, Logger } from "../ports/runtime.ts";
 import type { AgentState, ResultRecord } from "../ports/records.ts";
-import type { MailboxId, MailboxStore, Release } from "../ports/store.ts";
+import type { MailboxId, MailboxStore, Release, SettleClaimHeld } from "../ports/store.ts";
 import type { Settings } from "../settings/schema.ts";
 import { isAbortError } from "./shared/abort.ts";
 import { fenceScreen, tailBytes } from "./screen-excerpt.ts";
@@ -65,6 +65,8 @@ export interface SettleResult {
     | "core_unknown"
     | "core_mismatch"
     | "busy";
+  /** With `busy`: who holds the settle claim. */
+  held?: SettleClaimHeld;
 }
 
 const RUNNING_LIFECYCLES = ["starting", "accepted", "running", "awaiting-owner"];
@@ -118,16 +120,22 @@ async function lastScreen(
   }
 }
 
-/** The settle claim, or undefined while a live process holds it (logged with what to do). */
-function claimForSettle(deps: SettleDeps, mailbox: MailboxId): Release | undefined {
+/** Who holds a settle claim and what to do about it, for a log line or a notice. */
+export function describeHeldClaim({ claim, pid }: SettleClaimHeld): string {
+  const holder = pid === undefined ? "another process" : `process ${pid}`;
+  return `${holder} holds its settle claim ${claim}, so it is left for a later pass; if this repeats, end that process, or, if it is not a pelegate process (it took over a dead holder's pid), delete that directory`;
+}
+
+/** The settle claim, or the result to return while another process holds it (logged). */
+function claimForSettle(deps: SettleDeps, mailbox: MailboxId): Release | SettleResult {
   const taken = deps.store.claimSettle(mailbox);
   if (typeof taken === "function") return taken;
-  const holder = taken.pid === undefined ? "another process" : `process ${taken.pid}`;
-  deps.logger.info(
-    `agent not settled yet: ${holder} holds its settle claim ${taken.claim}, so it is left for a later pass; if this repeats, end that process, or, if it is not a pelegate process (it took over a dead holder's pid), delete that directory`,
-    { mailbox, claim: taken.claim, pid: taken.pid },
-  );
-  return undefined;
+  deps.logger.info(`agent not settled yet: ${describeHeldClaim(taken)}`, {
+    mailbox,
+    claim: taken.claim,
+    pid: taken.pid,
+  });
+  return { marked: false, skipped: "busy", held: taken };
 }
 
 /** Whether an exited state still names work that nothing will do. */
@@ -182,7 +190,7 @@ export async function settleDeadAgent(
   ) {
     if (!hasLeftovers(before)) return { marked: false, skipped: "already_exited" };
     const release = claimForSettle(deps, mailbox);
-    if (release === undefined) return { marked: false, skipped: "busy" };
+    if (typeof release !== "function") return release;
     try {
       const cleared = clearExitedLeftovers(deps, mailbox, runId);
       return {
@@ -205,7 +213,7 @@ export async function settleDeadAgent(
   // The screen is read before the claim, so a slow hc never holds it.
   const screen = await lastScreen(deps, facts, signal);
   const release = claimForSettle(deps, mailbox);
-  if (release === undefined) return { marked: false, skipped: "busy" };
+  if (typeof release !== "function") return release;
   try {
     return await settleClaimed(deps, mailbox, runId, facts, screen);
   } finally {

@@ -40,6 +40,13 @@ function settleWith(
   });
 }
 
+/** What a settle reports while this process holds the claim. */
+const busy = (mailbox: string, pid: number = process.pid) => ({
+  marked: false,
+  skipped: "busy",
+  held: { claim: join(mailbox, ".settling"), pid },
+});
+
 const results = (w: ServiceWorld, mailbox: string) => w.store.list(mailbox, ["result"]);
 
 /** `store`, stopped at its first append until `resume`: the gap another process runs in. */
@@ -81,7 +88,7 @@ test("a second settler leaves the agent to the first, so it is not resumed under
   const slow = pausedAtAppend(w.store);
   const first = settleWith(w, slow.store, agent);
   await slow.paused;
-  assert.deepEqual(await settleWith(w, otherStore(w), agent), { marked: false, skipped: "busy" });
+  assert.deepEqual(await settleWith(w, otherStore(w), agent), busy(agent.mailbox));
   // Still live, so a resume, which refuses a live agent, cannot start here.
   assert.deepEqual(w.store.readState(agent.mailbox), agent.state);
   assert.match(
@@ -131,7 +138,7 @@ test("a held claim puts off clearing what an exited agent still names (#26)", as
   });
   const release = otherStore(w).claimSettle(agent.mailbox);
   const put = await settleWith(w, w.store, agent);
-  assert.deepEqual(put, { marked: false, skipped: "busy" });
+  assert.deepEqual(put, busy(agent.mailbox));
   assert.deepEqual(w.store.readState(agent.mailbox), agent.state);
   assert.ok(typeof release === "function");
   release();
@@ -254,6 +261,6 @@ test("a holder's pid taken by another user's process keeps the settle claim held
     if (target === pid) throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
     return kill(target, signal);
   });
-  assert.deepEqual(await settleWith(w, w.store, agent), { marked: false, skipped: "busy" });
+  assert.deepEqual(await settleWith(w, w.store, agent), busy(agent.mailbox, pid));
   assert.match(w.logger.at("info").at(-1)?.message ?? "", new RegExp(`process ${pid} holds`));
 });
