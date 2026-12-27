@@ -220,6 +220,10 @@ function selectTools(
   };
   /** The tools `name` removes; none, and a refusal, when it is not a tool that can be removed. */
   const removedBy = (field: "tools" | "excludeTools", name: string): readonly string[] => {
+    if (name === `${OWN_MCP_PREFIX}${DELEGATION_TOOL}`) {
+      refuse(field, `${JSON.stringify(name)} is not read here. Use ${DELEGATION_TOOL} instead.`);
+      return [];
+    }
     if (isOwn(name) || `${name}__`.startsWith(OWN_MCP_PREFIX)) {
       refuse(
         field,

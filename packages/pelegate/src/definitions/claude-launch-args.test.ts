@@ -223,6 +223,15 @@ test("a tool name that cannot be honoured is refused with its own fix", () => {
   );
 });
 
+test("removing delegation by its MCP name is refused with the name to use", () => {
+  const name = "mcp__pelegate__delegate_agent";
+  for (const fields of [{ excludeTools: [name] }, { tools: [`-${name}`] }])
+    assert.throws(
+      () => args(fields),
+      (e: Error) => /Use delegate_agent/.test(e.message) && !/every child keeps/.test(e.message),
+    );
+});
+
 test("pelegate's own tools: naming one adds nothing, removing one is refused", () => {
   assert.deepEqual(args({ tools: ["read", "notify_owner"] }), closed("Read"));
   assert.deepEqual(args({ tools: ["+notify_owner"] }), []);

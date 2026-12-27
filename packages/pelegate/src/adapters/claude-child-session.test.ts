@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -296,6 +296,20 @@ test("two records with the same text are both queued, while queued or in flight"
   session.sendUserMessage("run the tests again", "steer", "record-1");
   assert.deepEqual(queuedTexts(queues), ["run the tests again"], "record-1 is still in flight");
 });
+
+test(
+  "an entry that cannot be read does not suppress a record",
+  { skip: process.getuid?.() === 0 ? "root ignores file modes" : false },
+  (t) => {
+    const { session, queues } = make(t);
+    const name = queues.injections.append({ text: "OTHER", mode: "steer", at: 1 });
+    const path = join(queues.injections.directory, name);
+    chmodSync(path, 0);
+    session.sendUserMessage("kept", "steer", "record-1");
+    chmodSync(path, 0o600);
+    assert.deepEqual(queuedTexts(queues), ["OTHER", "kept"]);
+  },
+);
 
 test("an entry without a record id never suppresses another", (t) => {
   const { session, queues } = make(t);

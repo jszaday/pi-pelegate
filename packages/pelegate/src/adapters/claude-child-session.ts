@@ -147,7 +147,11 @@ export class ClaudeChildSession implements ChildSession {
   sendUserMessage(text: string, mode: InjectMode, id?: string): void {
     // After a restart the runtime injects some records again; one still queued or in flight is
     // enough. By record, not by text: two steers may well say the same.
-    if (id === undefined || !this.#o.queues.injections.has((queued) => queued.id === id))
+    // Only a match suppresses: `has` also answers yes for an entry it cannot read, and that one may
+    // be another record. A repeat is better than a lost text.
+    let queued = false;
+    if (id !== undefined) this.#o.queues.injections.has((entry) => (queued ||= entry.id === id));
+    if (!queued)
       this.#o.queues.injections.append({
         text,
         mode,

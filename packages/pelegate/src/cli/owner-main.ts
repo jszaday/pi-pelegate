@@ -181,7 +181,15 @@ export function childOwner(deps: ChildOwnerDeps): OpenChildOwner {
       owner: {
         offersTools: input.bootstrap!.allowedDefinitions.length > 0 || owns,
         services: side.services,
-        start: (signal) => side.start(signal),
+        start: async (signal) => {
+          try {
+            await side.start(signal);
+          } catch (error) {
+            // What did start would go on delivering reports to a child told they cannot reach it.
+            await side.stopServices();
+            throw error;
+          }
+        },
         close: (started, stopRuntime) =>
           runSteps(logger, [
             [

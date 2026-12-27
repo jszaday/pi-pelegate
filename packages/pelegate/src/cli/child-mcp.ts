@@ -361,17 +361,24 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
     }
     ownerFailure = `pelegate could not start the services behind this agent's own agents, so it cannot use them and their reports do not reach it. Action: finish without them; the owner can stop this agent and start it again. Cause: ${cause}`;
     logger.error(ownerFailure);
+    // Set first: the wake below can fail, and the warning must not depend on it.
+    untold = `Warning: this agent could not start the services behind its own agents. It cannot delegate, and its result does not wait for agents it already had.${working === "" ? "" : ` Still working and not stopped: ${working}.`} Stop it and start it again if it needs them. Cause: ${cause}`;
     // A turn may have ended already with its result held for them, and no other turn is coming.
     if (held)
-      session.sendUserMessage(
-        envelope({
-          from: { role: "pelegate" },
-          kind: "attention",
-          body: "Reports from your agents cannot reach you. Do not wait for them: finish your assignment and end your turn.",
-        }),
-        "prompt",
-      );
-    untold = `Warning: this agent could not start the services behind its own agents. It cannot delegate, and its result does not wait for agents it already had.${working === "" ? "" : ` Still working and not stopped: ${working}.`} Stop it and start it again if it needs them. Cause: ${cause}`;
+      try {
+        session.sendUserMessage(
+          envelope({
+            from: { role: "pelegate" },
+            kind: "attention",
+            body: "Reports from your agents cannot reach you. Do not wait for them: finish your assignment and end your turn.",
+          }),
+          "prompt",
+        );
+      } catch (failure) {
+        logger.error(
+          `pelegate could not tell this agent that its agents' reports cannot reach it. Action: ask the owner to stop this agent and start it again. Cause: ${JSON.stringify(failure instanceof Error ? failure.message : String(failure))}`,
+        );
+      }
     await tellFailure();
   }
   /** The warning about that failure, until the owner has been sent it. */

@@ -27,6 +27,8 @@ import { openChildMcp, type ChildMcp } from "../src/cli/child-mcp.ts";
 import { parseHookInput } from "../src/cli/hook.ts";
 import type { ChildOwner, OpenChildOwner } from "../src/cli/mcp-tools.ts";
 import { childOwner } from "../src/cli/owner-main.ts";
+import { FileQueue } from "../src/adapters/claude-queue.ts";
+import { MessagingServiceImpl } from "../src/services/messaging.ts";
 import { CoalescingNotifier } from "../src/services/owner-notices.ts";
 import { ChildRuntime } from "../src/services/child-runtime.ts";
 import { fail } from "../src/services/shared/outcome.ts";
@@ -1886,6 +1888,46 @@ test("owner services that do not start: a warning that could not be sent is sent
   assert.equal(warnings(h).length, 0);
   refused.mock.restore();
   await scans(h, 2);
+  assert.equal(warnings(h).length, 1);
+});
+
+test("owner services that fail partway through their start are stopped, so no report arrives", async (t) => {
+  const h = await harness(t, openChildWake);
+  await h.begin();
+  const a = await h.delegate("kid-a");
+  await h.stop("waiting on kid-a");
+  await h.server().child.close();
+  // The watcher of this agent's own agents is running when the start fails.
+  const start = MessagingServiceImpl.prototype.start;
+  t.mock.method(MessagingServiceImpl.prototype, "start", async function (this: object, s: never) {
+    await start.call(this, s);
+    throw new Error("no socket");
+  });
+  await h.start();
+  assert.equal((await h.rewake()).code, 2);
+  await h.report(a, "REPORT-A");
+  await h.pass(10_000);
+  await h.rewake();
+  assert.equal(h.count("REPORT-A"), 0);
+});
+
+test("a wake text that cannot be queued does not lose the owner's warning", async (t) => {
+  let broken = false;
+  const h = await harness(t, openChildWake, {
+    wrapOwner: (owner) => (broken ? failingStart(owner) : owner),
+  });
+  await h.begin();
+  await h.delegate("kid-a");
+  await h.stop("waiting on kid-a");
+  await h.server().child.close();
+  broken = true;
+  const append = FileQueue.prototype.append;
+  t.mock.method(FileQueue.prototype, "append", function (this: FileQueue<unknown>, v: unknown) {
+    if (JSON.stringify(v).includes(UNREACHABLE)) throw new Error("disk full");
+    return append.call(this, v);
+  });
+  await h.start();
+  await scans(h, 3);
   assert.equal(warnings(h).length, 1);
 });
 
