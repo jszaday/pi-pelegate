@@ -400,6 +400,7 @@ test("a collector that throws once does not stop the periodic sweep", async (t) 
   let calls = 0;
   const flaky: PeerInboxCollector = {
     markCore: (sessionId, coreId) => p.collector.markCore(sessionId, coreId),
+    unmarkCore: (sessionId) => p.collector.unmarkCore(sessionId),
     collect: (input) => {
       calls += 1;
       if (calls === 1) throw new Error("EIO: i/o error, scandir");

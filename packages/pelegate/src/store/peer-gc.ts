@@ -10,11 +10,13 @@
 // - A session missing from the list is only known to be gone if it ran under the listed core: a
 //   data root can be shared with another core (a shared home directory, a second core on this
 //   machine) whose sessions this one cannot see (#379, the rule R17 states for terminals). So each
-//   session's service writes the id of its core to `core.json` in its inbox at start (creating the
-//   inbox) and again before every sweep (`markCore`), which also keeps a live session's inbox recent
-//   for the other cores. An inbox with another id, or none that can be read (an older build, one a
-//   sender just created), is kept for the longer `mailbox.retentionMs`, so storage stays bounded
-//   when a core is gone for good. The write takes no lock: the session is live on the core it names,
+//   session's service writes the id of its core to `core.json` in its inbox before every sweep
+//   (`markCore`, which creates the inbox), the first one soon after start; this also keeps a live
+//   session's inbox recent for the other cores. `start` itself removes the id an earlier run left
+//   (`unmarkCore`): the session may have moved to another core, and the first sweep can fail or
+//   never run. An inbox with another id, or none that can be read (an older build, one a sender just
+//   created, a session not swept yet), is kept for the longer `mailbox.retentionMs`, so storage stays
+//   bounded when a core is gone for good. The write takes no lock: the session is live on the core it names,
 //   and the sweep reads the id again under the inbox's locks.
 // - Confinement: the peers root must resolve (realpath) inside the data root's realpath and must
 //   not itself be a symlink; otherwise nothing is touched and the sweep reports why. Every entry is
@@ -33,7 +35,7 @@
 // - The dead-inbox grace uses the newest mtime of the inbox and its record directory, so a message
 //   written to a peer that is still starting (not yet labelled) is not removed under it.
 
-import { lstatSync, readdirSync, realpathSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { basename, dirname, join, relative, isAbsolute } from "node:path";
 import { peerMessage } from "../kinds/peer-message.ts";
 import type { MailboxStore } from "../ports/store.ts";
@@ -118,6 +120,25 @@ export class FilePeerInboxCollector {
       return undefined;
     } catch (error) {
       return `Marking peer inbox ${path} with its hc core failed (${describe(error)}), so another hc core on this data directory may remove it early; fix its permissions or free disk space.`;
+    }
+  }
+
+  /**
+   * Removes the core recorded in `sessionId`'s inbox, without creating an inbox. Returns a
+   * cause-and-action message when it could not.
+   */
+  unmarkCore(sessionId: string): string | undefined {
+    let problem: string | undefined;
+    const root = this.#confinedRoot((message) => (problem = message));
+    if (root === undefined) return problem;
+    const path = join(root, basename(this.#o.store.peerInbox(sessionId)));
+    try {
+      if (lstatSync(path).isSymbolicLink()) return undefined; // The sweep reports it.
+      rmSync(join(path, PEER_CORE_FILE), { force: true });
+      return undefined;
+    } catch (error) {
+      if (isNotFound(error)) return undefined;
+      return `Removing the hc core mark from peer inbox ${path} failed (${describe(error)}), so another hc core on this data directory may remove the inbox early; delete ${PEER_CORE_FILE} there by hand.`;
     }
   }
 

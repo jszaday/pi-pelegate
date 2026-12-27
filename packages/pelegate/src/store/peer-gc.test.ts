@@ -352,6 +352,24 @@ test("peer GC (#379): an inbox marked for another core between the check and the
   assert.equal(ws.store.list(inbox, ["peerMessage"]).length, 1);
 });
 
+test("unmarkCore (#379): removes the record, creates no inbox and never reaches through a link", (t) => {
+  const ws = workspace(t);
+  const inbox = ws.store.peerInbox(LIVE);
+  assert.equal(ws.collector.unmarkCore(LIVE), undefined);
+  assert.equal(existsSync(inbox), false);
+  ws.collector.markCore(LIVE, CORE);
+  assert.equal(ws.collector.unmarkCore(LIVE), undefined);
+  assert.equal(existsSync(join(inbox, PEER_CORE_FILE)), false);
+  assert.ok(existsSync(inbox));
+
+  const target = join(ws.base, "target");
+  mkdirSync(target);
+  writeFileSync(join(target, PEER_CORE_FILE), "{}");
+  symlinkSync(target, ws.store.peerInbox(DEAD));
+  assert.equal(ws.collector.unmarkCore(DEAD), undefined);
+  assert.ok(existsSync(join(target, PEER_CORE_FILE)));
+});
+
 test("markCore (#379): creates the inbox, replaces an older id, and never writes through a link", (t) => {
   const ws = workspace(t);
   const inbox = ws.store.peerInbox(LIVE);

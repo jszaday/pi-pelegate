@@ -1341,6 +1341,43 @@ test("GC (#379): a session on another hc core keeps its undelivered message; one
   assert.equal(p.store.list(p.store.peerInbox(BOB), ["peerMessage"]).length, 1);
 });
 
+for (const [what, resume] of [
+  ["whose terminal.list fails", { failing: "terminal.list" }],
+  ["whose server.status fails", { failing: "server.status" }],
+  ["that stops before its first sweep", { failing: undefined }],
+] as const)
+  test(`GC (#379): a session resumed under another core ${what} is not judged by its old core`, async (t) => {
+    const p = peersWorld(t, GC_FAST);
+    const alice = await p.session(ALICE, "alice");
+    const before = await p.session(BOB, "bob");
+    await before.svc.start();
+    await p.w.clock.advanceAsync(0); // the start-up sweep records Alice's core
+    await before.svc.stop();
+    await p.store.append(p.store.peerInbox(BOB), "peerMessage", messageTo(BOB));
+
+    const hc = new FakeHc({ coreId: "other-core" });
+    const after = await p.session(BOB, "bob", { hc });
+    after.notifier.failDeliveryWith = new Error("held");
+    if (resume.failing) hc.failOnce(resume.failing, { kind: "connect", message: "hc is down" });
+    await after.svc.start();
+    if (resume.failing) await p.w.clock.advanceAsync(0);
+    else await after.svc.stop();
+    await p.w.clock.advanceAsync(
+      p.settings.peers.deadInboxGraceMs + p.settings.mailbox.watchFallbackPollMs,
+    );
+    assert.deepEqual(expectOk(await driveSweep(p, alice.svc.collectGarbage())).removedInboxes, []);
+    assert.equal(p.store.list(p.store.peerInbox(BOB), ["peerMessage"]).length, 1);
+  });
+
+test("GC (#379): an old core mark that cannot be removed is reported at start", async (t) => {
+  const p = peersWorld(t, GC_FAST);
+  const alice = await p.session(ALICE, "alice");
+  // A directory where the record would be: removing it as a file fails for any user.
+  mkdirSync(join(p.store.peerInbox(ALICE), "core.json"), { recursive: true });
+  await alice.svc.start();
+  assert.match(alice.notifier.alerts[0]!.text, /Removing the hc core mark .*by hand/);
+});
+
 test("GC (#379): a sweep whose core id cannot be read removes nothing", async (t) => {
   const p = peersWorld(t, GC_FAST);
   const alice = await p.session(ALICE, "alice");

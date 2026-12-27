@@ -86,6 +86,8 @@ export interface PeerGcReport {
 export interface PeerInboxCollector {
   /** Records the hc core a session runs under in its inbox; returns the problem if it could not. */
   markCore(sessionId: string, coreId: string): string | undefined;
+  /** Forgets the recorded core, so that no core judges the inbox dead early; returns the problem if it could not. */
+  unmarkCore(sessionId: string): string | undefined;
   collect(input: {
     liveSessionIds: ReadonlySet<string>;
     coreId: string;
@@ -167,7 +169,11 @@ export class PeerServiceImpl implements PeerService {
 
   async start(signal?: AbortSignal): Promise<void> {
     if (this.#run || signal?.aborted || this.#unavailable()) return;
-    const { clock, logger, store, settings, identity } = this.#d;
+    const { clock, logger, store, settings, identity, notifier, collector } = this.#d;
+    // The recorded core may be one this session has left, and the first sweep that records the
+    // current one can fail or never run (#379). Unknown needs no hc and keeps the inbox longer.
+    const stale = collector.unmarkCore(identity.sessionId);
+    if (stale !== undefined) notifier.alert(inlineText(stale), "warning");
     const run = new Run(new LifecycleGuard("peers", clock, logger));
     this.#run = run;
     const inbox = store.peerInbox(identity.sessionId);
