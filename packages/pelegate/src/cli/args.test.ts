@@ -183,6 +183,18 @@ test("hook stop parses bare and rejects options", () => {
     assert.match(bad(argv).message, /`hook stop` takes no arguments or options/);
 });
 
+test("hook prompt parses bare and rejects options", () => {
+  assert.deepEqual(ok(["hook", "prompt"]), {
+    command: { name: "hook", action: "prompt" },
+    output: "json",
+  });
+  for (const argv of [
+    ["hook", "prompt", "--text"],
+    ["hook", "prompt", "x"],
+  ])
+    assert.match(bad(argv).message, /`hook prompt` takes no arguments or options/);
+});
+
 test("-h and --help after a command show that command's page, wherever they sit before --", () => {
   for (const argv of [
     ["watch", "--help"],

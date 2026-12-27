@@ -7,7 +7,7 @@
 // Every hook is a fresh process, so what a command does not need is not loaded (#149): the modules
 // that run commands are imported with a literal `import()` where they are used, and nothing
 // imported statically here may reach typebox. test/cli-modules.test.ts pins what each path loads.
-// - `hook rewake` and `hook stop` with the PELEGATE_* child contract in the environment (a delegated
+// - `hook rewake`, `hook prompt` and `hook stop` with the PELEGATE_* child contract in the environment (a delegated
 //   Claude Code child): child-main.ts, which needs only the child's file queues.
 // - Everything else: session-main.ts, with the settings, the hc client and the stores.
 // A failed `import()` rejects like any other error of the command: `rewakeExit` and `stopExit` turn it
@@ -28,9 +28,11 @@ import { resolveAgentDir, resolveHookSession } from "./config.ts";
 import {
   collectText,
   hookSettings,
+  isPromptInvocation,
   isRewakeInvocation,
   isStopInvocation,
   parseHookInput,
+  promptExit,
   rewakeExit,
   stopExit,
 } from "./hook.ts";
@@ -78,6 +80,12 @@ async function main(): Promise<number> {
       () => run(argv),
       (t) => console.error(t),
     );
+  // `hook prompt` always exits 0: on UserPromptSubmit, exit 2 would block the prompt.
+  if (isPromptInvocation(argv))
+    return promptExit(
+      () => run(argv),
+      (t) => console.error(t),
+    );
   return run(argv);
 }
 
@@ -85,7 +93,7 @@ async function main(): Promise<number> {
 async function run(
   argv: string[],
   err: (text: string) => void = (text) => console.error(text),
-  deliver: (text: string) => void = err,
+  deliver: (text: string, noticed?: boolean) => void = err,
 ): Promise<number> {
   const version = packageVersion();
   const parsed = parseArgs(argv, version);
@@ -115,6 +123,8 @@ async function run(
   const childMode = hasChildContract(env);
   // Outside a delegated child there is nothing to record when a turn ends.
   if (command.name === "hook" && command.action === "stop" && !childMode) return 0;
+  // Outside a delegated child there is no delivery to confirm when a prompt enters.
+  if (command.name === "hook" && command.action === "prompt" && !childMode) return 0;
   // TODO(#65): `/clear` gives the session a new id; a rewake armed under it leaves
   // messages addressed to the old id in the old inbox. Current behavior: left until collection.
   const hookInput = command.name === "hook" ? parseHookInput(await readHookStdin()) : {};
@@ -145,16 +155,18 @@ async function run(
     }
   };
   if (childMode && command.name === "hook") {
-    const { childRewake, childStop } = await load(import("./child-main.ts"));
+    const { childPrompt, childRewake, childStop } = await load(import("./child-main.ts"));
     const ctx = { env, agentDir, dataRoot, cwd, clock, sessionId };
     if (command.action === "rewake")
-      return childRewake({
+      return childRewake({ ctx, timeoutMs: command.timeoutMs, err, deliver });
+    if (command.action === "prompt") {
+      childPrompt({
         ctx,
-        timeoutMs: command.timeoutMs,
-        claimGuard: claimRewakeGuard,
-        err,
-        deliver,
+        input: hookInput,
+        err: (text) => console.error(text),
       });
+      return 0;
+    }
     childStop({ ctx, input: hookInput, err: (text) => console.error(text) });
     return 0;
   }

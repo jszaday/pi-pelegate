@@ -19,7 +19,10 @@ export function shellQuote(word: string): string {
 
 // TODO(#66): src/cli/hook.ts `hookSettings` builds the rewake entry
 // too (layer rules forbid importing src/cli here); keep the two copies in step.
-/** The `--settings` JSON: SessionStart arms `hook rewake`; Stop runs `hook stop`, then `hook rewake`. */
+/**
+ * The `--settings` JSON: SessionStart arms `hook rewake`; Stop runs `hook stop`, then `hook rewake`;
+ * UserPromptSubmit runs `hook prompt` and, beside it, `hook rewake`, so a typed prompt arms a wait.
+ */
 export function claudeSettings(paths: ClaudeRuntimePaths): object {
   const base = `${shellQuote(paths.nodePath)} ${shellQuote(paths.mainPath)}`;
   const rewake = {
@@ -31,6 +34,18 @@ export function claudeSettings(paths: ClaudeRuntimePaths): object {
   return {
     hooks: {
       SessionStart: [{ hooks: [rewake] }],
+      UserPromptSubmit: [
+        {
+          hooks: [
+            {
+              type: "command",
+              command: `${base} hook prompt`,
+              timeout: STOP_HOOK_TIMEOUT_SECONDS,
+            },
+            rewake,
+          ],
+        },
+      ],
       Stop: [
         {
           hooks: [

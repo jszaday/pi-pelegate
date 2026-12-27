@@ -14,8 +14,10 @@ import {
   isStopInvocation,
   keepPeerLabels,
   parseHookInput,
+  promptExit,
   rewakeExit,
   WAKE_NOTICE,
+  wakeNotice,
   shellQuote,
   stopExit,
   type PeerHc,
@@ -328,6 +330,54 @@ test("rewakeExit: a run that never returns (killed) has already shown its warnin
   assert.deepEqual(lines, ["warn: hc unreachable"]);
 });
 
+test("rewakeExit adds no notice to a text that carries its own", async () => {
+  const lines: string[] = [];
+  const own = `${wakeNotice("abc123")}\n${ENVELOPE}`;
+  await rewakeExit(
+    async (io) => {
+      io.deliver(own, true);
+      return 2;
+    },
+    (line) => lines.push(line),
+  );
+  assert.deepEqual(lines, [own]);
+});
+
+test("promptExit always exits 0: exit 2 would block the prompt", async () => {
+  const lines: string[] = [];
+  const code = await promptExit(
+    async () => {
+      throw new Error("disk full");
+    },
+    (line) => lines.push(line),
+  );
+  assert.equal(code, 0);
+  assert.match(lines.join(), /hook prompt: disk full Action: /);
+  assert.equal(
+    await promptExit(
+      async () => 2,
+      () => assert.fail(),
+    ),
+    0,
+  );
+});
+
+test("`hook prompt` outside a delegated child exits 0 without resolving a session", (t) => {
+  const dir = shortRoot(t);
+  const main = fileURLToPath(new URL("./main.ts", import.meta.url));
+  const run = spawnSync(process.execPath, [main, "hook", "prompt"], {
+    encoding: "utf8",
+    input: "{}",
+    env: {
+      PATH: process.env.PATH ?? "",
+      HOME: dir,
+      PI_CODING_AGENT_DIR: join(dir, "agent"),
+    },
+  });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout + run.stderr, "", "no session id is asked for");
+});
+
 test("rewakeExit adds no notice when nothing was delivered", async () => {
   const lines: string[] = [];
   const code = await rewakeExit(
@@ -354,7 +404,7 @@ test("rewakeExit prints held text as it is, without a notice, when the run did n
   assert.deepEqual(lines, [ENVELOPE]);
 });
 
-test("`hook rewake` spawned in a child leads a delivery with WAKE_NOTICE, then the envelope", async (t) => {
+test("`hook rewake` spawned in a child leads a delivery with one notice naming its id, then the envelope", async (t) => {
   const dir = shortRoot(t);
   const dataRoot = join(dir, "data");
   const mailbox = join(dataRoot, "mailboxes", "child-1");
@@ -384,8 +434,12 @@ test("`hook rewake` spawned in a child leads a delivery with WAKE_NOTICE, then t
     },
   });
   assert.equal(run.status, 2, run.stderr);
-  assert.equal(run.stderr.split("\n")[0], WAKE_NOTICE);
-  assert.ok(run.stderr.includes(ENVELOPE), run.stderr);
+  const [notice, ...rest] = run.stderr.split("\n");
+  assert.match(
+    notice!,
+    /^pelegate: delivered message [0-9a-f]{12} follows; this is not an error\.$/,
+  );
+  assert.equal(rest.join("\n"), `${ENVELOPE}\n`, "no second notice line");
 });
 
 test("`hook rewake` spawned as an owner leads a queued wake with WAKE_NOTICE, then the envelope", (t) => {

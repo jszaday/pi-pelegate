@@ -53,6 +53,10 @@ export interface ClaudeChildSessionOptions {
   queues: ClaudeQueues;
   clock: Clock;
   logger: Logger;
+  /** A delegating child's wake: called once by `open` to put back what dead hooks had claimed. */
+  takeOver?(): void;
+  /** True while the hooks say a turn runs, including one this session did not start (a child report). */
+  turnRunning?(): boolean;
 }
 
 export class ClaudeChildSession implements ChildSession {
@@ -62,16 +66,17 @@ export class ClaudeChildSession implements ChildSession {
   readonly #attempts = new Map<string, number>();
   #idle = true;
   #interrupted = false;
+  #settledAt: number | undefined;
   #timer: TimerHandle | undefined;
 
   constructor(options: ClaudeChildSessionOptions) {
     this.#o = options;
   }
 
-  /** Takes the queues over (empties the injections, keeps the settles) and starts reading. Idempotent. */
+  /** Takes the queues over (nothing queued is dropped) and starts reading settle events. Idempotent. */
   open(): void {
     if (this.#timer) return;
-    this.#o.queues.injections.clear();
+    this.#o.takeOver?.();
     this.#timer = this.#o.clock.setInterval(() => this.poll(), SETTLED_POLL_MS);
   }
 
@@ -94,6 +99,7 @@ export class ClaudeChildSession implements ChildSession {
           };
           this.#idle = true;
           this.#interrupted = false;
+          this.#settledAt = value.at;
           let threw = false;
           for (const listener of this.#listeners) {
             try {
@@ -143,7 +149,9 @@ export class ClaudeChildSession implements ChildSession {
       throw new Error(
         "The interrupted Claude Code child is idle at its prompt and nothing can wake it: no hook is armed after an interrupt, and pelegate does not type into terminals. The owner's continuation text was not delivered. Action: send the text again as a new request, or run `hc attach` on the agent's terminal and type it.",
       );
-    this.#o.queues.injections.append({ text, mode, at: this.#o.clock.now() });
+    // After a restart the runtime injects some records again; one still queued or in flight is enough.
+    if (!this.#o.queues.injections.has((queued) => queued.text === text))
+      this.#o.queues.injections.append({ text, mode, at: this.#o.clock.now() });
     this.#idle = false;
   }
 
@@ -159,9 +167,10 @@ export class ClaudeChildSession implements ChildSession {
    * terminal is not allowed (FM-10), so the owner's continuation text is not delivered.
    */
   abort(): void {
-    if (this.#idle) return; // the port contract: a no-op when idle, which also dedupes a repeat
+    if (this.isIdle()) return; // the port contract: a no-op when idle, which also dedupes a repeat
     this.#idle = true;
     this.#interrupted = true;
+    this.#settledAt = undefined; // no turn end was recorded for this settle
     const info: SettledInfo = { aborted: true };
     for (const listener of this.#listeners) {
       try {
@@ -175,7 +184,18 @@ export class ClaudeChildSession implements ChildSession {
   }
 
   isIdle(): boolean {
-    return this.#idle;
+    // An interrupted turn records no end, so the hooks would call it running until the next one.
+    return this.#idle && (this.#interrupted || this.#o.turnRunning?.() !== true);
+  }
+
+  /** When the turn of the settle last handed to the listeners ended; undefined for an interrupt. */
+  settledAt(): number | undefined {
+    return this.#settledAt;
+  }
+
+  /** True from an owner's interrupt until a later turn end is read. */
+  interrupted(): boolean {
+    return this.#interrupted;
   }
 
   onSettled(listener: (info: SettledInfo) => void): Unsubscribe {

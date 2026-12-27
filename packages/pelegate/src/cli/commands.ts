@@ -23,6 +23,7 @@ export type CommandKey =
   | "hook settings"
   | "hook mcp-config"
   | "hook rewake"
+  | "hook prompt"
   | "hook stop"
   | "version"
   | "help";
@@ -286,7 +287,7 @@ const SPECS = {
     args: "",
     summary: "Wait for a message or notice and wake Claude Code (run by the hook)",
     description:
-      'Run by Claude Code\'s asyncRewake hook, not by hand: wait for a peer message or an owner notice, then exit 2 with it on stderr so Claude Code wakes. A delivery is led by a fixed notice, immediately before the delivered text, that a delivered message follows and is not an error (Claude Code labels every asyncRewake exit 2 a "Stop hook blocking error"); the envelope follows unchanged. Warnings, log lines and alerts reach stderr as they happen, ahead of the notice; only the delivered text waits for the exit code. A failure never exits nonzero except 2, because a hook failure must not disturb the session: it exits 0 with at most one stderr line.',
+      'Run by Claude Code\'s asyncRewake hook, not by hand: wait for a peer message or an owner notice, then exit 2 with it on stderr so Claude Code wakes. A delivery is led by a fixed notice, immediately before the delivered text, that a delivered message follows and is not an error (Claude Code labels every asyncRewake exit 2 a "Stop hook blocking error"); the envelope follows unchanged. In a delegated child the notice also names a delivery id, by which `hook prompt` confirms the text. Warnings, log lines and alerts reach stderr as they happen, ahead of the notice; only the delivered text waits for the exit code. A failure never exits nonzero except 2, because a hook failure must not disturb the session: it exits 0 with at most one stderr line.',
     group: "claude",
     experimental: true,
     hidden: true,
@@ -306,6 +307,24 @@ const SPECS = {
         timeoutMs: timeoutMs(input, DEFAULT_REWAKE_TIMEOUT_MS),
       },
     }),
+  },
+  "hook prompt": {
+    key: "hook prompt",
+    path: ["hook", "prompt"],
+    args: "",
+    summary: "Confirm delivered text as a turn starts (run by the hook)",
+    description:
+      "Run by Claude Code's UserPromptSubmit hook, not by hand: in a delegated child, record that a turn started and delete the delivered text the prompt holds; otherwise do nothing. Prints nothing on stdout and always exits 0, with at most one stderr line on failure.",
+    group: "claude",
+    experimental: true,
+    hidden: true,
+    flags: [],
+    text: false,
+    noTextReason: "it prints no result",
+    examples: ["pelegate hook prompt"],
+    exitCodes: { [EXIT_OK]: "always" },
+    env: PEER_ENV,
+    build: () => ({ command: { name: "hook", action: "prompt" } }),
   },
   "hook stop": {
     key: "hook stop",
@@ -366,6 +385,7 @@ const ORDER: readonly CommandKey[] = [
   "hook settings",
   "hook mcp-config",
   "hook rewake",
+  "hook prompt",
   "hook stop",
   "version",
   "help",

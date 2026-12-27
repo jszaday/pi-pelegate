@@ -2,19 +2,22 @@
 // kept out of main.ts so they can be tested with fake dependencies. main.ts, the only file that
 // reads `process.env`, calls in here when the PELEGATE_* contract is in the environment:
 //
-// - `hook rewake` prints the queued requests, steers and replies and exits 2;
+// - `hook rewake` prints the queued requests, steers, replies and reports and exits 2;
+// - `hook prompt` records that a turn started and deletes what of those entered the conversation;
 // - `hook stop` records the finished turn for the runtime in the child's MCP server (child-mcp.ts).
 //
 // Each hook is a fresh process, and the armed rewake watch stays resident, so this module imports
 // only what the queues need: no settings, record schemas or hc client, and so no typebox (#149;
 // test/cli-modules.test.ts pins the list).
 
+import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { parseChildIdentity } from "../adapters/env-reader.ts";
 import { openClaudeQueues, QUEUE_MAX_BYTES, type ClaudeQueues } from "../adapters/claude-queue.ts";
 import type { Clock, Env, SelfIdentity } from "../ports/runtime.ts";
 import {
+  BLOCK_DELIVERY_PREFIX,
   STOP_BLOCK_LIMIT,
   blockStopOnInjections,
   waitForInjection,
@@ -34,6 +37,10 @@ const TOOLS_WAIT_MS = 20_000; // pelegate-protocol: bound on a client that never
 /** Extra hold once the tools are listed, for Claude Code to register them before its next request. */
 // TODO(#73): P3. Kept at 500 ms: one live first-turn run at 0 worked (n=1), too few to drop it.
 const TOOLS_SETTLE_MS = 500; // pelegate-protocol: client registration delay, only one sample at 0
+/** How long a printed text may stay unseen with no turn running before it is queued again. */
+const REQUEUE_AFTER_MS = 30_000; // pelegate-protocol: bound on Claude Code taking a printed text in
+/** Characters of a delivery id. */
+const DELIVERY_ID_LENGTH = 12; // pelegate-protocol: enough to be unique among the entries in flight
 
 export interface ChildContext {
   env: Env;
@@ -69,54 +76,105 @@ export function childIdentityOf(
 /** The file the MCP server writes once it has answered `tools/list`; it lives in the mailbox. */
 export const toolsListedMarker = (mailbox: string) => join(mailbox, "claude-tools-listed");
 
-function queuesOf(ctx: ChildContext, warn?: (m: string) => void): ClaudeQueues {
+const newDeliveryId = () => randomUUID().replaceAll("-", "").slice(0, DELIVERY_ID_LENGTH);
+
+function queuesOf(ctx: ChildContext, warn: (m: string) => void): ClaudeQueues {
   const identity = childIdentityOf(ctx);
   return openClaudeQueues(join(ctx.dataRoot, "mailboxes"), identity.child.mailbox, warn);
 }
 
+/**
+ * Puts back the claims of dead hooks and, with no turn running, the texts Claude Code never took in.
+ * The wait counts from the last turn end too: a text printed while the final message is written
+ * enters only after that turn's Stop.
+ */
+function recover(queues: ClaudeQueues, now: number): void {
+  const idle = !queues.marks.turnRunning();
+  const endedAt = queues.marks.turnEndedAt() ?? 0;
+  for (const queue of [queues.injections, queues.reports]) {
+    queue.recoverClaims();
+    if (idle) queue.requeue((since) => now - Math.max(since, endedAt) >= REQUEUE_AFTER_MS);
+  }
+}
+
+/** What a watch that reached its timeout says to a child whose result is held for its agents. */
+const STILL_WAITING =
+  "pelegate: your result has not been sent yet, because a message or an agent of yours is still outstanding. End your turn to keep waiting; you will be woken.";
+
 export interface ChildRewake {
   ctx: ChildContext;
   timeoutMs: number;
-  /**
-   * The single-instance guard of this child's rewake watch, keyed on its mailbox (not the session
-   * id, which changes after `/clear` and would let two watches read one queue); undefined means
-   * another holds it.
-   */
-  claimGuard(key: string): (() => void) | undefined;
   /** stderr: warnings and one-line failures, which pass through as they happen. */
   err(text: string): void;
   /** Where the wake text goes (`hook rewake` holds it to lead it with the notice); `err` when absent. */
-  deliver?(text: string): void;
+  deliver?(text: string, noticed?: boolean): void;
   /** Overrides how long the first wake waits for the tool list (tests); the defaults above otherwise. */
   toolsWait?: { maxMs: number; settleMs: number };
 }
 
-/** `hook rewake` in a child: exit 2 with the queued text on stderr, else 0. */
+/**
+ * `hook rewake` in a child: exit 2 with the queued text on stderr, else 0. The newest watch takes
+ * over: it names itself in the mailbox, and an older one stops at its next read. Two that overlap
+ * for one poll are safe, since entries are claimed exclusively.
+ */
 export async function childRewake(o: ChildRewake): Promise<number> {
-  const release = o.claimGuard(childIdentityOf(o.ctx).child.mailbox);
-  if (release === undefined) return EXIT_OK; // another watch is armed for this child
+  const queues = queuesOf(o.ctx, o.err);
+  const id = randomUUID();
+  queues.marks.armWatch(id);
+  const marker = toolsListedMarker(childIdentityOf(o.ctx).child.mailbox);
+  const started = o.ctx.clock.now();
+  await waitForTools({
+    listed: () => existsSync(marker),
+    clock: o.ctx.clock,
+    maxMs: Math.min(o.toolsWait?.maxMs ?? TOOLS_WAIT_MS, o.timeoutMs),
+    pollMs: REWAKE_POLL_MS,
+    settleMs: o.toolsWait?.settleMs ?? TOOLS_SETTLE_MS,
+  });
+  const print = o.deliver ?? o.err;
+  const outcome = await waitForInjection({
+    source: queues.injections,
+    reports: queues.reports,
+    deliveryId: newDeliveryId,
+    superseded: () => queues.marks.watch() !== id,
+    recover: () => recover(queues, o.ctx.clock.now()),
+    clock: o.ctx.clock,
+    timeoutMs: Math.max(0, o.timeoutMs - (o.ctx.clock.now() - started)),
+    pollMs: REWAKE_POLL_MS,
+    print,
+    err: o.err,
+  });
+  if (outcome === "delivered") return EXIT_REWAKE;
+  // Only a hook arms the next watch, so a child whose result is held is woken for a turn, whose
+  // Stop arms one.
+  if (outcome === "superseded" || !queues.marks.waiting()) return EXIT_OK;
+  print(STILL_WAITING);
+  return EXIT_REWAKE;
+}
+
+export interface ChildPrompt {
+  ctx: ChildContext;
+  /** The UserPromptSubmit payload. */
+  input: HookInput;
+  err(text: string): void;
+}
+
+/**
+ * `hook prompt` in a child, for a person's prompts as much as a delivered text: records that a turn
+ * is running, then deletes the entries in flight whose delivery id the prompt holds. It prints
+ * nothing on stdout and never throws, so it cannot hold up a prompt.
+ */
+export function childPrompt(o: ChildPrompt): void {
   try {
-    const queues = queuesOf(o.ctx);
-    const marker = toolsListedMarker(childIdentityOf(o.ctx).child.mailbox);
-    const started = o.ctx.clock.now();
-    await waitForTools({
-      listed: () => existsSync(marker),
-      clock: o.ctx.clock,
-      maxMs: Math.min(o.toolsWait?.maxMs ?? TOOLS_WAIT_MS, o.timeoutMs),
-      pollMs: REWAKE_POLL_MS,
-      settleMs: o.toolsWait?.settleMs ?? TOOLS_SETTLE_MS,
-    });
-    const outcome = await waitForInjection({
-      source: queues.injections,
-      clock: o.ctx.clock,
-      timeoutMs: Math.max(0, o.timeoutMs - (o.ctx.clock.now() - started)),
-      pollMs: REWAKE_POLL_MS,
-      print: o.deliver ?? o.err,
-      err: o.err,
-    });
-    return outcome === "delivered" ? EXIT_REWAKE : EXIT_OK;
-  } finally {
-    release();
+    const queues = queuesOf(o.ctx, o.err);
+    // The start first: whoever no longer sees an entry must see that a turn took it.
+    queues.marks.noteTurnStarted(o.ctx.clock.now());
+    const prompt = o.input.prompt ?? "";
+    for (const queue of [queues.injections, queues.reports])
+      queue.acknowledge((id) => prompt.includes(id));
+  } catch (error) {
+    o.err(
+      `pelegate hook prompt: could not record that the turn started: ${error instanceof Error ? error.message : String(error)} Action: check that the mailbox directory is writable; a delivered message may be repeated, and the owner can steer if this agent stays idle.`,
+    );
   }
 }
 
@@ -141,17 +199,44 @@ function readStopBlocks(file: string): number {
 }
 
 /**
+ * Deletes what the Stop block before this one printed. That block's turn is still the recorded one
+ * only if the hook got as far as recording it as started again and nobody recorded an end since;
+ * otherwise its output may have been ignored, and the entries are queued again when overdue.
+ */
+function confirmBlocked(queues: ClaudeQueues, err: (text: string) => void): void {
+  if (!queues.marks.turnRunning()) return;
+  const blockedAt = queues.marks.turnEndedAt();
+  for (const queue of [queues.injections, queues.reports]) {
+    try {
+      queue.acknowledge((id, since) => id.startsWith(BLOCK_DELIVERY_PREFIX) && since === blockedAt);
+    } catch (error) {
+      err(
+        `pelegate hook stop: could not remove a delivered message from ${queue.directory}: ${error instanceof Error ? error.message : String(error)} Action: none needed unless it appears again; then ignore the repeat.`,
+      );
+    }
+  }
+}
+
+/**
  * `hook stop` in a child. With injections queued (a steer or reply that arrived mid-turn) it blocks
- * the stop with their text and records nothing; otherwise it records the finished turn where the
+ * the stop with their text and records no settle; otherwise it records the finished turn where the
  * MCP server's runtime reads it. After `STOP_BLOCK_LIMIT` blocks in a row (`stop_hook_active` says
  * Claude is continuing because of a Stop hook) it records the settle instead and leaves the queue
  * for the next `hook rewake`, because Claude Code would override a further block. The text goes to
- * stdout with a synchronous write, so a closed pipe throws before any entry is deleted.
+ * stdout with a synchronous write, so a closed pipe throws before the turn is recorded as going on.
+ *
+ * The order of the writes is what a kill at any point depends on. A block: turn ended, entries in
+ * flight, print, turn started. A settle: waiting mark, settle, turn ended, so that no end is
+ * recorded without its result.
  */
 export function childStop(o: ChildStop): void {
-  const queues = queuesOf(o.ctx);
+  const queues = queuesOf(o.ctx, o.err);
+  queues.injections.recoverClaims();
+  queues.reports.recoverClaims();
+  if (o.input.stopHookActive === true) confirmBlocked(queues, o.err);
   const counter = stopBlocksFile(childIdentityOf(o.ctx).child.mailbox);
   const inARow = o.input.stopHookActive === true ? readStopBlocks(counter) : 0;
+  const at = o.ctx.clock.now();
   if (inARow >= STOP_BLOCK_LIMIT) {
     o.err(
       `pelegate hook stop: Claude Code allows ${STOP_BLOCK_LIMIT + 1} stop blocks in a row, so this turn is recorded as finished and the queued message waits for the next wake. Action: none needed; steer again if it is not acted on.`,
@@ -159,20 +244,33 @@ export function childStop(o: ChildStop): void {
   } else if (
     blockStopOnInjections({
       source: queues.injections,
+      reports: queues.reports,
+      deliveryId: newDeliveryId(),
+      at,
+      recordTurnEnded: () => queues.marks.noteTurnEnded(at),
       out: o.out ?? ((text) => void writeSync(1, text)),
       err: o.err,
     })
   ) {
+    // The turn goes on. Later than the end even within one clock tick, so that it reads as running.
+    queues.marks.noteTurnStarted(Math.max(o.ctx.clock.now(), at + 1));
     writeFileSync(counter, String(inARow + 1), { mode: 0o600 }); // pelegate-protocol: owner-only file mode
     return;
   }
   rmSync(counter, { force: true });
+  // Not before the last start, which a block may have put a tick ahead of the clock.
+  const endedAt = Math.max(at, queues.marks.turnStartedAt() ?? at);
+  // Every settle may be held. Set first, so the server's clearing it cannot come before.
+  queues.marks.setWaiting(true);
   recordSettle({
+    at: endedAt,
     input: o.input,
     fallbackSessionId: o.ctx.sessionId,
     sink: queues.settled,
-    clock: o.ctx.clock,
     maxTextBytes: Math.min(MAX_FINAL_TEXT_BYTES, QUEUE_MAX_BYTES),
     err: o.err,
   });
+  // After the settle: a hook killed in between leaves the turn recorded as running, which the server
+  // corrects, and never an ended turn without its result.
+  queues.marks.noteTurnEnded(endedAt);
 }

@@ -27,6 +27,7 @@ export type Command =
   | { name: "hook"; action: "settings" }
   | { name: "hook"; action: "mcp-config" }
   | { name: "hook"; action: "stop" }
+  | { name: "hook"; action: "prompt" }
   | { name: "hook"; action: "rewake"; timeoutMs: number };
 
 export interface ParsedArgs {

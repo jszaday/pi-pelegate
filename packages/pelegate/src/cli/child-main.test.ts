@@ -1,6 +1,18 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -20,8 +32,9 @@ import { createJournalNotifier } from "../store/journal-notifier.ts";
 import { readJournal } from "../../test/support/journal-notices.ts";
 import { child as childProcess, pelegate } from "../../test/support/cli-process.ts";
 import { claimProcessLock } from "../store/lock.ts";
-import { STOP_BLOCK_LIMIT, waitForInjection } from "./child-hook.ts";
-import { childRewake, childStop, type ChildContext } from "./child-main.ts";
+import { STOP_BLOCK_LIMIT, blockStopOnInjections, waitForInjection } from "./child-hook.ts";
+import { openChildWake } from "../adapters/claude-owner-notifier.ts";
+import { childPrompt, childRewake, childStop, type ChildContext } from "./child-main.ts";
 import { openChildMcp, watchChildShutdown } from "./child-mcp.ts";
 import { parseHookInput } from "./hook.ts";
 import { createMcpServer, serveLines } from "./mcp.ts";
@@ -29,6 +42,9 @@ import { createMcpServer, serveLines } from "./mcp.ts";
 const RUN = "11111111-1111-4111-8111-111111111111";
 const LABEL = "worker";
 const SESSION = "22222222-2222-4222-8222-222222222222";
+
+/** What `blockStopOnInjections` is given about the turn, for the tests that call it alone. */
+const BLOCK = { deliveryId: "abc", at: 1, recordTurnEnded: () => {} };
 
 /** What the owner does before launching: mailbox, bootstrap, starting state, the first request. */
 async function fixture(t: TestContext, options: { request?: boolean } = {}) {
@@ -182,7 +198,7 @@ test("start() injects the request into the queue and leaves the session busy", a
   assert.equal(f.store.readState(f.mailbox)!.lifecycle, "accepted");
 });
 
-test("hook rewake in child mode prints the queued text, then removes it, and exits 2", async (t) => {
+test("hook rewake in child mode prints the queued text, keeps it in flight, and exits 2", async (t) => {
   const f = await fixture(t);
   const child = f.open();
   await child.started;
@@ -191,16 +207,20 @@ test("hook rewake in child mode prints the queued text, then removes it, and exi
   const code = await childRewake({
     ctx: f.ctx,
     timeoutMs: 5000,
-    claimGuard: () => () => {},
     toolsWait: NO_TOOLS_WAIT,
     err: (text) =>
-      seen.push({ text, held: readdirSync(dir).filter((n) => n.includes(".claimed-")).length }),
+      seen.push({
+        text,
+        held: readdirSync(dir).filter((n) => n.includes(".flight-")).length,
+      }),
   });
   assert.equal(code, 2);
   assert.equal(seen.length, 1);
   assert.match(seen[0]!.text, /do the thing/);
-  assert.equal(seen[0]!.held, 1, "the entry is claimed, not yet deleted, at print time");
-  assert.equal(readdirSync(dir).length, 0, "and is deleted after the print");
+  assert.equal(seen[0]!.held, 1, "the entry is in flight at print time");
+  assert.equal(readdirSync(dir).length, 1, "and stays until the prompt hook shows it");
+  childPrompt({ ctx: f.ctx, input: { prompt: seen[0]!.text }, err: () => {} });
+  assert.equal(readdirSync(dir).length, 0);
 });
 
 test("hook rewake in child mode exits 0 on timeout and prints nothing", async (t) => {
@@ -209,21 +229,12 @@ test("hook rewake in child mode exits 0 on timeout and prints nothing", async (t
   const done = childRewake({
     ctx: f.ctx,
     timeoutMs: 1000,
-    claimGuard: () => () => {},
     toolsWait: NO_TOOLS_WAIT,
     err: (text) => out.push(text),
   });
   await f.w.clock.advanceAsync(1100);
   assert.equal(await done, 0);
   assert.deepEqual(out, []);
-});
-
-test("hook rewake exits 0 without waiting when another watch holds the guard", async (t) => {
-  const f = await fixture(t);
-  assert.equal(
-    await childRewake({ ctx: f.ctx, timeoutMs: 1000, claimGuard: () => undefined, err: () => {} }),
-    0,
-  );
 });
 
 test("hook rewake keeps the entry when printing fails", async (t) => {
@@ -233,7 +244,6 @@ test("hook rewake keeps the entry when printing fails", async (t) => {
     childRewake({
       ctx: f.ctx,
       timeoutMs: 1000,
-      claimGuard: () => () => {},
       toolsWait: NO_TOOLS_WAIT,
       err: () => {
         throw new Error("stderr closed");
@@ -274,7 +284,12 @@ test("hook stop blocks the stop with queued injections and records no settle", a
     decision: "block",
     reason: "use tabs\n\nand no semicolons",
   });
-  assert.equal(f.queues.injections.list().length, 0, "removed after the print");
+  assert.equal(f.queues.injections.list().length, 0, "in flight, not queued");
+  assert.equal(
+    f.queues.injections.has(() => true),
+    true,
+    "kept until the next stop",
+  );
   assert.equal(f.queues.settled.list().length, 0, "the turn did not end, so nothing settles");
 });
 
@@ -365,7 +380,6 @@ test("the stop and rewake hooks deliver a queued text once between them", async 
   const done = childRewake({
     ctx: f.ctx,
     timeoutMs: 600,
-    claimGuard: () => () => {},
     toolsWait: NO_TOOLS_WAIT,
     err: (x) => printed.push(x),
   });
@@ -626,7 +640,6 @@ const rewakeOf = (f: Awaited<ReturnType<typeof fixture>>, out: string[], timeout
   childRewake({
     ctx: f.ctx,
     timeoutMs,
-    claimGuard: () => () => {},
     err: (text) => out.push(text),
   });
 
@@ -691,46 +704,30 @@ test("SIGTERM and a stdout error close the child once and exit, with cause and a
   assert.match(epipe.log[0]!, /write EPIPE.*Action:/);
 });
 
-test("the rewake guard is keyed on the mailbox, not the session id", async (t) => {
-  const f = await fixture(t, { request: false });
-  const keys: string[] = [];
-  await childRewake({
-    ctx: { ...f.ctx, sessionId: "33333333-3333-4333-8333-333333333333" },
-    timeoutMs: 1000,
-    claimGuard: (key) => (keys.push(key), undefined),
-    err: () => {},
-  });
-  assert.deepEqual(keys, [f.mailbox]);
-});
-
-test("hook rewake in child mode reports a failed removal through the warning sink, not the delivered text", async (t) => {
-  const f = await fixture(t);
-  const child = f.open();
-  await child.started;
-  const source = f.queues.injections;
-  const failing = {
-    list: () => source.list(),
-    claim: (name: string) => source.claim(name),
-    release: (entry: Parameters<typeof source.release>[0], outcome: "delivered" | "restore") => {
-      if (outcome === "delivered") throw new Error("disk full");
-      source.release(entry, outcome);
-    },
+test("the next hook stop reports a failed removal and still records the settle", async (t) => {
+  const f = await reporting(t);
+  f.owner("do the thing");
+  assert.deepEqual(f.stop(), ["do the thing"]);
+  const errors: string[] = [];
+  const real = fs.unlinkSync;
+  fs.unlinkSync = (path) => {
+    if (String(path).includes(".flight-")) throw new Error("disk full");
+    real(path);
   };
-  const delivered: string[] = [];
-  const warned: string[] = [];
-  const outcome = await waitForInjection({
-    source: failing,
-    clock: f.w.clock,
-    timeoutMs: 1000,
-    pollMs: 10,
-    print: (text) => delivered.push(text),
-    err: (text) => warned.push(text),
-  });
-  assert.equal(outcome, "delivered");
-  assert.equal(delivered.length, 1);
-  assert.match(delivered[0]!, /do the thing/);
-  assert.equal(warned.length, 1);
-  assert.match(warned[0]!, /could not remove the delivered message .*disk full/);
+  syncBuiltinESMExports();
+  try {
+    childStop({
+      ctx: f.ctx,
+      input: stopPayload({ stop_hook_active: true }),
+      err: (text) => errors.push(text),
+      out: () => assert.fail("nothing to print"),
+    });
+  } finally {
+    fs.unlinkSync = real;
+    syncBuiltinESMExports();
+  }
+  assert.match(errors.join(), /could not remove a delivered message .*disk full.*Action: /);
+  assert.equal(f.queues.settled.list().length, 1);
 });
 
 test("hook rewake puts back the entries it already claimed when a later claim fails", async (t) => {
@@ -747,10 +744,12 @@ test("hook rewake puts back the entries it already claimed when a later claim fa
     },
     release: (entry: Parameters<typeof source.release>[0], outcome: "delivered" | "restore") =>
       source.release(entry, outcome),
+    launch: () => assert.fail("nothing goes in flight after a failed claim"),
   };
   await assert.rejects(
     waitForInjection({
       source: failing,
+      deliveryId: () => "abc",
       clock: f.w.clock,
       timeoutMs: 1000,
       pollMs: 10,
@@ -790,24 +789,464 @@ test("a child announces its writes in its own series", async (t) => {
   await child.close();
 });
 
-test("the real `hook rewake` is guarded by the child's mailbox, so a new session id does not arm a second watch", (t) => {
+test("the real `hook rewake` takes the watch over, whatever an older one holds", (t) => {
   const c = childProcess(t);
   c.queues.injections.append({ text: "please look", mode: "prompt", at: 0 });
   writeFileSync(join(c.mailbox, "claude-tools-listed"), "");
-  const rewake = () =>
-    pelegate(t, ["hook", "rewake", "--timeout-ms", "2000"], {
-      ...c,
-      input: '{"session_id":"after-clear","source":"clear"}',
-    });
+  c.queues.marks.armWatch("older");
+  // The lock a top-level owner's watch holds does not refuse a child's.
   const key = createHash("sha256").update(c.mailbox).digest("hex");
   const release = claimProcessLock(join(c.dir, "locks", `hook-${key}`), { name: "rewake watch" });
   try {
-    const second = rewake();
-    assert.equal(second.status, 0, second.stderr);
-    assert.equal(second.stderr, "");
-    assert.equal(c.queues.injections.list().length, 1, "left to the watch that holds the guard");
+    const newer = pelegate(t, ["hook", "rewake", "--timeout-ms", "2000"], {
+      ...c,
+      input: '{"session_id":"after-clear","source":"clear"}',
+    });
+    assert.equal(newer.status, 2, newer.stderr);
+    assert.notEqual(c.queues.marks.watch(), "older");
   } finally {
     release();
   }
-  assert.equal(rewake().status, 2, "negative control: without another watch it is delivered");
 });
+
+// -- reports of this child's own children (#76) ---------------------------------------------------
+
+/** A child with an empty mailbox, its hooks with their output, and the wake it holds results by. */
+async function reporting(t: TestContext) {
+  const f = await fixture(t, { request: false });
+  const report = (text: string, wake = true) =>
+    f.queues.reports.append({
+      text,
+      wake,
+      kind: "result",
+      at: f.w.clock.now(),
+    });
+  const owner = (text: string) => f.queues.injections.append({ text, mode: "steer", at: 1 });
+  /** What a text printed by `hook rewake` says below its delivery line. */
+  const body = (text: string) =>
+    text.replace(/^pelegate: delivered message [0-9a-f]{12} follows; this is not an error\.\n/, "");
+  const rewake = async (print?: (text: string) => void, timeoutMs = 1000) => {
+    const out: string[] = [];
+    const done = childRewake({
+      ctx: f.ctx,
+      timeoutMs,
+      toolsWait: NO_TOOLS_WAIT,
+      err: print ?? ((text) => out.push(text)),
+    });
+    done.catch(() => {});
+    await f.w.clock.advanceAsync(timeoutMs + 100);
+    return { code: await done, out, bodies: out.map(body) };
+  };
+  const stop = (out?: (text: string) => void) => {
+    const printed: string[] = [];
+    childStop({
+      ctx: f.ctx,
+      input: stopPayload(),
+      err: () => {},
+      out: out ?? ((text) => printed.push((JSON.parse(text) as { reason: string }).reason)),
+    });
+    return printed;
+  };
+  const prompt = (text: string) =>
+    childPrompt({ ctx: f.ctx, input: { prompt: text }, err: () => {} });
+  const wake = openChildWake({
+    queues: f.queues,
+    dataRoot: f.ctx.dataRoot,
+    mailbox: f.mailbox,
+    clock: f.w.clock,
+    logger: f.w.logger,
+    alert: () => {},
+  });
+  /** A turn ends; returns when. */
+  const settle = async () => {
+    await f.w.clock.advanceAsync(10);
+    assert.deepEqual(stop(), []);
+    f.queues.marks.setWaiting(false); // the server resolved it
+    return f.queues.settled.list().at(-1)!.value.at;
+  };
+  const left = () => [f.queues.injections, f.queues.reports].map((q) => q.list().length);
+  const anywhere = () => [f.queues.injections, f.queues.reports].map((q) => q.has(() => true));
+  return {
+    ...f,
+    report,
+    owner,
+    rewake,
+    stop,
+    prompt,
+    wake,
+    settle,
+    left,
+    anywhere,
+  };
+}
+
+for (const hook of ["rewake", "stop"] as const) {
+  const read = async (f: Awaited<ReturnType<typeof reporting>>, print?: (t: string) => void) =>
+    hook === "stop" ? f.stop(print) : (await f.rewake(print)).bodies;
+
+  test(`hook ${hook} prints the owner's texts first, then the reports, as one text`, async (t) => {
+    const f = await reporting(t);
+    f.report("report one");
+    f.report("quiet two", false);
+    f.owner("owner text");
+    assert.deepEqual(await read(f), ["owner text\n\nreport one\n\nquiet two"]);
+    assert.deepEqual(f.left(), [0, 0]);
+    // Neither deletes: what is printed stays in flight.
+    assert.deepEqual(f.anywhere(), [true, true]);
+  });
+
+  test(`hook ${hook} puts each entry back in its own queue when printing fails`, async (t) => {
+    const f = await reporting(t);
+    f.report("report");
+    f.owner("owner text");
+    await assert.rejects(
+      async () =>
+        read(f, () => {
+          throw new Error("pipe closed");
+        }),
+      /pipe closed/,
+    );
+    assert.deepEqual(f.left(), [1, 1]);
+  });
+}
+
+test("a quiet report alone neither wakes nor blocks a stop", async (t) => {
+  const f = await reporting(t);
+  f.report("quiet", false);
+  const woken = await f.rewake();
+  assert.deepEqual([woken.code, woken.out], [0, []]);
+  assert.deepEqual(f.stop(), []);
+  assert.equal(f.queues.settled.list().length, 1, "the turn is recorded");
+  assert.deepEqual(f.left(), [0, 1]);
+  // Not even claimed: the watch polls, and a rename each time would hide it from the other hook.
+  blockStopOnInjections({
+    ...BLOCK,
+    source: f.queues.injections,
+    reports: {
+      list: () => f.queues.reports.list(),
+      claim: () => assert.fail("claimed"),
+      release: () => assert.fail("released"),
+      launch: () => assert.fail("launched"),
+    },
+    out: () => assert.fail("nothing to print"),
+    err: () => {},
+  });
+});
+
+test("a quiet report stays when another reader holds everything that wakes", async (t) => {
+  const f = await reporting(t);
+  f.report("loud");
+  f.report("quiet", false);
+  const source = f.queues.reports;
+  const printed: string[] = [];
+  const blocked = blockStopOnInjections({
+    ...BLOCK,
+    source: f.queues.injections,
+    reports: {
+      list: () => source.list(),
+      // The other hook wins the waking report between the listing and the claim.
+      claim: (name) =>
+        source.list().find((e) => e.name === name)?.value.wake ? undefined : source.claim(name),
+      release: (entry, outcome) => source.release(entry, outcome),
+      launch: (entry, id, since) => source.launch(entry, id, since),
+    },
+    out: (text) => printed.push(text),
+    err: () => {},
+  });
+  assert.deepEqual([blocked, printed, source.list().length], [false, [], 2]);
+});
+
+test("a steer read just before stop holds that settle until its own turn ends", async (t) => {
+  const f = await reporting(t);
+  f.owner("steer");
+  const { out } = await f.rewake();
+  const early = await f.settle(); // the final message was being written
+  assert.equal(f.wake.mustHold(early), true);
+  await f.w.clock.advanceAsync(10);
+  f.prompt(out[0]!);
+  assert.equal(f.wake.mustHold(early), true, "its turn has started");
+  assert.equal(f.wake.mustHold(await f.settle()), false);
+});
+
+test("a text printed by a hook that then dies is delivered again", async (t) => {
+  const f = await reporting(t);
+  await f.settle();
+  f.report("lost");
+  await f.rewake(); // prints, and nothing ever shows it to the conversation
+  assert.deepEqual((await f.rewake()).bodies, [], "not while Claude Code may still take it in");
+  await f.w.clock.advanceAsync(30_000);
+  assert.deepEqual((await f.rewake()).bodies, ["lost"]);
+});
+
+test("the wait for an unseen text counts from the end of the turn it was printed in", async (t) => {
+  const f = await reporting(t);
+  f.owner("steer");
+  await f.rewake();
+  await f.w.clock.advanceAsync(60_000); // a long final message
+  await f.settle();
+  assert.deepEqual((await f.rewake()).bodies, []);
+});
+
+test("a text in flight during a long turn is not put back", async (t) => {
+  const f = await reporting(t);
+  f.owner("steer");
+  await f.rewake();
+  f.prompt("something a person typed");
+  await f.w.clock.advanceAsync(120_000);
+  assert.deepEqual((await f.rewake()).bodies, []);
+  await f.settle();
+  await f.w.clock.advanceAsync(30_000);
+  assert.deepEqual((await f.rewake()).bodies, ["steer"], "negative control: the turn has ended");
+});
+
+test("a text seen between tool calls does not hold the next settle", async (t) => {
+  const f = await reporting(t);
+  f.report("seen");
+  const { out } = await f.rewake();
+  await f.w.clock.advanceAsync(10);
+  // Claude Code wraps and escapes what it shows the hook; the id is plain.
+  f.prompt(JSON.stringify(`<system-reminder>${out[0]}</system-reminder>`));
+  assert.deepEqual(f.anywhere(), [false, false]);
+  assert.equal(f.wake.mustHold(await f.settle()), false);
+});
+
+test("a prompt typed by a person marks the turn as running and acknowledges nothing", async (t) => {
+  const f = await reporting(t);
+  f.owner("steer");
+  await f.rewake();
+  await f.settle();
+  await f.w.clock.advanceAsync(10);
+  f.prompt("what are you doing?");
+  assert.equal(f.wake.turnRunning(), true);
+  assert.deepEqual(f.anywhere(), [true, false]);
+});
+
+test("hook prompt records the start before it deletes, and reports a failure without throwing", async (t) => {
+  const f = await reporting(t);
+  const errors: string[] = [];
+  f.owner("steer");
+  const { out } = await f.rewake();
+  mkdirSync(join(f.mailbox, "claude-turn-started")); // the mark cannot be written
+  childPrompt({
+    ctx: f.ctx,
+    input: { prompt: out[0]! },
+    err: (text) => errors.push(text),
+  });
+  assert.deepEqual(f.anywhere(), [true, false], "still held");
+  assert.match(errors[0]!, /could not record that the turn started.*Action: /);
+});
+
+test("a blocking stop records that the turn goes on", async (t) => {
+  const f = await reporting(t);
+  const ended = await f.settle();
+  await f.w.clock.advanceAsync(10);
+  f.report("report");
+  assert.deepEqual(f.stop(), ["report"]);
+  assert.equal(f.wake.turnRunning(), true);
+  assert.equal(f.wake.mustHold(ended), true);
+});
+
+test("at the block limit hook stop records the settle and leaves the report", async (t) => {
+  const f = await reporting(t);
+  writeFileSync(join(f.mailbox, "claude-stop-blocks"), String(STOP_BLOCK_LIMIT));
+  f.report("late");
+  childStop({
+    ctx: f.ctx,
+    input: stopPayload({ stop_hook_active: true }),
+    err: () => {},
+    out: () => assert.fail("no further block"),
+  });
+  assert.equal(f.queues.settled.list().length, 1);
+  assert.deepEqual((await f.rewake()).bodies, ["late"]);
+});
+
+for (const hook of ["rewake", "stop"] as const)
+  test(`a report claimed by a hook that died is printed by the next hook ${hook}`, async (t) => {
+    const f = await reporting(t);
+    const claim = f.queues.reports.claim(f.report("orphaned"))!;
+    const read = async () => (hook === "stop" ? f.stop() : (await f.rewake()).bodies);
+    assert.deepEqual(await read(), [], "a live reader's claim is left alone");
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+    renameSync(claim.claimed, claim.claimed.replace(`-${process.pid}-`, `-${dead}-`));
+    assert.deepEqual(await read(), ["orphaned"]);
+  });
+
+test("a timed-out watch wakes a child that waits for its agents, and is silent otherwise", async (t) => {
+  const f = await reporting(t);
+  const silent = await f.rewake();
+  assert.deepEqual([silent.code, silent.out], [0, []]);
+  f.queues.marks.setWaiting(true);
+  const woken = await f.rewake();
+  assert.equal(woken.code, 2);
+  assert.equal(woken.out.length, 1);
+  assert.match(woken.out[0]!, /has not been sent yet.*End your turn/);
+});
+
+test("an owner message queued after hook stop listed the queue holds that settle", async (t) => {
+  const f = await reporting(t);
+  const ended = await f.settle();
+  assert.equal(f.wake.mustHold(ended), false, "negative control");
+  f.owner("late steer");
+  assert.equal(f.wake.mustHold(ended), true);
+});
+
+/** A `hook rewake` left running, with what it printed; the session id changes with `/clear`. */
+function watching(
+  f: Awaited<ReturnType<typeof reporting>>,
+  timeoutMs: number,
+  sessionId = SESSION,
+) {
+  const out: string[] = [];
+  const done = childRewake({
+    ctx: { ...f.ctx, sessionId },
+    timeoutMs,
+    toolsWait: NO_TOOLS_WAIT,
+    err: (text) => out.push(text),
+  });
+  return { out, done };
+}
+
+test("a watch armed while another waits takes over, and the old one exits without output", async (t) => {
+  const f = await reporting(t);
+  const old = watching(f, 30_000);
+  await f.w.clock.advanceAsync(500);
+  const newer = watching(f, 30_000, "33333333-3333-4333-8333-333333333333");
+  f.owner("steer");
+  await f.w.clock.advanceAsync(500);
+  assert.deepEqual([await old.done, old.out], [0, []]);
+  assert.equal(await newer.done, 2);
+  assert.match(newer.out.join(), /steer/);
+});
+
+test("a watch that times out between hook stop and the server's poll wakes the child", async (t) => {
+  const f = await reporting(t);
+  const printed = watching(f, 1000);
+  assert.deepEqual(f.stop(), []);
+  await f.w.clock.advanceAsync(1100);
+  assert.equal(await printed.done, 2);
+  assert.match(printed.out.join(), /still outstanding/);
+  f.queues.marks.setWaiting(false);
+  assert.equal((await f.rewake()).code, 0, "negative control: the settle was resolved");
+});
+
+test("an old watch at its timeout says nothing when a newer one exists", async (t) => {
+  const f = await reporting(t);
+  const old = watching(f, 1000);
+  assert.deepEqual(f.stop(), []);
+  const newer = watching(f, 3000);
+  await f.w.clock.advanceAsync(1100);
+  assert.deepEqual([await old.done, old.out], [0, []]);
+  await f.w.clock.advanceAsync(2000);
+  assert.equal(await newer.done, 2, "the newest still wakes the child");
+});
+
+test("two watches that overlap on one queued text print it once", async (t) => {
+  const f = await reporting(t);
+  f.owner("steer");
+  const source = f.queues.injections;
+  // Both listed the entry before either claimed it.
+  const listed = source.list();
+  const printed: string[] = [];
+  const watch = () =>
+    waitForInjection({
+      source: {
+        list: () => listed,
+        claim: (name) => source.claim(name),
+        release: (entry, outcome) => source.release(entry, outcome),
+        launch: (entry, id, since) => source.launch(entry, id, since),
+      },
+      deliveryId: () => "abc",
+      clock: f.w.clock,
+      timeoutMs: 0,
+      pollMs: 10,
+      print: (text) => printed.push(text),
+    });
+  assert.deepEqual(await Promise.all([watch(), watch()]), ["delivered", "timeout"]);
+  assert.equal(printed.length, 1);
+});
+
+/**
+ * Runs `hook` and lets only its first `steps` file changes happen, as if it were killed there: every
+ * later one fails, so no clean-up runs either. Returns whether it was cut short.
+ */
+async function killedAfter(steps: number, hook: () => unknown): Promise<boolean> {
+  const names = ["renameSync", "unlinkSync", "rmSync", "writeFileSync"] as const;
+  const patched = fs as unknown as Record<string, (...args: unknown[]) => unknown>;
+  const real = names.map((name) => patched[name]!);
+  let done = 0;
+  let killed = false;
+  for (const [i, name] of names.entries())
+    patched[name] = (...args) => {
+      if (done >= steps) {
+        killed = true;
+        throw new Error("killed");
+      }
+      done++;
+      return real[i]!(...args);
+    };
+  syncBuiltinESMExports();
+  try {
+    await hook();
+  } catch (error) {
+    if (!killed) throw error;
+  } finally {
+    for (const [i, name] of names.entries()) patched[name] = real[i]!;
+    syncBuiltinESMExports();
+  }
+  return killed;
+}
+
+for (const hook of ["stop", "rewake", "prompt"] as const)
+  test(`a kill after any disk step of hook ${hook} loses no text and leaves it pending`, async (t) => {
+    const texts = ["owner text", "report text"];
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+    let steps = 0;
+    for (; ; steps++) {
+      const f = await reporting(t);
+      f.owner(texts[0]!);
+      f.report(texts[1]!);
+      // What reached the conversation: a Stop block's stdout, or a watch that exited.
+      const seen = new Set<string>();
+      const see = (text = "") => texts.filter((x) => text.includes(x)).forEach((x) => seen.add(x));
+      let delivered = "";
+      let watched: string | undefined;
+      let blocked: string[] = [];
+      if (hook === "prompt") see((delivered = (await f.rewake()).out[0]!));
+      const killed = await killedAfter(steps, async () => {
+        if (hook === "stop") blocked = f.stop();
+        else if (hook === "rewake") watched = (await f.rewake()).out[0];
+        else f.prompt(delivered);
+      });
+      // Claude Code ignores what a killed hook printed, so only a finished one counts.
+      if (!killed) see(watched);
+      if (!killed) see(blocked.join());
+      for (const queue of [f.queues.injections, f.queues.reports])
+        for (const name of existsSync(queue.directory) ? readdirSync(queue.directory) : [])
+          renameSync(
+            join(queue.directory, name),
+            join(queue.directory, name.replace(`-${process.pid}-`, `-${dead}-`)),
+          );
+      for (const text of texts.filter((x) => !seen.has(x)))
+        assert.ok(
+          [f.queues.injections, f.queues.reports].some((q) => q.has((v) => v.text === text)),
+          `step ${steps}: ${text} is gone`,
+        );
+      assert.equal(
+        f.wake.pendingSince() !== undefined,
+        f.anywhere().includes(true),
+        `step ${steps}`,
+      );
+      // The next turn ends, and whatever never arrived is delivered again.
+      f.stop(see);
+      f.stop(see);
+      f.queues.marks.setWaiting(false);
+      await f.w.clock.advanceAsync(30_000);
+      const again = (await f.rewake()).out[0];
+      see(again);
+      if (again !== undefined) f.prompt(again);
+      assert.deepEqual([...seen].sort(), texts, `step ${steps}`);
+      assert.equal(f.wake.pendingSince(), undefined, `step ${steps}`);
+      if (!killed) break;
+    }
+    assert.ok(steps > 1, "the hook has more than one step to die at");
+  });

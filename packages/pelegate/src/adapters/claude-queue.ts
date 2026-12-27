@@ -7,6 +7,19 @@
 //   injects a request, steer or reply; read and removed by `pelegate hook rewake`.
 // - `claude-settled/`: written by `pelegate hook stop` when a turn ends; read and removed by the
 //   adapter, which reports it to the runtime as a settle.
+// - `claude-reports/`: the reports of this child's own children (#76), written by the MCP server's
+//   owner side through ClaudeOwnerNotifier; read and removed by `hook rewake` and `hook stop`.
+//
+// A text `hook rewake` prints is *in flight* until `hook prompt` (Claude Code's UserPromptSubmit)
+// shows that it entered the conversation: only then is its entry deleted, so a hook that dies, or
+// Claude Code never taking the text in, repeats it instead of losing it. A text `hook stop` prints
+// as its block decision is in flight too, until the next Stop of the continued turn. An entry is queued
+// (`<name>`), claimed by a hook that is printing it, or in flight under a delivery id.
+//
+// Marker files stand beside the queues: `claude-watch` names the newest rewake watch, the only one
+// that reads; `claude-turn-started` and `claude-turn-ended` hold when the
+// last turn began and was recorded as ended, and `claude-waiting` exists while the child is idle
+// with its result held for its children.
 //
 // Decisions:
 // - Files are `<seq>-<uuid>.json`, written with the store's atomic write (temp file, fsync, rename,
@@ -16,11 +29,12 @@
 // - The queues live inside the mailbox, so `stop_agent` removing the mailbox removes them. The
 //   mailbox path comes from the environment, so it is checked before use: a direct child of the
 //   mailbox root by real path, an existing directory, and not a symlink.
-// - A file that cannot be read or does not parse is renamed `<name>.rejected` and reported, never
-//   retried forever and never silently dropped.
+// - A file that does not parse, has the wrong shape, or is not a regular file within the size limit
+//   is renamed `<name>.rejected` and reported. In a child's queues a file that only cannot be read
+//   (EACCES, EIO) is kept, reported and counted as pending. A top-level owner's queue sets it aside.
 
 import { randomUUID } from "node:crypto";
-import { lstatSync, readdirSync, renameSync, unlinkSync } from "node:fs";
+import { lstatSync, readdirSync, renameSync, rmSync, unlinkSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import type { InjectMode } from "../ports/runtime.ts";
 import {
@@ -51,6 +65,18 @@ export interface SettledEvent {
   at: number;
 }
 
+/** One owner notice waiting for a hook to print it. */
+export interface OwnerWakeRecord {
+  /** The model-visible text of the notice. */
+  text: string;
+  /** False for a notice that must not wake an idle owner on its own. */
+  wake: boolean;
+  /** The notice kind (`result`, `ask`, ...), kept for diagnosis. */
+  kind: string;
+  /** `Clock.now()` when it was queued. */
+  at: number;
+}
+
 /** The largest file a queue reads or writes; a settled event with a longer text is cut by the hook. */
 export const QUEUE_MAX_BYTES = 16 * 1024 * 1024; // pelegate-protocol: queue file cap, above any inline result text
 /** Digits of the sequence prefix, so names sort in write order. */
@@ -58,8 +84,24 @@ const SEQUENCE_DIGITS = 10; // pelegate-protocol: queue file name format
 
 const NAME = new RegExp(`^[0-9]{${SEQUENCE_DIGITS}}-[0-9a-f-]{36}\\.json$`);
 const REJECTED = ".rejected";
-// TODO(#72): a claim left by a hard kill between claim and print is never restored. Current behavior: that message is lost.
+// TODO(#72): a claim left by a hard kill is restored by `recoverClaims`, which only a child's
+// queues call. Current behavior: a top-level owner's claimed notice is lost.
 const CLAIMED = ".claimed-";
+const IN_FLIGHT = ".flight-";
+/** `<entry>.claimed-<reader's pid>-<uuid>` or `<entry>.flight-<delivery id>-<since>`. */
+const HELD_NAME = /^(.+)\.(?:claimed-([0-9]+)-[0-9a-f-]{36}|flight-([0-9a-z]+)-([0-9]+))$/;
+/** Scans of a queue whose files move while they are read, before `holds` assumes the worst. */
+const SCAN_ATTEMPTS = 3; // pelegate-protocol: bound on rescans of a moving queue
+
+/** False only when no process has this pid; a reused pid reads as alive, which keeps the claim. */
+function processExists(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
 
 const isObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
@@ -70,6 +112,14 @@ export function parseInjection(raw: unknown): InjectionRecord | undefined {
   if (typeof text !== "string" || (mode !== "prompt" && mode !== "steer")) return undefined;
   if (typeof at !== "number") return undefined;
   return { text, mode, at };
+}
+
+export function parseOwnerWake(raw: unknown): OwnerWakeRecord | undefined {
+  if (!isObject(raw)) return undefined;
+  const { text, wake, kind, at } = raw;
+  if (typeof text !== "string" || typeof wake !== "boolean") return undefined;
+  if (typeof kind !== "string" || typeof at !== "number") return undefined;
+  return { text, wake, kind, at };
 }
 
 export function parseSettled(raw: unknown): SettledEvent | undefined {
@@ -100,6 +150,17 @@ export interface ClaimedEntry {
   claimed: string;
 }
 
+/** A file of the queue that is an entry, in any state. */
+interface EntryFile {
+  file: string;
+  name: string;
+  /** The reader of a claimed entry. */
+  pid?: number;
+  /** The delivery id and start of an entry in flight. */
+  id?: string;
+  since?: number;
+}
+
 export interface FileQueueOptions<T> {
   directory: string;
   /** Returns the value for a parsed JSON document, or undefined when it has the wrong shape. */
@@ -108,9 +169,13 @@ export interface FileQueueOptions<T> {
   warn?(message: string): void;
   /** The anchor `makeDirectoryDurable` syncs up to: the mailbox directory. */
   anchor: string;
+  /** Keep an entry that cannot be read and count it as pending; a child's queues set this. */
+  keepUnreadable?: boolean;
 }
 
 export class FileQueue<T> {
+  /** The unreadable files already reported, so that a poll does not repeat the report. */
+  readonly #unreadable = new Set<string>();
   readonly #o: FileQueueOptions<T>;
   #last = 0;
 
@@ -144,13 +209,20 @@ export class FileQueue<T> {
       const path = join(this.#o.directory, name);
       let value: T | undefined;
       let cause = "it does not have the expected fields";
+      let text: string | undefined;
       try {
-        value = this.#o.parse(
-          JSON.parse(readBoundedRegularFile(path, QUEUE_MAX_BYTES).bytes.toString("utf8")),
-        );
+        text = readBoundedRegularFile(path, QUEUE_MAX_BYTES).bytes.toString("utf8");
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; // consumed meanwhile
+        if (this.#keeps(path, error)) continue;
         cause = error instanceof Error ? error.message : String(error);
+      }
+      if (text !== undefined) {
+        try {
+          value = this.#o.parse(JSON.parse(text));
+        } catch (error) {
+          cause = error instanceof Error ? error.message : String(error);
+        }
       }
       if (value === undefined) {
         this.#reject(name, path, cause);
@@ -164,11 +236,7 @@ export class FileQueue<T> {
   /** Removes one entry; an entry that is already gone is not an error. */
   remove(name: string): void {
     if (!NAME.test(name)) throw new Error(`"${name}" is not a queue entry name of this build.`);
-    try {
-      unlinkSync(join(this.#o.directory, name));
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
+    this.#unlink(name);
   }
 
   /**
@@ -179,7 +247,7 @@ export class FileQueue<T> {
   claim(name: string): ClaimedEntry | undefined {
     if (!NAME.test(name)) throw new Error(`"${name}" is not a queue entry name of this build.`);
     const from = join(this.#o.directory, name);
-    const to = `${from}${CLAIMED}${randomUUID()}`;
+    const to = `${from}${CLAIMED}${process.pid}-${randomUUID()}`;
     try {
       renameSync(from, to);
     } catch (error) {
@@ -195,24 +263,139 @@ export class FileQueue<T> {
     else unlinkSync(entry.claimed);
   }
 
+  /** Moves a claimed entry in flight; `release` of the result puts it back or deletes it. */
+  launch(entry: ClaimedEntry, id: string, since: number): ClaimedEntry {
+    const to = `${entry.from}${IN_FLIGHT}${id}-${since}`;
+    renameSync(entry.claimed, to);
+    return { ...entry, claimed: to };
+  }
+
+  /** Deletes the entries in flight under a delivery id that `arrived`. */
+  acknowledge(arrived: (id: string, since: number) => boolean): void {
+    for (const { file, id, since } of this.#entryFiles()) {
+      if (id !== undefined && arrived(id, since!)) this.#unlink(file);
+    }
+  }
+
+  /** Puts back the entries in flight that are `overdue`; their text may arrive yet (repeat). */
+  requeue(overdue: (since: number) => boolean): void {
+    for (const { file, name, since } of this.#entryFiles()) {
+      if (since !== undefined && overdue(since)) this.#putBack(file, name);
+    }
+  }
+
+  /** Puts back the entries whose reader died holding them; they may have been printed (repeat). */
+  recoverClaims(): void {
+    for (const { file, name, pid } of this.#entryFiles()) {
+      if (pid !== undefined && !processExists(pid)) this.#putBack(file, name);
+    }
+  }
+
+  /**
+   * Whether an entry that `matches` is queued, claimed or in flight. A file that moves during the
+   * scan causes a rescan; a queue that keeps moving counts as holding one. So does an entry that is
+   * kept because it cannot be read, which `unreadable` is told of.
+   */
+  has(matches: (value: T) => boolean, unreadable?: () => void): boolean {
+    for (let attempt = 0; attempt < SCAN_ATTEMPTS; attempt++) {
+      let moved = false;
+      let kept = false;
+      for (const { file } of this.#entryFiles()) {
+        const path = join(this.#o.directory, file);
+        try {
+          const text = readBoundedRegularFile(path, QUEUE_MAX_BYTES).bytes.toString("utf8");
+          const value = this.#o.parse(JSON.parse(text));
+          if (value !== undefined && matches(value)) return true;
+        } catch (error) {
+          const { code } = error as NodeJS.ErrnoException;
+          if (code === "ENOENT") moved = true;
+          // Bad content is left to `list`, which sets it aside and says so.
+          else if (!(error instanceof SyntaxError) && this.#keeps(path, error)) {
+            kept = true;
+            unreadable?.();
+          }
+        }
+      }
+      if (kept) return true;
+      if (!moved) return false;
+    }
+    return true;
+  }
+
+  /** Whether a failed read leaves the file where it is, after saying so once. */
+  #keeps(path: string, error: unknown): boolean {
+    if (!this.#o.keepUnreadable) return false;
+    try {
+      const info = lstatSync(path);
+      // Not a readable queue file at all: that is its shape, not a passing failure.
+      if (!info.isFile() || info.size > QUEUE_MAX_BYTES) return false;
+    } catch {
+      // Not even its metadata can be read: keep it.
+    }
+    if (!this.#unreadable.has(path)) {
+      this.#unreadable.add(path);
+      this.#o.warn?.(
+        `pelegate: could not read the queue entry ${path}: ${error instanceof Error ? error.message : String(error)}. It is kept and counts as pending. Action: make the file readable (check its owner and mode); it is then read as usual.`,
+      );
+    }
+    return true;
+  }
+
+  #entryFiles(): EntryFile[] {
+    return this.#files().flatMap((file): EntryFile[] => {
+      if (NAME.test(file)) return [{ file, name: file }];
+      const [, name, pid, id, since] = HELD_NAME.exec(file) ?? [];
+      if (name === undefined || !NAME.test(name)) return [];
+      return [
+        pid !== undefined
+          ? { file, name, pid: Number(pid) }
+          : { file, name, id: id!, since: Number(since) },
+      ];
+    });
+  }
+
+  #putBack(file: string, name: string): void {
+    try {
+      renameSync(join(this.#o.directory, file), join(this.#o.directory, name));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; // another hook did
+    }
+  }
+
+  #unlink(file: string): void {
+    try {
+      unlinkSync(join(this.#o.directory, file));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+
   /** Removes every entry; used when a new runtime takes the queue over. */
   clear(): void {
     for (const name of this.#names()) this.remove(name);
   }
 
   #names(): string[] {
-    let names: string[];
+    return this.#files()
+      .filter((name) => NAME.test(name))
+      .sort();
+  }
+
+  #files(): string[] {
     try {
-      names = readdirSync(this.#o.directory);
+      return readdirSync(this.#o.directory);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
       throw error;
     }
-    return names.filter((name) => NAME.test(name)).sort();
   }
 
+  /** Counts held entries too, so a new one still sorts after an entry that comes back. */
   #highest(): number {
-    const last = this.#names().at(-1);
+    const last = this.#entryFiles()
+      .map((e) => e.name)
+      .sort()
+      .at(-1);
     return last === undefined ? 0 : Number(last.slice(0, SEQUENCE_DIGITS));
   }
 
@@ -234,6 +417,59 @@ export class FileQueue<T> {
 export interface ClaudeQueues {
   injections: FileQueue<InjectionRecord>;
   settled: FileQueue<SettledEvent>;
+  reports: FileQueue<OwnerWakeRecord>;
+  marks: ChildMarks;
+}
+
+/** The marker files of a child's mailbox (see the top of this file). */
+export interface ChildMarks {
+  noteTurnStarted(at: number): void;
+  turnStartedAt(): number | undefined;
+  noteTurnEnded(at: number): void;
+  turnEndedAt(): number | undefined;
+  /** The last recorded start is later than the last recorded end. */
+  turnRunning(): boolean;
+  waiting(): boolean;
+  setWaiting(waiting: boolean): void;
+  /** Takes the watch over: an older one finds another id and stops. */
+  armWatch(id: string): void;
+  watch(): string | undefined;
+}
+
+function childMarks(mailbox: string): ChildMarks {
+  const started = join(mailbox, "claude-turn-started");
+  const ended = join(mailbox, "claude-turn-ended");
+  const waiting = join(mailbox, "claude-waiting");
+  const watch = join(mailbox, "claude-watch");
+  const read = (path: string): string | undefined => {
+    try {
+      return readBoundedRegularFile(path, QUEUE_MAX_BYTES).bytes.toString("utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
+  };
+  const time = (path: string): number | undefined => {
+    const at = Number(read(path) ?? Number.NaN);
+    return Number.isFinite(at) ? at : undefined;
+  };
+  return {
+    noteTurnStarted: (at) => writeFileAtomically(started, String(at)),
+    turnStartedAt: () => time(started),
+    noteTurnEnded: (at) => writeFileAtomically(ended, String(at)),
+    turnEndedAt: () => time(ended),
+    turnRunning() {
+      const start = time(started);
+      return start !== undefined && start > (time(ended) ?? Number.NEGATIVE_INFINITY);
+    },
+    waiting: () => read(waiting) !== undefined,
+    setWaiting(on) {
+      if (on) writeFileAtomically(waiting, "");
+      else rmSync(waiting, { force: true });
+    },
+    armWatch: (id) => writeFileAtomically(watch, id),
+    watch: () => read(watch),
+  };
 }
 
 /**
@@ -268,13 +504,23 @@ export function openClaudeQueues(
       directory: join(real, "claude-injections"),
       parse: parseInjection,
       anchor: real,
+      keepUnreadable: true,
       ...(warn ? { warn } : {}),
     }),
     settled: new FileQueue({
       directory: join(real, "claude-settled"),
       parse: parseSettled,
       anchor: real,
+      keepUnreadable: true,
       ...(warn ? { warn } : {}),
     }),
+    reports: new FileQueue({
+      directory: join(real, "claude-reports"),
+      parse: parseOwnerWake,
+      anchor: real,
+      keepUnreadable: true,
+      ...(warn ? { warn } : {}),
+    }),
+    marks: childMarks(real),
   };
 }

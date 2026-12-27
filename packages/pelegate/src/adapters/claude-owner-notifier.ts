@@ -3,6 +3,9 @@
 // `pelegate hook rewake` (an asyncRewake hook, docs/cli.md, "Claude Code as an owner") prints the
 // queued text to stderr and exits 2, which is what wakes Claude Code.
 //
+// A delegated child that has children of its own uses the same notifier over a second queue in its
+// mailbox (`openChildWake`, #76).
+//
 // Decisions:
 // - The queue is `<dataRoot>/owner-wake/<sha256 of the queue key>/`, written with the same atomic
 //   queue primitive as a child's injections. The key (`ownerWakeKey`) is the hc terminal id when
@@ -20,32 +23,16 @@
 
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import type { Notifier, OwnerNotice } from "../ports/runtime.ts";
+import type { Clock, Logger, Notifier, OwnerNotice } from "../ports/runtime.ts";
 import { realpathAllowingMissing } from "../store/fs-atomic.ts";
-import { FileQueue } from "./claude-queue.ts";
+import {
+  FileQueue,
+  parseOwnerWake,
+  type ClaudeQueues,
+  type OwnerWakeRecord,
+} from "./claude-queue.ts";
 
-/** One owner notice waiting for `hook rewake` to print it. */
-export interface OwnerWakeRecord {
-  /** The model-visible text of the notice. */
-  text: string;
-  /** False for a notice that must not wake an idle owner on its own. */
-  wake: boolean;
-  /** The notice kind (`result`, `ask`, ...), kept for diagnosis. */
-  kind: string;
-  /** `Clock.now()` when it was queued. */
-  at: number;
-}
-
-const isObject = (v: unknown): v is Record<string, unknown> =>
-  typeof v === "object" && v !== null && !Array.isArray(v);
-
-export function parseOwnerWake(raw: unknown): OwnerWakeRecord | undefined {
-  if (!isObject(raw)) return undefined;
-  const { text, wake, kind, at } = raw;
-  if (typeof text !== "string" || typeof wake !== "boolean") return undefined;
-  if (typeof kind !== "string" || typeof at !== "number") return undefined;
-  return { text, wake, kind, at };
-}
+export { parseOwnerWake, type OwnerWakeRecord };
 
 // TODO(#78): the queue directory of a key that never returns (a session outside hc, or a
 // terminal that is gone; any undelivered entries in it) stays under `owner-wake/`. Current behavior: nothing collects it.
@@ -91,6 +78,8 @@ export function openOwnerWakeQueue(
 export interface ClaudeOwnerNotifierOptions {
   queue: Pick<FileQueue<OwnerWakeRecord>, "append">;
   now(): number;
+  /** The queue's directory as a failure message names it. */
+  where?: string;
   /** Where `alert` goes (stderr in the CLI). */
   alert(text: string, level: "info" | "warning" | "error"): void;
 }
@@ -117,7 +106,7 @@ export class ClaudeOwnerNotifier implements Notifier {
     } catch (error) {
       const cause = error instanceof Error ? error.message : String(error);
       const failure = new Error(
-        `pelegate could not queue an owner notice for the wake hook: ${cause} Action: check that the data root's owner-wake directory is writable and has space; the notice stays in its mailbox and is retried.`,
+        `pelegate could not queue an owner notice for the wake hook: ${cause} Action: check that ${this.#o.where ?? "the data root's owner-wake directory"} is writable and has space; the notice stays in its mailbox and is retried.`,
         { cause: error },
       );
       if (onFailed === undefined) throw failure;
@@ -131,3 +120,91 @@ export class ClaudeOwnerNotifier implements Notifier {
     this.#o.alert(text, level);
   }
 }
+
+/** The wake side of a delegated child that has children of its own. */
+export interface ChildWake {
+  /** Receives the notices of this child's own children; OwnerSide wraps it in its CoalescingNotifier. */
+  notifier: Notifier;
+  /** Called once when a new MCP server process takes the queues over: nothing is cleared. */
+  takeOver(): void;
+  /** True while a turn that ended at settledAt must not become this child's result: a waking text is queued, claimed or in flight, or a later turn has started. */
+  mustHold(settledAt: number | undefined): boolean;
+  /** When the oldest waking text still pending was queued; undefined when none is. */
+  pendingSince(): number | undefined;
+  /** How many texts are pending, counted as for `pendingSince`. */
+  pendingCount(): number;
+  /** Tells the hooks, through a file, whether this child is idle with its result held for its children. */
+  noteWaiting(waiting: boolean): void;
+  /** True from a recorded turn start until the turn is recorded as ended. */
+  turnRunning(): boolean;
+  dispose(): void;
+}
+
+export interface ChildWakeInput {
+  queues: ClaudeQueues;
+  dataRoot: string;
+  mailbox: string;
+  clock: Clock;
+  logger: Logger;
+  alert(text: string, level: "info" | "warning" | "error"): void;
+}
+
+export type OpenChildWake = (input: ChildWakeInput) => ChildWake;
+
+export const openChildWake: OpenChildWake = ({ queues, clock, logger, alert }) => {
+  const pending = () => {
+    let oldest: number | undefined;
+    // A queue that moves is scanned again, so an entry may be seen twice: keyed, not counted.
+    const texts = new Set<string>();
+    // Never a match, so that the scan visits every entry.
+    const note = (at: number, key: string) => {
+      oldest = Math.min(oldest ?? at, at);
+      texts.add(key);
+      return false;
+    };
+    // An entry that cannot be read is as old as anything: its queue time is unknown.
+    let unread = 0;
+    const unreadable = () => void note(0, `unreadable ${unread++}`);
+    queues.reports.has(
+      (report) => report.wake && note(report.at, `${report.at} ${report.text}`),
+      unreadable,
+    );
+    queues.injections.has(
+      (injection) => note(injection.at, `${injection.at} ${injection.text}`),
+      unreadable,
+    );
+    return { oldest, count: texts.size };
+  };
+  return {
+    notifier: new ClaudeOwnerNotifier({
+      queue: queues.reports,
+      now: () => clock.now(),
+      where: `this agent's mailbox directory ${queues.reports.directory}`,
+      alert,
+    }),
+    takeOver() {
+      queues.injections.recoverClaims();
+      queues.reports.recoverClaims();
+    },
+    mustHold(settledAt) {
+      // The queues first: `hook prompt` records the turn start before it deletes an entry.
+      if (queues.reports.has((report) => report.wake) || queues.injections.has(() => true))
+        return true;
+      const startedAt = queues.marks.turnStartedAt();
+      return settledAt !== undefined && startedAt !== undefined && startedAt > settledAt;
+    },
+    pendingSince: () => pending().oldest,
+    pendingCount: () => pending().count,
+    turnRunning: () => queues.marks.turnRunning(),
+    noteWaiting(waiting) {
+      try {
+        queues.marks.setWaiting(waiting);
+      } catch (error) {
+        logger.warn(
+          `pelegate could not record whether this agent is waiting for its agents: ${error instanceof Error ? error.message : String(error)} Action: check that the mailbox directory is writable; if the agent stays idle after its agents finish, ask the owner to steer it.`,
+        );
+      }
+    },
+    dispose() {}, // nothing is held open, and the files outlive this process for the hooks
+  };
+};

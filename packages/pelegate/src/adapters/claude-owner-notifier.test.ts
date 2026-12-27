@@ -1,14 +1,25 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+  renameSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import type { OwnerNotice } from "../ports/runtime.ts";
+import type { Clock, Logger, OwnerNotice } from "../ports/runtime.ts";
 import {
   ClaudeOwnerNotifier,
+  openChildWake,
   openOwnerWakeQueue,
   parseOwnerWake,
 } from "./claude-owner-notifier.ts";
+import { openClaudeQueues } from "./claude-queue.ts";
 
 function dataRoot(t: TestContext): string {
   const dir = mkdtempSync(join(tmpdir(), "pelegate-owner-wake-"));
@@ -120,3 +131,120 @@ test("parseOwnerWake accepts the written shape and rejects a mistyped one", () =
   for (const bad of [null, [], { text: "a" }, { text: "a", wake: "yes", kind: "k", at: 1 }])
     assert.equal(parseOwnerWake(bad), undefined);
 });
+
+function childWake(t: TestContext) {
+  const root = dataRoot(t);
+  const mailboxRoot = join(root, "mailboxes");
+  const mailbox = join(mailboxRoot, "a".repeat(32));
+  mkdirSync(mailbox, { recursive: true });
+  const queues = openClaudeQueues(mailboxRoot, mailbox);
+  const warned: string[] = [];
+  const wake = openChildWake({
+    queues,
+    dataRoot: root,
+    mailbox,
+    clock: { now: () => 42 } as Clock,
+    logger: { warn: (m: string) => void warned.push(m) } as unknown as Logger,
+    alert: () => {},
+  });
+  return { queues, wake, warned, mailbox };
+}
+
+test("child wake: notices go to the report queue and takeOver clears nothing", (t) => {
+  const { queues, wake } = childWake(t);
+  queues.injections.append({ text: "owner", mode: "steer", at: 1 });
+  wake.notifier.deliver(notice());
+  // A dead hook's claim, which the new server puts back.
+  const claim = queues.injections.claim(queues.injections.list()[0]!.name)!;
+  const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+  renameSync(claim.claimed, claim.claimed.replace(`-${process.pid}-`, `-${dead}-`));
+  wake.takeOver();
+  assert.deepEqual(
+    [queues.injections.list().length, queues.reports.list().map((e) => e.value.text)],
+    [1, ["agent kid finished: done"]],
+  );
+});
+
+test("child wake: mustHold covers any waking text in any state, and a later turn", (t) => {
+  const { queues, wake } = childWake(t);
+  wake.notifier.deliver(notice({ wake: false }));
+  assert.equal(wake.mustHold(10), false, "a quiet report holds nothing");
+  wake.notifier.deliver(notice());
+  assert.equal(wake.mustHold(10), true, "queued report");
+  queues.reports.clear();
+  assert.equal(wake.mustHold(10), false, "negative control");
+  const name = queues.injections.append({
+    text: "owner",
+    mode: "steer",
+    at: 1,
+  });
+  assert.equal(wake.mustHold(10), true, "queued owner text");
+  const claim = queues.injections.claim(name)!;
+  assert.equal(wake.mustHold(10), true, "claimed");
+  queues.injections.launch(claim, "abc", 1);
+  assert.equal(wake.mustHold(10), true, "in flight");
+  queues.injections.acknowledge(() => true);
+  assert.equal(wake.mustHold(10), false);
+  queues.marks.noteTurnStarted(20);
+  assert.equal(wake.mustHold(10), true, "a turn started after the settle");
+  assert.equal(wake.mustHold(30), false, "the turn that ended at 30 is that one");
+  assert.equal(wake.mustHold(undefined), false);
+});
+
+test("child wake: pendingSince is when the oldest pending waking text was queued", (t) => {
+  const { queues, wake } = childWake(t);
+  const report = (at: number, waking: boolean) =>
+    queues.reports.append({ text: "r", wake: waking, kind: "result", at });
+  assert.equal(wake.pendingSince(), undefined);
+  report(1, false);
+  assert.equal(wake.pendingSince(), undefined, "a quiet report is not pending");
+  report(9, true);
+  assert.equal(wake.pendingSince(), 9);
+  const name = queues.injections.append({
+    text: "owner",
+    mode: "steer",
+    at: 4,
+  });
+  assert.equal(wake.pendingSince(), 4);
+  queues.injections.launch(queues.injections.claim(name)!, "abc", 100);
+  assert.equal(wake.pendingSince(), 4, "in flight keeps when it was queued");
+  queues.injections.acknowledge(() => true);
+  assert.equal(wake.pendingSince(), 9);
+});
+
+test("child wake: turnRunning follows the marks", (t) => {
+  const { queues, wake } = childWake(t);
+  assert.equal(wake.turnRunning(), false);
+  queues.marks.noteTurnStarted(1);
+  assert.equal(wake.turnRunning(), true);
+  queues.marks.noteTurnEnded(2);
+  assert.equal(wake.turnRunning(), false);
+});
+
+test("child wake: noteWaiting sets and removes the flag, and warns with an action on failure", (t) => {
+  const { queues, wake, warned, mailbox } = childWake(t);
+  wake.noteWaiting(true);
+  assert.equal(queues.marks.waiting(), true);
+  wake.noteWaiting(false);
+  assert.equal(queues.marks.waiting(), false);
+  assert.deepEqual(warned, []);
+  rmSync(mailbox, { recursive: true });
+  wake.noteWaiting(true);
+  assert.match(warned[0]!, /could not record .*Action: /);
+});
+
+test(
+  "child wake: a text that cannot be read holds the result and counts as long pending",
+  { skip: process.getuid?.() === 0 ? "root ignores file modes" : false },
+  (t) => {
+    const { queues, wake } = childWake(t);
+    const name = queues.injections.append({
+      text: "owner",
+      mode: "steer",
+      at: 9,
+    });
+    chmodSync(join(queues.injections.directory, name), 0);
+    assert.equal(wake.mustHold(undefined), true);
+    assert.equal(wake.pendingSince(), 0);
+  },
+);

@@ -73,12 +73,17 @@ test("events arriving before a listener subscribes are kept for it", (t) => {
   assert.deepEqual(texts, ["early"]);
 });
 
-test("open() empties stale injections but keeps settles for delivery", (t) => {
+test("open() keeps unread injections, and settles for delivery", (t) => {
   const { session, queues, clock } = make(t);
-  queues.injections.append({ text: "stale", mode: "prompt", at: 1 });
-  queues.settled.append({ sessionId: "old", stopHookActive: false, at: 1, finalText: "gap" });
+  queues.injections.append({ text: "unread", mode: "prompt", at: 1 });
+  queues.settled.append({
+    sessionId: "old",
+    stopHookActive: false,
+    at: 1,
+    finalText: "gap",
+  });
   session.open();
-  assert.equal(queues.injections.list().length, 0);
+  assert.equal(queues.injections.list().length, 1);
   assert.equal(queues.settled.list().length, 1, "a Stop written while the server was down stays");
   const texts: (string | undefined)[] = [];
   session.onSettled((info) => texts.push(info.finalText));
@@ -187,4 +192,85 @@ test("a real settle after abort lets prompts queue again", (t) => {
   clock.advance(250);
   session.sendUserMessage("again", "prompt");
   assert.equal(queues.injections.list().length, 1);
+});
+
+test("open() with takeOver calls it in place of emptying the injections", (t) => {
+  const { queues, clock, logger } = make(t);
+  let taken = 0;
+  const session = new ClaudeChildSession({
+    sessionId: "sid",
+    queues,
+    clock,
+    logger,
+    takeOver: () => taken++,
+  });
+  t.after(() => session.dispose());
+  queues.injections.append({ text: "kept", mode: "prompt", at: 1 });
+  session.open();
+  session.open();
+  assert.equal(taken, 1);
+  assert.equal(queues.injections.list().length, 1);
+});
+
+test("settledAt is the recorded turn end; an interrupt has none and lasts until the next one", (t) => {
+  const { session, queues, clock } = make(t);
+  session.open();
+  session.onSettled(() => {});
+  assert.equal(session.settledAt(), undefined);
+  queues.settled.append({
+    sessionId: "sid",
+    stopHookActive: false,
+    at: 7,
+    finalText: "a",
+  });
+  clock.advance(250);
+  assert.equal(session.settledAt(), 7);
+  assert.equal(session.interrupted(), false);
+  session.sendUserMessage("more", "prompt");
+  session.abort();
+  assert.equal(session.settledAt(), undefined);
+  assert.equal(session.interrupted(), true);
+  queues.settled.append({
+    sessionId: "sid",
+    stopHookActive: false,
+    at: 9,
+    finalText: "b",
+  });
+  clock.advance(250);
+  assert.equal(session.settledAt(), 9);
+  assert.equal(session.interrupted(), false);
+});
+
+test("a text already queued is not queued again; a different one is", (t) => {
+  const { session, queues } = make(t);
+  session.sendUserMessage("request text", "prompt");
+  session.sendUserMessage("request text", "prompt");
+  session.sendUserMessage("other text", "prompt");
+  assert.deepEqual(
+    queues.injections.list().map((e) => e.value.text),
+    ["request text", "other text"],
+  );
+  assert.equal(session.isIdle(), false);
+});
+
+test("a turn the hooks report makes the session busy, and abort closes it once", (t) => {
+  const { queues, clock, logger } = make(t);
+  let running = false;
+  const session = new ClaudeChildSession({
+    sessionId: "sid",
+    queues,
+    clock,
+    logger,
+    turnRunning: () => running,
+  });
+  const settles: boolean[] = [];
+  session.onSettled((info) => settles.push(info.aborted));
+  session.abort();
+  assert.deepEqual(settles, [], "control: idle, so nothing to abort");
+  running = true;
+  assert.equal(session.isIdle(), false);
+  session.abort();
+  session.abort();
+  assert.deepEqual(settles, [true]);
+  assert.equal(session.isIdle(), true);
 });

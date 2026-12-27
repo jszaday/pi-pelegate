@@ -3,14 +3,21 @@
 // without pi: the server process runs the same `ChildRuntime` as a pi child, over a
 // `ClaudeChildSession` whose two directions are the file queues in adapters/claude-queue.ts.
 // A child at any depth gets the child tools and `whoami` only: no owner tools, so it cannot delegate
-// onward (TODO(#76)).
+// onward (TODO(#76)). A result is held while a text is still on its way into the conversation, and
+// the owner is told once about one that stays there while no turn runs (the server cannot start a
+// hook in an idle session).
 
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import {
+  openChildWake,
+  type ChildWake,
+  type OpenChildWake,
+} from "../adapters/claude-owner-notifier.ts";
 import { ClaudeChildSession } from "../adapters/claude-child-session.ts";
 import { openClaudeQueues } from "../adapters/claude-queue.ts";
 import { KINDS } from "../kinds/registry.ts";
-import type { IdGen, Logger } from "../ports/runtime.ts";
+import type { IdGen, Logger, TimerHandle } from "../ports/runtime.ts";
 import type { ChildStartup } from "../ports/services.ts";
 import type { HcBackend } from "../ports/hc.ts";
 import type { MailboxChangeSink } from "../ports/store.ts";
@@ -71,6 +78,8 @@ export interface ChildMcpDeps {
   /** The local settings; the runtime replaces all but `ui` with the owner's snapshot. */
   settings: Settings;
   hc: Pick<HcBackend, "get">;
+  /** The queues and marks behind this child's wake path (default: `openChildWake`). */
+  openWake?: OpenChildWake;
   /** The canonical real path of the working directory, echoed to the owner. */
   realCwd(): string | undefined;
   /**
@@ -126,15 +135,50 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
   const queues = openClaudeQueues(join(dataRoot, "mailboxes"), identity.child.mailbox, (m) =>
     logger.warn(m),
   );
+  let opened: ChildWake | undefined;
+  const openWake = (): ChildWake =>
+    (opened ??= (deps.openWake ?? openChildWake)({
+      queues,
+      dataRoot,
+      mailbox: identity.child.mailbox,
+      clock: ctx.clock,
+      logger,
+      alert: (text, level) => logger[level === "warning" ? "warn" : level](text),
+    }));
+  // Every child needs it: a late owner message holds the result.
+  const wake = openWake();
   const session = new ClaudeChildSession({
     sessionId: ctx.sessionId,
     queues,
     clock: ctx.clock,
     logger,
+    takeOver: () => wake.takeOver(),
+    turnRunning: () => wake.turnRunning(),
+  });
+  // `hook stop` sets the waiting mark with each settle. It is cleared here once that settle is
+  // resolved: the request is finished, however it finished, or none is open at all.
+  const writeState = store.writeState.bind(store);
+  store.writeState = (mailbox, state) => {
+    writeState(mailbox, state);
+    if (mailbox === identity.child.mailbox && state.activeRequestId === undefined)
+      wake.noteWaiting(false);
+  };
+  try {
+    if (store.readState(identity.child.mailbox)?.activeRequestId === undefined)
+      wake.noteWaiting(false);
+  } catch (error) {
+    logger.warn(
+      `pelegate could not read this agent's state: ${error instanceof Error ? error.message : String(error)} Action: check that the mailbox directory is readable; until then an idle agent may be woken once for nothing.`,
+    );
+  }
+  // A settle read with no request open (a turn after the result) writes no state, so clear here.
+  session.onSettled(() => {
+    if (store.readState(identity.child.mailbox)?.activeRequestId === undefined)
+      wake.noteWaiting(false);
   });
   const marker = toolsListedMarker(identity.child.mailbox);
   rmSync(marker, { force: true }); // an earlier process's answer is not this one's
-  session.open(); // before start(): it empties the queues the request is about to enter
+  session.open(); // before start(): the request is about to enter the queue
   const rt = new ChildRuntime({
     clock: ctx.clock,
     ids: deps.ids,
@@ -149,6 +193,8 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
     session,
     realCwd: deps.realCwd,
     ownTools: () => tools.map((t) => t.name),
+    // The result of a turn waits for a text on its way to this agent.
+    shouldDeferSettle: () => wake.mustHold(session.settledAt()),
   });
   runtime = rt;
   const tools = mcpTools({
@@ -160,6 +206,8 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
     log: (m) => logger.warn(m),
     child: rt,
   });
+  /** Startup verified this process. */
+  let ready = false;
   const abort = new AbortController();
   let closed: Promise<void> | undefined;
   const started = rt
@@ -167,6 +215,7 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
     .then((startup) => {
       if (startup.status === "failed")
         logger.error(`pelegate child did not start: ${startup.message} ${startup.action}`);
+      else ready = true;
       return startup;
     })
     .catch((error: unknown) => {
@@ -176,6 +225,102 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
         );
       return undefined;
     });
+  /**
+   * The first scan at which hc reported the session idle while the hooks said a turn ran.
+   */
+  let idleSeen: { at: number; turn: number | undefined } | undefined;
+  /**
+   * A turn that ends without a Stop hook (Esc in the terminal) stays recorded as running, so no
+   * hook queues an unseen text again. When hc reports the session idle at two scans in a row (the
+   * words a stop's grace wait trusts, services/shared/terminate.ts), record the turn as ended at the
+   * first of them: a turn started after that one stays running. No result is sent or changed.
+   */
+  async function correctTurnMark(): Promise<void> {
+    const terminalId = identity.terminalId;
+    if (terminalId === undefined || !wake.turnRunning()) {
+      idleSeen = undefined;
+      return;
+    }
+    const at = ctx.clock.now(); // before the question: a turn that starts meanwhile is later
+    const turn = queues.marks.turnStartedAt();
+    let word: string | undefined;
+    try {
+      word = (await deps.hc.get(terminalId))?.status?.state;
+    } catch (error) {
+      logger.debug(
+        `pelegate could not ask hc whether this agent is idle: ${error instanceof Error ? error.message : String(error)} Action: none; it asks again at the next scan.`,
+      );
+    }
+    if (word !== "idle" && word !== "done") idleSeen = undefined;
+    else if (idleSeen === undefined || idleSeen.turn !== turn) idleSeen = { at, turn };
+    else {
+      queues.marks.noteTurnEnded(idleSeen.at);
+      idleSeen = undefined;
+    }
+  }
+  /** The queue time of the stuck text the owner was last told about. */
+  let toldSince: number | undefined;
+  /** Tells the owner, once per stuck text, that this agent has one and is not waking. */
+  async function watchStuck(): Promise<void> {
+    const since = wake.pendingSince();
+    if (since === undefined || since === toldSince) return;
+    // After an owner's interrupt the turn is known to be over before hc is asked twice.
+    if (wake.turnRunning() && !session.interrupted()) return;
+    const quietFrom = Math.max(since, queues.marks.turnEndedAt() ?? since);
+    if (ctx.clock.now() - quietFrom <= effective().health.blockedAttentionMs) return;
+    const state = store.readState(identity.child.mailbox);
+    const open = state?.activeRequestId;
+    const requestId = open ?? state?.completedRequestId;
+    if (!state || requestId === undefined) return;
+    const text = `This agent has ${wake.pendingCount()} message(s) it has not read, and it is not waking to read them. Nothing was stopped or dropped. Check it with inspect_agent; typing any prompt in its terminal lets it continue, or stop it and start it again.`;
+    if (open !== undefined) {
+      const sent = await rt.notifyOwner({ text });
+      if (!sent.ok) {
+        logger.warn(
+          `pelegate could not tell the owner about an undelivered message: ${sent.error.message} ${sent.error.action}`,
+        );
+        return;
+      }
+    } else {
+      // ChildRuntime.notifyOwner needs an open request; after it closed (an interrupt) the same
+      // record is written here, under the finished request.
+      await store.append(identity.child.mailbox, "ownerMessage", {
+        version: state.version,
+        id: deps.ids.uuid(),
+        runId: state.runId,
+        ownerSessionId: state.ownerSessionId,
+        scopeId: state.scopeId,
+        label: state.label,
+        ...(identity.terminalId !== undefined ? { terminalId: identity.terminalId } : {}),
+        createdAt: ctx.clock.now(),
+        kind: "ownerMessage",
+        requestId,
+        piSessionId: session.sessionId(),
+        text,
+      });
+    }
+    toldSince = since;
+  }
+  // As often as the other attention checks; re-armed so the owner's snapshot of the interval applies.
+  let stuckTimer: TimerHandle;
+  let scanning = false;
+  const scan = () => {
+    stuckTimer = ctx.clock.setTimeout(() => {
+      scan();
+      // Not before startup verified this process, and one scan at a time.
+      if (!ready || scanning) return;
+      scanning = true;
+      correctTurnMark()
+        .then(watchStuck)
+        .catch((error: unknown) =>
+          logger.warn(
+            `pelegate could not check for undelivered text: ${error instanceof Error ? error.message : String(error)} Action: check that the mailbox directory is readable; if the agent stays idle, stop it and resume it.`,
+          ),
+        )
+        .finally(() => (scanning = false));
+    }, effective().health.staleScanMs);
+  };
+  scan();
   return {
     tools,
     runtime: rt,
@@ -188,8 +333,10 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
       closed ??= (async () => {
         try {
           abort.abort();
+          stuckTimer.cancel();
           await started;
           await rt.stop();
+          wake.dispose();
           session.dispose();
         } finally {
           notices?.close();

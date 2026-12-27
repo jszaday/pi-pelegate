@@ -61,7 +61,7 @@ test("a child's `hook rewake` delivers and exits 2 with the queue modules alone"
   writeFileSync(join(c.mailbox, "claude-tools-listed"), "");
   const r = pelegate(t, REWAKE, c);
   assert.equal(r.status, 2, r.stderr);
-  assert.match(r.stderr, /delivered message follows[^\n]*\nplease look\n$/);
+  assert.match(r.stderr, /^pelegate: delivered message [0-9a-f]+ follows[^\n]*\nplease look\n$/);
   assert.deepEqual(r.loaded, CHILD_HOOK);
 });
 

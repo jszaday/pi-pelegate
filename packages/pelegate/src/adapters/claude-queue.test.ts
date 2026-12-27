@@ -1,5 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -127,4 +137,125 @@ test("a mailbox that does not exist is refused with the action", (t) => {
     () => openClaudeQueues(d.mailboxRoot, join(d.mailboxRoot, "b".repeat(32))),
     /does not exist or is not a plain directory.*Action:/,
   );
+});
+
+const report = (text: string, wake = true) => ({
+  text,
+  wake,
+  kind: "result",
+  at: 1,
+});
+
+/** A pid that no process has any more. */
+const deadPid = () => spawnSync(process.execPath, ["-e", ""]).pid;
+
+test("has sees a queued, a claimed and an in-flight entry, and nothing once it is deleted", (t) => {
+  const d = dirs(t);
+  const { reports } = openClaudeQueues(d.mailboxRoot, d.mailbox);
+  const held = () => reports.has((r) => r.text === "one");
+  assert.equal(held(), false);
+  const name = reports.append(report("one"));
+  assert.equal(held(), true, "queued");
+  const claim = reports.claim(name)!;
+  assert.equal(held(), true, "claimed");
+  reports.launch(claim, "abc123", 5);
+  assert.equal(held(), true, "in flight");
+  assert.deepEqual(reports.list(), [], "not offered again");
+  reports.acknowledge((id) => id === "other");
+  assert.equal(held(), true, "another delivery's id deletes nothing");
+  reports.acknowledge((id) => id === "abc123");
+  assert.equal(held(), false);
+});
+
+test("requeue puts back only the overdue entries, ahead of what was queued since", (t) => {
+  const d = dirs(t);
+  const { reports } = openClaudeQueues(d.mailboxRoot, d.mailbox);
+  reports.launch(reports.claim(reports.append(report("old")))!, "a", 1);
+  reports.launch(reports.claim(reports.append(report("fresh")))!, "b", 9);
+  // A new server process: it has not seen the sequence numbers of the entries in flight.
+  openClaudeQueues(d.mailboxRoot, d.mailbox).reports.append(report("later"));
+  reports.requeue((since) => since < 5);
+  assert.deepEqual(
+    reports.list().map((e) => e.value.text),
+    ["old", "later"],
+  );
+});
+
+test("recoverClaims puts back a dead reader's claim and leaves a live reader's", (t) => {
+  const d = dirs(t);
+  const { reports } = openClaudeQueues(d.mailboxRoot, d.mailbox);
+  const held = reports.claim(reports.append(report("held")))!;
+  const orphan = reports.claim(reports.append(report("orphan")))!;
+  renameSync(orphan.claimed, orphan.claimed.replace(`-${process.pid}-`, `-${deadPid()}-`));
+  reports.recoverClaims();
+  assert.deepEqual(
+    reports.list().map((e) => e.value.text),
+    ["orphan"],
+  );
+  reports.release(held, "restore");
+});
+
+test("the marks of a mailbox: a turn runs from its start until it ends, and a waiting flag", (t) => {
+  const d = dirs(t);
+  const { marks } = openClaudeQueues(d.mailboxRoot, d.mailbox);
+  assert.deepEqual([marks.turnRunning(), marks.waiting()], [false, false]);
+  marks.noteTurnStarted(7);
+  assert.equal(marks.turnRunning(), true, "no end was ever recorded");
+  marks.noteTurnEnded(8);
+  assert.equal(marks.turnRunning(), false);
+  marks.noteTurnStarted(9);
+  assert.deepEqual([marks.turnRunning(), marks.turnStartedAt(), marks.turnEndedAt()], [true, 9, 8]);
+  marks.setWaiting(true);
+  assert.equal(marks.waiting(), true);
+  marks.setWaiting(false);
+  assert.equal(marks.waiting(), false);
+  assert.equal(marks.watch(), undefined);
+  marks.armWatch("first");
+  marks.armWatch("second");
+  assert.equal(marks.watch(), "second");
+});
+
+/** Root reads a file whatever its mode. */
+const AS_ROOT = process.getuid?.() === 0 ? "root ignores file modes" : false;
+
+test("an entry that cannot be read is kept, pending and reported once", { skip: AS_ROOT }, (t) => {
+  const d = dirs(t);
+  const warned: string[] = [];
+  const { injections } = openClaudeQueues(d.mailboxRoot, d.mailbox, (m) => warned.push(m));
+  const name = injections.append({
+    text: "UNREADABLE",
+    mode: "steer",
+    at: 1,
+  });
+  const path = join(injections.directory, name);
+  chmodSync(path, 0);
+  assert.deepEqual(injections.list(), []);
+  assert.deepEqual(injections.list(), []);
+  let told = 0;
+  assert.equal(
+    injections.has(
+      () => false,
+      () => told++,
+    ),
+    true,
+  );
+  assert.equal(told, 1);
+  assert.deepEqual(readdirSync(injections.directory), [name], "not set aside");
+  assert.equal(warned.length, 1);
+  assert.match(warned[0]!, /could not read the queue entry .*EACCES.*Action: /);
+  chmodSync(path, 0o600);
+  assert.equal(injections.list()[0]!.value.text, "UNREADABLE");
+});
+
+test("a queue that does not keep unreadable entries sets them aside", { skip: AS_ROOT }, (t) => {
+  const d = dirs(t);
+  const queue = new FileQueue({
+    directory: join(d.mailbox, "plain"),
+    anchor: d.mailbox,
+    parse: parseInjection,
+  });
+  const name = queue.append({ text: "x", mode: "steer", at: 1 });
+  chmodSync(join(queue.directory, name), 0);
+  assert.deepEqual(queue.list(), []);
+  assert.deepEqual(readdirSync(queue.directory), [`${name}.rejected`]);
 });

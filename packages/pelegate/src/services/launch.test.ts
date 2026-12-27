@@ -418,6 +418,18 @@ test("a claude launch builds the frozen argv, with inline JSON that parses back 
   assert.deepEqual(JSON.parse(a[6]!), {
     hooks: {
       SessionStart: [{ hooks: [rewake] }],
+      UserPromptSubmit: [
+        {
+          hooks: [
+            {
+              type: "command",
+              command: `${node} ${main} hook prompt`,
+              timeout: 30,
+            },
+            rewake,
+          ],
+        },
+      ],
       Stop: [
         {
           hooks: [

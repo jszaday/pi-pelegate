@@ -13,6 +13,8 @@ export interface HookInput {
   source?: string;
   /** Stop's `last_assistant_message`: the final text of the turn that just ended. */
   lastAssistantMessage?: string;
+  /** UserPromptSubmit's `prompt`: what entered the conversation. */
+  prompt?: string;
   /** Stop's `transcript_path`. */
   transcriptPath?: string;
   /** Stop's `stop_hook_active`: true when Claude is already continuing because a Stop hook asked it to. */
@@ -29,12 +31,13 @@ export function parseHookInput(raw: string): HookInput {
   }
   if (typeof value !== "object" || value === null) return {};
   const fields = value as Record<string, unknown>;
-  const { session_id: id, source } = fields;
+  const { session_id: id, source, prompt } = fields;
   const message = fields.last_assistant_message;
   const transcript = fields.transcript_path;
   return {
     ...(typeof id === "string" && id !== "" ? { sessionId: id } : {}),
     ...(typeof source === "string" ? { source } : {}),
+    ...(typeof prompt === "string" ? { prompt } : {}),
     ...(typeof message === "string" ? { lastAssistantMessage: message } : {}),
     ...(typeof transcript === "string" && transcript !== "" ? { transcriptPath: transcript } : {}),
     ...(typeof fields.stop_hook_active === "boolean"
@@ -103,12 +106,18 @@ export function isRewakeInvocation(argv: readonly string[]): boolean {
  * hook blocking error" and offers no neutral channel for waking an idle session (only exit 2 is
  * documented to wake it), so this line tells the reader the text below is a message, not a failure.
  */
-export const WAKE_NOTICE = "pelegate: delivered message follows; this is not an error.";
+export const WAKE_NOTICE = wakeNotice();
+
+/** `WAKE_NOTICE`, naming the delivery id of a child's text, so it gains no line of its own. */
+export function wakeNotice(id?: string): string {
+  return `pelegate: delivered message ${id === undefined ? "" : `${id} `}follows; this is not an error.`;
+}
 
 /** The two stderr sinks `hook rewake` writes to, for an owner and a child alike: `err` for everything but the delivered text, `deliver` for that text. */
 export interface RewakeIo {
   err(text: string): void;
-  deliver(text: string): void;
+  /** `noticed`: the text starts with its own notice line, so `WAKE_NOTICE` is not added. */
+  deliver(text: string, noticed?: boolean): void;
 }
 
 /**
@@ -118,22 +127,29 @@ export interface RewakeIo {
  * configuration codes from `run` map to 0 because their message is already printed. `run` writes
  * warnings, log lines and alerts through `err`, which passes them on as they happen (a hook killed
  * during its wait still shows them), and the delivered text through `deliver`, which holds it back
- * until the exit code is known: a delivery (2) is led by `WAKE_NOTICE` and the text follows
- * unchanged; any other outcome prints it as it is.
+ * until the exit code is known: a delivery (2) is led by `WAKE_NOTICE`, unless the text carries its
+ * own notice, and the text follows unchanged; any other outcome prints it as it is.
  */
 export async function rewakeExit(
   run: (io: RewakeIo) => Promise<number>,
   err: (text: string) => void,
 ): Promise<number> {
   const held: string[] = [];
+  let noticed = false;
   const flush = (code: number): number => {
-    if (code === EXIT_REWAKE && held.length > 0) err(WAKE_NOTICE);
+    if (code === EXIT_REWAKE && held.length > 0 && !noticed) err(WAKE_NOTICE);
     for (const text of held.splice(0)) err(text);
     return code;
   };
   try {
     return flush(
-      (await run({ err, deliver: (text) => held.push(text) })) === EXIT_REWAKE
+      (await run({
+        err,
+        deliver: (text, own) => {
+          noticed ||= own === true;
+          held.push(text);
+        },
+      })) === EXIT_REWAKE
         ? EXIT_REWAKE
         : EXIT_OK,
     );
@@ -145,6 +161,30 @@ export async function rewakeExit(
     );
     return EXIT_OK;
   }
+}
+
+/** True for `hook prompt` argv (after node and the script). */
+export function isPromptInvocation(argv: readonly string[]): boolean {
+  return argv[0] === "hook" && argv[1] === "prompt";
+}
+
+/**
+ * Runs `hook prompt` so that it always exits 0: on UserPromptSubmit, exit 2 would block the prompt.
+ * A thrown error becomes one stderr line with cause and action.
+ */
+export async function promptExit(
+  run: () => Promise<number>,
+  err: (text: string) => void,
+): Promise<number> {
+  try {
+    await run();
+  } catch (error) {
+    const cause = (error instanceof Error ? error.message : String(error)).replaceAll("\n", " ");
+    err(
+      `pelegate hook prompt: ${cause}${cause.includes("Action:") ? "" : " Action: fix the cause above; a delivered message may be repeated until this hook runs."}`,
+    );
+  }
+  return EXIT_OK;
 }
 
 /** True for `hook stop` argv (after node and the script). */

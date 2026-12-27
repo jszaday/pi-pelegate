@@ -2,35 +2,84 @@
 // child"), as functions over injected queue handles so they test without Claude Code. No I/O of
 // their own: the composition root passes the queues, the clock and the output sinks.
 
-import type { ClaimedEntry, InjectionRecord, SettledEvent } from "../adapters/claude-queue.ts";
+import type {
+  ClaimedEntry,
+  InjectionRecord,
+  OwnerWakeRecord,
+  SettledEvent,
+} from "../adapters/claude-queue.ts";
 import type { Clock } from "../ports/runtime.ts";
-import type { HookInput } from "./hook.ts";
+import { wakeNotice, type HookInput } from "./hook.ts";
 
-/** The read side of the injection queue, as `hook rewake` uses it. */
-export interface WakeSource {
-  list(): { name: string; value: InjectionRecord }[];
+/** The read side of a queue, as the hooks use it. */
+export interface QueueSource<T> {
+  list(): { name: string; value: T }[];
   /** Takes an entry exclusively; undefined when another reader (the other Stop hook) has it. */
   claim(name: string): ClaimedEntry | undefined;
   release(entry: ClaimedEntry, outcome: "delivered" | "restore"): void;
 }
 
+/** A child's queue as its hooks read it: what they print goes in flight, to be deleted later. */
+export interface FlightSource<T> extends QueueSource<T> {
+  launch(entry: ClaimedEntry, id: string, since: number): ClaimedEntry;
+}
+
+interface Queued {
+  source: Pick<FlightSource<unknown>, "claim" | "release" | "launch">;
+  name: string;
+  text: string;
+  wakes: boolean;
+}
+
+/** The owner's texts, then the reports of this child's own children (#76). */
+function queuedEntries(
+  source: FlightSource<InjectionRecord>,
+  reports?: FlightSource<OwnerWakeRecord>,
+): Queued[] {
+  return [
+    ...source.list().map(({ name, value }) => ({
+      source,
+      name,
+      text: value.text,
+      wakes: true,
+    })),
+    ...(reports?.list() ?? []).map(({ name, value }) => ({
+      source: reports!,
+      name,
+      text: value.text,
+      wakes: value.wake,
+    })),
+  ];
+}
+
 /**
- * Claims every queued entry, prints their texts joined by a blank line, then deletes them. Of two
- * readers racing for an entry one claims it, so a text is printed once; a failed print restores the
- * claims (at-least-once for a print failure) and rethrows. A claim that cannot be deleted after a
- * successful print is reported through `err`. Returns whether anything was printed.
+ * Starts the delivery id of a Stop block: `hook rewake`'s ids are hex, and no prompt is shown this
+ * one, so only the next `hook stop` confirms these entries.
  */
-function deliverQueued(
-  source: WakeSource,
-  print: (text: string) => void,
-  err: (text: string) => void,
-  entries: { name: string; value: InjectionRecord }[],
-  scope: "hook rewake" | "hook stop",
-  format: (text: string) => string = (t) => t,
-): boolean {
-  const taken: { claim: ClaimedEntry; text: string }[] = [];
+export const BLOCK_DELIVERY_PREFIX = "stop";
+
+/**
+ * Claims every queued entry and prints their texts joined by a blank line. Nothing is printed unless
+ * one of them wakes: a report with `wake: false` waits for one that does. Of two readers racing for
+ * an entry one claims it; a failed print puts the entries back and rethrows. Nothing is deleted:
+ * the entries go in flight before the print. `delivery` runs once something is sure to be printed.
+ * Returns whether anything was printed.
+ */
+function deliverQueued(o: {
+  source: FlightSource<InjectionRecord>;
+  reports: FlightSource<OwnerWakeRecord> | undefined;
+  print(text: string): void;
+  err(text: string): void;
+  scope: "hook rewake" | "hook stop";
+  delivery(): { id: string; since: number };
+  format(text: string): string;
+}): boolean {
+  const { err, scope } = o;
+  const entries = queuedEntries(o.source, o.reports);
+  if (!entries.some((e) => e.wakes)) return false;
+  const taken: (Queued & { claim: ClaimedEntry })[] = [];
   const restoreTaken = () => {
-    for (const { claim } of taken) {
+    for (const { claim, source } of taken) {
       try {
         source.release(claim, "restore");
       } catch (restoreError) {
@@ -41,30 +90,23 @@ function deliverQueued(
     }
   };
   try {
-    for (const { name, value } of entries) {
-      const claim = source.claim(name);
-      if (claim !== undefined) taken.push({ claim, text: value.text });
+    for (const entry of entries) {
+      const claim = entry.source.claim(entry.name);
+      if (claim !== undefined) taken.push({ ...entry, claim });
     }
+    // The other hook may hold everything that wakes; what is left waits with its queue.
+    if (!taken.some((e) => e.wakes)) {
+      restoreTaken();
+      return false;
+    }
+    const { id, since } = o.delivery();
+    // The entry's own queue renames it.
+    for (const entry of taken) entry.claim = entry.source.launch(entry.claim, id, since);
+    o.print(o.format(taken.map((e) => e.text).join("\n\n")));
   } catch (error) {
-    // A claim that fails midway must not strand the entries already taken in `.claimed-*` files.
+    // Nothing may stay claimed or in flight that was not printed.
     restoreTaken();
     throw error;
-  }
-  if (taken.length === 0) return false;
-  try {
-    print(format(taken.map((e) => e.text).join("\n\n")));
-  } catch (error) {
-    restoreTaken();
-    throw error;
-  }
-  for (const { claim } of taken) {
-    try {
-      source.release(claim, "delivered");
-    } catch (error) {
-      err(
-        `pelegate ${scope}: could not remove the delivered message ${claim.name}: ${error instanceof Error ? error.message : String(error)} Action: none needed unless it appears again; then ignore the repeat.`,
-      );
-    }
   }
   return true;
 }
@@ -75,33 +117,48 @@ export interface SettleSink {
 }
 
 export interface WaitForInjection {
-  source: WakeSource;
+  source: FlightSource<InjectionRecord>;
+  reports?: FlightSource<OwnerWakeRecord>;
+  /** A short unique id of plain letters and digits, new for each delivery. */
+  deliveryId(): string;
+  /** Whether a newer watch has taken over; checked before each read of the queues. */
+  superseded?(): boolean;
+  /** Run before each read of the queues, to put back what is owed to them. */
+  recover?(): void;
   clock: Clock;
   timeoutMs: number;
   /** How often the queue is read. */
   pollMs: number;
-  /** Writes the wake text to stderr; must throw if it could not. */
-  print(text: string): void;
+  /** Writes the wake text to stderr; must throw if it could not. `noticed`: it leads with a notice. */
+  print(text: string, noticed?: boolean): void;
   /** Where a removal failure after a successful print is reported; `print` when absent. */
   err?(text: string): void;
 }
 
 /**
- * Waits for queued injections and prints all that are queued at once, joined by a blank line, then
- * removes them. The text is printed before any entry is removed, so a failure in between repeats a
- * message (at-least-once) instead of losing one. A removal that fails after the print is reported
- * through `err`, since the delivery itself succeeded. Returns "delivered" (the
- * caller exits 2) or "timeout" (exit 0).
+ * Waits for queued injections and prints all that are queued at once under one delivery id. Nothing
+ * is deleted: the entries stay in flight until `hook prompt` sees the id in the conversation
+ * (at-least-once). Returns "delivered" (the caller exits 2), "superseded" (exit 0, nothing read) or
+ * "timeout", which is returned only if no newer watch existed at the last read.
  */
-export async function waitForInjection(o: WaitForInjection): Promise<"delivered" | "timeout"> {
+export async function waitForInjection(
+  o: WaitForInjection,
+): Promise<"delivered" | "superseded" | "timeout"> {
   const deadline = o.clock.now() + o.timeoutMs;
   for (;;) {
-    const entries = o.source.list();
-    if (
-      entries.length > 0 &&
-      deliverQueued(o.source, o.print, o.err ?? o.print, entries, "hook rewake")
-    )
-      return "delivered";
+    if (o.superseded?.()) return "superseded";
+    o.recover?.();
+    const id = o.deliveryId();
+    const delivered = deliverQueued({
+      source: o.source,
+      reports: o.reports,
+      print: (text) => o.print(text, true),
+      err: o.err ?? o.print,
+      scope: "hook rewake",
+      delivery: () => ({ id, since: o.clock.now() }),
+      format: (text) => `${wakeNotice(id)}\n${text}`,
+    });
+    if (delivered) return "delivered";
     const left = deadline - o.clock.now();
     if (left <= 0) return "timeout";
     await o.clock.sleep(Math.min(o.pollMs, left));
@@ -158,7 +215,14 @@ export function capText(text: string, maxBytes: number): string {
 export const STOP_BLOCK_LIMIT = 7; // pelegate-protocol: Claude Code's Stop continuation cap is 8
 
 export interface DecideStop {
-  source: WakeSource;
+  source: FlightSource<InjectionRecord>;
+  reports?: FlightSource<OwnerWakeRecord>;
+  /** Letters and digits, new for each block. */
+  deliveryId: string;
+  /** When the turn is recorded as ended; the entries in flight carry it. */
+  at: number;
+  /** Records the turn as ended, before anything goes in flight. */
+  recordTurnEnded(): void;
   /** Writes the Stop decision JSON to stdout; must throw if it could not. */
   out(text: string): void;
   /** Reports a delivered message that could not be removed (stderr). */
@@ -171,16 +235,27 @@ export interface DecideStop {
  * `hook rewake`, after the result was already sent. The queued texts leave as Claude Code's Stop
  * block decision (`{"decision":"block","reason":<text>}` on stdout, exit 0), Claude continues with
  * them as its next instruction, and no settle is recorded: the turn did not end, the continued one
- * will. Entries are claimed exclusively and printed before they are deleted, so the parallel
- * `hook rewake` cannot deliver the same text. Returns whether it blocked. The caller bounds
+ * will. A killed hook's output is ignored, so nothing is deleted here: the turn is recorded as
+ * ended, the entries go in flight, and then they are printed. The caller records the turn as started
+ * again once the print returned, and the next `hook stop` of the continued turn deletes them; until
+ * then a kill leaves an ended turn with entries in flight, which are queued again when overdue.
+ * Entries are claimed exclusively, so the parallel `hook rewake` cannot deliver the same text.
+ * Returns whether it blocked. The caller bounds
  * consecutive blocks (`STOP_BLOCK_LIMIT`), because Claude Code overrides the ninth.
  */
 export function blockStopOnInjections(o: DecideStop): boolean {
-  const entries = o.source.list();
-  if (entries.length === 0) return false;
-  return deliverQueued(o.source, o.out, o.err, entries, "hook stop", (text) =>
-    JSON.stringify({ decision: "block", reason: text }),
-  );
+  return deliverQueued({
+    source: o.source,
+    reports: o.reports,
+    print: o.out,
+    err: o.err,
+    scope: "hook stop",
+    delivery: () => {
+      o.recordTurnEnded();
+      return { id: `${BLOCK_DELIVERY_PREFIX}${o.deliveryId}`, since: o.at };
+    },
+    format: (text) => JSON.stringify({ decision: "block", reason: text }),
+  });
 }
 
 export interface RecordSettle {
@@ -188,7 +263,8 @@ export interface RecordSettle {
   /** The session id to record when the payload has none. */
   fallbackSessionId: string;
   sink: SettleSink;
-  clock: Clock;
+  /** When the turn ended. */
+  at: number;
   /** Largest final text to record, in bytes. */
   maxTextBytes: number;
   err(text: string): void;
@@ -212,7 +288,7 @@ export function recordSettle(o: RecordSettle): void {
   o.sink.append({
     sessionId: input.sessionId ?? o.fallbackSessionId,
     stopHookActive: input.stopHookActive === true,
-    at: o.clock.now(),
+    at: o.at,
     finalText: capText(input.lastAssistantMessage ?? "", o.maxTextBytes),
     ...(input.transcriptPath !== undefined ? { transcriptPath: input.transcriptPath } : {}),
   });
