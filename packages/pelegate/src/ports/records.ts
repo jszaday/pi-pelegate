@@ -312,6 +312,8 @@ export interface AgentState {
     /** Interrupts whose texts are sent along with this one's, oldest first (#160). */
     earlier?: string[];
   };
+  /** A message to the owner about a dropped interrupt that is still to be written (#468). */
+  interruptNotice?: { requestId: string; text: string };
   lastAck?: {
     recordId: string;
     accepted: boolean;

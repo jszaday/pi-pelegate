@@ -94,6 +94,7 @@ export const AgentStateSchema = Type.Object(
         Strict,
       ),
     ),
+    interruptNotice: Type.Optional(Type.Object({ requestId: Uuid(), text: NonEmpty() }, Strict)),
     lastAck: Type.Optional(
       Type.Object(
         {

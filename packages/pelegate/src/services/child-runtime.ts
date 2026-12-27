@@ -315,6 +315,8 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
   #nudgedRequestId: string | undefined;
   #pending: PendingResult | undefined;
   #interrupt: LiveInterrupt | undefined;
+  /** The dropped-interrupt notice this process wrote, should clearing it from the state fail. */
+  #noticeWritten: string | undefined;
   readonly #injected = new Set<string>();
   readonly #processed = new Set<string>();
   /**
@@ -766,7 +768,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         existing.activeRequestId !== undefined && this.#resultLogged(existing.activeRequestId)
           ? existing.activeRequestId
           : undefined;
-      await this.#reportDroppedInterrupt(existing, answered);
+      const notice = this.#droppedInterruptNotice(existing);
       this.#mutate((s) => {
         let next: AgentState = {
           ...s,
@@ -801,7 +803,10 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
           };
         else if (next.pendingInterrupt)
           // A restored marker is not authority to replace the run (herdsman); the owner may resend.
-          next = without(next, "pendingInterrupt");
+          next = {
+            ...without(next, "pendingInterrupt"),
+            ...(notice ? { interruptNotice: notice } : {}),
+          };
         // A call an earlier process held is gone with it: withdrawn, so a late answer is stale.
         if (next.pendingApproval)
           next = {
@@ -908,32 +913,51 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
 
   /**
    * The start drops an interrupt an earlier process had not finished and does not replay it (below),
-   * so the owner is told (#468). Not for a request the start ends. A record still unmarked is
-   * delivered again, but the marked ones whose texts went with it are not.
+   * so the owner is told (#468): this is the message, kept in the state until it is written. Not for
+   * a record still unmarked, which is delivered again, unless marked ones had their texts with it.
    */
-  async #reportDroppedInterrupt(state: AgentState, answered: string | undefined): Promise<void> {
+  #droppedInterruptNotice(state: AgentState): AgentState["interruptNotice"] {
     const marker = state.pendingInterrupt;
-    if (!marker || state.resultError) return;
-    if (answered !== undefined && state.activeRequestId === answered) return;
+    if (!marker) return undefined;
     try {
       const marked = (id: string) => this.#deps.store.isProcessed(this.#mailbox, "child", id);
       const redelivered = !marked(marker.recordId);
       const earlier = (marker.earlier ?? []).filter(marked);
-      if (redelivered && earlier.length === 0) return;
+      if (redelivered && earlier.length === 0) return undefined;
       // `settledAt` is written just before the send, so with it the send may have happened.
       const fate =
         marker.settledAt === undefined ? "was not delivered" : "may not have been delivered";
       const lost = redelivered
         ? `The latest one is delivered again, but the text of each earlier one ${fate} and is not replayed.`
         : `Its text ${fate}, and it is not replayed.${earlier.length > 0 ? " The same holds for the earlier interrupts sent with it." : ""}`;
-      await this.#tellOwner(
-        `This agent restarted while your interrupt was pending. ${lost} If it still applies, send it again with interrupt_agent.`,
-        marker.requestId,
-      );
+      return {
+        requestId: marker.requestId,
+        text: `This agent restarted while your interrupt was pending. ${lost} If it still applies, send it again with interrupt_agent.`,
+      };
     } catch (error) {
       this.#deps.logger.warn(
-        "child-runtime: the owner could not be told that an interrupt was dropped; send the interrupt again",
+        "child-runtime: whether an interrupt was dropped could not be read, so the owner is not told; send the interrupt again",
         { recordId: marker.recordId, error: errorText(error) },
+      );
+      return undefined;
+    }
+  }
+
+  /**
+   * Writes the owed notice. A failure leaves it in the state for the next pass or start and holds
+   * nothing else up. A clear that fails after the write repeats the message at most once per process.
+   */
+  async #sendInterruptNotice(notice: NonNullable<AgentState["interruptNotice"]>): Promise<void> {
+    try {
+      if (this.#noticeWritten !== notice.text) {
+        await this.#tellOwner(notice.text, notice.requestId);
+        this.#noticeWritten = notice.text;
+      }
+      this.#mutate((s) => without(s, "interruptNotice"));
+    } catch (error) {
+      this.#deps.logger.warn(
+        "child-runtime: the owner could not yet be told that an interrupt was dropped; it is tried again, or send the interrupt again",
+        { requestId: notice.requestId, error: errorText(error) },
       );
     }
   }
@@ -1430,6 +1454,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     }
     const state = this.#readState();
     if (!state) return;
+    if (state.interruptNotice) await this.#sendInterruptNotice(state.interruptNotice);
     // Names only (#175): a directory listing per kind, no record file opened. A record already
     // marked processed (by this process or on disk) is never read again, so a pass costs the listing
     // plus the reads of what is new, not of every retained steer. There is no cursor, so a record

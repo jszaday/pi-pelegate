@@ -872,8 +872,37 @@ test("interrupt #468: a notice that cannot be written does not fail the start", 
     if (kind === "ownerMessage") throw new Error("disk full");
     return append(mailbox, kind, record);
   };
-  await reload(t, fx);
+  const next = await reload(t, fx);
   assert.equal(fx.state().pendingInterrupt, undefined);
+  assert.deepEqual(fx.owner(), []);
+
+  fx.w.store.append = append;
+  await next.poll();
+  await next.poll();
+  const notices = fx.owner() as OwnerMessageRecord[];
+  assert.equal(notices.length, 1, "tried again at the next pass, and written once");
+  assert.equal(notices[0]!.requestId, fx.firstRequest);
+  assert.equal(fx.state().interruptNotice, undefined);
+});
+
+test("interrupt #468: a notice still owed is written by the next start", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  fx.session.idle = false;
+  await fx.send.interrupt(fx.firstRequest, "go elsewhere");
+  await fx.rt.poll();
+  const append = fx.w.store.append.bind(fx.w.store);
+  fx.w.store.append = async (mailbox, kind, record) => {
+    if (kind === "ownerMessage") throw new Error("disk full");
+    return append(mailbox, kind, record);
+  };
+  const next = await reload(t, fx);
+  await next.stop();
+  fx.w.store.append = append;
+  const third = new ChildRuntime({ ...fx.deps });
+  t.after(() => third.stop());
+  ready(await third.start());
+  assert.equal(fx.owner().length, 1);
 });
 
 /** Holds every processed mark until the returned `open()` runs. */
