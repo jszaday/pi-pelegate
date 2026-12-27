@@ -71,7 +71,11 @@ import type {
 } from "../ports/store.ts";
 import { serializeSettings } from "../settings/resolve.ts";
 // TODO(#82): P3. Imports Claude Code launch code into the neutral services (see services/launch.ts).
-import { looksLikeClaudeTrustPrompt, type ClaudeRuntimePaths } from "../core/claude-launch.ts";
+import {
+  looksLikeClaudeTrustPrompt,
+  mayDelegate,
+  type ClaudeRuntimePaths,
+} from "../core/claude-launch.ts";
 import { buildLaunch, type LaunchHost } from "./launch.ts";
 import { isAbortError } from "./shared/abort.ts";
 import {
@@ -502,6 +506,9 @@ export class Delegation implements DelegationService {
     signal: AbortSignal,
   ): Promise<Outcome<AgentDefinition>> {
     const { catalog, settings } = this.#d;
+    const refused = await catalog.refusal?.(name, cwd);
+    signal.throwIfAborted();
+    if (refused) return fail("not_allowed", refused.cause, refused.action, { definition: name });
     const found = await catalog.get(name, cwd, signal);
     signal.throwIfAborted();
     if (!found) {
@@ -1013,7 +1020,7 @@ export class Delegation implements DelegationService {
         label,
         depth: target.depth,
         definition: definition.name,
-        allowedDefinitions: [...(definition.frontmatter.agents ?? [])],
+        allowedDefinitions: startable(definition, plan),
         ...(target.mode === "fresh" ? { childSessionId: sessionId } : {}),
         settings: serializeSettings(settings),
       };
@@ -1190,7 +1197,7 @@ export class Delegation implements DelegationService {
           label: r.label,
           depth: target.depth,
           definition: target.definition.name,
-          allowedDefinitions: target.definition.frontmatter.agents ?? [],
+          allowedDefinitions: startable(target.definition, r.plan),
           ...(r.plan.approvalTools === undefined ? {} : { approvalTools: r.plan.approvalTools }),
         },
         agentDir: identity.agentDir,
@@ -1736,6 +1743,17 @@ export class Delegation implements DelegationService {
       );
     return undefined;
   }
+}
+
+/**
+ * What the child may start: the definition's `agents`. A Claude child whose tool fields take
+ * delegate_agent away gets none, and so no owner tools that would tell it to start one.
+ */
+function startable(definition: AgentDefinition, plan: LaunchPlan): string[] {
+  const agents = [...(definition.frontmatter.agents ?? [])];
+  return definition.frontmatter.harness === "claude" && !mayDelegate(agents, plan.args)
+    ? []
+    : agents;
 }
 
 /** Start of the catalog's message for an unknown thinking level; definitions/catalog-thinking.test.ts pins it. */

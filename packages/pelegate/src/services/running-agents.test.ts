@@ -45,7 +45,7 @@ test("runningAgentsNotice: one agent, and none", () => {
   assert.deepEqual(runningAgentsNotice({ runningAgents: ["scout"] }), [
     "Warning: this agent was interrupted while 1 of its own agent(s) were still running. The interrupt did not stop them:",
     "- scout",
-    "Their reports are not part of this result. They stop when this agent's terminal closes (stop_agent, or close on result when it is on). Check this agent with inspect_agent before you give it more work.",
+    "Their reports are not part of this result. stop_agent on this agent, and close on result when it is on, stop them; if its terminal ends another way, they may keep running. Check this agent with inspect_agent before you give it more work.",
   ]);
   assert.deepEqual(runningAgentsNotice({}), []);
   assert.deepEqual(runningAgentsNotice({ runningAgents: [] }), []);

@@ -24,6 +24,7 @@ import {
   composeFrontmatter,
   composeRemovals,
   contextInheritance,
+  definitionDelegationEnabled,
   definitionEnabled,
   expandApprovalTools,
   isThinkingLevel,
@@ -81,6 +82,11 @@ function resolveBodyFileReferences(body: string, definitionPath: string): string
   });
 }
 
+/** The definition files under `root`, in the order they are read. */
+export async function definitionFiles(root: string): Promise<string[]> {
+  return (await markdownFiles(root)).sort().filter((path) => !path.endsWith(".example.md"));
+}
+
 async function markdownFiles(root: string): Promise<string[]> {
   const out: string[] = [];
   for (const entry of await readdir(root, { withFileTypes: true })) {
@@ -126,9 +132,8 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
       return [];
     }
     const found = new Map<string, AgentDefinition>();
-    for (const path of (await markdownFiles(layer.root)).sort()) {
+    for (const path of await definitionFiles(layer.root)) {
       signal?.throwIfAborted();
-      if (path.endsWith(".example.md")) continue;
       try {
         const fileInfo = await stat(path);
         if (fileInfo.size > maxFileBytes)
@@ -239,6 +244,16 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
         warnings.push(
           `${definition.path}: ${problem} Launching it ${always.has(problem) ? "will fail" : "will fail, except at delegation.maxAgentDepth"}.`,
         );
+    }
+    for (const definition of effective.filter(definitionEnabled)) {
+      const { agents, noTools, tools, excludeTools } = definition.frontmatter;
+      const by = noTools === true ? "noTools" : tools?.length === 0 ? "tools: []" : undefined;
+      // Excluding the tool by name is a choice; these two take it away along the way.
+      if (by && agents?.length && !excludeTools?.includes("delegate_agent"))
+        if (!definitionDelegationEnabled(definition))
+          warnings.push(
+            `${definition.path}: agent ${definition.name} lists agents, but ${by} takes delegation away, so it cannot start them. Add delegate_agent to tools, or remove agents.`,
+          );
     }
     for (const definition of effective)
       for (const reference of definition.frontmatter.agents ?? [])

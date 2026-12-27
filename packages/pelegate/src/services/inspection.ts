@@ -97,6 +97,7 @@ export class AgentInspectionService implements InspectionService {
       warnings.push(`${issue.message} The agent in that mailbox is not listed.`);
 
     let definitions: DefinitionSummary[] = [];
+    const startsNone = identity.child?.allowedDefinitions.length === 0;
     try {
       const listing = await catalog.list(identity.cwd, signal);
       warnings.push(...listing.warnings);
@@ -128,6 +129,7 @@ export class AgentInspectionService implements InspectionService {
       : all.filter((a) => !hidesFinished(a, now, settings.ui));
     return ok({
       agents,
+      ...(startsNone ? { startsNone } : {}),
       ...(agents.length < all.length ? { hiddenFinished: all.length - agents.length } : {}),
       definitions,
       ...(settings.delegation.allowAgentModelOverrides

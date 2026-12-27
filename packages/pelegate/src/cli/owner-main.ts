@@ -23,6 +23,7 @@ import type { FileQueue } from "../adapters/claude-queue.ts";
 import { createProcessSignaler } from "../adapters/process-signal.ts";
 import { createNeutralDefinitionSource } from "../adapters/neutral-definition-source.ts";
 import { createDefinitionCatalog } from "../definitions/catalog.ts";
+import { refuseProjectDefinitions } from "../definitions/project-refusals.ts";
 import type { DefinitionCatalog } from "../ports/definitions.ts";
 import type { HcBackend } from "../ports/hc.ts";
 import type { Clock, IdGen, Logger, SelfIdentity } from "../ports/runtime.ts";
@@ -108,6 +109,31 @@ function neutralCatalog(
   });
 }
 
+/**
+ * The catalog of a delegated Claude Code child: the neutral one, which in an unvouched project also
+ * refuses every name the project's own definition files speak for.
+ */
+function childCatalog(
+  deps: ChildOwnerDeps & { logger: Logger },
+  settings: Settings,
+  allowed: readonly string[],
+): DefinitionCatalog {
+  const catalog = neutralCatalog(deps, settings);
+  if (deps.projectTrusted) return catalog;
+  const trusted = createNeutralDefinitionSource({
+    bundledRoot: deps.bundledAgentsDir,
+    agentDir: deps.agentDir,
+    configDirName: PROJECT_CONFIG_DIR,
+    isProjectTrusted: () => true,
+  });
+  return refuseProjectDefinitions(catalog, {
+    projectRoot: (cwd) => trusted.roots(cwd).project!,
+    parseFrontmatter: trusted.parseFrontmatter,
+    maxFileBytes: () => settings.delegation.definitionFileMaxBytes,
+    allowed,
+  });
+}
+
 export interface ChildOwnerDeps extends OwnerSideDeps {
   agentDir: string;
   cwd: string;
@@ -159,7 +185,7 @@ export function childOwner(deps: ChildOwnerDeps): OpenChildOwner {
       hc: deps.hc,
       stores,
       notifier: input.notifier(),
-      catalog: neutralCatalog({ ...deps, logger }, settings),
+      catalog: childCatalog({ ...deps, logger }, settings, allowedDefinitions),
       deps,
       signalProcess: createProcessSignaler(),
       // TODO(#79): a Claude child's model is not known, so its own children inherit none.

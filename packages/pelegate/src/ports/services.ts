@@ -435,6 +435,8 @@ export interface AgentListing {
   /** Present when model overrides are enabled. */
   models?: string[];
   warnings: string[];
+  /** A child that may start no agent, so no text tells it to. */
+  startsNone?: boolean;
   /** Finished agents left out of `agents` because `includeFinished` was not set. */
   hiddenFinished?: number;
 }

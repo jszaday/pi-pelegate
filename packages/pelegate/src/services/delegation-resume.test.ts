@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import type { DefinitionCatalog } from "../ports/definitions.ts";
 import { test } from "node:test";
 import { ownerIdentity } from "../../test/support/service-harness.ts";
 import {
@@ -411,6 +412,19 @@ test("resume fails when the definition is gone or disabled (and leaves the mailb
   world.catalog.defs.set("scout", definition("scout", { enabled: false }));
   expectFailure(await resume(world, "result:worker#1"), "not_found");
   assert.equal(world.w.store.readState(first.mailbox)?.lifecycle, "settled");
+});
+
+test("resume of a name the catalog refuses for that directory launches nothing", async (t) => {
+  const world = await newWorld(t);
+  await settledAgent(world, "worker");
+  const launched = world.runs.length;
+  (world.catalog as DefinitionCatalog).refusal = async () => ({
+    cause: "the project restricts it",
+    action: "do it yourself",
+  });
+  const out = expectFailure(await resume(world, "result:worker#1"), "not_allowed");
+  assert.equal(out.message, "the project restricts it");
+  assert.equal(world.runs.length, launched);
 });
 
 test("a failed resume restores the previous state and bootstrap and deletes its request", async (t) => {

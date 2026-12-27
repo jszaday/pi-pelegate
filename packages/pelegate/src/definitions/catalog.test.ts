@@ -68,6 +68,23 @@ async function put(root: string, file: string, text: string): Promise<string> {
 
 const md = (frontmatter: string, body = "") => `---\n${frontmatter}\n---\n${body}`;
 
+test("list warns when tools: [] or noTools takes a listed agents delegation away", async (t) => {
+  const fx = await fixture(t);
+  for (const [name, fields] of [
+    ["closed", "tools: []"],
+    ["off", "noTools: true"],
+    ["chosen", "tools: []\nexcludeTools: [delegate_agent]"],
+    ["kept", "tools: [read]"],
+    ["regranted", "noTools: true\ntools: [delegate_agent]"],
+  ])
+    await put(fx.global, `${name}.md`, md(`name: ${name}\nagents: [kept]\n${fields}`));
+  const { warnings } = await fx.catalog.list(fx.dir);
+  assert.deepEqual(
+    warnings.flatMap((w) => /agent (\w+) lists agents, but/.exec(w)?.[1] ?? []).sort(),
+    ["closed", "off"],
+  );
+});
+
 test("the bundled catalog is exactly one neutral generalist that inherits pi's defaults", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pelegate-def-test-"));
   const catalog = createDefinitionCatalog({

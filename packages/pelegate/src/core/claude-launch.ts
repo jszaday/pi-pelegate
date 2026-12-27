@@ -105,7 +105,7 @@ export const CLAUDE_CHILD_DELEGATION = [
  * Whether the child gets `delegate_agent`: it has definitions to start (none are left at the depth
  * limit) and the tool fields of its definition did not take the tool away.
  */
-function mayDelegate(
+export function mayDelegate(
   allowedDefinitions: readonly string[],
   definitionArgs: readonly string[],
 ): boolean {

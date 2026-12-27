@@ -80,7 +80,9 @@ function formatListing(r: AgentListing, now: number): ToolResult {
     lines.push(
       hidden > 0
         ? "You own no unfinished agents."
-        : "You own no agents. Start one with delegate_agent.",
+        : r.startsNone
+          ? "You own no agents."
+          : "You own no agents. Start one with delegate_agent.",
     );
   else {
     lines.push(`Agents you own (${r.agents.length}):`);

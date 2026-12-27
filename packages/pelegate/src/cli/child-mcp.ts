@@ -345,7 +345,7 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
   /**
    * Without its owner services this agent hears nothing from its own agents. Delegation is refused,
    * its result no longer waits for them, and its owner is told. Agents it already had are not
-   * stopped, and their results stay unread until a later start of this server delivers them.
+   * stopped here; close on result of this agent stops them like any other descendant.
    */
   async function giveUpOwnAgents(o: ChildOwner, error: unknown): Promise<void> {
     const cause = JSON.stringify(error instanceof Error ? error.message : String(error));
@@ -362,7 +362,7 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
     ownerFailure = `pelegate could not start the services behind this agent's own agents, so it cannot use them and their reports do not reach it. Action: finish without them; the owner can stop this agent and start it again. Cause: ${cause}`;
     logger.error(ownerFailure);
     // Set first: the wake below can fail, and the warning must not depend on it.
-    untold = `Warning: this agent could not start the services behind its own agents. It cannot delegate, and its result does not wait for agents it already had.${working === "" ? "" : ` Still working and not stopped: ${working}.`} Stop it and start it again if it needs them. Cause: ${cause}`;
+    untold = `Warning: this agent could not start the services behind its own agents. It cannot delegate, and its result does not wait for agents it already had.${working === "" ? "" : ` Still working and not stopped: ${working}. stop_agent on this agent, and close on result when it is on, stop them, and their results are then not read.`} Start a new agent if the work needs delegation. Cause: ${cause}`;
     // A turn may have ended already with its result held for them, and no other turn is coming.
     if (held)
       try {

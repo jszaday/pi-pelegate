@@ -120,7 +120,15 @@ export interface LaunchPlan {
   dispose(): Promise<void>;
 }
 
+/** Why a name is not started although a definition of it may exist. */
+export interface DefinitionRefusal {
+  cause: string;
+  action: string;
+}
+
 export interface DefinitionCatalog {
+  /** Present where some names are refused for `cwd`; `list` leaves those out and warns. */
+  refusal?(name: string, cwd: string): Promise<DefinitionRefusal | undefined>;
   /** Discover definitions visible from `cwd`, project ones only when the project is trusted. */
   list(cwd: string, signal?: AbortSignal): Promise<DefinitionListing>;
   /** One enabled definition by name, or undefined. */
