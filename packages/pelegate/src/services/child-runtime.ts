@@ -244,6 +244,19 @@ function without(state: AgentState, ...keys: StateKey[]): AgentState {
   return copy as unknown as AgentState;
 }
 
+/**
+ * `notice` together with one still owed, so that neither replaces the other. A text already owed is
+ * not repeated, which bounds the result: the notices differ only in a few fixed sentences.
+ */
+function owedNotice(
+  state: AgentState,
+  notice: NonNullable<AgentState["interruptNotice"]>,
+): NonNullable<AgentState["interruptNotice"]> {
+  const owed = state.interruptNotice?.text;
+  if (owed === undefined) return notice;
+  return { ...notice, text: owed.includes(notice.text) ? owed : `${owed}\n\n${notice.text}` };
+}
+
 interface PendingResult {
   draft: ResultDraft;
   record: ResultRecord;
@@ -805,7 +818,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
           // A restored marker is not authority to replace the run (herdsman); the owner may resend.
           next = {
             ...without(next, "pendingInterrupt"),
-            ...(notice ? { interruptNotice: notice } : {}),
+            ...(notice ? { interruptNotice: owedNotice(next, notice) } : {}),
           };
         // A call an earlier process held is gone with it: withdrawn, so a late answer is stale.
         if (next.pendingApproval)
@@ -963,6 +976,8 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         "child-runtime: the owner could not yet be told that an interrupt was dropped; it is tried again, or send the interrupt again",
         { requestId: notice.requestId, error: errorText(error) },
       );
+      // An idle child may see no other wake.
+      this.#scheduleRetry();
     }
   }
 

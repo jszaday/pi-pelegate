@@ -978,6 +978,94 @@ test("interrupt #468: a notice that cannot be written does not fail the start", 
   assert.equal(fx.state().interruptNotice, undefined);
 });
 
+test("interrupt #468: an idle child tries a failed notice again with no wake", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  fx.session.idle = false;
+  await fx.send.interrupt(fx.firstRequest, "go elsewhere");
+  await fx.rt.poll();
+  const append = fx.w.store.append.bind(fx.w.store);
+  let failures = 1;
+  fx.w.store.append = async (mailbox, kind, record) => {
+    if (kind === "ownerMessage" && failures-- > 0) throw new Error("disk full");
+    return append(mailbox, kind, record);
+  };
+  await reload(t, fx);
+  assert.deepEqual(fx.owner(), []);
+  await fx.w.clock.advanceAsync(fx.rt.effectiveSettings().mailbox.childRetryMs);
+  assert.equal(fx.owner().length, 1);
+});
+
+test("interrupt #468: a notice written but not yet cleared is not written twice", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  fx.session.idle = false;
+  await fx.send.interrupt(fx.firstRequest, "go elsewhere");
+  await fx.rt.poll();
+  const append = fx.w.store.append.bind(fx.w.store);
+  fx.w.store.append = async (mailbox, kind, record) => {
+    const stored = await append(mailbox, kind, record);
+    if (kind === "ownerMessage") fx.faults.writeState = 1; // the write that clears the notice
+    return stored;
+  };
+  const next = await reload(t, fx);
+  assert.ok(fx.state().interruptNotice, "still owed");
+  await next.poll();
+  assert.equal(fx.state().interruptNotice, undefined);
+  assert.equal(fx.owner().length, 1);
+});
+
+test("interrupt #468: a newer notice does not replace one that is still owed", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  fx.session.idle = false;
+  await fx.send.interrupt(fx.firstRequest, "go elsewhere");
+  await fx.rt.poll();
+  await fx.rt.stop();
+  fx.w.store.writeState(fx.mailbox, {
+    ...fx.state(),
+    interruptNotice: { requestId: fx.firstRequest, text: "an older notice" },
+  });
+  const next = new ChildRuntime({ ...fx.deps });
+  t.after(() => next.stop());
+  ready(await next.start());
+  const [notice, ...rest] = fx.owner() as OwnerMessageRecord[];
+  assert.deepEqual(rest, []);
+  assert.match(notice!.text, /^an older notice\n\n.*was not delivered/s);
+});
+
+test("interrupt #160: three interrupts in one pass reach the session in order", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  fx.session.idle = false;
+  const first = await fx.send.interrupt(fx.firstRequest, "correction one");
+  const second = await fx.send.interrupt(fx.firstRequest, "correction two");
+  await fx.send.interrupt(fx.firstRequest, "correction three");
+  await fx.rt.poll();
+  assert.deepEqual(fx.state().pendingInterrupt?.earlier, [first, second]);
+  await fx.settle({ aborted: true });
+  assert.deepEqual(fx.session.injections.at(-1)!.text.match(/correction (one|two|three)/g), [
+    "correction one",
+    "correction two",
+    "correction three",
+  ]);
+});
+
+test("interrupt #468: no notice when every interrupt the marker carries is delivered again", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  fx.session.idle = false;
+  fx.w.store.markProcessed = async () => {
+    throw new Error("the sequence lock is busy");
+  };
+  await fx.send.interrupt(fx.firstRequest, "first correction");
+  await fx.send.interrupt(fx.firstRequest, "second correction");
+  await fx.rt.poll();
+  await reload(t, fx);
+  assert.deepEqual(fx.owner(), []);
+  assert.equal(fx.state().interruptNotice, undefined);
+});
+
 test("interrupt #468: a notice still owed is written by the next start", async (t) => {
   const fx = await fixture(t);
   ready(fx.startup);
