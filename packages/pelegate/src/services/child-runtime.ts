@@ -190,6 +190,11 @@ export interface ChildRuntimeDeps extends CommonDeps {
 }
 
 /** A startup refusal: the stage it belongs to, its cause and the action. */
+const NO_BOOTSTRAP =
+  "The mailbox has no bootstrap record, so there is nothing to start from; the owner may have withdrawn this launch.";
+const NO_BOOTSTRAP_ACTION =
+  "If it did, close this terminal; otherwise ask the owner to stop this agent and start it again.";
+
 class StartupFailure extends Error {
   readonly stage: StartupStage;
   readonly action: string;
@@ -638,6 +643,15 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     }
     if (signal?.aborted) return this.#refuse("Startup was aborted.", "Start the agent again.");
 
+    // A withdrawn launch leaves no bootstrap: refuse before the claim, which would create the
+    // mailbox again (#158).
+    try {
+      if (!store.readBootstrap(this.#mailbox))
+        return this.#refuse(NO_BOOTSTRAP, NO_BOOTSTRAP_ACTION);
+    } catch {
+      // Unreadable: step 3 reports it.
+    }
+
     // 2. Claim the assignment. A live holder means a second pi in the same terminal (R19a).
     try {
       this.#release = this.#claim();
@@ -928,22 +942,13 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         "If the record version or pelegate version differs from this build, update both sessions to the same pelegate; then ask the owner to stop this agent and start it again.",
       );
     }
-    if (!bootstrap)
-      throw new StartupFailure(
-        "bootstrap",
-        "The mailbox has no bootstrap record, so there is nothing to start from; the owner may have withdrawn this launch.",
-        "If it did, close this terminal; otherwise ask the owner to stop this agent and start it again.",
-      );
+    // Neither withdrawn case writes a failed outcome: no owner waits for this run, and after a
+    // resume startup.json is the earlier run's.
+    if (!bootstrap) throw new StartupFailure("bootstrap", NO_BOOTSTRAP, NO_BOOTSTRAP_ACTION, false);
     if ((bootstrap.version as number) !== RECORD_VERSION)
       throw new StartupFailure(
         "bootstrap",
         `The bootstrap record has version ${bootstrap.version} but this pelegate reads version ${RECORD_VERSION}.`,
-        "Update pelegate in both sessions to the same version, then ask the owner to start the agent again.",
-      );
-    if (bootstrap.pelegateVersion !== this.#deps.pelegateVersion)
-      throw new StartupFailure(
-        "bootstrap",
-        `The owner runs pelegate ${bootstrap.pelegateVersion} but this agent runs ${this.#deps.pelegateVersion}.`,
         "Update pelegate in both sessions to the same version, then ask the owner to start the agent again.",
       );
     if (
@@ -955,7 +960,14 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
       throw new StartupFailure(
         "bootstrap",
         `The bootstrap record is for run ${bootstrap.runId} (${bootstrap.label}), not for run ${contract.runId} (${contract.label}); the owner may have withdrawn this launch.`,
-        "If it did, close this terminal; otherwise ask the owner to stop this agent and start it again.",
+        NO_BOOTSTRAP_ACTION,
+        false,
+      );
+    if (bootstrap.pelegateVersion !== this.#deps.pelegateVersion)
+      throw new StartupFailure(
+        "bootstrap",
+        `The owner runs pelegate ${bootstrap.pelegateVersion} but this agent runs ${this.#deps.pelegateVersion}.`,
+        "Update pelegate in both sessions to the same version, then ask the owner to start the agent again.",
       );
     return bootstrap;
   }

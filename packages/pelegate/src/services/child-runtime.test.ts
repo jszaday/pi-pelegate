@@ -211,7 +211,9 @@ test("start R12: a bootstrap that is missing, mismatched or from another build i
     assert.match(result.message, message, name);
     assert.match(result.action, action, name);
     const outcome = fx.w.store.readStartup(fx.mailbox);
-    assert.equal(outcome?.status, "failed", name);
+    // No owner waits for a withdrawn launch, and the file may be an earlier run's (#158).
+    const withdrawn = name === "missing" || name === "other run";
+    assert.equal(outcome?.status, withdrawn ? undefined : "failed", name);
     assert.equal(fx.session.injections.length, 0, name);
     assert.equal(fx.session.listenerCount, 0, `${name}: nothing stays subscribed`);
     fx.w.store.claim(fx.mailbox)(); // the claim was released
@@ -371,17 +373,28 @@ test("start: a restart in a different pi session than the state records is refus
 });
 
 test("start: when the failed outcome cannot be written the original failure is still returned and logged", async (t) => {
-  const fx = await fixture(t, { start: false, bootstrap: null });
+  const fx = await fixture(t, { start: false, bootstrap: { pelegateVersion: "9.9.9" } });
   fx.faults.writeStartup = 1;
   const r = (await fx.rt.start()) as { status: string; message: string };
   assert.equal(r.status, "failed");
-  assert.match(r.message, /no bootstrap record/);
+  assert.match(r.message, /owner runs pelegate 9\.9\.9/);
   assert.ok(
     fx.w.logger
       .at("error")
       .some((l) => /failed startup outcome could not be written/.test(l.message)),
   );
   fx.w.store.claim(fx.mailbox)();
+});
+
+test("start: a bootstrap withdrawn after the first look writes no outcome", async (t) => {
+  const fx = await fixture(t, { start: false });
+  const real = fx.deps.store.readBootstrap.bind(fx.deps.store);
+  let reads = 0;
+  fx.deps.store.readBootstrap = (mailbox) => (++reads === 1 ? real(mailbox) : undefined);
+  const r = (await fx.rt.start()) as { status: string; message: string };
+  assert.equal(r.status, "failed");
+  assert.match(r.message, /no bootstrap record/);
+  assert.equal(fx.w.store.readStartup(fx.mailbox), undefined);
 });
 
 test("settle: a mailbox removed by the owner is not recreated by a late result", async (t) => {

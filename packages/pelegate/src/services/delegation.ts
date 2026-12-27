@@ -173,6 +173,22 @@ interface LaunchTarget {
 interface StartSign {
   found: string;
   result: boolean;
+  /** The files could not be read: it may have run. */
+  unsure?: boolean;
+}
+
+/**
+ * What the failure says about a kept mailbox. Rollback removed the terminal, so inspect_agent
+ * cannot read it, and list_agents hides an agent whose result was delivered unless asked.
+ */
+function keptNotice(r: { label: string; runId: string }, started: StartSign): string {
+  const { label, runId } = r;
+  if (started.unsure)
+    return ` The agent may have run before this failure: ${started.found}. The launch was not withdrawn and its mailbox is kept. Run id ${runId}.`;
+  const left = started.result
+    ? `Its result is kept and reaches you as a result:${label} message; read_agent_transcript ${label} shows what it did.`
+    : `It left no result; read_agent_transcript ${label} shows what it did. If list_agents with include_finished: true shows it as still working, run stop_agent for ${label}.`;
+  return ` The agent ran before this failure: a child of this run had already started (${started.found}), so the launch was not withdrawn and its mailbox is kept. ${left} Run id ${runId}.`;
 }
 
 /** What a launch has reserved, for the wait and for rollback. */
@@ -1230,16 +1246,10 @@ export class Delegation implements DelegationService {
     const base = failure ?? this.#aborted();
     // The echo mismatch says what to check; whether the launch is gone is known only now.
     let action = base.error.action;
-    const ran = rolled.started
-      ? ` The agent ran before this failure: a child of this run had already started (${rolled.started.found}), so the launch was not withdrawn and its mailbox is kept. ${
-          rolled.started.result
-            ? `Its result is kept and reaches you as a result:${r.label} message; inspect_agent ${r.label} and read_agent_transcript show what it did.`
-            : `It left no result; inspect_agent ${r.label} and read_agent_transcript show what it did.`
-        } Run stop_agent for ${r.label} if it is still listed as working. Run id ${r.runId}.`
-      : "";
+    const ran = rolled.started ? keptNotice(r, rolled.started) : "";
     if (ran) {
       const check =
-        "Check list_agents and inspect_agent before you give this task to anyone again.";
+        "Call list_agents with include_finished: true before you give this task to anyone again.";
       action = r.echoMismatch ? `${action} ${check}` : check;
     } else if (r.echoMismatch && !rolled.notes.length)
       action = `${action} The launch was rolled back and nothing is left running.`;
@@ -1374,7 +1384,8 @@ export class Delegation implements DelegationService {
    * - `startup.json`, this run's outcome (`ready` before the first delivery, or `failed`), and its
    *   terminal id in `state.json` (an owner records one too, but only as it marks it `exited`).
    *   These count only for a child that `ended` by itself: one this rollback stopped had
-   *   started by design, and rolling that back is what was asked.
+   *   started by design, and rolling that back is what was asked. A `failed` outcome is written
+   *   before any delivery, so with no record it shows that no task ran, whatever the state says.
    * - processed marks, Claude Code queue files and evidence snapshots, which name no run or lie
    *   outside the mailbox: each is written only after a delivery, so after `startup.json`.
    * - its claim, which is gone once it exits. Grandchildren likewise follow a delivery.
@@ -1388,11 +1399,14 @@ export class Delegation implements DelegationService {
         .map((stored) => stored.record)
         .filter((x) => x.runId === r.runId && !("outcome" in x && x.outcome === "exited"));
       const result = records.some((x) => x.kind === "result");
-      if (records[0]) return { found: `it wrote a ${records[0].kind} record`, result };
+      if (records[0]) return { found: `it wrote a record of kind ${records[0].kind}`, result };
       if (!ended) return undefined;
       const startup = store.readStartup(r.mailbox);
+      // A child whose startup failed delivered nothing: it ran no task.
       if (startup?.runId === r.runId)
-        return { found: `it reported startup ${startup.status}`, result };
+        return startup.status === "ready"
+          ? { found: "it reported startup ready", result }
+          : undefined;
       const state = store.readState(r.mailbox);
       if (
         state?.runId === r.runId &&
@@ -1405,6 +1419,7 @@ export class Delegation implements DelegationService {
       return {
         found: `its mailbox could not be read to rule that out: ${errorText(error)}; check the pelegate data directory`,
         result: false,
+        unsure: true,
       };
     }
   }
