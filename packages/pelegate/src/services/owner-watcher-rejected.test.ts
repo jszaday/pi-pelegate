@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import type { ServiceWorld } from "../../test/support/service-harness.ts";
@@ -71,10 +71,9 @@ test("a crash after the move is reported at the next start, once", async (t) => 
 test("a crash between the note and the move reports the record once", async (t) => {
   const w = world(t);
   const bad = await broken(w);
-  const { mkdirSync } = await import("node:fs");
   mkdirSync(bad.rejected);
   writeFileSync(bad.note, JSON.stringify({ kind: "result", file: bad.name, seq: 1, cause: "old" }));
-  assert.deepEqual(w.store.unreportedRejections(bad.agent.mailbox), [], "no file, no report");
+  assert.deepEqual(w.store.unreportedRejections(bad.agent.mailbox, assert.fail), [], "no file");
   await started(t, w);
   assert.equal(reports(w).length, 1);
   assert.equal(existsSync(bad.note), false);
@@ -141,9 +140,9 @@ test("rejected/ is listed once per mailbox and run, not on a poll", async (t) =>
   const agent = await addAgent(w, "worker");
   const list = w.store.unreportedRejections.bind(w.store);
   let calls = 0;
-  w.store.unreportedRejections = (mailbox) => {
+  w.store.unreportedRejections = (mailbox, onUnreadable) => {
     calls += 1;
-    return list(mailbox);
+    return list(mailbox, onUnreadable);
   };
   await started(t, w);
   for (const text of ["one", "two"]) {
@@ -177,4 +176,83 @@ test("retention keeps a mailbox with an unreported result, and collects it once 
   assert.deepEqual(w.store.collect(Date.now()).removed, []);
   w.store.markRejectionReported(bad.agent.mailbox, join(bad.rejected, bad.name));
   assert.deepEqual(w.store.collect(Date.now()).removed, [bad.agent.mailbox]);
+});
+
+test("a note that cannot be written does not keep the bad file in place", async (t) => {
+  const w = world(t);
+  const bad = await broken(w);
+  mkdirSync(bad.note, { recursive: true });
+  await writeOwnerMessage(w, bad.agent, { text: "after it" });
+  await started(t, w);
+  assert.equal(existsSync(join(bad.rejected, bad.name)), true);
+  assert.equal(reports(w).length, 1);
+  assert.match(reports(w)[0]!.content, /could not read\. The file was moved/);
+  assert.ok(w.notifier.delivered.some((n) => n.content.includes("after it")));
+  assert.ok(
+    w.logger.at("warn").some((l) => /lost if this process dies/.test(l.message)),
+    "the weaker guarantee is logged",
+  );
+});
+
+test("a note gone between the listing and the read is skipped", async (t) => {
+  if (process.platform === "win32") return t.skip("symlinks need privileges on Windows");
+  const w = world(t);
+  const bad = await broken(w);
+  mkdirSync(bad.rejected);
+  writeFileSync(join(bad.rejected, bad.name), "{");
+  // Listed, but not there to read.
+  symlinkSync(join(bad.rejected, "gone"), bad.note);
+  assert.deepEqual(w.store.unreportedRejections(bad.agent.mailbox, assert.fail), []);
+});
+
+test("a failed move leaves no note behind", async (t) => {
+  if (process.platform === "win32" || process.getuid?.() === 0)
+    return t.skip("needs a directory this user cannot write to");
+  const w = world(t);
+  const bad = await broken(w);
+  mkdirSync(bad.rejected);
+  writeFileSync(join(bad.rejected, bad.name), "older");
+  const source = join(bad.agent.mailbox, "to-owner");
+  chmodSync(source, 0o500);
+  try {
+    for (const _ of ["first", "second"])
+      assert.throws(
+        () => w.store.list(bad.agent.mailbox, ["result"], { onInvalid: () => {} }),
+        /could not be moved/,
+      );
+  } finally {
+    chmodSync(source, 0o700);
+  }
+  assert.deepEqual(readdirSync(bad.rejected), [bad.name]);
+});
+
+test("the note a crash left before its move is written over, also on a name clash", async (t) => {
+  const w = world(t);
+  const bad = await broken(w);
+  mkdirSync(bad.rejected);
+  writeFileSync(join(bad.rejected, bad.name), "older");
+  writeFileSync(join(bad.rejected, `${bad.name}.1.unreported`), "left by a crash");
+  w.store.list(bad.agent.mailbox, ["result"], { onInvalid: () => {} });
+  assert.deepEqual(readdirSync(bad.rejected).sort(), [
+    bad.name,
+    `${bad.name}.1`,
+    `${bad.name}.1.unreported`,
+  ]);
+});
+
+test("an unreadable note does not keep the other notes of its mailbox unreported", async (t) => {
+  const w = world(t);
+  const bad = await broken(w);
+  await writeResult(w, bad.agent, { text: "second" });
+  const source = join(bad.agent.mailbox, "to-owner");
+  const second = readdirSync(source).find((n) => n.includes("-result-") && n !== bad.name)!;
+  writeFileSync(join(source, second), "{broken");
+  crashAfterMove(w, bad.agent.mailbox);
+  crashAfterMove(w, bad.agent.mailbox);
+  writeFileSync(bad.note, "not a note");
+  await started(t, w);
+  const texts = reports(w).map((n) => n.content);
+  assert.equal(texts.length, 2);
+  assert.ok(texts.some((text) => /note cannot be read/.test(text) && text.includes(bad.note)));
+  assert.ok(texts.some((text) => text.includes(join(bad.rejected, second))));
 });

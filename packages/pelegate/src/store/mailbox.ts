@@ -877,18 +877,26 @@ export class FileMailboxStore implements MailboxStore {
     return found;
   }
 
-  unreportedRejections(mailbox: MailboxId): RejectedRecord[] {
+  unreportedRejections(
+    mailbox: MailboxId,
+    onUnreadable: (note: string, error: unknown) => void,
+  ): RejectedRecord[] {
     const directory = join(this.#assertManaged(mailbox), REJECTED_DIR);
-    return unreportedNotes(directory).map(({ note, target }) => {
+    const limit = this.#o.settings().mailbox.protocolLimitBytes;
+    const found: RejectedRecord[] = [];
+    for (const { note, target } of unreportedNotes(directory)) {
       const path = join(directory, note);
-      const value = readValidated(
-        path,
-        UnreportedNoteSchema,
-        this.#o.settings().mailbox.protocolLimitBytes,
-      );
-      const read = value as Omit<RejectedRecord, "quarantinedTo">;
-      return { ...read, quarantinedTo: join(directory, target) };
-    });
+      try {
+        const value = readValidated(path, UnreportedNoteSchema, limit);
+        // Gone since the listing: another process reported it.
+        if (value === undefined) continue;
+        const read = value as Omit<RejectedRecord, "quarantinedTo">;
+        found.push({ ...read, quarantinedTo: join(directory, target) });
+      } catch (error) {
+        onUnreadable(path, error);
+      }
+    }
+    return found;
   }
 
   markRejectionReported(mailbox: MailboxId, quarantinedTo: string): void {
@@ -909,9 +917,10 @@ export class FileMailboxStore implements MailboxStore {
     let target = join(directory, basename(file));
     try {
       this.#ensureDirectory(directory);
-      if (existsSync(target)) target = `${target}.${randomUUID()}`;
-      writeFileAtomically(`${target}${UNREPORTED_SUFFIX}`, JSON.stringify(note));
-      renameSync(file, target);
+      // The first free number, not a random suffix: the note a crash left before its move is then
+      // written over by the next try instead of joined by another.
+      for (let n = 1; existsSync(target); n++) target = join(directory, `${basename(file)}.${n}`);
+      this.#moveNoted(file, target, note);
       const parsed = parseRecordFileName(basename(file));
       this.#announce(
         mailboxPath,
@@ -931,6 +940,37 @@ export class FileMailboxStore implements MailboxStore {
       );
     }
     return target;
+  }
+
+  /**
+   * Notes `target` as unreported, then renames `file` to it. A note that cannot be written does not
+   * keep the bad file in place, where it would hold back the records after it.
+   */
+  #moveNoted(file: string, target: string, note: Omit<RejectedRecord, "quarantinedTo">): void {
+    const path = `${target}${UNREPORTED_SUFFIX}`;
+    let noted = false;
+    try {
+      writeFileAtomically(path, JSON.stringify(note));
+      noted = true;
+    } catch (error) {
+      this.#o.logger?.warn(
+        `${path} could not be written, so the report of this quarantined record is lost if this process dies before it is delivered; fix what the error names`,
+        { file, error: String(error) },
+      );
+    }
+    try {
+      renameSync(file, target);
+    } catch (error) {
+      // A file at `target` means another process moved it there, and the note is now its note.
+      if (noted && !existsSync(target)) {
+        try {
+          unlinkIfPresent(path);
+        } catch {
+          // The rename's failure is the one to report; an orphan note is ignored.
+        }
+      }
+      throw error;
+    }
   }
 
   read<K extends KindName>(mailbox: MailboxId, kind: K, id: string): StoredRecord<K> | undefined {

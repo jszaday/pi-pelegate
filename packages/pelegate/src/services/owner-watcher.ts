@@ -43,7 +43,8 @@
 //   receipt. A run's first pass over a mailbox reports the notes an earlier run left (a crash, a
 //   failed delivery, a stop before the receipt), so a normal poll lists no `rejected/`. A crash
 //   between the receipt and the removal repeats the report once at the next start, as does a second
-//   process on this session id that starts before the receipt. A listing that throws for another reason (an unreadable directory, a failed
+//   process on this session id that starts before the receipt. The one exception to "at least once"
+//   is a note that could not be written: the file is moved and reported all the same. A listing that throws for another reason (an unreadable directory, a failed
 //   rename) still makes the loop survive, with one alert and one attention notice per distinct
 //   problem (FM-07), and the mailbox resumes when the problem is fixed.
 // - Marks land in sequence order per mailbox: each delivered record joins that mailbox's queue and
@@ -931,17 +932,30 @@ export class OwnerWatcher implements Lifecycle {
     run.recovered.add(mailbox);
     let leftover: RejectedRecord[];
     try {
-      leftover = this.#deps.store.unreportedRejections(mailbox);
+      leftover = this.#deps.store.unreportedRejections(mailbox, (note, error) =>
+        this.#reportUnchecked(
+          label,
+          `Agent "${label}" has a quarantined record pelegate could not report, because its note cannot be read. Inspect ${note} and the file beside it, then delete the note the error names.`,
+          `${note}: ${errorText(error)}`,
+        ),
+      );
     } catch (error) {
-      const text = `Agent "${label}" has a quarantined record pelegate could not report, because its note cannot be read. Inspect the agent's rejected/ directory, delete the note the error names, and resume or restart this session if other notes remain. ${QUOTED_CAUSE} Error: ${errorText(error)}`;
-      this.#deps.logger.error("owner watcher: could not read the unreported quarantine notes", {
+      this.#reportUnchecked(
         label,
-        error: errorText(error),
-      });
-      this.#notify(label, text);
+        `pelegate could not check agent "${label}" for unreported quarantined records. Fix what the error names, then restart this session.`,
+        errorText(error),
+      );
       return;
     }
     this.#reportRejected(mailbox, label, leftover);
+  }
+
+  #reportUnchecked(label: string, advice: string, error: string): void {
+    this.#deps.logger.error("owner watcher: could not read an unreported quarantine note", {
+      label,
+      error,
+    });
+    this.#notify(label, `${advice} ${QUOTED_CAUSE} Error: ${error}`);
   }
 
   /** One alert and one attention notice per quarantined record; see the header. */

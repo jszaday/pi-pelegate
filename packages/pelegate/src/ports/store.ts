@@ -186,7 +186,8 @@ export interface MailboxStore {
    *
    * Before the move, a note beside the new place records that the file is unreported; it stays until
    * `markRejectionReported`, so a caller that dies before its report is delivered can find the file
-   * again with `unreportedRejections`.
+   * again with `unreportedRejections`. A note that cannot be written is logged and does not stop the
+   * move; only that file's report can then be lost.
    */
   list<K extends KindName>(
     mailbox: MailboxId,
@@ -199,9 +200,13 @@ export interface MailboxStore {
   /**
    * The quarantined files of a mailbox whose report was not confirmed, by file name. It lists
    * `rejected/`, so it is for a start, not for every poll. Files that a build without the note
-   * quarantined are not returned. Throws when a note cannot be read, naming it.
+   * quarantined are not returned. A note that cannot be read is passed to `onUnreadable` with its
+   * path and left out; the others are returned. Throws when `rejected/` cannot be listed.
    */
-  unreportedRejections(mailbox: MailboxId): RejectedRecord[];
+  unreportedRejections(
+    mailbox: MailboxId,
+    onUnreadable: (note: string, error: unknown) => void,
+  ): RejectedRecord[];
   /** Removes the note of a quarantined file (its `RejectedRecord.quarantinedTo`); no error if gone. */
   markRejectionReported(mailbox: MailboxId, quarantinedTo: string): void;
   /**
