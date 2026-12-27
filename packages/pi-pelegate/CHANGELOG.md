@@ -19,6 +19,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 
+- The `attach_handoff` selection now survives a `/reload` (#35). State files gain the optional `handoffSelection`; a selection that would take more than half of `mailbox.stateLimitBytes` is refused.
 - An interrupt the child applied but could not mark as processed is no longer listed as unacknowledged again after a later refusal or approval answer (#466). State files gain the optional `lastSequencedId`.
 - A second interrupt that reaches a child before the first one's text was sent no longer replaces that text: both are sent together, in order (#160). When a child restarts with an interrupt it had not finished, the owner is now told that the text was not delivered, or may not have been, and can be sent again (#468).
 - The notice about a mailbox record pelegate could not read is no longer lost when the owner dies between moving the file to `rejected/` and reporting it (#53). The file is noted as unreported before it is moved, and the note is removed when the owner's session receives the notice; the next start reports what is left, and retention keeps such a result's mailbox. Files an earlier version moved are not reported again. The notice arrives at least once, except when the note itself could not be written (the file is still moved and reported, and a warning is logged), and can repeat after a crash just as it is received. **Breaking for implementers of `MailboxStore`:** it gains `unreportedRejections` and `markRejectionReported`.

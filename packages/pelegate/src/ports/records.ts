@@ -322,6 +322,8 @@ export interface AgentState {
    * `lastAck` moves on to refusals and approval answers, which say nothing about earlier records.
    */
   lastSequencedId?: string;
+  /** The `attach_handoff` selection for the active request, kept for a restart (#35). */
+  handoffSelection?: { requestId: string; bindings: ResultBinding[] };
   resultError?: {
     code: "write_failure";
     message: string;
