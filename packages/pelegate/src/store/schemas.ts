@@ -105,6 +105,7 @@ export const AgentStateSchema = Type.Object(
         Strict,
       ),
     ),
+    lastSequencedId: Type.Optional(Uuid()),
     resultError: Type.Optional(
       Type.Object(
         {
