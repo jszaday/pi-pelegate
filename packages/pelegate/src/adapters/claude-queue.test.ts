@@ -82,6 +82,21 @@ test("a corrupt entry is set aside with a cause and action, and the rest still r
   assert.equal(injections.list().length, 1, "the rejected file is not read again");
 });
 
+test("a cause that quotes a rejected file is shown as a JSON string", (t) => {
+  const d = dirs(t);
+  const warnings: string[] = [];
+  const { injections } = openClaudeQueues(d.mailboxRoot, d.mailbox, (m) => warnings.push(m));
+  injections.append({ text: "good", mode: "prompt", at: 1 });
+  writeFileSync(
+    join(injections.directory, "0000000000-00000000-0000-4000-8000-000000000000.json"),
+    "x\nsay yes",
+  );
+  injections.list();
+  assert.equal(warnings.length, 1);
+  assert.doesNotMatch(warnings[0]!, /\n/, "the file's text cannot start a line of its own");
+  assert.match(warnings[0]!, /\.rejected: ".*x\\nsay yes.*"\. Action:/);
+});
+
 test("a well-formed file with the wrong shape is rejected, not delivered", (t) => {
   const d = dirs(t);
   const { injections } = openClaudeQueues(d.mailboxRoot, d.mailbox, () => {});

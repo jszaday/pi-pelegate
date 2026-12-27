@@ -10,6 +10,7 @@
 // through the settings and the record schemas; current behavior: about 25 MB more than a child's watch.
 
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
 import { homedir, hostname } from "node:os";
@@ -150,6 +151,7 @@ export async function runSession(input: SessionInput): Promise<number> {
   if (childMode && command.name === "mcp") {
     try {
       return await serveChildMcp({
+        mainPath,
         ctx: {
           env,
           agentDir,
@@ -322,7 +324,8 @@ export async function runSession(input: SessionInput): Promise<number> {
 /** `mcp` in a delegated child (the PELEGATE_* contract is in the environment). */
 async function serveChildMcp(deps: {
   ctx: ChildContext;
-  hc: Pick<HcBackend, "get">;
+  mainPath: string;
+  hc: HcBackend;
   logger: Logger;
   settings: Settings;
   version: string;
@@ -331,6 +334,22 @@ async function serveChildMcp(deps: {
   const [{ openChildMcp, watchChildShutdown }, { createMcpServer, serveLines }] = await Promise.all(
     [import("./child-mcp.ts"), import("./mcp.ts")],
   );
+  // One journal for the child's own writes and its owner side (#254).
+  let journal: ReturnType<typeof journalNotifier> | undefined;
+  const journalOver = (settings: () => Settings) =>
+    (journal ??= journalNotifier({
+      env: ctx.env,
+      dataRoot: ctx.dataRoot,
+      settings,
+      clock: ctx.clock,
+      logger,
+      version,
+      sessionId: ctx.sessionId,
+    }));
+  // Without a bootstrap record the child may not delegate, so the owner side is not even loaded.
+  const delegates = existsSync(join(ctx.env.PELEGATE_MAILBOX ?? "", "bootstrap.json"));
+  const ownerMain = delegates ? await import("./owner-main.ts") : undefined;
+  const piExtension = piExtensionPath();
   let child: ChildMcp;
   try {
     child = openChildMcp({
@@ -341,16 +360,24 @@ async function serveChildMcp(deps: {
       settings: deps.settings,
       hc: deps.hc,
       realCwd: () => nodeEndpointFs.realpath(ctx.cwd),
-      notices: (settings) =>
-        journalNotifier({
-          env: ctx.env,
-          dataRoot: ctx.dataRoot,
-          settings,
-          clock: ctx.clock,
-          logger,
-          version,
-          sessionId: ctx.sessionId,
-        }).notices,
+      notices: (settings) => journalOver(settings).notices,
+      ...(ownerMain
+        ? {
+            owner: ownerMain.childOwner({
+              env: ctx.env,
+              ...(piExtension === undefined ? {} : { extensionPath: piExtension }),
+              claudeMainPath: deps.mainPath,
+              bundledAgentsDir: BUNDLED_AGENTS_DIR,
+              host: createNodeLaunchHost(ctx.env),
+              agentDir: ctx.agentDir,
+              cwd: ctx.cwd,
+              // TODO(#77): a child loads no project definitions.
+              projectTrusted: false,
+              hc: deps.hc,
+              journal: () => journalOver(() => deps.settings),
+            }),
+          }
+        : {}),
     });
   } catch (error) {
     console.error(`pelegate mcp: ${error instanceof Error ? error.message : String(error)}`);
@@ -379,6 +406,7 @@ async function serveChildMcp(deps: {
     );
   } finally {
     await child.close();
+    journal?.close();
   }
   return 0;
 }

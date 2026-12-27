@@ -154,3 +154,22 @@ test("#444: the reply for a tool that threw opens no envelope tag", async () => 
   assert.match(r.text, /bad record: &lt;pelegate/);
   assert.doesNotMatch(r.text, /<pelegate/);
 });
+
+test("a delegating child serves the owner tools without the peer tools; without an owner, none", () => {
+  const stubs = makeStubServices();
+  const names = (owner: boolean) =>
+    mcpTools({
+      settings: settingsWith(() => {}),
+      identity: identity({ sessionId: "c", scopeId: "s", depth: 1 }),
+      child: {} as never,
+      ...(owner ? { owner: { peers: stubs.peers } as never } : {}),
+      clock: new FakeClock(),
+      insideHc: true,
+      log: () => {},
+    }).map((tool) => tool.name);
+  const without = names(false);
+  const withOwner = names(true);
+  assert.ok(!without.includes("delegate_agent"));
+  assert.ok(withOwner.includes("delegate_agent") && withOwner.includes("notify_owner"));
+  assert.ok(!withOwner.includes("list_peers") && !withOwner.includes("message_peer"));
+});

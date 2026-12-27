@@ -12,7 +12,8 @@ import type {
   ToolDef,
   ToolScope,
 } from "../ports/tool.ts";
-import type { Clock, SelfIdentity } from "../ports/runtime.ts";
+import type { OwnAuthority } from "../ports/approval.ts";
+import type { Clock, IdGen, Logger, Notifier, SelfIdentity } from "../ports/runtime.ts";
 import type { ChildRuntimeService, PeerService } from "../ports/services.ts";
 import { CHILD_TOOLS } from "../child-tools/registry.ts";
 import { COMMON_TOOLS } from "../tools/common-registry.ts";
@@ -44,6 +45,44 @@ export const MCP_CHILD_TOOL_DEFS: readonly ToolDef<TSchema, ChildToolContext>[] 
  */
 export const MCP_OWNER_TOOL_DEFS: readonly ToolDef[] = [...TOOLS, ...COMMON_TOOLS];
 
+/**
+ * The owner side of a delegated child, which lets it delegate onward. Declared here because this is
+ * the one module both composition roots may import: child-mcp.ts takes the factory,
+ * owner-main.ts implements it.
+ */
+export interface ChildOwner {
+  services: OwnerServices;
+  /** Starts the owner services; call once the child runtime is ready. */
+  start(signal: AbortSignal): Promise<void>;
+  /** Waits (bounded) for the background start, stops the services, then the runtime, then the notice coalescer. */
+  close(started: Promise<unknown>, stopRuntime: () => Promise<unknown>): Promise<void>;
+  /** True while a notice is held for merging, a child of this agent works or its result is not delivered. */
+  holdsResult(): boolean;
+  /** False for an agent with no definitions to delegate to and no agents of its own. */
+  offersTools: boolean;
+  /** Labels of this agent's children still working, as an interrupted result names them. */
+  runningAgents(): readonly string[];
+  revokeBelow(tool: string): Promise<readonly string[]>;
+}
+
+export interface ChildOwnerInput {
+  identity: SelfIdentity;
+  /** The owner's settings snapshot (A8). */
+  settings: Settings;
+  /** The owner's bootstrap record; undefined when it cannot be read. It alone decides the depth. */
+  bootstrap: { depth: number; allowedDefinitions: readonly string[] } | undefined;
+  clock: Clock;
+  ids: IdGen;
+  logger: Logger;
+  pelegateVersion: string;
+  /** Opens the notice sink; called only when this agent may delegate. */
+  notifier(): Notifier;
+  ownAuthority: OwnAuthority;
+}
+
+/** `owner` is absent when this agent may not delegate; `problem` then says why, if it is a fault. */
+export type OpenChildOwner = (input: ChildOwnerInput) => { owner?: ChildOwner; problem?: string };
+
 export interface McpToolDeps {
   settings: Settings;
   /** The settings in force when a call runs (the owner's snapshot, in a child); default `settings`. */
@@ -53,7 +92,7 @@ export interface McpToolDeps {
   peers?: PeerService;
   /** Present exactly in child mode: serves MCP_CHILD_TOOL_DEFS with this runtime. */
   child?: ChildRuntimeService;
-  /** Present exactly in owner mode: serves MCP_OWNER_TOOL_DEFS over these services (their `peers` is the peer service). */
+  /** Owner mode: serves MCP_OWNER_TOOL_DEFS over these services (their `peers` is the peer service). With `child`, adds its owner tools minus the peer tools. */
   owner?: OwnerServices;
   clock: Clock;
   insideHc: boolean;
@@ -86,9 +125,17 @@ export function mcpTools(deps: McpToolDeps): McpTool[] {
       peers: deps.peers ?? absent("peers"),
     } as OwnerServices);
   let calls = 0;
-  const defs = (
-    deps.child ? MCP_CHILD_TOOL_DEFS : deps.owner ? MCP_OWNER_TOOL_DEFS : MCP_TOOL_DEFS
-  ) as readonly ToolDef[];
+  const childDefs = [
+    ...(MCP_CHILD_TOOL_DEFS as readonly ToolDef[]),
+    ...(deps.owner
+      ? TOOLS.filter((t) => t.name !== listPeers.name && t.name !== messagePeer.name)
+      : []),
+  ];
+  const defs: readonly ToolDef[] = deps.child
+    ? childDefs
+    : deps.owner
+      ? MCP_OWNER_TOOL_DEFS
+      : MCP_TOOL_DEFS;
   return defs
     .filter((def) => def.enabled?.(gate) ?? true)
     .map((def) => {

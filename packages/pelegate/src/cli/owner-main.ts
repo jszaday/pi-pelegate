@@ -23,6 +23,7 @@ import type { FileQueue } from "../adapters/claude-queue.ts";
 import { createProcessSignaler } from "../adapters/process-signal.ts";
 import { createNeutralDefinitionSource } from "../adapters/neutral-definition-source.ts";
 import { createDefinitionCatalog } from "../definitions/catalog.ts";
+import type { DefinitionCatalog } from "../ports/definitions.ts";
 import type { HcBackend } from "../ports/hc.ts";
 import type { Clock, IdGen, Logger, SelfIdentity } from "../ports/runtime.ts";
 import type { PeerService } from "../ports/services.ts";
@@ -33,12 +34,16 @@ import {
   boundedWait,
   buildStores,
   errorText,
+  hasOpenDelegations,
+  ownerToolsAllowed,
   requiredToolsFor,
+  runningDelegations,
   runSteps,
   type OwnerSideDeps,
 } from "../runtime/owner-side.ts";
+import { listOwnedAgents } from "../services/shared/owned-agents.ts";
 import type { McpTool } from "./mcp.ts";
-import { mcpTools } from "./mcp-tools.ts";
+import { mcpTools, type OpenChildOwner } from "./mcp-tools.ts";
 
 /** pi's per-project config directory name; project definitions live in `<cwd>/.pi/pelegate/agents`. */
 const PROJECT_CONFIG_DIR = ".pi";
@@ -78,6 +83,123 @@ export interface OwnerMcp {
   close(): Promise<void>;
 }
 
+/** The definitions a process without pi loads: bundled, global and, when vouched for, the project's. */
+function neutralCatalog(
+  deps: Pick<OwnerMcpDeps, "bundledAgentsDir" | "agentDir" | "cwd" | "projectTrusted" | "logger">,
+  settings: Settings,
+): DefinitionCatalog {
+  const source = createNeutralDefinitionSource({
+    bundledRoot: deps.bundledAgentsDir,
+    agentDir: deps.agentDir,
+    configDirName: PROJECT_CONFIG_DIR,
+    // Only this session's project is vouched for, and only when the caller said so.
+    isProjectTrusted: (cwd) => cwd === deps.cwd && deps.projectTrusted,
+    onWarning: (m) => deps.logger.warn(m),
+  });
+  // TODO(#77): P3. Project definitions load only when PELEGATE_CLI_PROJECT_TRUSTED=1.
+  // Current behavior: otherwise none are loaded (the CLI has no trust prompt). Act when users want
+  // project definitions from a Claude owner without the env; candidate: read pi's trust store.
+  return createDefinitionCatalog({
+    source,
+    parseFrontmatter: source.parseFrontmatter,
+    getSettings: () => settings,
+    extraGlobalRoots: () => source.legacyGlobalRoots(),
+    requiredTools: (d) => requiredToolsFor(settings, d),
+  });
+}
+
+export interface ChildOwnerDeps extends OwnerSideDeps {
+  agentDir: string;
+  cwd: string;
+  /** Directory of the bundled agent definitions (`src/definitions/agents`). */
+  bundledAgentsDir: string;
+  projectTrusted: boolean;
+  hc: HcBackend;
+  /** The process's change journal; read when the owner side is built. */
+  journal(): ProcessJournal;
+}
+
+/**
+ * The owner side of a delegated Claude Code child (child-mcp.ts takes this as `owner`): the same
+ * `OwnerSide` as a pi child's, with no retention, no peers and no model to inherit.
+ */
+export function childOwner(deps: ChildOwnerDeps): OpenChildOwner {
+  return (input) => {
+    const { settings, logger, clock } = input;
+    const gate = ownerToolsAllowed(input.bootstrap, settings);
+    if (!gate.allowed) return gate.problem === undefined ? {} : { problem: gate.problem };
+    // The bootstrap's depth, not PELEGATE_DEPTH: delegation checks the limit against it.
+    const identity = { ...input.identity, depth: input.bootstrap!.depth };
+    const stores = buildStores({
+      dataRoot: identity.dataRoot,
+      agentDir: deps.agentDir,
+      scopeId: identity.scopeId,
+      settings: () => settings,
+      clock,
+      ids: input.ids,
+      logger,
+      journal: deps.journal(),
+    });
+    const side = new OwnerSide({
+      common: {
+        clock,
+        ids: input.ids,
+        logger,
+        trace: { emit() {} },
+        settings,
+        identity,
+        pelegateVersion: input.pelegateVersion,
+      },
+      hc: deps.hc,
+      stores,
+      notifier: input.notifier(),
+      catalog: neutralCatalog({ ...deps, logger }, settings),
+      deps,
+      signalProcess: createProcessSignaler(),
+      // TODO(#79): a Claude child's model is not known, so its own children inherit none.
+      ownerModel: () => undefined,
+      retention: false,
+      ownAuthority: input.ownAuthority,
+    });
+    // Read once, when the tool list is fixed: a definition can lose its agents between resumes,
+    // and the agents it started before must stay reachable.
+    let owns = false;
+    try {
+      owns = listOwnedAgents(stores.store, identity).entries.length > 0;
+    } catch (error) {
+      logger.warn(
+        `pelegate could not list this agent's own agents: ${JSON.stringify(errorText(error))}. Action: check that the mailbox directory is readable; ask the owner to stop this agent and start it again if list_agents is missing.`,
+      );
+    }
+    return {
+      owner: {
+        offersTools: input.bootstrap!.allowedDefinitions.length > 0 || owns,
+        services: side.services,
+        start: (signal) => side.start(signal),
+        close: (started, stopRuntime) =>
+          runSteps(logger, [
+            [
+              "wait for the background start",
+              () =>
+                boundedWait(
+                  started.then(() => undefined),
+                  clock,
+                  settings,
+                  logger,
+                ),
+            ],
+            ["stop the owner services", () => side.stopServices()],
+            ["stop the child runtime", stopRuntime],
+            ["stop the notice coalescer", () => side.coalescer.stop()],
+          ]),
+        holdsResult: () => side.coalescer.pending() > 0 || hasOpenDelegations(stores, identity),
+        runningAgents: () => runningDelegations(stores, identity),
+        revokeBelow: (tool) => side.messaging.revokeBelow(tool),
+      },
+    };
+  };
+}
+
 export function openOwnerMcp(deps: OwnerMcpDeps): OwnerMcp {
   const { logger, settings, identity } = deps;
   const stores = buildStores({
@@ -106,24 +228,7 @@ export function openOwnerMcp(deps: OwnerMcpDeps): OwnerMcp {
     now: () => deps.clock.now(),
     alert: deps.alert,
   });
-  const source = createNeutralDefinitionSource({
-    bundledRoot: deps.bundledAgentsDir,
-    agentDir: deps.agentDir,
-    configDirName: PROJECT_CONFIG_DIR,
-    // Only this session's project is vouched for, and only when the caller said so.
-    isProjectTrusted: (cwd) => cwd === deps.cwd && deps.projectTrusted,
-    onWarning: (m) => logger.warn(m),
-  });
-  // TODO(#77): P3. Project definitions load only when PELEGATE_CLI_PROJECT_TRUSTED=1.
-  // Current behavior: otherwise none are loaded (the CLI has no trust prompt). Act when users want
-  // project definitions from a Claude owner without the env; candidate: read pi's trust store.
-  const catalog = createDefinitionCatalog({
-    source,
-    parseFrontmatter: source.parseFrontmatter,
-    getSettings: () => settings,
-    extraGlobalRoots: () => source.legacyGlobalRoots(),
-    requiredTools: (d) => requiredToolsFor(settings, d),
-  });
+  const catalog = neutralCatalog(deps, settings);
   const side = new OwnerSide({
     common: {
       clock: deps.clock,

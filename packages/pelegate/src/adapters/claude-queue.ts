@@ -335,7 +335,7 @@ export class FileQueue<T> {
     if (!this.#unreadable.has(path)) {
       this.#unreadable.add(path);
       this.#o.warn?.(
-        `pelegate: could not read the queue entry ${path}: ${error instanceof Error ? error.message : String(error)}. It is kept and counts as pending. Action: make the file readable (check its owner and mode); it is then read as usual.`,
+        `pelegate: could not read the queue entry ${path}: ${JSON.stringify(error instanceof Error ? error.message : String(error))}. It is kept and counts as pending. Action: make the file readable (check its owner and mode); it is then read as usual.`,
       );
     }
     return true;
@@ -401,14 +401,14 @@ export class FileQueue<T> {
 
   #reject(name: string, path: string, cause: string): void {
     this.#o.warn?.(
-      `pelegate: the queue entry ${path} was set aside as ${name}${REJECTED}: ${cause}. Action: none needed unless a message or a finished turn went missing; then ask the owner to steer or re-ask.`,
+      `pelegate: the queue entry ${path} was set aside as ${name}${REJECTED}: ${JSON.stringify(cause)}. Action: none needed unless a message or a finished turn went missing; then ask the owner to steer or re-ask.`,
     );
     try {
       renameSync(path, `${path}${REJECTED}`);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT")
         this.#o.warn?.(
-          `pelegate: could not set aside ${path}: ${error instanceof Error ? error.message : String(error)}. Action: delete that file by hand; until then it is skipped on every read.`,
+          `pelegate: could not set aside ${path}: ${JSON.stringify(error instanceof Error ? error.message : String(error))}. Action: delete that file by hand; until then it is skipped on every read.`,
         );
     }
   }

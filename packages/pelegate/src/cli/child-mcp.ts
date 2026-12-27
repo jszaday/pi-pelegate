@@ -2,10 +2,12 @@
 // with injected dependencies like the hooks in child-main.ts. It mirrors runtime/child-root.ts
 // without pi: the server process runs the same `ChildRuntime` as a pi child, over a
 // `ClaudeChildSession` whose two directions are the file queues in adapters/claude-queue.ts.
-// A child at any depth gets the child tools and `whoami` only: no owner tools, so it cannot delegate
-// onward (TODO(#76)). A result is held while a text is still on its way into the conversation, and
-// the owner is told once about one that stays there while no turn runs (the server cannot start a
-// hook in an idle session).
+// With the `owner` factory, a child whose bootstrap depth is below `delegation.maxAgentDepth` also
+// gets the owner services, and its result is held while its own children have not been heard. It is
+// offered the owner tools when its definition lists agents or it already owns some. Without the
+// owner side it gets the child tools and `whoami` only. Either way a result is held while a
+// text is still on its way into the conversation, and the owner is told once about one that stays
+// there while no turn runs (the server cannot start a hook in an idle session).
 
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -21,6 +23,7 @@ import type { IdGen, Logger, TimerHandle } from "../ports/runtime.ts";
 import type { ChildStartup } from "../ports/services.ts";
 import type { HcBackend } from "../ports/hc.ts";
 import type { MailboxChangeSink } from "../ports/store.ts";
+import { settingsFromSnapshot } from "../settings/resolve.ts";
 import type { Settings } from "../settings/schema.ts";
 import { ChildRuntime } from "../services/child-runtime.ts";
 import { FileEvidenceStore } from "../store/evidence.ts";
@@ -28,7 +31,12 @@ import { FileMailboxStore } from "../store/mailbox.ts";
 import { resolveResultRef } from "../store/result-refs.ts";
 import { childIdentityOf, toolsListedMarker, type ChildContext } from "./child-main.ts";
 import type { McpTool } from "./mcp.ts";
-import { mcpTools } from "./mcp-tools.ts";
+import {
+  MCP_CHILD_TOOL_DEFS,
+  mcpTools,
+  type ChildOwner,
+  type OpenChildOwner,
+} from "./mcp-tools.ts";
 import { EXIT_OK } from "./run.ts";
 
 /** The slice of an event emitter the shutdown wiring needs (`process` and `process.stdout` fit). */
@@ -78,6 +86,8 @@ export interface ChildMcpDeps {
   /** The local settings; the runtime replaces all but `ui` with the owner's snapshot. */
   settings: Settings;
   hc: Pick<HcBackend, "get">;
+  /** Builds the owner side (cli/owner-main.ts). Absent: this child cannot delegate. */
+  owner?: OpenChildOwner;
   /** The queues and marks behind this child's wake path (default: `openChildWake`). */
   openWake?: OpenChildWake;
   /** The canonical real path of the working directory, echoed to the owner. */
@@ -145,7 +155,43 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
       logger,
       alert: (text, level) => logger[level === "warning" ? "warn" : level](text),
     }));
-  // Every child needs it: a late owner message holds the result.
+  let owner: ChildOwner | undefined;
+  let ownerSettings: Settings | undefined;
+  if (deps.owner) {
+    let bootstrap: ReturnType<typeof store.readBootstrap>;
+    try {
+      bootstrap = store.readBootstrap(identity.child.mailbox);
+    } catch (error) {
+      logger.warn(
+        `pelegate could not read the owner's bootstrap record: ${JSON.stringify(error instanceof Error ? error.message : String(error))}. Ask the owner to stop this agent and start it again.`,
+      );
+    }
+    // Read now because `tools/list` is answered before the runtime has applied the snapshot. An
+    // invalid snapshot fails startup in the runtime; it grants no owner tools here either.
+    const snapshot = bootstrap ? settingsFromSnapshot(bootstrap.settings) : undefined;
+    if (snapshot && snapshot.issues.length === 0)
+      ownerSettings = { ...snapshot.settings, ui: deps.settings.ui };
+    else bootstrap = undefined;
+    const built = deps.owner({
+      identity,
+      settings: ownerSettings ?? deps.settings,
+      bootstrap,
+      clock: ctx.clock,
+      ids: deps.ids,
+      logger,
+      pelegateVersion: deps.pelegateVersion,
+      notifier: () => openWake().notifier,
+      // A Claude child has no approval hook (#236), so it may approve nothing alone (#403).
+      ownAuthority: {
+        mayRun: () => false,
+        granted: (tool) => rt.granted(tool),
+        passUp: (call, signal) => rt.passUp(call, signal),
+      },
+    });
+    owner = built.owner;
+    if (built.problem !== undefined) logger.error(built.problem);
+  }
+  // Every child needs it: without an owner side too, a late owner message holds the result.
   const wake = openWake();
   const session = new ClaudeChildSession({
     sessionId: ctx.sessionId,
@@ -168,7 +214,7 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
       wake.noteWaiting(false);
   } catch (error) {
     logger.warn(
-      `pelegate could not read this agent's state: ${error instanceof Error ? error.message : String(error)} Action: check that the mailbox directory is readable; until then an idle agent may be woken once for nothing.`,
+      `pelegate could not read this agent's state: ${JSON.stringify(error instanceof Error ? error.message : String(error))} Action: check that the mailbox directory is readable; until then an idle agent may be woken once for nothing.`,
     );
   }
   // A settle read with no request open (a turn after the result) writes no state, so clear here.
@@ -193,38 +239,80 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
     session,
     realCwd: deps.realCwd,
     ownTools: () => tools.map((t) => t.name),
-    // The result of a turn waits for a text on its way to this agent.
-    shouldDeferSettle: () => wake.mustHold(session.settledAt()),
+    // The result of a turn waits for this agent's children, and for a text on its way to it.
+    shouldDeferSettle: () => (owner?.holdsResult() ?? false) || wake.mustHold(session.settledAt()),
+    ...(owner
+      ? {
+          // Named in a result that ends as interrupted, which is not held for them.
+          runningDelegations: () => owner.runningAgents(),
+          onRevoked: (tool: string) => owner.revokeBelow(tool),
+        }
+      : {}),
   });
   runtime = rt;
-  const tools = mcpTools({
-    settings: deps.settings,
+  // Why the owner tools refuse to run: they are listed from the bootstrap before startup has
+  // verified this process, and only a verified child may start or steer agents.
+  let refusal: string | undefined =
+    "pelegate has not finished starting this agent, so it cannot use its own agents yet. Action: call the tool again in a moment.";
+  const served = mcpTools({
+    settings: owner ? ownerSettings! : deps.settings,
     currentSettings: effective,
     identity,
     clock: ctx.clock,
     insideHc: identity.terminalId !== undefined,
     log: (m) => logger.warn(m),
     child: rt,
+    ...(owner?.offersTools
+      ? {
+          owner: {
+            ...owner.services,
+            delegation: rt.gateDelegation(owner.services.delegation),
+          },
+        }
+      : {}),
   });
-  /** Startup verified this process. */
-  let ready = false;
+  const childTools = new Set(MCP_CHILD_TOOL_DEFS.map((def) => def.name));
+  const tools = served.map((tool) =>
+    childTools.has(tool.name)
+      ? tool
+      : {
+          ...tool,
+          call: async (args: Parameters<typeof tool.call>[0]) =>
+            refusal === undefined ? tool.call(args) : { isError: true, text: refusal },
+        },
+  );
   const abort = new AbortController();
   let closed: Promise<void> | undefined;
   const started = rt
     .start(abort.signal)
-    .then((startup) => {
-      if (startup.status === "failed")
+    .then(async (startup) => {
+      if (startup.status === "failed") {
+        refusal = `pelegate refused this agent's startup, so it cannot use its own agents. ${startup.action} Cause: ${JSON.stringify(startup.message)}`;
         logger.error(`pelegate child did not start: ${startup.message} ${startup.action}`);
-      else ready = true;
+      } else {
+        refusal = undefined;
+        if (owner && !abort.signal.aborted) await startOwner(owner);
+      }
       return startup;
     })
     .catch((error: unknown) => {
+      refusal = `pelegate could not start this agent, so it cannot use its own agents: ${JSON.stringify(error instanceof Error ? error.message : String(error))}. Action: ask the owner to stop this agent and start it again.`;
       if (!abort.signal.aborted)
         logger.error(
           `pelegate could not start this agent's runtime: ${error instanceof Error ? error.message : String(error)}. Ask the owner to stop this agent and start it again.`,
         );
       return undefined;
     });
+  async function startOwner(o: ChildOwner): Promise<void> {
+    try {
+      await o.start(abort.signal);
+    } catch (error) {
+      if (!abort.signal.aborted)
+        logger.error(
+          `pelegate could not start this agent's owner services, so reports from its own agents may not reach it: ${JSON.stringify(error instanceof Error ? error.message : String(error))}. Ask the owner to stop this agent and start it again.`,
+        );
+    }
+  }
   /**
    * The first scan at which hc reported the session idle while the hooks said a turn ran.
    */
@@ -248,7 +336,7 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
       word = (await deps.hc.get(terminalId))?.status?.state;
     } catch (error) {
       logger.debug(
-        `pelegate could not ask hc whether this agent is idle: ${error instanceof Error ? error.message : String(error)} Action: none; it asks again at the next scan.`,
+        `pelegate could not ask hc whether this agent is idle: ${JSON.stringify(error instanceof Error ? error.message : String(error))} Action: none; it asks again at the next scan.`,
       );
     }
     if (word !== "idle" && word !== "done") idleSeen = undefined;
@@ -277,7 +365,7 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
       const sent = await rt.notifyOwner({ text });
       if (!sent.ok) {
         logger.warn(
-          `pelegate could not tell the owner about an undelivered message: ${sent.error.message} ${sent.error.action}`,
+          `pelegate could not tell the owner about an undelivered message. ${sent.error.action} Cause: ${JSON.stringify(sent.error.message)}`,
         );
         return;
       }
@@ -308,13 +396,13 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
     stuckTimer = ctx.clock.setTimeout(() => {
       scan();
       // Not before startup verified this process, and one scan at a time.
-      if (!ready || scanning) return;
+      if (refusal !== undefined || scanning) return;
       scanning = true;
       correctTurnMark()
         .then(watchStuck)
         .catch((error: unknown) =>
           logger.warn(
-            `pelegate could not check for undelivered text: ${error instanceof Error ? error.message : String(error)} Action: check that the mailbox directory is readable; if the agent stays idle, stop it and resume it.`,
+            `pelegate could not check for undelivered text: ${JSON.stringify(error instanceof Error ? error.message : String(error))} Action: check that the mailbox directory is readable; if the agent stays idle, stop it and resume it.`,
           ),
         )
         .finally(() => (scanning = false));
@@ -334,8 +422,11 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
         try {
           abort.abort();
           stuckTimer.cancel();
-          await started;
-          await rt.stop();
+          if (owner) await owner.close(started, () => rt.stop());
+          else {
+            await started;
+            await rt.stop();
+          }
           wake.dispose();
           session.dispose();
         } finally {
