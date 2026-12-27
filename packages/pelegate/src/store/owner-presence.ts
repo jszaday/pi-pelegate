@@ -25,9 +25,13 @@
 //   /new and /fork, after which the pid lives on under another session.
 // - `prune` bounds the folder. Of a session no mailbox names it removes records of gone processes at
 //   once and unproven ones not written for `mailbox.retentionMs`, never a live one; a living owner
-//   whose record went unproven writes it again on its next retention round. It also removes old
-//   temporary files and empty directories. A record that keeps agents, because a mailbox names its
-//   session, stays.
+//   whose record went unproven writes it again on its next retention round. A child session has no
+//   such round; that is safe, since a record is pruned only when no mailbox names its session: the
+//   child had no agents then, and later ones are kept while its terminal is live. `prune` also
+//   removes old temporary files and empty directories. A record that keeps agents, because a mailbox
+//   names its session, stays.
+// - Known, very rare: a cleanup can remove an old empty directory between a claim's mkdir and its
+//   write. That claim fails, and a child session does not retry.
 // - Removal unlinks single files and then an empty directory, never a tree (R18), and nothing behind
 //   a symlink is read or removed.
 // - Left unproven, so their agents are kept, among records of another host identifier: after a

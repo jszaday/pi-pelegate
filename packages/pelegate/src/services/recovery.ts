@@ -134,7 +134,6 @@ export class RecoveryService implements Recovery {
     const report: RecoveryReport = { reattached: [], exited: [], unknownTerminals: [], issues: [] };
     // Before hc is read: an owner that cannot reach hc now is alive all the same.
     this.#claimOwnSession(report.issues);
-    // And again with the core id, once read, so the record can name this process's terminal.
     const owned = listOwnedAgents(store, identity);
     for (const issue of owned.issues) report.issues.push(issue.message);
 
@@ -142,6 +141,7 @@ export class RecoveryService implements Recovery {
     let coreId: string;
     try {
       coreId = (await hc.serverStatus(signal)).core.id;
+      // And again with the core id, once read, so the record can name this process's terminal.
       this.#claimOwnSession(report.issues, coreId);
       terminals = (
         await hc.list({ all: true, labels: { [LABEL_OWNER]: identity.sessionId } }, signal)
