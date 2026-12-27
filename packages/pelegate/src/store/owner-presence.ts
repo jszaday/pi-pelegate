@@ -11,8 +11,18 @@
 //   when all of them are.
 // - A process that stops owning a session says so (`left`). That is proof on any host, and it covers
 //   /new and /fork, after which the pid lives on under another session.
-// - Removal unlinks the record files it has read and removes the then empty directory, never a tree
-//   (R18), and nothing behind a symlink is read or removed.
+// - `prune` bounds the folder. Of a session no mailbox names it removes records of gone processes at
+//   once and unproven ones not written for `mailbox.retentionMs`, never a live one; a living owner
+//   whose record went unproven writes it again on its next retention round. It also removes old
+//   temporary files and empty directories. A record that keeps agents, because a mailbox names its
+//   session, stays.
+// - Removal unlinks single files and then an empty directory, never a tree (R18), and nothing behind
+//   a symlink is read or removed.
+// - An owner in `hc` that crashed and whose host identifier no longer matches (hostname,
+//   PELEGATE_HOST_ID or the state directory changed, or none) is unproven, so its agents are kept.
+//   Its terminal being gone does not prove the process is: a detached process outlives it.
+// - On /reload the record reads as left between the old services' `leave` and the new claim. A sweep
+//   in that moment may stop an agent of an owner outside `hc` already silent past the TTL.
 // - Without start ticks (macOS) a reused pid reads as alive: the children are kept until that
 //   process exits.
 
@@ -26,6 +36,7 @@ import { isNotFound } from "./paths.ts";
 
 const SESSION_DIR = /^[0-9a-f]{64}$/; // pelegate-protocol: a session's directory is the sha256 of its id
 const RECORD_SUFFIX = ".json"; // pelegate-protocol: owner record file name suffix
+const TEMPORARY_SUFFIX = ".tmp"; // pelegate-protocol: suffix of writeFileAtomically's temporary files
 
 export interface ProcessIdentity {
   pid: number;
@@ -91,14 +102,15 @@ export class FileOwnerPresence implements OwnerPresence {
     const directory = this.#directory(sessionId);
     try {
       makeDirectoryDurable(directory, dirname(this.#root), PRIVATE_DIR_MODE);
+      // Earlier runs of this session, proven over. Removed before the write, so that a write that
+      // fails (a full disk) does not leave them to speak for this process.
+      for (const { path, record } of this.#records(directory))
+        if (record !== undefined && this.#judgeOne(record) === "dead") remove(path);
       this.#write(sessionId, false);
       this.#claimed.add(sessionId);
-      // Earlier runs of this session, proven over: this record now speaks for it.
-      for (const { path, record } of this.#records(directory))
-        if (record !== undefined && this.#judgeOne(record) === "dead") unlinkSync(path);
     } catch (error) {
       throw new Error(
-        `Cannot record under ${directory} that this process owns session ${sessionId}: ${describe(error)}. Its agents are not stopped as orphans for lack of the record; make the directory writable and run /reload.`,
+        `Cannot record under ${directory} that this process owns session ${sessionId}: ${describe(error)}. Until it is recorded, another session may stop this session's idle agents after delegation.orphanTtlMs; make the directory writable and run /reload.`,
         { cause: error },
       );
     }
@@ -123,36 +135,51 @@ export class FileOwnerPresence implements OwnerPresence {
     return this.#judgeDirectory(this.#directory(sessionId));
   }
 
-  departed(): string[] {
+  prune(owning: ReadonlySet<string>, olderThan: number): void {
     let names: string[];
     try {
+      if (!lstatSync(this.#root).isDirectory()) throw new Error(`${this.#root} is not a directory`);
       names = readdirSync(this.#root);
     } catch (error) {
-      if (isNotFound(error)) return [];
+      if (isNotFound(error)) return;
       throw error;
     }
-    const sessions: string[] = [];
+    const named = new Set([...owning].map((sessionId) => this.#directory(sessionId)));
     for (const name of names) {
-      if (!SESSION_DIR.test(name)) continue;
       const directory = join(this.#root, name);
-      if (this.#judgeDirectory(directory) !== "dead") continue;
-      const first = this.#records(directory)[0]?.record;
-      if (first !== undefined) sessions.push(first.sessionId);
+      if (SESSION_DIR.test(name)) this.#pruneSession(directory, named.has(directory), olderThan);
     }
-    return sessions;
   }
 
-  forget(sessionId: string): void {
-    const directory = this.#directory(sessionId);
-    // Only the records judged here are removed, never one written since.
-    const records = this.#records(directory);
-    if (this.#judge(records) !== "dead") return;
-    for (const { path } of records) unlinkSync(path);
+  #pruneSession(directory: string, named: boolean, olderThan: number): void {
+    const stats = lstatSync(directory, { throwIfNoEntry: false });
+    if (!stats?.isDirectory()) return;
+    const old = (path: string): boolean => {
+      const mtime = lstatSync(path, { throwIfNoEntry: false })?.mtimeMs;
+      return mtime !== undefined && mtime < olderThan;
+    };
+    // Read before anything is removed, which makes the directory recent.
+    let empty = stats.mtimeMs < olderThan;
+    for (const name of readdirSync(directory)) {
+      const path = join(directory, name);
+      if (name.startsWith(".")) {
+        if (name.endsWith(TEMPORARY_SUFFIX) && old(path)) remove(path);
+      } else if (name.endsWith(RECORD_SUFFIX) && !named) {
+        const record = readRecord(path);
+        const verdict = record === undefined ? "unproven" : this.#judgeOne(record);
+        if (verdict === "dead" || (verdict === "unproven" && old(path))) {
+          remove(path);
+          empty = true;
+        }
+      }
+    }
+    if (!empty || readdirSync(directory).length > 0) return;
     try {
       rmdirSync(directory);
     } catch (error) {
       // A process claiming the session right now keeps its directory.
-      if ((error as NodeJS.ErrnoException).code !== "ENOTEMPTY") throw error;
+      const { code } = error as NodeJS.ErrnoException;
+      if (code !== "ENOTEMPTY" && code !== "ENOENT") throw error;
     }
   }
 
@@ -216,6 +243,15 @@ export class FileOwnerPresence implements OwnerPresence {
     } catch {
       return "unproven";
     }
+  }
+}
+
+/** Unlinks `path`; another process may have done so first. */
+function remove(path: string): void {
+  try {
+    unlinkSync(path);
+  } catch (error) {
+    if (!isNotFound(error)) throw error;
   }
 }
 

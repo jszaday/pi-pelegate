@@ -1,6 +1,14 @@
 // #26: recovery reaps a child only of an owner proven gone, never of one hc merely does not list.
 import assert from "node:assert/strict";
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { serviceWorld, type ServiceWorld } from "../../test/support/service-harness.ts";
@@ -184,10 +192,8 @@ test("recover records this session before it reads hc, and reports a record it c
 
 test("gc drops the record of a dead owner that owns no mailbox, and keeps one that does", async (t) => {
   const { w, table, presence, owners, recovery } = setup(t);
-  const childless = presence(2000);
-  childless.claim("childless");
-  const owning = presence(3000);
-  owning.claim(OWNER);
+  presence(2000).claim("childless");
+  presence(3000).claim(OWNER);
   await launchAgent(w, {
     label: "kid",
     ownerSessionId: OWNER,
@@ -200,6 +206,81 @@ test("gc drops the record of a dead owner that owns no mailbox, and keeps one th
   await drive(w, () => recovery.collectGarbage());
   assert.equal(owners.judge("childless"), "unrecorded");
   assert.equal(owners.judge(OWNER), "dead");
+});
+
+test("gc bounds the records that protect nothing by age, and never removes a live one", async (t) => {
+  const { w, root, presence, owners, recovery } = setup(t);
+  presence(2000).claim("live");
+  presence(3000, "host-b").claim("foreign-old");
+  presence(4000, "host-b").claim("foreign-fresh");
+  presence(5000, "host-b").claim("foreign-named");
+  await launchAgent(w, {
+    label: "kid",
+    ownerSessionId: "foreign-named",
+    scopeId: "foreign-named",
+    lifecycle: "settled",
+    withTerminal: false,
+  });
+  const old = new Date(w.clock.now() - w.settings.mailbox.retentionMs - 1);
+  const directory = (session: string) =>
+    join(root, createHash("sha256").update(session).digest("hex"));
+  for (const session of ["live", "foreign-old", "foreign-named"])
+    for (const name of readdirSync(directory(session)))
+      utimesSync(join(directory(session), name), old, old);
+  const empty = directory("crashed-before-the-write");
+  const leftover = directory("crashed-during-the-write");
+  const claiming = directory("being-claimed");
+  for (const path of [empty, leftover, claiming]) mkdirSync(path);
+  writeFileSync(join(leftover, ".x.json.1.tmp"), "{");
+  utimesSync(join(leftover, ".x.json.1.tmp"), old, old);
+  for (const path of [empty, leftover]) utimesSync(path, old, old);
+
+  await drive(w, () => recovery.collectGarbage());
+
+  assert.equal(owners.judge("live"), "alive", "live, however old");
+  assert.equal(owners.judge("foreign-old"), "unrecorded");
+  assert.equal(owners.judge("foreign-fresh"), "unproven", "not old yet");
+  assert.equal(owners.judge("foreign-named"), "unproven", "it keeps an agent");
+  assert.equal(existsSync(directory("foreign-old")), false);
+  assert.equal(existsSync(empty), false);
+  assert.equal(existsSync(leftover), false);
+  assert.equal(existsSync(claiming), true, "an empty directory that is recent stays");
+});
+
+test("one process that left does not speak for another still on the session", async (t) => {
+  const { w, presence, recovery } = setup(t);
+  const first = presence(2000);
+  first.claim(OWNER);
+  presence(3000).claim(OWNER);
+  first.leave();
+  await child(w);
+  assert.deepEqual(await gc(w, recovery), []);
+});
+
+test("every retention round claims the session again", async (t) => {
+  const { w, owners, recovery } = setup(t);
+  await drive(w, () => recovery.collectGarbage());
+  assert.equal(owners.judge(w.identity.sessionId), "alive");
+});
+
+test("a claim that cannot be written still drops this session's left record", async (t) => {
+  const { table, root, presence, owners } = setup(t);
+  const before = presence(2000);
+  before.claim(OWNER);
+  before.leave();
+  assert.equal(owners.judge(OWNER), "dead");
+  const resumed = new FileOwnerPresence({
+    root,
+    hostId: () => "host-a",
+    probe: {
+      ...table.probe(3000),
+      self: () => {
+        throw new Error("no space left");
+      },
+    },
+  });
+  assert.throws(() => resumed.claim(OWNER), /may stop this session's idle agents.*writable/);
+  assert.equal(owners.judge(OWNER), "unrecorded", "no longer reads as gone");
 });
 
 test("a new claim of a session drops the records of its dead processes only", async (t) => {

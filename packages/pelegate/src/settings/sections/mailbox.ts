@@ -103,7 +103,7 @@ export const mailboxSection = section({
     minimum: 3600000,
     maximum: 31536000000,
     description:
-      "How long settled mailboxes and their evidence are kept before cleanup. Also how long the peer inbox of a session under another hc core, undelivered messages included, is kept after its last write.",
+      "How long settled mailboxes and their evidence are kept before cleanup. Also how long the peer inbox of a session under another hc core, undelivered messages included, and an owner record that cannot be judged and protects no agent, are kept after their last write.",
   }),
   resultInjectMaxBytes: bytes({
     default: 16384,

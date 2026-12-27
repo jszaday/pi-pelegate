@@ -38,10 +38,11 @@ export interface OwnerPresence {
   /** This process no longer owns what it claimed. */
   leave(): void;
   judge(sessionId: string): OwnerVerdict;
-  /** Sessions whose verdict is `dead`. */
-  departed(): string[];
-  /** Removes the records of `sessionId` if its verdict is still `dead`. */
-  forget(sessionId: string): void;
+  /**
+   * Removes what no longer protects anything: of sessions not in `owning`, records of gone processes
+   * and unproven ones not written since `olderThan`; old temporary files and empty directories.
+   */
+  prune(owning: ReadonlySet<string>, olderThan: number): void;
 }
 
 export interface MailboxEntry {

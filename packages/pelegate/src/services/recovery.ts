@@ -12,8 +12,8 @@
 //   which resolve real paths and refuse symlinks and anything outside the data root (R3, R18);
 //   orphan children go through the shared `terminate`, which re-checks the run label and core id.
 // - An orphan is a child whose owning session is not this one (R13), whose chain of owners does not
-//   lead to this session, that has been silent for `delegation.orphanTtlMs`, and whose owner does
-//   is proven gone (#26). A live `parent` terminal that is not ours means it lives. Otherwise the
+//   lead to this session, that has been silent for `delegation.orphanTtlMs`, and whose owner is
+//   proven gone (#26). A live `parent` terminal that is not ours means it lives. Otherwise the
 //   owner's presence record decides (store/owner-presence.ts): a live or unprovable one keeps the
 //   child. With no record (an older build) only a `parent` that is gone is proof; a child of an
 //   owner that never had a terminal is kept. hc not listing an owner proves nothing by itself.
@@ -130,12 +130,7 @@ export class RecoveryService implements Recovery {
 
   async #recover(signal?: AbortSignal): Promise<RecoveryReport> {
     const { hc, store, identity, logger, settings } = this.#d;
-    const report: RecoveryReport = {
-      reattached: [],
-      exited: [],
-      unknownTerminals: [],
-      issues: [],
-    };
+    const report: RecoveryReport = { reattached: [], exited: [], unknownTerminals: [], issues: [] };
     // Before hc is read: an owner that cannot reach hc now is alive all the same.
     this.#claimOwnSession(report.issues);
     const owned = listOwnedAgents(store, identity);
@@ -217,10 +212,7 @@ export class RecoveryService implements Recovery {
       } catch (error) {
         if (isAbortError(error) || signal?.aborted) throw error;
         // One failed agent must not clear its valid siblings.
-        logger.warn("recovery of one agent failed", {
-          label: state.label,
-          error: describe(error),
-        });
+        logger.warn("recovery of one agent failed", { label: state.label, error: describe(error) });
         report.issues.push(
           `Recovery of agent "${state.label}" failed (${describe(error)}); it was left as it was. Check its mailbox, then restart pi to retry.`,
         );
@@ -307,9 +299,7 @@ export class RecoveryService implements Recovery {
         await this.#d.status.refresh(signal);
       } catch (error) {
         if (isAbortError(error) || signal?.aborted) throw error;
-        logger.warn("status refresh after recovery failed", {
-          error: describe(error),
-        });
+        logger.warn("status refresh after recovery failed", { error: describe(error) });
       }
     }
     logger.info("recovery finished", {
@@ -406,7 +396,7 @@ export class RecoveryService implements Recovery {
 
       const reclaimScan = await orphans();
       try {
-        await this.#forgetDepartedOwners(signal, reclaimScan);
+        await this.#pruneOwners(cutoff, signal, reclaimScan);
       } catch (error) {
         if (isAbortError(error) || signal?.aborted) throw error;
         report.issues.push(
@@ -503,15 +493,13 @@ export class RecoveryService implements Recovery {
     }
   }
 
-  /** Removes the records of dead owners that no mailbox names; with one, the record is still needed. */
-  async #forgetDepartedOwners(signal?: AbortSignal, scanned?: ScanResult): Promise<void> {
+  /** Bounds the owner records. An unreadable mailbox may name an owner, so it stops the removal. */
+  async #pruneOwners(olderThan: number, signal?: AbortSignal, scanned?: ScanResult): Promise<void> {
     const { owners } = this.#d;
-    const departed = owners?.departed() ?? [];
-    if (departed.length === 0) return;
+    if (owners === undefined) return;
     const { entries, issues } = scanned ?? (await this.#scan(signal));
     if (issues.length > 0) return;
-    const owning = new Set(entries.map((e) => e.state.ownerSessionId));
-    for (const session of departed) if (!owning.has(session)) owners!.forget(session);
+    owners.prune(new Set(entries.map((e) => e.state.ownerSessionId)), olderThan);
   }
 
   /**
@@ -675,10 +663,7 @@ export class RecoveryService implements Recovery {
         changed = true;
         await settleDeadAgent(this.#d, mailbox, state.runId, { gone: true, coreId }, signal);
         report.reclaimedOrphans.push(state.label);
-        logger.info("orphaned agent stopped", {
-          label: state.label,
-          runId: state.runId,
-        });
+        logger.info("orphaned agent stopped", { label: state.label, runId: state.runId });
       } catch (error) {
         if (isAbortError(error) || signal?.aborted) throw error;
         report.issues.push(
@@ -705,10 +690,7 @@ export class RecoveryService implements Recovery {
       )
       .map((e) => targetOf(world, e));
     if (roots.length === 0) return [];
-    const out = await reapSubtree(deps, world, roots, {
-      keepSettled: true,
-      signal: sig,
-    });
+    const out = await reapSubtree(deps, world, roots, { keepSettled: true, signal: sig });
     for (const warning of out.warnings) logger.warn(warning);
     if (out.stopped.length > 0) {
       const text = `pelegate finished stopping ${out.stopped.length} agent${out.stopped.length === 1 ? "" : "s"} whose stop a restart cut short: ${out.stopped.join(", ")}. Their sessions are kept for resume_agent.`;
@@ -773,11 +755,7 @@ export class RecoveryService implements Recovery {
       orphans.push(
         entry
           ? targetOf(world, entry)
-          : {
-              label: term.labels[LABEL_LABEL] ?? term.address,
-              runId: run,
-              terminal: term,
-            },
+          : { label: term.labels[LABEL_LABEL] ?? term.address, runId: run, terminal: term },
       );
     }
     if (orphans.length === 0) return [];
@@ -786,10 +764,7 @@ export class RecoveryService implements Recovery {
     const roots = orphans.filter(
       (o) => !orphanSessions.has(o.terminal?.labels[LABEL_OWNER] ?? o.state?.ownerSessionId ?? ""),
     );
-    const out = await reapSubtree(deps, world, roots, {
-      keepSettled: true,
-      signal: sig,
-    });
+    const out = await reapSubtree(deps, world, roots, { keepSettled: true, signal: sig });
     for (const warning of out.warnings) logger.warn(warning);
     if (out.stopped.length > 0) {
       const text = `pelegate closed ${out.stopped.length} orphaned agent${out.stopped.length === 1 ? "" : "s"}: ${out.stopped.join(", ")}. Their owner had exited or was being stopped, so nothing could stop them; their sessions are kept for resume_agent.`;
