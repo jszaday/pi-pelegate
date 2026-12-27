@@ -6,6 +6,7 @@ import test from "node:test";
 import { serviceWorld, type ServiceWorld } from "../../test/support/service-harness.ts";
 import { FakeSessions, launchAgent } from "../../test/support/status-world.ts";
 import { agentState, settingsWith } from "../../test/support/store-fixtures.ts";
+// pelegate-real-time: recovery races the production clock against real process exits
 import { createNodeClock } from "../adapters/node-clock.ts";
 import { occupiesSlot } from "../core/capacity.ts";
 import { RecoveryService } from "./recovery.ts";

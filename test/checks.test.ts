@@ -1,11 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { checkLayers, classify, type LayersConfig } from "../scripts/check-layers.ts";
 import { checkLiterals } from "../scripts/check-literals.ts";
+import {
+  applyRatchet,
+  checkTiming,
+  scanTiming,
+  scanTimingSource,
+  shrunkBaseline,
+} from "../scripts/check-timing.ts";
 import { checkTodos } from "../scripts/check-todos.ts";
 import { formatFinding } from "../scripts/check-util.ts";
 import type { LayerRule } from "../scripts/layers.config.ts";
@@ -102,6 +109,161 @@ test("literals: each rule flags its own violation and nothing next to it", (t) =
   );
   cases.forEach(([, source, expected], i) =>
     assertFindings(checkLiterals(join(root, String(i))), expected ? [expected] : [], source),
+  );
+});
+
+const timingFixture = (name: string) => join(fixtures, "timing", name);
+
+test("timing: the real repository matches its baseline", () => {
+  assert.deepEqual(checkTiming(join(here, "..")), []);
+});
+
+test("timing: bad fixture flags each real-time form with file:line:col and a fix hint", () => {
+  const findings = scanTiming(timingFixture("bad"));
+  const byFile = (name: string) => findings.filter((f) => f.file.endsWith(name)).map((f) => f.line);
+  assert.deepEqual(byFile("a.test.ts"), [1, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17]);
+  assert.deepEqual(byFile("b.ts"), [3, 4]);
+  const text = messages(findings);
+  assert.match(text, /setTimeout\(\) sleeps on real time/);
+  assert.match(text, /setInterval\(\) sleeps on real time/);
+  assert.match(text, /timers\/promises setTimeout\(\)/);
+  assert.match(text, /scheduler\.wait\(\)/);
+  assert.match(text, /performance\.now\(\) reads real elapsed time/);
+  assert.match(text, /process\.hrtime\.bigint\(\)/);
+  assert.match(text, /Date\.now\(\) in a subtraction/);
+  assert.match(text, /createNodeClock imported/);
+  assert.match(text, /createNodeClock\(\) called/);
+  assert.match(text, /fake-clock\.ts/);
+  assert.match(text, /support\/wait\.ts/);
+  assert.match(text, /pelegate-real-time: <reason>/);
+  assert.match(
+    formatFinding(findings[0]!, here),
+    /^fixtures\/checks\/timing\/bad\/test\/a\.test\.ts:1:\d+: /,
+  );
+});
+
+test("timing: annotated sites, plain Date.now timestamps, delay 0 and fakes pass; test/fixtures is skipped", () => {
+  assert.deepEqual(scanTiming(timingFixture("ok")), []);
+});
+
+test("timing: the ok fixture fails once its annotations are removed (negative control)", () => {
+  const okFile = join(timingFixture("ok"), "test", "a.test.ts");
+  const source = readFileSync(okFile, "utf8");
+  assert.deepEqual(scanTimingSource(okFile, source), []);
+  const stripped = source.replace(/\/\/ pelegate-real-time:[^\n]*/g, "");
+  assert.equal(scanTimingSource(okFile, stripped).length, 4);
+});
+
+test("timing: an annotation with an empty reason does not exempt", () => {
+  const findings = scanTiming(timingFixture("empty-reason"));
+  assert.equal(findings.length, 1);
+  assert.match(findings[0]!.message, /setTimeout\(\) sleeps/);
+});
+
+test("timing: each rule flags its own violation and nothing next to it", () => {
+  const cases: [source: string, ...expected: RegExp[]][] = [
+    ["setTimeout(() => {}, 5);", /setTimeout\(\) sleeps/],
+    ["setTimeout(() => {}, ms);", /setTimeout\(\) sleeps/],
+    ["setInterval(() => {}, 5);", /setInterval\(\) sleeps/],
+    ["globalThis.setInterval(() => {}, 5);", /globalThis\.setInterval\(\)/],
+    ["setTimeout(() => {}, 0);"],
+    ["setTimeout(() => {});"],
+    [
+      'import { setTimeout } from "node:timers";\nsetTimeout(() => {}, 9);',
+      /setTimeout\(\) sleeps/,
+    ],
+    [
+      'import { setTimeout as sleep } from "node:timers/promises";\nawait sleep(9);',
+      /timers\/promises sleep\(\)/,
+    ],
+    ['import { setTimeout as sleep } from "node:timers/promises";\nawait sleep(0);'],
+    [
+      'import { scheduler } from "timers/promises";\nawait scheduler.wait(9);',
+      /scheduler\.wait\(\)/,
+    ],
+    [
+      "const clock = { setTimeout(fn: () => void, ms: number) {} };\nclock.setTimeout(() => {}, 9);",
+    ],
+    ["performance.now();", /performance\.now\(\)/],
+    ["globalThis.performance.now();", /performance\.now\(\)/],
+    ['import { performance as p } from "node:perf_hooks";\np.now();', /performance\.now\(\)/],
+    ["process.hrtime();", /process\.hrtime\(\)/],
+    ["process.hrtime.bigint();", /process\.hrtime\.bigint\(\)/],
+    ['import { hrtime } from "node:process";\nhrtime.bigint();', /process\.hrtime\.bigint\(\)/],
+    ["const t = Date.now();"],
+    ["const t = { at: Date.now() + 5 };"],
+    ["const d = Date.now() - start;", /Date\.now\(\) in a subtraction/],
+    ["const d = start - (Date.now());", /Date\.now\(\) in a subtraction/],
+    [
+      "const d = Date.now() - Date.now();",
+      /Date\.now\(\) in a subtraction/,
+      /Date\.now\(\) in a subtraction/,
+    ],
+    ['import { createNodeClock } from "x.ts";', /createNodeClock imported/],
+    ["ns.createNodeClock();", /createNodeClock\(\) called/],
+    // The annotation covers its own line and the comment line directly above, nothing else.
+    ["setTimeout(() => {}, 5); // pelegate-real-time: why"],
+    ["// pelegate-real-time: why\nsetTimeout(() => {}, 5);"],
+    ["// pelegate-real-time: why\n\nsetTimeout(() => {}, 5);", /setTimeout\(\) sleeps/],
+    ["const a = 1; // pelegate-real-time: why\nsetTimeout(() => {}, 5);", /setTimeout\(\) sleeps/],
+    ["setTimeout(() => {}, 5); // pelegate-protocol: wrong tag", /setTimeout\(\) sleeps/],
+    ["export const = 1;", /parse error/],
+  ];
+  for (const [source, ...expected] of cases) {
+    assertFindings(scanTimingSource("a.test.ts", source), expected, source);
+  }
+});
+
+test("timing: scope is *.test.ts and test/ directories, not test/fixtures or other source", (t) => {
+  const call = "setTimeout(() => {}, 5);\n";
+  const root = tempTree(t, {
+    "test/a.ts": call,
+    "test/fixtures/b.ts": call,
+    "packages/p/src/c.test.ts": call,
+    "packages/p/src/d.ts": call,
+    "packages/p/test/sub/e.ts": call,
+    "packages/p/test/fixtures/f.ts": call,
+    "packages/p/node_modules/x/test/g.ts": call,
+    "scripts/h.test.ts": call,
+  });
+  const found = scanTiming(root).map((f) => relative(root, f.file).split(sep).join("/"));
+  assert.deepEqual(found, [
+    "packages/p/src/c.test.ts",
+    "packages/p/test/fixtures/f.ts",
+    "packages/p/test/sub/e.ts",
+    "test/a.ts",
+  ]);
+});
+
+test("timing ratchet: over the baseline fails, under it fails, equal passes", (t) => {
+  const two = "setTimeout(() => {}, 5);\nsetTimeout(() => {}, 6);\n";
+  const root = tempTree(t, { "test/a.test.ts": two, "test/b.test.ts": two });
+  const run = (baseline: Record<string, number>) => applyRatchet(root, scanTiming(root), baseline);
+  assert.deepEqual(run({ "test/a.test.ts": 2, "test/b.test.ts": 2 }), []);
+  const over = messages(run({ "test/a.test.ts": 2, "test/b.test.ts": 1 }));
+  assert.match(over, /2 unmarked real-time use\(s\), the baseline allows 1/);
+  const absent = run({ "test/a.test.ts": 2 });
+  assert.ok(absent.every((f) => f.file.endsWith("b.test.ts")));
+  assert.match(messages(absent), /the baseline allows 0/);
+  const under = run({ "test/a.test.ts": 3, "test/b.test.ts": 2 });
+  assert.equal(under.length, 1);
+  assert.match(under[0]!.message, /lower the baseline to 2/);
+  const gone = run({ "test/a.test.ts": 2, "test/b.test.ts": 2, "test/deleted.test.ts": 1 });
+  assert.match(messages(gone), /lower the baseline to 0/);
+});
+
+test("timing ratchet: shrinking lowers counts and drops zeros, and refuses to raise", (t) => {
+  const root = tempTree(t, {
+    "test/a.test.ts": "setTimeout(() => {}, 5);\n",
+    "test/b.test.ts": "const t = Date.now();\n",
+  });
+  assert.deepEqual(
+    shrunkBaseline(root, { "test/a.test.ts": 3, "test/b.test.ts": 2, "test/gone.test.ts": 1 }),
+    { "test/a.test.ts": 1 },
+  );
+  assert.throws(
+    () => shrunkBaseline(root, {}),
+    /test\/a\.test\.ts has 1 unmarked.*above its baseline of 0/,
   );
 });
 

@@ -164,9 +164,11 @@ test("peer inboxes are never announced", async () => {
 });
 
 test("a change carries a monotonic durable time not in the future", async () => {
+  // pelegate-real-time: durableAt must fall inside a monotonic before/after window; load only widens it
   const before = performance.now();
   store.writeState(box(), agentState());
   await store.append(box(), "request", request(1));
+  // pelegate-real-time: upper edge of the same before/after window
   const after = performance.now();
   for (const c of changes) {
     assert.ok(

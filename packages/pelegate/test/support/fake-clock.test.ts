@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+// pelegate-real-time: these tests check the production node clock itself
 import { createNodeClock } from "../../src/adapters/node-clock.ts";
 import { FakeClock } from "./fake-clock.ts";
 import { FakeIds } from "./fake-ids.ts";

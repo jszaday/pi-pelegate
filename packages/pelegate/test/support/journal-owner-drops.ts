@@ -21,6 +21,7 @@ export async function dropRun(
   // The owner's clock starts behind the real time by more than the owner time it runs before the
   // burst, then catches up with it: the child's registry times stay fresh on the owner's clock, so
   // its series is never skipped as quiet and its closed record is read.
+  // pelegate-real-time: an offset behind real time for the owner clock, not an elapsed-time assertion
   const s = await ownerSide(t, {}, { startTime: Date.now() - OWNER_HEAD_START_MS });
   const proc = spawn(
     process.execPath,
@@ -40,6 +41,7 @@ export async function dropRun(
   const deadline = Date.now() + 30_000;
   while (!stdout.includes("ready\n")) {
     assert.ok(Date.now() < deadline, `child never ready: ${stdout} ${stderr}`);
+    // pelegate-real-time: polls a real child process for its ready line; the 30 s deadline is a hang guard
     await new Promise((r) => setTimeout(r, 10));
   }
   // The owner sees the child's new series and its first mailbox, and the scan that reason starts,
@@ -63,6 +65,7 @@ export async function dropRun(
   };
   // The owner catches up with the real time the child took, then runs past a reconcile scan and
   // the wait before a change no notice explained is judged.
+  // pelegate-real-time: catches the owner clock up with the real time the child took
   await s.tick(Math.max(0, Date.now() - s.w.clock.now()));
   for (let i = 0; i < 3; i++) await s.tick(s.settings.journal.reconcileMs);
   await s.tick(judged(s.settings));
