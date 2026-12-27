@@ -328,7 +328,7 @@ test("a steer arriving as the child stops continues the turn, and the next stop 
   assert.equal(result.kind === "result" && result.text, "done with test");
 });
 
-test("an interrupted child finishes as interrupted and nothing is queued for its idle prompt", async (t) => {
+test("an interrupted child gets the continuation queued and its request stays open", async (t) => {
   const f = await fixture(t);
   const child = f.open();
   await child.started;
@@ -342,9 +342,10 @@ test("an interrupted child finishes as interrupted and nothing is queued for its
   await child.runtime.poll();
   await f.w.clock.advanceAsync(10_000);
   await child.runtime.whenIdle();
-  assert.equal(f.queues.injections.list().length, 0, "no hook can wake the idle prompt");
-  const result = f.store.list(f.mailbox, ["result"])[0]!.record;
-  assert.equal(result.kind === "result" && result.outcome, "interrupted", "the owner is told");
+  const queued = f.queues.injections.list().map((entry) => entry.value.text);
+  assert.equal(queued.length, 1);
+  assert.match(queued[0]!, /^<pelegate from="owner" kind="interrupt">[\s\S]*do this instead/);
+  assert.equal(f.store.list(f.mailbox, ["result"]).length, 0, "the continuation answers");
 });
 
 test("an interrupt that finds the child idle, waiting on its owner, is queued for the hook as owner text", async (t) => {

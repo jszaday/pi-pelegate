@@ -208,6 +208,7 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
     logger,
     takeOver: () => wake.takeOver(),
     turnRunning: () => wake.turnRunning(),
+    endTurn: () => queues.marks.noteTurnEnded(ctx.clock.now()),
   });
   // `hook stop` sets the waiting mark with each settle. It is cleared here once that settle is
   // resolved: the request is finished, however it finished, or none is open at all.
@@ -440,8 +441,7 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
   async function watchStuck(): Promise<void> {
     const since = wake.pendingSince();
     if (since === undefined || since === toldSince) return;
-    // After an owner's interrupt the turn is known to be over before hc is asked twice.
-    if (wake.turnRunning() && !session.interrupted()) return;
+    if (wake.turnRunning()) return;
     const quietFrom = Math.max(since, queues.marks.turnEndedAt() ?? since);
     if (ctx.clock.now() - quietFrom <= effective().health.blockedAttentionMs) return;
     const text = `This agent has ${wake.pendingCount()} message(s) it has not read, and it is not waking to read them. Nothing was stopped or dropped. Check it with inspect_agent; typing any prompt in its terminal lets it continue, or stop it and start it again.`;

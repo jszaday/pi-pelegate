@@ -21,6 +21,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { openChildWake, type OpenChildWake } from "../src/adapters/claude-owner-notifier.ts";
+import { ClaudeChildSession } from "../src/adapters/claude-child-session.ts";
 import { childPrompt, childRewake, childStop, type ChildContext } from "../src/cli/child-main.ts";
 import { openChildMcp, type ChildMcp } from "../src/cli/child-mcp.ts";
 import { parseHookInput } from "../src/cli/hook.ts";
@@ -619,6 +620,19 @@ function serviceMaxDepth(): number {
   return limit.settings.delegation.maxAgentDepth;
 }
 
+/** The queue refuses the text holding `marker`, as a full disk would. */
+function cannotQueue(t: TestContext, marker: string): void {
+  const send = ClaudeChildSession.prototype.sendUserMessage;
+  t.mock.method(
+    ClaudeChildSession.prototype,
+    "sendUserMessage",
+    function (this: ClaudeChildSession, ...args: Parameters<typeof send>) {
+      if (args[0].includes(marker)) throw new Error("disk full");
+      send.apply(this, args);
+    },
+  );
+}
+
 function scenarios(wake: OpenChildWake): void {
   /** Ready for most scenarios: one child of this child works, and this child's turn has ended. */
   async function held(t: TestContext) {
@@ -754,10 +768,10 @@ function scenarios(wake: OpenChildWake): void {
     h.verdict("final");
   });
 
-  test("F6 an interrupt during a turn closes the request, names the children still working and keeps them", async (t) => {
-    const h = await harness(t, wake);
-    await h.begin();
-    const a = await h.delegate("kid-a");
+  /** The owner's interrupt_agent as the child sees it: hc's Esc (unless it missed), then the record. */
+  async function interrupt(h: Awaited<ReturnType<typeof harness>>, landed = true) {
+    if (landed) h.esc();
+    await h.pass(100); // the continuation turn starts after the interrupted one was recorded as ended
     await h.store.append(h.mailbox, "interrupt", {
       ...h.envelope(),
       kind: "interrupt",
@@ -765,6 +779,82 @@ function scenarios(wake: OpenChildWake): void {
       text: "do this instead",
     });
     await h.server().child.runtime.poll();
+    await h.server().child.runtime.whenIdle();
+  }
+
+  test("F6 an interrupt during a turn: the continuation reaches the child and one result answers it", async (t) => {
+    const h = await harness(t, wake);
+    await h.begin();
+    const a = await h.delegate("kid-a");
+    await interrupt(h);
+    const woken = await h.rewake();
+    assert.equal(woken.code, 2);
+    assert.match(woken.text, /do this instead/);
+    h.notYet();
+    assert.notEqual(h.store.readState(a.mailbox)!.activeRequestId, undefined, "kid-a is kept");
+    await h.stop("changed course");
+    h.notYet();
+    await h.taken(a, await h.report(a, "REPORT-A"));
+    await h.rewake();
+    await h.stop("final");
+    h.verdict("final");
+    assert.equal(h.results()[0]!.outcome, "completed");
+  });
+
+  test("F6c an interrupt with no hook waiting: the owner is told, and a typed prompt delivers it", async (t) => {
+    const h = await harness(t, wake);
+    await h.begin();
+    h.killWatch();
+    // The end of the interrupted turn is recorded at the interrupt, not learnt from hc.
+    t.mock.method(h.w.hc, "get", () => Promise.reject(new Error("hc is away")));
+    await interrupt(h);
+    await h.pass(h.w.settings.health.blockedAttentionMs);
+    await h.until(() => h.messages().length > 0, "the owner is told");
+    assert.match(h.messages()[0]!.text, /message\(s\) it has not read/);
+    assert.equal(h.results().length, 0, "the request stays open");
+    h.prompt("go on");
+    assert.match((await h.rewake()).text, /do this instead/);
+    await h.stop("final");
+    h.verdict("final");
+  });
+
+  test("F6d an interrupt during a turn that a report started", async (t) => {
+    const { h, a } = await held(t);
+    await h.taken(a, await h.report(a, "REPORT-A"));
+    await h.rewake();
+    await interrupt(h);
+    assert.match((await h.rewake()).text, /do this instead/);
+    h.notYet();
+    await h.stop("final");
+    h.verdict("final");
+  });
+
+  test("F6e an interrupt that did not land: the turn takes the text in and ends normally", async (t) => {
+    const h = await harness(t, wake);
+    await h.begin();
+    await interrupt(h, false);
+    assert.match((await h.rewake()).text, /do this instead/);
+    await h.stop("final");
+    h.verdict("final");
+  });
+
+  test("F6f an interrupt that did not land, as the turn ends: the stop is blocked with the text", async (t) => {
+    const h = await harness(t, wake);
+    await h.begin();
+    await interrupt(h, false);
+    assert.match(h.hookStop("old answer") ?? "", /do this instead/);
+    await h.settle();
+    h.notYet();
+    await h.stop("final", true);
+    h.verdict("final");
+  });
+
+  test("F6g a continuation that cannot be queued ends as interrupted and names the agents still working", async (t) => {
+    cannotQueue(t, "do this instead");
+    const h = await harness(t, wake);
+    await h.begin();
+    const a = await h.delegate("kid-a");
+    await interrupt(h);
     await h.until(() => h.results().length > 0, "the interrupted result");
     const result = h.results()[0]!;
     assert.equal(result.outcome, "interrupted");
@@ -773,15 +863,6 @@ function scenarios(wake: OpenChildWake): void {
     assert.equal(h.store.readState(a.mailbox)!.activeRequestId !== undefined, true);
     const listed = await h.w.hc.list({ labels: { "pelegate.label": "kid-a" } });
     assert.equal(listed.terminals.length, 1, "the child of this child is still live");
-    // A later report: no hook is armed after a real interrupt (#71), so what follows is measured, not required.
-    await h.taken(a, await h.report(a, "REPORT-A"));
-    const read = await h.rewake();
-    t.diagnostic(
-      `after the interrupt, a watch exits ${read.code}; report printed ${h.count("REPORT-A")}`,
-    );
-    await h.stop("late");
-    assert.equal(h.results().length, 1, "no second result");
-    t.diagnostic(`owner messages after the close: ${h.messages().length}`);
   });
 
   test("F6b an interrupt while the result is held continues the child", async (t) => {
@@ -1038,7 +1119,7 @@ function scenarios(wake: OpenChildWake): void {
     h.verdict("final");
   });
 
-  test("R2 an interrupt during a report-woken turn closes the request", async (t) => {
+  test("R2 an interrupt during a report-woken turn, answered once, leaves nothing waiting", async (t) => {
     const { h, a } = await held(t);
     await h.taken(a, await h.report(a, "REPORT-A"));
     assert.equal((await h.rewake()).code, 2); // the report's turn runs
@@ -1049,8 +1130,9 @@ function scenarios(wake: OpenChildWake): void {
       text: "DO-INSTEAD",
     });
     await h.server().child.runtime.poll();
-    await h.until(() => h.results().length > 0, "the interrupted result");
-    assert.equal(h.results()[0]!.outcome, "interrupted");
+    assert.match((await h.rewake()).text, /DO-INSTEAD/);
+    await h.stop("final");
+    h.verdict("final");
     assert.equal((await h.rewake()).code, 0, "a finished request leaves no waiting mark");
   });
 
@@ -1304,6 +1386,7 @@ function scenarios(wake: OpenChildWake): void {
   });
 
   test("E4 after an interrupt closed the request, a report no hook is left to deliver is reported once", async (t) => {
+    cannotQueue(t, "DO-INSTEAD"); // the only way an interrupt now closes the request
     const { h, a } = await held(t);
     h.prompt("a long task");
     await h.store.append(h.mailbox, "interrupt", {

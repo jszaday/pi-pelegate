@@ -6,17 +6,17 @@
 // - `sendUserMessage` queues the text with its InjectMode and returns once it is durable. Claude
 //   Code receives it when `hook rewake` prints it, or, when the turn is about to end, as the Stop
 //   hook's block decision (`hook stop`); the mode does not change how.
-// - After `abort()` a `prompt` injection (the owner's continuation) throws with cause and action
-//   instead of queueing: nothing can wake the idle Claude Code, so the runtime exhausts its
-//   retries and finishes the request as `interrupted`, which tells the owner within seconds. A real
-//   settle clears the state. A steer still queues.
+// - An owner's interrupt needs nothing special to be continued: the hook armed when the turn started
+//   is normally still waiting, so the continuation is queued like any other text. Where none waits,
+//   the server tells the owner that the text was not read (cli/child-mcp.ts).
 // - `isIdle` is true from construction (a fresh Claude Code session waits for input) until the
 //   first injection, false from every injection until the next settle event. Claude Code reports
 //   no other state, so a text that reaches a session that is mid-turn leaves it non-idle.
 // - Each event in the settled queue is one `onSettled` with `aborted` false: Claude Code's Stop
 //   hook does not run on a user interrupt, so an interrupted turn writes no event. `abort()`, which
 //   the runtime calls when the owner interrupts a non-idle session (after hc has sent the terminal
-//   its interrupt), reports that turn itself as one `onSettled({ aborted: true })`. The event is
+//   its interrupt), reports that turn itself as one `onSettled({ aborted: true })` and records the
+//   turn as ended. The event is
 //   removed after the listeners ran and remembered by name, so a failed removal is not replayed.
 // - A settle listener that throws leaves its event in the queue and is retried by the next poll, up
 //   to MAX_SETTLE_ATTEMPTS, after which the event is dropped with an error (a deterministic failure
@@ -57,6 +57,8 @@ export interface ClaudeChildSessionOptions {
   takeOver?(): void;
   /** True while the hooks say a turn runs, including one this session did not start (a child report). */
   turnRunning?(): boolean;
+  /** Records the running turn as ended, for an interrupted one that no hook will record. */
+  endTurn?(): void;
 }
 
 export class ClaudeChildSession implements ChildSession {
@@ -65,7 +67,6 @@ export class ClaudeChildSession implements ChildSession {
   readonly #seen = new Set<string>();
   readonly #attempts = new Map<string, number>();
   #idle = true;
-  #interrupted = false;
   #settledAt: number | undefined;
   #timer: TimerHandle | undefined;
 
@@ -98,7 +99,6 @@ export class ClaudeChildSession implements ChildSession {
             ...(value.finalText !== undefined ? { finalText: value.finalText } : {}),
           };
           this.#idle = true;
-          this.#interrupted = false;
           this.#settledAt = value.at;
           let threw = false;
           for (const listener of this.#listeners) {
@@ -145,10 +145,6 @@ export class ClaudeChildSession implements ChildSession {
   }
 
   sendUserMessage(text: string, mode: InjectMode, id?: string): void {
-    if (this.#interrupted && mode === "prompt")
-      throw new Error(
-        "The interrupted Claude Code child is idle at its prompt and nothing can wake it: no hook is armed after an interrupt, and pelegate does not type into terminals. The owner's continuation text was not delivered. Action: send the text again as a new request, or run `hc attach` on the agent's terminal and type it.",
-      );
     // After a restart the runtime injects some records again; one still queued or in flight is
     // enough. By record, not by text: two steers may well say the same.
     if (id === undefined || !this.#o.queues.injections.has((queued) => queued.id === id))
@@ -164,19 +160,21 @@ export class ClaudeChildSession implements ChildSession {
   /**
    * The owner interrupted a turn. Claude Code's Stop hook does not run on an interrupt, so no settle
    * will come from it: report the aborted settle here, which makes the runtime send its
-   * continuation text. That text cannot be delivered (see `sendUserMessage`), so the runtime
-   * gives up on it after its retries and finishes the request as `interrupted`, which tells the
-   * owner. If the interrupt did not land and the turn ends normally, its Stop settle arrives later
-   * and is handled as any other.
-   *
-   * TODO(#71): P2. After an interrupt no `hook rewake` is armed and typing into the
-   * terminal is not allowed (FM-10), so the owner's continuation text is not delivered.
+   * continuation text. If the interrupt did not land, the turn goes on, takes that text in (as a
+   * block decision if it is about to stop) and its Stop settle is handled as any other.
    */
   abort(): void {
     if (this.isIdle()) return; // the port contract: a no-op when idle, which also dedupes a repeat
     this.#idle = true;
-    this.#interrupted = true;
     this.#settledAt = undefined; // no turn end was recorded for this settle
+    try {
+      this.#o.endTurn?.();
+    } catch (error) {
+      this.#o.logger.warn(
+        "claude-child-session: could not record the interrupted turn as ended. Action: check that the mailbox directory is writable.",
+        { error: error instanceof Error ? error.message : String(error) },
+      );
+    }
     const info: SettledInfo = { aborted: true };
     for (const listener of this.#listeners) {
       try {
@@ -190,18 +188,12 @@ export class ClaudeChildSession implements ChildSession {
   }
 
   isIdle(): boolean {
-    // An interrupted turn records no end, so the hooks would call it running until the next one.
-    return this.#idle && (this.#interrupted || this.#o.turnRunning?.() !== true);
+    return this.#idle && this.#o.turnRunning?.() !== true;
   }
 
   /** When the turn of the settle last handed to the listeners ended; undefined for an interrupt. */
   settledAt(): number | undefined {
     return this.#settledAt;
-  }
-
-  /** True from an owner's interrupt until a later turn end is read. */
-  interrupted(): boolean {
-    return this.#interrupted;
   }
 
   onSettled(listener: (info: SettledInfo) => void): Unsubscribe {
