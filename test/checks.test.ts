@@ -8,6 +8,7 @@ import { checkLayers, classify, type LayersConfig } from "../scripts/check-layer
 import { checkLiterals } from "../scripts/check-literals.ts";
 import {
   applyRatchet,
+  baselineGrowth,
   checkTiming,
   scanTiming,
   scanTimingSource,
@@ -115,7 +116,11 @@ test("literals: each rule flags its own violation and nothing next to it", (t) =
 const timingFixture = (name: string) => join(fixtures, "timing", name);
 
 test("timing: the real repository matches its baseline", () => {
-  assert.deepEqual(checkTiming(join(here, "..")), []);
+  // Growth against the merge base needs git history; the check itself reads it (checks.test.ts covers the logic).
+  assert.deepEqual(
+    checkTiming(join(here, ".."), { unavailable: "test" }, () => {}),
+    [],
+  );
 });
 
 test("timing: bad fixture flags each real-time form with file:line:col and a fix hint", () => {
@@ -370,6 +375,48 @@ test("timing ratchet: over the baseline fails, under it fails, equal passes", (t
   assert.match(under[0]!.message, /lower the baseline to 2/);
   const gone = run({ "test/a.test.ts": 2, "test/b.test.ts": 2, "test/deleted.test.ts": 1 });
   assert.match(messages(gone), /lower the baseline to 0/);
+});
+
+test("timing ratchet: a baseline raised above the merge base fails, equal or lower passes", () => {
+  const root = "/r";
+  const prev = { "test/a.test.ts": 2, "test/b.test.ts": 1 };
+  assert.deepEqual(baselineGrowth(root, prev, prev), []);
+  assert.deepEqual(baselineGrowth(root, { "test/a.test.ts": 1 }, prev), []);
+  const raised = baselineGrowth(root, { "test/a.test.ts": 3, "test/b.test.ts": 1 }, prev);
+  assert.equal(raised.length, 1);
+  assert.match(
+    raised[0]!.message,
+    /test\/a\.test\.ts is baselined at 3 but the merge base allows 2/,
+  );
+  const added = baselineGrowth(root, { ...prev, "test/new.test.ts": 1 }, prev);
+  assert.equal(added.length, 1);
+  assert.match(
+    added[0]!.message,
+    /test\/new\.test\.ts is baselined at 1 but the merge base allows 0/,
+  );
+});
+
+test("timing ratchet: checkTiming compares with the previous baseline, and skips with one notice when it is unavailable", (t) => {
+  const root = tempTree(t, {
+    "test/a.test.ts": "setTimeout(() => {}, 5);\n",
+    "scripts/check-timing.baseline.json": '{ "test/a.test.ts": 1 }',
+  });
+  const notices: string[] = [];
+  const notice = (line: string) => notices.push(line);
+  assert.deepEqual(checkTiming(root, { baseline: { "test/a.test.ts": 1 } }, notice), []);
+  assert.deepEqual(notices, []);
+  const grown = checkTiming(root, { baseline: {} }, notice);
+  assert.match(messages(grown), /test\/a\.test\.ts is baselined at 1 but the merge base allows 0/);
+  assert.deepEqual(checkTiming(root, { unavailable: "shallow" }, notice), []);
+  assert.deepEqual(notices, ["timing: baseline growth not checked: shallow"]);
+  // A temp tree is no git checkout: the default reads nothing and skips instead of failing.
+  const skipped: string[] = [];
+  assert.deepEqual(
+    checkTiming(root, undefined, (line) => skipped.push(line)),
+    [],
+  );
+  assert.equal(skipped.length, 1);
+  assert.match(skipped[0]!, /^timing: baseline growth not checked: no origin\/main/);
 });
 
 test("timing ratchet: shrinking lowers counts and drops zeros, and refuses to raise", (t) => {

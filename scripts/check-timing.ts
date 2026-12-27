@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,6 +23,16 @@ import { type Finding, isTestFile, lineCol, walk } from "./check-util.ts";
 // - Names are matched by spelling and import, not by scope: a shadowed `setTimeout` is still a timer, and a
 //   timer or clock reached through an alias the check does not follow (a callback passed in, a re-export) is
 //   not seen.
+// - Not recognised, so not flagged: AbortSignal.timeout, a deadline compared as `new Date() < deadline`,
+//   `globalThis.Date.now()`, `promisify(setTimeout)`, `timers.promises.setTimeout` (a member of a namespace),
+//   a namespace destructured from import() (`const { promises } = await import("node:timers")`) and a bare
+//   `createNodeClock()` obtained from import().
+// - One annotation above a class or object literal exempts every initialiser inside it, since the statement
+//   that contains a site starts on that line.
+//
+// The ratchet also compares the baseline file with its copy at the merge base with origin/main, so raising
+// an entry or adding a file by hand fails; that comparison is skipped, with one notice line, where git, the
+// remote or the file at the base is not available (a shallow clone).
 
 const ANNOTATION_BODY = /^\s*pelegate-real-time:\s*\S/;
 export const BASELINE_PATH = "scripts/check-timing.baseline.json";
@@ -466,8 +477,59 @@ export function applyRatchet(root: string, findings: Finding[], baseline: Baseli
   return out;
 }
 
-export function checkTiming(root: string): Finding[] {
-  return applyRatchet(root, scanTiming(root), readBaseline(root));
+/** The baseline at the merge base with origin/main, or why it cannot be read there. */
+export type PreviousBaseline = { baseline: Baseline } | { unavailable: string };
+
+/** Reads the baseline file as it was at `git merge-base HEAD origin/main`. */
+export function previousBaseline(root: string): PreviousBaseline {
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  let base: string;
+  try {
+    git("rev-parse", "--verify", "--quiet", "origin/main");
+  } catch {
+    return { unavailable: "no origin/main here (not a git checkout, or no such remote branch)" };
+  }
+  try {
+    base = git("merge-base", "HEAD", "origin/main").trim();
+  } catch {
+    return { unavailable: "no merge base with origin/main (a shallow clone; fetch full history)" };
+  }
+  try {
+    return { baseline: JSON.parse(git("show", `${base}:${BASELINE_PATH}`)) as Baseline };
+  } catch {
+    return {
+      unavailable: `${BASELINE_PATH} is absent or unreadable at the merge base ${base.slice(0, 9)}`,
+    };
+  }
+}
+
+/** The baseline may only shrink: an entry above its value in `previous`, or a file new to it, fails. */
+export function baselineGrowth(root: string, baseline: Baseline, previous: Baseline): Finding[] {
+  const out: Finding[] = [];
+  for (const [rel, count] of Object.entries(baseline).sort()) {
+    const before = previous[rel] ?? 0;
+    if (count <= before) continue;
+    out.push({
+      file: join(root, BASELINE_PATH),
+      line: 1,
+      col: 1,
+      message: `${rel} is baselined at ${count} but the merge base allows ${before}: the baseline only shrinks; fix or annotate the new real-time use(s) instead of raising it`,
+    });
+  }
+  return out;
+}
+
+export function checkTiming(
+  root: string,
+  previous: PreviousBaseline = previousBaseline(root),
+  notice: (line: string) => void = console.log,
+): Finding[] {
+  const baseline = readBaseline(root);
+  const out = applyRatchet(root, scanTiming(root), baseline);
+  if ("baseline" in previous) out.push(...baselineGrowth(root, baseline, previous.baseline));
+  else notice(`timing: baseline growth not checked: ${previous.unavailable}`);
+  return out;
 }
 
 /** The baseline with counts lowered to the tree and zero entries dropped; throws naming a file that would rise. */

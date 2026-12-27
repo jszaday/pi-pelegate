@@ -27,6 +27,7 @@ const stdoutFd = 1; // pelegate-protocol: POSIX standard output, written synchro
 const sleeper = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
 
 function sleep(ms: number | undefined): void {
+  // pelegate-real-time: a child process blocks on real time while the parent holds the gate or kills it at a step; the parent bounds every wait
   Atomics.wait(sleeper, 0, 0, ms);
 }
 
