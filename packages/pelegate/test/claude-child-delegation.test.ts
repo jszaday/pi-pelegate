@@ -15,7 +15,7 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -24,7 +24,11 @@ import { openChildWake, type OpenChildWake } from "../src/adapters/claude-owner-
 import { childPrompt, childRewake, childStop, type ChildContext } from "../src/cli/child-main.ts";
 import { openChildMcp, type ChildMcp } from "../src/cli/child-mcp.ts";
 import { parseHookInput } from "../src/cli/hook.ts";
+import type { ChildOwner, OpenChildOwner } from "../src/cli/mcp-tools.ts";
 import { childOwner } from "../src/cli/owner-main.ts";
+import { CoalescingNotifier } from "../src/services/owner-notices.ts";
+import { ChildRuntime } from "../src/services/child-runtime.ts";
+import { fail } from "../src/services/shared/outcome.ts";
 import { child as childFiles, pelegate } from "./support/cli-process.ts";
 import { KINDS } from "../src/kinds/registry.ts";
 import type { Env, Notifier } from "../src/ports/runtime.ts";
@@ -86,6 +90,19 @@ interface Options {
   version?: string;
   /** The definitions the child may delegate to (default: `generalist`). */
   allowed?: string[];
+  /** PELEGATE_ALLOWED_DEFINITIONS, where it is to differ from the bootstrap. */
+  envAllowed?: string;
+  /** Replaces parts of the built owner side, to inject a failure or to observe a call. */
+  wrapOwner?: (owner: ChildOwner) => ChildOwner;
+  /** The settings snapshot in the bootstrap (default: the owner's settings). */
+  snapshot?: unknown;
+}
+
+function wrapping(open: OpenChildOwner, wrap: Options["wrapOwner"]): OpenChildOwner {
+  return (input) => {
+    const built = open(input);
+    return built.owner && wrap ? { ...built, owner: wrap(built.owner) } : built;
+  };
 }
 
 async function harness(t: TestContext, openWake: OpenChildWake, options: Options = {}) {
@@ -165,7 +182,9 @@ async function harness(t: TestContext, openWake: OpenChildWake, options: Options
       definition: "scout",
       allowedDefinitions: options.allowed ?? ["generalist"],
       childSessionId: SESSION,
-      settings: serializeSettings(w.settings),
+      settings: (options.snapshot ?? serializeSettings(w.settings)) as ReturnType<
+        typeof serializeSettings
+      >,
     });
   store.writeState(mailbox, {
     ...identityFields,
@@ -200,7 +219,7 @@ async function harness(t: TestContext, openWake: OpenChildWake, options: Options
     PELEGATE_LABEL: LABEL,
     PELEGATE_DEPTH: options.envDepth ?? String(depth),
     PELEGATE_DEFINITION: "scout",
-    PELEGATE_ALLOWED_DEFINITIONS: "generalist",
+    PELEGATE_ALLOWED_DEFINITIONS: options.envAllowed ?? "generalist",
   };
   const ctx: ChildContext = {
     env,
@@ -225,6 +244,7 @@ async function harness(t: TestContext, openWake: OpenChildWake, options: Options
     closeJournal(): void;
   }
   const servers: Server[] = [];
+  const { wrapOwner } = options;
   let current: Server;
   async function start(options: { wait?: boolean } = {}) {
     const own = journal();
@@ -243,21 +263,24 @@ async function harness(t: TestContext, openWake: OpenChildWake, options: Options
       settings: w.settings,
       hc: w.hc,
       realCwd: () => "/work",
-      owner: childOwner({
-        env: { PATH: "/usr/bin" },
-        extensionPath: "/opt/pelegate/src/index.ts",
-        claudeMainPath: "/opt/pelegate/src/cli/main.ts",
-        bundledAgentsDir: join(import.meta.dirname, "..", "src", "definitions", "agents"),
-        host: {
-          resolveCommand: async (command) => (command === "pi" ? PI : undefined),
-          pathKind: async (path) => (path === "/work" ? "directory" : "missing"),
-        },
-        agentDir,
-        cwd: "/work",
-        projectTrusted: false,
-        hc: w.hc,
-        journal: () => own,
-      }),
+      owner: wrapping(
+        childOwner({
+          env: { PATH: "/usr/bin" },
+          extensionPath: "/opt/pelegate/src/index.ts",
+          claudeMainPath: "/opt/pelegate/src/cli/main.ts",
+          bundledAgentsDir: join(import.meta.dirname, "..", "src", "definitions", "agents"),
+          host: {
+            resolveCommand: async (command) => (command === "pi" ? PI : undefined),
+            pathKind: async (path) => (path === "/work" ? "directory" : "missing"),
+          },
+          agentDir,
+          cwd: "/work",
+          projectTrusted: false,
+          hc: w.hc,
+          journal: () => own,
+        }),
+        wrapOwner,
+      ),
       openWake: (input) => {
         const wake = openWake(input);
         server.notifier = wake.notifier;
@@ -1607,4 +1630,161 @@ test("real processes: a server killed between queueing a report and its processe
     h.results().map((r) => r.text),
     ["final"],
   );
+});
+
+/** Calls a tool while the fake clock runs. */
+async function answer(
+  h: Awaited<ReturnType<typeof harness>>,
+  name: string,
+  args: Record<string, unknown>,
+) {
+  let reply: { text: string; isError: boolean } | undefined;
+  void h
+    .tool(name)!
+    .call(args)
+    .then((r) => (reply = r));
+  await h.until(() => reply !== undefined, name);
+  return reply!;
+}
+
+test("the bootstrap, not PELEGATE_ALLOWED_DEFINITIONS, decides what may be delegated to", async (t) => {
+  const h = await harness(t, openChildWake, { envAllowed: "generalist,other-thing" });
+  const agents = join(h.ctx.agentDir, "pelegate", "agents");
+  mkdirSync(agents, { recursive: true });
+  writeFileSync(
+    join(agents, "other-thing.md"),
+    "---\nname: other-thing\ndescription: d\n---\nlook\n",
+  );
+  await h.begin();
+  const refused = await answer(h, "delegate_agent", {
+    definition: "other-thing",
+    task: "look",
+    label: "no",
+  });
+  assert.equal(refused.isError, true);
+  assert.match(refused.text, /may only delegate to: generalist/);
+  assert.equal(h.runs.length, 0);
+  assert.doesNotMatch((await answer(h, "list_agents", {})).text, /other-thing/);
+});
+
+const failingStart = (owner: ChildOwner): ChildOwner => ({
+  ...owner,
+  start: () => Promise.reject(new Error("no <socket>")),
+});
+const UNREACHABLE = "Reports from your agents cannot reach you";
+const warnings = (h: Awaited<ReturnType<typeof harness>>) =>
+  h.messages().filter((m) => m.text.startsWith("Warning: this agent could not start"));
+const scans = async (h: Awaited<ReturnType<typeof harness>>, count: number) => {
+  for (let i = 0; i < count; i++) {
+    await h.w.clock.advanceAsync(h.w.settings.health.staleScanMs);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  await h.server().child.runtime.whenIdle();
+};
+
+test("owner services that do not start: delegation is refused, the owner is told once, the result goes", async (t) => {
+  const h = await harness(t, openChildWake, { wrapOwner: failingStart });
+  await h.begin();
+  for (const name of ["delegate_agent", "list_agents"]) {
+    const reply = await answer(h, name, { definition: "generalist", task: "x", label: "x" });
+    assert.equal(reply.isError, true);
+    assert.match(reply.text, /could not start the services.* Action: .* Cause: "no <socket>"$/);
+  }
+  assert.equal(h.runs.length, 0);
+  assert.equal(h.count(UNREACHABLE), 0, "nothing was held, so there is nothing to wake for");
+  await h.stop("final");
+  h.verdict("final");
+  await scans(h, 3);
+  assert.equal(warnings(h).length, 1);
+  assert.match(warnings(h)[0]!.text, /Cause: "no <socket>"$/);
+  assert.doesNotMatch(warnings(h)[0]!.text, /not stopped/);
+});
+
+test("owner services that do not start after a restart: the held result goes, the agents are named and kept", async (t) => {
+  let broken = false;
+  const h = await harness(t, openChildWake, {
+    wrapOwner: (owner) => (broken ? failingStart(owner) : owner),
+  });
+  await h.begin();
+  const a = await h.delegate("kid-a");
+  await h.stop("waiting on kid-a");
+  h.notYet();
+  await h.server().child.close();
+  broken = true;
+  await h.start();
+  assert.equal((await h.rewake()).code, 2);
+  assert.equal(h.count(UNREACHABLE), 1);
+  await h.stop("final");
+  h.verdict("final");
+  assert.match(warnings(h)[0]!.text, /Still working and not stopped: kid-a\./);
+  assert.notEqual(h.store.readState(a.mailbox)!.activeRequestId, undefined);
+});
+
+test("owner services that do not start: a warning that could not be sent is sent at a later scan", async (t) => {
+  const refused = t.mock.method(ChildRuntime.prototype, "notifyOwner", async () =>
+    fail("retired", "no", "wait"),
+  );
+  const h = await harness(t, openChildWake, { wrapOwner: failingStart });
+  await h.begin();
+  assert.equal(warnings(h).length, 0);
+  refused.mock.restore();
+  await scans(h, 2);
+  assert.equal(warnings(h).length, 1);
+});
+
+test("an invalid settings snapshot gives no owner tools and names that cause", async (t) => {
+  const h = await harness(t, openChildWake, { snapshot: { delegation: { maxAgentDepth: "x" } } });
+  await h.start();
+  assert.deepEqual(ownerToolsOf(h), []);
+  const logged = h.w.logger.at("error").map((line) => line.message);
+  assert.ok(logged.some((m) => /settings snapshot .* is invalid.* Cause: ".+"$/.test(m)));
+  assert.ok(!logged.some((m) => m.includes("could not read the owner's bootstrap record")));
+});
+
+test("the result waits for a notice that is still to be merged", async (t) => {
+  t.mock.method(CoalescingNotifier.prototype, "pending", () => 1);
+  const h = await harness(t, openChildWake);
+  await h.begin();
+  await h.stop("final");
+  assert.equal(h.results().length, 0);
+});
+
+test("delegate_agent goes through the runtime's delegation gate", async (t) => {
+  t.mock.method(ChildRuntime.prototype, "gateDelegation", () => ({
+    delegate: async () => fail("retired", "this agent is retired", "hand off"),
+  }));
+  const h = await harness(t, openChildWake);
+  await h.begin();
+  const reply = await answer(h, "delegate_agent", {
+    definition: "generalist",
+    task: "x",
+    label: "x",
+  });
+  assert.equal(reply.isError, true);
+  assert.match(reply.text, /this agent is retired/);
+  assert.equal(h.runs.length, 0);
+});
+
+test("a withdrawn run grant is passed on to the agents below", async (t) => {
+  const revoked: string[] = [];
+  const h = await harness(t, openChildWake, {
+    wrapOwner: (owner) => ({
+      ...owner,
+      revokeBelow: async (tool) => {
+        revoked.push(tool);
+        return [];
+      },
+    }),
+  });
+  await h.begin();
+  await h.store.append(h.mailbox, "approvalAnswer", {
+    ...h.envelope(),
+    kind: "approvalAnswer",
+    requestId: h.requestId,
+    decision: "revoke",
+    toolName: "bash",
+    decidedBy: "owner",
+  });
+  await scans(h, 2);
+  assert.deepEqual(revoked, ["bash"]);
 });

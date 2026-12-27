@@ -6,6 +6,7 @@ import test, { type TestContext } from "node:test";
 import { FakeClock } from "../../test/support/fake-clock.ts";
 import { CapturingLogger } from "../../test/support/service-harness.ts";
 import type { SettledInfo } from "../ports/runtime.ts";
+import { blockStopOnInjections } from "../cli/child-hook.ts";
 import { ClaudeChildSession } from "./claude-child-session.ts";
 import { openClaudeQueues } from "./claude-queue.ts";
 
@@ -241,16 +242,43 @@ test("settledAt is the recorded turn end; an interrupt has none and lasts until 
   assert.equal(session.interrupted(), false);
 });
 
-test("a text already queued is not queued again; a different one is", (t) => {
+const queuedTexts = (queues: ReturnType<typeof make>["queues"]) =>
+  queues.injections.list().map((e) => e.value.text);
+
+test("a record already queued is not queued again, also by a later server", (t) => {
+  const { session, queues, clock, logger } = make(t);
+  session.sendUserMessage("request text", "prompt", "record-1");
+  session.sendUserMessage("request text", "prompt", "record-1");
+  const restarted = new ClaudeChildSession({ sessionId: "sid", queues, clock, logger });
+  restarted.sendUserMessage("request text", "prompt", "record-1");
+  assert.deepEqual(queuedTexts(queues), ["request text"]);
+  assert.equal(restarted.isIdle(), false);
+});
+
+test("two records with the same text are both queued, while queued or in flight", (t) => {
   const { session, queues } = make(t);
-  session.sendUserMessage("request text", "prompt");
-  session.sendUserMessage("request text", "prompt");
-  session.sendUserMessage("other text", "prompt");
-  assert.deepEqual(
-    queues.injections.list().map((e) => e.value.text),
-    ["request text", "other text"],
-  );
-  assert.equal(session.isIdle(), false);
+  session.sendUserMessage("run the tests again", "steer", "record-1");
+  session.sendUserMessage("run the tests again", "steer", "record-2");
+  assert.equal(queuedTexts(queues).length, 2);
+  blockStopOnInjections({
+    source: queues.injections,
+    deliveryId: "abc",
+    at: 1,
+    recordTurnEnded: () => {},
+    out: () => {},
+    err: () => {},
+  });
+  session.sendUserMessage("run the tests again", "steer", "record-3");
+  session.sendUserMessage("run the tests again", "steer", "record-1");
+  assert.deepEqual(queuedTexts(queues), ["run the tests again"], "record-1 is still in flight");
+});
+
+test("an entry without a record id never suppresses another", (t) => {
+  const { session, queues } = make(t);
+  session.sendUserMessage("same", "prompt");
+  session.sendUserMessage("same", "prompt");
+  session.sendUserMessage("same", "prompt", "record-1");
+  assert.equal(queuedTexts(queues).length, 3);
 });
 
 test("a turn the hooks report makes the session busy, and abort closes it once", (t) => {

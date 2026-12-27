@@ -63,13 +63,21 @@ export function claudeSettings(paths: ClaudeRuntimePaths): object {
 }
 
 /** The `--mcp-config` JSON: pelegate's tools served by `main.ts mcp`. */
-export function claudeMcpConfig(paths: ClaudeRuntimePaths): object {
+export function claudeMcpConfig(paths: ClaudeRuntimePaths) {
   return {
     mcpServers: {
-      // alwaysLoad: Claude Code does not put these tools behind its tool search.
-      pelegate: { command: paths.nodePath, args: [paths.mainPath, "mcp"], alwaysLoad: true },
+      pelegate: { command: paths.nodePath, args: [paths.mainPath, "mcp"] },
     },
   };
+}
+
+/**
+ * The same for a delegated child, with `alwaysLoad`, so that Claude Code does not put its tools
+ * behind tool search. A top-level session keeps what `hook mcp-config` prints.
+ */
+function childMcpConfig(paths: ClaudeRuntimePaths): object {
+  const { pelegate } = claudeMcpConfig(paths).mcpServers;
+  return { mcpServers: { pelegate: { ...pelegate, alwaysLoad: true } } };
 }
 
 /**
@@ -146,7 +154,7 @@ export function claudeArgs(input: {
     "--settings",
     JSON.stringify(claudeSettings(input.paths)),
     "--mcp-config",
-    JSON.stringify(claudeMcpConfig(input.paths)),
+    JSON.stringify(childMcpConfig(input.paths)),
     "--strict-mcp-config",
     "--allowedTools",
     ["mcp__pelegate__*", ...granted].join(","),

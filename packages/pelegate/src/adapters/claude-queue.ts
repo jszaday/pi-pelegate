@@ -50,6 +50,8 @@ export interface InjectionRecord {
   mode: InjectMode;
   /** `Clock.now()` when it was queued. */
   at: number;
+  /** The mailbox record the text comes from; absent when the writer named none. */
+  id?: string;
 }
 
 /** A turn that ended, recorded by `hook stop` from Claude Code's Stop payload. */
@@ -108,10 +110,10 @@ const isObject = (v: unknown): v is Record<string, unknown> =>
 
 export function parseInjection(raw: unknown): InjectionRecord | undefined {
   if (!isObject(raw)) return undefined;
-  const { text, mode, at } = raw;
+  const { text, mode, at, id } = raw;
   if (typeof text !== "string" || (mode !== "prompt" && mode !== "steer")) return undefined;
   if (typeof at !== "number") return undefined;
-  return { text, mode, at };
+  return { text, mode, at, ...(typeof id === "string" ? { id } : {}) };
 }
 
 export function parseOwnerWake(raw: unknown): OwnerWakeRecord | undefined {

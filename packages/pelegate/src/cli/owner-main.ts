@@ -128,8 +128,14 @@ export function childOwner(deps: ChildOwnerDeps): OpenChildOwner {
     const { settings, logger, clock } = input;
     const gate = ownerToolsAllowed(input.bootstrap, settings);
     if (!gate.allowed) return gate.problem === undefined ? {} : { problem: gate.problem };
-    // The bootstrap's depth, not PELEGATE_DEPTH: delegation checks the limit against it.
-    const identity = { ...input.identity, depth: input.bootstrap!.depth };
+    // The bootstrap's depth and allowed definitions, not PELEGATE_DEPTH and
+    // PELEGATE_ALLOWED_DEFINITIONS: delegation and list_agents check against these.
+    const { depth, allowedDefinitions } = input.bootstrap!;
+    const identity = {
+      ...input.identity,
+      depth,
+      ...(input.identity.child ? { child: { ...input.identity.child, allowedDefinitions } } : {}),
+    };
     const stores = buildStores({
       dataRoot: identity.dataRoot,
       agentDir: deps.agentDir,

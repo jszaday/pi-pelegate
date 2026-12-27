@@ -1617,7 +1617,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     // TODO(#435): the first record goes to the launch turn while pi's startup order needs it.
     const slot = this.#launch;
     if (slot?.state === "open") return this.#holdForLaunch(slot, record, text);
-    this.#deps.session.sendUserMessage(text, mode);
+    this.#deps.session.sendUserMessage(text, mode, record.id);
     this.#injected.add(record.id);
     return true;
   }

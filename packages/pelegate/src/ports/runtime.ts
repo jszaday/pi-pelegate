@@ -222,8 +222,11 @@ export interface ContextUsage {
  * ExtensionContext from pi events (design F3).
  */
 export interface ChildSession {
-  /** Inject `text` as a user message using `mode`. */
-  sendUserMessage(text: string, mode: InjectMode): void;
+  /**
+   * Inject `text` as a user message using `mode`. `id` names the record the text comes from, for a
+   * host that has to tell a record injected again from another record with the same text.
+   */
+  sendUserMessage(text: string, mode: InjectMode, id?: string): void;
   /**
    * False while the host is busy with something that is not a run (pi compacting on request) and
    * would refuse `sendUserMessage` without telling the caller (#385): keep the record and ask again

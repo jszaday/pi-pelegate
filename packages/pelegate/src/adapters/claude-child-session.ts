@@ -144,14 +144,20 @@ export class ClaudeChildSession implements ChildSession {
     }
   }
 
-  sendUserMessage(text: string, mode: InjectMode): void {
+  sendUserMessage(text: string, mode: InjectMode, id?: string): void {
     if (this.#interrupted && mode === "prompt")
       throw new Error(
         "The interrupted Claude Code child is idle at its prompt and nothing can wake it: no hook is armed after an interrupt, and pelegate does not type into terminals. The owner's continuation text was not delivered. Action: send the text again as a new request, or run `hc attach` on the agent's terminal and type it.",
       );
-    // After a restart the runtime injects some records again; one still queued or in flight is enough.
-    if (!this.#o.queues.injections.has((queued) => queued.text === text))
-      this.#o.queues.injections.append({ text, mode, at: this.#o.clock.now() });
+    // After a restart the runtime injects some records again; one still queued or in flight is
+    // enough. By record, not by text: two steers may well say the same.
+    if (id === undefined || !this.#o.queues.injections.has((queued) => queued.id === id))
+      this.#o.queues.injections.append({
+        text,
+        mode,
+        at: this.#o.clock.now(),
+        ...(id === undefined ? {} : { id }),
+      });
     this.#idle = false;
   }
 

@@ -6,8 +6,8 @@
 // gets the owner services, and its result is held while its own children have not been heard. It is
 // offered the owner tools when its definition lists agents or it already owns some. Without the
 // owner side it gets the child tools and `whoami` only. Either way a result is held while a
-// text is still on its way into the conversation, and the owner is told once about one that stays
-// there while no turn runs (the server cannot start a hook in an idle session).
+// text is still on its way into the conversation, and the owner is told once (per server process)
+// about one that stays there while no turn runs (the server cannot start a hook in an idle session).
 
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -19,6 +19,7 @@ import {
 import { ClaudeChildSession } from "../adapters/claude-child-session.ts";
 import { openClaudeQueues } from "../adapters/claude-queue.ts";
 import { KINDS } from "../kinds/registry.ts";
+import { envelope, inlineText } from "../kinds/sender-envelope.ts";
 import type { IdGen, Logger, TimerHandle } from "../ports/runtime.ts";
 import type { ChildStartup } from "../ports/services.ts";
 import type { HcBackend } from "../ports/hc.ts";
@@ -169,28 +170,35 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
     // Read now because `tools/list` is answered before the runtime has applied the snapshot. An
     // invalid snapshot fails startup in the runtime; it grants no owner tools here either.
     const snapshot = bootstrap ? settingsFromSnapshot(bootstrap.settings) : undefined;
-    if (snapshot && snapshot.issues.length === 0)
-      ownerSettings = { ...snapshot.settings, ui: deps.settings.ui };
-    else bootstrap = undefined;
-    const built = deps.owner({
-      identity,
-      settings: ownerSettings ?? deps.settings,
-      bootstrap,
-      clock: ctx.clock,
-      ids: deps.ids,
-      logger,
-      pelegateVersion: deps.pelegateVersion,
-      notifier: () => openWake().notifier,
-      // A Claude child has no approval hook (#236), so it may approve nothing alone (#403).
-      ownAuthority: {
-        mayRun: () => false,
-        granted: (tool) => rt.granted(tool),
-        passUp: (call, signal) => rt.passUp(call, signal),
-      },
-    });
+    const invalid = snapshot !== undefined && snapshot.issues.length > 0;
+    if (invalid)
+      logger.error(
+        `pelegate: the settings snapshot in the owner's bootstrap record is invalid, so this agent may not delegate. Action: check that the owner and this agent run the same pelegate version, then ask the owner to stop this agent and start it again. Cause: ${JSON.stringify(snapshot.issues.map((issue) => issue.message).join("; "))}`,
+      );
+    else if (snapshot) ownerSettings = { ...snapshot.settings, ui: deps.settings.ui };
+    const built = invalid
+      ? {}
+      : deps.owner({
+          identity,
+          settings: ownerSettings ?? deps.settings,
+          bootstrap,
+          clock: ctx.clock,
+          ids: deps.ids,
+          logger,
+          pelegateVersion: deps.pelegateVersion,
+          notifier: () => openWake().notifier,
+          // A Claude child has no approval hook (#236), so it may approve nothing alone (#403).
+          ownAuthority: {
+            mayRun: () => false,
+            granted: (tool) => rt.granted(tool),
+            passUp: (call, signal) => rt.passUp(call, signal),
+          },
+        });
     owner = built.owner;
     if (built.problem !== undefined) logger.error(built.problem);
   }
+  /** Why the owner services did not start; this agent's own agents then cannot report to it. */
+  let ownerFailure: string | undefined;
   // Every child needs it: without an owner side too, a late owner message holds the result.
   const wake = openWake();
   const session = new ClaudeChildSession({
@@ -240,7 +248,9 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
     realCwd: deps.realCwd,
     ownTools: () => tools.map((t) => t.name),
     // The result of a turn waits for this agent's children, and for a text on its way to it.
-    shouldDeferSettle: () => (owner?.holdsResult() ?? false) || wake.mustHold(session.settledAt()),
+    shouldDeferSettle: () =>
+      (ownerFailure === undefined && (owner?.holdsResult() ?? false)) ||
+      wake.mustHold(session.settledAt()),
     ...(owner
       ? {
           // Named in a result that ends as interrupted, which is not held for them.
@@ -277,8 +287,10 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
       ? tool
       : {
           ...tool,
-          call: async (args: Parameters<typeof tool.call>[0]) =>
-            refusal === undefined ? tool.call(args) : { isError: true, text: refusal },
+          call: async (args: Parameters<typeof tool.call>[0]) => {
+            const why = refusal ?? ownerFailure;
+            return why === undefined ? tool.call(args) : { isError: true, text: why };
+          },
         },
   );
   const abort = new AbortController();
@@ -307,11 +319,87 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
     try {
       await o.start(abort.signal);
     } catch (error) {
-      if (!abort.signal.aborted)
-        logger.error(
-          `pelegate could not start this agent's owner services, so reports from its own agents may not reach it: ${JSON.stringify(error instanceof Error ? error.message : String(error))}. Ask the owner to stop this agent and start it again.`,
-        );
+      if (!abort.signal.aborted) await giveUpOwnAgents(o, error);
     }
+  }
+  /**
+   * Without its owner services this agent hears nothing from its own agents. Delegation is refused,
+   * its result no longer waits for them, and its owner is told. Agents it already had are not
+   * stopped, and their results stay unread until a later start of this server delivers them.
+   */
+  async function giveUpOwnAgents(o: ChildOwner, error: unknown): Promise<void> {
+    const cause = JSON.stringify(error instanceof Error ? error.message : String(error));
+    let held = false;
+    let working = "";
+    try {
+      held = o.holdsResult();
+      working = o.runningAgents().map(inlineText).join(", ");
+    } catch (failure) {
+      logger.warn(
+        `pelegate could not list this agent's own agents. Action: check that the mailbox directory is readable. Cause: ${JSON.stringify(failure instanceof Error ? failure.message : String(failure))}`,
+      );
+    }
+    ownerFailure = `pelegate could not start the services behind this agent's own agents, so it cannot use them and their reports do not reach it. Action: finish without them; the owner can stop this agent and start it again. Cause: ${cause}`;
+    logger.error(ownerFailure);
+    // A turn may have ended already with its result held for them, and no other turn is coming.
+    if (held)
+      session.sendUserMessage(
+        envelope({
+          from: { role: "pelegate" },
+          kind: "attention",
+          body: "Reports from your agents cannot reach you. Do not wait for them: finish your assignment and end your turn.",
+        }),
+        "prompt",
+      );
+    untold = `Warning: this agent could not start the services behind its own agents. It cannot delegate, and its result does not wait for agents it already had.${working === "" ? "" : ` Still working and not stopped: ${working}.`} Stop it and start it again if it needs them. Cause: ${cause}`;
+    await tellFailure();
+  }
+  /** The warning about that failure, until the owner has been sent it. */
+  let untold: string | undefined;
+  let telling = false;
+  async function tellFailure(): Promise<void> {
+    if (untold === undefined || telling) return;
+    telling = true;
+    try {
+      if (await tellOwner(untold)) untold = undefined;
+    } finally {
+      telling = false;
+    }
+  }
+  /**
+   * Writes a message to the owner under the open request, or else the finished one. False when
+   * there is neither yet, or the write was refused; the caller then tries again at a later scan.
+   */
+  async function tellOwner(text: string): Promise<boolean> {
+    const state = store.readState(identity.child.mailbox);
+    const open = state?.activeRequestId;
+    const requestId = open ?? state?.completedRequestId;
+    if (!state || requestId === undefined) return false;
+    if (open !== undefined) {
+      const sent = await rt.notifyOwner({ text });
+      if (!sent.ok)
+        logger.warn(
+          `pelegate could not send the owner a warning about this agent. ${sent.error.action} Cause: ${JSON.stringify(sent.error.message)}`,
+        );
+      return sent.ok;
+    }
+    // ChildRuntime.notifyOwner needs an open request; after it closed (an interrupt) the same
+    // record is written here, under the finished request.
+    await store.append(identity.child.mailbox, "ownerMessage", {
+      version: state.version,
+      id: deps.ids.uuid(),
+      runId: state.runId,
+      ownerSessionId: state.ownerSessionId,
+      scopeId: state.scopeId,
+      label: state.label,
+      ...(identity.terminalId !== undefined ? { terminalId: identity.terminalId } : {}),
+      createdAt: ctx.clock.now(),
+      kind: "ownerMessage",
+      requestId,
+      piSessionId: session.sessionId(),
+      text,
+    });
+    return true;
   }
   /**
    * The first scan at which hc reported the session idle while the hooks said a turn ran.
@@ -356,37 +444,8 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
     if (wake.turnRunning() && !session.interrupted()) return;
     const quietFrom = Math.max(since, queues.marks.turnEndedAt() ?? since);
     if (ctx.clock.now() - quietFrom <= effective().health.blockedAttentionMs) return;
-    const state = store.readState(identity.child.mailbox);
-    const open = state?.activeRequestId;
-    const requestId = open ?? state?.completedRequestId;
-    if (!state || requestId === undefined) return;
     const text = `This agent has ${wake.pendingCount()} message(s) it has not read, and it is not waking to read them. Nothing was stopped or dropped. Check it with inspect_agent; typing any prompt in its terminal lets it continue, or stop it and start it again.`;
-    if (open !== undefined) {
-      const sent = await rt.notifyOwner({ text });
-      if (!sent.ok) {
-        logger.warn(
-          `pelegate could not tell the owner about an undelivered message. ${sent.error.action} Cause: ${JSON.stringify(sent.error.message)}`,
-        );
-        return;
-      }
-    } else {
-      // ChildRuntime.notifyOwner needs an open request; after it closed (an interrupt) the same
-      // record is written here, under the finished request.
-      await store.append(identity.child.mailbox, "ownerMessage", {
-        version: state.version,
-        id: deps.ids.uuid(),
-        runId: state.runId,
-        ownerSessionId: state.ownerSessionId,
-        scopeId: state.scopeId,
-        label: state.label,
-        ...(identity.terminalId !== undefined ? { terminalId: identity.terminalId } : {}),
-        createdAt: ctx.clock.now(),
-        kind: "ownerMessage",
-        requestId,
-        piSessionId: session.sessionId(),
-        text,
-      });
-    }
+    if (!(await tellOwner(text))) return;
     toldSince = since;
   }
   // As often as the other attention checks; re-armed so the owner's snapshot of the interval applies.
@@ -400,6 +459,7 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
       scanning = true;
       correctTurnMark()
         .then(watchStuck)
+        .then(tellFailure)
         .catch((error: unknown) =>
           logger.warn(
             `pelegate could not check for undelivered text: ${JSON.stringify(error instanceof Error ? error.message : String(error))} Action: check that the mailbox directory is readable; if the agent stays idle, stop it and resume it.`,
