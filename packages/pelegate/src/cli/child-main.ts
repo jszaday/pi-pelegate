@@ -120,6 +120,18 @@ function queuesOf(
   return undefined;
 }
 
+/** The record of a delivery that left texts behind; dropped once both queues are empty. */
+const backlogOf = ({ marks, injections, reports }: ClaudeQueues) => ({
+  left() {
+    if (!marks.backlog()) return false;
+    // Emptied, not only delivered: an entry in flight may still be queued again.
+    if (injections.has(() => true) || reports.has(() => true)) return true;
+    marks.setBacklog(false);
+    return false;
+  },
+  note: () => marks.setBacklog(true),
+});
+
 /**
  * Puts back the claims of dead hooks and, with no turn running, the texts Claude Code never took in.
  * The wait counts from the last turn end too: a text printed while the final message is written
@@ -174,6 +186,7 @@ export async function childRewake(o: ChildRewake): Promise<number> {
   const outcome = await waitForInjection({
     source: queues.injections,
     reports: queues.reports,
+    backlog: backlogOf(queues),
     deliveryId: newDeliveryId,
     superseded: () => (stale = otherRun(o.ctx)) !== undefined || queues.marks.watch() !== id,
     recover: () => recover(queues, o.ctx.clock.now()),
@@ -313,6 +326,7 @@ export function childStop(o: ChildStop): void {
     blockStopOnInjections({
       source: queues.injections,
       reports: queues.reports,
+      backlog: backlogOf(queues),
       deliveryId: newDeliveryId(),
       at,
       recordTurnEnded: () => queues.marks.noteTurnEnded(at),

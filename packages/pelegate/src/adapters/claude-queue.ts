@@ -19,8 +19,8 @@
 // Marker files stand beside the queues: `claude-watch` names the newest rewake watch, the only one
 // that reads; `claude-turn-started` and `claude-turn-ended` hold when the
 // last turn began and was recorded as ended, `claude-stop-printed` holds which Stop block
-// was last printed, and `claude-waiting` exists while the child is idle
-// with its result held for its children.
+// was last printed, `claude-backlog` exists while a delivery's size left texts behind, and
+// `claude-waiting` exists while the child is idle with its result held for its children.
 //
 // Decisions:
 // - Files are `<seq>-<uuid>.json`, written with the store's atomic write (temp file, fsync, rename,
@@ -436,6 +436,9 @@ export interface ChildMarks {
   /** `at` of the last Stop block whose print returned. */
   noteBlockPrinted(at: number): void;
   blockPrintedAt(): number | undefined;
+  /** A delivery left entries behind for its size (cli/child-hook.ts). */
+  backlog(): boolean;
+  setBacklog(left: boolean): void;
   waiting(): boolean;
   setWaiting(waiting: boolean): void;
   /** Takes the watch over: an older one finds another id and stops. */
@@ -449,6 +452,7 @@ function childMarks(mailbox: string): ChildMarks {
   const waiting = join(mailbox, claudeFile("waiting"));
   const watch = join(mailbox, claudeFile("watch"));
   const printed = join(mailbox, claudeFile("stop-printed"));
+  const backlog = join(mailbox, claudeFile("backlog"));
   const read = (path: string): string | undefined => {
     try {
       return readBoundedRegularFile(path, QUEUE_MAX_BYTES).bytes.toString("utf8");
@@ -472,6 +476,11 @@ function childMarks(mailbox: string): ChildMarks {
     },
     noteBlockPrinted: (at) => writeFileAtomically(printed, String(at)),
     blockPrintedAt: () => time(printed),
+    backlog: () => read(backlog) !== undefined,
+    setBacklog(left) {
+      if (left) writeFileAtomically(backlog, "");
+      else rmSync(backlog, { force: true });
+    },
     waiting: () => read(waiting) !== undefined,
     setWaiting(on) {
       if (on) writeFileAtomically(waiting, "");

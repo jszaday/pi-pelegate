@@ -59,10 +59,39 @@ function queuedEntries(
 export const BLOCK_DELIVERY_PREFIX = "stop";
 
 /**
- * Claims every queued entry and prints their texts joined by a blank line. Nothing is printed unless
- * one of them wakes: a report with `wake: false` waits for one that does. Of two readers racing for
- * an entry one claims it; a failed print puts the entries back and rethrows. Nothing is deleted:
- * the entries go in flight before the print. `delivery` runs once something is sure to be printed.
+ * The longest joined text of one delivery, in characters; the notice and the JSON around it come on
+ * top.
+ */
+export const DELIVERY_MAX_CHARS = 40_000; // pelegate-protocol: Claude Code (2.1.332) shortens a hook's text over about 50,000 characters, and a cut text would be deleted as delivered
+
+const SEPARATOR = "\n\n";
+
+/**
+ * Whether a delivery left queued entries behind for its size. Until the queues are empty again, what
+ * is queued goes out without waiting for a text that wakes: it was already due.
+ */
+export interface Backlog {
+  left(): boolean;
+  note(): void;
+}
+
+/** How many of `entries`, from the first, one delivery takes: at least one. */
+function fitting(entries: readonly Queued[]): number {
+  let size = 0;
+  for (const [i, { text }] of entries.entries()) {
+    size += (i === 0 ? 0 : SEPARATOR.length) + text.length;
+    if (i > 0 && size > DELIVERY_MAX_CHARS) return i;
+  }
+  return entries.length;
+}
+
+/**
+ * Claims the queued entries, in order up to `DELIVERY_MAX_CHARS`, and prints their texts joined by a
+ * blank line; the rest stays queued for the next delivery. Nothing is printed unless a queued entry
+ * wakes (a report with `wake: false` waits for one that does) or one was left behind before. A
+ * waking entry behind the bound gets the ones ahead of it delivered. Of two readers racing for an
+ * entry one claims it; a failed print puts the entries back and rethrows. Nothing is deleted: the
+ * entries go in flight before the print. `delivery` runs once something is sure to be printed.
  * Returns whether anything was printed.
  */
 function deliverQueued(o: {
@@ -73,10 +102,14 @@ function deliverQueued(o: {
   scope: "hook rewake" | "hook stop";
   delivery(): { id: string; since: number };
   format(text: string): string;
+  backlog: Backlog | undefined;
 }): boolean {
   const { err, scope } = o;
   const entries = queuedEntries(o.source, o.reports);
-  if (!entries.some((e) => e.wakes)) return false;
+  const due = o.backlog?.left() === true;
+  if (!due && !entries.some((e) => e.wakes)) return false;
+  const count = fitting(entries);
+  const rest = entries.slice(count);
   const taken: (Queued & { claim: ClaimedEntry })[] = [];
   const restoreTaken = () => {
     for (const { claim, source } of taken) {
@@ -90,19 +123,21 @@ function deliverQueued(o: {
     }
   };
   try {
-    for (const entry of entries) {
+    for (const entry of entries.slice(0, count)) {
       const claim = entry.source.claim(entry.name);
       if (claim !== undefined) taken.push({ ...entry, claim });
     }
     // The other hook may hold everything that wakes; what is left waits with its queue.
-    if (!taken.some((e) => e.wakes)) {
+    if (taken.length === 0 || (!due && ![...taken, ...rest].some((e) => e.wakes))) {
       restoreTaken();
       return false;
     }
     const { id, since } = o.delivery();
+    // Before the print: a reader killed after it must not leave the rest waiting for a wake.
+    if (rest.length > 0) o.backlog?.note();
     // The entry's own queue renames it.
     for (const entry of taken) entry.claim = entry.source.launch(entry.claim, id, since);
-    o.print(o.format(taken.map((e) => e.text).join("\n\n")));
+    o.print(o.format(taken.map((e) => e.text).join(SEPARATOR)));
   } catch (error) {
     // Nothing may stay claimed or in flight that was not printed.
     restoreTaken();
@@ -119,6 +154,7 @@ export interface SettleSink {
 export interface WaitForInjection {
   source: FlightSource<InjectionRecord>;
   reports?: FlightSource<OwnerWakeRecord>;
+  backlog?: Backlog;
   /** A short unique id of plain letters and digits, new for each delivery. */
   deliveryId(): string;
   /** Whether a newer watch has taken over; checked before each read of the queues. */
@@ -155,6 +191,7 @@ export async function waitForInjection(
       print: (text) => o.print(text, true),
       err: o.err ?? o.print,
       scope: "hook rewake",
+      backlog: o.backlog,
       delivery: () => ({ id, since: o.clock.now() }),
       format: (text) => `${wakeNotice(id)}\n${text}`,
     });
@@ -217,6 +254,7 @@ export const STOP_BLOCK_LIMIT = 7; // pelegate-protocol: Claude Code's Stop cont
 export interface DecideStop {
   source: FlightSource<InjectionRecord>;
   reports?: FlightSource<OwnerWakeRecord>;
+  backlog?: Backlog;
   /** Letters and digits, new for each block. */
   deliveryId: string;
   /** When the turn is recorded as ended; the entries in flight carry it. */
@@ -250,6 +288,7 @@ export function blockStopOnInjections(o: DecideStop): boolean {
     print: o.out,
     err: o.err,
     scope: "hook stop",
+    backlog: o.backlog,
     delivery: () => {
       o.recordTurnEnded();
       return { id: `${BLOCK_DELIVERY_PREFIX}${o.deliveryId}`, since: o.at };

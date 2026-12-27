@@ -152,6 +152,8 @@ export interface ChildWakeInput {
 export type OpenChildWake = (input: ChildWakeInput) => ChildWake;
 
 export const openChildWake: OpenChildWake = ({ queues, clock, logger, alert }) => {
+  /** A report the child is still owed: one that wakes, or any one a full delivery left behind. */
+  const owed = (report: { wake: boolean }) => report.wake || queues.marks.backlog();
   const pending = () => {
     let oldest: number | undefined;
     // A queue that moves is scanned again, so an entry may be seen twice: keyed, not counted.
@@ -166,7 +168,7 @@ export const openChildWake: OpenChildWake = ({ queues, clock, logger, alert }) =
     let unread = 0;
     const unreadable = () => void note(0, `unreadable ${unread++}`);
     queues.reports.has(
-      (report) => report.wake && note(report.at, `${report.at} ${report.text}`),
+      (report) => owed(report) && note(report.at, `${report.at} ${report.text}`),
       unreadable,
     );
     queues.injections.has(
@@ -188,8 +190,7 @@ export const openChildWake: OpenChildWake = ({ queues, clock, logger, alert }) =
     },
     mustHold(settledAt) {
       // The queues first: `hook prompt` records the turn start before it deletes an entry.
-      if (queues.reports.has((report) => report.wake) || queues.injections.has(() => true))
-        return true;
+      if (queues.reports.has(owed) || queues.injections.has(() => true)) return true;
       const startedAt = queues.marks.turnStartedAt();
       return settledAt !== undefined && startedAt !== undefined && startedAt > settledAt;
     },
