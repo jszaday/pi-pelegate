@@ -121,10 +121,7 @@ test("--approve follows launch.approveProject", () => {
 test("the owner model is added only when the plan did not choose one (D1)", () => {
   const withPlan = buildLaunch(
     input(
-      {
-        definitionArgs: ["--model", "x/definition"],
-        ownerModel: "anthropic/opus",
-      },
+      { definitionArgs: ["--model", "x/definition"], ownerModel: "anthropic/opus" },
       { cleanEnv: false },
     ),
   ).params.argv;
@@ -167,9 +164,7 @@ test("env carries the contract, the pi variables and the allowlisted owner varia
           "BAD-NAME": "x",
         },
       },
-      {
-        envPassthrough: ["PATH", "*_API_KEY", "LC_*", "PI_*", "BAD-*", "PELEGATE_*", "HC_*"],
-      },
+      { envPassthrough: ["PATH", "*_API_KEY", "LC_*", "PI_*", "BAD-*", "PELEGATE_*", "HC_*"] },
     ),
   );
   assert.equal(env.PATH, "/bin");
@@ -259,10 +254,7 @@ test("cleanEnv wraps argv in env -i and keeps secret values out of argv (R2)", (
 test("R2 for real: a sentinel in the core's env never reaches the child; hc's terminal variables do", () => {
   const { params } = buildLaunch(
     input(
-      {
-        piPath: "/usr/bin/env",
-        ownerEnv: { PATH: "/usr/bin:/bin", API_KEY_X: "kept" },
-      },
+      { piPath: "/usr/bin/env", ownerEnv: { PATH: "/usr/bin:/bin", API_KEY_X: "kept" } },
       {
         envPassthrough: ["PATH"],
       },
@@ -338,10 +330,7 @@ test("hostile values reach the child byte-exact, with no extra variable or argum
   };
   const { params } = buildLaunch(
     input(
-      {
-        piPath: "/usr/bin/env",
-        ownerEnv: { PATH: "/usr/bin:/bin", ...hostile },
-      },
+      { piPath: "/usr/bin/env", ownerEnv: { PATH: "/usr/bin:/bin", ...hostile } },
       { envPassthrough: ["PATH", ...Object.keys(hostile)] },
     ),
   );
@@ -534,20 +523,14 @@ test("a harness-less input is the pi launch (explicit pi equals absent)", () => 
 
 test("approval tools: the contract env carries the gated names, and the child reads exactly them", () => {
   assert.equal(APPROVAL_TOOLS_ENV, READER_ENV, "the writer and the reader name one variable");
-  const env = contractEnv({
-    ...contract,
-    approvalTools: ["bash", "mcp__srv__t"],
-  });
+  const env = contractEnv({ ...contract, approvalTools: ["bash", "mcp__srv__t"] });
   assert.equal(env[APPROVAL_TOOLS_ENV], "bash,mcp__srv__t");
   assert.deepEqual(approvalToolsFromEnv(env), ["bash", "mcp__srv__t"]);
 });
 
 test("approval tools off: no variable is set, so a child's environment is what it was", () => {
   for (const approvalTools of [undefined, []]) {
-    const env = contractEnv({
-      ...contract,
-      ...(approvalTools ? { approvalTools } : {}),
-    });
+    const env = contractEnv({ ...contract, ...(approvalTools ? { approvalTools } : {}) });
     assert.equal(APPROVAL_TOOLS_ENV in env, false);
     assert.deepEqual(approvalToolsFromEnv(env), []);
   }

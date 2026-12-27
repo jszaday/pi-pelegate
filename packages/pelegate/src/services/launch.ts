@@ -172,10 +172,7 @@ function sessionArgs(session: LaunchSession): string[] {
  * The environment variables a child gets from the owner: the passthrough allowlist, then the pi
  * variables, then the contract (later entries win). Returns the record and notes.
  */
-export function childEnv(input: LaunchInput): {
-  env: Record<string, string>;
-  warnings: string[];
-} {
+export function childEnv(input: LaunchInput): { env: Record<string, string>; warnings: string[] } {
   const { launch } = input.settings;
   const warnings: string[] = [];
   const reserved = new Set(launch.keepTerminalEnv);

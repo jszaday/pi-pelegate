@@ -7,6 +7,7 @@
 // - pi-bg is detected through its event contract only, before a run: every extension's
 //   `session_start` is over by then, so no answer means absent, disabled or too old to answer.
 // - A child without an active `bg_adopt` is not told to use it.
+// - A child resumed under `report` keeps an earlier notice in its history; it only says "may".
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { PiBgTasks } from "./pi-bg-tasks.ts";
@@ -20,14 +21,12 @@ export const ADOPT_NOTICE = `${STOP_ONLY_NOTICE} If you need it, adopt it with b
 
 /** The part of the child session this uses. */
 export interface NoticeHost {
-  onRunStart(provide: () => HiddenMessage | undefined): unknown;
-  onContext(provider: () => HiddenMessage | undefined): unknown;
-  guidanceVisible(customType: string, sessionId: string): boolean;
+  keepNotice(provide: () => HiddenMessage | undefined): void;
 }
 
 /**
- * Adds the notice to the first run that finds pi-bg, and repeats it once compaction drops it.
- * `host` is undefined for a session adapter that offers no notices.
+ * Keeps the notice that fits the child's tools in front of the model, once pi-bg is found. `host`
+ * is undefined for a session adapter that offers no notices.
  */
 export function installLeftoverNotice(
   pi: Pick<ExtensionAPI, "getActiveTools" | "events">,
@@ -36,17 +35,14 @@ export function installLeftoverNotice(
   host: NoticeHost | undefined,
 ): void {
   if (policy !== "stop" || !host) return;
-  let told = false;
-  host.onRunStart(() => {
-    if (told || !new PiBgTasks(pi.events).present()) return undefined;
-    told = true;
-    const message: HiddenMessage = {
+  let found = false;
+  host.keepNotice(() => {
+    found ||= new PiBgTasks(pi.events).present();
+    if (!found) return undefined;
+    return {
       customType: LEFTOVER_NOTICE_TYPE,
       content: pi.getActiveTools().includes("bg_adopt") ? ADOPT_NOTICE : STOP_ONLY_NOTICE,
       details: { sessionId },
     };
-    host.onContext(() => message);
-    // A resumed session still holds it.
-    return host.guidanceVisible(LEFTOVER_NOTICE_TYPE, sessionId) ? undefined : message;
   });
 }
