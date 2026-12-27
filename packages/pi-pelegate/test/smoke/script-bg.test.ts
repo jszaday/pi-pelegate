@@ -16,6 +16,7 @@ import {
   BG_FINAL_PREFIX,
   BG_UNEXPECTED,
   decideBg,
+  LEFTOVER_ATTEMPTS,
   leftoverCheckCommand,
   leftoverCommand,
   LEFTOVERS_OK,
@@ -109,15 +110,42 @@ test("#58: the worker adopts one leftover, checks both, then kills the adopted o
     name: "bg_kill",
     arguments: { id: "bg2" },
   });
-  // Negative controls: no report to adopt from, and a refused adoption, end the turn.
-  assert.deepEqual(call(toolResult("bash", "adopt-pid 11\nleave-pid 12")), {
-    type: "text",
-    text: NOTED,
-  });
+  // Negative control: a refused adoption ends the turn.
   assert.deepEqual(call(leftoverResult, toolResult("bg_adopt", "refused"), checkResult), {
     type: "text",
     text: NOTED,
   });
+});
+
+test("#58: the worker repeats its leftovers while no result reports them", () => {
+  const unreported = (a: number, b: number) =>
+    toolResult(
+      "bash",
+      `adopt-pid ${a}\nleave-pid ${b}\n\nThe scan for processes left running by this command did not finish in time; bg_status with id bg1 shows them if there are any.`,
+    );
+  const call = (...history: ScriptMessage[]) => decideBg(1, [user("task"), ...history], LOG)[0];
+  assert.deepEqual(call(unreported(21, 22)), {
+    type: "toolCall",
+    name: "bash",
+    arguments: {
+      command: `kill 21 22 2>/dev/null; sleep 1; ${leftoverCommand(LOG)}`,
+      description: "smoke leftovers",
+    },
+  });
+  // The report of the repeated pair is the one acted on.
+  assert.deepEqual(call(unreported(21, 22), leftoverResult), {
+    type: "toolCall",
+    name: "bg_adopt",
+    arguments: { id: "bg1", pid: 11 },
+  });
+  assert.deepEqual(call(unreported(21, 22), leftoverResult, adoptResult), {
+    type: "toolCall",
+    name: "bash",
+    arguments: { command: leftoverCheckCommand(LOG, "11", "12"), description: "smoke check" },
+  });
+  // Negative control: the repeats are bounded.
+  const never = Array.from({ length: LEFTOVER_ATTEMPTS }, () => unreported(21, 22));
+  assert.deepEqual(call(...never), { type: "text", text: NOTED });
 });
 
 test("the worker starts a background task that traps TERM and logs a clean exit", () => {

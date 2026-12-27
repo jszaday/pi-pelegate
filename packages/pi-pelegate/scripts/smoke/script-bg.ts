@@ -9,6 +9,9 @@
 //   fails on it; the text deliberately lacks BG_FINAL_PREFIX).
 // - root, last is the tool result of stop_agent: the final report, carrying the stop report.
 // - worker, first user message: start two processes that outlive their bash task.
+// - worker, when that result carries no leftover report (pi-bg drops it when its scan takes longer
+//   than 250 ms): kill the two and start a new pair, a few times. Reading the report with bg_status
+//   instead would not do: pi-bg stops only what a result or notification reported.
 // - worker, then, by the last tool result: adopt the first one with bg_adopt, leave the second
 //   (#58: pelegate's child default stops it), record in the log which of the two is still alive,
 //   kill the adopted one, and start a background task that traps TERM and logs a clean exit.
@@ -24,6 +27,8 @@ export const BG_UNEXPECTED = "Unexpected: the worker's result carried no running
 export const NOT_FINAL = "this result is not final";
 /** What the worker's check writes when adoption and the stop policy both worked. */
 export const LEFTOVERS_OK = "leftovers-checked adopted=alive left=gone";
+/** How often the worker starts its leftovers while no result reports them. */
+export const LEFTOVER_ATTEMPTS = 5;
 export const WORKER_DONE = "Started the task; leaving it running on purpose.";
 
 /**
@@ -100,9 +105,10 @@ export function decideBg(
     .filter((m) => m.role === "toolResult")
     .map(textOf)
     .join("\n");
-  const adopted = /^adopt-pid (\d+)$/mu.exec(results)?.[1];
-  const left = /^leave-pid (\d+)$/mu.exec(results)?.[1];
-  const from = /\(id (bg\d+) and the pid\)/u.exec(results)?.[1];
+  // The last attempt's pids: a repeated one has killed those before it.
+  const pids = [...results.matchAll(/^adopt-pid (\d+)$/gmu)];
+  const adopted = pids.at(-1)?.[1];
+  const left = [...results.matchAll(/^leave-pid (\d+)$/gmu)].at(-1)?.[1];
   if (last.toolName === "bg_kill")
     return [bash(taskCommand(logFile), "smoke task", { run_in_background: true })];
   if (last.toolName === "bg_adopt") {
@@ -113,9 +119,18 @@ export function decideBg(
       const task = /Adopted pid \d+ of bg\d+ as (bg\d+)\./u.exec(results)?.[1];
       if (task) return [{ type: "toolCall", name: "bg_kill", arguments: { id: task } }];
     } else if (text.includes("adopt-pid")) {
+      const from = /\(id (bg\d+) and the pid\)/u.exec(text)?.[1];
       if (adopted && from)
         return [
           { type: "toolCall", name: "bg_adopt", arguments: { id: from, pid: Number(adopted) } },
+        ];
+      if (adopted && left && pids.length < LEFTOVER_ATTEMPTS)
+        return [
+          bash(
+            // The pause lets the late scan end, so that the next one does not wait behind it.
+            `kill ${adopted} ${left} 2>/dev/null; sleep 1; ${leftoverCommand(logFile)}`,
+            "smoke leftovers",
+          ),
         ];
     } else return [{ type: "text", text: WORKER_DONE }];
   }
