@@ -37,12 +37,13 @@
 // - A record the store cannot read (corrupt JSON, schema mismatch, over its size limit) is moved
 //   by `list` into `<mailbox>/rejected/` (`onInvalid`), so it never holds back the later records of
 //   its mailbox, and it is never marked processed. Each quarantined record is reported to the owner
-//   exactly once, after the listing, with one alert and one attention notice naming the agent, the
-//   record kind and file, the cause, where the file now is, and the action. The report is best
-//   effort: the file has moved, so a later pass cannot see it again, and a crash between the move
-//   and the report leaves it unreported, but still in `rejected/` where it can be inspected; a
-//   persisted pending-report list was judged not worth its cost for a record that is already
-//   isolated. A listing that throws for another reason (an unreadable directory, a failed
+//   at least once, after the listing, with one alert and one attention notice naming the agent, the
+//   record kind and file, the cause, where the file now is, and the action. The store notes the
+//   file as unreported before it moves it, and the note is removed only on the attention notice's
+//   receipt. A run's first pass over a mailbox reports the notes an earlier run left (a crash, a
+//   failed delivery, a stop before the receipt), so a normal poll lists no `rejected/`. A crash
+//   between the receipt and the removal repeats the report once at the next start, as does a second
+//   process on this session id that starts before the receipt. A listing that throws for another reason (an unreadable directory, a failed
 //   rename) still makes the loop survive, with one alert and one attention notice per distinct
 //   problem (FM-07), and the mailbox resumes when the problem is fixed.
 // - Marks land in sequence order per mailbox: each delivered record joins that mailbox's queue and
@@ -183,6 +184,8 @@ class Run {
   readonly flushing = new Set<MailboxId>();
   /** Flushes in progress, so stop() leaves no saved-but-unfinished mark behind. */
   readonly flushes = new Set<Promise<void>>();
+  /** Mailboxes whose unreported quarantined files this run has looked for. */
+  readonly recovered = new Set<MailboxId>();
   /** Open problem per mailbox, so a repeated failure is reported once. */
   readonly problems = new Map<MailboxId, string>();
   /** This owner's mailboxes, as the last walk or a notice found them. */
@@ -507,7 +510,6 @@ export class OwnerWatcher implements Lifecycle {
     }
   }
 
-  // TODO(#53): the quarantine report is best effort; a crash after the move into rejected/ leaves it unreported.
   #drainMailbox(run: Run, mailbox: MailboxId): void {
     const { store, identity } = this.#deps;
     // Our owner is stopping us and our subtree (the stop fence): hold our children's records, so
@@ -540,6 +542,9 @@ export class OwnerWatcher implements Lifecycle {
       run.runIds.set(mailbox, state.runId);
     }
 
+    // Before the listing, so what it quarantines is not reported twice.
+    this.#reportLeftover(run, mailbox, label);
+
     let records: StoredRecord[];
     const rejected: RejectedRecord[] = [];
     try {
@@ -548,11 +553,11 @@ export class OwnerWatcher implements Lifecycle {
         onInvalid: (record) => rejected.push(record),
       });
     } catch (error) {
-      this.#reportRejected(label, rejected);
+      this.#reportRejected(mailbox, label, rejected);
       this.#reportProblem(run, mailbox, label, "", errorText(error));
       return;
     }
-    this.#reportRejected(label, rejected);
+    this.#reportRejected(mailbox, label, rejected);
     this.#dropVanished(run, mailbox, records);
     if (records.length === 0) {
       run.problems.delete(mailbox);
@@ -920,8 +925,27 @@ export class OwnerWatcher implements Lifecycle {
     }
   }
 
+  /** Reports the quarantined files an earlier run did not see delivered; once per mailbox and run. */
+  #reportLeftover(run: Run, mailbox: MailboxId, label: string): void {
+    if (run.recovered.has(mailbox)) return;
+    run.recovered.add(mailbox);
+    let leftover: RejectedRecord[];
+    try {
+      leftover = this.#deps.store.unreportedRejections(mailbox);
+    } catch (error) {
+      const text = `Agent "${label}" has a quarantined record pelegate could not report, because its note cannot be read. Inspect the agent's rejected/ directory, delete the note the error names, and resume or restart this session if other notes remain. ${QUOTED_CAUSE} Error: ${errorText(error)}`;
+      this.#deps.logger.error("owner watcher: could not read the unreported quarantine notes", {
+        label,
+        error: errorText(error),
+      });
+      this.#notify(label, text);
+      return;
+    }
+    this.#reportRejected(mailbox, label, leftover);
+  }
+
   /** One alert and one attention notice per quarantined record; see the header. */
-  #reportRejected(label: string, rejected: readonly RejectedRecord[]): void {
+  #reportRejected(mailbox: MailboxId, label: string, rejected: readonly RejectedRecord[]): void {
     for (const r of rejected) {
       const text = `Agent "${label}" wrote a ${r.kind} record (${r.file}) that pelegate could not read. The file was moved to ${r.quarantinedTo}, so that ${r.kind} (a result or message from the child) was lost. Inspect the file, then ask the agent to send it again, or resume or stop the agent; its other messages are delivered as normal. ${QUOTED_CAUSE} Cause: ${r.cause}`;
       this.#deps.logger.error("owner watcher: quarantined an unreadable mailbox record", {
@@ -929,17 +953,35 @@ export class OwnerWatcher implements Lifecycle {
         file: r.file,
         cause: r.cause,
       });
-      this.#notify(label, text);
+      this.#notify(label, text, () => this.#markReported(mailbox, r.quarantinedTo));
+    }
+  }
+
+  #markReported(mailbox: MailboxId, quarantinedTo: string): void {
+    try {
+      this.#deps.store.markRejectionReported(mailbox, quarantinedTo);
+    } catch (error) {
+      this.#deps.logger.warn(
+        "owner watcher: could not remove a quarantine note, so the record is reported again at the next start; fix what the error names",
+        { quarantinedTo, error: errorText(error) },
+      );
     }
   }
 
   /** `message` may quote the record a child wrote, so it is kept to one line with no live tag. */
-  #notify(label: string, message: string): void {
+  #notify(label: string, message: string, onDelivered?: () => void): void {
     const { notifier, logger } = this.#deps;
     const text = inlineText(message);
     notifier.alert(text, "error");
     try {
-      notifier.deliver({ kind: "attention", from: label, wake: true, content: text });
+      notifier.deliver(
+        { kind: "attention", from: label, wake: true, content: text },
+        onDelivered,
+        (error) =>
+          logger.warn("owner watcher: the attention notice was not delivered", {
+            error: errorText(error),
+          }),
+      );
     } catch (error) {
       logger.warn("owner watcher: could not deliver the attention notice", {
         error: errorText(error),

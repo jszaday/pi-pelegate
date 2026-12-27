@@ -582,7 +582,9 @@ test("list quarantines a schema-invalid and an over-limit record the same way", 
       /stop_agent|permanently/,
       "only a too-large record says so",
     );
-    assert.deepEqual(readdirSync(join(mb, "rejected")).length, 2);
+    const kept = readdirSync(join(mb, "rejected"));
+    assert.equal(kept.filter((name) => name.endsWith(".json")).length, 2);
+    assert.equal(kept.filter((name) => name.endsWith(".json.unreported")).length, 2);
   } finally {
     tight.cleanup();
   }

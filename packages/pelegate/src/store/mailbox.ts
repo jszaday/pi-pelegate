@@ -17,7 +17,7 @@ import {
 } from "node:fs";
 import { lstat as lstatAsync, readdir as readdirAsync, rm as rmAsync } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
-import type { TSchema } from "typebox";
+import { Type, type TSchema } from "typebox";
 import { tolerant } from "./tolerant.ts";
 import { Value } from "typebox/value";
 import type { AnyKindDef } from "../kinds/contract.ts";
@@ -93,6 +93,18 @@ const CLAIM_FILE = ".starting";
 const TOMBSTONE_PREFIX = ".removed.";
 /** Quarantine directory for record files `list` could not read; ignored by every listing and signature. */
 const REJECTED_DIR = "rejected";
+/**
+ * Suffix of the note beside a quarantined file whose report is not confirmed yet. It is written
+ * before the move, so no crash leaves a moved file without one; a note without its file is a move
+ * that did not happen and is ignored.
+ */
+const UNREPORTED_SUFFIX = ".unreported";
+const UnreportedNoteSchema = Type.Object({
+  kind: Type.String(),
+  file: Type.String(),
+  seq: Type.Integer(),
+  cause: Type.String(),
+});
 const SEQ_FILE = ".seq";
 /**
  * The sequence lock of a record directory (a kind directory for `append`, the mailbox directory for
@@ -810,15 +822,15 @@ export class FileMailboxStore implements MailboxStore {
       } catch (error) {
         if (!options.onInvalid || !(error instanceof MailboxError) || !isRejectable(error))
           throw error;
-        const quarantinedTo = this.#quarantine(path, file);
-        if (quarantinedTo === undefined) continue; // already gone: another reader moved or removed it
-        options.onInvalid({
+        const note = {
           kind: def.name as KindName,
           file: basename(file),
           seq,
           cause: rejectionCause(error, def),
-          quarantinedTo,
-        });
+        };
+        const quarantinedTo = this.#quarantine(path, file, note);
+        if (quarantinedTo === undefined) continue; // already gone: another reader moved or removed it
+        options.onInvalid({ ...note, quarantinedTo });
         continue;
       }
       if (record) out.push({ seq, record } as StoredRecord<K>);
@@ -865,13 +877,40 @@ export class FileMailboxStore implements MailboxStore {
     return found;
   }
 
-  /** Moves a record file into `<mailbox>/rejected/` by rename; undefined when it vanished meanwhile. */
-  #quarantine(mailboxPath: string, file: string): string | undefined {
+  unreportedRejections(mailbox: MailboxId): RejectedRecord[] {
+    const directory = join(this.#assertManaged(mailbox), REJECTED_DIR);
+    return unreportedNotes(directory).map(({ note, target }) => {
+      const path = join(directory, note);
+      const value = readValidated(
+        path,
+        UnreportedNoteSchema,
+        this.#o.settings().mailbox.protocolLimitBytes,
+      );
+      const read = value as Omit<RejectedRecord, "quarantinedTo">;
+      return { ...read, quarantinedTo: join(directory, target) };
+    });
+  }
+
+  markRejectionReported(mailbox: MailboxId, quarantinedTo: string): void {
+    const directory = join(this.#assertManaged(mailbox), REJECTED_DIR);
+    unlinkIfPresent(join(directory, `${basename(quarantinedTo)}${UNREPORTED_SUFFIX}`));
+  }
+
+  /**
+   * Moves a record file into `<mailbox>/rejected/` by rename, after noting beside its new place that
+   * it is unreported; undefined when it vanished meanwhile.
+   */
+  #quarantine(
+    mailboxPath: string,
+    file: string,
+    note: Omit<RejectedRecord, "quarantinedTo">,
+  ): string | undefined {
     const directory = join(mailboxPath, REJECTED_DIR);
     let target = join(directory, basename(file));
     try {
       this.#ensureDirectory(directory);
       if (existsSync(target)) target = `${target}.${randomUUID()}`;
+      writeFileAtomically(`${target}${UNREPORTED_SUFFIX}`, JSON.stringify(note));
       renameSync(file, target);
       const parsed = parseRecordFileName(basename(file));
       this.#announce(
@@ -887,7 +926,7 @@ export class FileMailboxStore implements MailboxStore {
       if (isNotFound(error)) return undefined;
       throw new MailboxError(
         "FILE_CORRUPT",
-        `${file} is unreadable and could not be moved to ${directory} (${(error as Error).message}); fix the permissions of both directories or delete the file by hand`,
+        `${file} is unreadable and could not be moved to ${directory} (${(error as Error).message}); fix the permissions of both directories, free disk space, or delete the file by hand`,
         { cause: error },
       );
     }
@@ -1591,6 +1630,15 @@ export class FileMailboxStore implements MailboxStore {
         .filter((def) => def.delivery.retention === "collected")
         .map((def) => def.storage.prefix),
     );
+    // A quarantined result the owner has not been told about is unprocessed too.
+    const unreported = unreportedNotes(join(path, REJECTED_DIR)).some(({ target }) => {
+      // The record's own name: a clash adds a suffix after it.
+      const original = parseRecordFileName(
+        target.slice(0, target.lastIndexOf(".json") + ".json".length),
+      );
+      return original !== undefined && protectedPrefixes.has(original.prefix);
+    });
+    if (unreported) return true;
     const ids = this.#readProcessed(mailbox, "owner");
     const processed = new Set(ids);
     const forgetting = ids.length >= this.#o.settings().mailbox.processedIdLimit;
@@ -1668,6 +1716,24 @@ function listNames(directory: string): string[] {
     if (isNotFound(error)) return [];
     throw error;
   }
+}
+
+/** The unreported notes in a `rejected/` directory whose file is there, oldest record first. */
+function unreportedNotes(directory: string): { note: string; target: string }[] {
+  let names: string[];
+  try {
+    names = listNames(directory);
+  } catch (error) {
+    // Not a directory: nothing was ever moved there, and the quarantine itself reports it.
+    if ((error as NodeJS.ErrnoException).code === "ENOTDIR") return [];
+    throw error;
+  }
+  const present = new Set(names);
+  return names
+    .filter((name) => name.endsWith(UNREPORTED_SUFFIX))
+    .sort()
+    .map((note) => ({ note, target: note.slice(0, -UNREPORTED_SUFFIX.length) }))
+    .filter(({ target }) => present.has(target));
 }
 
 function unlinkIfPresent(path: string): void {
