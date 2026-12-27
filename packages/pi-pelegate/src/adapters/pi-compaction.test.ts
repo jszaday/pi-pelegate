@@ -137,8 +137,16 @@ async function world(t: TestContext, contextWindow = 200_000) {
   };
 }
 
-/** Long enough for a wrongly started turn to reach the scripted model. */
-const reachModel = () => new Promise((resolve) => setTimeout(resolve, 100));
+/**
+ * Lets everything a wrongly started turn needs run before an absence is asserted. Counted in event-loop
+ * turns, not time, so load changes nothing: the session and the scripted model are in memory, and a turn
+ * started by a send reaches the model within one turn (checked by breaking the hold: it then fails).
+ * pi's `waitForIdle` is no help here, since it also waits for the held compaction itself.
+ */
+const SETTLE_TURNS = 50;
+async function reachModel(): Promise<void> {
+  for (let i = 0; i < SETTLE_TURNS; i++) await new Promise((resolve) => setImmediate(resolve));
+}
 
 const firstReply = (session: Awaited<ReturnType<typeof world>>["session"]) =>
   session.sessionManager
