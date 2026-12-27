@@ -142,6 +142,7 @@ function scenarios(wake: OpenChildWake): void {
     const h = await harness(t, wake);
     await h.begin();
     const a = await h.delegate("kid-a");
+    h.killWatch(); // or the waiting watch may take the report before the stop does
     await h.taken(a, await h.report(a, "REPORT-A"));
     assert.match(h.hookStop("first answer") ?? "", /REPORT-A/);
     return h;
