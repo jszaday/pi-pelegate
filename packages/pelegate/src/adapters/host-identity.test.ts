@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -16,6 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { HOST_ID_RULE } from "../journal/format.ts";
+import { waitFor } from "../../test/support/wait.ts";
 import { resolveHostIdentity, type HostIdentityResult } from "./host-identity.ts";
 
 const MODE_BITS = 0o777;
@@ -23,7 +25,6 @@ const ID_RE = /^[0-9a-f]{32}$/;
 const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
 const CHILD = new URL("./host-identity-child.fixture.ts", import.meta.url).pathname;
 const RACERS = 8;
-const START_DELAY_MS = 600;
 
 function withHome(fn: (home: string, stateDir: string) => void | Promise<void>) {
   return async () => {
@@ -100,24 +101,52 @@ test(
 test(
   "host identity: a creation race of real processes agrees on one identifier and leaves no temporary file",
   withHome(async (home, dir) => {
-    const startAt = String(Date.now() + START_DELAY_MS);
+    // Every racer writes `ready-<n>` once loaded and waits for `go`, so the race starts only when all
+    // are waiting, however late a loaded machine starts one.
+    const gateDir = mkdtempSync(join(tmpdir(), "pelegate-host-gate-"));
+    const gate = join(gateDir, "go");
+    const children: ChildProcess[] = [];
+    const exited: string[] = [];
     const runs = Array.from(
       { length: RACERS },
-      () =>
+      (_, i) =>
         new Promise<HostIdentityResult>((resolve, reject) => {
-          const child = spawn(process.execPath, [CHILD, home, "racehost", startAt], {
-            stdio: ["ignore", "pipe", "inherit"],
-          });
+          const child = spawn(
+            process.execPath,
+            [CHILD, home, "racehost", join(gateDir, `ready-${i}`), gate],
+            { stdio: ["ignore", "pipe", "inherit"] },
+          );
+          children.push(child);
           let out = "";
           child.stdout.on("data", (chunk: Buffer) => (out += chunk.toString()));
           child.on("error", reject);
           child.on("close", (code) => {
-            if (code !== 0) reject(new Error(`racer exited ${code}`));
-            else resolve(JSON.parse(out) as HostIdentityResult);
+            if (code !== 0) {
+              exited.push(`racer ${i} exited ${code}`);
+              reject(new Error(`racer exited ${code}`));
+            } else resolve(JSON.parse(out) as HostIdentityResult);
           });
         }),
     );
+    for (const run of runs) run.catch(() => undefined); // reported once, below
+    try {
+      await waitFor(
+        () =>
+          exited.length > 0 ||
+          Array.from({ length: RACERS }, (_, i) => join(gateDir, `ready-${i}`)).every((f) =>
+            existsSync(f),
+          ),
+        { what: `all ${RACERS} racers to be ready at the gate` },
+      );
+      assert.deepEqual(exited, [], "a racer died before the gate opened");
+      writeFileSync(gate, "");
+    } catch (error) {
+      for (const child of children) child.kill("SIGKILL");
+      rmSync(gateDir, { recursive: true, force: true });
+      throw error;
+    }
     const results = await Promise.all(runs);
+    rmSync(gateDir, { recursive: true, force: true }); // after the racers exit: they poll for the gate file
     const ids = new Set<string>();
     for (const r of results) {
       assert.ok(r.ok, JSON.stringify(r));

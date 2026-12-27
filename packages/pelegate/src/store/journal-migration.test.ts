@@ -4,12 +4,13 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { nodeJournalFs } from "../journal/fs.ts";
 import { bump, migrate, type BumpResult, type MigrationResult } from "../journal/migration.ts";
+import { waitFor } from "../../test/support/wait.ts";
 import { createMigrationLock, journalMigrationLockPath } from "./journal-lock.ts";
 
 const FIXTURE = new URL("./journal-migration-child.fixture.ts", import.meta.url).pathname;
@@ -17,7 +18,6 @@ const HOST = "host-a";
 const TICKET_WAIT_MS = 1000;
 const RETRY_MS = 5;
 const RACERS = 3;
-const START_DELAY_MS = 500;
 const MIGRATE_STEPS = [1, 2, 3, 4, 5, 6];
 const BUMP_STEPS = [1, 2, 3, 4, 5];
 const EPOCH = /^[0-9a-f]{32}$/;
@@ -40,7 +40,8 @@ type ChildArgs = {
   blockAt?: number;
   expectedEpoch?: string;
   retryMs?: number;
-  startAt?: number;
+  ready?: string;
+  gate?: string;
 };
 
 function start(l: Layout, extra: ChildArgs): { child: ChildProcess; lines: Promise<string[]> } {
@@ -92,11 +93,36 @@ async function killAt(l: Layout, extra: ChildArgs & { blockAt: number }): Promis
   assert.ok(child.killed && child.exitCode === null, "the fixture was killed, not finished");
 }
 
-async function finished<T>(l: Layout, extra: ChildArgs): Promise<T> {
-  const lines = await start(l, extra).lines;
+function resultOf<T>(lines: string[]): T {
   const last = lines.find((line) => line.startsWith("result "));
   assert.ok(last, `no result line in ${JSON.stringify(lines)}`);
   return JSON.parse(last.slice("result ".length)) as T;
+}
+
+/**
+ * Starts `count` fixtures that each write `ready-<n>` once loaded and wait for the gate, opens the
+ * gate when all are waiting (however late a loaded machine starts one) and returns their results.
+ */
+async function raced<T>(l: Layout, count: number, extra: ChildArgs): Promise<T[]> {
+  const gateDir = mkdtempSync(join(tmpdir(), "pelegate-journal-migration-gate-"));
+  roots.push(gateDir);
+  const gate = join(gateDir, "go");
+  const ready = Array.from({ length: count }, (_, i) => join(gateDir, `ready-${i}`));
+  const runs = ready.map((file) => start(l, { ...extra, ready: file, gate }));
+  const exited: string[] = [];
+  for (const [i, run] of runs.entries())
+    run.lines.catch((error: unknown) => exited.push(`fixture ${i}: ${String(error)}`));
+  try {
+    await waitFor(() => exited.length > 0 || ready.every((f) => existsSync(f)), {
+      what: `all ${count} fixtures to be ready at the gate`,
+    });
+    assert.deepEqual(exited, [], "a fixture died before the gate opened");
+  } catch (error) {
+    for (const run of runs) run.child.kill("SIGKILL");
+    throw error;
+  }
+  writeFileSync(gate, "");
+  return (await Promise.all(runs.map((run) => run.lines))).map((lines) => resultOf<T>(lines));
 }
 
 const runIn = (l: Layout) => ({
@@ -194,16 +220,10 @@ test("a bump killed before each step leaves the expected state, and a fresh bump
 
 test("concurrent migrators converge to one epoch and exactly one of them migrates", async () => {
   const l = layout();
-  const startAt = Date.now() + START_DELAY_MS;
-  const results = await Promise.all(
-    Array.from({ length: RACERS }, () =>
-      finished<{ status: string; migrated: boolean }>(l, {
-        mode: "migrate",
-        retryMs: RETRY_MS,
-        startAt,
-      }),
-    ),
-  );
+  const results = await raced<{ status: string; migrated: boolean }>(l, RACERS, {
+    mode: "migrate",
+    retryMs: RETRY_MS,
+  });
   assert.deepEqual(
     results.map((r) => r.status),
     Array(RACERS).fill("ready"),
@@ -217,17 +237,11 @@ test("concurrent bumpers with one expected epoch produce exactly one bump", asyn
   const l = layout();
   assert.equal(migrate(runIn(l)).status, "ready");
   const old = marker(l).epoch;
-  const startAt = Date.now() + START_DELAY_MS;
-  const results = await Promise.all(
-    Array.from({ length: RACERS }, () =>
-      finished<{ status: string; epoch: string }>(l, {
-        mode: "bump",
-        expectedEpoch: old,
-        retryMs: RETRY_MS,
-        startAt,
-      }),
-    ),
-  );
+  const results = await raced<{ status: string; epoch: string }>(l, RACERS, {
+    mode: "bump",
+    expectedEpoch: old,
+    retryMs: RETRY_MS,
+  });
   assert.equal(results.filter((r) => r.status === "bumped").length, 1);
   assert.equal(results.filter((r) => r.status === "already-bumped").length, RACERS - 1);
   const m = marker(l);
