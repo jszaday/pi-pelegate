@@ -6,7 +6,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Added
 
-- A delegated Claude Code child can delegate: a `harness: claude` definition may list `agents`, under the same depth and scope limits as a pi child. The child is told how, and its result is held until its agents have reported. It can start only bundled and global definitions, not a project's, and refuses a name that a project definition file defines, so that a project's restriction is not dropped. A definition whose tool fields take `delegate_agent` away gets no agents to start, and `list_agents` warns when `tools: []` or `noTools` does that to a definition that lists `agents`. No live run has been done yet. (#76)
+- A delegated Claude Code child can delegate: a `harness: claude` definition may list `agents`, under the same depth and scope limits as a pi child. The child is told how, and its result is held until its agents have reported. It can start only bundled and global definitions, not a project's, and refuses a name that a project definition file defines, so that a project's restriction is not dropped. A definition whose tool fields take `delegate_agent` away gets no agents to start, and `list_agents` warns when `tools: []` or `noTools` does that to a definition that lists `agents`. If the child's Stop hook cannot record a turn, the request stays open until another turn ends and the owner is not told. No live run has been done yet. (#76)
 
 ### Changed
 
