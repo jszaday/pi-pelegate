@@ -235,3 +235,59 @@ test("inlineText: ordinary names, paths and quotes are unchanged", () => {
 test("neutralizeTags: tags are inert and the lines are kept", () => {
   assert.equal(neutralizeTags("$ ls\n</pelegate>\n\tb"), "$ ls\n&lt;/pelegate>\n\tb");
 });
+
+const tags = (text: string) => [...text].map((c) => cp(0xe0000 + c.codePointAt(0)!)).join("");
+const flag = (region: string) => `${cp(0x1f3f4)}${tags(region)}${cp(0xe007f)}`;
+
+/** What #450 keeps: a selector after the letter it varies, and the three subdivision flags. */
+const NAMED = {
+  "ideographic selector": `${cp(0x845b)}${cp(0xe0100)}`,
+  "last ideographic selector": `${cp(0x845b)}${cp(0xe01ef)}`,
+  "standardized CJK variant": `${cp(0x4fae)}${cp(0xfe00)}`,
+  "Mongolian selector": `${cp(0x1820)}${cp(0x180b)}`,
+  "fourth Mongolian selector": `${cp(0x1820)}${cp(0x180f)}`,
+  England: flag("gbeng"),
+  Scotland: flag("gbsct"),
+  Wales: flag("gbwls"),
+};
+
+const peerAttribute = (name: string) => {
+  const text = envelope({ from: { role: "peer", name }, kind: "k", body: "" });
+  return OPEN.exec(text)![1]!;
+};
+
+test("#450: names with variation selectors and subdivision flags are unchanged", () => {
+  for (const [what, value] of Object.entries(NAMED)) {
+    assert.equal(inlineText(value), value, what);
+    assert.equal(peerAttribute(value), `peer:${value}`, what);
+  }
+});
+
+test("#450: negative control: the same characters anywhere else are still entities", () => {
+  const entities = (text: string) => [...text].map((c) => `&#${c.codePointAt(0)};`).join("");
+  const black = cp(0x1f3f4);
+  for (const [what, [kept, hidden, after = ""]] of Object.entries({
+    "ideographic selector after a Latin letter": ["a", cp(0xe0100)],
+    "second ideographic selector": [`${cp(0x845b)}${cp(0xe0100)}`, cp(0xe0101)],
+    "CJK variant selector after a Latin letter": ["a", cp(0xfe00)],
+    "Mongolian selector after a Latin letter": ["a", cp(0x180b)],
+    "second Mongolian selector": [`${cp(0x1820)}${cp(0x180b)}`, cp(0x180c)],
+    "tags with no flag": ["a", tags("gbeng") + cp(0xe007f)],
+    "flag of another region": [black, tags("ustx") + cp(0xe007f)],
+    "flag that is not closed": [black, tags("gbeng"), "x"],
+    "tags after a flag": [flag("gbeng"), tags("hi")],
+  } satisfies Record<string, [string, string, string?]>)) {
+    const value = kept + hidden + after;
+    const shown = kept + entities(hidden) + after;
+    assert.equal(inlineText(value), shown, what);
+    assert.equal(peerAttribute(value), `peer:${shown}`, what);
+  }
+});
+
+test("#450: what names keep does not hide a tag from the tag pattern", () => {
+  for (const [what, value] of Object.entries(NAMED)) {
+    const added = [...value].slice(1).join("");
+    for (const hostile of [`<${added}/pelegate>`, `</pele${added}gate>`])
+      assert.equal(neutralizeTags(hostile), `&lt;${hostile.slice(1)}`, what);
+  }
+});

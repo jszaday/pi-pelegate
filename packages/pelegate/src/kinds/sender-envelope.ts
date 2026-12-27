@@ -14,7 +14,7 @@
 //   `from="owner"`, and that text is its assignment. Everything else keeps the full guard.
 // - The notice comes before the body, so it is read before any claim the body makes.
 // - Attribute values are XML-escaped, and characters that break a line, are invisible or reorder text
-//   become numeric entities (except the emoji selectors, see UNPRINTABLE), so a label or name cannot close the attribute or the tag, start a line
+//   become numeric entities (except what ordinary names need, see UNPRINTABLE), so a label or name cannot close the attribute or the tag, start a line
 //   of its own, or be displayed as something else.
 // - The body is neutralized, not rejected: every bracket that begins a `pelegate` tag, or something
 //   that reads as one (TAG_LIKE), is rewritten to `&lt;`, so the body can never open or close an
@@ -67,19 +67,31 @@ const ATTRIBUTE_ESCAPES: Record<string, string> = {
 /** Characters that show nothing: control, format (zero-width, bidirectional), fillers, Braille blank. */
 const INVISIBLE = String.raw`\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u{2800}`;
 
-// What a value on one line may not hold: invisible characters and line or paragraph separators. Four
-// that ordinary names need stay: the two joiners (emoji sequences, Persian and Indic spelling) and the
-// two selectors that pick the text or emoji form of a character. TAG_LIKE still sees through them.
-const UNPRINTABLE = String.raw`(?![\u{200c}\u{200d}\u{fe0e}\u{fe0f}])[${INVISIBLE}\p{Zl}\p{Zp}]`;
+// What a value on one line may not hold: invisible characters and line or paragraph separators. What
+// ordinary names need stays, and TAG_LIKE still sees through all of it:
+// - the two joiners (emoji sequences, Persian and Indic spelling);
+// - the two selectors that pick the text or emoji form of a character;
+// - one variation selector right after the letter it varies, a Han character or a Mongolian letter.
+//   A selector anywhere else, or a second one, shows nothing and could carry hidden data;
+// - the tag characters that spell the flags of England, Scotland and Wales, only as those whole
+//   sequences (FLAG). Tag characters mirror ASCII, so elsewhere they can hide text.
+const UNPRINTABLE = String.raw`(?![\u{200c}\u{200d}\u{fe0e}\u{fe0f}]|(?<=\p{Script=Han})[\u{fe00}-\u{fe02}\u{e0100}-\u{e01ef}]|(?<=(?![\u{180b}-\u{180f}])\p{Script=Mongolian})[\u{180b}-\u{180d}\u{180f}])[${INVISIBLE}\p{Zl}\p{Zp}]`;
+
+// A black flag, the tags of gbeng, gbsct or gbwls, and the cancel tag. Captured, so it is put back
+// whole; no other subdivision has an emoji flag in general use.
+const FLAG = String.raw`(\u{1f3f4}\u{e0067}\u{e0062}(?:\u{e0065}\u{e006e}\u{e0067}|\u{e0073}\u{e0063}\u{e0074}|\u{e0077}\u{e006c}\u{e0073})\u{e007f})`;
 
 // The wide and small forms of < > and " are escaped too: they read as the character they stand for.
 const ATTRIBUTE_UNSAFE = new RegExp(
-  String.raw`[&<>"'\u{ff1c}\u{fe64}\u{ff1e}\u{fe65}\u{ff02}]|${UNPRINTABLE}`,
+  String.raw`${FLAG}|[&<>"'\u{ff1c}\u{fe64}\u{ff1e}\u{fe65}\u{ff02}]|${UNPRINTABLE}`,
   "gu",
 );
 
 const escapeAttribute = (value: string): string =>
-  value.replace(ATTRIBUTE_UNSAFE, (c) => ATTRIBUTE_ESCAPES[c] ?? `&#${c.codePointAt(0)};`);
+  value.replace(
+    ATTRIBUTE_UNSAFE,
+    (c, flag?: string) => flag ?? ATTRIBUTE_ESCAPES[c] ?? `&#${c.codePointAt(0)};`,
+  );
 
 // What reads as the start of a `pelegate` tag: a bracket (also in its wide or small form), then any
 // run of space, slashes, backslashes and characters that show nothing, then the name in any case,
@@ -105,7 +117,7 @@ const TAG_LIKE = new RegExp(
   "gu",
 );
 
-const UNPRINTABLE_ANY = new RegExp(UNPRINTABLE, "gu");
+const UNPRINTABLE_ANY = new RegExp(`${FLAG}|${UNPRINTABLE}`, "gu");
 
 /**
  * `text` with every `pelegate` tag made inert and its lines kept: for text of another session that
@@ -118,11 +130,14 @@ export function neutralizeTags(text: string): string {
 /**
  * `text` as part of one line that pelegate writes itself: tags are inert, and line breaks and
  * invisible characters are numeric entities. For names, directories and other short values that
- * another session chose. Quotes, `&` and the joiners in emoji and Persian or Indic names are kept, and
+ * another session chose. Quotes, `&` and what ordinary names need (see UNPRINTABLE) are kept, and
  * applying it twice is the same as once.
  */
 export function inlineText(text: string): string {
-  return neutralizeTags(text).replace(UNPRINTABLE_ANY, (c) => `&#${c.codePointAt(0)};`);
+  return neutralizeTags(text).replace(
+    UNPRINTABLE_ANY,
+    (c, flag?: string) => flag ?? `&#${c.codePointAt(0)};`,
+  );
 }
 
 function senderAttribute(from: EnvelopeSender): string {
