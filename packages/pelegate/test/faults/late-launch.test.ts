@@ -240,6 +240,109 @@ for (const ran of ["finished", "failed", "started"] as const)
       );
     });
 
+// ---- the reply is lost and hc.list shows the terminal of the run ---------------------------------
+
+type Ran = "nothing" | "finished" | "failed" | "started";
+
+/** `terminal.run` is performed, its child gets as far as `ran`, and only the reply is lost. */
+function loseReplyListed(world: LifecycleWorld, ran: Ran, terminal: "finished" | "live") {
+  const hc = world.w.hc;
+  const run = hc.run.bind(hc);
+  hc.run = async (p, signal) => {
+    if (ran === "nothing") world.childMode = "silent";
+    const made = await run(p, signal);
+    hc.run = run;
+    world.childMode = "run";
+    if (ran !== "nothing") {
+      const child = world.children.at(-1)!;
+      await child.startup;
+      await world.flush();
+      if (ran === "finished") await child.finish("the answer");
+      if (ran === "failed") {
+        child.session.settle({ aborted: false, error: "boom" });
+        await child.runtime.whenIdle();
+      }
+    }
+    if (terminal === "finished") hc.exit(made.address);
+    await world.settle();
+    throw makeHcError("timeout", "terminal.run exceeded hc.callTimeoutMs", {
+      method: "terminal.run",
+    });
+  };
+}
+
+async function failListed(
+  world: LifecycleWorld,
+  mode: "launch" | "resume",
+  ran: Ran,
+  terminal: "finished" | "live",
+) {
+  if (mode === "resume") {
+    expectOk(
+      await world.drive(
+        world.owner.delegation.delegate({ definition: "scout", task: "one", label: "late" }),
+      ),
+    );
+    const first = world.child("late");
+    await first.startup;
+    await first.finish("first answer");
+    await world.flush(8);
+  }
+  loseReplyListed(world, ran, terminal);
+  const error = expectFailure(
+    mode === "resume"
+      ? await world.drive(world.owner.delegation.resume({ session: "result:late#1", task: "two" }))
+      : await delegate(world),
+    "launch_failed",
+  );
+  await world.flush(8);
+  return error;
+}
+
+for (const mode of ["launch", "resume"] as const) {
+  const earlier = mode === "resume" ? 1 : 0;
+
+  for (const [ran, terminal] of [
+    ["finished", "finished"],
+    ["failed", "finished"],
+    ["finished", "live"],
+    ["failed", "live"],
+  ] as const)
+    test(`a lost reply keeps the result of a child that ${ran}, terminal ${terminal} (${mode})`, async (t) => {
+      const world = await startedWorld(t);
+      const error = await failListed(world, mode, ran, terminal);
+      assert.match(error.message, /The agent ran/);
+      assert.match(error.message, /result is kept and reaches you as a result:late message/);
+      assert.match(error.message, /inspect_agent late/);
+      assert.doesNotMatch(error.message, /refuses to start|nothing is left|runs no task/);
+      assert.match(error.action, /list_agents/);
+      assert.equal(recordsOf(world, "late", "result").length, earlier + 1);
+      assert.equal(world.seenOf("result").length, earlier + 1, "the owner gets the result");
+      assert.equal((await world.knownTerminals()).length, 0, "the terminal is cleaned up");
+    });
+
+  test(`a lost reply after a child that only started and ended keeps its mailbox (${mode})`, async (t) => {
+    const world = await startedWorld(t);
+    const error = await failListed(world, mode, "started", "finished");
+    assert.match(error.message, /The agent ran/);
+    assert.match(error.message, /It left no result/);
+    assert.equal(recordsOf(world, "late", "request").length, earlier + 1);
+  });
+
+  test(`a terminal that ended before its child wrote anything is cleaned up (${mode})`, async (t) => {
+    const world = await startedWorld(t);
+    const error = await failListed(world, mode, "nothing", "finished");
+    assert.doesNotMatch(error.message, /The agent ran/);
+    assert.equal((await world.knownTerminals()).length, 0);
+    if (mode === "launch") assert.equal(mailboxes(world).length, 0);
+    else {
+      assert.equal(recordsOf(world, "late", "request").length, 1);
+      assert.equal(recordsOf(world, "late", "result").length, 1);
+      assert.equal(entryOf(world, "late")!.state.lifecycle, "settled");
+    }
+  });
+}
+
 test("a result the owner wrote for a missing child is no sign that it ran", async (t) => {
   const world = await startedWorld(t);
   const hc = world.w.hc;
