@@ -60,6 +60,7 @@ export function readMailboxView(
   // in sequence order, so those sent before the last one it accepted are done too. A refusal shows
   // no such thing (stale records are refused ahead of the deliveries of the same pass), nor does an
   // approval answer, which overtakes held records and is left out of VIEW_KINDS for that reason.
+  // TODO(#466): `lastAck` holds only the latest acknowledgement, so a refusal or approval answer after the accepted record brings the earlier one back.
   const last = state.lastAck;
   const acceptedSeq = last?.accepted
     ? records.find((s) => s.record.id === last.recordId)?.seq
