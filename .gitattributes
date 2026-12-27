@@ -1,0 +1,2 @@
+# The format check expects LF, also in a checkout on Windows.
+* text=auto eol=lf

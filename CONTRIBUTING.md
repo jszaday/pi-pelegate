@@ -5,12 +5,21 @@ Read [AGENTS.md](AGENTS.md) first: it holds the rules specific to this repositor
 Everyone taking part in this project, in issues, pull requests and discussions, is expected to follow the [code of conduct](CODE_OF_CONDUCT.md).
 
 - **Don't edit `CHANGELOG.md`.** Describe the user-visible change in the PR description and a maintainer adds the entry when merging. This keeps open PRs from conflicting with each other.
+- **Report suspected vulnerabilities privately**, as [SECURITY.md](SECURITY.md) says, not in an issue or a pull request.
 
 ## Claiming an issue
 
-An issue with an assignee is being worked on. An unassigned one is free: comment on it before you start, and a maintainer assigns it to you. If you can't finish, say so there, so that someone else can take it.
+An issue with an assignee is being worked on. An unassigned one is free unless someone has already claimed it in a comment: comment on it before you start, and a maintainer assigns it to you. If you can't finish, say so there, so that someone else can take it.
 
 Maintainers and their agents assign an issue before starting on it, or when filing it if they mean to fix it the same day, and unassign it when the work stops or is deferred. If two people still end up with the same fix, the maintainer explains which version is merged and why, and credits what is used from the other.
+
+## AI-assisted contributions
+
+They are welcome and held to the same bar, because review checks the change, not how it was produced. You are accountable for what you submit, so read it before you send it, and point your agent at [AGENTS.md](AGENTS.md).
+
+## Reviewing external PRs (maintainers)
+
+Reply promptly and thank the contributor. Put each point on the line it concerns, mostly as a question that leads to the reason, and mark small ones `(nit)`. Say when a gap comes from our issue rather than from their work, and don't fault anyone for a rule that is not written down in this repository. Offer to finish the change on their branch if they prefer; they stay the author of their commits. When a commit settles a point, reply `Fixed by <commit>.` and resolve the thread.
 
 ## Merging external PRs (maintainers)
 
@@ -22,6 +31,8 @@ Add the changelog entry from the PR description in a follow-up commit on `main`,
 npm ci
 npm run validate
 ```
+
+Development is supported on Linux and macOS. The tests use Unix sockets and symlinks, so `npm run validate` is not expected to pass on Windows. There, run the checks you can (WSL may work, but we don't test it), list the others in the PR, and use its CI result for them.
 
 On macOS, `npm run validate` and `npm run pack:smoke` work with the default `TMPDIR`: the tests and the smoke put paths that end in a Unix socket under a short real directory (`/tmp`, resolved), and `pack:smoke` runs the installed CLI without the caller's `PELEGATE_*` and `HC_*` variables, so both also pass from inside a delegated agent. No `TMPDIR` override or unsetting is needed.
 
