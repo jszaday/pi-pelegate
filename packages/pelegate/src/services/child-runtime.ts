@@ -931,8 +931,8 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     if (!bootstrap)
       throw new StartupFailure(
         "bootstrap",
-        "The mailbox has no bootstrap record; the owner writes it before launch.",
-        "Ask the owner to stop this agent and start it again.",
+        "The mailbox has no bootstrap record, so there is nothing to start from; the owner may have withdrawn this launch.",
+        "If it did, close this terminal; otherwise ask the owner to stop this agent and start it again.",
       );
     if ((bootstrap.version as number) !== RECORD_VERSION)
       throw new StartupFailure(
@@ -954,8 +954,8 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     )
       throw new StartupFailure(
         "bootstrap",
-        `The bootstrap record is for run ${bootstrap.runId} (${bootstrap.label}), not for run ${contract.runId} (${contract.label}).`,
-        "Ask the owner to stop this agent and start it again.",
+        `The bootstrap record is for run ${bootstrap.runId} (${bootstrap.label}), not for run ${contract.runId} (${contract.label}); the owner may have withdrawn this launch.`,
+        "If it did, close this terminal; otherwise ask the owner to stop this agent and start it again.",
       );
     return bootstrap;
   }

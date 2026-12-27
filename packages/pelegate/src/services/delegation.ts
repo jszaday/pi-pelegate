@@ -13,7 +13,8 @@
 //   4. any failure, abort or timeout rolls back through the shared `terminate` (no interrupt) and
 //      restores the mailbox, so nothing is left behind (A9). A cut-off `terminal.run` with no
 //      terminal to stop (hc may still create it, #158) revokes the launch: the mailbox is restored
-//      only under the startup claim, so a late child finds nothing to start from.
+//      only under the startup claim and only when nothing shows that this run started, so a late
+//      child finds nothing to start from and a child that already ran loses nothing.
 //
 // Decisions:
 // - Not a Lifecycle (R1 does not apply), but every wait goes through Clock and an AbortSignal, and
@@ -1223,13 +1224,21 @@ export class Delegation implements DelegationService {
     const base = failure ?? this.#aborted();
     // The echo mismatch says what to check; whether the launch is gone is known only now.
     let action = base.error.action;
-    if (r.echoMismatch && !rolled.notes.length)
+    const ran =
+      rolled.started === undefined
+        ? ""
+        : ` A child of this run had already started (${rolled.started}), so the launch was not withdrawn and its mailbox was kept. What it wrote for you is delivered as usual; run stop_agent for ${r.label} if it is still listed as working. Run id ${r.runId}.`;
+    if (ran)
+      action = "Check list_agents and inspect_agent before you give this task to anyone again.";
+    else if (r.echoMismatch && !rolled.notes.length)
       action = `${action} The launch was rolled back and nothing is left running.`;
-    // A revoked launch may still leave a terminal, so an abort cannot say nothing was left.
+    // An abort's own action says nothing was left, which neither notes nor a late terminal allow.
+    else if (aborted && rolled.notes.length)
+      action = "Follow the cleanup steps in the message before you call the tool again.";
     else if (aborted && rolled.revoked) action = "Call the tool again if you still want it.";
     return {
       ok: false,
-      error: { ...base.error, message: base.error.message + revoked + suffix, action },
+      error: { ...base.error, message: base.error.message + revoked + ran + suffix, action },
     };
   }
 
@@ -1257,10 +1266,15 @@ export class Delegation implements DelegationService {
    * Kills and removes whatever carries this run's label, then restores the mailbox. Runs without
    * the startup claim, so the invariant is: the mailbox is restored or removed only after
    * `terminate` proved every terminal dead (notes stay empty), or, when a cut-off run left no
-   * terminal to stop, under the claim, which proves no child holds it; otherwise it is kept.
-   * `revoked`: the latter happened, so a terminal hc creates late starts nothing (#158).
+   * terminal to stop, under the claim and with no sign that this run started. The free claim alone
+   * proves only that no child is running now: one may have run and exited (`#startSign`).
+   * `revoked`: the mailbox was restored that way, so a terminal hc creates late starts nothing
+   * (#158). `started`: what showed that a child had run; the mailbox is then kept.
    */
-  async #rollback(r: Reserved, uncertain: boolean): Promise<{ notes: string[]; revoked: boolean }> {
+  async #rollback(
+    r: Reserved,
+    uncertain: boolean,
+  ): Promise<{ notes: string[]; revoked: boolean; started?: string }> {
     const { hc, clock, logger, settings } = this.#d;
     const notes: string[] = [];
     let listed = true;
@@ -1283,7 +1297,7 @@ export class Delegation implements DelegationService {
       await list();
       if (listed && terminals.length === 0)
         logger.warn(
-          `terminal.run for ${r.label} did not complete and no terminal carries pelegate.run=${r.runId}; if one appears later, the revoked launch gives its child nothing to start; close it from \`hc list\`.`,
+          `terminal.run for ${r.label} did not complete and no terminal carries pelegate.run=${r.runId}; if one appears later, close it from \`hc list\`.`,
           { label: r.label, runId: r.runId },
         );
     }
@@ -1310,9 +1324,10 @@ export class Delegation implements DelegationService {
     const unseen = uncertain && terminals.length === 0;
     if (!listed && !unseen)
       notes.push("hc could not be listed, so a terminal of this run may still exist.");
+    let started: string | undefined;
     if (unseen) {
       try {
-        // A child holds this for as long as it runs, so claiming it proves none has started.
+        // A child holds this for as long as it runs, so claiming it proves none is running.
         r.release = this.#d.store.claim(r.mailbox);
       } catch (error) {
         notes.push(
@@ -1321,8 +1336,9 @@ export class Delegation implements DelegationService {
             : `The launch could not be revoked because the mailbox could not be claimed (${errorText(error)}); check that the pelegate data directory is writable, or a late child may run the task.`,
         );
       }
+      if (notes.length === 0) started = this.#startSign(r);
     }
-    if (notes.length === 0) {
+    if (notes.length === 0 && started === undefined) {
       const failed = this.#restoreMailbox(r);
       if (unseen && failed !== undefined)
         notes.push(
@@ -1331,7 +1347,38 @@ export class Delegation implements DelegationService {
     }
     this.#finishReservation(r);
     await this.#disposePlan(r.plan);
+    if (started !== undefined) return { notes, revoked: false, started };
     return { notes, revoked: unseen && notes.length === 0 };
+  }
+
+  /**
+   * What shows that a child of this run ran, or undefined. A child writes, in its mailbox:
+   * - `state.json`: its terminal id, at startup; only a child of this run records one there.
+   * - `startup.json`: this run's outcome, `ready` before the first delivery, or `failed`.
+   * - `ask`, `ownerMessage`, `approvalRequest` and `result` records, which carry the run id. A
+   *   result with outcome `exited` is the owner's own stand-in for a missing one, so it is no sign.
+   * - processed marks, Claude Code queue files and evidence snapshots, which name no run or lie
+   *   outside the mailbox: each is written only after a delivery, so after `startup.json`.
+   * - its claim, which is gone once it exits. Grandchildren likewise follow a delivery.
+   * Anything unreadable counts as a sign: keeping a mailbox loses nothing.
+   */
+  #startSign(r: Reserved): string | undefined {
+    const { store } = this.#d;
+    try {
+      const startup = store.readStartup(r.mailbox);
+      if (startup?.runId === r.runId) return `it reported startup ${startup.status}`;
+      const record = store
+        .list(r.mailbox, ["result", "ownerMessage", "ask", "approvalRequest"])
+        .map((stored) => stored.record)
+        .find((x) => x.runId === r.runId && !("outcome" in x && x.outcome === "exited"));
+      if (record) return `it wrote a ${record.kind} record`;
+      const state = store.readState(r.mailbox);
+      if (state?.runId === r.runId && state.terminalId !== undefined)
+        return `it recorded terminal ${state.terminalId}`;
+      return undefined;
+    } catch (error) {
+      return `its mailbox could not be read to rule that out: ${errorText(error)}; check the pelegate data directory`;
+    }
   }
 
   // ---- the startup wait -----------------------------------------------------------------------

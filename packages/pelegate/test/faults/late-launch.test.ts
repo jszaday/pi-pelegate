@@ -65,6 +65,10 @@ for (const list of ["fails", "answers"] as const)
     const { child, startup } = await core.resume();
     assert.deepEqual(child.session.injections, [], "the task never reached the model");
     assert.equal(startup.status, "failed");
+    if (startup.status === "failed") {
+      assert.match(startup.message, /may have withdrawn this launch/);
+      assert.match(startup.action, /close this terminal/);
+    }
     assert.match(error.message, /refuses to start/);
     assert.match(error.message, /hc list/);
     assert.match(error.message, /pelegate\.run=/);
@@ -108,6 +112,10 @@ test("a late terminal of a failed resume starts nothing and the previous state i
 
   const { child, startup } = await core.resume();
   assert.equal(startup.status, "failed");
+  if (startup.status === "failed") {
+    assert.match(startup.message, /may have withdrawn this launch/);
+    assert.match(startup.action, /close this terminal/);
+  }
   assert.deepEqual(child.session.injections, []);
   assert.deepEqual(entryOf(world, "scout")!.state, before.state);
   assert.equal(recordsOf(world, "scout", "result").length, 1);
@@ -149,6 +157,7 @@ test("a child that already holds the mailbox is not revoked, and the failure say
   };
   const error = expectFailure(await delegate(world), "launch_failed");
   assert.match(error.message, /already holds the mailbox/);
+  assert.doesNotMatch(error.action, /Nothing was left running/);
   assert.match(error.message, /stop_agent/);
   assert.doesNotMatch(error.message, /refuses to start/);
   assert.ok(entryOf(world, "late"), "the running child keeps its mailbox");
@@ -164,6 +173,134 @@ test("a revocation that cannot be written is reported, not claimed", async (t) =
   assert.match(error.message, /could not be revoked.*disk full/s);
   assert.match(error.message, /stop_agent/);
   assert.doesNotMatch(error.message, /refuses to start/);
+});
+
+// ---- the child ran, but hc's reply to terminal.run was lost ------------------------------------
+
+/** `terminal.run` is performed and its child gets as far as `ran`, then the reply is lost. */
+function loseReply(world: LifecycleWorld, ran: "finished" | "failed" | "started") {
+  const hc = world.w.hc;
+  const run = hc.run.bind(hc);
+  hc.run = async (p, signal) => {
+    await run(p, signal);
+    hc.run = run;
+    const child = world.children.at(-1)!;
+    await child.startup;
+    await world.flush();
+    if (ran === "finished") await child.finish("the answer");
+    if (ran === "failed") {
+      child.session.settle({ aborted: false, error: "boom" });
+      await child.runtime.whenIdle();
+    }
+    child.die();
+    await world.settle();
+    hc.failAlways("terminal.list", { kind: "timeout", message: "list timed out" });
+    throw makeHcError("timeout", "terminal.run exceeded hc.callTimeoutMs", {
+      method: "terminal.run",
+    });
+  };
+}
+
+for (const ran of ["finished", "failed", "started"] as const)
+  for (const mode of ["launch", "resume"] as const)
+    test(`a lost reply after the child ${ran} withdraws nothing (${mode})`, async (t) => {
+      const world = await startedWorld(t);
+      if (mode === "resume") {
+        expectOk(
+          await world.drive(
+            world.owner.delegation.delegate({ definition: "scout", task: "one", label: "late" }),
+          ),
+        );
+        const first = world.child("late");
+        await first.startup;
+        await first.finish("first answer");
+        await world.flush(8);
+      }
+      const earlier = mode === "resume" ? 1 : 0;
+      loseReply(world, ran);
+      const error = expectFailure(
+        mode === "resume"
+          ? await world.drive(
+              world.owner.delegation.resume({ session: "result:late#1", task: "two" }),
+            )
+          : await delegate(world),
+        "launch_failed",
+      );
+      assert.match(error.message, /had already started/);
+      assert.match(error.message, /stop_agent/);
+      assert.doesNotMatch(error.message, /refuses to start/);
+      assert.match(error.action, /list_agents/);
+      const entry = entryOf(world, "late");
+      assert.ok(entry, "the mailbox is kept");
+      assert.equal(recordsOf(world, "late", "request").length, earlier + 1);
+      assert.equal(
+        recordsOf(world, "late", "result").length,
+        earlier + (ran === "started" ? 0 : 1),
+        "every result is kept, the previous run's too",
+      );
+    });
+
+test("a result the owner wrote for a missing child is no sign that it ran", async (t) => {
+  const world = await startedWorld(t);
+  const hc = world.w.hc;
+  hc.run = async (p) => {
+    const mailbox = p.env.PELEGATE_MAILBOX!;
+    const state = world.w.store.readState(mailbox)!;
+    await world.w.store.append(mailbox, "result", {
+      version: 1,
+      kind: "result",
+      id: world.w.ids.uuid(),
+      runId: state.runId,
+      ownerSessionId: state.ownerSessionId,
+      scopeId: state.scopeId,
+      label: state.label,
+      createdAt: 1,
+      completedAt: 1,
+      requestId: state.activeRequestId!,
+      piSessionId: state.piSessionId,
+      outcome: "exited",
+      text: "the agent exited",
+    });
+    hc.failAlways("terminal.list", { kind: "timeout", message: "list timed out" });
+    throw makeHcError("timeout", "terminal.run exceeded hc.callTimeoutMs", {
+      method: "terminal.run",
+    });
+  };
+  const error = expectFailure(await delegate(world), "launch_failed");
+  assert.match(error.message, /refuses to start/);
+  assert.equal(mailboxes(world).length, 0);
+});
+
+test("a mailbox that cannot be checked for a started child is kept", async (t) => {
+  const world = await startedWorld(t);
+  stall(world);
+  world.w.store.readStartup = () => {
+    throw new Error("disk gone");
+  };
+  const error = expectFailure(await delegate(world), "launch_failed");
+  assert.match(error.message, /could not be read to rule that out: disk gone/);
+  assert.match(error.message, /check the pelegate data directory/);
+  assert.equal(mailboxes(world).length, 1);
+});
+
+test("an abort with a child holding the mailbox does not say that nothing is left running", async (t) => {
+  const world = await startedWorld(t);
+  const controller = new AbortController();
+  const hc = world.w.hc;
+  const run = hc.run.bind(hc);
+  hc.run = async (p, signal) => {
+    await run(p, signal);
+    await world.children.at(-1)!.startup;
+    hc.failAlways("terminal.list", { kind: "timeout", message: "list timed out" });
+    controller.abort();
+    throw makeHcError("timeout", "terminal.run exceeded hc.callTimeoutMs", {
+      method: "terminal.run",
+    });
+  };
+  const error = expectFailure(await delegate(world, controller.signal), "aborted");
+  assert.match(error.message, /already holds the mailbox/);
+  assert.match(error.action, /cleanup steps/);
+  assert.doesNotMatch(error.action, /Nothing was left running/);
 });
 
 // ---- the states a rollback that crashes partway leaves (the throw stops it at that step) ----------
