@@ -251,6 +251,8 @@ function selectTools(
 
   for (const entry of entries) {
     const name = isArrayModifier(entry) ? entry.slice(1).trim() : entry;
+    // A later "+delegate_agent" gave delegation back, so the "-" before it takes nothing away.
+    if (entry.startsWith("-") && name === DELEGATION_TOOL && delegates) continue;
     if (entry.startsWith("-")) removeFromTools(name);
     else if (entry.startsWith("+") && !closed && !isOwn(name))
       refuse(

@@ -399,13 +399,14 @@ test("frontmatter a parser reads as a list is skipped as not a mapping", async (
   assert.ok(warnings[0]!.includes(path) && /must be a YAML mapping/.test(warnings[0]!));
 });
 
-test("a bad overlay is skipped and the base stays in effect", async (t) => {
+test("a bad overlay stops the name it is over, rather than leaving the base in effect", async (t) => {
   const fx = await fixture(t);
   await put(fx.bundled, "a.md", md("name: a\ndescription: base"));
   const overlay = await put(fx.project, "a.md", md("name: a\nskills: ['-']"));
-  const { definitions, warnings } = await fx.catalog.list(fx.dir);
-  assert.equal(definitions[0]!.frontmatter.description, "base");
-  assert.equal(definitions[0]!.origin, "builtin");
+  const { definitions, warnings, refused } = await fx.catalog.list(fx.dir);
+  assert.deepEqual(definitions, []);
+  assert.equal(await fx.catalog.get("a", fx.dir), undefined);
+  assert.match(refused!.get("a")!.cause, /modifiers require a non-empty name/);
   assert.ok(
     warnings.some((w) => w.includes(overlay) && /modifiers require a non-empty name/.test(w)),
   );

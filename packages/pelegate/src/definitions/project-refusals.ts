@@ -6,7 +6,7 @@
 
 import { readFile, stat } from "node:fs/promises";
 import type { DefinitionCatalog, DefinitionRefusal } from "../ports/definitions.ts";
-import { definitionFiles, type FrontmatterParser } from "./catalog.ts";
+import { definitionFiles, type FrontmatterParser, nameLine } from "./catalog.ts";
 
 export interface ProjectRefusalOptions {
   /** The project definition directory of `cwd`, as the definition source names it. */
@@ -44,25 +44,6 @@ function frontmatterBlock(content: string): string | undefined {
   const text = content.replace(/^\u{FEFF}/u, "").replace(/\r\n?/gu, "\n");
   const end = text.startsWith("---") ? text.indexOf("\n---", "---".length) : -1;
   return end < 0 ? undefined : text.slice("---".length, end);
-}
-
-/**
- * The name of a file the parser refused, from its one unindented `name:` line; undefined when that
- * does not settle it.
- */
-function nameLine(content: string, parse: FrontmatterParser): string | undefined {
-  const lines = content.replace(/^\u{FEFF}/u, "").split(/\r\n?|\n/u);
-  const end = lines.indexOf("---", 1);
-  if (lines[0] !== "---" || end < 0) return undefined;
-  const at = lines.flatMap((line, i) => (i < end && /^name[ \t]*:/u.test(line) ? [i] : []));
-  // An indented line after it would continue the value.
-  if (at.length !== 1 || /^[ \t]/u.test(lines[at[0]! + 1]!)) return undefined;
-  try {
-    const { name } = parse(`---\n${lines[at[0]!]}\n---\n`).frontmatter;
-    return typeof name === "string" && name ? name : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 async function scan(root: string, o: ProjectRefusalOptions): Promise<Scan> {
@@ -139,6 +120,7 @@ export function refuseProjectDefinitions(
             );
         }
       return {
+        ...listing,
         definitions: listing.definitions.filter((d) => !found.all && !found.names.has(d.name)),
         warnings,
       };

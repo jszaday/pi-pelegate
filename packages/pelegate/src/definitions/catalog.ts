@@ -1,8 +1,18 @@
 // Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: async discovery over injected search roots (bundled < global < project), skipped-file warnings instead of throws, launch plans with disposable prompt files.
 
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  open,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type {
   AgentDefinition,
   ContextFileRef,
@@ -10,6 +20,7 @@ import type {
   DefinitionFrontmatter,
   DefinitionListing,
   DefinitionOrigin,
+  DefinitionRefusal,
   DefinitionSource,
   Harness,
   LaunchPlan,
@@ -34,6 +45,7 @@ import {
   validateFrontmatter,
   withDefaults,
 } from "./agent-definitions.ts";
+import { beneathOverride } from "./beneath-override.ts";
 import { claudeDefinitionProblems, claudeInheritedModel } from "./claude-launch-args.ts";
 import { definitionLaunchArgs, piDefinitionProblems } from "./launch-args.ts";
 import { assertModelOverrideAllowed } from "./model-overrides.ts";
@@ -74,6 +86,128 @@ export interface DefinitionCatalogOptions {
 interface Layer {
   origin: DefinitionOrigin;
   root: string;
+}
+
+/** A file that was not taken, and the names it may have been meant for. */
+interface Unread {
+  path: string;
+  names: readonly string[];
+  cause: string;
+  /** The file of the same directory that already defines the name, where that is why. */
+  twin?: string;
+}
+
+const NAME_LINE = /^["']?name["']?[ \t]*:(.*)$/u;
+const FENCE_LINE = /^---[ \t]*$/u;
+const KEY_LINE = /^["']?[A-Za-z_][\w-]*["']?[ \t]*:/u;
+/** Blank, indented, a comment or a list item: what may stand in frontmatter beside its keys. */
+const BESIDE_KEYS = /^(?:[ \t].*|#.*|-[ \t].*|)$/u;
+
+/**
+ * The `name:` lines of what stands at the top of a file as frontmatter, read without a YAML parser
+ * because that may be what failed. Between fences every line counts. Without an opening fence only
+ * the leading lines that look like frontmatter do, so an example further down names nothing.
+ */
+function nameLines(content: string): string[] {
+  // NUL and U+FFFD are what a UTF-16 file reads as.
+  const lines = content
+    .replace(/[\0\u{FEFF}\u{FFFD}]/gu, "")
+    .replace(/^(?:\s*<!--[\s\S]*?-->)+/u, "")
+    .split(/\r\n?|\n/u);
+  const names: string[] = [];
+  let fenced = false;
+  let keys = false;
+  for (const line of lines) {
+    if (FENCE_LINE.test(line)) {
+      if (fenced || keys) break;
+      fenced = true;
+      continue;
+    }
+    if (line.startsWith("```")) break;
+    const key = KEY_LINE.test(line);
+    if (!fenced && !key && !BESIDE_KEYS.test(line)) break;
+    keys ||= key;
+    const value = NAME_LINE.exec(line)?.[1]
+      ?.replace(/[ \t]#.*$/u, "")
+      .trim()
+      .replace(/^["']+|["',]+$/gu, "");
+    if (value) names.push(value);
+  }
+  return names;
+}
+
+/**
+ * The name of a file the parser refused, from its one unindented `name:` line; undefined when that
+ * does not settle it.
+ */
+export function nameLine(content: string, parse: FrontmatterParser): string | undefined {
+  const lines = content.replace(/^\u{FEFF}/u, "").split(/\r\n?|\n/u);
+  const end = lines.indexOf("---", 1);
+  if (lines[0] !== "---" || end < 0) return undefined;
+  const at = lines.flatMap((line, i) => (i < end && /^name[ \t]*:/u.test(line) ? [i] : []));
+  // An indented line after it would continue the value.
+  if (at.length !== 1 || /^[ \t]/u.test(lines[at[0]! + 1]!)) return undefined;
+  try {
+    const { name } = parse(`---\n${lines[at[0]!]}\n---\n`).frontmatter;
+    return typeof name === "string" && name ? name : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The names a refused file may be meant for: the one it is read to have, else its file name, because
+ * a damaged `name:` line can read as anything, and every `name:` line.
+ */
+function claimedNames(
+  path: string,
+  content: string | undefined,
+  parsed: unknown,
+  parse: FrontmatterParser,
+): string[] {
+  if (typeof parsed === "string" && parsed) return [parsed];
+  const read = content === undefined ? undefined : nameLine(content, parse);
+  if (read !== undefined) return [read];
+  return [...new Set([basename(path, ".md"), ...nameLines(content ?? "")])];
+}
+
+/** The start of a file, for one too large to take; undefined when it cannot be read. */
+async function head(path: string, bytes: number): Promise<string | undefined> {
+  try {
+    const file = await open(path, "r");
+    try {
+      const buffer = Buffer.alloc(bytes);
+      const { bytesRead } = await file.read(buffer, 0, bytes, 0);
+      return buffer.toString("utf8", 0, bytesRead);
+    } finally {
+      await file.close();
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Why `name` is not started because of a file that was not taken: one over its definition, or with
+ * `above`, one beneath the file that would be used.
+ */
+function unapplied(name: string, { path, cause, twin }: Unread, above?: string): DefinitionRefusal {
+  const agent = `agent ${JSON.stringify(name)}`;
+  if (twin !== undefined)
+    return {
+      cause: `${twin} and ${path} in one directory both name ${agent}, so it is not known which is meant, and it is not started`,
+      action: `Keep one of the two files, then try again.`,
+    };
+  const why = cause.replace(/\.+$/u, "");
+  if (above !== undefined)
+    return {
+      cause: `${path} is for ${agent}, by its name or file name, and cannot be applied: ${why}. ${above} lies above it and may rely on it, so the agent is not started`,
+      action: `Fix ${path}, or remove it to run ${above} without it, then try again.`,
+    };
+  return {
+    cause: `${path} is for ${agent}, by its name or file name, and cannot be applied: ${why}. The definition beneath it may allow more, so the agent is not started`,
+    action: `Fix ${path}, or remove it to run the definition beneath it, then try again.`,
+  };
 }
 
 function resolveBodyFileReferences(body: string, definitionPath: string): string {
@@ -117,48 +251,54 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
     maxFileBytes: number,
     warnings: string[],
     signal?: AbortSignal,
-  ): Promise<AgentDefinition[]> {
+  ): Promise<{ found: AgentDefinition[]; unread: Unread[] }> {
+    const none = { found: [], unread: [] };
     let info;
     try {
       info = await stat(layer.root);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return none;
       warnings.push(
         `Cannot read definition directory ${layer.root}: ${errorText(error)}. Check its permissions.`,
       );
-      return [];
+      return none;
     }
     if (!info.isDirectory()) {
       warnings.push(
         `Definition path ${layer.root} is not a directory. Remove it or replace it with a directory of .md files.`,
       );
-      return [];
+      return none;
     }
+    const unread: Unread[] = [];
     const found = new Map<string, AgentDefinition>();
     for (const path of await definitionFiles(layer.root)) {
       signal?.throwIfAborted();
+      let content: string | undefined;
+      let parsedName: unknown;
       try {
         const fileInfo = await stat(path);
         if (fileInfo.size > maxFileBytes)
           throw new Error(
             `definition file is ${fileInfo.size} bytes, over delegation.definitionFileMaxBytes (${maxFileBytes})`,
           );
-        const parsed = options.parseFrontmatter(await readFile(path, "utf8"));
+        content = await readFile(path, "utf8");
+        const parsed = options.parseFrontmatter(content);
         const frontmatter = parsed.frontmatter as DefinitionFrontmatter;
         if (frontmatter === null || typeof frontmatter !== "object" || Array.isArray(frontmatter))
           throw new Error(
             "frontmatter must be a YAML mapping. Write `key: value` lines between the --- fences",
           );
+        parsedName = frontmatter.name;
         validateFrontmatter(frontmatter, path, { allowBodyMode: true });
         const name = frontmatter.name as string;
         const earlier = found.get(name);
         if (earlier) {
-          warnings.push(
-            skipped(
-              path,
-              `Definition ${JSON.stringify(name)} is already defined by ${earlier.path} in the same directory`,
-            ),
-          );
+          unread.push({
+            path,
+            twin: earlier.path,
+            names: [name],
+            cause: `Definition ${JSON.stringify(name)} is already defined by ${earlier.path} in the same directory`,
+          });
           continue;
         }
         const unknown = unknownFrontmatterFields(frontmatter);
@@ -175,18 +315,56 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
         });
       } catch (error) {
         if (signal?.aborted) throw error;
-        warnings.push(skipped(path, errorText(error)));
+        content ??= await head(path, maxFileBytes);
+        unread.push({
+          path,
+          names: claimedNames(path, content, parsedName, options.parseFrontmatter),
+          cause: errorText(error),
+        });
       }
     }
-    return [...found.values()];
+    return { found: [...found.values()], unread };
+  }
+
+  /** What the layers have left so far. */
+  interface Composed {
+    definitions: Map<string, AgentDefinition>;
+    /** Names that are not started, whatever a later layer says. */
+    refused: Map<string, DefinitionRefusal>;
+    /** Files not taken for a name nothing lay beneath: a later definition of it is refused. */
+    lost: Map<string, Unread>;
+    warnings: string[];
+  }
+
+  function refuse({ refused, warnings }: Composed, name: string, why: DefinitionRefusal): void {
+    refused.set(name, why);
+    warnings.push(`Agent ${JSON.stringify(name)} cannot be started. ${why.cause}. ${why.action}`);
+  }
+
+  /**
+   * A file that was not taken: where a definition lies beneath one of its names, that name is
+   * refused. Otherwise the file is only skipped, and returned to be held against later layers.
+   */
+  function reject(composed: Composed, file: Unread): [string, Unread][] {
+    const { names, path, cause } = file;
+    const beneath = names.filter((name) => composed.definitions.has(name));
+    for (const name of beneath) refuse(composed, name, unapplied(name, file));
+    if (beneath.length > 0) return [];
+    composed.warnings.push(skipped(path, cause));
+    return names.map((name) => [name, file]);
   }
 
   function overlay(
-    definitions: Map<string, AgentDefinition>,
-    layer: readonly AgentDefinition[],
-    warnings: string[],
+    composed: Composed,
+    { found, unread }: { found: readonly AgentDefinition[]; unread: readonly Unread[] },
   ): void {
-    for (const definition of layer) {
+    const { definitions, lost } = composed;
+    // Against the layers below only, so before this layer's own definitions are added.
+    const skippedHere = unread.flatMap((file) => reject(composed, file));
+    for (const definition of found) {
+      const under = lost.get(definition.name);
+      if (under)
+        refuse(composed, definition.name, unapplied(definition.name, under, definition.path));
       try {
         const base = definitions.get(definition.name);
         const { bodyMode: _bodyMode, ...overrideFrontmatter } = definition.frontmatter;
@@ -195,7 +373,7 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
           path: definition.path,
           origin: definition.origin,
           frontmatter: composeFrontmatter(
-            base?.frontmatter,
+            base && beneathOverride(base.frontmatter, overrideFrontmatter),
             base ? overrideFrontmatter : definition.frontmatter,
             definition.name,
           ),
@@ -207,9 +385,11 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
         validateFrontmatter(effective.frontmatter, definition.path);
         definitions.set(effective.name, effective);
       } catch (error) {
-        warnings.push(skipped(definition.path, errorText(error)));
+        const file = { path: definition.path, names: [definition.name], cause: errorText(error) };
+        skippedHere.push(...reject(composed, file));
       }
     }
+    for (const [name, file] of skippedHere) lost.set(name, file);
   }
 
   /** For judging removals; an owner that cannot list its tools only loses that check. */
@@ -233,14 +413,20 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
       { origin: "global", root: roots.global },
       ...(roots.project ? [{ origin: "project" as const, root: roots.project }] : []),
     ];
-    const warnings: string[] = [];
-    const definitions = new Map<string, AgentDefinition>();
+    const composed: Composed = {
+      definitions: new Map(),
+      refused: new Map(),
+      lost: new Map(),
+      warnings: [],
+    };
     for (const layer of layers)
-      overlay(definitions, await readLayer(layer, maxFile, warnings, signal), warnings);
+      overlay(composed, await readLayer(layer, maxFile, composed.warnings, signal));
+    const { definitions, refused: unappliedNames, warnings } = composed;
+    const names = new Set(definitions.keys());
     const effective = [...definitions.values()]
+      .filter((definition) => !unappliedNames.has(definition.name))
       .map(withDefaults)
       .sort((left, right) => left.name.localeCompare(right.name));
-    const names = new Set(effective.map((definition) => definition.name));
     // A warning, not an invalid definition: an overlay skipped as invalid would run its base.
     for (const definition of effective) {
       const problem = approvalWildcardProblem(definition);
@@ -351,7 +537,11 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
       const harnesses = runsOn.get(definition);
       return harnesses ? { ...definition, runsOn: [...harnesses] } : definition;
     });
-    return { definitions: listed, warnings };
+    return {
+      definitions: listed,
+      warnings,
+      ...(unappliedNames.size ? { refused: unappliedNames } : {}),
+    };
   }
 
   async function get(name: string, cwd: string, signal?: AbortSignal) {
