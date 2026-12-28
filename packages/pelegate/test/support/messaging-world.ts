@@ -2,6 +2,7 @@
 // records written straight into them. Kept apart from service-harness.ts, which holds only what
 // two or more services share.
 
+import assert from "node:assert/strict";
 import type {
   AgentLifecycle,
   AgentState,
@@ -93,7 +94,10 @@ export async function writeResult(
     completedAt: w.clock.now(),
     ...patch,
   };
-  return await w.store.append(agent.mailbox, "result", record);
+  const stored = await w.store.append(agent.mailbox, "result", record);
+  // Else the store dropped it (#479) and the test would go on with a record it never wrote.
+  assert.equal(stored.record.id, record.id, "pass a new requestId for a further result");
+  return stored;
 }
 
 export async function writeAsk(

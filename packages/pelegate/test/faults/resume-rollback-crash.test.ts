@@ -300,7 +300,12 @@ test("a crashed-rollback ghost with an unprocessed result keeps its label and it
   const entry = entryOf(world, "slow")!;
   const [first] = world.w.store.list(entry.mailbox, ["result"]);
   assert.ok(first, "recovery wrote the synthetic failure");
-  await world.w.store.append(entry.mailbox, "result", { ...first.record, id: world.w.ids.uuid() });
+  // Another request's: a request has one result (#479).
+  await world.w.store.append(entry.mailbox, "result", {
+    ...first.record,
+    id: world.w.ids.uuid(),
+    requestId: world.w.ids.uuid(),
+  });
   world.childMode = "run";
   expectFailure(
     await world.drive(

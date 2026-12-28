@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { serviceWorld, type ServiceWorld } from "../../test/support/service-harness.ts";
@@ -80,6 +80,83 @@ test("two processes settling one agent leave one stand-in result (#26)", async (
   assert.equal(results(w, agent.mailbox).length, 1, "the owner is told once");
   assert.equal(outcomes.filter((o) => o.marked).length, 1);
   assert.equal(w.store.readState(agent.mailbox)?.lifecycle, "exited");
+});
+
+test("a result the child writes after the settle's check leaves no stand-in beside it (#479)", async (t) => {
+  const w = setup(t);
+  const agent = await launchAgent(w, { withTerminal: false });
+  const slow = pausedAtAppend(w.store);
+  const settling = settleWith(w, slow.store, agent);
+  await slow.paused;
+  const real = { ...result(1, agent.requestId!), runId: agent.runId };
+  await otherStore(w).append(agent.mailbox, "result", real);
+  slow.resume();
+  assert.deepEqual(await settling, { marked: true });
+  assert.deepEqual(
+    results(w, agent.mailbox).map((r) => r.record.id),
+    [real.id],
+  );
+  const state = w.store.readState(agent.mailbox);
+  assert.deepEqual([state?.lifecycle, state?.completedRequestId], ["exited", agent.requestId]);
+  assert.equal(state?.activeRequestId, undefined);
+});
+
+test("a result for another request does not keep the stand-in out (#479)", async (t) => {
+  const w = setup(t);
+  const agent = await launchAgent(w, { withTerminal: false });
+  const slow = pausedAtAppend(w.store);
+  const settling = settleWith(w, slow.store, agent);
+  await slow.paused;
+  const other = { ...result(1, w.ids.uuid()), runId: agent.runId };
+  await otherStore(w).append(agent.mailbox, "result", other);
+  slow.resume();
+  const outcome = await settling;
+  assert.equal(outcome.requestId, agent.requestId);
+  assert.deepEqual(
+    results(w, agent.mailbox).map((r) => r.record.id),
+    [other.id, outcome.syntheticRecordId],
+  );
+});
+
+test("an old result that cannot be read does not keep a new one out (#479)", async (t) => {
+  const w = setup(t);
+  const agent = await launchAgent(w, { withTerminal: false });
+  const old = await w.store.append(agent.mailbox, "result", {
+    ...result(1, w.ids.uuid()),
+    runId: agent.runId,
+  });
+  const directory = join(agent.mailbox, "to-owner");
+  const file = join(
+    directory,
+    readdirSync(directory).find((n) => n.includes(old.record.id))!,
+  );
+  chmodSync(file, 0o000);
+  const next = { ...result(2, agent.requestId!), runId: agent.runId };
+  const stored = await otherStore(w)
+    .append(agent.mailbox, "result", next)
+    .finally(() => chmodSync(file, 0o600));
+  assert.equal(stored.record.id, next.id);
+  assert.ok(w.logger.at("warn").some((l) => /fix its permissions or remove it/.test(l.message)));
+});
+
+test("a result known to answer the request is not passed over when it cannot be read (#479)", async (t) => {
+  const w = setup(t);
+  const agent = await launchAgent(w, { withTerminal: false });
+  const first = await w.store.append(agent.mailbox, "result", {
+    ...result(1, agent.requestId!),
+    runId: agent.runId,
+  });
+  const directory = join(agent.mailbox, "to-owner");
+  const file = join(
+    directory,
+    readdirSync(directory).find((n) => n.includes(first.record.id))!,
+  );
+  chmodSync(file, 0o000);
+  const next = { ...result(2, agent.requestId!), runId: agent.runId };
+  await assert
+    .rejects(w.store.append(agent.mailbox, "result", next), /EACCES/)
+    .finally(() => chmodSync(file, 0o600));
+  assert.equal(results(w, agent.mailbox).length, 1);
 });
 
 test("a second settler leaves the agent to the first, so it is not resumed under it (#26)", async (t) => {

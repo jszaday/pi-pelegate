@@ -30,6 +30,8 @@ export interface KindStorage {
   sizeLimitKey: NumericSettingsKey;
   /** Largest message body (`text`/`question`), in bytes; checked before writing. */
   bodyLimitKey?: NumericSettingsKey;
+  /** At most one record of this kind per `requestId` (#479): `append` returns the stored one. */
+  onePerRequest?: true;
 }
 
 /**

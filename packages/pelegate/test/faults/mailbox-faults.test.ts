@@ -115,8 +115,8 @@ test("torn record: a record cut mid-JSON is quarantined and reported once, and t
   const w = world(t);
   const agent = await addAgent(w, "worker");
   const first = await writeResult(w, agent, { text: "first" });
-  const second = await writeResult(w, agent, { text: "second" });
-  const third = await writeResult(w, agent, { text: "third" });
+  const second = await writeResult(w, agent, { text: "second", requestId: w.ids.uuid() });
+  const third = await writeResult(w, agent, { text: "third", requestId: w.ids.uuid() });
   const file = resultFile(agent.mailbox, second.record.id);
   const name = file.split("/").at(-1)!;
   const whole = readFileSync(file, "utf8");
@@ -231,8 +231,8 @@ test("a mailbox removed and recreated between watcher passes still delivers its 
   const w = world(t);
   const agent = await addAgent(w, "worker");
   await writeResult(w, agent, { text: "old one" });
-  await writeResult(w, agent, { text: "old two" });
-  await writeResult(w, agent, { text: "old three" });
+  await writeResult(w, agent, { text: "old two", requestId: w.ids.uuid() });
+  await writeResult(w, agent, { text: "old three", requestId: w.ids.uuid() });
   const watch = watcher(w);
   await watch.start();
   t.after(() => watch.stop());
@@ -253,7 +253,7 @@ test("negative control for the cursor reset: with a watcher pass between remove 
   const w = world(t);
   const agent = await addAgent(w, "worker");
   await writeResult(w, agent, { text: "old one" });
-  await writeResult(w, agent, { text: "old two" });
+  await writeResult(w, agent, { text: "old two", requestId: w.ids.uuid() });
   const watch = watcher(w);
   await watch.start();
   t.after(() => watch.stop());

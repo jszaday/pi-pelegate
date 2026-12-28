@@ -6,7 +6,8 @@
 //
 // Two owner processes can reach one dead agent (#26). Every write here is made under the mailbox's
 // settle claim and after a fresh read, so one settler checks, appends and writes at a time. One
-// that finds the claim held does not wait: it leaves the agent for a later pass.
+// that finds the claim held does not wait: it leaves the agent for a later pass. The child takes
+// no claim: the store refuses the stand-in if its result got there first (#479).
 
 import type { HcBackend } from "../ports/hc.ts";
 import type { Clock, IdGen, Logger } from "../ports/runtime.ts";
@@ -265,8 +266,9 @@ async function settleClaimed(
       error: { code: "execution_error", message: `${describeExit(facts)}.` },
       completedAt: now,
     };
-    await deps.store.append(mailbox, "result", record);
-    syntheticRecordId = record.id;
+    const stored = await deps.store.append(mailbox, "result", record);
+    // Another id: the child's own result got there first (#479), and the stand-in is dropped.
+    if (stored.record.id === record.id) syntheticRecordId = record.id;
   }
   if (state.lifecycle === "exited") {
     // A crash between the append and the state write, or a stop that marked it exited and left
@@ -274,7 +276,7 @@ async function settleClaimed(
     const cleared = clearExitedLeftovers(deps, mailbox, runId);
     return {
       marked: false,
-      ...optional({ syntheticRecordId, requestId }),
+      ...synthetic(syntheticRecordId, requestId),
       ...(cleared ? { cleared } : {}),
     };
   }
@@ -296,7 +298,7 @@ async function settleClaimed(
     runId,
     ...(requestId !== undefined ? { requestId } : {}),
   });
-  return { marked: true, ...optional({ syntheticRecordId, requestId }) };
+  return { marked: true, ...synthetic(syntheticRecordId, requestId) };
 }
 
 /**
@@ -315,14 +317,9 @@ export function settleChanged(outcome: SettleResult): boolean {
   );
 }
 
-function optional(values: {
-  syntheticRecordId?: string | undefined;
-  requestId?: string | undefined;
-}) {
-  return {
-    ...(values.syntheticRecordId !== undefined
-      ? { syntheticRecordId: values.syntheticRecordId }
-      : {}),
-    ...(values.requestId !== undefined ? { requestId: values.requestId } : {}),
-  };
+/** The stand-in part of a settle's outcome: nothing when none was stored. */
+function synthetic(syntheticRecordId: string | undefined, requestId: string | undefined) {
+  return syntheticRecordId !== undefined && requestId !== undefined
+    ? { syntheticRecordId, requestId }
+    : {};
 }

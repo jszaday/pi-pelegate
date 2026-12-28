@@ -109,6 +109,22 @@ test("resume by result ref continues the session file in its recorded cwd under 
   assert.equal(world.w.store.list(first.mailbox, ["result"]).length, 1);
 });
 
+test("resume keeps an outcome that is still owed to the owner (#479)", async (t) => {
+  const world = await newWorld(t);
+  const first = await settledAgent(world, "worker");
+  const owedOutcome = {
+    id: world.w.ids.uuid(),
+    requestId: first.out.requestId,
+    text: "the late answer",
+  };
+  world.w.store.writeState(first.mailbox, {
+    ...world.w.store.readState(first.mailbox)!,
+    owedOutcome,
+  });
+  expectOk(await resume(world, "result:worker#1"));
+  assert.deepEqual(world.w.store.readState(first.mailbox)!.owedOutcome, owedOutcome);
+});
+
 test("resume relaunches with the model and thinking the agent ran with, without the override gate", async (t) => {
   const world = await newWorld(t);
   const first = await settledAgent(world, "worker");

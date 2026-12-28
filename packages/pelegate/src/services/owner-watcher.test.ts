@@ -1433,7 +1433,7 @@ test("#387: openAssignments is not known while a record waits for a retry or a m
   w.notifier.failDeliveryWith = undefined;
   await w.clock.advanceAsync(w.settings.mailbox.deliveryRetryMs);
   assert.deepEqual([...watcher.openAssignments()!], []);
-  await writeResult(w, agent, { text: "next" });
+  await writeResult(w, agent, { text: "next", requestId: w.ids.uuid() });
   const list = w.store.list.bind(w.store);
   w.store.list = () => {
     throw new Error("EIO");
@@ -1441,7 +1441,7 @@ test("#387: openAssignments is not known while a record waits for a retry or a m
   pollWatchers(w);
   assert.equal(watcher.openAssignments(), undefined, "its records could not be read");
   w.store.list = list;
-  await writeResult(w, agent, { text: "third" });
+  await writeResult(w, agent, { text: "third", requestId: w.ids.uuid() });
   pollWatchers(w);
   assert.deepEqual([...watcher.openAssignments()!], []);
 });

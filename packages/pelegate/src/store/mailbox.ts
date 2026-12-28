@@ -266,10 +266,20 @@ export class FileMailboxStore implements MailboxStore {
    */
   readonly #stateCache = new Map<
     string,
-    { mtimeMs: number; ctimeMs: number; size: number; ino: number; at: number; state: unknown }
+    {
+      mtimeMs: number;
+      ctimeMs: number;
+      size: number;
+      ino: number;
+      at: number;
+      state: unknown;
+    }
   >();
   /** Mailboxes whose state.json is invalid in content, with its signature then: re-read only if it changes. */
   readonly #broken = new Map<string, { signature: string; error: unknown }>();
+
+  /** The request of each record read by `#forRequest`. A record file never changes. */
+  readonly #requestIds = new Map<string, string>();
 
   constructor(options: FileMailboxStoreOptions) {
     this.#o = options;
@@ -804,6 +814,8 @@ export class FileMailboxStore implements MailboxStore {
             };
           highest = Math.max(highest, parsed.seq);
         }
+        const answer = def.storage.onePerRequest && this.#forRequest(directory, def, record);
+        if (answer) return answer as { seq: number; record: typeof record };
         const seq = highest + 1;
         const name = recordFileName(def.storage.prefix, seq, id);
         // Three fsyncs under the lock, in this order (docs/design.md, "Append and its crashes"):
@@ -817,6 +829,9 @@ export class FileMailboxStore implements MailboxStore {
         writeFileAtomically(join(directory, SEQ_FILE), String(seq));
         renameSync(staged, join(directory, name));
         fsyncDirectory(directory);
+        const { requestId } = record as { requestId?: string };
+        if (def.storage.onePerRequest && requestId !== undefined)
+          this.#requestIds.set(join(directory, name), requestId);
         written = { seq, durableAt: performance.now() };
         return { seq, record };
       });
@@ -832,6 +847,41 @@ export class FileMailboxStore implements MailboxStore {
       // Gone after the rename; still there when this was a duplicate id or a step failed.
       unlinkIfPresent(staged);
     }
+  }
+
+  /**
+   * The stored record of `def`'s kind for the same request as `record`. An unreadable file is
+   * passed over, since nothing says what it answers, unless this process knows it answers this
+   * request: then a failed read is thrown, so the caller tries again rather than store a second one.
+   */
+  #forRequest(directory: string, def: AnyKindDef, record: object) {
+    const { requestId } = record as { requestId?: string };
+    for (const name of listNames(directory)) {
+      const parsed = parseRecordFileName(name);
+      if (parsed?.prefix !== def.storage.prefix) continue;
+      const file = join(directory, name);
+      const known = this.#requestIds.get(file);
+      if (known !== undefined && known !== requestId) continue;
+      let stored: RecordKindMap[KindName] | undefined;
+      try {
+        stored = this.#readRecord(file, def);
+      } catch (error) {
+        // Bad content is quarantined by `list` and never delivered, so it answers nothing.
+        if (!(error instanceof MailboxError) || !isRejectable(error)) {
+          if (known !== undefined) throw error;
+          // An old file must not block a new answer.
+          this.#o.logger?.warn(
+            `${file} could not be read, so it was not checked for an earlier result of this request; fix its permissions or remove it`,
+            { file, error: String(error) },
+          );
+        }
+        continue;
+      }
+      const found = (stored as { requestId?: string } | undefined)?.requestId;
+      if (found !== undefined) this.#requestIds.set(file, found);
+      if (stored && found === requestId) return { seq: parsed.seq, record: stored };
+    }
+    return undefined;
   }
 
   list<K extends KindName>(

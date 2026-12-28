@@ -128,7 +128,11 @@ test("start FM-51: a terminal carrying another run's label is refused and the ma
 
 test("start FM-51: no trusted terminal id, unknown terminal and hc errors each refuse with cause and action", async (t) => {
   const none = await fixture(t, { start: false, noTerminal: true });
-  const r1 = (await none.rt.start()) as { status: string; message: string; action: string };
+  const r1 = (await none.rt.start()) as {
+    status: string;
+    message: string;
+    action: string;
+  };
   assert.equal(r1.status, "failed");
   assert.match(r1.message, /not running in a verified hc terminal/);
   assert.match(r1.action, /HC_SOCKET/);
@@ -139,8 +143,15 @@ test("start FM-51: no trusted terminal id, unknown terminal and hc errors each r
   assert.match(r2.message, /no terminal t999/);
 
   const down = await fixture(t, { start: false });
-  down.w.hc.failAlways("terminal.get", { kind: "closed", message: "socket closed" });
-  const r3 = (await down.rt.start()) as { status: string; message: string; action: string };
+  down.w.hc.failAlways("terminal.get", {
+    kind: "closed",
+    message: "socket closed",
+  });
+  const r3 = (await down.rt.start()) as {
+    status: string;
+    message: string;
+    action: string;
+  };
   assert.equal(r3.status, "failed");
   assert.match(r3.message, /socket closed/);
   assert.match(r3.action, /hc server status/);
@@ -154,7 +165,11 @@ test("start R19a: a second pi in the same terminal is refused without touching t
   const startupBefore = JSON.stringify(first.w.store.readStartup(first.mailbox));
   const second = new ChildRuntime({ ...first.deps, session: first.w.childSession("second") });
   t.after(() => second.stop());
-  const result = (await second.start()) as { status: string; message: string; action: string };
+  const result = (await second.start()) as {
+    status: string;
+    message: string;
+    action: string;
+  };
   assert.equal(result.status, "failed");
   assert.match(result.message, /second pi started in the same terminal/);
   assert.match(result.action, /were not touched/);
@@ -206,7 +221,11 @@ test("start R12: a bootstrap that is missing, mismatched or from another build i
   ];
   for (const [name, options, message, action] of cases) {
     const fx = await fixture(t, { ...options, start: false });
-    const result = (await fx.rt.start()) as { status: string; message: string; action: string };
+    const result = (await fx.rt.start()) as {
+      status: string;
+      message: string;
+      action: string;
+    };
     assert.equal(result.status, "failed", name);
     assert.match(result.message, message, name);
     assert.match(result.action, action, name);
@@ -228,7 +247,11 @@ test("start R12: a bootstrap file with another record version is refused with ca
     unknown
   >;
   writeFileSync(file, JSON.stringify({ ...current, version: 2 }));
-  const result = (await fx.rt.start()) as { status: string; message: string; action: string };
+  const result = (await fx.rt.start()) as {
+    status: string;
+    message: string;
+    action: string;
+  };
   assert.equal(result.status, "failed");
   assert.match(result.message, /bootstrap record could not be read/);
   assert.match(result.action, /record version or pelegate version/);
@@ -272,7 +295,11 @@ test("start A8: the owner's snapshot wins, the local overlay only supplies ui", 
 
 test("start R19: a depth that differs from the bootstrap fails startup; the bootstrap is authoritative", async (t) => {
   const bad = await fixture(t, { start: false, identity: { depth: 3 } });
-  const result = (await bad.rt.start()) as { status: string; message: string; action: string };
+  const result = (await bad.rt.start()) as {
+    status: string;
+    message: string;
+    action: string;
+  };
   assert.equal(result.status, "failed");
   assert.match(result.message, /PELEGATE_DEPTH says 3 but the owner's bootstrap says 1/);
   assert.match(result.action, /Do not edit PELEGATE_DEPTH/);
@@ -291,7 +318,11 @@ test("start R19: depth in state comes from the bootstrap even when the owner's s
 test("start D5: a startup model that differs from the launch model fails; a match, case aside, passes", async (t) => {
   const bad = await fixture(t, { start: false, expectedModel: () => "anthropic/opus" });
   bad.session.modelInfo = { id: "anthropic/sonnet" };
-  const r = (await bad.rt.start()) as { status: string; message: string; action: string };
+  const r = (await bad.rt.start()) as {
+    status: string;
+    message: string;
+    action: string;
+  };
   assert.equal(r.status, "failed");
   assert.match(
     r.message,
@@ -421,7 +452,10 @@ test("start: an aborted start refuses and releases the claim", async (t) => {
   const fx = await fixture(t, { start: false });
   const controller = new AbortController();
   controller.abort();
-  const r = (await fx.rt.start(controller.signal)) as { status: string; message: string };
+  const r = (await fx.rt.start(controller.signal)) as {
+    status: string;
+    message: string;
+  };
   assert.equal(r.status, "failed");
   assert.match(r.message, /aborted/);
   fx.w.store.claim(fx.mailbox)();
@@ -2405,7 +2439,8 @@ async function scoutResult(fx: Awaited<ReturnType<typeof fixture>>): Promise<str
     label: "scout",
     createdAt: 1,
     kind: "result",
-    requestId: "77777777-7777-4777-8777-777777777777",
+    // Its own request each time: a request has one result (#479).
+    requestId: fx.w.ids.uuid(),
     piSessionId: "x",
     outcome: "completed",
     text: "findings",
@@ -3206,7 +3241,9 @@ test("delivery: a steer that arrives while the result is being built is refused,
   // Hold the result build open with an unresolved evidence write.
   let release!: () => void;
   const gate = new Promise<void>((resolve) => (release = resolve));
-  const evidence = fx.w.evidence as unknown as { putText: (...a: unknown[]) => Promise<unknown> };
+  const evidence = fx.w.evidence as unknown as {
+    putText: (...a: unknown[]) => Promise<unknown>;
+  };
   const real = evidence.putText.bind(evidence);
   evidence.putText = async (...a: unknown[]) => {
     await gate;
@@ -3384,6 +3421,246 @@ test("settle: a turn after the hand-back reaches the owner as a message on the c
   assert.match(late!.text, /after its result was handed back/);
   assert.match(late!.text, /late outcome/);
   assert.equal(fx.state().activeRequestId, undefined, "the assignment stays closed");
+});
+
+/** Gives the request the owner's stand-in result just before the child's own result is appended. */
+function standInFirst(fx: Awaited<ReturnType<typeof fixture>>) {
+  const append = fx.w.store.append.bind(fx.w.store);
+  const seen = { id: "", ownerFailures: 0, ownerAttempts: 0 };
+  fx.w.store.append = async (mailbox, kind, record) => {
+    if (kind === "ownerMessage") {
+      seen.ownerAttempts++;
+      if (seen.ownerFailures > 0) {
+        seen.ownerFailures--;
+        throw new Error("disk full");
+      }
+    }
+    if (kind === "result" && seen.id === "") {
+      const standIn: ResultRecord = {
+        ...(record as ResultRecord),
+        id: fx.w.ids.uuid(),
+        outcome: "exited",
+        text: "the agent exited",
+      };
+      seen.id = standIn.id;
+      await append(mailbox, "result", standIn);
+      fx.w.store.writeState(mailbox, { ...fx.state(), lifecycle: "exited" });
+    }
+    return append(mailbox, kind, record);
+  };
+  return seen;
+}
+
+test("settle: a result refused by the owner's stand-in reaches the owner as a message (#479)", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  const seen = standInFirst(fx);
+  await fx.settle({ aborted: false, finalText: "the real answer" });
+  assert.deepEqual(
+    fx.results().map((r) => r.id),
+    [seen.id],
+    "one result for the request",
+  );
+  const [message, ...rest] = fx.owner() as OwnerMessageRecord[];
+  assert.equal(rest.length, 0);
+  assert.equal(message!.requestId, fx.firstRequest);
+  assert.match(message!.text, /already had a result/);
+  assert.match(message!.text, /the real answer/);
+  const state = fx.state();
+  assert.deepEqual([state.lifecycle, state.completedRequestId], ["exited", fx.firstRequest]);
+  assert.equal(state.activeRequestId, undefined);
+  assert.equal(state.resultError, undefined);
+  await fx.w.clock.advanceAsync(fx.rt.effectiveSettings().mailbox.childRetryMs);
+  assert.equal(fx.faults.resultAppends, 1, "the refused result is not tried again");
+  assert.equal(seen.ownerAttempts, 1);
+});
+
+test("settle: the message for a refused result is retried when its write fails (#479)", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  const seen = standInFirst(fx);
+  seen.ownerFailures = 1;
+  await fx.settle({ aborted: false, finalText: "the real answer" });
+  assert.equal(fx.owner().length, 0);
+  await fx.w.clock.advanceAsync(fx.rt.effectiveSettings().mailbox.childRetryMs);
+  assert.equal(fx.owner().length, 1);
+  assert.equal(fx.state().activeRequestId, undefined);
+  assert.equal(fx.faults.resultAppends, 1);
+});
+
+test("settle: a message for a refused result stays owed while it cannot be written (#479)", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  const seen = standInFirst(fx);
+  seen.ownerFailures = Number.MAX_SAFE_INTEGER;
+  await fx.settle({ aborted: false, finalText: "the real answer" });
+  const { childRetryMs } = fx.rt.effectiveSettings().mailbox;
+  for (let i = 0; i < 8; i++) await fx.w.clock.advanceAsync(childRetryMs);
+  assert.equal(fx.state().activeRequestId, undefined, "the request is closed all the same");
+  assert.equal(fx.state().resultError, undefined, "the request does have a result");
+  assert.match(fx.state().owedOutcome!.text, /the real answer/);
+  assert.equal(
+    fx.w.logger.at("error").filter((l) => /read it in this agent's session/.test(l.message)).length,
+    1,
+  );
+  seen.ownerFailures = 0;
+  await fx.w.clock.advanceAsync(fx.rt.effectiveSettings().health.staleScanMs);
+  assert.equal(fx.owner().length, 1);
+  assert.equal(fx.state().owedOutcome, undefined);
+});
+
+test("settle: a message for a refused result that failed is sent after a /reload (#479)", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  const seen = standInFirst(fx);
+  seen.ownerFailures = 1;
+  await fx.settle({ aborted: false, finalText: "the real answer" });
+  assert.equal(fx.owner().length, 0);
+  const next = await reload(t, fx);
+  await next.whenIdle();
+  const [message, ...rest] = fx.owner() as OwnerMessageRecord[];
+  assert.equal(rest.length, 0);
+  assert.match(message!.text, /the real answer/);
+  assert.equal(fx.state().owedOutcome, undefined);
+});
+
+test("settle: a child killed between the refusal and its message sends it at the next start (#479)", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  standInFirst(fx);
+  const append = fx.w.store.append.bind(fx.w.store);
+  let reached!: () => void;
+  let release!: () => void;
+  const writing = new Promise<void>((resolve) => (reached = resolve));
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  // The first process never gets its message written.
+  fx.w.store.append = async (mailbox, kind, record) => {
+    if (kind === "ownerMessage") {
+      reached();
+      await gate;
+    }
+    return append(mailbox, kind, record);
+  };
+  fx.session.settle({ aborted: false, finalText: "the real answer" });
+  await writing;
+  // What a killed process leaves: the state as it is now, and a claim anyone can take over.
+  fx.w.store.append = append;
+  fx.w.store.claim = () => () => {};
+  const next = new ChildRuntime({ ...fx.deps });
+  ready(await next.start());
+  await next.whenIdle();
+  const messages = fx.owner() as OwnerMessageRecord[];
+  release();
+  await fx.rt.whenIdle();
+  await next.stop();
+  assert.equal(messages.length, 1);
+  assert.match(messages[0]!.text, /the real answer/);
+  assert.equal(fx.owner().length, 1, "a repeat writes nothing twice");
+});
+
+for (const [name, info] of [
+  ["aborted", { aborted: true }],
+  ["empty", { aborted: false, finalText: "  " }],
+] as const)
+  test(`settle: a refused ${name} turn sends a message only for its handoffs (#479)`, async (t) => {
+    const bare = await fixture(t);
+    ready(bare.startup);
+    standInFirst(bare);
+    await bare.settle(info);
+    assert.equal(bare.owner().length, 0);
+    assert.equal(bare.state().activeRequestId, undefined);
+
+    const fx = await fixture(t);
+    ready(fx.startup);
+    const ref = await scoutResult(fx);
+    assert.ok((await fx.rt.attachHandoff({ refs: [ref] })).ok);
+    standInFirst(fx);
+    await fx.settle(info);
+    const [message] = fx.owner() as OwnerMessageRecord[];
+    assert.match(message!.text, /ended without text/);
+    assert.deepEqual(
+      message!.attachments?.map((a) => a.type),
+      ["result"],
+    );
+  });
+
+test("settle: a refused result full of control characters fits the state file (#479)", async (t) => {
+  const fx = await fixture(t, { settings: settingsWith({ mailbox: { stateLimitBytes: 8192 } }) });
+  ready(fx.startup);
+  const seen = standInFirst(fx);
+  seen.ownerFailures = 1;
+  await fx.settle({ aborted: false, finalText: "\x01".repeat(5000) });
+  assert.equal(fx.state().activeRequestId, undefined, "the request is closed");
+  assert.ok(fx.state().owedOutcome, "the message is kept in the state");
+  await fx.w.clock.advanceAsync(fx.rt.effectiveSettings().mailbox.childRetryMs);
+  assert.equal(fx.owner().length, 1);
+});
+
+for (const [name, char, keeps] of [
+  ["plain text keeps nearly the whole share", "x", 0.95],
+  ["control characters still fits", "\x01", 0],
+] as const)
+  test(`settle: a long refused result of ${name} (#479)`, async (t) => {
+    const fx = await fixture(t, { settings: settingsWith({ mailbox: { stateLimitBytes: 8192 } }) });
+    ready(fx.startup);
+    const seen = standInFirst(fx);
+    seen.ownerFailures = 1;
+    const putText = fx.w.evidence.putText.bind(fx.w.evidence);
+    let stored = 0;
+    fx.w.evidence.putText = (...args) => (stored++, putText(...args));
+    await fx.settle({ aborted: false, finalText: char.repeat(5000) });
+    const owed = fx.state().owedOutcome!;
+    const share = 8192 / 4;
+    const size = new TextEncoder().encode(JSON.stringify(owed.text)).length;
+    assert.ok(size <= share, `${size} bytes in the state`);
+    assert.ok(owed.text.length >= keeps * share, `${owed.text.length} characters kept`);
+    assert.equal(stored, 1, "one copy of the full text");
+    assert.equal(owed.attachments?.length, 1);
+  });
+
+test("settle: a late turn is still sent when the results cannot be read (#479)", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  await fx.settle({ aborted: false, finalText: "first" });
+  const list = fx.w.store.list.bind(fx.w.store);
+  fx.w.store.list = ((mailbox, kinds, options) => {
+    if (kinds.includes("result" as never)) throw new Error("EACCES");
+    return list(mailbox, kinds, options);
+  }) as typeof list;
+  await fx.settle({ aborted: false, finalText: "late outcome" });
+  fx.w.store.list = list;
+  const [late] = fx.owner() as OwnerMessageRecord[];
+  assert.match(late!.text, /no longer open/);
+  assert.match(late!.text, /late outcome/);
+});
+
+test("settle: a late turn after a stand-in is not said to follow a hand-back (#479)", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  await fx.w.store.append(fx.mailbox, "result", {
+    version: 1,
+    id: fx.w.ids.uuid(),
+    runId: RUN,
+    ownerSessionId: OWNER_SESSION_ID,
+    scopeId: SCOPE_ID,
+    label: LABEL,
+    createdAt: 1,
+    kind: "result",
+    requestId: fx.firstRequest,
+    piSessionId: "x",
+    outcome: "exited",
+    completedAt: 1,
+  });
+  const { activeRequestId: _, ...closed } = fx.state();
+  fx.w.store.writeState(fx.mailbox, {
+    ...closed,
+    lifecycle: "exited",
+    completedRequestId: fx.firstRequest,
+  });
+  await fx.settle({ aborted: false, finalText: "the kept answer" });
+  const [message] = fx.owner() as OwnerMessageRecord[];
+  assert.match(message!.text, /already had a result/);
+  assert.match(message!.text, /the kept answer/);
 });
 
 test("settle: a late turn with no text, or that was aborted, sends nothing", async (t) => {

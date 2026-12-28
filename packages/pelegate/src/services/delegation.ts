@@ -1067,6 +1067,10 @@ export class Delegation implements DelegationService {
         reserved.prior.state.piSessionId === sessionId
           ? { usage: reserved.prior.state.usage }
           : {}),
+        // Not yet sent to the owner (#479): the resumed child sends it.
+        ...(reserved.prior?.state.owedOutcome
+          ? { owedOutcome: reserved.prior.state.owedOutcome }
+          : {}),
       };
       const record: RequestRecord = {
         version: 1,

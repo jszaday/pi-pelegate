@@ -5,7 +5,7 @@
 import { Type, type Static } from "typebox";
 import type { AgentState, BootstrapRecord, StartupOutcome } from "../ports/records.ts";
 import { BACKGROUND_TASK_ID_PATTERN, BACKGROUND_TASK_IDS_MAX } from "../kinds/background-tasks.ts";
-import { NonEmpty, ResultBindingSchema, Timestamp, Uuid } from "../kinds/common.ts";
+import { Attachments, NonEmpty, ResultBindingSchema, Timestamp, Uuid } from "../kinds/common.ts";
 import type { Assert, Equals } from "../kinds/contract.ts";
 
 const Version = () => Type.Literal(1);
@@ -95,6 +95,12 @@ export const AgentStateSchema = Type.Object(
       ),
     ),
     interruptNotice: Type.Optional(Type.Object({ requestId: Uuid(), text: NonEmpty() }, Strict)),
+    owedOutcome: Type.Optional(
+      Type.Object(
+        { id: Uuid(), requestId: Uuid(), text: NonEmpty(), attachments: Attachments() },
+        Strict,
+      ),
+    ),
     lastAck: Type.Optional(
       Type.Object(
         {

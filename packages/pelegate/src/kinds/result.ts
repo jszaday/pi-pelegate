@@ -78,6 +78,7 @@ export const result: KindDef<"result"> = {
     prefix: "result",
     sizeLimitKey: "mailbox.protocolLimitBytes",
     bodyLimitKey: "mailbox.payloadLimitBytes",
+    onePerRequest: true,
   },
   delivery: {
     recipient: "owner",

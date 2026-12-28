@@ -221,6 +221,10 @@ export interface MailboxStore {
    * `MailboxError` code `SEQ_LOCK_BUSY` when the sequence lock stays busy for `lock.assignmentWaitMs`.
    * A busy lock is waited for without blocking the event loop (other timers and I/O keep running),
    * in arrival order across processes; the write itself runs synchronously under the lock.
+   *
+   * An id already stored writes nothing and returns the stored record. So does a `result` for a
+   * request that already has one, whatever its id: the check and the write are one step under the
+   * lock, across processes, so a request gets one result (#479). A caller tells by the returned id.
    */
   append<K extends KindName>(
     mailbox: MailboxId,

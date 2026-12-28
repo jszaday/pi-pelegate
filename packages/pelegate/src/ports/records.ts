@@ -314,6 +314,11 @@ export interface AgentState {
   };
   /** A message to the owner about a dropped interrupt that is still to be written (#468). */
   interruptNotice?: { requestId: string; text: string };
+  /**
+   * The outcome of a turn whose request already had a result (#479), still to be sent to the owner
+   * as a message. `id` is the message's, so sending it again after a restart writes nothing twice.
+   */
+  owedOutcome?: { id: string; requestId: string; text: string; attachments?: Attachment[] };
   lastAck?: {
     recordId: string;
     accepted: boolean;

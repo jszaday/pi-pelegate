@@ -87,7 +87,13 @@ import type {
   Outcome,
   OwnerMessageRequest,
 } from "../ports/services.ts";
-import type { EvidenceStore, MailboxId, MailboxStore, SessionReader } from "../ports/store.ts";
+import type {
+  EvidenceItem,
+  EvidenceStore,
+  MailboxId,
+  MailboxStore,
+  SessionReader,
+} from "../ports/store.ts";
 import { settingsFromSnapshot } from "../settings/resolve.ts";
 import type { Settings } from "../settings/schema.ts";
 import { isAbortError } from "./shared/abort.ts";
@@ -145,6 +151,8 @@ const NOTICE_BACKOFF = 2; // pelegate-protocol: growth of the delay between fail
 /** How to send a lost interrupt again. Read at any later time, by the owner of either harness. */
 const RESEND =
   "with interrupt_agent while the request is open, or as a new request with resume_agent (delegate_agent for a Claude Code agent, which cannot be resumed) once it has ended";
+const OWED_STATE_DIVISOR = 4; // pelegate-protocol: the owed outcome's share of state.json, the rest stays for the runtime
+const JSON_ESCAPE_MAX_BYTES = 6; // pelegate-protocol: the longest JSON escape of one byte
 const SELECTION_STATE_DIVISOR = 2; // pelegate-protocol: the handoff selection's share of state.json, the rest stays for the runtime
 
 /** The mailbox record version this build reads and writes (ports/records.ts `RecordVersion`). */
@@ -274,6 +282,13 @@ interface PendingResult {
   attempts: number;
   /** The result append landed; a retry only repeats the state write, never the append. */
   appended?: boolean;
+  /** The turn the result was built from, for the message that replaces a refused one. */
+  info: Parameters<Parameters<ChildSession["onSettled"]>[0]>[0];
+  handoff: ResultBinding[];
+  /** The request already had a result (#479), so this one was not stored. */
+  superseded?: boolean;
+  /** What the owner is then sent, written to the state with the close; null when nothing to say. */
+  owed?: AgentState["owedOutcome"] | null;
   /** The attempts ran out and the state records that the result could not be written. */
   givenUp?: boolean;
   /** Resolves when this result needs no more writes; false when nothing on disk tells of it. */
@@ -349,6 +364,12 @@ const HANDLED: SettleHandling = { done: true };
 const UNANSWERED_TURN_PREFIX =
   "The agent took a turn for a request that was closed without a result (it could not be written). Its outcome:\n";
 
+const CLOSED_TURN_PREFIX =
+  "The agent took a turn for a request that is no longer open. Its outcome:\n";
+
+const SUPERSEDED_PREFIX =
+  "The request already had a result when the agent finished it (for example one written for an agent taken to have exited), so this is not its result. The agent's outcome:\n";
+
 const LATE_TURN_PREFIX =
   "The agent took another turn after its result was handed back (for example when a background task it left running ended). Its outcome:\n";
 
@@ -379,6 +400,8 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
   /** The dropped-interrupt notice this process wrote, should clearing it from the state fail. */
   #noticeWritten: string | undefined;
   #noticeSending: Promise<void> | undefined;
+  /** The retry of an owed outcome that could not be written, with its growing delay. */
+  #owedRetry: { delay: number; timer: TimerHandle } | undefined;
   /** The owed notice that last failed: warned about once, and tried again with a growing delay. */
   #noticeRetry: { text: string; delay: number; timer: TimerHandle } | undefined;
   /** Set while an interrupt's text is unsent, or its run's result is held (#478). */
@@ -1588,6 +1611,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     const state = this.#readState();
     if (!state) return;
     if (state.interruptNotice) await this.#sendInterruptNotice(state.interruptNotice);
+    if (state.owedOutcome) await this.#sendOwedOutcome(state.owedOutcome);
     // Names only (#175): a directory listing per kind, no record file opened. A record already
     // marked processed (by this process or on disk) is never read again, so a pass costs the listing
     // plus the reads of what is new, not of every retained steer. There is no cursor, so a record
@@ -2223,45 +2247,15 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     const asking = state.activeRequestId === undefined && state.pendingAskId !== undefined;
     if (!requestId || asking || info.aborted) return true;
     try {
-      // A host that repeats no settle only gets here after a hand-back.
-      const prefix =
-        kept === undefined || this.#resultLogged(requestId)
-          ? LATE_TURN_PREFIX
-          : UNANSWERED_TURN_PREFIX;
-      // The prefix is added after the cut, so reserve it: the record must fit the payload limit and
-      // the owner's injection cap, as a result's text does.
-      const maxBytes =
-        Math.min(
-          this.#settings.mailbox.resultInjectMaxBytes,
-          this.#settings.mailbox.payloadLimitBytes,
-        ) - new TextEncoder().encode(prefix).length;
-      const draft = await buildResult({
-        info,
-        label: state.label,
-        requestId,
-        evidence: this.#deps.evidence,
-        logger: this.#deps.logger,
-        settings: this.#settings,
-        handoff: [],
-        maxBytes,
-      });
-      const full =
-        draft.outcome === "completed"
-          ? draft.text
-          : draft.error?.code === "execution_error"
-            ? draft.error.message
-            : undefined;
-      if (!full) return true;
-      // The completed text is already cut (with its evidence notice); an error is only bounded by
-      // mailbox.errorTextMaxBytes, so one final cut covers both.
-      const body = cutToBytes(full, maxBytes).text;
+      const prefix = this.#latePrefix(requestId, kept);
+      const message = await this.#composeOutcome(info, state.label, requestId, prefix);
+      if (!message) return true;
       const record: OwnerMessageRecord = {
         ...this.#envelope(kept?.id ?? this.#deps.ids.uuid()),
         kind: "ownerMessage",
         requestId,
         piSessionId: this.#deps.session.sessionId(),
-        text: `${prefix}${body}`,
-        ...(draft.attachments.length > 0 ? { attachments: draft.attachments } : {}),
+        ...message,
       };
       const written = await this.#append("ownerMessage", record);
       if (!written.ok)
@@ -2277,6 +2271,79 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
       });
       return false;
     }
+  }
+
+  /** What introduces the message of a turn that ended with no request open. */
+  #latePrefix(requestId: string, kept: KeptSettle | undefined): string {
+    let logged: ResultRecord | undefined;
+    try {
+      logged = this.#deps.store
+        .list(this.#mailbox, ["result"])
+        .map((stored) => stored.record as ResultRecord)
+        .find((result) => result.requestId === requestId);
+    } catch (error) {
+      this.#deps.logger.warn(
+        "child-runtime: the results could not be read, so a late turn is sent without saying what became of its request; fix or remove the file the error names",
+        { requestId, error: errorText(error) },
+      );
+      return CLOSED_TURN_PREFIX;
+    }
+    // Only an owner writes `exited`: the result is its stand-in, not one this agent handed back.
+    if (logged?.outcome === "exited") return SUPERSEDED_PREFIX;
+    // A host that repeats no settle only gets here after a hand-back.
+    return kept === undefined || logged ? LATE_TURN_PREFIX : UNANSWERED_TURN_PREFIX;
+  }
+
+  /**
+   * The text and attachments of a message carrying a turn's outcome, cut to `maxBytes` less the
+   * prefix; undefined when there is nothing to say (aborted or empty, with no handoff).
+   */
+  async #composeOutcome(
+    info: Parameters<Parameters<ChildSession["onSettled"]>[0]>[0],
+    label: string,
+    requestId: string,
+    prefix: string,
+    handoff: readonly ResultBinding[] = [],
+    limit = Number.POSITIVE_INFINITY,
+    evidence: Pick<EvidenceStore, "putText"> = this.#deps.evidence,
+  ): Promise<{ text: string; attachments?: Attachment[] } | undefined> {
+    // The prefix is added after the cut, so reserve it: the record must fit the payload limit and
+    // the owner's injection cap, as a result's text does.
+    const maxBytes =
+      Math.min(
+        this.#settings.mailbox.resultInjectMaxBytes,
+        this.#settings.mailbox.payloadLimitBytes,
+        limit,
+      ) - new TextEncoder().encode(prefix).length;
+    const draft = await buildResult({
+      info,
+      label,
+      requestId,
+      evidence,
+      logger: this.#deps.logger,
+      settings: this.#settings,
+      handoff,
+      maxBytes,
+    });
+    const said =
+      draft.outcome === "completed"
+        ? draft.text
+        : draft.error?.code === "execution_error"
+          ? draft.error.message
+          : undefined;
+    // A result carries its handoff only when completed; here it must not be dropped with the turn.
+    const attachments =
+      draft.outcome === "completed"
+        ? draft.attachments
+        : handoff.map((binding) => ({ type: "result" as const, binding }));
+    const full = said || (handoff.length > 0 ? "The turn ended without text." : undefined);
+    if (!full) return undefined;
+    // The completed text is already cut (with its evidence notice); an error is only bounded by
+    // mailbox.errorTextMaxBytes, so one final cut covers both.
+    return {
+      text: `${prefix}${cutToBytes(full, maxBytes).text}`,
+      ...(attachments.length > 0 ? { attachments } : {}),
+    };
   }
 
   /**
@@ -2329,6 +2396,8 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     const written = deferred();
     try {
       const requestId = state.activeRequestId!;
+      const handoff =
+        state.handoffSelection?.requestId === requestId ? state.handoffSelection.bindings : [];
       const draft = await buildResult({
         info,
         label: state.label,
@@ -2336,8 +2405,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         evidence: this.#deps.evidence,
         logger: this.#deps.logger,
         settings: this.#settings,
-        handoff:
-          state.handoffSelection?.requestId === requestId ? state.handoffSelection.bindings : [],
+        handoff,
       });
       const now = this.#deps.clock.now();
       const tasks = this.#deps.backgroundTasks?.running() ?? [];
@@ -2358,7 +2426,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         ...(draft.outcome === "interrupted" ? this.#runningAgents() : {}),
         completedAt: now,
       };
-      this.#pending = { draft, record, attempts: 0, written };
+      this.#pending = { draft, record, info, handoff, attempts: 0, written };
     } finally {
       this.#finishing = false;
     }
@@ -2480,8 +2548,13 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         return;
       }
       if (!pending.appended) {
-        await this.#deps.store.append(this.#mailbox, "result", pending.record);
+        const stored = await this.#deps.store.append(this.#mailbox, "result", pending.record);
         pending.appended = true;
+        pending.superseded = stored.record.id !== pending.record.id;
+      }
+      if (pending.superseded && pending.owed === undefined) {
+        this.#clearResultError();
+        pending.owed = await this.#owedOutcome(pending);
       }
       stage = "state";
       this.#mutate((s) => ({
@@ -2498,7 +2571,9 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
           "handoffSelection",
         ),
         completedRequestId: pending.record.requestId,
-        lifecycle: "settled",
+        ...(pending.owed ? { owedOutcome: pending.owed } : {}),
+        // An owner that answered the request for an exited agent marks it so: that stands.
+        lifecycle: pending.superseded && s.lifecycle === "exited" ? "exited" : "settled",
         ...this.#metadata(),
       }));
     } catch (error) {
@@ -2519,7 +2594,11 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         // The owner already has the result. Recording resultError would claim it was lost, and a
         // retried append would duplicate it, so only the state write is retried.
         this.#clearResultError();
-        if (exhausted) await this.#reportStateLost(pending, error);
+        if (exhausted) {
+          await this.#reportStateLost(pending, error);
+          // No state to keep it in: one attempt is all there is.
+          if (pending.owed) await this.#sendOwedOutcome(pending.owed);
+        }
       } else {
         this.#recordResultError(pending, error, exhausted);
       }
@@ -2536,6 +2615,86 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     pending.written.resolve(pending.appended === true || pending.givenUp === true);
     this.#changed();
     await this.#tick();
+  }
+
+  /**
+   * What the owner is sent for a result that was refused because its request already had one
+   * (#479); null when there is nothing to say.
+   */
+  async #owedOutcome(pending: PendingResult): Promise<AgentState["owedOutcome"] | null> {
+    const { requestId, id, label } = pending.record;
+    const share = Math.floor(this.#settings.mailbox.stateLimitBytes / OWED_STATE_DIVISOR);
+    // The full text is stored as evidence once, however often it is cut; the refused result's own
+    // copy serves if it made one.
+    const own = pending.draft.attachments.find((a) => a.type === "file");
+    let item: EvidenceItem | undefined = own && {
+      id: own.evidenceId,
+      name: own.name,
+      sha256: own.sha256,
+      bytes: own.bytes,
+      createdAt: pending.record.createdAt,
+    };
+    const evidence = {
+      putText: async (name: string, content: string) =>
+        (item ??= await this.#deps.evidence.putText(name, content)),
+    };
+    const compose = (limit: number) =>
+      this.#composeOutcome(
+        pending.info,
+        label,
+        requestId,
+        SUPERSEDED_PREFIX,
+        pending.handoff,
+        limit,
+        evidence,
+      );
+    const escaped = (text: string) => utf8Bytes(JSON.stringify(text));
+    let message = await compose(share);
+    // state.json holds the text JSON-escaped, up to six bytes for one of a control character.
+    if (message && escaped(message.text) > share)
+      message = await compose(Math.floor((share * share) / escaped(message.text)));
+    // Unevenly escaped text can still be over: cut for the worst case then.
+    if (message && escaped(message.text) > share) {
+      const prefix = escaped(SUPERSEDED_PREFIX);
+      message = await compose(
+        utf8Bytes(SUPERSEDED_PREFIX) + Math.floor((share - prefix) / JSON_ESCAPE_MAX_BYTES),
+      );
+    }
+    return message ? { id, requestId, ...message } : null;
+  }
+
+  /**
+   * Writes the owed outcome and clears it. A failure leaves it in the state, to be tried again
+   * after a growing delay and at the next start; its id keeps a repeat from writing it twice.
+   */
+  async #sendOwedOutcome(owed: NonNullable<AgentState["owedOutcome"]>): Promise<void> {
+    try {
+      await this.#deps.store.append(this.#mailbox, "ownerMessage", {
+        ...this.#envelope(owed.id),
+        kind: "ownerMessage",
+        piSessionId: this.#deps.session.sessionId(),
+        requestId: owed.requestId,
+        text: owed.text,
+        ...(owed.attachments ? { attachments: owed.attachments } : {}),
+      });
+      this.#mutate((s) => (s.owedOutcome?.id === owed.id ? without(s, "owedOutcome") : s));
+      this.#owedRetry?.timer.cancel();
+      this.#owedRetry = undefined;
+    } catch (error) {
+      const last = this.#owedRetry?.delay;
+      if (last === undefined)
+        this.#deps.logger.error(
+          "child-runtime: the request already had a result and this agent's own outcome could not yet be sent to the owner; it is tried again, or read it in this agent's session",
+          { requestId: owed.requestId, error: errorText(error) },
+        );
+      const first = this.#settings.mailbox.childRetryMs;
+      const delay =
+        last === undefined
+          ? first
+          : Math.min(last * NOTICE_BACKOFF, Math.max(first, this.#settings.health.staleScanMs));
+      this.#owedRetry?.timer.cancel();
+      this.#owedRetry = { delay, timer: this.#guard.setTimeout(() => this.#tick(), delay) };
+    }
   }
 
   // -- child tools --------------------------------------------------------------------------
