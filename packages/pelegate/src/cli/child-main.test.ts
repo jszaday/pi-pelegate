@@ -1251,3 +1251,40 @@ for (const hook of ["stop", "rewake", "prompt"] as const)
     }
     assert.ok(steps > 1, "the hook has more than one step to die at");
   });
+
+for (const [name, times, recorded] of [
+  ["once during the read, records the turn's request", 1, true],
+  ["at every read, says it cannot tell the turn's request", Infinity, false],
+] as const)
+  test(`hook stop, with the state replaced ${name}`, async (t) => {
+    const f = await fixture(t);
+    const path = join(f.mailbox, "state.json");
+    f.store.writeState(f.mailbox, {
+      ...f.store.readState(f.mailbox)!,
+      activeRequestId: f.requestId,
+    });
+    const state = fs.readFileSync(path, "utf8");
+    const open = fs.openSync;
+    let opens = 0;
+    t.mock.method(fs, "openSync", (...args: Parameters<typeof fs.openSync>) => {
+      if (args[0] === path && ++opens <= times) {
+        writeFileSync(`${path}.next`, state);
+        renameSync(`${path}.next`, path);
+      }
+      return open(...args);
+    });
+    syncBuiltinESMExports();
+    const errors: string[] = [];
+    try {
+      childStop({ ctx: f.ctx, input: stopPayload(), err: (m) => errors.push(m) });
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(
+      f.queues.settled.list().map((event) => event.value.requestId),
+      [recorded ? f.requestId : undefined],
+    );
+    if (recorded) assert.deepEqual(errors, []);
+    else assert.match(errors.join(), /which request this turn belongs to.*changed while.*Action:/);
+  });

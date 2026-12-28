@@ -136,35 +136,44 @@ export function makeDirectoryDurable(
   return created !== undefined;
 }
 
+/** How often a bounded read starts over when the file was replaced between its check and its open. */
+const READ_ATTEMPTS = 3; // pelegate-protocol: bound on immediate rereads of a file that is being replaced
+
 /**
  * Read one regular file of at most `maxBytes`, refusing symlinks and files that change identity
- * between the check and the read. Returns the bytes and their sha256 hex digest.
+ * between the check and the read. A change of identity is usually an atomic replacement of the file,
+ * so the whole read, checks included, starts over at once, up to `READ_ATTEMPTS` times in all.
+ * Returns the bytes and their sha256 hex digest.
  */
 export function readBoundedRegularFile(
   path: string,
   maxBytes: number,
 ): { bytes: Buffer; sha256: string } {
-  const before = lstatSync(path);
-  if (!before.isFile() || before.isSymbolicLink() || before.size > maxBytes)
-    throw new Error(
-      `File "${path}" is missing, not a regular file, or larger than ${maxBytes} bytes; replace it with a regular file within the limit or raise the size setting`,
-    );
-  const fd = openSync(
-    path,
-    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
-  );
-  try {
-    const opened = fstatSync(fd);
-    if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino)
-      throw new Error(`File "${path}" changed while it was being read; retry the read`);
-    const bytes = readFileSync(fd);
-    if (bytes.length > maxBytes)
+  for (let attempt = 1; ; attempt++) {
+    const before = lstatSync(path);
+    if (!before.isFile() || before.isSymbolicLink() || before.size > maxBytes)
       throw new Error(
-        `File "${path}" grew beyond ${maxBytes} bytes while it was being read; raise the size setting or shrink the file`,
+        `File "${path}" is missing, not a regular file, or larger than ${maxBytes} bytes; replace it with a regular file within the limit or raise the size setting`,
       );
-    return { bytes, sha256: createHash("sha256").update(bytes).digest("hex") };
-  } finally {
-    closeSync(fd);
+    const fd = openSync(
+      path,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
+    try {
+      const opened = fstatSync(fd);
+      if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino) {
+        if (attempt < READ_ATTEMPTS) continue;
+        throw new Error(`File "${path}" changed while it was being read; retry the read`);
+      }
+      const bytes = readFileSync(fd);
+      if (bytes.length > maxBytes)
+        throw new Error(
+          `File "${path}" grew beyond ${maxBytes} bytes while it was being read; raise the size setting or shrink the file`,
+        );
+      return { bytes, sha256: createHash("sha256").update(bytes).digest("hex") };
+    } finally {
+      closeSync(fd);
+    }
   }
 }
 
