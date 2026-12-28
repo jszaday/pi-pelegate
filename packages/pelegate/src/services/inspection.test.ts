@@ -243,11 +243,15 @@ test("inspect: one bounded terminal.read, completeness and foreground reported (
   const { w, tracker, inspection } = setup(t, { inspect: { lines: 5, maxBytes: 1024 } });
   const a = await launchAgent(w);
   w.hc.setStatus(a.term!.address, { state: "working" });
-  w.hc.setReadText(a.term!.address, "l1\nl2\nl3\nl4\nl5\nl6\nl7");
+  w.hc.setReadText(a.term!.address, "l1\nl2\nl3\nl4\nl5\nl6\nl7", { screenRows: 1 });
   await started(tracker);
   const out = await inspection.inspect("worker");
   assert.ok(out.ok);
-  assert.equal(out.value.screen, "l3\nl4\nl5\nl6\nl7", "asks hc for inspect.lines lines");
+  assert.equal(
+    out.value.screen,
+    "l2\nl3\nl4\nl5\nl6\nl7",
+    "the screen and inspect.lines of history",
+  );
   assert.equal(out.value.complete, true);
   assert.equal(out.value.truncated, false);
   assert.equal(out.value.liveness, "live");

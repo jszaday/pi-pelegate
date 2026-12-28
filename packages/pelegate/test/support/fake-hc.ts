@@ -88,7 +88,9 @@ export interface FakeHcFailure {
 interface Slot {
   term: HcTerminal & Record<string, unknown>;
   program: FakeProgramKind;
+  /** All the program wrote; the last `screenRows` lines are on its screen, the rest is history. */
   readText: string;
+  screenRows: number;
   readComplete: boolean;
   readWhy: string | null;
   /** Wire-visible `outlive_parent` as given at run. */
@@ -203,14 +205,15 @@ export class FakeHc implements HcBackend {
     this.#publish(id, { type: "title", terminal: id, seq: 0, data: { title } });
   }
 
-  /** Script what `terminal.read` returns. */
+  /** Script the terminal's output; `screenRows` defaults to the terminal's rows. */
   setReadText(
     id: TerminalId,
     text: string,
-    opts: { complete?: boolean; why?: string | null } = {},
+    opts: { complete?: boolean; why?: string | null; screenRows?: number } = {},
   ): void {
     const slot = this.#require(id);
     slot.readText = text;
+    slot.screenRows = opts.screenRows ?? (slot.term.rows as number);
     slot.readComplete = opts.complete ?? true;
     slot.readWhy = opts.why ?? null;
   }
@@ -350,6 +353,7 @@ export class FakeHc implements HcBackend {
         term,
         program: this.#programFor(params.argv),
         readText: "",
+        screenRows: term.rows as number,
         readComplete: true,
         readWhy: null,
         outliveParent: params.outlive_parent,
@@ -443,8 +447,9 @@ export class FakeHc implements HcBackend {
   read(terminal: TerminalId, params: HcReadParams, signal?: AbortSignal): Promise<HcReadResult> {
     return this.call("terminal.read", { terminal, ...params }, signal, () => {
       const slot = this.#lookup(terminal, "terminal.read");
-      let text = slot.readText;
-      if (params.lines !== undefined) text = text.split("\n").slice(-params.lines).join("\n");
+      // The screen plus `lines` of history above it, as hc does; no `lines` means the screen only.
+      const rows = slot.screenRows + (params.lines ?? 0);
+      const text = slot.readText.split("\n").slice(-rows).join("\n");
       return { text, complete: slot.readComplete, how: "screen", why: slot.readWhy };
     });
   }

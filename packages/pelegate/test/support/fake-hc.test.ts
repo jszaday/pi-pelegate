@@ -110,7 +110,10 @@ test("status, turn and read text with complete", async () => {
     how: "screen",
     why: "working",
   });
-  assert.equal((await fake.read(t.address, { lines: 2 })).text, "b\nc");
+  fake.setReadText(t.address, "a\nb\nc", { screenRows: 1 });
+  assert.equal((await fake.read(t.address, {})).text, "c", "no lines: the screen only");
+  assert.equal((await fake.read(t.address, { lines: 0 })).text, "c");
+  assert.equal((await fake.read(t.address, { lines: 1 })).text, "b\nc");
 });
 
 test("injected failures: once then recovers; always until cleared; others unaffected", async () => {

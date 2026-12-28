@@ -949,6 +949,134 @@ test("the diagnostic screen read happens once after launch.startDiagnosticTimeou
   await pending;
 });
 
+// ---- screen reads must not hold the request connection (#483) ------------------------------------
+
+/**
+ * hc's one request connection: a history read of a live, repainting full-screen program does not
+ * return for `ms`, and every later call waits behind it. The screen alone is returned at once.
+ */
+function holdHistoryReads(world: DelegationWorld, ms: number): void {
+  const { hc, clock } = world.w;
+  let line: Promise<unknown> = Promise.resolve();
+  const queued = <T>(run: () => Promise<T>, holdMs = 0): Promise<T> => {
+    const turn = line.then(async () => {
+      if (holdMs > 0) await clock.sleep(holdMs);
+      return run();
+    });
+    line = turn.catch(() => undefined);
+    return turn;
+  };
+  const get = hc.get.bind(hc);
+  hc.get = (terminal, signal) => queued(() => get(terminal, signal));
+  const interrupt = hc.interrupt.bind(hc);
+  hc.interrupt = (terminal, params, signal) => queued(() => interrupt(terminal, params, signal));
+  const read = hc.read.bind(hc);
+  hc.read = (terminal, params, signal) =>
+    queued(
+      () => read(terminal, params, signal),
+      (params.lines ?? 0) > 0 && hc.peek(terminal)?.state === "live" ? ms : 0,
+    );
+}
+
+const readLines = (world: DelegationWorld) =>
+  world.w.hc.callsTo("terminal.read").map((c) => (c.params as { lines?: number }).lines);
+
+test("neither a launch nor an interrupt waits for a history read after the diagnostic (#483)", async (t) => {
+  const world = await newWorld(t);
+  const other = expectOk(await delegate(world, { label: "other" }));
+  holdHistoryReads(world, 25_000);
+  // Ready only once the owner has read its screen.
+  world.child = "late";
+  let settled = false;
+  const pending = delegate(world, { label: "slow" }).finally(() => (settled = true));
+  await world.w.clock.advanceAsync(world.w.settings.launch.startDiagnosticTimeoutMs + 500);
+  assert.equal(settled, true, "the launch is over");
+  expectOk(await pending);
+  let interrupted = false;
+  void world.w.hc.interrupt(other.terminalId, {}).then(() => (interrupted = true));
+  await world.w.clock.advanceAsync(0);
+  assert.equal(interrupted, true, "the interrupt is not behind a read");
+  assert.deepEqual(readLines(world), [0]);
+});
+
+test("an interrupt sent while a launch is still waiting is not held up (#483)", async (t) => {
+  const world = await newWorld(t);
+  const other = expectOk(await delegate(world, { label: "other" }));
+  holdHistoryReads(world, 25_000);
+  world.child = "silent";
+  const pending = delegate(world, { label: "slow" });
+  await world.w.clock.advanceAsync(world.w.settings.launch.startDiagnosticTimeoutMs + 500);
+  let interrupted = false;
+  void world.w.hc.interrupt(other.terminalId, {}).then(() => (interrupted = true));
+  await world.w.clock.advanceAsync(0);
+  assert.equal(interrupted, true, "the interrupt is not behind a read");
+  assert.equal(readLines(world).length, 1, "the diagnostic read happened");
+  world.svc.dispose();
+  await pending;
+});
+
+test("a live child is read for its visible screen only; an exited one keeps its history (#483)", async (t) => {
+  const world = await newWorld(t, {
+    settings: settingsWith({
+      launch: { startDiagnosticTimeoutMs: 1000, startupTimeoutMs: 3000 },
+    }),
+  });
+  world.child = "silent";
+  const pending = delegate(world, { label: "hung" });
+  await world.w.clock.advanceAsync(3500);
+  expectFailure(await pending, "startup_timeout");
+  const failLaunch = async (label: string) => {
+    const launch = delegate(world, { label });
+    await world.w.clock.advanceAsync(500);
+    expectFailure(await launch, "launch_failed");
+  };
+  world.child = "failed";
+  await failLaunch("refused");
+  assert.deepEqual(readLines(world), [0, 0, 0], "diagnostic, timeout, reported failure");
+  world.child = "exit";
+  await failLaunch("crashed");
+  assert.deepEqual(readLines(world).slice(3), [world.w.settings.inspect.lines]);
+});
+
+/** "first line" has scrolled above a two-line screen. */
+const SCROLLED = "first line\nmiddle\nlast line";
+
+test("an excerpt of a child that exited after reporting failed keeps its history (#483)", async (t) => {
+  const world = await newWorld(t);
+  world.child = "failed";
+  world.onRun = (terminal) => {
+    world.w.hc.setReadText(terminal.address, SCROLLED, { screenRows: 2 });
+    world.w.hc.exit(terminal.address, { exit_code: 3 });
+  };
+  const pending = delegate(world, { label: "gone" });
+  await world.w.clock.advanceAsync(500);
+  const err = expectFailure(await pending, "launch_failed");
+  assert.match(err.message, /failed to start at stage/);
+  assert.match(err.message, /first line/);
+  assert.deepEqual(readLines(world), [world.w.settings.inspect.lines]);
+});
+
+test("a child that exits during the screen read is read again with its history (#483)", async (t) => {
+  for (const exits of [true, false]) {
+    const world = await newWorld(t);
+    world.child = "failed";
+    world.onRun = (terminal) =>
+      world.w.hc.setReadText(terminal.address, SCROLLED, { screenRows: 2 });
+    const read = world.w.hc.read.bind(world.w.hc);
+    world.w.hc.read = async (terminal, params, signal) => {
+      const out = await read(terminal, params, signal);
+      if (exits && params.lines === 0) world.w.hc.exit(terminal, { exit_code: 3 });
+      return out;
+    };
+    const pending = delegate(world, { label: "racing" });
+    await world.w.clock.advanceAsync(500);
+    const err = expectFailure(await pending, "launch_failed");
+    assert.match(err.message, /last line/);
+    assert.equal(err.message.includes("first line"), exits);
+    assert.deepEqual(readLines(world), exits ? [0, world.w.settings.inspect.lines] : [0]);
+  }
+});
+
 // ---- Claude Code children ------------------------------------------------------------------------
 
 const CLAUDE_PATH = "/opt/claude/bin/claude";
@@ -1074,6 +1202,22 @@ test("harness claude: a trust prompt on screen fails fast with the action to acc
   assert.match(err.action, /Run `claude` once in \/work and accept the trust prompt/);
   assert.ok(world.w.clock.now() - started < world.w.settings.launch.startupTimeoutMs);
   await world.assertClean("trust");
+});
+
+test("harness claude: the trust prompt is found without waiting for a history read (#483)", async (t) => {
+  const world = await claudeWorld(t);
+  holdHistoryReads(world, 25_000);
+  world.child = "silent";
+  world.onRun = (terminal) =>
+    world.w.hc.setReadText(terminal.address, "Do you trust the files in this folder?\n1. Yes");
+  let settled = false;
+  const pending = delegate(world, { definition: "claudey", label: "trust" }).finally(
+    () => (settled = true),
+  );
+  await world.w.clock.advanceAsync(world.w.settings.launch.startDiagnosticTimeoutMs + 500);
+  assert.equal(settled, true, "the launch failed fast");
+  assert.match(expectFailure(await pending, "launch_failed").message, /folder-trust prompt/);
+  assert.deepEqual(readLines(world), [0, 0], "the check and the excerpt");
 });
 
 test("a pi child whose screen shows that phrase is not treated as a trust failure", async (t) => {

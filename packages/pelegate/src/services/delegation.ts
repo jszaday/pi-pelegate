@@ -41,7 +41,7 @@ import { checkDepth } from "../core/depth.ts";
 import { launchModel } from "../core/launch-args.ts";
 import { UUID_PATTERN } from "../kinds/patterns.ts";
 import type { AgentDefinition, DefinitionCatalog, LaunchPlan } from "../ports/definitions.ts";
-import type { HcBackend, HcTerminal, TerminalId } from "../ports/hc.ts";
+import type { HcBackend, HcReadResult, HcTerminal, TerminalId } from "../ports/hc.ts";
 import type {
   AgentState,
   BootstrapRecord,
@@ -381,10 +381,14 @@ export class Delegation implements DelegationService {
     return run;
   }
 
-  /** The screen's raw tail text, or undefined when it cannot be read. */
+  /**
+   * The visible screen, or undefined when it cannot be read. No history: hc reads it from a
+   * full-screen program by scrolling, which can take tens of seconds, and every other call on the
+   * request connection waits behind it (#483).
+   */
   async #screenText(terminal: TerminalId): Promise<string | undefined> {
     try {
-      return (await this.#d.hc.read(terminal, { lines: this.#d.settings.inspect.lines })).text;
+      return (await this.#d.hc.read(terminal, { lines: 0 })).text;
     } catch {
       return undefined;
     }
@@ -403,10 +407,26 @@ export class Delegation implements DelegationService {
     );
   }
 
+  /**
+   * History only for a finished terminal, which hc cannot scroll (see #screenText). The state is
+   * asked again after a screen-only read, so that a program that exited meanwhile keeps its history.
+   */
+  async #excerptRead(terminal: TerminalId): Promise<HcReadResult> {
+    const { hc, settings } = this.#d;
+    // An unknown state reads as live; the read itself reports what is wrong.
+    const finished = async () =>
+      (await hc.get(terminal).catch(() => undefined))?.state === "finished";
+    if (!(await finished())) {
+      const screen = await hc.read(terminal, { lines: 0 });
+      if (!(await finished())) return screen;
+    }
+    return hc.read(terminal, { lines: settings.inspect.lines });
+  }
+
   async #screenExcerpt(terminal: TerminalId): Promise<string> {
     const { inspect, launch } = this.#d.settings;
     try {
-      const read = await this.#d.hc.read(terminal, { lines: inspect.lines });
+      const read = await this.#excerptRead(terminal);
       const text = read.text.trimEnd();
       const limit = Math.min(inspect.maxBytes, launch.diagnosticBytes);
       const encoded = new TextEncoder().encode(text);
