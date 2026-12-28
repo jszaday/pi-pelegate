@@ -287,6 +287,8 @@ export interface AgentState {
   childHarness?: "claude";
   /** Where the launch's model came from, written by the owner at launch; resume reports it. */
   modelSource?: ModelSource;
+  /** The tier word of a neutral definition that `model` was resolved from on pi (#472). */
+  modelTier?: string;
   definition: string;
   cwd: string;
   depth: number;

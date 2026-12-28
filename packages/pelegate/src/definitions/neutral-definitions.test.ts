@@ -148,7 +148,7 @@ test('approvalTools "*" is refused', () => {
 });
 
 test("model is provider/id without a thinking ending", () => {
-  for (const model of ["sonnet", "claude-sonnet-5-6", "anthropic/x:high", "anthropic/", "/x"])
+  for (const model of ["fable", "claude-sonnet-5-6", "anthropic/x:high", "anthropic/", "/x"])
     assert.match(problemsOf({ tools: [], model }), /field model/u, model);
   translated({ tools: [], model: "openrouter/meta/llama:free" });
   translated({ tools: [] });

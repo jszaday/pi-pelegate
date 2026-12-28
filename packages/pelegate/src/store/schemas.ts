@@ -49,6 +49,7 @@ export const AgentStateSchema = Type.Object(
         Type.Literal("host default"),
       ]),
     ),
+    modelTier: Type.Optional(NonEmpty()),
     definition: NonEmpty(),
     cwd: NonEmpty(),
     depth: Type.Integer({ minimum: 0 }),

@@ -194,6 +194,15 @@ function applyLayer(
         });
         continue;
       }
+      const { entryNames } = field.schema as { entryNames?: readonly string[] };
+      for (const entry of entryNames ? (value as string[]) : []) {
+        if (entryNames!.includes(entry.split("=")[0]!.trim())) continue;
+        issues.push({
+          key,
+          layer,
+          message: `${label}: "${key}" entry ${JSON.stringify(entry)} is ignored because it names no known word; the words are ${entryNames!.join(", ")}. Fix or remove it in ${label}.`,
+        });
+      }
       const source = layer === "snapshot" ? "global" : layer;
       values.set(key, structuredClone(value));
       sources.set(key, source);

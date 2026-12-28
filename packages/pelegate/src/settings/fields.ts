@@ -48,10 +48,17 @@ export function str(f: { default: string; description: string; po?: true }) {
   });
 }
 
-export function strList(f: { default: string[]; description: string; po?: true }) {
+export function strList(f: {
+  default: string[];
+  description: string;
+  po?: true;
+  /** For `name=value` entries: the known names. Loading reports an entry under another. */
+  entryNames?: readonly string[];
+}) {
   return Type.Array(Type.String(), {
     default: f.default,
     description: f.description,
+    ...(f.entryNames ? { entryNames: f.entryNames } : {}),
     ...(f.po ? { projectOverridable: true } : {}),
   });
 }
