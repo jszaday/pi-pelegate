@@ -245,6 +245,24 @@ test("a claude launch with a flag in extraArgs that changes plugins is refused",
   );
 });
 
+test("a claude launch that would lack the gateway's token is refused before anything runs", async (t) => {
+  const { world, deps, delegate } = await claudeWorld(t);
+  world.svc = new Delegation({
+    ...deps,
+    ownerEnv: {
+      ...deps.ownerEnv,
+      PELEGATE_CHILD: "1",
+      ANTHROPIC_BASE_URL: "https://gateway.example",
+    },
+  });
+  const failure = expectFailure(await delegate(), "launch_failed");
+  assert.match(failure.message, /Agent c was not started: .*no ANTHROPIC_AUTH_TOKEN/);
+  assert.match(failure.action, /Restart the top-level session/);
+  assert.doesNotMatch(failure.message + failure.action, /gateway\.example/);
+  assert.equal(world.commandRuns.length, 0);
+  assert.equal(world.runs.length, 0);
+});
+
 test("without launch.cleanEnv the listing also gets the owner's environment", async (t) => {
   const { world, delegate } = await claudeWorld(t, {}, { cleanEnv: false });
   expectOk(await delegate());

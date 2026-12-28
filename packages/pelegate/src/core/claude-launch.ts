@@ -240,11 +240,9 @@ export function claudeArgs(input: {
 
 /** Environment names a Claude child needs beyond `launch.envPassthrough`: credentials and the shell basics. */
 export const CLAUDE_ENV_ALWAYS = ["PATH", "HOME"]; // claude finds its credentials under HOME and its helpers on PATH
-export const CLAUDE_ENV_CREDENTIALS = [
-  "ANTHROPIC_*",
-  "CLAUDE_CODE_OAUTH_TOKEN",
-  "CLAUDE_CONFIG_DIR",
-];
+/** What chooses Claude Code's provider and credential. It travels as one set (services/launch.ts). */
+export const CLAUDE_ENV_PROVIDER = ["ANTHROPIC_*", "CLAUDE_CODE_OAUTH_TOKEN"];
+export const CLAUDE_ENV_CREDENTIALS = [...CLAUDE_ENV_PROVIDER, "CLAUDE_CONFIG_DIR"];
 
 // TODO(#70): no flag or setting pre-trusts a folder; the owner detects the dialog.
 // The folder-trust dialog is recognized here and nowhere else, and only while a child's startup is

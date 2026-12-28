@@ -17,6 +17,7 @@ import { hasLaunchMarker, launchModel, PI_LAUNCH_MARKER } from "../core/launch-a
 import {
   buildLaunch,
   childEnv,
+  claudeProviderProblem,
   contractEnv,
   APPROVAL_TOOLS_ENV,
   ENV_PROGRAM,
@@ -190,6 +191,155 @@ test("CLAUDE_CONFIG_DIR reaches a pi child and the Claude children below it, alo
   assert.ok(!("CLAUDE_CONFIG_DIR" in buildLaunch(input({ ownerEnv: {} }, launch)).params.env));
 });
 
+const GATEWAY = {
+  ANTHROPIC_BASE_URL: "https://gateway.example",
+  ANTHROPIC_AUTH_TOKEN: "secret-token",
+  ANTHROPIC_API_KEY: "",
+  ANTHROPIC_CUSTOM_HEADERS: "x-key: secret-header",
+  ANTHROPIC_MODEL: "gateway-model",
+  CLAUDE_CODE_OAUTH_TOKEN: "secret-oauth",
+};
+
+const providerOf = (env: Record<string, string>) =>
+  Object.fromEntries(
+    Object.entries(env).filter(([name]) => /^(ANTHROPIC_|CLAUDE_CODE_OAUTH)/.test(name)),
+  );
+
+const claudeBelow = (ownerEnv: Record<string, string>, launch: Record<string, unknown> = {}) =>
+  buildLaunch(
+    input(
+      {
+        harness: "claude",
+        claudeRuntime: { nodePath: "/opt/node", mainPath: "/opt/main.ts" },
+        claudePlugins: {},
+        ownerEnv,
+      },
+      launch,
+    ),
+  ).params;
+
+test("a Claude child below a pi child has the whole provider set of the top session", () => {
+  // With launch.cleanEnv off, hc adds what its core holds to every child, here another set-up.
+  const coreEnv = {
+    ANTHROPIC_BASE_URL: "https://core.example",
+    ANTHROPIC_AUTH_TOKEN: "core-token",
+  };
+  for (const cleanEnv of [true, false]) {
+    const launch = { cleanEnv };
+    const inTerminal = (env: Record<string, string>) => (cleanEnv ? env : { ...coreEnv, ...env });
+    const pi = buildLaunch(input({ ownerEnv: GATEWAY }, launch)).params;
+    // pi would send a gateway's token to Anthropic as its own, and a base URL alone would make a
+    // Claude Code run from its shell send the login to the gateway.
+    for (const name of ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"])
+      assert.equal(pi.env[name], undefined, name);
+    // What pi could read before, it still reads.
+    assert.equal(pi.env.ANTHROPIC_API_KEY, "");
+    const claude = claudeBelow(inTerminal(pi.env), launch);
+    assert.deepEqual(providerOf(inTerminal(claude.env)), GATEWAY);
+    assert.deepEqual(
+      Object.keys(claude.env).filter((name) => name.startsWith("PELEGATE_CARRY_")),
+      [],
+    );
+    // Neither level puts a value on a command line, the pinned hooks' included.
+    for (const argv of [pi.argv, claude.argv])
+      assert.doesNotMatch(argv.join(" "), /secret|gateway\.example/);
+  }
+});
+
+test("the provider set survives pi children in a row, and a narrowed launch.envPassthrough", () => {
+  for (const envPassthrough of [[], ["*_BASE_URL"], ["ANTHROPIC_BASE_URL", "*_API_KEY"]]) {
+    const launch = { envPassthrough };
+    const first = childEnv(input({ ownerEnv: GATEWAY }, launch)).env;
+    const second = childEnv(input({ ownerEnv: first }, launch)).env;
+    assert.equal(second.ANTHROPIC_BASE_URL, undefined);
+    assert.deepEqual(providerOf(claudeBelow(second, launch).env), GATEWAY, String(envPassthrough));
+  }
+});
+
+test("a pi child whose launch.envPassthrough takes the whole set has it under its own names", () => {
+  const launch = { envPassthrough: ["ANTHROPIC_*", "CLAUDE_CODE_OAUTH_TOKEN"] };
+  const pi = childEnv(input({ ownerEnv: GATEWAY }, launch)).env;
+  assert.deepEqual(providerOf(pi), GATEWAY);
+  assert.ok(!Object.keys(pi).some((name) => name.startsWith("PELEGATE_CARRY_")));
+  assert.deepEqual(providerOf(claudeBelow(pi, launch).env), GATEWAY);
+});
+
+test("a pi child that lacks only settings keeps the address it has a key for", () => {
+  // An extension that reads ANTHROPIC_BASE_URL must not start sending the key somewhere else.
+  const ownerEnv = {
+    ANTHROPIC_BASE_URL: "https://gateway.example",
+    ANTHROPIC_API_KEY: "k",
+    ANTHROPIC_MODEL: "m",
+    ANTHROPIC_AUTH_TOKEN: "",
+  };
+  const pi = childEnv(input({ ownerEnv })).env;
+  assert.equal(pi.ANTHROPIC_BASE_URL, ownerEnv.ANTHROPIC_BASE_URL);
+  assert.equal(pi.ANTHROPIC_API_KEY, "k");
+  assert.deepEqual(providerOf(claudeBelow(pi).env), ownerEnv);
+});
+
+test("a pi child that lacks a credential has no address, whatever key it has", () => {
+  // `claude` in its shell may not use a key before it is approved, and would send the login.
+  for (const name of [
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "ANTHROPIC_IDENTITY_TOKEN_FILE",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+  ]) {
+    const ownerEnv = {
+      ANTHROPIC_BASE_URL: "https://gateway.example",
+      ANTHROPIC_API_KEY: "k",
+      [name]: "held",
+    };
+    const pi = childEnv(input({ ownerEnv })).env;
+    assert.equal(pi.ANTHROPIC_BASE_URL, undefined, name);
+    assert.equal(pi.ANTHROPIC_API_KEY, "k", name);
+    assert.deepEqual(providerOf(claudeBelow(pi).env), ownerEnv, name);
+  }
+});
+
+test("a base URL the user set without a token stays so at every level", () => {
+  const ownerEnv = { ANTHROPIC_BASE_URL: "https://gateway.example" };
+  const pi = childEnv(input({ ownerEnv })).env;
+  assert.equal(pi.ANTHROPIC_BASE_URL, ownerEnv.ANTHROPIC_BASE_URL);
+  assert.deepEqual(providerOf(claudeBelow(pi).env), ownerEnv);
+  assert.equal(claudeProviderProblem(pi), undefined);
+});
+
+test("a set put aside is taken back only in a child", () => {
+  const env = childEnv(
+    claudeInput({ ownerEnv: { PELEGATE_CARRY_ANTHROPIC_BASE_URL: "https://stale.example" } }),
+  ).env;
+  assert.deepEqual(providerOf(env), {});
+});
+
+test("an earlier version's child with a base URL and no token starts no Claude Code child", () => {
+  const old = { PELEGATE_CHILD: "1", ANTHROPIC_BASE_URL: "https://gateway.example" };
+  const problem = claudeProviderProblem(old);
+  assert.match(problem!.message, /ANTHROPIC_BASE_URL but no ANTHROPIC_AUTH_TOKEN/);
+  assert.match(problem!.action, /Restart the top-level session/);
+  // Controls: the token is there, there is no base URL, or this is the user's own session.
+  assert.equal(claudeProviderProblem({ ...old, ANTHROPIC_AUTH_TOKEN: "t" }), undefined);
+  assert.equal(claudeProviderProblem({ PELEGATE_CHILD: "1" }), undefined);
+  assert.equal(claudeProviderProblem({ ANTHROPIC_BASE_URL: "https://x.example" }), undefined);
+});
+
+test("a pi grandchild of an earlier version's child starts no Claude Code child either", () => {
+  const old = { PELEGATE_CHILD: "1", ANTHROPIC_BASE_URL: "https://gateway.example" };
+  // The second case puts the address aside, where the check has to find it.
+  for (const [ownerEnv, launch] of [
+    [old, {}],
+    [{ ...old, ANTHROPIC_API_KEY: "" }, { envPassthrough: ["*_BASE_URL"] }],
+  ] as const) {
+    const pi = childEnv(input({ ownerEnv }, launch)).env;
+    assert.ok(claudeProviderProblem(pi), JSON.stringify(launch));
+    assert.ok(claudeProviderProblem(childEnv(input({ ownerEnv: pi }, launch)).env));
+  }
+  // Control: the same below a top session is the user's own set-up.
+  const top = childEnv(input({ ownerEnv: { ANTHROPIC_BASE_URL: old.ANTHROPIC_BASE_URL } })).env;
+  assert.equal(claudeProviderProblem(childEnv(input({ ownerEnv: top })).env), undefined);
+});
+
 test("the owner model is added only when the plan did not choose one (D1)", () => {
   const withPlan = buildLaunch(
     input(
@@ -252,7 +402,7 @@ test("env carries the contract, the pi variables and the allowlisted owner varia
     Object.fromEntries(
       Object.entries(env).filter(([k]) => k.startsWith("PELEGATE_") && k !== "PELEGATE_DATA_DIR"),
     ),
-    contractEnv(contract),
+    { ...contractEnv(contract), PELEGATE_OWNER_CARRIES_PROVIDER: "1" },
   );
   assert.equal(env.PELEGATE_CHILD, "1");
   assert.equal(env.PELEGATE_DEPTH, "2");
@@ -434,6 +584,7 @@ test("hostile values reach the child byte-exact, with no extra variable or argum
     "TERM",
     ...Object.keys(contractEnv(contract)),
     "PELEGATE_DATA_DIR",
+    "PELEGATE_OWNER_CARRIES_PROVIDER",
     "PI_BG_LEFTOVERS",
     "PI_CODING_AGENT_DIR",
     "PI_PROGRAM_STATUS",
