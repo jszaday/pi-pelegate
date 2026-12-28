@@ -115,6 +115,12 @@ export class AgentInspectionService implements InspectionService {
           origin: d.origin,
           enabled: true,
           harness: d.frontmatter.harness,
+          ...(d.frontmatter.harness === "any"
+            ? {
+                defaultHarness: settings.delegation.defaultHarness,
+                runsOn: d.runsOn ?? [],
+              }
+            : {}),
           ...(d.frontmatter.model !== undefined ? { model: d.frontmatter.model } : {}),
         }));
     } catch (error) {
@@ -194,6 +200,7 @@ export class AgentInspectionService implements InspectionService {
           ? { approvalGrants: state.approvalGrants! }
           : {}),
         terminalId,
+        harness: state.childHarness ?? "pi",
         liveness: merged?.liveness ?? (terminal.state === "live" ? "live" : "finished"),
         activity: merged?.activity ?? terminal.status?.state ?? "unknown",
         screen: cut.text,

@@ -45,6 +45,7 @@ import { UUID_PATTERN } from "../kinds/patterns.ts";
 import type {
   AgentDefinition,
   DefinitionCatalog,
+  Harness,
   LaunchPlan,
   Translation,
 } from "../ports/definitions.ts";
@@ -132,8 +133,8 @@ export interface DelegationDeps extends CommonDeps {
   extensionPath?: string;
   /** The node and `src/cli/main.ts` paths a Claude child's hooks and MCP server run; required to launch `harness: claude`. */
   claudeRuntime?: ClaudeRuntimePaths;
-  /** definitions/ `translateNeutral`: `harness: any` becomes one harness before any limit or launch. */
-  translate(definition: AgentDefinition): Translation;
+  /** definitions/ `translateNeutral`: `harness: any` becomes `harness` before any limit or launch. */
+  translate(definition: AgentDefinition, harness: Harness): Translation;
   /** definitions/ `asLeaf`: the definition as it must run at the depth limit (D2). */
   asLeaf(definition: AgentDefinition): AgentDefinition;
   /** definitions/ `definitionDelegationEnabled`: it lists agents and keeps delegate_agent. */
@@ -253,6 +254,16 @@ const LIVE_LIFECYCLES: readonly AgentState["lifecycle"][] = [
 ];
 
 type HcLikeError = Error & { kind?: string; method?: string; hint?: string };
+
+/** The harness of a translated definition. */
+const harnessOf = (definition: AgentDefinition): Harness =>
+  definition.frontmatter.harness === "claude" ? "claude" : "pi";
+
+/** A session that resume_agent cannot continue. */
+const resumeRefusal = (name: string, message: string): Failure =>
+  fail("launch_failed", message, "Start a fresh agent and attach the earlier work as files.", {
+    definition: name,
+  });
 
 const errorText = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
@@ -525,12 +536,19 @@ export class Delegation implements DelegationService {
     );
   }
 
-  /** Finds the definition for `name`, translates it, then applies the leaf rule at the depth limit (D2). */
+  /**
+   * The definition as it launches: found, translated, then made a leaf at the depth limit (D2). A
+   * definition of one harness keeps it and refuses another in `requested`. A neutral one takes
+   * `stored` (resume), else `requested`, else `delegation.defaultHarness`; the owner's own harness
+   * is never a source.
+   */
   async #definition(
     name: string,
     cwd: string,
     depth: number,
+    requested: Harness | undefined,
     signal: AbortSignal,
+    stored?: Harness,
   ): Promise<Outcome<AgentDefinition>> {
     const { catalog, settings } = this.#d;
     const refused = await catalog.refusal?.(name, cwd);
@@ -552,7 +570,17 @@ export class Delegation implements DelegationService {
         { definition: name },
       );
     }
-    const translation = this.#d.translate(found);
+    const declared = found.frontmatter.harness ?? "pi";
+    if (declared !== "any" && requested !== undefined && requested !== declared)
+      return fail(
+        "not_allowed",
+        `Agent ${name} runs only on ${declared}, so harness ${requested} was refused.`,
+        "Omit `harness`, or set `harness: any` in the definition file to allow both.",
+        { definition: name, harness: requested },
+      );
+    const harness =
+      declared === "any" ? (stored ?? requested ?? settings.delegation.defaultHarness) : declared;
+    const translation = this.#d.translate(found, harness);
     if ("problems" in translation)
       return fail(
         "launch_failed",
@@ -627,7 +655,13 @@ export class Delegation implements DelegationService {
       signal,
     );
     if (badCwd) return badCwd;
-    const definition = await this.#definition(request.definition, cwd, depth.value, signal);
+    const definition = await this.#definition(
+      request.definition,
+      cwd,
+      depth.value,
+      request.harness,
+      signal,
+    );
     if (!definition.ok) return definition;
     const files = await prepareAttachments(
       this.#d,
@@ -671,6 +705,13 @@ export class Delegation implements DelegationService {
     if (!depth.ok) return depth;
     const hello = await hc.hello(signal);
     signal.throwIfAborted();
+    // Before the session lookup: Claude Code writes no pi session, so it would not be found.
+    const claude = this.#claudeChild(request.session);
+    if (claude)
+      return resumeRefusal(
+        claude.definition,
+        `Agent ${JSON.stringify(claude.label)} ran on Claude Code, and resuming a Claude Code child is not supported yet.`,
+      ); // TODO(#67)
     const located = await this.#locateSession(request.session, signal);
     if (!located.ok) return located;
     const info = located.value;
@@ -719,13 +760,15 @@ export class Delegation implements DelegationService {
       signal,
     );
     if (badCwd) return badCwd;
-    const definition = await this.#definition(
-      entry.state.definition,
-      info.cwd,
-      depth.value,
-      signal,
-    );
-    if (!definition.ok) return definition;
+    // The session is pi's, whatever the setting says now. That only chooses for a neutral
+    // definition: one that has since been pinned to Claude Code is refused.
+    const found = await this.#definition(name, info.cwd, depth.value, undefined, signal, "pi");
+    if (!found.ok) return found;
+    if (harnessOf(found.value) === "claude")
+      return resumeRefusal(
+        name,
+        `Agent ${JSON.stringify(label)} ran on pi, but its definition ${name} now runs only on Claude Code, so its session cannot be continued.`,
+      );
     const files = await prepareAttachments(
       this.#d,
       REQUEST_ATTACHMENTS,
@@ -739,7 +782,7 @@ export class Delegation implements DelegationService {
     return this.#launch(
       {
         mode: "resume",
-        definition: definition.value,
+        definition: found.value,
         cwd: info.cwd,
         task: files.value,
         depth: depth.value,
@@ -750,6 +793,27 @@ export class Delegation implements DelegationService {
       },
       signal,
     );
+  }
+
+  /**
+   * The state of this owner's Claude Code child that `ref` names: its result ref, its session id or
+   * its transcript path.
+   */
+  #claudeChild(ref: string): AgentState | undefined {
+    const { identity, store } = this.#d;
+    const input = ref?.trim() ?? "";
+    const result = parseResultRef(input);
+    return store
+      .scan(identity.scopeId)
+      .entries.map((entry) => entry.state)
+      .find(
+        (state) =>
+          state.ownerSessionId === identity.sessionId &&
+          state.childHarness === "claude" &&
+          (result
+            ? state.label === result.label
+            : input === state.piSessionId || input.endsWith(`/${state.piSessionId}.jsonl`)),
+      );
   }
 
   /** `result:<label>#<n>` of this owner's agents, an exact session file path, or a UUID. */
@@ -800,13 +864,6 @@ export class Delegation implements DelegationService {
   async #launch(target: LaunchTarget, signal: AbortSignal): Promise<Outcome<DelegateResult>> {
     const { host, catalog, settings } = this.#d;
     const claude = target.definition.frontmatter.harness === "claude";
-    if (claude && target.mode === "resume")
-      return fail(
-        "launch_failed",
-        `Agent ${target.definition.name} runs on Claude Code, and resuming a Claude Code child is not supported yet.`,
-        "Start a fresh agent and attach the earlier work as files.",
-        { definition: target.definition.name },
-      ); // TODO(#67)
     if (claude && !this.#d.claudeRuntime)
       return fail(
         "launch_failed",
@@ -1078,6 +1135,7 @@ export class Delegation implements DelegationService {
         coreId: target.coreId,
         piSessionId: sessionId,
         ...(target.mode === "resume" ? { piSessionFile: target.session!.path } : {}),
+        ...(harnessOf(definition) === "claude" ? { childHarness: "claude" as const } : {}),
         definition: definition.name,
         cwd: target.cwd,
         depth: target.depth,
@@ -1303,6 +1361,7 @@ export class Delegation implements DelegationService {
         requestId: r.requestId,
         terminalId: address,
         definition: target.definition.name,
+        harness: harnessOf(target.definition),
         cwd: target.cwd,
         sessionId: r.sessionId,
         attachCommand: `hc attach ${address}`,

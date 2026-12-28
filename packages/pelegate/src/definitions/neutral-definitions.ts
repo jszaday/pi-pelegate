@@ -1,7 +1,12 @@
 // `harness: any` definitions (#472): the rules they must meet, and their translation into a
-// definition of one harness. Nothing after the translation reads `any`. Only pi for now.
+// definition of one harness. Nothing after the translation reads `any`.
 
-import type { AgentDefinition, Translation } from "../ports/definitions.ts";
+import type {
+  AgentDefinition,
+  DefinitionFrontmatter,
+  Harness,
+  Translation,
+} from "../ports/definitions.ts";
 import {
   APPROVAL_WILDCARD,
   configuredModel,
@@ -85,7 +90,7 @@ function neutralProblems(definition: AgentDefinition): string[] {
   const { frontmatter } = definition;
   const problems: string[] = [];
   const refuse = (field: string, reason: string) =>
-    problems.push(`agent ${definition.name} field ${field} (harness any, on pi): ${reason}`);
+    problems.push(`agent ${definition.name} field ${field} (harness any): ${reason}`);
 
   if (frontmatter.tools === undefined)
     refuse(
@@ -114,24 +119,51 @@ function neutralProblems(definition: AgentDefinition): string[] {
   return problems;
 }
 
+/** A list entry with a shared name replaced by Claude Code's, its "+" or "-" kept. */
+function claudeEntry(raw: string): string {
+  const entry = raw.trim();
+  const sign = isArrayModifier(entry) ? entry.slice(0, 1) : "";
+  const name = entry.slice(sign.length).trim();
+  return `${sign}${SHARED_TOOLS.get(name) ?? name}`;
+}
+
+/** The names and defaults of a neutral definition as a Claude Code definition states them. */
+function forClaude(definition: AgentDefinition, frontmatter: DefinitionFrontmatter) {
+  const lists: Partial<DefinitionFrontmatter> = {};
+  for (const field of LIST_FIELDS) {
+    const entries = frontmatter[field];
+    if (entries !== undefined) lists[field] = entries.map(claudeEntry);
+  }
+  // Removals keep the shared names: Claude Code's rules read either spelling.
+  return {
+    ...definition,
+    frontmatter: {
+      ...frontmatter,
+      ...lists,
+      // Silent about skills means none, as on pi; Claude Code would find the user's.
+      noSkills: frontmatter.noSkills ?? frontmatter.inheritSkills !== true,
+    },
+  };
+}
+
 /**
- * The definition as the harness runs it, or every rule it breaks. A definition of one harness is
+ * The definition as `harness` runs it, or every rule it breaks. A definition of one harness is
  * returned as it is. The delegation decision is taken here, from the composed definition, so that
  * no tool added for one harness can change it: a child that may not delegate loses `agents`.
  */
-export function translateNeutral(definition: AgentDefinition): Translation {
+export function translateNeutral(definition: AgentDefinition, harness: Harness): Translation {
   if (definition.frontmatter.harness !== "any") return { definition };
   const problems = neutralProblems(definition);
   if (problems.length > 0) return { problems };
   const { agents, ...frontmatter } = definition.frontmatter;
-  return {
-    definition: {
-      ...definition,
-      frontmatter: {
-        ...frontmatter,
-        harness: "pi",
-        ...(agents !== undefined && definitionDelegationEnabled(definition) ? { agents } : {}),
-      },
-    },
+  const chosen: DefinitionFrontmatter = {
+    ...frontmatter,
+    harness,
+    ...(agents !== undefined && definitionDelegationEnabled(definition) ? { agents } : {}),
   };
+  if (harness !== "claude") return { definition: { ...definition, frontmatter: chosen } };
+  const claude = forClaude(definition, chosen);
+  // Claude Code is told not to use delegate_agent too, which `agents` alone would ask for.
+  const dropped = (agents?.length ?? 0) > 0 && chosen.agents === undefined;
+  return { definition: dropped ? { ...claude, delegationDenied: true } : claude };
 }

@@ -54,6 +54,7 @@ function formatInspect(r: InspectResult, settings: Settings, now: number): ToolR
     );
   const lines = [
     `Agent "${r.label}" is in terminal ${r.terminalId}: liveness ${r.liveness}, activity ${r.activity}${usageClause(r)}.`,
+    `Harness: ${r.harness}.`,
     ...(r.foreground
       ? [inlineText(`Foreground process: ${r.foreground.name} (pid ${r.foreground.pid}).`)]
       : []),
@@ -81,6 +82,7 @@ function formatInspect(r: InspectResult, settings: Settings, now: number): ToolR
     details: {
       label: r.label,
       terminalId: r.terminalId,
+      harness: r.harness,
       liveness: r.liveness,
       activity: r.activity,
       complete: r.complete,

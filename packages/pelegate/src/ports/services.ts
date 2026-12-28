@@ -11,7 +11,7 @@
 // - Agents are addressed by label, unique per owner.
 
 import type { OnBehalfOf } from "./approval.ts";
-import type { ApprovalExpansion, DefinitionSummary } from "./definitions.ts";
+import type { ApprovalExpansion, DefinitionSummary, Harness } from "./definitions.ts";
 import type { HcInterruptResult, HcMachine, HcStatusState, TerminalId } from "./hc.ts";
 import type {
   AgentLifecycle,
@@ -98,6 +98,8 @@ export interface DelegateRequest {
   model?: string;
   thinking?: string;
   cwd?: string;
+  /** For a `harness: any` definition; a definition of one harness refuses the other. */
+  harness?: Harness;
 }
 
 /** `resume_agent` input. */
@@ -114,6 +116,8 @@ export interface DelegateResult {
   requestId: string;
   terminalId: TerminalId;
   definition: string;
+  /** The program that runs the child. */
+  harness: Harness;
   cwd: string;
   sessionId: string;
   /** For the user: `hc attach <terminal>`. */
@@ -450,6 +454,8 @@ export interface ListAgentsOptions {
 export interface InspectResult {
   label: string;
   terminalId: TerminalId;
+  /** The program that runs the child. */
+  harness: Harness;
   liveness: Liveness;
   activity: Activity;
   /** Screen plus `inspect.lines` of history, capped at `inspect.maxBytes`. */

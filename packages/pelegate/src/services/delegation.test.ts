@@ -1199,14 +1199,14 @@ test("harness claude: a missing claude executable names launch.claudeCommand", a
 
 test("harness claude: resume is refused with a named error", async (t) => {
   const world = await claudeWorld(t);
-  world.sessions.add({ sessionId: "11111111-1111-4111-8111-111111111111" });
-  await world.seed({
+  const { mailbox, state } = await world.seed({
     label: "old",
     definition: "claudey",
     lifecycle: "settled",
     terminal: "none",
     sessionId: "11111111-1111-4111-8111-111111111111",
   });
+  world.w.store.writeState(mailbox, { ...state, childHarness: "claude" });
   const out = await world.svc.resume({
     session: "11111111-1111-4111-8111-111111111111",
     task: "again",

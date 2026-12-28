@@ -24,7 +24,7 @@ function compose(...layers: Partial<DefinitionFrontmatter>[]): AgentDefinition {
 
 const neutral = (...layers: Partial<DefinitionFrontmatter>[]) => {
   const [base, ...rest] = layers;
-  return translateNeutral(compose({ harness: "any", ...base }, ...rest));
+  return translateNeutral(compose({ harness: "any", ...base }, ...rest), "pi");
 };
 
 function problemsOf(...layers: Partial<DefinitionFrontmatter>[]): string {
@@ -42,7 +42,7 @@ function translated(...layers: Partial<DefinitionFrontmatter>[]): DefinitionFron
 test("a definition of one harness is returned as it is", () => {
   for (const harness of [undefined, "pi", "claude"] as const) {
     const definition = compose({ ...(harness ? { harness } : {}), tools: ["ls", "-x"] });
-    const result = translateNeutral(definition);
+    const result = translateNeutral(definition, "claude");
     assert.ok("definition" in result);
     assert.equal(result.definition, definition);
   }
@@ -155,6 +155,14 @@ test("the delegation decision is taken from the composed definition", () => {
   assert.deepEqual(translated({ tools: ["read"], agents: ["a"] }).agents, ["a"]);
   for (const layer of [{ tools: [] }, { tools: ["read"], excludeTools: ["delegate_agent"] }])
     assert.equal(translated({ ...layer, agents: ["a"] }).agents, undefined, JSON.stringify(layer));
+});
+
+test("a definition that may not delegate loses agents on either harness", () => {
+  for (const harness of ["pi", "claude"] as const) {
+    const result = translateNeutral(compose({ harness: "any", tools: [], agents: ["a"] }), harness);
+    assert.ok("definition" in result);
+    assert.equal(result.definition.frontmatter.agents, undefined, harness);
+  }
 });
 
 test("every shared name maps to a tool pelegate knows in Claude Code, apart from the others", () => {

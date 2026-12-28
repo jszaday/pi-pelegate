@@ -54,6 +54,7 @@ function formatResumed(r: DelegateResult) {
   const lines = [
     `Resumed ${r.definition} agent "${r.label}". Its result and questions arrive as messages; do not poll.`,
     r.model === undefined ? `model: ${r.modelSource}` : `model: ${r.model} (${r.modelSource})`,
+    `harness: ${r.harness}`,
     ...expansionLines(r.approvalExpansion),
     ...r.warnings.map(warningLine),
   ];
@@ -67,6 +68,7 @@ function formatResumed(r: DelegateResult) {
       requestId: r.requestId,
       terminalId: r.terminalId,
       definition: r.definition,
+      harness: r.harness,
       cwd: r.cwd,
       sessionId: r.sessionId,
       attachCommand: r.attachCommand,
