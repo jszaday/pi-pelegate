@@ -2,6 +2,9 @@
 // frontmatter parsing, ported from pi-herdsman agent-definitions.ts without coordinator roles);
 // DefinitionSource is the pi-dependent part, implemented in adapters/ (amendment A3).
 
+/** The program that runs a child. */
+export type Harness = "pi" | "claude";
+
 /** Frontmatter keys pelegate understands, as in herdsman's `Frontmatter`. Unknown keys are kept. */
 export interface DefinitionFrontmatter {
   description?: string;
@@ -53,6 +56,8 @@ export interface AgentDefinition {
   body: string;
   /** The removals behind the composed lists, for a harness that gives a tool more than one name. */
   removals?: readonly ListRemoval[];
+  /** Set by the translation when it dropped `agents` from a definition that may not delegate. */
+  delegationDenied?: boolean;
 }
 
 /** A definition translated to the harness that runs it, or every rule that stops that. */
@@ -64,14 +69,19 @@ export interface DefinitionSummary {
   description?: string;
   origin: DefinitionOrigin;
   enabled: boolean;
-  /** The program that runs the child; pi when the definition does not say. `any` runs on pi. */
-  harness: "pi" | "claude" | "any";
+  /** The program that runs the child; pi when the definition does not say. */
+  harness: Harness | "any";
+  /** For `any`: the harness used when a call names none, and those the definition can run on. */
+  defaultHarness?: Harness;
+  runsOn?: readonly Harness[];
   model?: string;
 }
 
 /** A definition as the catalog lists it: `enabled` and `harness` are resolved, so readers need no default of their own. */
 export type ResolvedDefinition = AgentDefinition & {
   frontmatter: Required<Pick<DefinitionFrontmatter, "enabled" | "harness">>;
+  /** For `harness: any`: the harnesses that can honour every field of it. */
+  runsOn?: readonly Harness[];
 };
 
 export interface DefinitionListing {

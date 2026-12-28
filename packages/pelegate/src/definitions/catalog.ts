@@ -11,6 +11,7 @@ import type {
   DefinitionListing,
   DefinitionOrigin,
   DefinitionSource,
+  Harness,
   LaunchPlan,
   LaunchPlanOptions,
   OwnerTools,
@@ -245,41 +246,58 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
       const problem = approvalWildcardProblem(definition);
       if (problem) warnings.push(`${definition.path}: ${problem} Launching it will fail.`);
     }
-    for (const definition of effective.filter(definitionEnabled)) {
+    const namePrefix = options.getSettings().tools?.namePrefix;
+    // What the harness would run, for both harnesses of a neutral definition. One that breaks a
+    // rule of its own gets those warnings only: the rules are the same on both.
+    const refused = new Set<AgentDefinition>();
+    const runsOn = new Map<AgentDefinition, Set<Harness>>();
+    const runnable = effective.filter(definitionEnabled).flatMap((source) => {
+      const declared = source.frontmatter.harness;
+      const harnesses: readonly Harness[] = declared === "any" ? ["pi", "claude"] : [declared];
+      const out = [];
+      for (const harness of harnesses) {
+        const translation = translateNeutral(source, harness);
+        if (!("definition" in translation)) {
+          refused.add(source);
+          for (const problem of translation.problems)
+            warnings.push(`${source.path}: ${problem} Launching it will fail.`);
+          return [];
+        }
+        out.push({
+          source,
+          harness,
+          definition: translation.definition,
+          // Named in a warning only where the file alone does not say which harness is meant.
+          on: declared === "any" ? ` on ${harness}` : "",
+        });
+      }
+      if (declared === "any") runsOn.set(source, new Set(harnesses));
+      return out;
+    });
+    type Runnable = (typeof runnable)[number];
+    const report = (entry: Runnable, problems: string[], always: ReadonlySet<string>) => {
+      if (problems.length > 0) runsOn.get(entry.source)?.delete(entry.harness);
+      for (const problem of problems)
+        warnings.push(
+          `${entry.source.path}: ${problem} Launching it${entry.on} ${always.has(problem) ? "will fail" : "will fail, except at delegation.maxAgentDepth"}.`,
+        );
+    };
+    for (const entry of runnable) {
       const problems = (judged: AgentDefinition) =>
         claudeDefinitionProblems(judged, options.requiredTools?.(judged) ?? []);
       // At the depth limit the agent runs as a leaf, without `agents` or delegate_agent, and
       // their problems are gone.
-      const always = new Set(problems(asLeaf(definition)));
-      for (const problem of problems(definition))
-        warnings.push(
-          `${definition.path}: ${problem} Launching it ${always.has(problem) ? "will fail" : "will fail, except at delegation.maxAgentDepth"}.`,
-        );
+      report(entry, problems(entry.definition), new Set(problems(asLeaf(entry.definition))));
     }
-    const namePrefix = options.getSettings().tools?.namePrefix;
-    // What the harness would run: a neutral definition that breaks a rule gets those warnings only.
-    const refused = new Set<AgentDefinition>();
-    const runnable = effective.filter(definitionEnabled).flatMap((definition) => {
-      const translation = translateNeutral(definition);
-      if ("definition" in translation) return [translation.definition];
-      refused.add(definition);
-      for (const problem of translation.problems)
-        warnings.push(`${definition.path}: ${problem} Launching it will fail.`);
-      return [];
-    });
-    for (const definition of runnable) {
+    for (const entry of runnable) {
       const judge = (judged: AgentDefinition) =>
         piToolRemovals(judged, options.requiredTools?.(judged) ?? [], {
           ...(namePrefix === undefined ? {} : { namePrefix }),
           ownerTools: ownerToolNames,
         });
-      const { problems, warnings: unknown } = judge(definition);
-      const always = new Set(judge(asLeaf(definition)).problems);
-      for (const problem of problems)
-        warnings.push(
-          `${definition.path}: ${problem} Launching it ${always.has(problem) ? "will fail" : "will fail, except at delegation.maxAgentDepth"}.`,
-        );
-      warnings.push(...unknown.map((warning) => `${definition.path}: ${warning}`));
+      const { problems, warnings: unknown } = judge(entry.definition);
+      report(entry, problems, new Set(judge(asLeaf(entry.definition)).problems));
+      warnings.push(...unknown.map((warning) => `${entry.source.path}: ${warning}`));
     }
     for (const definition of effective.filter(definitionEnabled)) {
       const { agents, noTools, tools, excludeTools } = definition.frontmatter;
@@ -302,7 +320,11 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
           warnings.push(
             `Agent ${definition.name} (${definition.path}) lists agents entry ${JSON.stringify(reference)}, which no definition provides; delegating to it will fail. Add that definition or remove the entry.`,
           );
-    return { definitions: effective, warnings };
+    const listed = effective.map((definition) => {
+      const harnesses = runsOn.get(definition);
+      return harnesses ? { ...definition, runsOn: [...harnesses] } : definition;
+    });
+    return { definitions: listed, warnings };
   }
 
   async function get(name: string, cwd: string, signal?: AbortSignal) {

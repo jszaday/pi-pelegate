@@ -82,6 +82,7 @@ export const delegateResult = (patch: Partial<DelegateResult> = {}): DelegateRes
   requestId: "22222222-2222-4222-8222-222222222222",
   terminalId: "t-1",
   definition: "reviewer",
+  harness: "pi",
   cwd: "/work/project",
   sessionId: "33333333-3333-4333-8333-333333333333",
   attachCommand: "hc attach t-1",
@@ -138,6 +139,7 @@ export const stubInspection = (): Stub<InspectionService> =>
       ok({
         label: "reviewer",
         terminalId: "t-1",
+        harness: "pi",
         liveness: "live",
         activity: "working",
         screen: "$ ",

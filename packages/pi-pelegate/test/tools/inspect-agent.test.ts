@@ -14,6 +14,7 @@ import { inspectAgent } from "@jszaday/pelegate/tools/inspect-agent";
 const inspectResult = (patch: Partial<InspectResult> = {}): InspectResult => ({
   label: "reviewer",
   terminalId: "t-1",
+  harness: "pi",
   liveness: "live",
   activity: "working",
   screen: "$ make test\nall passed",
@@ -158,7 +159,7 @@ test("inspect_agent: no usage published, no usage reported (not zero)", async ()
   const run = await registerOne(inspectAgent, { ctx: h.ctx }).run({ agent: "reviewer" });
   assert.match(
     run.text,
-    /^Agent "reviewer" is in terminal t-1: liveness live, activity working\.\n/,
+    /^Agent "reviewer" is in terminal t-1: liveness live, activity working\.\nHarness: pi\.\n/,
   );
   assert.equal("usage" in run.details, false);
 });

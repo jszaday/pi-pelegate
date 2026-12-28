@@ -617,3 +617,38 @@ test("approval: with nothing held, neither the row nor inspect mention approval 
   assert.equal("approval" in out.value, false);
   assert.equal("approvalGrants" in out.value, false);
 });
+
+test("inspect: the harness is the stored one, pi when the record has none", async (t) => {
+  const { w, tracker, inspection } = setup(t);
+  await launchAgent(w);
+  await launchAgent(w, { label: "cc", state: { childHarness: "claude" } });
+  await started(tracker);
+  for (const [label, harness] of [
+    ["worker", "pi"],
+    ["cc", "claude"],
+  ] as const) {
+    const out = await inspection.inspect(label);
+    assert.ok(out.ok);
+    assert.equal(out.value.harness, harness);
+  }
+});
+
+test("listAgents: a neutral definition carries the default harness and those it runs on", async (t) => {
+  const { inspection } = setup(
+    t,
+    { delegation: { defaultHarness: "claude" } },
+    { definitions: [{ ...definition("n", { harness: "any" }), runsOn: ["pi"] }] },
+  );
+  const out = await inspection.listAgents();
+  assert.ok(out.ok);
+  assert.deepEqual(out.value.definitions, [
+    {
+      name: "n",
+      origin: "global",
+      enabled: true,
+      harness: "any",
+      defaultHarness: "claude",
+      runsOn: ["pi"],
+    },
+  ]);
+});

@@ -656,7 +656,8 @@ export function asLeaf(definition: AgentDefinition): AgentDefinition {
     frontmatter.tools = normalizedToolNames(frontmatter.tools).filter(
       (tool) => tool !== DELEGATION_TOOL && tool.replace(/^\+\s*/u, "") !== DELEGATION_TOOL,
     );
-  return { ...definition, frontmatter };
+  const { delegationDenied: _denied, ...rest } = definition;
+  return { ...rest, frontmatter };
 }
 
 // ---- context inheritance -----------------------------------------------------------------------

@@ -13,7 +13,7 @@ import {
 import { registerOne } from "../support/pi-tool-host.ts";
 import { delegateAgent, THINKING_LEVELS } from "@jszaday/pelegate/tools/delegate-agent";
 
-const BASE = ["definition", "task", "label", "files"];
+const BASE = ["definition", "task", "label", "files", "harness"];
 
 test("delegate_agent: schema under default settings has no model, thinking or cwd", () => {
   const t = registerOne(delegateAgent);
@@ -53,6 +53,7 @@ test("delegate_agent: the description names the harnesses and where to see them"
   const d = registerOne(delegateAgent).tool.description;
   assert.match(d, /harness: claude/);
   assert.match(d, /pi by default/);
+  assert.match(d, /`harness: any` the parameter decides, else the user's setting/);
   assert.match(d, /list_agents/);
 });
 
@@ -229,4 +230,23 @@ test("delegate_agent: a valid label passes the check", async () => {
     assert.equal((await t.run({ definition: "d", task: "t", label })).isError, false, label);
   }
   assert.equal((await t.run({ definition: "d", task: "t", label: "a".repeat(33) })).isError, true);
+});
+
+test("delegate_agent: harness reaches the service and the result shows the harness used", async () => {
+  const h = makeToolContext();
+  h.stubs.delegation.setResult("delegate", {
+    ok: true,
+    value: delegateResult({ harness: "claude" }),
+  });
+  const t = registerOne(delegateAgent, { ctx: h.ctx });
+  const run = await t.run({ definition: "reviewer", task: "go", harness: "claude" });
+  assert.match(run.text, /^harness: claude$/m);
+  assert.equal(run.details["harness"], "claude");
+  assert.equal(
+    (h.stubs.delegation.callsOf("delegate")[0]![0] as { harness?: string }).harness,
+    "claude",
+  );
+  const bad = await t.run({ definition: "reviewer", task: "go", harness: "other" });
+  assert.equal(bad.isError, true);
+  assert.equal(h.stubs.delegation.callsOf("delegate").length, 1);
 });

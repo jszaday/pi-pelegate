@@ -296,3 +296,33 @@ test("list_agents: an agent holding a tool call reads awaiting-approval with too
     },
   );
 });
+
+test("list_agents: a neutral definition shows its default harness and the other", async () => {
+  const h = makeToolContext();
+  const any = (name: string, defaultHarness: "pi" | "claude", runsOn: ("pi" | "claude")[]) => ({
+    name,
+    origin: "global" as const,
+    enabled: true,
+    harness: "any" as const,
+    defaultHarness,
+    runsOn,
+  });
+  h.stubs.inspection.setResult("listAgents", {
+    ok: true,
+    value: {
+      agents: [],
+      warnings: [],
+      definitions: [
+        any("a", "pi", ["pi", "claude"]),
+        any("b", "claude", ["pi", "claude"]),
+        any("c", "claude", ["pi"]),
+        any("d", "pi", ["pi"]),
+      ],
+    },
+  });
+  const run = await registerOne(listAgents, { ctx: h.ctx }).run({});
+  assert.match(run.text, /^- a \(harness pi \(default; also claude\)\)$/m);
+  assert.match(run.text, /^- b \(harness claude \(default; also pi\)\)$/m);
+  assert.match(run.text, /^- c \(harness claude \(default, refused; also pi\)\)$/m);
+  assert.match(run.text, /^- d \(harness pi \(default; not claude\)\)$/m);
+});

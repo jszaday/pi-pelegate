@@ -40,6 +40,7 @@ export const AgentStateSchema = Type.Object(
     coreId: Type.Optional(NonEmpty()),
     piSessionId: NonEmpty(),
     piSessionFile: Type.Optional(NonEmpty()),
+    childHarness: Type.Optional(Type.Literal("claude")),
     modelSource: Type.Optional(
       Type.Union([
         Type.Literal("override"),

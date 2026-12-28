@@ -2,6 +2,7 @@
 
 import { Type } from "typebox";
 import type { BackgroundTaskSummary } from "../ports/records.ts";
+import type { DefinitionSummary, Harness } from "../ports/definitions.ts";
 import type { AgentListing } from "../ports/services.ts";
 import type { ToolDef, ToolResult } from "../ports/tool.ts";
 import { inlineText } from "../kinds/sender-envelope.ts";
@@ -64,6 +65,15 @@ export const listAgents: ToolDef<typeof listParameters> = {
   },
 };
 
+/** `pi`, or for `harness: any` the default and the other one: `pi (default; also claude)`. */
+function harnessText(d: DefinitionSummary): string {
+  if (d.harness !== "any") return d.harness;
+  const first = d.defaultHarness ?? "pi";
+  const other = first === "pi" ? "claude" : "pi";
+  const runs = (harness: Harness) => d.runsOn?.includes(harness) === true;
+  return `${first} (default${runs(first) ? "" : ", refused"}; ${runs(other) ? "also" : "not"} ${other})`;
+}
+
 /** `, 2 background tasks running (bg3, bg4)`: what the agent last reported; "" when none. */
 function tasksClause(agent: { backgroundTasks?: BackgroundTaskSummary }): string {
   const tasks = agent.backgroundTasks;
@@ -103,7 +113,7 @@ function formatListing(r: AgentListing, now: number): ToolResult {
     else lines.push("No agent definitions are enabled.");
     for (const d of enabled)
       lines.push(
-        `- ${d.name} (${d.origin !== "global" ? `${d.origin}, ` : ""}harness ${d.harness === "any" ? "any (runs on pi)" : d.harness}${d.model !== undefined ? `, model ${d.model}` : ""})`,
+        `- ${d.name} (${d.origin !== "global" ? `${d.origin}, ` : ""}harness ${harnessText(d)}${d.model !== undefined ? `, model ${d.model}` : ""})`,
       );
     if (disabled.length > 0) lines.push(`Disabled: ${disabled.map((d) => d.name).join(", ")}.`);
   }
@@ -131,7 +141,11 @@ function formatListing(r: AgentListing, now: number): ToolResult {
         ...(a.backgroundTasks !== undefined ? { backgroundTasks: a.backgroundTasks } : {}),
         ...(a.pendingApproval !== undefined ? { pendingApproval: a.pendingApproval } : {}),
       })),
-      definitions: r.definitions.map((d) => ({ name: d.name, harness: d.harness })),
+      definitions: r.definitions.map((d) => ({
+        name: d.name,
+        harness: d.harness,
+        ...(d.runsOn === undefined ? {} : { runsOn: d.runsOn }),
+      })),
       hiddenFinished: hidden,
       warnings: r.warnings,
     },

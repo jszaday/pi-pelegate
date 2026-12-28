@@ -19,6 +19,8 @@ import { expansionLines } from "../presentation/approval.ts";
 /** Same list as definitions/agent-definitions.ts VALID_THINKING_LEVELS; a test pins the match. */
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
+const HARNESSES = ["pi", "claude"] as const;
+
 const LABEL_RE = new RegExp(LABEL_PATTERN);
 
 const labelDescription =
@@ -40,6 +42,9 @@ const fullSchema = () =>
       }),
       label: Type.Optional(Type.String({ description: labelDescription })),
       files: filesParameter(),
+      harness: Type.Optional(
+        stringEnum(HARNESSES, { description: "Harness for a definition with `harness: any`." }),
+      ),
       model: Type.Optional(
         Type.String({
           minLength: 1,
@@ -84,7 +89,7 @@ export const delegateAgent: ToolDef<DelegateSchema> = {
   name: "delegate_agent",
   label: "delegate agent",
   description:
-    "Start one fresh bounded assignment in its own terminal. Choose the most focused eligible definition that can complete the full task with its effective tools; the roster lists the child's capabilities, not your own tools, and delegation grants neither session the other's tools. Each definition runs on a harness shown in list_agents: pi by default, or Claude Code when its frontmatter says `harness: claude`. Use a general-purpose definition only when no focused one fits. The result arrives as a message, so do not poll. Its terminal closes once you have the result; follow up with resume_agent.",
+    "Start one fresh bounded assignment in its own terminal. Choose the most focused eligible definition that can complete the full task with its effective tools; the roster lists the child's capabilities, not your own tools, and delegation grants neither session the other's tools. Each definition runs on pi by default or Claude Code with `harness: claude`; for `harness: any` the parameter decides, else the user's setting; see list_agents. Use a general-purpose definition only when no focused one fits. The result arrives as a message, so do not poll. Its terminal closes once you have the result; follow up with resume_agent.",
   promptSnippet: "Delegate work to owned asynchronous agents",
   promptGuidelines: [FILE_HANDOFF_GUIDANCE],
   parameters: delegateParameters,
@@ -110,6 +115,8 @@ export const delegateAgent: ToolDef<DelegateSchema> = {
           ? "Omit `cwd`; the agent starts in your directory."
           : "Omit `cwd`, or ask the user to enable `delegation.allowAgentCwdOverride`.",
       );
+    if (params.harness !== undefined && !HARNESSES.includes(params.harness))
+      return invalidParameter("harness", params.harness, HARNESSES);
     if (params.label !== undefined && !LABEL_RE.test(params.label))
       return invalidParameter(
         "label",
@@ -130,6 +137,7 @@ export const delegateAgent: ToolDef<DelegateSchema> = {
       ...(params.model !== undefined ? { model: params.model } : {}),
       ...(params.thinking !== undefined ? { thinking: params.thinking } : {}),
       ...(params.cwd !== undefined ? { cwd: params.cwd } : {}),
+      ...(params.harness !== undefined ? { harness: params.harness } : {}),
     };
     return fromOutcome(await ctx.services.delegation.delegate(request, signal), formatDelegated);
   },
@@ -148,6 +156,7 @@ function formatDelegated(r: DelegateResult) {
   const lines = [
     `Delegated to ${r.definition} agent "${r.label}". Its result and questions arrive as messages; do not poll.`,
     r.model === undefined ? `model: ${r.modelSource}` : `model: ${r.model} (${r.modelSource})`,
+    `harness: ${r.harness}`,
     ...expansionLines(r.approvalExpansion),
     ...r.warnings.map(warningLine),
   ];
@@ -161,6 +170,7 @@ function formatDelegated(r: DelegateResult) {
       requestId: r.requestId,
       terminalId: r.terminalId,
       definition: r.definition,
+      harness: r.harness,
       cwd: r.cwd,
       sessionId: r.sessionId,
       attachCommand: r.attachCommand,

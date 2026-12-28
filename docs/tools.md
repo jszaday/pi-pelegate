@@ -10,7 +10,7 @@ Owner tools are available to a top-level session and to any child whose depth is
 
 ### `delegate_agent`
 
-Purpose: start one fresh, bounded assignment in its own `hc` terminal, running a new session from an agent definition. A definition runs on the harness its frontmatter names: pi by default, or Claude Code with `harness: claude`; `harness: any` runs on pi for now ([usage](usage.md#definitions-for-either-harness)). `list_agents` shows it. The agent runs asynchronously; its result and any questions arrive as messages, so the caller must not poll.
+Purpose: start one fresh, bounded assignment in its own `hc` terminal, running a new session from an agent definition. A definition runs on the harness its frontmatter names: pi by default, or Claude Code with `harness: claude`; with `harness: any` the call, else `delegation.defaultHarness`, chooses ([usage](usage.md#definitions-for-either-harness)). `list_agents` shows it. The agent runs asynchronously; its result and any questions arrive as messages, so the caller must not poll.
 
 Parameters:
 
@@ -18,11 +18,12 @@ Parameters:
 - `task` (string, required): the assignment. State the purpose and the expected output and include everything the agent needs, since it does not see the caller's conversation.
 - `label` (string, optional): the agent's label. A label based on the definition is chosen when omitted.
 - `files` (array of strings, optional): readable local file paths or result refs handed to the agent as evidence.
+- `harness` (string, optional): `pi` or `claude`, for a `harness: any` definition. A definition of one harness refuses the other (`not_allowed`).
 - `model` (string, optional): `provider/model` ID for this assignment; omitted, the agent runs the definition's model, then the host default. Present only when `delegation.allowAgentModelOverrides` is on, and refused unless it matches an entry of `delegation.allowedAgentModels` (exact id or pattern; an empty list allows any model). A Claude Code child gets it as `--model`, with pi's `anthropic` provider prefix removed; another provider's model is refused.
 - `thinking` (string, optional): one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. Present only when `delegation.allowAgentModelOverrides` is on. A Claude Code child gets it as `--effort`, which has no `off` or `minimal`: those two are refused.
 - `cwd` (string, optional): execution directory for the agent; relative paths resolve against the caller's directory. Present only for a top-level owner when `delegation.allowAgentCwdOverride` is on.
 
-Result: a confirmation naming the definition and label, one `model:` line with the model the agent was launched with and where it came from (`override` for a model the owner chose for this assignment, kept across `resume_agent`; `owner` for the owner's own model inherited at launch; `definition`; or `host default` when no model was named, which then prints without a name; thinking levels are not reported), for a definition with `approvalTools: ["*"]` one `approval ("*"):` line naming the tools gated, those among them the caller needs approval for itself, and those left out (`docs/usage.md`), a reminder that the result and questions arrive as messages, and any warnings. The request id, working directory, run id, terminal id, session id and the `hc attach <terminal>` command are in the structured details, not the model-facing text; the user finds the attach command in `/pelegate`.
+Result: a confirmation naming the definition and label, one `harness:` line naming the program that runs the child, one `model:` line with the model the agent was launched with and where it came from (`override` for a model the owner chose for this assignment, kept across `resume_agent`; `owner` for the owner's own model inherited at launch; `definition`; or `host default` when no model was named, which then prints without a name; thinking levels are not reported), for a definition with `approvalTools: ["*"]` one `approval ("*"):` line naming the tools gated, those among them the caller needs approval for itself, and those left out (`docs/usage.md`), a reminder that the result and questions arrive as messages, and any warnings. The request id, working directory, run id, terminal id, session id and the `hc attach <terminal>` command are in the structured details, not the model-facing text; the user finds the attach command in `/pelegate`.
 
 Once the caller has received the agent's result, pelegate closes the agent's terminal by itself (`delegation.closeOnResult`, after `delegation.closeOnResultDelayMs`), together with any descendant still live. The mailbox, evidence and pi session file stay, so `read_evidence` keeps working and `resume_agent` continues the agent in a fresh terminal; that is how to follow up on a finished agent.
 
@@ -37,6 +38,8 @@ Parameters:
 - `session` (string, required): a result ref, the exact saved session file path, or the full session UUID. A result ref is preferred.
 - `task` (string, required): the new assignment, stating purpose and expected output.
 - `files` (array of strings, optional): files or result refs handed to the agent.
+
+The agent continues on the harness it ran on, whatever `delegation.defaultHarness` says now; a definition that no longer allows it is refused (`launch_failed`), as is a Claude Code child, which cannot be resumed yet.
 
 Result: the same confirmation as `delegate_agent`, worded "Resumed", including the `approval ("*"):` line when it applies and the `model:` line (the source stored with the agent's run) and `model` and `modelSource` in the details.
 
@@ -123,7 +126,9 @@ Parameters:
 
 - `agent` (string, required): label of an agent the caller owns.
 
-Result: the terminal id, liveness, activity, a held tool call (tool, approval id, time left and its arguments in full, inside a `<pelegate from="child:<label>" kind="tool-arguments">` envelope) and the run-scoped grants, the agent's usage and its usage with descendants when published (input, output, cache read, cache write and cost, as in pi's footer), the foreground process when known, and the screen text inside a `<pelegate from="child:<label>">` envelope. Notes say when the output is incomplete (`hc` returned partial text) or truncated at `inspect.maxBytes`.
+A Claude Code child started by an earlier version has no stored harness, so its `Harness:` line reads `pi`.
+
+Result: the terminal id, liveness, activity, a `Harness:` line, a held tool call (tool, approval id, time left and its arguments in full, inside a `<pelegate from="child:<label>" kind="tool-arguments">` envelope) and the run-scoped grants, the agent's usage and its usage with descendants when published (input, output, cache read, cache write and cost, as in pi's footer), the foreground process when known, and the screen text inside a `<pelegate from="child:<label>">` envelope. Notes say when the output is incomplete (`hc` returned partial text) or truncated at `inspect.maxBytes`.
 
 Failure cases: a malformed label (`invalid_request`); an unknown agent (`not_found`); an agent with no terminal left, or `hc` unreachable (`hc_unavailable`).
 
@@ -162,7 +167,7 @@ Parameters:
 
 - `include_finished` (boolean, optional): also list finished agents.
 
-Result: one line per agent (an agent waiting on a tool call shows `awaiting-approval: <tool> (approval <id>, <time> left)`; with its usage, and its usage with descendants when that differs, when published) and per enabled definition (name, origin only when it is not `global`, harness `pi`, `claude` or `any (runs on pi)`, model when set; the structured result lists each definition as `{ name, harness }`), with the disabled definitions named on one line, a line such as `3 finished hidden; call list_agents with include_finished: true to see them` when some are hidden, the permitted models when applicable, and warnings such as unreadable mailboxes or definition files that were skipped.
+Result: one line per agent (an agent waiting on a tool call shows `awaiting-approval: <tool> (approval <id>, <time> left)`; with its usage, and its usage with descendants when that differs, when published) and per enabled definition (name, origin only when it is not `global`, harness `pi` or `claude`, or for `harness: any` the default and the other one, such as `pi (default; also claude)`, model when set; the structured result lists each definition as `{ name, harness }`, plus `runsOn` for `any`), with the disabled definitions named on one line, a line such as `3 finished hidden; call list_agents with include_finished: true to see them` when some are hidden, the permitted models when applicable, and warnings such as unreadable mailboxes or definition files that were skipped.
 
 Failure cases: `hc` or the store unreadable (`hc_unavailable`, `io`); the listing still names what could be read where it can.
 

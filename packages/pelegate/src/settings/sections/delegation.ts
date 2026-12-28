@@ -1,3 +1,4 @@
+import { Type } from "typebox";
 import { bool, bytes, count, depth, ms, section, strList } from "../fields.ts";
 
 export const delegationSection = section({
@@ -47,6 +48,13 @@ export const delegationSection = section({
     default: [],
     description:
       "Models delegate_agent may request, as exact provider/model ids or patterns where `*` matches any run of characters including `/` (`anthropic/*`, `*haiku*`); case-sensitive. Empty allows any model once allowAgentModelOverrides is on. Never project-overridable.",
+  }),
+  defaultHarness: Type.Unsafe<"pi" | "claude">({
+    type: "string",
+    enum: ["pi", "claude"],
+    default: "pi",
+    description:
+      "Harness of a definition with `harness: any` when delegate_agent names none. Never project-overridable.",
   }),
   contextRetirement: bool({
     default: true,

@@ -484,3 +484,16 @@ test("approval: waitMs and argsMaxBytes reject values outside their bounds with 
     assert.match(msgs(r), new RegExp(`approval\\.${key}`));
   }
 });
+
+test("delegation.defaultHarness is pi, takes claude, and is never project-overridable", () => {
+  assert.equal(DEFAULTS.delegation.defaultHarness, "pi");
+  const set = (value: string) =>
+    resolveSettings({ delegation: { defaultHarness: value } }, {}, true);
+  assert.equal(set("claude").settings.delegation.defaultHarness, "claude");
+  const bad = set("other");
+  assert.equal(bad.settings.delegation.defaultHarness, "pi");
+  assert.match(msgs(bad), /"delegation\.defaultHarness" = "other" is invalid/);
+  const project = resolveSettings({}, { delegation: { defaultHarness: "claude" } }, true);
+  assert.equal(project.settings.delegation.defaultHarness, "pi");
+  assert.match(msgs(project), /not project-overridable/);
+});

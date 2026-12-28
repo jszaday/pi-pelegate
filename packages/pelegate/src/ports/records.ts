@@ -283,6 +283,8 @@ export interface AgentState {
   coreId?: string;
   piSessionId: string;
   piSessionFile?: string;
+  /** Written for a Claude Code child only, so that older builds read pi children; absent means pi. */
+  childHarness?: "claude";
   /** Where the launch's model came from, written by the owner at launch; resume reports it. */
   modelSource?: ModelSource;
   definition: string;

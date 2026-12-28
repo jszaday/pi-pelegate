@@ -292,7 +292,7 @@ function selectTools(
   }
   // --tools does not cover MCP and pelegate's server is allowed as a whole, so a definition that
   // lists agents and takes delegation away (excludeTools, "-", noTools) is denied the tool itself.
-  if ((frontmatter.agents?.length ?? 0) > 0 && !delegates)
+  if (definition.delegationDenied || ((frontmatter.agents?.length ?? 0) > 0 && !delegates))
     denied.add(`${OWN_MCP_PREFIX}${DELEGATION_TOOL}`);
   if (closed ? !granted.has("Artifact") : denied.has("Artifact")) denied.add(ARTIFACTS_SERVER);
   if (closed)
