@@ -8,6 +8,7 @@ import { spawn } from "node:child_process";
 import type test from "node:test";
 import { HOST } from "./journal-series-fixtures.ts";
 import { judged, ownerSide } from "./journal-owner-world.ts";
+import { waitFor } from "./wait.ts";
 
 /** More owner time than a drop or agreement run spends: about ten reconcile intervals at most. */
 export const OWNER_HEAD_START_MS = 1_200_000;
@@ -38,16 +39,15 @@ export async function dropRun(
   const exited = new Promise<NodeJS.Signals | null>((resolve) =>
     proc.on("exit", (_code, signal) => resolve(signal)),
   );
-  const deadline = Date.now() + 30_000;
-  while (!stdout.includes("ready\n")) {
-    assert.ok(Date.now() < deadline, `child never ready: ${stdout} ${stderr}`);
-    // pelegate-real-time: polls a real child process for its ready line; the 30 s deadline is a hang guard
-    await new Promise((r) => setTimeout(r, 10));
-  }
+  await waitFor(() => stdout.includes("ready\n") || proc.exitCode !== null, {
+    what: () => `the drop child's ready line; so far: ${stdout} ${stderr}`,
+  });
+  assert.ok(stdout.includes("ready\n"), `child exited before ready: ${stdout} ${stderr}`);
   // The owner sees the child's new series and its first mailbox, and the scan that reason starts,
   // before the burst: what follows is judged by counted scans only.
   for (let i = 0; i < 2; i++) await s.tick(s.settings.journal.reconcileMs);
   await s.tick(judged(s.settings));
+  // pelegate-real-time: the owner's fake clock starts OWNER_HEAD_START_MS behind; a stall only widens the gap
   assert.ok(s.w.clock.now() < Date.now(), "the owner is still behind the real time");
   const before = s.side.journalAlerts!.stats();
   assert.deepEqual(

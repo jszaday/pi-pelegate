@@ -3,6 +3,7 @@
 // <mailboxRoot> <peersRoot> <locksDir> <label> <tag> <count> <gateFile>.
 
 import { existsSync } from "node:fs";
+// pelegate-real-time: a separate writer process needs a working clock; its only real wait is the sequence lock, bounded by lock.assignmentWaitMs (30 s), longer than the test timeout
 import { createNodeClock } from "../../src/adapters/node-clock.ts";
 import { KINDS } from "../../src/kinds/registry.ts";
 import { DEFAULTS } from "../../src/settings/schema.ts";
@@ -28,7 +29,9 @@ const store = new FileMailboxStore({
 });
 const mailbox = store.locate("scope-session", label);
 const pause = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+// pelegate-real-time: polls for the gate file with no deadline; a stall only delays this worker's start
 while (!existsSync(gate)) Atomics.wait(pause, 0, 0, 1);
+// pelegate-real-time: stamps each append in the printed result; no test compares the stamps, only the sequence numbers
 const epoch = () => performance.timeOrigin + performance.now();
 const ops: { start: number; end: number; seq: number }[] = [];
 for (let i = 1; i <= Number(count); i++) {

@@ -585,6 +585,25 @@ export function lockQueuePath(lockPath: string): string {
 export type FairClaimWait = { waitMs: number; pollMs: number; headPollMs: number };
 
 /**
+ * The time a fair claim reads: wall-clock ms (ticket names and ages), monotonic ms (the claimant's
+ * deadline) and the poll sleep. It exists so that tests can drive expiry and deadlines without
+ * real-time margins. Production callers leave it at the real time, and their injected Clock is not
+ * wired in: a contended lock waits for other processes, which run in real time, so under a fake
+ * clock a contended write would hang.
+ */
+export type LockTime = {
+  wallMs(): number;
+  monoMs(): number;
+  sleep(ms: number): Promise<void>;
+};
+
+const REAL_TIME: LockTime = {
+  wallMs: () => Date.now(),
+  monoMs: () => performance.now(),
+  sleep: (ms) => delay(ms),
+};
+
+/**
  * Claim a lock in arrival order, waiting while it is busy. The wait is a timer, so the event loop
  * keeps running; the claim itself is synchronous, so a caller that runs its critical section in
  * the same tick as the returned promise resolves (no await between them) holds the lock for the
@@ -608,13 +627,14 @@ export async function claimProcessLockFair(
   path: string,
   options: ProcessLockOptions,
   wait: FairClaimWait,
+  time: LockTime = REAL_TIME,
 ): Promise<() => void> {
   const queue = lockQueuePath(path);
-  const deadline = performance.now() + wait.waitMs;
+  const deadline = time.monoMs() + wait.waitMs;
   let ticket: string | undefined;
   try {
     for (;;) {
-      const view = queueView(queue, ticket, wait.waitMs);
+      const view = queueView(queue, ticket, wait.waitMs, time);
       // Own ticket set but missing from the listing: it was removed under us. Re-join below.
       if (ticket !== undefined && !view.ownListed) ticket = undefined;
       const head = view.head;
@@ -625,13 +645,13 @@ export async function claimProcessLockFair(
           if (!(error instanceof ProcessLockOccupiedError)) throw error;
         }
       }
-      const remaining = deadline - performance.now();
+      const remaining = deadline - time.monoMs();
       if (remaining <= 0)
         throw new ProcessLockOccupiedError(
           options.occupiedMessage ?? `${options.name ?? "process lock"} is in progress`,
         );
-      ticket ??= joinQueue(queue);
-      await delay(Math.min(head === ticket ? wait.headPollMs : wait.pollMs, remaining));
+      ticket ??= joinQueue(queue, time);
+      await time.sleep(Math.min(head === ticket ? wait.headPollMs : wait.pollMs, remaining));
     }
   } finally {
     if (ticket) {
@@ -652,8 +672,9 @@ export function tryClaimProcessLockFair(
   path: string,
   options: ProcessLockOptions,
   waitMs: number,
+  time: LockTime = REAL_TIME,
 ): (() => void) | undefined {
-  if (queueView(lockQueuePath(path), undefined, waitMs).head !== undefined) return undefined;
+  if (queueView(lockQueuePath(path), undefined, waitMs, time).head !== undefined) return undefined;
   try {
     return claimProcessLock(path, options);
   } catch (error) {
@@ -668,9 +689,9 @@ function currentOwner(claim: ProcessLockClaim): LockOwner {
     : claim;
 }
 
-function joinQueue(queue: string): string {
+function joinQueue(queue: string, time: LockTime): string {
   const claim: ProcessLockClaim = { pid: process.pid, id: randomUUID() };
-  const name = `${String(Date.now()).padStart(TICKET_TIME_DIGITS, "0")}-${claim.pid}-${claim.id}`;
+  const name = `${String(time.wallMs()).padStart(TICKET_TIME_DIGITS, "0")}-${claim.pid}-${claim.id}`;
   const payload = JSON.stringify(currentOwner(claim));
   for (let attempt = 0; ; attempt++) {
     try {
@@ -708,7 +729,12 @@ const EMPTY_QUEUE: QueueView = { head: undefined, ownListed: false };
  * removed, best effort, so an idle lock leaves nothing behind and the uncontended path is one stat.
  * `ownListed` is false when `own` is not in the listing.
  */
-function queueView(queue: string, own: string | undefined, waitMs: number): QueueView {
+function queueView(
+  queue: string,
+  own: string | undefined,
+  waitMs: number,
+  time: LockTime,
+): QueueView {
   if (!fs.statSync(queue, { throwIfNoEntry: false })) return EMPTY_QUEUE;
   let names: string[];
   try {
@@ -717,7 +743,7 @@ function queueView(queue: string, own: string | undefined, waitMs: number): Queu
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return EMPTY_QUEUE;
     throw error;
   }
-  const now = Date.now();
+  const now = time.wallMs();
   let head: string | undefined;
   for (const name of names) {
     const match = TICKET_NAME.exec(name);

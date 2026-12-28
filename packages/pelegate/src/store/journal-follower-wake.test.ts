@@ -5,8 +5,8 @@
 // poll interval" means the clock never reached mailbox.watchFallbackPollMs; the others inject a
 // stand-in watch to drive events and failures exactly.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import type { EventEmitter } from "node:events";
+import { spawn } from "node:child_process";
+import { once, type EventEmitter } from "node:events";
 import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -24,6 +24,7 @@ import {
 } from "../../test/support/journal-series-fixtures.ts";
 import { CapturingLogger } from "../../test/support/service-harness.ts";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
+import { waitFor } from "../../test/support/wait.ts";
 import type { JournalBatch } from "../ports/journal-follower.ts";
 import type { Clock } from "../ports/runtime.ts";
 import {
@@ -121,6 +122,8 @@ async function deliveredEarly(
  * Runs the early polls that the setup's own events cause, until none come for a while: FSEvents on
  * macOS reports a series made just before its watch some milliseconds later (#323), and such an
  * event must not be what a test credits to its write.
+ * TODO(#449): an event later than the quiet spell is still credited to the write; waiting for a
+ * sentinel file on each watch instead made these tests fail under load.
  */
 async function settleSetup(clock: FakeClock): Promise<void> {
   const deadline = Date.now() + 5000;
@@ -530,17 +533,25 @@ test("nodeWatchDir hands a real watcher's error to onError", (t) => {
 });
 
 // Mutation: `persistent: true` in `nodeWatchDir`: the child process never exits on its own.
-test("nodeWatchDir does not keep a process alive", (t) => {
+test("nodeWatchDir does not keep a process alive", async (t) => {
   const dir = journalDir(t);
   mkdirSync(dir, { recursive: true });
   const url = pathToFileURL(join(import.meta.dirname, "journal-follower.ts")).href;
-  const script = `import { nodeWatchDir } from ${JSON.stringify(url)}; nodeWatchDir(${JSON.stringify(dir)}, () => {}, () => {});`;
-  const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
-    timeout: 5000,
-    encoding: "utf8",
+  const script = `import { nodeWatchDir } from ${JSON.stringify(url)}; nodeWatchDir(${JSON.stringify(dir)}, () => {}, () => {}); console.log("watching");`;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+    stdio: ["ignore", "pipe", "pipe"],
   });
-  assert.equal(run.signal, null, "exited by itself, not killed at the timeout");
-  assert.equal(run.status, 0, run.stderr);
+  t.after(() => child.kill("SIGKILL"));
+  let stderr = "";
+  child.stderr.on("data", (chunk) => (stderr += chunk));
+  const closed = once(child, "close");
+  // Starting node is the slow part on a busy machine, so the guard on the exit begins only once the
+  // watch is up. A child that fails before that closes its output, which ends this wait too.
+  await Promise.race([once(child.stdout, "data"), closed]);
+  await waitFor(() => child.exitCode !== null || child.signalCode !== null, {
+    what: "the watching process to exit by itself",
+  });
+  assert.deepEqual(await closed, [0, null], stderr);
 });
 
 // Mutation: the clamp in `#wake` removed (`Math.min(gap, ...)`): after the wall clock stepped back

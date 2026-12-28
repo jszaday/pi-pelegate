@@ -1,5 +1,5 @@
 // Child process for the concurrent peer-sender test. argv[2] is a JSON job
-// { dir, inbox, from, count, sender, to, gate, ready }: append `count` peer messages to `inbox`, numbered from
+// { dir, inbox, from, count, sender, to, gate, ready, parent }: append `count` peer messages to `inbox`, numbered from
 // `from`, once `gate` exists, after writing `ready`. Prints one JSON line {outcome, detail?}.
 
 import { existsSync, writeFileSync } from "node:fs";
@@ -19,6 +19,7 @@ interface Job {
   to: string;
   gate: string;
   ready: string;
+  parent: number;
 }
 
 // `node --test` with no file arguments loads this helper directly with no job: do nothing then.
@@ -26,7 +27,13 @@ if (process.argv[2] === undefined) process.exit(0);
 const job = JSON.parse(process.argv[2]) as Job;
 writeFileSync(job.ready, "");
 const pause = new Int32Array(new SharedArrayBuffer(4));
-while (!existsSync(job.gate)) Atomics.wait(pause, 0, 0, 1);
+// A parent that has ended never opens the gate: stop rather than poll forever. The job carries its pid,
+// because one that ended before this line leaves process.ppid already naming the process that adopted us.
+while (!existsSync(job.gate)) {
+  if (process.ppid !== job.parent) process.exit(1);
+  // pelegate-real-time: polls for the gate file with no deadline; a stall only delays this worker's start
+  Atomics.wait(pause, 0, 0, 1);
+}
 
 const settings = settingsWith();
 const store = new FileMailboxStore({

@@ -8,22 +8,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+// pelegate-real-time: the store beside real writer processes; its lock wait is bounded by lock.assignmentWaitMs (30 s), longer than the test timeout
 import { createNodeClock } from "../adapters/node-clock.ts";
 import { KINDS } from "../kinds/registry.ts";
 import { DEFAULTS } from "../settings/schema.ts";
 import { claimProcessLock, lockQueuePath } from "./lock.ts";
 import { FileMailboxStore, mailboxSequenceLockPath } from "./mailbox.ts";
 import { request } from "../../test/support/store-fixtures.ts";
+import { waitFor } from "../../test/support/wait.ts";
 
 const WORKER = fileURLToPath(
   new URL("../../scripts/test-workers/seq-wait-worker.ts", import.meta.url),
 );
 const QUEUED_WRITERS = 3;
 const RELEASER_APPENDS = 5;
-// Only keeps a broken queue from hanging the run, and is shorter than the file timeout so its message
-// is the one reported; it is not a measure of how long a wait may take.
-const GIVE_UP_MS = 5_000;
-const POLL_MS = 5;
 
 type Op = { start: number; end: number; seq: number };
 
@@ -42,17 +40,17 @@ function runWorker(args: string[], children: ChildProcess[]): Promise<Op[]> {
   });
 }
 
-/** Resolves once `queue` holds `count` tickets, or rejects after GIVE_UP_MS. */
+/** Resolves once `queue` holds `count` tickets; rejects if a writer fails or they never queue. */
 async function waitForTickets(queue: string, count: number, failures: Error[]): Promise<void> {
-  const deadline = Date.now() + GIVE_UP_MS;
-  while (!existsSync(queue) || readdirSync(queue).length < count) {
-    if (failures[0]) throw failures[0];
-    if (Date.now() > deadline)
-      throw new Error(
-        `${count} writers never queued in ${queue}; a writer that finds the sequence lock busy must take a ticket there`,
-      );
-    await new Promise((resolve) => setTimeout(resolve, POLL_MS));
-  }
+  await waitFor(
+    () => {
+      if (failures[0]) throw failures[0];
+      return existsSync(queue) && readdirSync(queue).length >= count;
+    },
+    {
+      what: `${count} writers to queue in ${queue}; a writer that finds the sequence lock busy must take a ticket there`,
+    },
+  );
 }
 
 /** Throws unless the sequence numbers are exactly `expected`, in order. */

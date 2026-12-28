@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { UsageTotals } from "../ports/records.ts";
 import { serviceWorld, type ServiceWorld } from "../../test/support/service-harness.ts";
-import { FakeSessions, launchAgent, settle } from "../../test/support/status-world.ts";
+import { FakeSessions, launchAgent, settle, settleUntil } from "../../test/support/status-world.ts";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
 import { StatusTrackerService } from "./status-tracker.ts";
 
@@ -52,6 +52,13 @@ async function chain(w: ServiceWorld, extra: { leafSettled?: boolean } = {}) {
 const rows = (tracker: StatusTrackerService) =>
   new Map(tracker.snapshot().agents.map((r) => [r.label, r]));
 
+test("settleUntil fails by the condition's name when it never holds", async () => {
+  await assert.rejects(
+    settleUntil(() => false, 20),
+    /waitFor: timed out after 20 ms waiting for \(\) => false/u,
+  );
+});
+
 test("status tree: a depth-3 chain shows three nested rows, but only the child is tracked", async (t) => {
   const { w, tracker } = setup(t);
   await chain(w);
@@ -97,15 +104,16 @@ test("status tree: a grandchild appears within the reload window of its state wr
   const lead = await launchAgent(w, { label: "lead" });
   await tracker.start();
   await settle();
-  await w.clock.advanceAsync(w.settings.ui.statusReloadCoalesceMs);
+  // Long enough that no reload asked for by the start is still pending: one would read the new agent
+  // early and hide a slower reload of its own.
+  await w.clock.advanceAsync(10 * w.settings.ui.statusReloadCoalesceMs);
   assert.equal(rows(tracker).has("late"), false);
   const before = w.clock.now();
   await launchAgent(w, { label: "late", ownerSessionId: lead.state.piSessionId });
-  // One fake ms per real 10 ms: fs.watch gets real time, the reload timer fake time.
-  for (let i = 0; i < 200 && !rows(tracker).has("late"); i++) {
-    await new Promise<void>((resolve) => setTimeout(resolve, 10));
-    await w.clock.advanceAsync(1);
-  }
+  // No real time: the tracker hears of the launch from the fake hc and reads the state on its own
+  // reload timer, so settled promises and fake ms are all it needs.
+  await settle();
+  for (let i = 0; i < 200 && !rows(tracker).has("late"); i++) await w.clock.advanceAsync(1);
   assert.equal(rows(tracker).get("late")?.parentLabel, "lead");
   // The footer goal: shown within one reload window plus one redraw window of the write.
   const took = w.clock.now() - before;

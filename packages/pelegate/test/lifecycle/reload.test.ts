@@ -1,14 +1,49 @@
 // Scenario 6: /reload (stop, then fresh instances) in the middle of a delivery and of a launch.
 
 import assert from "node:assert/strict";
-import { readdirSync, utimesSync } from "node:fs";
-import { join } from "node:path";
+import fs, { readdirSync, utimesSync } from "node:fs";
+import { basename, join } from "node:path";
 import test from "node:test";
 import { settingsWith } from "../support/store-fixtures.ts";
 import { expectFailure, expectOk, lifecycleWorld } from "../support/lifecycle-world.ts";
+import { waitFor } from "../support/wait.ts";
+
+/** Node's own fs.watch, taken before `lifecycleWorld` silences it for the code under test. */
+const realWatch = fs.watch;
+
+/**
+ * Touches each directory until a real watch on it has reported that, so the late event has been
+ * delivered to the process's watchers, and would reach the world's store if it watched for real.
+ */
+async function deliverLateWatchEvents(dirs: readonly string[]): Promise<void> {
+  const reported = new Set<string>();
+  const watchers = dirs.map((dir) =>
+    realWatch(dir, { persistent: false }, (_event, name) => {
+      if (name === basename(dir)) reported.add(dir);
+    }),
+  );
+  try {
+    await waitFor(
+      () => {
+        if (reported.size === dirs.length) return true;
+        // Repeated: FSEvents on macOS can miss a change made just after its watch was set up.
+        const now = new Date();
+        for (const dir of dirs) if (!reported.has(dir)) utimesSync(dir, now, now);
+        return false;
+      },
+      { what: "the late watch event of every mailbox directory" },
+    );
+  } finally {
+    for (const watcher of watchers) watcher.close();
+  }
+}
 
 // A real fs.watch event can arrive between two fake-clock advances (macOS reports setup writes late).
-// The second case injects one on purpose, so the test fails if the world's store watches for real (#265).
+// The second case delivers one on purpose (#265), and waits until a real watch has reported it. The
+// owner watcher now reads the journal, so lifecycle-world's silencing of fs.watch no longer decides
+// the outcome: this case passes without it too.
+// TODO(#449): the late-event case proves nothing about late events today; it only runs the reload
+// scenario with one delivered to real watches beside it.
 for (const lateWatchEvent of [false, true]) {
   test(`reload with a notice held in the coalescing window: delivered once, never twice (late watch event: ${lateWatchEvent})`, async (t) => {
     const world = lifecycleWorld(t, { settings: settingsWith() });
@@ -37,10 +72,8 @@ for (const lateWatchEvent of [false, true]) {
     await child.finish("all done");
     if (lateWatchEvent) {
       const root = join(world.w.dir, "mailboxes");
-      const now = new Date();
-      for (const dir of [root, ...readdirSync(root).map((name) => join(root, name))])
-        utimesSync(dir, now, now);
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      await deliverLateWatchEvents([root, ...readdirSync(root).map((name) => join(root, name))]);
+      await world.settle();
     }
     // The watcher hands the notice to the coalescer; the window has not closed yet.
     world.w.clock.advance(world.settings.mailbox.watchFallbackPollMs);

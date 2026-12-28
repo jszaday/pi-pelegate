@@ -89,15 +89,17 @@ test("the world's store write only enqueues: no notice is written until drain, w
   assert.equal(world.written(), 1, "the drain, outside the timed section, writes it");
 });
 
-test("journal-write-burst: the timed section includes the drain", async () => {
+test("journal-write-burst: the timed section includes the drain", async (t) => {
+  // The meter and the drain share a time that only the drain advances, so load changes neither side.
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
   const delay = 40;
   const fake = (drainMs: number) => ({
     store: { append: async () => undefined, writeState: () => undefined },
     mailbox: "m",
     fixtures: { request: () => ({}), agentState: () => ({}) },
     drain: () => {
-      const until = performance.now() + drainMs;
-      while (performance.now() < until);
+      now += drainMs;
     },
   });
   const slow = new Meter({ snapshot: () => ({}) } as never);

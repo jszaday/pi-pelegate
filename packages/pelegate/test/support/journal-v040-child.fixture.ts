@@ -20,13 +20,16 @@ const { DEFAULTS } = await load("settings/schema.js");
 const clock = {
   now: () => Date.now(),
   setTimeout: (fn: () => void, ms: number) => {
+    // pelegate-real-time: the child process's real Clock; the parent waits for the child's output and compares none of its timestamps, so a stall delays it without changing it
     const h = setTimeout(fn, ms);
     return { cancel: () => clearTimeout(h) };
   },
   setInterval: (fn: () => void, ms: number) => {
+    // pelegate-real-time: the child process's real Clock; the parent waits for the child's output and compares none of its timestamps, so a stall delays it without changing it
     const h = setInterval(fn, ms);
     return { cancel: () => clearInterval(h) };
   },
+  // pelegate-real-time: the child process's real Clock; the parent waits for the child's output and compares none of its timestamps, so a stall delays it without changing it
   sleep: (ms: number) => new Promise<void>((r) => setTimeout(r, ms)),
 };
 const store = new FileMailboxStore({

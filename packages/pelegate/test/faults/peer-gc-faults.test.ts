@@ -54,6 +54,7 @@ async function deadInbox(p: PeerWorld, id: string, ageMs: number): Promise<strin
   await p.store.append(inbox, "peerMessage", record);
   await p.store.markProcessed(inbox, "peer", record.id);
   assert.equal(p.collector.markCore(id, CORE), undefined);
+  // pelegate-real-time: sets the mtime back by ageMs (0 or days); callers judge it against a 10 min grace, which a stall of seconds does not cross
   const old = Date.now() - ageMs;
   for (const path of [join(inbox, "inbox"), inbox]) setMtime(path, old);
   return inbox;
@@ -461,6 +462,7 @@ test("GC with a stale live list: a message written to a just re-registered peer 
     liveSessionIds: new Set(),
     coreId: CORE,
     olderThan: Date.now() - 1,
+    // pelegate-real-time: the inbox was written just before; only a stall longer than the 10 min grace, far past the test timeout, would let it be removed
     deadBefore: Date.now() - p.settings.peers.deadInboxGraceMs,
   });
   assert.deepEqual(report.removedInboxes, []);
@@ -506,6 +508,7 @@ test("GC removal racing a sender that just re-registered the peer: a message app
     liveSessionIds: new Set(),
     coreId: CORE,
     olderThan: 0,
+    // pelegate-real-time: the inbox is 2 days old and the late message is newer than this cutoff; a stall after this reading changes neither
     deadBefore: Date.now() - p.settings.peers.deadInboxGraceMs,
   });
   assert.ok(

@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
-import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 import { createProcessSignaler, type ProcessSignalHost } from "./process-signal.ts";
+import { waitFor } from "../../test/support/wait.ts";
 
 const RUN = "11111111-1111-4111-8111-111111111111";
 
@@ -115,33 +115,31 @@ test("signaler: a stat that becomes unreadable after the environ read is refused
 
 /**
  * Observed (#438): one `/proc/<pid>/environ` read right after `spawn` came back empty, so the signaler
- * refused a matching run id. Likely the child's exec was still in progress. Wait, bounded, until the
- * child's own environment carries the run id; the assertion reports the last read if it never does.
+ * refused a matching run id. Likely the child's exec was still in progress. Wait until the
+ * child's own environment carries the run id; the wait's notice reports the last read if it never does.
  */
 async function untilExecuted(pid: number, runId: string): Promise<void> {
-  const deadline = Date.now() + 10_000; // test-only bound, far above the microseconds exec takes
   let last = "unreadable";
-  for (;;) {
-    try {
-      const environ = readFileSync(`/proc/${pid}/environ`, "latin1");
-      if (environ.split("\0").includes(`PELEGATE_RUN_ID=${runId}`)) return;
-      last = environ === "" ? "empty" : `${environ.length} bytes without the run id`;
-    } catch (error) {
-      last = `unreadable (${error instanceof Error ? error.message : String(error)})`;
-    }
-    assert.ok(
-      Date.now() < deadline,
-      `pid ${pid} did not carry the run id within the bound; last environ read: ${last}`,
-    );
-    await sleep(5);
-  }
+  await waitFor(
+    () => {
+      try {
+        const environ = readFileSync(`/proc/${pid}/environ`, "latin1");
+        if (environ.split("\0").includes(`PELEGATE_RUN_ID=${runId}`)) return true;
+        last = environ === "" ? "empty" : `${environ.length} bytes without the run id`;
+      } catch (error) {
+        last = `unreadable (${error instanceof Error ? error.message : String(error)})`;
+      }
+      return false;
+    },
+    { what: () => `pid ${pid} to carry the run id; last environ read: ${last}` },
+  );
 }
 
 test(
   "signaler: the real host proves a process by its own environment before it signals it",
   { skip: process.platform !== "linux" && "pids are only verified on Linux" },
   async (t) => {
-    const child = spawn("sleep", ["5"], { env: { ...process.env, PELEGATE_RUN_ID: RUN } });
+    const child = spawn("sleep", ["600"], { env: { ...process.env, PELEGATE_RUN_ID: RUN } });
     t.after(() => void child.kill("SIGKILL"));
     const exited = once(child, "exit");
     await once(child, "spawn");

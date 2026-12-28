@@ -8,7 +8,6 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { setTimeout as sleep } from "node:timers/promises";
 import { SMOKE, SMOKE_BG } from "../../scripts/smoke/config.ts";
 import { piBgSource } from "../../scripts/smoke/pibg.ts";
 import { NOTED, WAITING, type ScriptMessage } from "../../scripts/smoke/script.ts";
@@ -25,6 +24,7 @@ import {
   taskCommand,
   WORKER_DONE,
 } from "../../scripts/smoke/script-bg.ts";
+import { waitFor } from "../../../pelegate/test/support/wait.ts";
 import { runningTasksNotice } from "@jszaday/pelegate/services/child-background";
 
 const LOG = "/tmp/x/bg.log";
@@ -163,12 +163,12 @@ test("the worker starts a background task that traps TERM and logs a clean exit"
   assert.notEqual(block.arguments.description, undefined);
 });
 
-/** Polls until `done` holds, and fails after a bound so that the test's cleanup still runs. */
+/** Polls until `done` holds; only the test timeout ends a wait that never does, and then cleanup runs. */
 async function until(what: string, done: () => boolean): Promise<void> {
-  for (let polls = 0; !done(); polls++) {
-    assert.ok(polls < 200, `${what} did not happen`);
-    await sleep(SMOKE.timeouts.pollMs / 10);
-  }
+  await waitFor(done, {
+    what: `${what} to happen`,
+    intervalMs: SMOKE.timeouts.pollMs / 10,
+  });
 }
 
 test("the task logs the pids of its shell and its sleep, and TERM ends both cleanly", async (t) => {

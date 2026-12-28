@@ -16,6 +16,7 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { resolveHostIdentity } from "../../src/adapters/host-identity.ts";
+// pelegate-real-time: a real writer process; the parent waits for its replies and compares no time it reads
 import { createNodeClock } from "../../src/adapters/node-clock.ts";
 import { KINDS } from "../../src/kinds/registry.ts";
 import { createJournalNotifier } from "../../src/store/journal-notifier.ts";
