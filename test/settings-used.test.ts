@@ -8,13 +8,6 @@ import { FIELDS } from "../packages/pelegate/src/settings/schema.ts";
 // TODO(#482): the trace settings land before the code that reads them. The list is exact, so the change
 // that first names one of these has to remove it here; delete the list once it is empty.
 const NOT_YET_USED = [
-  "trace.flushMs",
-  "trace.batchMax",
-  "trace.bufferMax",
-  "trace.fileMaxBytes",
-  "trace.filesPerProcess",
-  "trace.maxAgeMs",
-  "trace.sweepMs",
   "trace.keptMax",
   "trace.keepPasses",
   "trace.keepMarginMs",
