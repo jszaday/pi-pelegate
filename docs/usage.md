@@ -85,6 +85,33 @@ approvalTools: ["*", "-write"]
 
 The bundled `generalist` sets only `inheritProjectContext` and `inheritSkills`, because pelegate's loader otherwise defaults to no context files (`--no-context-files`) and no skills (`--no-skills`). It sets no `tools`, `noExtensions`, `noSkills` or `extensions`, so the child gets pi's default tools and discovers the user's extensions. Every other field is documented in `packages/pelegate/src/definitions/agent-definitions.ts`. Earlier versions bundled `implementer`, `researcher`, `reviewer`, `scout`, `ship` and `validator`; recreate any you used as your own definitions.
 
+### Definitions for either harness
+
+A definition with `harness: any` lists its tools by names that mean the same kind of access on pi and on Claude Code, so that one file can serve both. **It runs on pi for now**; choosing Claude Code comes later.
+
+```markdown
+---
+name: implementer
+harness: any
+model: anthropic/claude-sonnet-5-6
+tools: [read, bash, edit, write]
+---
+
+Make the change you are given.
+```
+
+The shared names are `read`, `grep`, `find`, `edit`, `write` and `bash`. The rules below apply to the definition after its overrides:
+
+- `tools` is required, as plain names or `[]`, because each harness has its own default set. An override may edit a list with `+name` or `-name`; edits with no list beneath them are refused, as are wildcards, `noTools: true` and `noBuiltinTools: true`.
+- `tools`, `excludeTools` and `approvalTools` take only shared names (plain names one per entry), also in a `-name` edit; `tools` and `excludeTools` also take `delegate_agent`. `ls` is not shared (use `find`), nor are web tools, shell patterns or the tools of extensions. A `-delegate_agent` edit of `tools` takes delegation away.
+- `approvalTools: ["*"]` is refused: name the tools.
+- `model`, when set, is `provider/id` without a thinking ending such as `:high`; use `thinking`. Words such as `sonnet` are refused.
+- Every other field follows pi's rules.
+
+A definition that breaks a rule is not skipped: `list_agents` shows a warning for each broken rule, and `delegate_agent` and `resume_agent` refuse to start it. Its depth, the definitions it may start and whether it may delegate are those of the same definition with `harness: pi`.
+
+**Upgrade every install before you write `harness: any`**, both the pi extension and the Claude Code CLI or plugin. An older version skips such a file with a warning. If the file is an override that narrows another definition, the wider definition beneath it then runs.
+
 ### Claude Code definitions
 
 A definition with `harness: claude` runs Claude Code (experimental). Each field below either applies or is refused with a message naming the field, the cause and the fix. `list_agents` shows the same message as a warning. A field you leave out keeps Claude Code's own default, which differs from pi's: a Claude child then has its default tools, loads its `CLAUDE.md` files and finds your skills.

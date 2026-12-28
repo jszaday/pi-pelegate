@@ -42,7 +42,12 @@ import { finishedAt } from "../core/agent-state.ts";
 import { checkDepth } from "../core/depth.ts";
 import { launchModel } from "../core/launch-args.ts";
 import { UUID_PATTERN } from "../kinds/patterns.ts";
-import type { AgentDefinition, DefinitionCatalog, LaunchPlan } from "../ports/definitions.ts";
+import type {
+  AgentDefinition,
+  DefinitionCatalog,
+  LaunchPlan,
+  Translation,
+} from "../ports/definitions.ts";
 import type { HcBackend, HcReadResult, HcTerminal, TerminalId } from "../ports/hc.ts";
 import type {
   AgentState,
@@ -127,6 +132,8 @@ export interface DelegationDeps extends CommonDeps {
   extensionPath?: string;
   /** The node and `src/cli/main.ts` paths a Claude child's hooks and MCP server run; required to launch `harness: claude`. */
   claudeRuntime?: ClaudeRuntimePaths;
+  /** definitions/ `translateNeutral`: `harness: any` becomes one harness before any limit or launch. */
+  translate(definition: AgentDefinition): Translation;
   /** definitions/ `asLeaf`: the definition as it must run at the depth limit (D2). */
   asLeaf(definition: AgentDefinition): AgentDefinition;
   /** definitions/ `definitionDelegationEnabled`: it lists agents and keeps delegate_agent. */
@@ -518,7 +525,7 @@ export class Delegation implements DelegationService {
     );
   }
 
-  /** Finds the definition for `name`, applying the leaf rule at the depth limit (D2). */
+  /** Finds the definition for `name`, translates it, then applies the leaf rule at the depth limit (D2). */
   async #definition(
     name: string,
     cwd: string,
@@ -545,7 +552,16 @@ export class Delegation implements DelegationService {
         { definition: name },
       );
     }
-    return ok(depth >= settings.delegation.maxAgentDepth ? this.#d.asLeaf(found) : found);
+    const translation = this.#d.translate(found);
+    if ("problems" in translation)
+      return fail(
+        "launch_failed",
+        `Agent ${name} cannot be launched: ${translation.problems.join("\n")}`,
+        "Fix the definition as described, then retry.",
+        { definition: name },
+      );
+    const { definition } = translation;
+    return ok(depth >= settings.delegation.maxAgentDepth ? this.#d.asLeaf(definition) : definition);
   }
 
   // ---- delegate -------------------------------------------------------------------------------

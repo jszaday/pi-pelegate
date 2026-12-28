@@ -4,6 +4,7 @@
 // cleanliness assertion can fail.
 
 import { definitionDelegationEnabled } from "../../src/definitions/agent-definitions.ts";
+import { translateNeutral } from "../../src/definitions/neutral-definitions.ts";
 import assert from "node:assert/strict";
 import {
   ownerIdentity,
@@ -301,6 +302,7 @@ export class DelegationWorld {
       ownerEnv: { PATH: "/usr/bin", CORE_ONLY_NOT_FORWARDED: "x" },
       extensionPath: EXTENSION_PATH,
       delegationEnabled: definitionDelegationEnabled,
+      translate: translateNeutral,
       asLeaf: (d) => {
         const { agents: _agents, ...rest } = d.frontmatter;
         return { ...d, frontmatter: rest };

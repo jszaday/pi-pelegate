@@ -22,7 +22,7 @@ export const VALID_THINKING_LEVELS = [
 export type ThinkingLevel = (typeof VALID_THINKING_LEVELS)[number];
 const THINKING_LEVELS = new Set<string>(VALID_THINKING_LEVELS);
 const SYSTEM_PROMPT_MODES = new Set(["append", "replace"]);
-export const VALID_HARNESSES = ["pi", "claude"] as const;
+export const VALID_HARNESSES = ["pi", "claude", "any"] as const;
 export type BodyMode = "replace" | "append";
 const BODY_MODES = new Set<string>(["append", "replace"]);
 const BOOLEAN_FIELDS = [
@@ -355,7 +355,7 @@ export function composeFrontmatter(
 }
 
 /**
- * The `-name` edits behind the composed `tools` and `excludeTools` lists, layer by layer. The lists
+ * The `-name` edits behind the composed tool lists, layer by layer. The lists
  * alone cannot show one that matched nothing, and which names mean the same tool depends on the
  * harness, which a later layer may still set. pi does not read this; claude-launch-args.ts does.
  */
@@ -364,7 +364,7 @@ export function composeRemovals(
   override: DefinitionFrontmatter,
 ): ListRemoval[] {
   let removals = [...(base?.removals ?? [])];
-  for (const field of ["tools", "excludeTools"] as const) {
+  for (const field of ["tools", "excludeTools", "approvalTools"] as const) {
     if (override[field] === undefined) continue;
     const entries = normalizedToolNames(override[field]);
     const inherited = normalizedToolNames(base?.frontmatter[field]);
@@ -409,7 +409,9 @@ export function approvalToolNames(frontmatter: DefinitionFrontmatter): string[] 
  */
 export function approvalWildcardProblem(definition: AgentDefinition): string | undefined {
   const { frontmatter } = definition;
-  if (frontmatter.harness === "claude" || !approvalPolicyOf(frontmatter).wildcard) return undefined;
+  // A neutral definition refuses "*" itself (neutral-definitions.ts).
+  if (frontmatter.harness === "claude" || frontmatter.harness === "any") return undefined;
+  if (!approvalPolicyOf(frontmatter).wildcard) return undefined;
   const tools = normalizedToolNames(frontmatter.tools);
   if (frontmatter.tools !== undefined && !(tools.length > 0 && tools.every(isArrayModifier)))
     return undefined;

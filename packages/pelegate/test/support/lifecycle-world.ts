@@ -17,6 +17,7 @@
 // runtime stopped, which releases its claim, as a real exit would.
 
 import { definitionDelegationEnabled } from "../../src/definitions/agent-definitions.ts";
+import { translateNeutral } from "../../src/definitions/neutral-definitions.ts";
 import fs, { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import type { TestContext } from "node:test";
@@ -427,6 +428,7 @@ export class LifecycleWorld {
       extensionPath: EXTENSION_PATH,
       claudeRuntime: { nodePath: "/usr/bin/node", mainPath: "/opt/pelegate/src/cli/main.ts" },
       delegationEnabled: definitionDelegationEnabled,
+      translate: translateNeutral,
       asLeaf: (d) => {
         const { agents: _agents, ...rest } = d.frontmatter;
         return { ...d, frontmatter: rest };

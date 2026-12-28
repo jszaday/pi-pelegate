@@ -14,6 +14,7 @@ import {
   requiredRemovalProblem,
 } from "./agent-definitions.ts";
 import { PI_TOOLS } from "./claude-launch-args.ts";
+import { NOT_SHARED_TOOLS } from "./neutral-definitions.ts";
 
 export { PELEGATE_TOOLS };
 
@@ -22,13 +23,7 @@ export { PELEGATE_TOOLS };
  */
 export const PI_PROVIDED_TOOLS: readonly string[] = [
   ...PI_TOOLS.keys(),
-  "powershell",
-  "ls",
-  "codemode",
-  "tool_search",
-  "list_mcp_resources",
-  "list_mcp_resource_templates",
-  "read_mcp_resource",
+  ...NOT_SHARED_TOOLS.keys(),
 ];
 
 /** The tools of pi-bg, the companion extension. */
@@ -108,7 +103,9 @@ export function piToolRemovals(
   const warnings: string[] = [];
   if (definition.frontmatter.harness === "claude") return { problems, warnings };
   const namePrefix = input.namePrefix ?? "";
-  const { removals = [], frontmatter } = definition;
+  const { frontmatter } = definition;
+  // Edits of approvalTools grant and take nothing.
+  const removals = (definition.removals ?? []).filter(({ field }) => field !== "approvalTools");
   const known = new Set([
     ...PI_PROVIDED_TOOLS,
     ...PI_BG_TOOLS,
