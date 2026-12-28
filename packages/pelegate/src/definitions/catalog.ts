@@ -256,7 +256,7 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
       const harnesses: readonly Harness[] = declared === "any" ? ["pi", "claude"] : [declared];
       const out = [];
       for (const harness of harnesses) {
-        const translation = translateNeutral(source, harness);
+        const translation = translateNeutral(source, harness, namePrefix);
         if (!("definition" in translation)) {
           refused.add(source);
           for (const problem of translation.problems)
@@ -435,6 +435,7 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
         args,
         ...(warnings.length ? { warnings } : {}),
         approvalTools: approvalToolNames(definition.frontmatter),
+        ...(definition.extraTools ? { extraTools: [...definition.extraTools] } : {}),
         ...(expansion === undefined ? {} : { approvalExpansion: expansion }),
         ...(claude ? { inheritedModel: claudeInheritedModel } : {}),
         dispose,

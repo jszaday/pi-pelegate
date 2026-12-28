@@ -26,6 +26,9 @@ export interface DefinitionFrontmatter {
   approvalTools?: string[];
   noTools?: boolean;
   noBuiltinTools?: boolean;
+  /** `harness: any` only (#472): more tools on one harness, by that harness's exact names. */
+  piTools?: string[];
+  claudeTools?: string[];
   skills?: string[];
   noSkills?: boolean;
   extensions?: string[];
@@ -41,7 +44,7 @@ export type DefinitionOrigin = "builtin" | "global" | "project";
 
 /** One `-name` edit that an overlay made to a tool list. */
 export interface ListRemoval {
-  field: "tools" | "excludeTools" | "approvalTools";
+  field: "tools" | "excludeTools" | "approvalTools" | "piTools" | "claudeTools";
   name: string;
   /** Whether the list had that exact name. */
   matched: boolean;
@@ -58,6 +61,8 @@ export interface AgentDefinition {
   removals?: readonly ListRemoval[];
   /** Set by the translation when it dropped `agents` from a definition that may not delegate. */
   delegationDenied?: boolean;
+  /** Set by the translation to pi: the `piTools` names, which only the child can check. */
+  extraTools?: readonly string[];
 }
 
 /** A definition translated to the harness that runs it, or every rule that stops that. */
@@ -126,6 +131,8 @@ export interface LaunchPlan {
    * that `args` adds to the child's tools, which the child is told so it gates exactly them.
    */
   approvalTools?: string[];
+  /** The `piTools` names, which the child is told so it reports any it lacks (#472). */
+  extraTools?: string[];
   /** Present when the definition's `approvalTools` held `"*"`: what it became. */
   approvalExpansion?: ApprovalExpansion;
   /** Notes on the definition for the caller, such as a removal that may have no effect. */

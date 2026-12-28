@@ -44,6 +44,11 @@ const ARRAY_FIELDS = [
   "extensions",
   "agents",
 ] as const;
+/**
+ * Lists of tools for one harness (#472). Not among ARRAY_FIELDS: a bad value must refuse the
+ * launch and never invalidate the file, which would let a wider definition beneath it run.
+ */
+export const EXTRA_TOOL_FIELDS = ["piTools", "claudeTools"] as const;
 /** Every frontmatter field pelegate reads. A harness decides each one (claude-launch-args.ts). */
 export const DEFINITION_FIELDS = [
   "name",
@@ -56,6 +61,7 @@ export const DEFINITION_FIELDS = [
   "permission",
   ...BOOLEAN_FIELDS,
   ...ARRAY_FIELDS,
+  ...EXTRA_TOOL_FIELDS,
 ] as const;
 export type DefinitionField = (typeof DEFINITION_FIELDS)[number];
 const KNOWN_FIELDS = new Set<string>(DEFINITION_FIELDS);
@@ -309,6 +315,22 @@ function approvalPolicy(
   return { wildcard, names: [...names], except: wildcard ? [...except] : [] };
 }
 
+/** The trimmed entries of a list of names; undefined for any other value, which is refused later. */
+function nameList(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const entries = (value as unknown[]).map((entry) =>
+    typeof entry === "string" ? entry.trim() : "",
+  );
+  return entries.every((entry) => entry !== "") ? entries : undefined;
+}
+
+/** Whether `tools` in `override` replaces the list beneath it: plain names, or [] (not only edits). */
+function replacesTools(override: DefinitionFrontmatter): boolean {
+  if (!Array.isArray(override.tools)) return false;
+  const entries = normalizedToolNames(override.tools);
+  return entries.length === 0 || entries.some((entry) => !isArrayModifier(entry));
+}
+
 /** Overlay `override` on `base`: plain fields replace, list fields may use +name / -name edits. */
 export function composeFrontmatter(
   base: DefinitionFrontmatter | undefined,
@@ -351,6 +373,16 @@ export function composeFrontmatter(
     const inherited = field === "tools" ? normalizedToolNames(baseEntries) : (baseEntries ?? []);
     effective[field] = applyArrayModifiers(inherited, entries);
   }
+  // Who writes a new tool list expects only those tools, so extra tools from beneath go too.
+  const replaced = replacesTools(override);
+  for (const field of EXTRA_TOOL_FIELDS) {
+    if (replaced && override[field] === undefined) delete effective[field];
+    const entries = nameList(override[field]);
+    if (!entries?.some(isArrayModifier)) continue;
+    const inherited = replaced || base?.[field] === undefined ? [] : nameList(base[field]);
+    // A malformed list beneath stays as it is, so that editing it does not hide the mistake.
+    effective[field] = inherited ? applyArrayModifiers(inherited, entries) : base![field];
+  }
   return effective;
 }
 
@@ -364,12 +396,34 @@ export function composeRemovals(
   override: DefinitionFrontmatter,
 ): ListRemoval[] {
   let removals = [...(base?.removals ?? [])];
-  for (const field of ["tools", "excludeTools", "approvalTools"] as const) {
+  // A new tool list drops the extra tools beneath it; a later "-name" of one is no mistake.
+  if (replacesTools(override))
+    for (const field of EXTRA_TOOL_FIELDS)
+      for (const name of nameList(base?.frontmatter[field]) ?? []) {
+        removals = removals.filter((removal) => removal.field !== field || removal.name !== name);
+        removals.push({ field, name, matched: true });
+      }
+  for (const field of ["tools", "excludeTools", "approvalTools", ...EXTRA_TOOL_FIELDS] as const) {
     if (override[field] === undefined) continue;
-    const entries = normalizedToolNames(override[field]);
-    const inherited = normalizedToolNames(base?.frontmatter[field]);
+    const extra = field === "piTools" || field === "claudeTools";
+    // Extra tools are one name per entry, so a comma is refused rather than split.
+    const own = extra
+      ? nameList(override[field])
+      : normalizedToolNames(override[field] as string[]);
+    if (own === undefined) continue;
+    const entries = own;
+    const inherited = extra
+      ? (nameList(base?.frontmatter[field]) ?? [])
+      : normalizedToolNames(base?.frontmatter[field] as string[] | undefined);
     const plain = entries.filter((entry) => !isArrayModifier(entry));
     const replaces = plain.length > 0 || entries.length === 0;
+    // Extra tools an earlier layer already removed: removing one again is no mistake. The other
+    // lists keep only what the layer itself matched, which their launch checks rely on.
+    const gone = new Set(
+      removals
+        .filter((each) => extra && each.field === field && each.matched)
+        .map((each) => each.name),
+    );
     if (replaces) removals = removals.filter((removal) => removal.field !== field);
     // Edits of the default set stay in `tools` itself.
     else if (field === "tools" && inherited.every(isArrayModifier) && !isClosedEmpty(base))
@@ -379,7 +433,7 @@ export function composeRemovals(
       const name = entry.slice(1).trim();
       removals = removals.filter((removal) => removal.field !== field || removal.name !== name);
       if (entry[0] === "+") present.add(name);
-      else removals.push({ field, name, matched: present.delete(name) });
+      else removals.push({ field, name, matched: present.delete(name) || gone.has(name) });
     }
   }
   return removals;

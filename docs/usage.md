@@ -93,7 +93,7 @@ A definition with `harness: any` lists its tools by names that mean the same kin
 2. For `any`, the `harness` parameter of `delegate_agent` wins.
 3. Otherwise `delegation.defaultHarness` decides (global settings only, default `pi`).
 
-**Running children on Claude Code is experimental, and for now at your own risk.** Plugins you have installed load in such a child, with whatever tools and hooks they bring, whether or not the definition lists them; turning them off is [#68](https://github.com/jszaday/pi-pelegate/issues/68). The child runs in Claude Code's `dontAsk` mode when the definition closes its tool list, which denies a call that would otherwise prompt, but a call that needs no prompt, or that your permission rules, hooks or mods approve, still runs.
+**Running children on Claude Code is experimental, and for now at your own risk.** Your enabled plugins load in such a child, with whatever tools and hooks they bring, whether or not the definition lists them; turning them off is [#68](https://github.com/jszaday/pi-pelegate/issues/68). The child runs in Claude Code's `dontAsk` mode when the definition closes its tool list, which denies a call that would otherwise prompt, but a call that needs no prompt, or that your permission rules, hooks or mods approve, still runs.
 
 The harness of the session that starts the agent plays no part. `resume_agent` uses the harness the agent ran on, whatever the setting says now; if the definition no longer allows it, the resume is refused, so start a fresh agent. Claude Code children cannot be resumed yet. `list_agents` shows, for example, `harness pi (default; also claude)`, and `inspect_agent` and the launch result name the harness used.
 
@@ -103,6 +103,8 @@ name: implementer
 harness: any
 model: anthropic/claude-sonnet-5-6
 tools: [read, bash, edit, write]
+piTools: [ls]
+claudeTools: [WebFetch]
 ---
 
 Make the change you are given.
@@ -111,12 +113,17 @@ Make the change you are given.
 The shared names are `read`, `grep`, `find`, `edit`, `write` and `bash`. The rules below apply to the definition after its overrides:
 
 - `tools` is required, as plain names or `[]`, because each harness has its own default set. An override may edit a list with `+name` or `-name`; edits with no list beneath them are refused, as are wildcards, `noTools: true` and `noBuiltinTools: true`.
-- `tools`, `excludeTools` and `approvalTools` take only shared names (plain names one per entry), also in a `-name` edit; `tools` and `excludeTools` also take `delegate_agent`. `ls` is not shared (use `find`), nor are web tools, shell patterns or the tools of extensions. A `-delegate_agent` edit of `tools` takes delegation away.
+- `tools`, `excludeTools` and `approvalTools` take only shared names (plain names one per entry), also in a `-name` edit; `tools` and `excludeTools` also take `delegate_agent`. `ls` is not shared (use `find`, or list it in `piTools`), nor are web tools, shell patterns or the tools of extensions. A `-delegate_agent` edit of `tools` takes delegation away.
 - `approvalTools: ["*"]` is refused: name the tools.
+- `piTools` and `claudeTools` add tools on one harness only, one exact name per entry. Shared names, wildcards and pelegate's own tools are refused in both. `claudeTools` takes only Claude Code tools pelegate knows, such as `WebFetch`. In an override, `+name` and `-name` edit the list; a `-name` that removes nothing is refused, because a misspelled one would leave the tool granted. They never decide whether the child may delegate: `tools: []` with `piTools: [ls]` still starts no pelegate agents. Claude Code's own `Agent` and `Workflow` tools, if named in `claudeTools`, are outside pelegate's `agents` list and depth limit.
+- An override that replaces `tools` with a list of plain names, or `[]`, also drops the `piTools` and `claudeTools` of the files beneath it; those set in the same file or above it apply, and `+name` or `-name` edits of `tools` keep them.
+- A definition of one harness refuses either field unless it is empty. An override cannot delete an inherited field, so one that sets `harness: pi` or `claude` without replacing `tools` writes `piTools: []` or `claudeTools: []`.
+- Removing `bash` (`excludeTools` or a `-bash` edit) also removes that harness's other shells, whichever field listed them: `powershell` on pi, `PowerShell` and `Monitor` on Claude Code. `powershell` in `piTools` is refused when `approvalTools` holds `bash`.
+- pelegate cannot check a `piTools` name before the launch, because extensions register their tools inside the child. A child that starts its first turn without one sends its owner a notice and keeps running. It can be a false alarm for a tool its extension registers later, as an MCP server that is still connecting does.
 - `model`, when set, is `provider/id` without a thinking ending such as `:high`; use `thinking`. Words such as `sonnet` are refused.
 - Every other field follows the chosen harness's rules (see [Claude Code definitions](#claude-code-definitions)): `skills`, `extensions` and `approvalTools`, for example, are refused on Claude Code, and the same file still runs on pi. A definition that says nothing about skills gets none on either harness. A Claude Code child does load its `CLAUDE.md` files and plugins.
 
-On Claude Code the names become `Read`, `Grep`, `Glob` (for `find`), `Edit`, `Write` and `Bash`, and the only built-in tools of the child are the listed ones; it also has pelegate's own. Leaving out or removing `bash` also leaves out `PowerShell` and `Monitor`. Your plugins' tools can appear too (see the warning above).
+On Claude Code the names become `Read`, `Grep`, `Glob` (for `find`), `Edit`, `Write` and `Bash`, and the only built-in tools of the child are the ones listed in `tools` and `claudeTools`; it also has pelegate's own. Leaving out or removing `bash` also leaves out `PowerShell` and `Monitor`. Your plugins' tools can appear too (see the warning above).
 
 A definition that breaks a rule is not skipped: `list_agents` shows a warning for each broken rule, naming the harness when the rule belongs to one, and `delegate_agent` and `resume_agent` refuse to start it. Its depth, the definitions it may start and whether it may delegate are the same on both harnesses.
 

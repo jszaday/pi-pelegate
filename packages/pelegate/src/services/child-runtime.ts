@@ -381,6 +381,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
   readonly #kinds: KindIndex;
   readonly #mailbox: MailboxId;
   #settings: Settings;
+  #missingToolsSent = false;
   #startPromise: Promise<ChildStartup> | undefined;
   #refusedStart: { message: string; action: string } | undefined;
   #release: (() => void) | undefined;
@@ -485,6 +486,29 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
       piSessionId: session.sessionId(),
       text: boundText(text, this.#settings.mailbox.payloadLimitBytes),
     });
+  }
+
+  /**
+   * Tells the owner which of the definition's `piTools` this agent began without (#472). A notice,
+   * not a failed start: pi lets an extension register a tool at any time, so none can be ruled out.
+   * Sent once; a call with no active assignment to carry it sends nothing, and a later one does.
+   */
+  async reportMissingTools(names: readonly string[]): Promise<void> {
+    if (names.length === 0 || this.#missingToolsSent) return;
+    await this.#startPromise;
+    const requestId = this.#ready ? this.#readState()?.activeRequestId : undefined;
+    const list = names.map((name) => JSON.stringify(name)).join(", ");
+    if (requestId === undefined || this.#guard.disposed || this.#missingToolsSent) return;
+    this.#missingToolsSent = true;
+    try {
+      await this.#tellOwner(
+        `I started my first turn without ${list}, which piTools in my definition names. Cause: pi had no tool of that name then, because the name is wrong, its extension does not load here, or the extension registers it later (an MCP server still connecting). Action: if the task needs it, check the name and the extension, then start the agent again.`,
+        requestId,
+      );
+    } catch (error) {
+      this.#missingToolsSent = false;
+      throw error;
+    }
   }
 
   /** What the approval service may do through this runtime, the single writer of state.json. */

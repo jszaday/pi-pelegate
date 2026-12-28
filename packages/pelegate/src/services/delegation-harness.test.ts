@@ -114,6 +114,8 @@ const LIMITS: Record<string, Fields> = {
   open: { tools: ["read"], agents: ["writer"] },
   none: { tools: [], agents: ["writer"] },
   removed: { tools: ["read"], excludeTools: ["delegate_agent"], agents: ["writer"] },
+  // The decision comes before the extra tools are added, which would otherwise make it "yes".
+  extras: { tools: [], piTools: ["ls"], claudeTools: ["WebFetch"], agents: ["writer"] },
 };
 
 test("depth and the agents a child may start are the same on both harnesses", async (t) => {

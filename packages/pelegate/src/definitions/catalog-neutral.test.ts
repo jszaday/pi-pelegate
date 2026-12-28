@@ -221,3 +221,34 @@ test("delegation taken away is denied to Claude Code as in a pinned definition",
     assert.deepEqual(await leaf("any"), await leaf("claude"), taken);
   }
 });
+
+test("extra tools reach the arguments of a plan, and only a bad one warns", async (t) => {
+  const fx = await catalogOf(
+    t,
+    {
+      ok: "harness: any\ntools: [read]\npiTools: [ls]\nclaudeTools: [WebFetch]",
+      pinned: "harness: any\ntools: [read]\nclaudeTools: [WebFetch]",
+      bad: "harness: any\ntools: [read]\npiTools: ls",
+      one: "piTools: [ls]",
+    },
+    { pinned: "harness: pi\nclaudeTools: []", bad: "tools: [-read]" },
+  );
+  const { warnings, definitions } = await fx.listing();
+  assert.equal(warnings.length, 2, warnings.join("\n"));
+  assert.match(warnings.join("\n"), /bad\.md: agent bad field piTools .*list of tool names/u);
+  assert.match(warnings.join("\n"), /one\.md: agent one field piTools: .*harness any.*will fail/su);
+  // Neither refusal skipped a file, so the override still narrows.
+  assert.deepEqual(definitions.find((d) => d.name === "bad")!.frontmatter.tools, []);
+
+  const ok = (await fx.catalog.get("ok", fx.dir))!;
+  const pi = translateNeutral(ok, "pi");
+  assert.ok("definition" in pi);
+  const plan = await fx.catalog.plan(pi.definition, { cwd: fx.dir });
+  assert.equal(plan.args[plan.args.indexOf("--tools") + 1], "read,ls,mcp__");
+  assert.deepEqual(plan.extraTools, ["ls"]);
+  const claude = translateNeutral(ok, "claude");
+  assert.ok("definition" in claude);
+  const other = await fx.catalog.plan(claude.definition, { cwd: fx.dir });
+  assert.equal(other.args[other.args.indexOf("--tools") + 1], "Read,WebFetch");
+  assert.equal(other.extraTools, undefined);
+});

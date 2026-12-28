@@ -108,7 +108,10 @@ test("a -name edit of a name that is not shared is refused in all three lists", 
 });
 
 test("a refusal ends with a fix, and a removal's fix never grants a tool", () => {
-  assert.match(problemsOf({ tools: ["ls"] }), /Write find, which lists files, or remove ls\.$/u);
+  assert.match(
+    problemsOf({ tools: ["ls"] }),
+    /Write find, which lists files, add ls to piTools, or remove ls\.$/u,
+  );
   assert.match(problemsOf({ tools: ["powershell"] }), /Write bash, or remove powershell\.$/u);
   for (const name of NOT_SHARED_TOOLS.keys())
     assert.match(problemsOf({ tools: [name] }), /(Remove it|or remove \w+)\.$/iu, name);
@@ -170,4 +173,199 @@ test("every shared name maps to a tool pelegate knows in Claude Code, apart from
     assert.ok(CLAUDE_TOOLS.includes(claude), claude);
     assert.equal(NOT_SHARED_TOOLS.has(shared), false, shared);
   }
+});
+
+// -- tools for one harness (piTools, claudeTools) --------------------------------------------------
+
+const onBoth = (...layers: Partial<DefinitionFrontmatter>[]) =>
+  (["pi", "claude"] as const).map((harness) => {
+    const [base, ...rest] = layers;
+    const result = translateNeutral(compose({ harness: "any", ...base }, ...rest), harness, "pg_");
+    assert.ok("definition" in result, JSON.stringify(result));
+    return result.definition;
+  });
+
+test("extra tools are granted on their own harness only, by exact name", () => {
+  const [pi, claude] = onBoth({
+    tools: ["read"],
+    piTools: ["ls", "mcp__srv__look"],
+    claudeTools: ["WebFetch"],
+  });
+  assert.deepEqual(pi!.frontmatter.tools, ["read", "ls", "mcp__srv__look"]);
+  assert.deepEqual(pi!.extraTools, ["ls", "mcp__srv__look"]);
+  assert.deepEqual(claude!.frontmatter.tools, ["Read", "WebFetch"]);
+  assert.equal(claude!.extraTools, undefined);
+  for (const definition of [pi!, claude!]) {
+    assert.equal("piTools" in definition.frontmatter, false);
+    assert.equal("claudeTools" in definition.frontmatter, false);
+  }
+  const [plain] = onBoth({ tools: ["read"], piTools: [], claudeTools: [] });
+  assert.deepEqual(plain!.frontmatter.tools, ["read"]);
+  assert.equal(plain!.extraTools, undefined);
+});
+
+test("shared tools, wildcards and pelegate's own tools are refused in both fields", () => {
+  for (const field of ["piTools", "claudeTools"] as const) {
+    const refused = (name: string) => problemsOf({ tools: [], [field]: [name] });
+    for (const name of ["read", "Bash", "find", "Glob"])
+      assert.match(refused(name), /is the shared tool \w+.*in tools instead/u, `${field} ${name}`);
+    for (const name of ["*", "mcp__*", "Web*"])
+      assert.match(refused(name), /is a wildcard/u, `${field} ${name}`);
+    for (const name of ["a,b", "a b"])
+      assert.match(refused(name), /not one exact tool name/u, `${field} ${name}`);
+    for (const name of ["await_owner", "delegate_agent", "mcp__pelegate__whoami"])
+      assert.match(refused(name), /pelegate's own tool/u, `${field} ${name}`);
+  }
+  // The registered name under tools.namePrefix is pelegate's own too.
+  const prefixed = translateNeutral(
+    compose({ harness: "any", tools: [], piTools: ["pg_await_owner"] }),
+    "pi",
+    "pg_",
+  );
+  assert.ok("problems" in prefixed);
+  assert.match(prefixed.problems.join(), /pelegate's own tool/u);
+});
+
+test("claudeTools is checked against the Claude Code tools, on either harness", () => {
+  assert.match(problemsOf({ tools: [], claudeTools: ["WebFetchh"] }), /field claudeTools .*not a/u);
+  assert.match(problemsOf({ tools: [], claudeTools: ["webfetch"] }), /Write WebFetch/u);
+  assert.match(problemsOf({ tools: [], claudeTools: ["mcp__s__t"] }), /field claudeTools /u);
+  // piTools names are checked by the child: pi's extensions cannot be listed here.
+  translated({ tools: [], piTools: ["WebFetchh", "ls", "powershell"] });
+});
+
+test("-name in an extra list is applied, and refused when it removes nothing", () => {
+  const base = { tools: ["read"], piTools: ["ls", "todo"], claudeTools: ["WebFetch"] };
+  const [pi, claude] = onBoth(base, { piTools: ["-ls", "+look"], claudeTools: ["-WebFetch"] });
+  assert.deepEqual(pi!.frontmatter.tools, ["read", "todo", "look"]);
+  assert.deepEqual(claude!.frontmatter.tools, ["Read"]);
+  assert.match(problemsOf(base, { piTools: ["-lss"] }), /field piTools .*"-lss" removes nothing/u);
+  assert.match(problemsOf(base, { claudeTools: ["-webfetch"] }), /removes nothing/u);
+  assert.match(problemsOf({ tools: [], piTools: ["-ls"] }), /removes nothing/u);
+  // A later layer that replaces the list, or adds the name back, settles it.
+  translated(base, { piTools: ["-lss"] }, { piTools: ["ls"] });
+  translated(base, { piTools: ["-lss"] }, { piTools: ["+lss"] });
+});
+
+test("a value that is not a list of names refuses the launch and leaves the file valid", () => {
+  for (const piTools of ["ls", [1], [""], null] as unknown as string[][])
+    assert.match(problemsOf({ tools: [], piTools }), /must be a list of tool names/u);
+  assert.match(
+    problemsOf({ tools: [], piTools: "ls" as unknown as string[] }, { piTools: ["+todo"] }),
+    /must be a list of tool names/u,
+  );
+});
+
+test("a definition of one harness refuses extra tools, unless the list is empty", () => {
+  for (const harness of [undefined, "pi", "claude"] as const)
+    for (const field of ["piTools", "claudeTools"] as const) {
+      const of = (value: string[]) =>
+        translateNeutral(compose({ ...(harness ? { harness } : {}), [field]: value }), "pi");
+      const refused = of(["WebFetch"]);
+      assert.ok("problems" in refused, `${harness} ${field}`);
+      assert.match(refused.problems.join(), new RegExp(`field ${field}: .*harness any`, "u"));
+      assert.ok("definition" in of([]), `${harness} ${field}`);
+    }
+  // An override that pins the harness empties the list it cannot delete.
+  const pinned = compose(
+    { harness: "any", tools: [], claudeTools: ["WebFetch"] },
+    { harness: "pi", claudeTools: [] },
+  );
+  assert.ok("definition" in translateNeutral(pinned, "pi"));
+});
+
+test("taking bash away takes the harness's other shells, whichever field granted them", () => {
+  const base = {
+    tools: ["read", "bash"],
+    piTools: ["powershell", "ls"],
+    claudeTools: ["PowerShell", "Monitor", "WebFetch"],
+  };
+  for (const override of [{ excludeTools: ["bash"] }, { tools: ["-bash"] }]) {
+    const [pi, claude] = onBoth(base, override);
+    const what = JSON.stringify(override);
+    assert.equal(pi!.frontmatter.tools!.includes("powershell"), false, what);
+    assert.deepEqual(pi!.extraTools, ["ls"], what);
+    assert.equal(
+      claude!.frontmatter.tools!.some((t) => t === "PowerShell" || t === "Monitor"),
+      false,
+      what,
+    );
+    assert.ok(claude!.frontmatter.tools!.includes("WebFetch"), what);
+  }
+  const [pi, claude] = onBoth(base);
+  assert.ok(pi!.frontmatter.tools!.includes("powershell"));
+  assert.ok(claude!.frontmatter.tools!.includes("Monitor"));
+  // Leaving bash out of the list takes nothing away.
+  assert.ok(onBoth({ tools: [], piTools: ["powershell"] })[0]!.extraTools!.includes("powershell"));
+});
+
+test("powershell beside a bash that needs approval is refused", () => {
+  assert.match(
+    problemsOf({ tools: [], approvalTools: ["bash"], piTools: ["powershell"] }),
+    /field piTools .*bash needs approval/u,
+  );
+  translated({ tools: [], approvalTools: ["write"], piTools: ["powershell"] });
+});
+
+test("an extra tool does not change whether the child may delegate", () => {
+  const [pi, claude] = onBoth({
+    tools: [],
+    agents: ["a"],
+    piTools: ["ls"],
+    claudeTools: ["WebFetch"],
+  });
+  assert.equal(pi!.frontmatter.agents, undefined);
+  assert.equal(claude!.frontmatter.agents, undefined);
+});
+
+test("a file that replaces tools drops the extra tools beneath it", () => {
+  const base = { tools: ["read", "bash"], piTools: ["ls"], claudeTools: ["WebFetch"] };
+  const tools = (...layers: Partial<DefinitionFrontmatter>[]) =>
+    onBoth(...layers).map((definition) => definition.frontmatter.tools);
+  assert.deepEqual(tools(base, { tools: [] }), [[], []]);
+  assert.deepEqual(tools(base, { tools: ["read"] }), [["read"], ["Read"]]);
+  // Its own extras, and those of a file above, apply.
+  assert.deepEqual(tools(base, { tools: [], piTools: ["todo"] }), [["todo"], []]);
+  assert.deepEqual(tools(base, { tools: [], piTools: ["+todo"] }), [["todo"], []]);
+  assert.deepEqual(tools(base, { tools: [] }, { claudeTools: ["WebSearch"] }), [[], ["WebSearch"]]);
+  // An edit of tools keeps them.
+  assert.deepEqual(tools(base, { tools: ["-read"] }), [
+    ["bash", "ls"],
+    ["Bash", "WebFetch"],
+  ]);
+  // A later "-bash" then a new list does not bring powershell back.
+  const shells = { ...base, piTools: ["powershell"], claudeTools: ["Monitor"] };
+  assert.deepEqual(tools(shells, { tools: ["-bash"] }, { tools: ["read", "edit"] }), [
+    ["read", "edit"],
+    ["Read", "Edit"],
+  ]);
+  // Removing again what the new list dropped is no mistake; a name never there still is.
+  translated(base, { tools: [] }, { piTools: ["-ls"] });
+  translated(base, { tools: [], piTools: ["-ls"] });
+  assert.match(problemsOf(base, { tools: [] }, { piTools: ["-lss"] }), /removes nothing/u);
+});
+
+test("two layers may remove the same extra tool", () => {
+  const base = { tools: ["read", "bash"], piTools: ["ls"], claudeTools: ["WebFetch"] };
+  translated(base, { piTools: ["-ls"] }, { piTools: ["-ls"] });
+  translated(base, { claudeTools: ["-WebFetch"] }, { claudeTools: ["-WebFetch"] });
+});
+
+test("plain tool lists record a repeated removal as matching nothing", () => {
+  // The record is what keeps the deny rule of a Claude Code definition and refuses an unknown name.
+  for (const name of ["mine", "mcp__s"]) {
+    const twice = compose(
+      { tools: ["read", name] },
+      { tools: [`-${name}`] },
+      { tools: [`-${name}`] },
+    );
+    assert.deepEqual(twice.removals, [{ field: "tools", name, matched: false }]);
+  }
+});
+
+test("a claudeTools tool that waits for a person is refused in its own field", () => {
+  assert.match(
+    problemsOf({ tools: [], claudeTools: ["AskUserQuestion"] }),
+    /field claudeTools .*waits for a person/u,
+  );
 });

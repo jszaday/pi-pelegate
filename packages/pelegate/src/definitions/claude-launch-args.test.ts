@@ -96,6 +96,9 @@ const OUTCOMES = {
     [["edit"], ["--disallowedTools", "Edit,NotebookEdit"]],
     [["Editt"], /field excludeTools: "Editt" is not a tool pelegate knows/],
   ],
+  // The translation consumes these before a definition gets here.
+  piTools: [[[], []]],
+  claudeTools: [[[], []]],
   noTools: [
     [true, closed()],
     [false, []],

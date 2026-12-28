@@ -72,6 +72,8 @@ export interface LaunchContract {
    * variable is set and the child behaves exactly as without the feature.
    */
   approvalTools?: readonly string[];
+  /** The `piTools` of a pi child (#472), which it reports when it lacks one. */
+  extraTools?: readonly string[];
 }
 
 export interface LaunchInput {
@@ -126,15 +128,20 @@ export function matchesEnvPattern(pattern: string, name: string): boolean {
 // Pinned to adapters/env-reader.ts by the parity test in launch.test.ts ("approval tools: the contract env ...").
 export const APPROVAL_TOOLS_ENV = "PELEGATE_APPROVAL_TOOLS";
 
+/** The variable that names a pi child's extra tools; adapters/env-reader.ts reads it. */
+// Pinned to adapters/env-reader.ts by the parity test in launch.test.ts ("extra tools: ...").
+export const EXTRA_TOOLS_ENV = "PELEGATE_EXTRA_TOOLS";
+
 /**
  * pi-bg's host setting for processes that outlive a task (pi-bg 0.4.0; older releases ignore it).
  * Not a PELEGATE_* name: it must never mark a process as a child (adapters/env-reader.ts).
  */
 const PI_BG_LEFTOVERS_ENV = "PI_BG_LEFTOVERS";
 
-export function contractEnv(
-  contract: LaunchContract,
-): Record<PelegateEnvName, string> & { [APPROVAL_TOOLS_ENV]?: string } {
+export function contractEnv(contract: LaunchContract): Record<PelegateEnvName, string> & {
+  [APPROVAL_TOOLS_ENV]?: string;
+  [EXTRA_TOOLS_ENV]?: string;
+} {
   return {
     PELEGATE_CHILD: "1",
     PELEGATE_MAILBOX: contract.mailbox,
@@ -147,6 +154,9 @@ export function contractEnv(
     PELEGATE_ALLOWED_DEFINITIONS: contract.allowedDefinitions.join(","),
     ...((contract.approvalTools?.length ?? 0) > 0
       ? { [APPROVAL_TOOLS_ENV]: contract.approvalTools!.join(",") }
+      : {}),
+    ...((contract.extraTools?.length ?? 0) > 0
+      ? { [EXTRA_TOOLS_ENV]: contract.extraTools!.join(",") }
       : {}),
   };
 }
