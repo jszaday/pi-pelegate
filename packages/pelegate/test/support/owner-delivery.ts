@@ -5,7 +5,8 @@ import { spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { TestContext } from "node:test";
+import assert from "node:assert/strict";
+import test, { type TestContext } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   openOwnerWakeQueue,
@@ -165,4 +166,24 @@ export async function ownerWorld(t: TestContext) {
       }
     },
   };
+}
+
+/** The killed-before-writing cases of one source, without and with the turn hooks. */
+export function killedBeforeWrite(source: "notice" | "message"): void {
+  for (const registered of [false, true]) {
+    const how = registered ? "with the turn hooks" : "without the turn hooks";
+    test(`a hook killed before it writes a queued ${source} leaves it for the next hook, ${how}`, async (t) => {
+      const x = await ownerWorld(t);
+      if (registered) x.hooksSeen();
+      await x[source]("use tabs");
+      const killed = await x.hook("rewake", {}, "write");
+      assert.equal(killed.signal, "SIGKILL", `setup: killed at the write: ${killed.stderr}`);
+      assert.doesNotMatch(killed.stderr, /use tabs/, "setup: nothing was written");
+      assert.equal(x.processed(), false, "a text that did not arrive is not marked processed");
+      x.age();
+      const next = await x.hook("rewake");
+      assert.equal(next.code, 2, next.stderr);
+      assert.match(next.stderr, /use tabs/);
+    });
+  }
 }

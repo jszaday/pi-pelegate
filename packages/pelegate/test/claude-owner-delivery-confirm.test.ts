@@ -1,7 +1,7 @@
 // What a Claude Code owner's prompt confirms is not delivered again, and a session without the turn
 // hooks deletes what it has written (#452). The world is
-// test/support/owner-delivery.ts; the two halves are separate files so that neither nears the limit
-// on a test file.
+// test/support/owner-delivery.ts; the cases of a killed hook are in the other
+// claude-owner-delivery*.test.ts files, so that no file nears the limit on a test file.
 
 import assert from "node:assert/strict";
 import test from "node:test";

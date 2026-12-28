@@ -7,7 +7,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { join } from "node:path";
-import { type TestContext } from "node:test";
+import test, { type TestContext } from "node:test";
 import { FileQueue, openClaudeQueues } from "../../src/adapters/claude-queue.ts";
 import {
   childPrompt,
@@ -87,8 +87,10 @@ FileQueue.prototype.append = function (value) {
   throw new Error("disk full");
 };
 const log = (...a) => console.error(...a);
+const clock = createNodeClock(); // pelegate-real-time: the server process runs on the real clock
 const child = openChildMcp({
-  ctx: { ...ctx, clock: createNodeClock() },
+  // The settled queue is polled every 250 ms; a shorter interval spares each test that real wait.
+  ctx: { ...ctx, clock: { ...clock, setInterval: (fn, ms) => clock.setInterval(fn, Math.min(ms, 20)) } },
   ids: nodeIds,
   logger: { debug() {}, info() {}, warn: log, error: log },
   pelegateVersion: TEST_VERSION,
@@ -341,6 +343,28 @@ export async function endedAndInterrupted(f: Awaited<ReturnType<typeof fixture>>
   await f.take();
   await f.stop("the answer");
   await f.interrupt("do this instead");
+}
+
+/** A turn after the first one, with the server SIGKILLed at `die` while it handles it. */
+export function lateTurnKilled(die: "before-message" | "after-message" | "after-remove"): void {
+  test(`a late turn is reported once when the server is killed ${die}`, async (t) => {
+    const f = await fixture(t);
+    const first = await f.spawnServer();
+    await f.take();
+    await f.stop("the answer");
+    await waitFor(() => f.queues.settled.list().length === 0 && f.results().length === 1, {
+      what: "the first turn to be handled",
+    });
+    await kill(first);
+    const server = await f.spawnServer(die);
+    await f.stop("one more thing");
+    await f.died(server);
+    const child = await f.restart();
+    await f.drain(child);
+    assert.equal(f.messages().length, 1);
+    assert.match(f.messages()[0]!, /one more thing$/);
+    assert.deepEqual(f.results(), ["the answer"]);
+  });
 }
 
 /** Makes every text to the session fail until the returned function is called. */
