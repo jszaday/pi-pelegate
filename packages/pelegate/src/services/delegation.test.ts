@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { makeHcError } from "../../test/support/fake-hc.ts";
@@ -20,6 +20,7 @@ import {
 import { definition } from "../../test/support/delegation-world.ts";
 import { claudeInheritedModel } from "../definitions/claude-launch-args.ts";
 import { Delegation } from "./delegation.ts";
+import type { HcStatus } from "../ports/hc.ts";
 
 const delegate = (
   world: DelegationWorld,
@@ -641,7 +642,7 @@ test("startup_timeout: bounded by launch.startupTimeoutMs, with an excerpt, roll
   const err = expectFailure(await pending, "startup_timeout");
   assert.match(err.message, /5000 ms/);
   assert.match(err.message, /Trust this folder/);
-  assert.match(err.action, /launch\.startupTimeoutMs/);
+  assert.match(err.action, /a login can block pi\), or raise launch\.startupTimeoutMs/);
   await world.assertClean("stuck");
 });
 
@@ -1244,6 +1245,102 @@ test("harness claude: the trust prompt is found without waiting for a history re
   assert.equal(settled, true, "the launch failed fast");
   assert.match(expectFailure(await pending, "launch_failed").message, /folder-trust prompt/);
   assert.deepEqual(readLines(world), [0, 0], "the check and the excerpt");
+});
+
+/** A folder-trust screen recorded from Claude Code 2.1.358, with its paths replaced. */
+const trustScreen = (name: "folder" | "repository" | "worktree") =>
+  readFileSync(new URL(`../../test/fixtures/claude-trust/${name}.txt`, import.meta.url), "utf8");
+
+/** A Claude child that never reports startup, in a terminal showing `screen` and `status`. */
+async function silentClaude(
+  t: Parameters<typeof newWorld>[0],
+  screen: string,
+  status?: HcStatus,
+  options: Parameters<typeof newWorld>[1] = {},
+) {
+  const world = await claudeWorld(t, options);
+  world.child = "silent";
+  world.onRun = (terminal) => {
+    world.w.hc.setReadText(terminal.address, screen);
+    if (status) world.w.hc.setStatus(terminal.address, status);
+  };
+  return world;
+}
+
+// hc's status for the dialog, as recorded with Claude Code 2.1.358.
+const TRUST_STATUS: HcStatus = {
+  app: "claude-code",
+  kind: "permission",
+  msg: "trust this folder",
+  state: "blocked",
+};
+
+for (const [name, screen, status] of [
+  ["a subfolder's screen", trustScreen("repository"), undefined],
+  ["a worktree's screen", trustScreen("worktree"), undefined],
+  ["hc's status over a screen of unknown wording", "A question of a later version", TRUST_STATUS],
+] as const)
+  test(`harness claude: the trust prompt ends the launch early, by ${name} (#515)`, async (t) => {
+    const world = await silentClaude(t, screen, status);
+    const pending = delegate(world, { definition: "claudey", label: "trust" });
+    let settled = false;
+    void pending.finally(() => (settled = true));
+    await world.w.clock.advanceAsync(world.w.settings.launch.startDiagnosticTimeoutMs * 2);
+    assert.equal(settled, true, "it does not wait for the time limit");
+    const err = expectFailure(await pending, "launch_failed");
+    assert.match(err.message, /folder-trust prompt for \/work\. pelegate never answers it/);
+    assert.match(err.action, /Run `claude` once in \/work .*start the agent again/);
+    assert.equal(world.w.hc.callsTo("terminal.send").length, 0);
+    assert.equal(world.w.hc.callsTo("terminal.keys").length, 0);
+    await world.assertClean("trust");
+  });
+
+test("harness claude: a startup report that arrives during the trust check counts (#515)", async (t) => {
+  const world = await silentClaude(t, trustScreen("repository"));
+  world.child = "late"; // the report is written by the first screen read
+  const pending = delegate(world, { definition: "claudey", label: "trust" });
+  await world.w.clock.advanceAsync(world.w.settings.launch.startDiagnosticTimeoutMs * 2);
+  assert.equal(expectOk(await pending).label, "trust");
+  assert.equal(world.w.hc.callsTo("terminal.kill").length, 0);
+});
+
+test("harness claude: a cancellation during the trust check aborts the launch (#515)", async (t) => {
+  const world = await silentClaude(t, trustScreen("repository"));
+  const controller = new AbortController();
+  const read = world.w.hc.read.bind(world.w.hc);
+  world.w.hc.read = (terminal, params, signal) => {
+    controller.abort();
+    return read(terminal, params, signal);
+  };
+  const pending = delegate(world, { definition: "claudey", label: "trust" }, controller.signal);
+  await world.w.clock.advanceAsync(world.w.settings.launch.startDiagnosticTimeoutMs * 2);
+  expectFailure(await pending, "aborted");
+  await world.assertClean("trust");
+});
+
+test("harness claude: an unrecognized prompt ends in the time limit, worded for Claude Code (#515)", async (t) => {
+  const world = await silentClaude(
+    t,
+    "Choose a login method",
+    { ...TRUST_STATUS, msg: "log in" },
+    { settings: settingsWith({ launch: { startupTimeoutMs: 5000 } }) },
+  );
+  const pending = delegate(world, { definition: "claudey", label: "other" });
+  await world.w.clock.advanceAsync(6000);
+  const err = expectFailure(await pending, "startup_timeout");
+  assert.match(err.action, /Run `claude` once in \/work .*launch\.startupTimeoutMs/);
+  assert.doesNotMatch(`${err.message} ${err.action}`, /\bpi\b|screen output above/);
+  await world.assertClean("other");
+});
+
+test("harness claude: a child that exits during startup is not blamed on pi (#515)", async (t) => {
+  const world = await claudeWorld(t);
+  world.child = "exit";
+  const pending = delegate(world, { definition: "claudey" });
+  await world.w.clock.advanceAsync(500);
+  const err = expectFailure(await pending, "launch_failed");
+  assert.match(err.action, /while Claude Code started/);
+  assert.doesNotMatch(err.action, /\bpi\b/);
 });
 
 test("a pi child whose screen shows that phrase is not treated as a trust failure", async (t) => {
