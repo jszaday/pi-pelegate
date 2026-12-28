@@ -49,6 +49,18 @@ pelegate replaces pi-herdsman, and both register delegation tools, so run only o
 - `hc` 0.1.23 on `PATH`, with the core running (`hc server start`). pelegate does not start it; when the socket is missing it prints the command to run.
 - Run pi inside an `hc` terminal. A session outside `hc` can still delegate, but its children have no parent terminal and peers are unavailable.
 
+## Shared home directories and containers
+
+Give each machine or container its own data directory, and set `PELEGATE_DATA_DIR` where you start pi, claude or the `pelegate` command. This also works in a shell profile that the machines share:
+
+```sh
+export PELEGATE_DATA_DIR=~/.pelegate-data/$(hostname)
+```
+
+A machine or container that shares its host name with another (as with host networking), or whose host name changes, needs a fixed name of its own instead, set somewhere only it reads. A new directory starts empty, so set this before starting a session: agents, results and messages in the old directory are not moved and will not be seen.
+
+The reason: pelegate judges whether a lock's holder is still running by its process id, which means nothing on another machine or in another container. A lock that is still held can then be granted again, two records can get the same number, and the later one can be skipped until its reader restarts ([#40](https://github.com/jszaday/pi-pelegate/issues/40)). The data directory defaults to `pelegate` under pi's agent directory, so sharing a home directory is enough to share it. A single machine whose home directory is on a network file system is not affected by this, although we have not specifically tested that setup.
+
 ## Check that it is loaded
 
 Start pi and run `/pelegate`: it lists the agents this session delegated to (empty at first). `/pelegate-settings` shows effective settings, and `/skill:pelegate-guide` should be offered. `pi list` shows the installed source.
