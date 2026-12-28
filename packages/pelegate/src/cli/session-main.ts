@@ -323,6 +323,7 @@ export async function runSession(input: SessionInput): Promise<number> {
       notifier,
       markPeer: (id) => store.markProcessed(store.peerInbox(sessionId), "peer", id),
       inTerminal: endpoint.callerTerminalId !== undefined,
+      backstopMs: settings.mailbox.watchFallbackPollMaxMs,
       ...(env[TURN_HOOKS_ENV] === "1" ? { turnHooks: true } : {}),
       ...(input.hookSource === undefined ? {} : { source: input.hookSource }),
     };

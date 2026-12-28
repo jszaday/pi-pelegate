@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { shortRoot } from "../../test/support/short-root.ts";
 import { openClaudeQueues } from "../adapters/claude-queue.ts";
 import { openOwnerWakeQueue } from "../adapters/claude-owner-notifier.ts";
@@ -506,4 +506,45 @@ test("`hook rewake` spawned as an owner leads a queued wake with WAKE_NOTICE, th
   assert.equal(notice.replace(/ [0-9a-f]+ follows/, " follows"), WAKE_NOTICE);
   assert.notEqual(notice, WAKE_NOTICE);
   assert.ok(run.stderr.includes(ENVELOPE), run.stderr);
+});
+
+// What a watch does not read it has to `stat` (`watchGate`); without a backstop it does neither.
+test("`hook rewake` spawned as an owner watches its wake queue's directory for changes", (t) => {
+  const dir = shortRoot(t);
+  const dataRoot = join(dir, "data");
+  mkdirSync(dataRoot, { recursive: true });
+  const wake = openOwnerWakeQueue(dataRoot, "session:owner-s1");
+  wake.append({ text: "quiet", wake: false, kind: "result", at: 1 });
+  const seen = join(dir, "stats");
+  const preload = join(dir, "stats.mjs");
+  writeFileSync(
+    preload,
+    `import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const stat = fs.statSync;
+fs.statSync = (path, ...rest) => {
+  if (String(path) === ${JSON.stringify(realpathSync(wake.directory))})
+    fs.appendFileSync(${JSON.stringify(seen)}, ".");
+  return stat(path, ...rest);
+};
+syncBuiltinESMExports();`,
+  );
+  const main = fileURLToPath(new URL("./main.ts", import.meta.url));
+  const run = spawnSync(
+    process.execPath,
+    ["--import", pathToFileURL(preload).href, main, "hook", "rewake", "--timeout-ms", "3000"],
+    {
+      encoding: "utf8",
+      input: JSON.stringify({ session_id: "owner-s1", hook_event_name: "Stop" }),
+      env: {
+        PATH: process.env.PATH ?? "",
+        HOME: dir,
+        PI_CODING_AGENT_DIR: join(dir, "agent"),
+        PELEGATE_DATA_DIR: dataRoot,
+        PELEGATE_CLI_SESSION_ID: "owner-s1",
+      },
+    },
+  );
+  assert.equal(run.status, 0, run.stderr);
+  assert.ok(existsSync(seen), "the wake queue's directory was never looked at");
 });

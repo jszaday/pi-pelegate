@@ -84,6 +84,8 @@ export interface OwnerDelivery {
   inTerminal: boolean;
   /** The registration that started this watch also has `hook prompt` and `hook stop`. */
   turnHooks?: boolean;
+  /** The longest the watch goes without reading queues whose directories did not change. */
+  backstopMs?: number;
   /** SessionStart's `source`; absent for Stop. */
   source?: string;
 }
@@ -274,6 +276,7 @@ async function rewake(timeoutMs: number, deps: RunDeps): Promise<number> {
         : { reports: session.bounded(wake, DELIVERY_MAX_CHARS, owner.keep) }),
       ...(wake === undefined ? {} : { backlog: session.backlog(wake) }),
       deliveryId: () => (delivery = session.newDeliveryId()),
+      ...(wake === undefined ? {} : { due: session.watchGate(wake, clock, owner.backstopMs) }),
       recover: () => {
         session.recover(clock.now(), wake);
         for (const id of session.delivered()) notifier.receipt(id);

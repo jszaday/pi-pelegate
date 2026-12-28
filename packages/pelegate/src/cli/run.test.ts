@@ -157,6 +157,7 @@ async function world(t: T, o: { hook?: boolean } = {}) {
     notifier: held,
     markPeer: (id) => store.markProcessed(inbox, "peer", id),
     inTerminal: true,
+    backstopMs: settings.mailbox.watchFallbackPollMaxMs,
   });
   if (o.hook) deps.owner = owner();
   const tick = () => new Promise<void>((r) => setImmediate(r));

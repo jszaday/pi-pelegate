@@ -51,11 +51,17 @@ export function shellQuote(word: string): string {
   return `'${word.replaceAll("'", `'\\''`)}'`;
 }
 
+/** Set on an owner's `hook rewake` by a registration that also has the two turn hooks. */
+export const TURN_HOOKS_ENV = "PELEGATE_TURN_HOOKS";
+
+/** A delegated child's counterpart, which only its launch sets (`CHILD_HOOK_ENV`). */
+export const CHILD_TURN_HOOKS_ENV = "PELEGATE_CHILD_TURN_HOOKS";
+
+/** Set on a child's `hook rewake`: see `watchGate`. */
+export const WATCH_BACKSTOP_ENV = "PELEGATE_WATCH_BACKSTOP_MS";
+
 /** The shell expansion of the variable that marks a delegated child's processes. */
 const PELEGATE_CHILD_REF = "${PELEGATE_CHILD:-}";
-
-/** Set on `hook rewake` by a registration that also has the two turn hooks; old ones lack it. */
-export const TURN_HOOKS_ENV = "PELEGATE_TURN_HOOKS";
 
 /** The timeout of the two hooks a turn waits for, which only write a mark in the usual case. */
 const TURN_HOOK_TIMEOUT_SECONDS = 30; // pelegate-protocol: Claude Code hook `timeout` is in seconds

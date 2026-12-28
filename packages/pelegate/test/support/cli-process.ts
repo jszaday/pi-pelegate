@@ -65,6 +65,8 @@ export function child(t: Cleanup) {
   mkdirSync(mailbox, { recursive: true });
   const env = {
     PELEGATE_CHILD: "1",
+    PELEGATE_CHILD_TURN_HOOKS: "1",
+    PELEGATE_WATCH_BACKSTOP_MS: "10000",
     PELEGATE_MAILBOX: mailbox,
     PELEGATE_RUN_ID: "11111111-1111-4111-8111-111111111111",
     PELEGATE_OWNER_SESSION_ID: "owner",

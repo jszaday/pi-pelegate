@@ -22,6 +22,7 @@ import type { Settings } from "../settings/schema.ts";
 // `harness`. Current behavior: both harnesses are built here; a launch strategy per harness would
 // let the experimental one move out.
 import {
+  CHILD_HOOK_ENV,
   CLAUDE_ENV_ALWAYS,
   CLAUDE_ENV_CREDENTIALS,
   claudeArgs,
@@ -38,7 +39,7 @@ const HC_ALWAYS_SET = ["HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "TERM"]; // peleg
 
 const VARIABLE_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
-export type LaunchSettings = Pick<Settings, "launch">;
+export type LaunchSettings = Pick<Settings, "launch"> & Partial<Pick<Settings, "mailbox">>;
 
 /** What the owner knows about the host: executables and directories, behind a port. */
 export interface LaunchHost {
@@ -244,6 +245,12 @@ export function childEnv(
     env.PI_SUBAGENT_CHILD = "1";
   }
   if (input.contract) Object.assign(env, contractEnv(input.contract));
+  if (claude && input.contract) {
+    env[CHILD_HOOK_ENV.turnHooks] = "1";
+    const { mailbox } = input.settings;
+    if (mailbox !== undefined)
+      env[CHILD_HOOK_ENV.watchBackstop] = String(mailbox.watchFallbackPollMaxMs);
+  }
   // The user's own value wins, whatever launch.envPassthrough says; a Claude child, which runs no
   // pi-bg, only carries it on to the children it delegates.
   const leftovers = input.ownerEnv[PI_BG_LEFTOVERS_ENV] || (claude ? undefined : "stop");

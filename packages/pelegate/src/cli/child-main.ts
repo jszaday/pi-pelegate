@@ -14,7 +14,12 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { parseChildIdentity } from "../adapters/env-reader.ts";
-import { openClaudeQueues, QUEUE_MAX_BYTES, type ClaudeQueues } from "../adapters/claude-queue.ts";
+import {
+  openClaudeQueues,
+  QUEUE_MAX_BYTES,
+  watchGate,
+  type ClaudeQueues,
+} from "../adapters/claude-queue.ts";
 import { readBoundedRegularFile } from "../store/fs-atomic.ts";
 import { claudeFile } from "../store/paths.ts";
 import type { Clock, Env, SelfIdentity } from "../ports/runtime.ts";
@@ -26,7 +31,7 @@ import {
   waitForTools,
   recordSettle,
 } from "./child-hook.ts";
-import type { HookInput } from "./hook.ts";
+import { CHILD_TURN_HOOKS_ENV, WATCH_BACKSTOP_ENV, type HookInput } from "./hook.ts";
 import { EXIT_OK, EXIT_REWAKE } from "./run.ts";
 
 /** How often `hook rewake` reads the injection queue. */
@@ -120,6 +125,24 @@ function queuesOf(
   return undefined;
 }
 
+/**
+ * Whether this child's launch registered `hook prompt`. A child that 0.5.0 started keeps the old
+ * registration after an upgrade: nothing would ever confirm a text there, and it
+ * would be repeated after every turn. So such a child's texts are deleted once printed.
+ */
+const confirms = (ctx: ChildContext) => ctx.env[CHILD_TURN_HOOKS_ENV] === "1";
+
+/** The launch's `WATCH_BACKSTOP_ENV`; a registration without it reads at every poll. */
+function backstopOf({ env }: ChildContext): number | undefined {
+  const ms = Number(env[WATCH_BACKSTOP_ENV]);
+  return ms > 0 ? ms : undefined;
+}
+
+/** Deletes what was printed under `id`. */
+function acknowledge({ injections, reports }: ClaudeQueues, id: string): void {
+  for (const queue of [injections, reports]) queue.acknowledge((other) => other === id);
+}
+
 /** The record of a delivery that left texts behind; dropped once both queues are empty. */
 const backlogOf = ({ marks, injections, reports }: ClaudeQueues) => ({
   left() {
@@ -157,7 +180,7 @@ export interface ChildRewake {
   /** stderr: warnings and one-line failures, which pass through as they happen. */
   err(text: string): void;
   /** Where the wake text goes (`hook rewake` holds it to lead it with the notice); `err` when absent. */
-  deliver?(text: string, noticed?: boolean): void;
+  deliver?(text: string, noticed?: boolean, written?: () => void): void;
   /** Overrides how long the first wake waits for the tool list (tests); the defaults above otherwise. */
   toolsWait?: { maxMs: number; settleMs: number };
 }
@@ -182,26 +205,42 @@ export async function childRewake(o: ChildRewake): Promise<number> {
     settleMs: o.toolsWait?.settleMs ?? TOOLS_SETTLE_MS,
   });
   const print = o.deliver ?? o.err;
+  let delivery = "";
+  /** Prints a delivery; with no `hook prompt` to confirm it, it goes once it is written. */
+  const printDelivery = (text: string, noticed?: boolean) => {
+    if (confirms(o.ctx)) return print(text, noticed);
+    const id = delivery;
+    const written = () => acknowledge(queues, id);
+    if (o.deliver) return o.deliver(text, noticed, written);
+    o.err(text);
+    written();
+  };
   // This watch can outlive its run, so each read of the queues asks again.
   let stale: string | undefined;
   const outcome = await waitForInjection({
     source: queues.injections,
     reports: queues.reports,
     backlog: backlogOf(queues),
-    deliveryId: newDeliveryId,
+    deliveryId: () => (delivery = newDeliveryId()),
     superseded: () => (stale = otherRun(o.ctx)) !== undefined || queues.marks.watch() !== id,
+    due: watchGate(
+      [childIdentityOf(o.ctx).child.mailbox, queues.injections.directory, queues.reports.directory],
+      o.ctx.clock,
+      backstopOf(o.ctx),
+    ),
     recover: () => recover(queues, o.ctx.clock.now()),
     clock: o.ctx.clock,
     timeoutMs: Math.max(0, o.timeoutMs - (o.ctx.clock.now() - started)),
     pollMs: REWAKE_POLL_MS,
-    print,
+    print: printDelivery,
     err: o.err,
   });
   if (stale !== undefined) o.err(`pelegate hook rewake: ${stale}`);
   if (outcome === "delivered") return EXIT_REWAKE;
   // Only a hook arms the next watch, so a child whose result is held is woken for a turn, whose
   // Stop arms one.
-  if (outcome === "superseded" || !queues.marks.waiting()) return EXIT_OK;
+  // A server that 0.5.0 started never clears the mark, and its child has no agents to wait for.
+  if (outcome === "superseded" || !confirms(o.ctx) || !queues.marks.waiting()) return EXIT_OK;
   print(STILL_WAITING);
   return EXIT_REWAKE;
 }
@@ -321,6 +360,7 @@ export function childStop(o: ChildStop): void {
   const counter = stopBlocksFile(childIdentityOf(o.ctx).child.mailbox);
   const inARow = o.input.stopHookActive === true ? readStopBlocks(counter) : 0;
   const at = o.ctx.clock.now();
+  const blockId = newDeliveryId();
   if (inARow >= STOP_BLOCK_LIMIT) {
     o.err(
       `pelegate hook stop: Claude Code allows ${STOP_BLOCK_LIMIT + 1} stop blocks in a row, so this turn is recorded as finished and the queued message waits for the next wake. Action: none needed; steer again if it is not acted on.`,
@@ -330,7 +370,7 @@ export function childStop(o: ChildStop): void {
       source: queues.injections,
       reports: queues.reports,
       backlog: backlogOf(queues),
-      deliveryId: newDeliveryId(),
+      deliveryId: blockId,
       at,
       recordTurnEnded: () => queues.marks.noteTurnEnded(at),
       out: o.out ?? ((text) => void writeSync(1, text)),
@@ -338,6 +378,15 @@ export function childStop(o: ChildStop): void {
     })
   ) {
     queues.marks.noteBlockPrinted(at); // the write returned: an interrupt may count it as taken in
+    if (!confirms(o.ctx)) {
+      try {
+        acknowledge(queues, `${BLOCK_DELIVERY_PREFIX}${blockId}`);
+      } catch (error) {
+        o.err(
+          `pelegate hook stop: could not remove a delivered message: ${error instanceof Error ? error.message : String(error)} Action: check that the mailbox directory is writable; the message may be repeated once.`,
+        );
+      }
+    }
     // The turn goes on. Later than the end even within one clock tick, so that it reads as running.
     queues.marks.noteTurnStarted(Math.max(o.ctx.clock.now(), at + 1));
     writeFileSync(counter, String(inARow + 1), { mode: 0o600 }); // pelegate-protocol: owner-only file mode
