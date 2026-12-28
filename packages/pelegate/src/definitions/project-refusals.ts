@@ -15,6 +15,8 @@ export interface ProjectRefusalOptions {
   maxFileBytes(): number;
   /** The names this agent may start; only these are reported by `list`. */
   allowed: readonly string[];
+  /** Whether the project of `cwd` may restrict; an untrusted one refuses nothing. */
+  applies(cwd: string): boolean;
 }
 
 interface Scan {
@@ -99,15 +101,17 @@ export function refuseProjectDefinitions(
   catalog: DefinitionCatalog,
   o: ProjectRefusalOptions,
 ): DefinitionCatalog {
+  const scanned = async (cwd: string): Promise<Scan> =>
+    o.applies(cwd) ? scan(o.projectRoot(cwd), o) : { names: new Map() };
   const refusal = async (name: string, cwd: string) => {
-    const found = await scan(o.projectRoot(cwd), o);
+    const found = await scanned(cwd);
     return found.all ?? found.names.get(name);
   };
   return {
     refusal,
     async list(cwd, signal) {
       const listing = await catalog.list(cwd, signal);
-      const found = await scan(o.projectRoot(cwd), o);
+      const found = await scanned(cwd);
       const warnings = [...listing.warnings];
       if (found.all && o.allowed.length > 0)
         warnings.push(`No agent can be started from here. ${found.all.action} ${found.all.cause}`);

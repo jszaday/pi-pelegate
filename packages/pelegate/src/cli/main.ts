@@ -20,7 +20,7 @@ import { readFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
-import { claudeMcpConfig } from "../core/claude-launch.ts";
+import { applyPins, claudeMcpConfig } from "../core/claude-launch.ts";
 import { hasChildContract, readProcessEnv, resolveDataRoot } from "../adapters/env-reader.ts";
 import { createNodeClock } from "../adapters/node-clock.ts";
 import { isSessionId } from "../store/paths.ts";
@@ -69,8 +69,11 @@ async function readHookStdin(): Promise<string> {
   return Promise.race([read, cap]);
 }
 
+/** A delegated child's variables from its own command line, which win over the environment. */
+const PINNED = applyPins(process.argv.slice(2), readProcessEnv()); // pelegate-protocol: node, script
+
 async function main(): Promise<number> {
-  const argv = process.argv.slice(2); // pelegate-protocol: node, script
+  const { argv } = PINNED;
   // `hook rewake` exits 2 only on a delivery; any failure, even a parse error, exits 0 with a line.
   if (isRewakeInvocation(argv))
     return rewakeExit(
@@ -123,7 +126,7 @@ async function run(
     );
     return 0;
   }
-  const env = readProcessEnv();
+  const env = PINNED.env;
   if (command.name === "trace") return runTraceCommand(command, output, env, err);
   if (command.name === "status-line") return runStatusLine(env);
   const childMode = hasChildContract(env);

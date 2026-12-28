@@ -280,7 +280,9 @@ export class RootWorld {
       sessionId,
       sessionFile,
       cwd: this.workDir,
-      trusted: this.projectTrusted,
+      // As pi does: `--approve` and `--no-approve` decide before any saved or session answer.
+      trusted:
+        argv.includes("--approve") || (!argv.includes("--no-approve") && this.projectTrusted),
       ...(sessionManager ? { sessionManager } : {}),
     });
     const logger = new CapturingLogger();

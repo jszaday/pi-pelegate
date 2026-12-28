@@ -437,6 +437,7 @@ export class LifecycleWorld {
       },
       // The model the fake child reports (service-harness modelInfo), so the startup echo check passes.
       ownerModel: () => "test-model",
+      trustsProject: () => true,
     };
   }
 

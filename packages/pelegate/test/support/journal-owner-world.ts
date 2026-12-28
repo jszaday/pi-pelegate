@@ -136,6 +136,7 @@ export async function ownerSide(
     return realScan(...args);
   };
   const side = new OwnerSide({
+    trustsProject: () => true,
     common: { ...w.deps, settings },
     hc: w.hc,
     stores: {

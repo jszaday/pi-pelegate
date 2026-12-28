@@ -79,6 +79,8 @@ export interface DefinitionCatalogOptions {
   requiredTools?(definition: AgentDefinition): readonly string[];
   /** The launching owner's tools, for `approvalTools: ["*"]`; absent when they cannot be listed. */
   ownerTools?(): OwnerTools;
+  /** Warnings about `cwd` itself, listed with those of its files. */
+  notices?(cwd: string): readonly string[];
   /** Where private prompt files are created. Defaults to the OS temp directory. */
   tempRoot?: string;
 }
@@ -417,7 +419,7 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
       definitions: new Map(),
       refused: new Map(),
       lost: new Map(),
-      warnings: [],
+      warnings: [...(options.notices?.(cwd) ?? [])],
     };
     for (const layer of layers)
       overlay(composed, await readLayer(layer, maxFile, composed.warnings, signal));

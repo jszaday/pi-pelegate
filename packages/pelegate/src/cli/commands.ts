@@ -66,7 +66,6 @@ export const ENV_VARS = {
   PI_CODING_AGENT_DIR:
     "Agent directory that holds settings.json and the default data root (default: ~/.pi/agent).",
   PELEGATE_CLI_DEBUG: "Set to 1 to print debug logs to stderr.",
-  PELEGATE_CLI_PROJECT_TRUSTED: "Set to 1 to load project settings and definitions.",
   HC_TERMINAL_ID: "Set by hc: the terminal this process runs in.",
   HC_TERMINAL_SOCKET: "Set by hc: the socket of the core this terminal belongs to.",
 } as const;
@@ -262,7 +261,7 @@ const SPECS = {
       [EXIT_OK]: "stdin closed, or SIGTERM or SIGINT",
       [EXIT_USAGE]: "bad configuration",
     },
-    env: [...PEER_ENV, "PELEGATE_CLI_PROJECT_TRUSTED"],
+    env: [...PEER_ENV],
     build: () => ({ command: { name: "mcp" } }),
   },
   "status-line": {

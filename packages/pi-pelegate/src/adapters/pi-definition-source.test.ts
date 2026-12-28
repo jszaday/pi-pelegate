@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -61,6 +61,30 @@ test("resolveSkills returns pi's paths in request order and leaves unknown names
   assert.deepEqual(calls, [{ cwd: "/work", agentDir, skillPaths: [], includeDefaults: true }]);
   assert.deepEqual(await source.resolveSkills([], "/work"), []);
   assert.equal(calls.length, 1);
+});
+
+// pi's own loader reads `<cwd>/.pi/skills` whatever the trust.
+test("a project's skills resolve only where the project is trusted", async (t) => {
+  for (const trusted of [false, true]) {
+    const { dir, agentDir, trust, source } = await setup(t);
+    trust.trusted = trusted;
+    const work = join(dir, "work");
+    for (const [root, name] of [
+      [join(agentDir, "skills"), "mine"],
+      [join(work, ".pi", "skills"), "theirs"],
+    ] as const) {
+      await mkdir(join(root, name), { recursive: true });
+      await writeFile(
+        join(root, name, "SKILL.md"),
+        `---\nname: ${name}\ndescription: ${name}\n---\nText.\n`,
+      );
+    }
+    const found = await source.resolveSkills(["mine", "theirs"], work);
+    assert.deepEqual(
+      found.map((entry) => entry.name),
+      trusted ? ["mine", "theirs"] : ["mine"],
+    );
+  }
 });
 
 test("context files are classified global, project or ancestor by the git root", async (t) => {

@@ -116,6 +116,8 @@ export interface DelegateResult {
   requestId: string;
   terminalId: TerminalId;
   definition: string;
+  /** The file that defines it, when the last one that did is the project's own. */
+  projectDefinition?: string;
   /** The program that runs the child. */
   harness: Harness;
   cwd: string;

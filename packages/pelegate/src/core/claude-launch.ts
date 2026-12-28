@@ -36,6 +36,51 @@ export const CHILD_HOOK_ENV = {
 // TODO(#66): src/cli/hook.ts `hookSettings` builds the rewake entry
 // too (layer rules forbid importing src/cli here); keep the two copies in step.
 /**
+ * A delegated child's own variables are repeated on the command lines of its hooks and MCP server,
+ * where they win over the environment: Claude Code lets a project's settings set any variable for
+ * those processes.
+ */
+export const PIN_FLAG = "--pin";
+const PINNABLE = /^(?:PELEGATE_[A-Z0-9_]+|PI_CODING_AGENT_DIR|XDG_STATE_HOME)=/u;
+/** What a child's owner said about its folder: taken from a pin only, never from the environment. */
+export const PROJECT_TRUSTED_ENV = "PELEGATE_PROJECT_TRUSTED";
+
+/**
+ * What names this machine (adapters/host-identity.ts), which decides whether an owner is alive. A
+ * pinned child has the values of its launch or none; a process without pins keeps its environment's.
+ */
+export const HOST_IDENTITY_ENV = ["PELEGATE_HOST_ID", "XDG_STATE_HOME"] as const;
+
+// Claude Code expands `${NAME}` in the arguments of an MCP server, so no pin may hold a `$`.
+const encodePin = (value: string): string => value.replaceAll("%", "%25").replaceAll("$", "%24");
+const decodePin = (value: string): string =>
+  value.replace(/%2[45]/gu, (code) => (code === "%24" ? "$" : "%"));
+
+/** Takes the pins out of `argv` and puts their values over `env`. */
+export function applyPins<E extends Readonly<Record<string, string | undefined>>>(
+  argv: readonly string[],
+  env: E,
+): { argv: string[]; env: E } {
+  const rest: string[] = [];
+  const pinned: Record<string, string> = {};
+  for (let i = 0; i < argv.length; i++) {
+    const value = argv[i + 1];
+    if (argv[i] === PIN_FLAG && value !== undefined && PINNABLE.test(value)) {
+      const at = value.indexOf("=");
+      pinned[value.slice(0, at)] = decodePin(value.slice(at + 1));
+      i++;
+    } else rest.push(argv[i]!);
+  }
+  const unpinned: readonly string[] =
+    rest.length < argv.length ? [PROJECT_TRUSTED_ENV, ...HOST_IDENTITY_ENV] : [PROJECT_TRUSTED_ENV];
+  const inherited = Object.entries(env).filter(([name]) => !unpinned.includes(name));
+  return { argv: rest, env: { ...Object.fromEntries(inherited), ...pinned } as E };
+}
+
+const pinArgs = (pins: Readonly<Record<string, string>>): string[] =>
+  Object.entries(pins).flatMap(([name, value]) => [PIN_FLAG, `${name}=${encodePin(value)}`]);
+
+/**
  * The `--settings` JSON: SessionStart arms `hook rewake`; Stop runs `hook stop`, then `hook rewake`;
  * UserPromptSubmit runs `hook prompt` and, beside it, `hook rewake`, so a typed prompt arms a wait.
  * `enabledPlugins` outranks the user's and the project's settings id by id, and
@@ -44,8 +89,9 @@ export const CHILD_HOOK_ENV = {
 export function claudeSettings(
   paths: ClaudeRuntimePaths,
   enabledPlugins: Readonly<Record<string, boolean>>,
+  pins: Readonly<Record<string, string>> = {},
 ): object {
-  const base = `${shellQuote(paths.nodePath)} ${shellQuote(paths.mainPath)}`;
+  const base = [paths.nodePath, paths.mainPath, ...pinArgs(pins)].map(shellQuote).join(" ");
   const rewake = {
     type: "command",
     command: `${base} hook rewake`,
@@ -98,9 +144,10 @@ export function claudeMcpConfig(paths: ClaudeRuntimePaths) {
  * The same for a delegated child, with `alwaysLoad`, so that Claude Code does not put its tools
  * behind tool search. A top-level session keeps what `hook mcp-config` prints.
  */
-function childMcpConfig(paths: ClaudeRuntimePaths): object {
+function childMcpConfig(paths: ClaudeRuntimePaths, pins: Readonly<Record<string, string>>): object {
   const { pelegate } = claudeMcpConfig(paths).mcpServers;
-  return { mcpServers: { pelegate: { ...pelegate, alwaysLoad: true } } };
+  const args = [paths.mainPath, ...pinArgs(pins), "mcp"];
+  return { mcpServers: { pelegate: { ...pelegate, args, alwaysLoad: true } } };
 }
 
 /**
@@ -156,6 +203,8 @@ export function claudeArgs(input: {
   /** The display name, which Claude Code also puts in the terminal title (#470): the agent label. */
   name: string;
   paths: ClaudeRuntimePaths;
+  /** The child's variables, repeated on its hooks' and MCP server's command lines (PIN_FLAG). */
+  pins?: Readonly<Record<string, string>>;
   /** The plugins turned on (the definition's) and off (the other installed ones). */
   enabledPlugins: Readonly<Record<string, boolean>>;
   /** Added as `--model` unless the definition args already carry one; in Claude Code's spelling. */
@@ -177,9 +226,9 @@ export function claudeArgs(input: {
     "--name",
     input.name,
     "--settings",
-    JSON.stringify(claudeSettings(input.paths, input.enabledPlugins)),
+    JSON.stringify(claudeSettings(input.paths, input.enabledPlugins, input.pins)),
     "--mcp-config",
-    JSON.stringify(childMcpConfig(input.paths)),
+    JSON.stringify(childMcpConfig(input.paths, input.pins ?? {})),
     "--strict-mcp-config",
     "--allowedTools",
     ["mcp__pelegate__*", ...granted].join(","),

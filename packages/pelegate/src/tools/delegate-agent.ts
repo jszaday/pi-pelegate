@@ -157,6 +157,9 @@ function formatDelegated(r: DelegateResult) {
     `Delegated to ${r.definition} agent "${r.label}". Its result and questions arrive as messages; do not poll.`,
     r.model === undefined ? `model: ${r.modelSource}` : `model: ${r.model} (${r.modelSource})`,
     `harness: ${r.harness}`,
+    ...(r.projectDefinition === undefined
+      ? []
+      : [`definition: from this project (${r.projectDefinition})`]),
     ...expansionLines(r.approvalExpansion),
     ...r.warnings.map(warningLine),
   ];
@@ -171,6 +174,7 @@ function formatDelegated(r: DelegateResult) {
       terminalId: r.terminalId,
       definition: r.definition,
       harness: r.harness,
+      ...(r.projectDefinition === undefined ? {} : { projectDefinition: r.projectDefinition }),
       cwd: r.cwd,
       sessionId: r.sessionId,
       attachCommand: r.attachCommand,

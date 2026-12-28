@@ -25,6 +25,7 @@ import {
 import { ownerViewPath, publishOwnerView } from "../adapters/claude-owner-view.ts";
 import type { FileQueue } from "../adapters/claude-queue.ts";
 import { createProcessSignaler } from "../adapters/process-signal.ts";
+import { projectTrust, untrustedProjectNotice } from "../adapters/project-trust.ts";
 import { createNeutralDefinitionSource } from "../adapters/neutral-definition-source.ts";
 import { createDefinitionCatalog } from "../definitions/catalog.ts";
 import { refuseProjectDefinitions } from "../definitions/project-refusals.ts";
@@ -48,6 +49,7 @@ import {
   withOwnerLimits,
   type OwnerSideDeps,
 } from "../runtime/owner-side.ts";
+import { PROJECT_TRUSTED_ENV } from "../services/launch.ts";
 import { listOwnedAgents } from "../services/shared/owned-agents.ts";
 import { NO_TRACE } from "../services/shared/trace.ts";
 import type { McpTool } from "./mcp.ts";
@@ -77,7 +79,7 @@ export interface OwnerMcpDeps extends OwnerSideDeps {
   peers: PeerService;
   /** Directory of the bundled agent definitions (`src/definitions/agents`). */
   bundledAgentsDir: string;
-  /** Whether project-local definitions may be loaded (PELEGATE_CLI_PROJECT_TRUSTED=1). */
+  /** Whether the user trusted this project in pi, so that its settings and definitions load. */
   projectTrusted: boolean;
   /** stderr, for alerts. */
   alert(text: string, level: "info" | "warning" | "error"): void;
@@ -97,6 +99,7 @@ export interface OwnerMcp {
 function neutralCatalog(
   deps: Pick<OwnerMcpDeps, "bundledAgentsDir" | "agentDir" | "cwd" | "projectTrusted" | "logger">,
   settings: Settings,
+  notice?: string,
 ): DefinitionCatalog {
   const source = createNeutralDefinitionSource({
     bundledRoot: deps.bundledAgentsDir,
@@ -106,26 +109,27 @@ function neutralCatalog(
     isProjectTrusted: (cwd) => cwd === deps.cwd && deps.projectTrusted,
     onWarning: (m) => deps.logger.warn(m),
   });
-  // TODO(#77): P3. Project definitions load only when PELEGATE_CLI_PROJECT_TRUSTED=1.
-  // Current behavior: otherwise none are loaded (the CLI has no trust prompt). Act when users want
-  // project definitions from a Claude owner without the env; candidate: read pi's trust store.
+  // TODO(#77): P3. A Claude owner has no trust prompt of its own. Current behavior: project
+  // definitions load only for a folder trusted in pi. Act when users want to allow them without pi.
   return createDefinitionCatalog({
     source,
     parseFrontmatter: source.parseFrontmatter,
     getSettings: () => settings,
     extraGlobalRoots: () => source.legacyGlobalRoots(),
     requiredTools: (d) => requiredToolsFor(settings, d),
+    notices: (cwd) => (notice !== undefined && cwd === deps.cwd ? [notice] : []),
   });
 }
 
 /**
  * The catalog of a delegated Claude Code child: the neutral one, which in an unvouched project also
- * refuses every name the project's own definition files speak for.
+ * refuses every name the project's own definition files speak for, where `refusesIn` the folder.
  */
 function childCatalog(
   deps: ChildOwnerDeps & { logger: Logger },
   settings: Settings,
   allowed: readonly string[],
+  refusesIn: (cwd: string) => boolean,
 ): DefinitionCatalog {
   const catalog = neutralCatalog(deps, settings);
   if (deps.projectTrusted) return catalog;
@@ -140,6 +144,7 @@ function childCatalog(
     parseFrontmatter: trusted.parseFrontmatter,
     maxFileBytes: () => settings.delegation.definitionFileMaxBytes,
     allowed,
+    applies: refusesIn,
   });
 }
 
@@ -177,6 +182,14 @@ export function childOwner(deps: ChildOwnerDeps): OpenChildOwner {
       logger,
       journal: deps.journal(),
     });
+    // What its own owner said of this folder, from its command line only (core/claude-launch.ts).
+    const said = deps.env[PROJECT_TRUSTED_ENV];
+    const trustsProject = projectTrust({
+      agentDir: deps.agentDir,
+      cwd: deps.cwd,
+      own: () => said === "1",
+      refuses: () => said !== "1",
+    });
     const side = new OwnerSide({
       common: {
         clock,
@@ -190,9 +203,17 @@ export function childOwner(deps: ChildOwnerDeps): OpenChildOwner {
       hc: deps.hc,
       stores,
       notifier: input.notifier(),
-      catalog: childCatalog({ ...deps, logger }, settings, allowedDefinitions),
+      // An untrusted project restricts nothing. A child started by 0.5.0 was told nothing about
+      // its folder, so there the refusals stay.
+      catalog: childCatalog(
+        { ...deps, logger },
+        settings,
+        allowedDefinitions,
+        (cwd) => said === undefined || trustsProject(cwd),
+      ),
       deps,
       signalProcess: createProcessSignaler(),
+      trustsProject,
       // TODO(#79): a Claude child's model is not known, so its own children inherit none.
       ownerModel: () => undefined,
       retention: false,
@@ -273,7 +294,9 @@ export function openOwnerMcp(deps: OwnerMcpDeps): OwnerMcp {
     now: () => deps.clock.now(),
     alert: deps.alert,
   });
-  const catalog = neutralCatalog(deps, settings);
+  const notice = untrustedProjectNotice(deps.cwd, deps.projectTrusted);
+  if (notice !== undefined) deps.alert(notice, "warning");
+  const catalog = neutralCatalog(deps, settings, notice);
   const side = new OwnerSide({
     common: {
       clock: deps.clock,
@@ -290,6 +313,13 @@ export function openOwnerMcp(deps: OwnerMcpDeps): OwnerMcp {
     catalog,
     deps,
     signalProcess: createProcessSignaler(),
+    // For pi children. A Claude Code session cannot refuse a project; pi's record does.
+    trustsProject: projectTrust({
+      agentDir: deps.agentDir,
+      cwd: deps.cwd,
+      own: () => deps.projectTrusted,
+      refuses: () => false,
+    }),
     // A Claude owner passes no model: a child takes the definition's, or a permitted override.
     // TODO(#79): no owner model or owner usage exists in Claude Code, and no panel with a row per
     // agent. Current behavior: `pelegate status-line` shows label, state and age on one line.

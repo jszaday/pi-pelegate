@@ -26,10 +26,15 @@ import {
   CLAUDE_ENV_ALWAYS,
   CLAUDE_ENV_CREDENTIALS,
   claudeArgs,
+  HOST_IDENTITY_ENV,
+  PROJECT_TRUSTED_ENV,
   type ClaudeRuntimePaths,
 } from "../core/claude-launch.ts";
 import { withLaunchMarker } from "../core/launch-args.ts";
 import { agentLabels, type AgentLabelValues } from "./shared/hc-labels.ts";
+
+// For the roots, which may not import core/.
+export { PROJECT_TRUSTED_ENV };
 
 /** The `env` executable that wraps a clean-environment launch. */
 export const ENV_PROGRAM = "/usr/bin/env"; // pelegate-protocol: POSIX location of env(1)
@@ -124,6 +129,8 @@ export interface LaunchInput {
   ownerModel?: string;
   /** The child's working directory; always passed (design 4.3). */
   cwd: string;
+  /** Whether the owner trusts the project in `cwd`. A child never gets more than that. */
+  projectTrusted: boolean;
   contract: LaunchContract;
   /** pi's agent directory, forwarded as PI_CODING_AGENT_DIR to pi children only (amendment S2). */
   agentDir: string;
@@ -245,6 +252,9 @@ export function childEnv(
   // goes to the connected core, over its local socket), so it must have the owner's identifier.
   const hostId = input.ownerEnv[HOST_ID_ENV];
   if (hostId !== undefined) env[HOST_ID_ENV] = hostId;
+  // Without PELEGATE_HOST_ID the identifier is a file under it, so it is as little a choice.
+  const stateHome = input.ownerEnv.XDG_STATE_HOME;
+  if (stateHome !== undefined) env.XDG_STATE_HOME = stateHome;
   if (!claude) {
     env.PI_CODING_AGENT_DIR = input.agentDir;
     env.PI_PROGRAM_STATUS = "1";
@@ -270,11 +280,24 @@ export function buildLaunch(input: LaunchInput): LaunchBuild {
   const modelFromPlan = input.definitionArgs.includes("--model");
   let piArgs: string[];
   if (input.harness === "claude") {
+    env[PROJECT_TRUSTED_ENV] = input.projectTrusted ? "1" : "0";
     if (input.session.mode !== "fresh" || !input.claudeRuntime || !input.claudePlugins)
       throw new Error(
         "A Claude child launches fresh with the node and main.ts paths and its plugin choice; resume of Claude children is not supported (TODO(#67)). This is an internal error: report it.",
       );
     piArgs = claudeArgs({
+      pins: {
+        ...contractEnv(input.contract),
+        PELEGATE_DATA_DIR: input.dataRoot,
+        PI_CODING_AGENT_DIR: input.agentDir,
+        [PROJECT_TRUSTED_ENV]: input.projectTrusted ? "1" : "0",
+        // Also left in the environment, for a registration that is not this launch's.
+        ...Object.fromEntries(
+          [...HOST_IDENTITY_ENV, ...Object.values(CHILD_HOOK_ENV)].flatMap((name) =>
+            env[name] === undefined ? [] : [[name, env[name]]],
+          ),
+        ),
+      },
       sessionId: input.session.sessionId,
       name: input.contract.label,
       paths: input.claudeRuntime,
@@ -292,7 +315,9 @@ export function buildLaunch(input: LaunchInput): LaunchBuild {
       // The label as the session name, so the child's terminal title shows it (#470).
       "--name",
       input.contract.label,
-      ...(launch.approveProject ? ["--approve"] : []),
+      // Trust is the owner's answer. `--no-approve` starts without the project's files and
+      // without asking, so launch.approveProject only decides about a trusted project.
+      ...(input.projectTrusted ? (launch.approveProject ? ["--approve"] : []) : ["--no-approve"]),
       ...(modelFromPlan || input.ownerModel === undefined ? [] : ["--model", input.ownerModel]),
       ...input.definitionArgs,
       ...launch.extraArgs,

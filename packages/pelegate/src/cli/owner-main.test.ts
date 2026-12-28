@@ -48,7 +48,10 @@ const noPeers: PeerService = {
 };
 
 /** An owner MCP over the fake hc and a temp agent dir; a launched child reports `ready` at once. */
-function fixture(t: TestContext, options: { projectTrusted?: boolean; terminalId?: string } = {}) {
+function fixture(
+  t: TestContext,
+  options: { projectTrusted?: boolean; terminalId?: string; projectDefinition?: string } = {},
+) {
   const dir = mkdtempSync(join(tmpdir(), "pelegate-owner-main-"));
   const agentDir = join(dir, "agent");
   const cwd = join(dir, "work");
@@ -118,6 +121,12 @@ function fixture(t: TestContext, options: { projectTrusted?: boolean; terminalId
     version: "0.0.0-test",
     schedule: (fn) => fn(),
   });
+  if (options.projectDefinition !== undefined) {
+    const root = join(cwd, ".pi", "pelegate", "agents");
+    const name = options.projectDefinition;
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(root, `${name}.md`), `---\nname: ${name}\ndescription: ${name}\n---\n`);
+  }
   const owner = openOwnerMcp({
     journal,
     env: { PATH: "/usr/bin" },
@@ -442,6 +451,35 @@ test("project definitions load only when the project is trusted; negative contro
       label: "p",
     });
     assert.equal(reply.isError !== true, ok, `${trusted}: ${text(reply)}`);
+  }
+});
+
+for (const [how, projectTrusted, flag] of [
+  ["not trusted", false, "--no-approve"],
+  ["trusted", true, "--approve"],
+] as const) {
+  test(`a pi child of a Claude owner, in a project ${how}, starts with ${flag}`, async (t) => {
+    const x = fixture(t, { projectTrusted });
+    await x.call("delegate_agent", { definition: "generalist", task: "go", label: "p" });
+    const flags = x.runs[0]!.argv.filter((a) => a === "--approve" || a === "--no-approve");
+    assert.deepEqual(flags, [flag]);
+  });
+}
+
+test("an unread .pi/pelegate folder is alerted once and listed; a project definition is named", async (t) => {
+  for (const projectTrusted of [false, true]) {
+    const x = fixture(t, { projectTrusted, projectDefinition: "projonly" });
+    const listed = text(await x.call("list_agents", {}));
+    await x.call("list_agents", {});
+    const notices = x.alerts.filter((alert) => alert.includes("was not loaded"));
+    assert.equal(notices.length, projectTrusted ? 0 : 1, x.alerts.join("\n"));
+    assert.equal(listed.includes("was not loaded"), !projectTrusted, listed);
+    if (projectTrusted) {
+      const out = await x.call("delegate_agent", { definition: "projonly", task: "go" });
+      assert.match(text(out), /definition: from this project \(.*projonly\.md\)/);
+      const global = await x.call("delegate_agent", { definition: "generalist", task: "go" });
+      assert.doesNotMatch(text(global), /from this project/);
+    }
   }
 });
 

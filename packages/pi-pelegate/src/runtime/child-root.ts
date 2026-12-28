@@ -363,7 +363,8 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
           const catalogInput: CatalogInput = {
             agentDir: base.agentDir,
             cwd: ctx.cwd,
-            isProjectTrusted: () => ctx.isProjectTrusted(),
+            isProjectTrusted: base.projectTrusted,
+            trustsProject: base.trustsProject,
             settings: () => settings,
             requiredTools: (d) => requiredToolsFor(settings, d),
             ownerTools: () => ownerToolsFor(settings, pi.getActiveTools(), gatedTools),
@@ -376,6 +377,7 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
             catalog: (deps.catalog ?? ((i) => defaultCatalog(deps, i)))(catalogInput),
             deps,
             signalProcess: createProcessSignaler(),
+            trustsProject: base.trustsProject,
             // ChildSession.model() is `provider/id`, as pi's --model spells it (pi-child-session.ts).
             ownerModel: () => session.model()?.id ?? modelToken(ctx),
             retention: false,

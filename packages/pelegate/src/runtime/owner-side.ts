@@ -279,6 +279,8 @@ export interface OwnerSideInput {
   /** The current model as `provider/id`, inherited by fresh children (D1). */
   ownerModel(): string | undefined;
   retention: boolean;
+  /** `DelegationDeps.trustsProject`. */
+  trustsProject(cwd: string): boolean;
   /** Present for a child: what it may approve for its own children alone (#403). */
   ownAuthority?: OwnAuthority;
   /** Top-level only: build the PeerService (else children's peers_unavailable stub). */
@@ -351,6 +353,7 @@ export class OwnerSide {
       asLeaf,
       delegationEnabled: definitionDelegationEnabled,
       ownerModel: input.ownerModel,
+      trustsProject: input.trustsProject,
     });
     const delegation = this.delegation;
     // Discovery (#281, docs/design-mailbox-journal.md sections 5.6 and 7.2): both consumers read

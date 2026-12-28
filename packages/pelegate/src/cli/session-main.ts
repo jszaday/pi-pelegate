@@ -32,6 +32,7 @@ import type { HcBackend } from "../ports/hc.ts";
 import type { Clock, Env, LogFields, Logger } from "../ports/runtime.ts";
 import { fileReaders, loadSettings, piSettingsPaths } from "../settings/sources.ts";
 import type { Settings } from "../settings/schema.ts";
+import { savedProjectTrust } from "../adapters/project-trust.ts";
 import { PeerServiceImpl } from "../services/peers.ts";
 import { NO_TRACE } from "../services/shared/trace.ts";
 import { FileEvidenceStore } from "../store/evidence.ts";
@@ -168,9 +169,10 @@ export async function runSession(input: SessionInput): Promise<number> {
   const { command, output, env, childMode, clock, cwd, agentDir, dataRoot } = input;
   const { version, mainPath, claimRewakeGuard, err, deliver } = input;
   const ownerMcp = command.name === "mcp" && !childMode;
-  // Project settings and definitions apply to a Claude owner only when the user vouches for the
-  // project (the CLI has no trust prompt); the open question is recorded in owner-main.ts.
-  const projectTrusted = ownerMcp && env.PELEGATE_CLI_PROJECT_TRUSTED === "1";
+  // Project settings and definitions apply to a Claude owner only when the user trusted the folder
+  // in pi (the CLI has no trust prompt). No variable counts: a project's Claude Code settings can
+  // set any.
+  const projectTrusted = ownerMcp && savedProjectTrust(agentDir, cwd);
   const debug = env.PELEGATE_CLI_DEBUG !== undefined && env.PELEGATE_CLI_DEBUG !== "";
   const line = (level: string, message: string, fields?: LogFields) =>
     err(`${level}: ${message}${fields ? ` ${JSON.stringify(fields)}` : ""}`);
@@ -183,8 +185,12 @@ export async function runSession(input: SessionInput): Promise<number> {
   };
   // In hook mode stderr is the wake text, so the second-message refusal must not reach it.
   const logger = hook ? withoutRefusalLogs(baseLogger) : baseLogger;
+  if (ownerMcp && !projectTrusted && env.PELEGATE_CLI_PROJECT_TRUSTED !== undefined)
+    logger.warn(
+      `PELEGATE_CLI_PROJECT_TRUSTED is no longer read, because a project's own settings can set it. Action: run \`pi\` in ${cwd}, enter /trust, choose Trust, then restart this session.`,
+    );
   // Settings come from pi's files so the CLI honours the same `pelegate` keys; the project layer
-  // is applied only for a Claude owner with PELEGATE_CLI_PROJECT_TRUSTED=1.
+  // is applied only for a Claude owner in a folder trusted in pi.
   const { settings, issues } = loadSettings(
     fileReaders({ ...piSettingsPaths(agentDir, cwd), isProjectTrusted: () => projectTrusted }),
   );

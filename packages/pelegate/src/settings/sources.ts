@@ -9,7 +9,7 @@ export const SETTINGS_KEY = "pelegate";
  * Where raw values come from. pi's `getSettings()` returns global and project scopes already merged,
  * so provenance and projectOverridable would be unenforceable; each scope is read from its own file
  * (`fileReaders`). The host supplies the two paths (pi's: `piSettingsPaths` over `getAgentDir()`) and
- * `ctx.isProjectTrusted`. Each reader returns the value of the `pelegate` key, or undefined if absent.
+ * whether the project is trusted (adapters/project-trust.ts). Each reader returns the value of the `pelegate` key, or undefined if absent.
  */
 export interface SettingsReaders {
   readGlobal(): unknown;
