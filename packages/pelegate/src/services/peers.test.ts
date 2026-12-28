@@ -817,6 +817,151 @@ test("GC (#458): a failed relabel removes the short-grace core mark", async (t) 
   assert.ok(existsSync(p.store.peerInbox(BOB)), "unknown-core inboxes get the longer retention");
 });
 
+test("GC (#460): a rejected label retry is logged by the guard, not left unhandled", async (t) => {
+  const p = peersWorld(t, { peers: { deadInboxGraceMs: 600000 } });
+  const alice = await p.session(ALICE, "alice");
+  await alice.svc.start();
+  await p.w.clock.advanceAsync(0);
+  const rejections = trackUnhandledRejections(t);
+  t.mock.method(p.collector, "unmarkCore", () => {
+    throw new Error("unmark exploded");
+  });
+  p.w.hc.failOnce("terminal.label", {
+    kind: "connect",
+    message: "hc is not running",
+  });
+
+  await p.w.clock.advanceAsync(p.settings.peers.deadInboxGraceMs / 2);
+  await settle();
+
+  assert.deepEqual(rejections.seen, []);
+  assert.deepEqual(
+    p.w.logger.at("error").map((l) => [l.message, l.fields?.["error"]]),
+    [["peers: callback failed", "unmark exploded"]],
+  );
+});
+
+for (const via of ["a label retry", "a cleanup"] as const) {
+  test(`GC (#460): a core mark that ${via} cannot write is removed`, async (t) => {
+    const p = peersWorld(t, {
+      mailbox: { gcIntervalMs: 86400000 },
+      peers: { deadInboxGraceMs: 600000 },
+    });
+    const alice = await p.session(ALICE, "alice");
+    await alice.svc.start();
+    await p.w.clock.advanceAsync(0);
+    const coreMark = join(p.store.peerInbox(ALICE), "core.json");
+    const renew = async () => {
+      if (via === "a cleanup") expectOk(await driveSweep(p, alice.svc.collectGarbage()));
+      else await p.w.clock.advanceAsync(p.settings.peers.deadInboxGraceMs / 2);
+      await settle();
+    };
+    // Negative control: a write that works leaves the mark.
+    await renew();
+    assert.ok(existsSync(coreMark));
+
+    t.mock.method(p.collector, "markCore", () => "Marking peer inbox failed (ENOSPC)");
+    await renew();
+    assert.equal(existsSync(coreMark), false);
+  });
+}
+
+test("GC (#460): a lasting core-mark write problem alerts once, from retries and cleanups", async (t) => {
+  const p = peersWorld(t, {
+    mailbox: { gcIntervalMs: 600000 },
+    peers: { deadInboxGraceMs: 600000 },
+  });
+  const alice = await p.session(ALICE, "alice");
+  // A directory where the record goes: writing and removing it fail for any user.
+  mkdirSync(join(p.store.peerInbox(ALICE), "core.json"), { recursive: true });
+  await alice.svc.start();
+  const marking = () =>
+    alice.notifier.alerts.filter((a) => a.text.startsWith("Marking peer inbox"));
+  for (let i = 0; i < 4; i++) {
+    await p.w.clock.advanceAsync(p.settings.peers.deadInboxGraceMs / 2);
+    await settle();
+  }
+  assert.equal(
+    marking().length,
+    1,
+    marking()
+      .map((a) => a.text)
+      .join("\n"),
+  );
+  // The removal that fails with it is not a second report: only the one made at start.
+  const removing = alice.notifier.alerts.filter((a) => a.text.startsWith("Removing the hc core"));
+  assert.equal(removing.length, 1);
+});
+
+for (const via of ["a label retry", "a cleanup"] as const) {
+  test(`GC (#460): a core mark written by ${via} ends the problem, so the next failure alerts`, async (t) => {
+    const p = peersWorld(t, {
+      mailbox: { gcIntervalMs: 86400000 },
+      peers: { deadInboxGraceMs: 600000 },
+    });
+    const alice = await p.session(ALICE, "alice");
+    const write = p.collector.markCore.bind(p.collector);
+    let failing = true;
+    t.mock.method(p.collector, "markCore", (sessionId: string, coreId: string) =>
+      failing ? "Marking peer inbox failed (ENOSPC)" : write(sessionId, coreId),
+    );
+    const retry = async () => {
+      await p.w.clock.advanceAsync(p.settings.peers.deadInboxGraceMs / 2);
+      await settle();
+    };
+    // The start-up sweep meets the problem first.
+    await alice.svc.start();
+    await p.w.clock.advanceAsync(0);
+    await settle();
+    assert.equal(alice.notifier.alerts.length, 1);
+    // Negative control: while it lasts, a retry says nothing more.
+    await retry();
+    assert.equal(alice.notifier.alerts.length, 1);
+
+    failing = false;
+    if (via === "a cleanup") expectOk(await driveSweep(p, alice.svc.collectGarbage()));
+    else await retry();
+    failing = true;
+    await retry();
+    assert.equal(alice.notifier.alerts.length, 2);
+  });
+}
+
+test("GC (#460): a problem a label retry met first is not alerted again by the cleanup", async (t) => {
+  const p = peersWorld(t, {
+    mailbox: { gcIntervalMs: 600000 },
+    peers: { deadInboxGraceMs: 600000 },
+  });
+  const alice = await p.session(ALICE, "alice");
+  await alice.svc.start();
+  await p.w.clock.advanceAsync(0);
+  t.mock.method(p.collector, "markCore", () => "Marking peer inbox failed (ENOSPC)");
+  for (let i = 0; i < 4; i++) {
+    await p.w.clock.advanceAsync(p.settings.peers.deadInboxGraceMs / 2);
+    await settle();
+  }
+  assert.equal(alice.notifier.alerts.length, 1);
+});
+
+test("GC (#460): an unsafe peers root is alerted once, not by the mark and the cleanup each", async (t) => {
+  const p = peersWorld(t, {
+    mailbox: { gcIntervalMs: 600000 },
+    peers: { deadInboxGraceMs: 600000 },
+  });
+  const alice = await p.session(ALICE, "alice");
+  await alice.svc.start();
+  await p.w.clock.advanceAsync(0);
+  const peers = join(p.w.dir, "peers");
+  rmSync(peers, { recursive: true, force: true });
+  symlinkSync(p.w.dir, peers);
+  for (let i = 0; i < 4; i++) {
+    await p.w.clock.advanceAsync(p.settings.peers.deadInboxGraceMs / 2);
+    await settle();
+  }
+  const unsafe = alice.notifier.alerts.filter((a) => a.text.includes("which is a link"));
+  assert.equal(unsafe.length, 1, alice.notifier.alerts.map((a) => a.text).join("\n"));
+});
+
 // ---------------------------------------------------------------------------------------------
 // Size limits
 

@@ -194,7 +194,7 @@ export class PeerServiceImpl implements PeerService {
     run.guard.own(() => run.unwatch?.());
     run.guard.setInterval(() => this.#sweep(run), settings.mailbox.gcIntervalMs);
     run.guard.setInterval(
-      () => void this.#label(run),
+      () => this.#label(run),
       peerLabelRetryIntervalMs(settings.mailbox.gcIntervalMs, settings.peers.deadInboxGraceMs),
     );
     await this.#label(run);
@@ -329,12 +329,12 @@ export class PeerServiceImpl implements PeerService {
    * (#379). Unavailable outside hc.
    */
   async collectGarbage(signal?: AbortSignal): Promise<Outcome<PeerGcReport>> {
-    return this.#collectGarbage(signal, true);
+    return this.#collectGarbage(signal, (coreId) => this.#markSelf(coreId));
   }
 
   async #collectGarbage(
     signal: AbortSignal | undefined,
-    includeSelf: boolean | (() => boolean),
+    mark: (coreId: string) => string | undefined,
   ): Promise<Outcome<PeerGcReport>> {
     return traced(this.#d, "peers", "gc", async () => {
       const unavailable = this.#unavailable();
@@ -348,10 +348,7 @@ export class PeerServiceImpl implements PeerService {
       } catch (error) {
         return hcFailure("server.status", error);
       }
-      // The label can fail while serverStatus is in flight. Check its current state at the
-      // write, not the snapshot from when this sweep started (#460).
-      const shouldMarkSelf = typeof includeSelf === "function" ? includeSelf() : includeSelf;
-      const unmarked = shouldMarkSelf ? collector.markCore(identity.sessionId, coreId) : undefined;
+      const unmarked = mark(coreId);
       const live = new Set(peers.value.all.map((p) => p.sessionId));
       live.add(identity.sessionId);
       const now = clock.now();
@@ -377,7 +374,14 @@ export class PeerServiceImpl implements PeerService {
     if (run.guard.disposed || run.gcRunning) return;
     run.gcRunning = true;
     try {
-      const outcome = await this.#collectGarbage(run.guard.signal, () => run.labelHealthy);
+      // The mark's problem is reported apart from the cleanup's, so that a successful mark from
+      // here or from a label retry ends it and the next failure is reported again. The label can
+      // fail while serverStatus is in flight, so its state is read at the write (#460).
+      const outcome = await this.#collectGarbage(run.guard.signal, (coreId) => {
+        if (run.labelHealthy && !run.guard.disposed)
+          this.#reportCoreMarkProblem(run, this.#markSelf(coreId));
+        return undefined;
+      });
       if (run.guard.disposed) return;
       if (!outcome.ok) {
         this.#d.logger.warn("peer cleanup skipped; it is retried at the next interval", {
@@ -387,6 +391,8 @@ export class PeerServiceImpl implements PeerService {
         return;
       }
       const currentProblems = new Set(outcome.value.issues);
+      // An unsafe peers root stops the mark and the cleanup with the same words.
+      if (run.coreMarkProblem !== undefined) currentProblems.delete(run.coreMarkProblem);
       for (const issue of currentProblems)
         if (!run.cleanupProblems.has(issue)) this.#d.notifier.alert(inlineText(issue), "warning");
       run.cleanupProblems = currentProblems;
@@ -454,7 +460,7 @@ export class PeerServiceImpl implements PeerService {
     try {
       const { core } = await hc.serverStatus(run.guard.signal);
       if (run.guard.disposed || !run.labelHealthy) return;
-      this.#reportCoreMarkProblem(run, collector.markCore(identity.sessionId, core.id));
+      this.#reportCoreMarkProblem(run, this.#markSelf(core.id));
     } catch (error) {
       if (run.guard.disposed || !run.labelHealthy) return;
       // A stale mark is more dangerous than no mark: unknown-core inboxes get the longer
@@ -474,6 +480,18 @@ export class PeerServiceImpl implements PeerService {
     if (run.coreMarkProblem === problem) return;
     run.coreMarkProblem = problem;
     this.#d.notifier.alert(inlineText(problem), "warning");
+  }
+
+  /** Writes this session's core mark; returns the problem if it could not. */
+  #markSelf(coreId: string): string | undefined {
+    const { collector, identity } = this.#d;
+    const problem = collector.markCore(identity.sessionId, coreId);
+    // The old mark would leave the inbox on the short dead grace; without one it is kept for
+    // mailbox.retentionMs. A removal that fails too is part of the same problem, so only the
+    // write is reported.
+    if (problem !== undefined) collector.unmarkCore(identity.sessionId);
+    else if (this.#run) this.#run.coreMarkProblem = undefined;
+    return problem;
   }
 
   async #unlabel(): Promise<void> {
