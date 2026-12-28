@@ -1,0 +1,30 @@
+{
+  "trace": {
+    "displayTimeUnit": "ms",
+    "traceEvents": [
+      { "ph": "M", "pid": 1, "tid": 1, "name": "process_name", "args": { "name": "owner 1" } },
+      { "ph": "M", "pid": 1, "tid": 1, "name": "process_sort_index", "args": { "sort_index": 1 } },
+      { "ph": "M", "pid": 1, "tid": 1, "name": "thread_name", "args": { "name": "main" } },
+      {
+        "ph": "b",
+        "name": "hc.terminal.read",
+        "cat": "op",
+        "id2": { "local": "0x1" },
+        "pid": 1,
+        "tid": 1,
+        "ts": 0,
+        "args": { "outcome": "error", "code": "timeout", "answeredAfterUs": 25000000 }
+      },
+      {
+        "ph": "e",
+        "name": "hc.terminal.read",
+        "cat": "op",
+        "id2": { "local": "0x1" },
+        "pid": 1,
+        "tid": 1,
+        "ts": 100000
+      }
+    ]
+  },
+  "notices": []
+}

@@ -1,0 +1,68 @@
+{
+  "trace": {
+    "displayTimeUnit": "ms",
+    "traceEvents": [
+      { "ph": "M", "pid": 1, "tid": 1, "name": "process_name", "args": { "name": "owner 1" } },
+      { "ph": "M", "pid": 1, "tid": 1, "name": "process_sort_index", "args": { "sort_index": 1 } },
+      { "ph": "M", "pid": 1, "tid": 1, "name": "thread_name", "args": { "name": "main" } },
+      {
+        "ph": "b",
+        "name": "delegation.delegate",
+        "cat": "op",
+        "id2": { "local": "0x1" },
+        "pid": 1,
+        "tid": 1,
+        "ts": 0,
+        "args": { "outcome": "ok", "run": "run 1", "request": "request 1" }
+      },
+      {
+        "ph": "b",
+        "name": "messaging.steer",
+        "cat": "op",
+        "id2": { "local": "0x2" },
+        "pid": 1,
+        "tid": 1,
+        "ts": 100000,
+        "args": { "outcome": "ok", "record": "record 1" }
+      },
+      {
+        "ph": "b",
+        "name": "messaging.steer",
+        "cat": "op",
+        "id2": { "local": "0x3" },
+        "pid": 1,
+        "tid": 1,
+        "ts": 200000,
+        "args": { "outcome": "ok" }
+      },
+      {
+        "ph": "e",
+        "name": "messaging.steer",
+        "cat": "op",
+        "id2": { "local": "0x3" },
+        "pid": 1,
+        "tid": 1,
+        "ts": 400000
+      },
+      {
+        "ph": "e",
+        "name": "messaging.steer",
+        "cat": "op",
+        "id2": { "local": "0x2" },
+        "pid": 1,
+        "tid": 1,
+        "ts": 500000
+      },
+      {
+        "ph": "e",
+        "name": "delegation.delegate",
+        "cat": "op",
+        "id2": { "local": "0x1" },
+        "pid": 1,
+        "tid": 1,
+        "ts": 900000
+      }
+    ]
+  },
+  "notices": []
+}

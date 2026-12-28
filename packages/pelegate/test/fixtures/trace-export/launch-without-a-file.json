@@ -1,0 +1,115 @@
+{
+  "trace": {
+    "displayTimeUnit": "ms",
+    "traceEvents": [
+      { "ph": "M", "pid": 1, "tid": 1, "name": "process_name", "args": { "name": "owner 1" } },
+      { "ph": "M", "pid": 1, "tid": 1, "name": "process_sort_index", "args": { "sort_index": 1 } },
+      { "ph": "M", "pid": 1, "tid": 1, "name": "thread_name", "args": { "name": "main" } },
+      { "ph": "M", "pid": 2, "tid": 2, "name": "process_name", "args": { "name": "child 2" } },
+      { "ph": "M", "pid": 2, "tid": 2, "name": "process_sort_index", "args": { "sort_index": 2 } },
+      { "ph": "M", "pid": 2, "tid": 2, "name": "thread_name", "args": { "name": "main" } },
+      {
+        "ph": "b",
+        "name": "hc.terminal.run",
+        "cat": "op",
+        "id2": { "local": "0x1" },
+        "pid": 1,
+        "tid": 1,
+        "ts": 0,
+        "args": { "outcome": "ok", "terminal": "terminal 1" },
+        "bind_id": 1,
+        "flow_out": true
+      },
+      {
+        "ph": "e",
+        "name": "hc.terminal.run",
+        "cat": "op",
+        "id2": { "local": "0x1" },
+        "pid": 1,
+        "tid": 1,
+        "ts": 100000
+      },
+      {
+        "ph": "b",
+        "name": "hc.terminal.run",
+        "cat": "op",
+        "id2": { "local": "0x2" },
+        "pid": 1,
+        "tid": 1,
+        "ts": 110000,
+        "args": { "outcome": "ok", "terminal": "terminal 2" }
+      },
+      {
+        "ph": "e",
+        "name": "hc.terminal.run",
+        "cat": "op",
+        "id2": { "local": "0x2" },
+        "pid": 1,
+        "tid": 1,
+        "ts": 150000
+      },
+      {
+        "ph": "b",
+        "name": "hc.terminal.run",
+        "cat": "op",
+        "id2": { "local": "0x3" },
+        "pid": 1,
+        "tid": 1,
+        "ts": 160000,
+        "args": { "outcome": "ok", "terminal": "remote" }
+      },
+      {
+        "ph": "e",
+        "name": "hc.terminal.run",
+        "cat": "op",
+        "id2": { "local": "0x3" },
+        "pid": 1,
+        "tid": 1,
+        "ts": 190000
+      },
+      {
+        "ph": "b",
+        "name": "process start",
+        "cat": "op",
+        "id2": { "local": "0x4" },
+        "pid": 2,
+        "tid": 2,
+        "ts": 200000,
+        "bind_id": 1,
+        "flow_in": true
+      },
+      {
+        "ph": "e",
+        "name": "process start",
+        "cat": "op",
+        "id2": { "local": "0x4" },
+        "pid": 2,
+        "tid": 2,
+        "ts": 200000
+      },
+      {
+        "ph": "b",
+        "name": "child-runtime.start",
+        "cat": "op",
+        "id2": { "local": "0x5" },
+        "pid": 2,
+        "tid": 2,
+        "ts": 210000,
+        "args": { "outcome": "ok" }
+      },
+      {
+        "ph": "e",
+        "name": "child-runtime.start",
+        "cat": "op",
+        "id2": { "local": "0x5" },
+        "pid": 2,
+        "tid": 2,
+        "ts": 300000
+      }
+    ]
+  },
+  "notices": [
+    "owner 1 launched terminal 2, which has no file: the child did not record, uses another data root, or its files are gone.",
+    "1 launch(es) on another machine have no arrow."
+  ]
+}

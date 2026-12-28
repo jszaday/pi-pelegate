@@ -1,0 +1,71 @@
+{
+  "trace": {
+    "displayTimeUnit": "ms",
+    "traceEvents": [
+      { "ph": "M", "pid": 1, "tid": 1, "name": "process_name", "args": { "name": "owner 1" } },
+      { "ph": "M", "pid": 1, "tid": 1, "name": "process_sort_index", "args": { "sort_index": 1 } },
+      { "ph": "M", "pid": 1, "tid": 1, "name": "thread_name", "args": { "name": "main" } },
+      {
+        "ph": "b",
+        "name": "status.scan",
+        "cat": "op",
+        "id2": { "local": "0x1" },
+        "pid": 1,
+        "tid": 1,
+        "ts": 0,
+        "args": { "outcome": "ok" }
+      },
+      {
+        "ph": "i",
+        "s": "p",
+        "cat": "recorder",
+        "name": "older operations are gone",
+        "pid": 1,
+        "tid": 1,
+        "ts": 0
+      },
+      {
+        "ph": "e",
+        "name": "status.scan",
+        "cat": "op",
+        "id2": { "local": "0x1" },
+        "pid": 1,
+        "tid": 1,
+        "ts": 100000
+      },
+      {
+        "ph": "b",
+        "name": "status.refresh",
+        "cat": "op",
+        "id2": { "local": "0x2" },
+        "pid": 1,
+        "tid": 1,
+        "ts": 400000,
+        "args": { "outcome": "ok" }
+      },
+      {
+        "ph": "e",
+        "name": "status.refresh",
+        "cat": "op",
+        "id2": { "local": "0x2" },
+        "pid": 1,
+        "tid": 1,
+        "ts": 500000
+      },
+      {
+        "ph": "i",
+        "s": "p",
+        "cat": "recorder",
+        "name": "7 span(s) lost",
+        "pid": 1,
+        "tid": 1,
+        "ts": 510000
+      }
+    ]
+  },
+  "notices": [
+    "owner 1 lost 7 span(s) that could not be written in time: check the disk that holds the data root.",
+    "owner 1 has a gap of 2 file(s): operations in between are missing.",
+    "owner 1 has 1 unusable line(s), such as torn ones, which are skipped."
+  ]
+}

@@ -1,0 +1,104 @@
+{
+  "trace": {
+    "displayTimeUnit": "ms",
+    "traceEvents": [
+      { "ph": "M", "pid": 1, "tid": 1, "name": "process_name", "args": { "name": "owner 1" } },
+      { "ph": "M", "pid": 1, "tid": 1, "name": "process_sort_index", "args": { "sort_index": 1 } },
+      { "ph": "M", "pid": 1, "tid": 1, "name": "thread_name", "args": { "name": "main" } },
+      {
+        "ph": "b",
+        "name": "hc.terminal.read",
+        "cat": "op",
+        "id2": { "local": "0x1" },
+        "pid": 1,
+        "tid": 1,
+        "ts": 0,
+        "args": { "outcome": "ok" }
+      },
+      {
+        "ph": "b",
+        "name": "hc.terminal.get",
+        "cat": "op",
+        "id2": { "local": "0x2" },
+        "pid": 1,
+        "tid": 1,
+        "ts": 10000,
+        "args": { "outcome": "ok", "behind": "hc.terminal.read" }
+      },
+      {
+        "ph": "b",
+        "name": "behind hc.terminal.read",
+        "cat": "op",
+        "id2": { "local": "0x2" },
+        "pid": 1,
+        "tid": 1,
+        "ts": 11000
+      },
+      {
+        "ph": "e",
+        "name": "hc.terminal.read",
+        "cat": "op",
+        "id2": { "local": "0x1" },
+        "pid": 1,
+        "tid": 1,
+        "ts": 25000000
+      },
+      {
+        "ph": "e",
+        "name": "behind hc.terminal.read",
+        "cat": "op",
+        "id2": { "local": "0x2" },
+        "pid": 1,
+        "tid": 1,
+        "ts": 25000000
+      },
+      {
+        "ph": "b",
+        "name": "hc.terminal.list",
+        "cat": "op",
+        "id2": { "local": "0x3" },
+        "pid": 1,
+        "tid": 1,
+        "ts": 25050000,
+        "args": { "outcome": "ok", "behind": "hc.terminal.get" }
+      },
+      {
+        "ph": "b",
+        "name": "behind hc.terminal.get",
+        "cat": "op",
+        "id2": { "local": "0x3" },
+        "pid": 1,
+        "tid": 1,
+        "ts": 25051000
+      },
+      {
+        "ph": "e",
+        "name": "hc.terminal.get",
+        "cat": "op",
+        "id2": { "local": "0x2" },
+        "pid": 1,
+        "tid": 1,
+        "ts": 25100000
+      },
+      {
+        "ph": "e",
+        "name": "behind hc.terminal.get",
+        "cat": "op",
+        "id2": { "local": "0x3" },
+        "pid": 1,
+        "tid": 1,
+        "ts": 25100000
+      },
+      {
+        "ph": "e",
+        "name": "hc.terminal.list",
+        "cat": "op",
+        "id2": { "local": "0x3" },
+        "pid": 1,
+        "tid": 1,
+        "ts": 25200000
+      }
+    ]
+  },
+  "notices": []
+}
