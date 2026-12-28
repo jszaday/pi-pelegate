@@ -20,7 +20,7 @@ pelegate lets one [pi](https://github.com/earendil-works/pi) session (the owner)
 Requirements:
 
 - Node.js 22.19 or newer.
-- pi. The tests and smoke runs use pi 1.10.0; versions before it are not tested.
+- pi. The tests and smoke runs use pi 1.12.0; versions before it are not tested.
 - herdr-core `hc` 0.1.23 with its server running (`hc server start`). pelegate does not start it.
 - No pi-herdsman: remove or disable it first, because both register delegation tools.
 
@@ -97,7 +97,7 @@ Counts of file system work (calls and directory entries), not timings, so they d
 
 ## Status
 
-Experimental and unofficial: a personal port of the delegation and messaging parts of pi-herdsman to herdr-core. `@jszaday/pi-pelegate` (the pi extension) and `@jszaday/pelegate` (the runtime and the `pelegate` command-line client, a separate package that does not need pi) release at one version, shown by the npm badge. Tested with pi 1.10.0 on Node 22.19.0 and 24 in CI. The Claude Code integration is experimental and may change in any release. The runtime API is unstable before 1.0. Security reports: [SECURITY.md](SECURITY.md). Questions and bugs: [issues](https://github.com/jszaday/pi-pelegate/issues).
+Experimental and unofficial: a personal port of the delegation and messaging parts of pi-herdsman to herdr-core. `@jszaday/pi-pelegate` (the pi extension) and `@jszaday/pelegate` (the runtime and the `pelegate` command-line client, a separate package that does not need pi) release at one version, shown by the npm badge. Tested with pi 1.12.0 on Node 22.19.0 and 24 in CI. The Claude Code integration is experimental and may change in any release. The runtime API is unstable before 1.0. Security reports: [SECURITY.md](SECURITY.md). Questions and bugs: [issues](https://github.com/jszaday/pi-pelegate/issues).
 
 ## License
 
