@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Security
+
+- **A Claude Code child below a pi child could send your Anthropic login to a gateway (0.3.0 to 0.6.0).** With `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` set in your session, a pi child got the base URL without the token, and a Claude Code child it started sent your Anthropic login to that address. If you used such a set-up, treat the login as having reached that address: log out of Claude Code and in again (`/logout`, `/login`), and replace a `CLAUDE_CODE_OAUTH_TOKEN` you used with it. The `ANTHROPIC_*` variables and `CLAUDE_CODE_OAUTH_TOKEN` now reach Claude Code children at every depth as one set. So a pi child now holds these credentials, under their own or `PELEGATE_CARRY_*` names, where its tools can read them, whatever `launch.envPassthrough` says. A pi child that does not get one of your credentials under its own name gets no `ANTHROPIC_BASE_URL`, so a `claude` you run from its shell does not use the gateway, and a pi extension that reads `ANTHROPIC_BASE_URL` with an `ANTHROPIC_API_KEY` sends that key to Anthropic's own address. Restart running sessions after upgrading.
+
 ## [0.6.0] - 2026-12-28
 
 One definition file can now serve both pi and Claude Code, and you choose the harness when you start the agent. Claude Code children can start agents of their own, you can see a Claude Code session's agents in its status line, and `pelegate trace` shows why something was slow. Claude Code definitions are now applied strictly (listed tools run without asking), and children by default load no plugins on Claude Code and leave no background processes behind on pi. Many cases of lost, doubled or late messages are fixed.

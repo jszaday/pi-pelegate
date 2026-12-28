@@ -14,6 +14,16 @@
 //   only lists passthrough and contract variables.
 // - A passthrough entry never overrides the contract, the pi variables or the hc terminal
 //   variables, and never forwards another run's `PELEGATE_*` variables.
+// - A base URL without its credential makes Claude Code send the user's Anthropic login to that
+//   address. So the variables that choose its provider travel as one set. A pi child cannot have
+//   them all under their own names, because pi would read a token meant for a gateway as its own
+//   credential for Anthropic. Where one would be missing, the pi child also holds the whole set
+//   under `PELEGATE_CARRY_*` names, which only the launch of a further child turns back.
+// - Such a pi child loses `ANTHROPIC_BASE_URL` when a credential is among what it lacks: a
+//   `claude` run from its shell would send the address something the top session does not, such as
+//   the stored login. That holds with a key beside it too, which Claude Code may not use until it is
+//   approved. When only settings such as a model name are lacking, it keeps the address, so that an
+//   extension that reads it still sends a key where it did.
 
 import type { HcLabels, HcRunParams, TerminalId } from "../ports/hc.ts";
 import type { Env, PelegateEnvName } from "../ports/runtime.ts";
@@ -25,6 +35,7 @@ import {
   CHILD_HOOK_ENV,
   CLAUDE_ENV_ALWAYS,
   CLAUDE_ENV_CREDENTIALS,
+  CLAUDE_ENV_PROVIDER,
   claudeArgs,
   HOST_IDENTITY_ENV,
   PROJECT_TRUSTED_ENV,
@@ -215,6 +226,59 @@ function sessionArgs(session: LaunchSession): string[] {
     : ["--session", session.file];
 }
 
+/** A provider variable put aside for the Claude Code children below a pi child. */
+const CARRY_PREFIX = "PELEGATE_CARRY_"; // pelegate-protocol: between an owner and its child
+/** What Claude Code authenticates with, apart from its stored login and cloud providers'. */
+const CLAUDE_CREDENTIAL_NAMES = [
+  "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_CUSTOM_HEADERS",
+  "ANTHROPIC_IDENTITY_TOKEN_FILE",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+];
+/** Tells a child that nobody above it may have dropped part of the provider set. */
+const OWNER_CARRIES_ENV = "PELEGATE_OWNER_CARRIES_PROVIDER";
+
+const isProviderName = (name: string): boolean =>
+  VARIABLE_NAME.test(name) &&
+  CLAUDE_ENV_PROVIDER.some((pattern) => matchesEnvPattern(pattern, name));
+
+/** The owner's environment with a set its own owner put aside back under its own names. */
+function withCarriedProvider(ownerEnv: Env): Env {
+  // Outside a child the names are leftovers, such as in a shell started from one.
+  if (ownerEnv.PELEGATE_CHILD !== "1") return ownerEnv;
+  const carried = Object.entries(ownerEnv).flatMap(([name, value]) => {
+    const real = name.startsWith(CARRY_PREFIX) ? name.slice(CARRY_PREFIX.length) : "";
+    return value !== undefined && isProviderName(real) ? [[real, value] as const] : [];
+  });
+  if (carried.length === 0) return ownerEnv;
+  // The set replaces whatever else holds one of its names, so that two set-ups never mix.
+  const rest = Object.entries(ownerEnv).filter(([name]) => !isProviderName(name));
+  return { ...Object.fromEntries(rest), ...Object.fromEntries(carried) };
+}
+
+/** A top-level session, or a child whose owners all handed the provider set on whole. */
+const isWholeSource = (env: Env): boolean =>
+  env.PELEGATE_CHILD !== "1" || env[OWNER_CARRIES_ENV] === "1";
+
+/**
+ * Why no Claude Code child can be started from this environment, if so: an earlier version of
+ * pelegate started this process and handed it a base URL, but not the token that may go with it.
+ */
+export function claudeProviderProblem(
+  ownerEnv: Env,
+): { message: string; action: string } | undefined {
+  if (isWholeSource(ownerEnv)) return undefined;
+  const env = withCarriedProvider(ownerEnv);
+  if (!env.ANTHROPIC_BASE_URL || env.ANTHROPIC_AUTH_TOKEN) return undefined;
+  return {
+    message:
+      "this agent has ANTHROPIC_BASE_URL but no ANTHROPIC_AUTH_TOKEN, and an earlier version of pelegate started it, which may have left the token out. Claude Code would then send your Anthropic login to that address.",
+    action:
+      "Restart the top-level session so that every agent runs the same pelegate version, then start this agent again.",
+  };
+}
+
 /**
  * The environment variables a child gets from the owner: the passthrough allowlist, then the pi
  * variables, then the contract (later entries win). Returns the record and notes.
@@ -235,7 +299,8 @@ export function childEnv(
   const passthrough = claude
     ? [...launch.envPassthrough, ...CLAUDE_ENV_ALWAYS, ...CLAUDE_ENV_CREDENTIALS]
     : launch.envPassthrough;
-  for (const [name, value] of Object.entries(input.ownerEnv)) {
+  const ownerEnv = withCarriedProvider(input.ownerEnv);
+  for (const [name, value] of Object.entries(ownerEnv)) {
     if (value === undefined) continue;
     if (!passthrough.some((pattern) => matchesEnvPattern(pattern, name))) continue;
     if (name.startsWith("PELEGATE_") || reserved.has(name) || name.startsWith("HC_")) continue;
@@ -246,6 +311,17 @@ export function childEnv(
       continue;
     }
     env[name] = value;
+  }
+  if (!claude) {
+    const set = Object.entries(ownerEnv).flatMap(([name, value]) =>
+      value !== undefined && isProviderName(name) ? [[name, value] as const] : [],
+    );
+    if (set.some(([name]) => env[name] === undefined)) {
+      for (const [name, value] of set) env[CARRY_PREFIX + name] = value;
+      // An empty value is no credential, so lacking it changes nothing.
+      if (CLAUDE_CREDENTIAL_NAMES.some((name) => ownerEnv[name] && env[name] === undefined))
+        delete env.ANTHROPIC_BASE_URL;
+    }
   }
   env.PELEGATE_DATA_DIR = input.dataRoot;
   // The one other PELEGATE_ variable a child takes from its owner: it runs on this host (terminal.run
@@ -264,7 +340,10 @@ export function childEnv(
     env.PI_PROGRAM_STATUS = "1";
     env.PI_SUBAGENT_CHILD = "1";
   }
-  if (input.contract) Object.assign(env, contractEnv(input.contract));
+  if (input.contract) {
+    Object.assign(env, contractEnv(input.contract));
+    if (isWholeSource(input.ownerEnv)) env[OWNER_CARRIES_ENV] = "1";
+  }
   if (claude && input.contract) {
     env[CHILD_HOOK_ENV.turnHooks] = "1";
     const { mailbox } = input.settings;

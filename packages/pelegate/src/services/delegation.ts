@@ -88,7 +88,7 @@ import {
 } from "../core/claude-launch.ts";
 import { refusedClaudeFlag } from "../kinds/claude-plugins.ts";
 import { claudePlugins, type ClaudePlugins } from "./claude-plugins.ts";
-import { buildLaunch, childEnv, type LaunchHost } from "./launch.ts";
+import { buildLaunch, childEnv, claudeProviderProblem, type LaunchHost } from "./launch.ts";
 import { isAbortError } from "./shared/abort.ts";
 import { ranOnClaude } from "./shared/claude-child.ts";
 import {
@@ -917,6 +917,14 @@ export class Delegation implements DelegationService {
           ? "Install Claude Code, or set launch.claudeCommand in your global pelegate settings to its absolute path."
           : "Install pi, or set launch.piCommand in your global pelegate settings to its absolute path.",
         { command },
+      );
+    const provider = claude ? claudeProviderProblem(this.#d.ownerEnv) : undefined;
+    if (provider)
+      return fail(
+        "launch_failed",
+        `Agent ${target.definition.name} was not started: ${provider.message}`,
+        provider.action,
+        { definition: target.definition.name },
       );
     const flag = claude ? refusedClaudeFlag(settings.launch.extraArgs) : undefined;
     if (flag !== undefined)
