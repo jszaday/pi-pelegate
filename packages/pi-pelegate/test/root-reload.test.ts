@@ -360,14 +360,14 @@ test("openSession detaches the notifier it took when a later step throws", (t) =
   const world = rootWorld(t);
   const pi = new FakePiHost({ sessionId: "os", cwd: world.workDir });
   const deps = world.deps({ PATH: "/usr/bin" }, [], new CapturingLogger(), []);
-  Object.defineProperty(deps, "trace", {
+  Object.defineProperty(deps, "traceClock", {
     get() {
-      throw new Error("trace sink unavailable");
+      throw new Error("trace clock unavailable");
     },
   });
   const baseline = pi.handlerCount();
   const slot = new NotifierSlot(pi, deps);
   assert.ok(pi.handlerCount() > baseline, "the slot's notifier attached handlers (a control)");
-  assert.throws(() => openSession(slot, deps, pi.ctx, {}), /trace sink unavailable/);
+  assert.throws(() => openSession(slot, deps, pi.ctx, {}), /trace clock unavailable/);
   assert.equal(pi.handlerCount(), baseline, "the taken notifier was detached");
 });

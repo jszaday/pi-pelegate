@@ -3,7 +3,7 @@
 
 import type { Clock, Notifier, OwnerNotice, TimerHandle } from "../ports/runtime.ts";
 import type { Outcome, PeerListing, PeerService } from "../ports/services.ts";
-import type { Command, OutputMode } from "./args.ts";
+import type { OutputMode, RuntimeCommand } from "./args.ts";
 import {
   errorText,
   peersText,
@@ -124,7 +124,7 @@ function emit(deps: RunDeps, r: Rendered): void {
 }
 
 export async function runCommand(
-  command: Command,
+  command: RuntimeCommand,
   mode: OutputMode,
   deps: RunDeps,
 ): Promise<number> {

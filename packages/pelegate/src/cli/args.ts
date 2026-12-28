@@ -28,7 +28,17 @@ export type Command =
   | { name: "hook"; action: "mcp-config" }
   | { name: "hook"; action: "stop" }
   | { name: "hook"; action: "prompt" }
-  | { name: "hook"; action: "rewake"; timeoutMs: number };
+  | { name: "hook"; action: "rewake"; timeoutMs: number }
+  | { name: "trace"; action: "status" }
+  | { name: "trace"; action: "keep" }
+  | { name: "trace"; action: "export"; file: string; from?: string }
+  | { name: "trace"; action: "clear" };
+
+/** A trace command: it works on files and needs no runtime (trace.ts). */
+export type TraceCommand = Extract<Command, { name: "trace" }>;
+
+/** Every other command. */
+export type RuntimeCommand = Exclude<Command, TraceCommand>;
 
 export interface ParsedArgs {
   command: Command;
@@ -207,6 +217,14 @@ function parseCommand(spec: CommandSpec, rest: readonly string[]): ParseResult {
       );
     }
     const raw = rest[++i];
+    if (flag.words !== undefined) {
+      if (raw === undefined || raw === "" || isFlag(raw))
+        return usage(
+          `\`${flag.long}\` needs ${flag.words}, got ${raw === undefined ? "nothing" : JSON.stringify(raw)}. Action: run \`pelegate ${name} --help\` to see what to pass.`,
+        );
+      flags.set(flag.long, raw);
+      continue;
+    }
     if (raw === undefined || !/^[1-9][0-9]*$/.test(raw))
       return usage(
         `\`${flag.long}\` needs a positive whole number of milliseconds, got ${raw === undefined ? "nothing" : JSON.stringify(raw)}. Action: pass e.g. \`${flag.long} 60000\`.`,

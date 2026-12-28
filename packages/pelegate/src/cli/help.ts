@@ -68,10 +68,11 @@ export function synopsis(spec: CommandSpec): string {
 
 const GROUP_TITLES: Readonly<Record<Group, string>> = {
   peer: "PEER COMMANDS",
+  trace: "TRACE COMMANDS",
   claude: "CLAUDE CODE INTEGRATION (experimental)",
   other: "OTHER",
 };
-const GROUP_ORDER: readonly Group[] = ["peer", "claude", "other"];
+const GROUP_ORDER: readonly Group[] = ["peer", "trace", "claude", "other"];
 
 const GLOBAL_OPTIONS: readonly (readonly [string, string])[] = [
   ["-h, --help", "Show help (also valid after any command)"],
@@ -236,6 +237,7 @@ export function renderMarkdown(): string {
   };
   const markdownTitles: Readonly<Record<Group, string>> = {
     peer: "Peer commands",
+    trace: "Trace commands",
     claude: "Claude Code integration (experimental)",
     other: "Other commands",
   };

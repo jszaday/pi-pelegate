@@ -29,6 +29,7 @@ import type { DefinitionCatalog } from "../ports/definitions.ts";
 import type { HcBackend } from "../ports/hc.ts";
 import type { Clock, IdGen, Logger, SelfIdentity } from "../ports/runtime.ts";
 import type { PeerService } from "../ports/services.ts";
+import type { TraceSink } from "../ports/trace.ts";
 import type { Settings } from "../settings/schema.ts";
 import type { ProcessJournal } from "../store/journal-notifier.ts";
 import {
@@ -64,6 +65,8 @@ export interface OwnerMcpDeps extends OwnerSideDeps {
   /** The owner's identity: role owner, the Claude session id as session and scope, depth 0. */
   identity: SelfIdentity;
   hc: HcBackend;
+  /** The process's recorder, which the hc client has too. Absent: nothing is recorded. */
+  trace?: TraceSink;
   /** The hc endpoint (socket path) the hook resolves too; part of the wake queue key. */
   hcEndpoint?: string;
   /** The CLI's peer service, for list_peers and message_peer. */
@@ -143,6 +146,8 @@ export interface ChildOwnerDeps extends OwnerSideDeps {
   bundledAgentsDir: string;
   projectTrusted: boolean;
   hc: HcBackend;
+  /** The process's recorder, which the hc client has too. Absent: nothing is recorded. */
+  trace?: TraceSink;
   /** The process's change journal; read when the owner side is built. */
   journal(): ProcessJournal;
 }
@@ -179,7 +184,7 @@ export function childOwner(deps: ChildOwnerDeps): OpenChildOwner {
         clock,
         ids: input.ids,
         logger,
-        trace: NO_TRACE,
+        trace: deps.trace ?? NO_TRACE,
         settings,
         identity,
         pelegateVersion: input.pelegateVersion,
@@ -276,7 +281,7 @@ export function openOwnerMcp(deps: OwnerMcpDeps): OwnerMcp {
       clock: deps.clock,
       ids: deps.ids,
       logger,
-      trace: NO_TRACE,
+      trace: deps.trace ?? NO_TRACE,
       settings,
       identity,
       pelegateVersion: deps.pelegateVersion,

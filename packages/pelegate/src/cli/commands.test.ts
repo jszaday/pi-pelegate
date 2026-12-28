@@ -32,7 +32,10 @@ test("every command entry is complete, and the check can fail", () => {
 });
 
 test("each entry builds the Command whose key it carries", () => {
-  const samples = { message: ["bob", "hi"] } as Record<string, string[]>;
+  const samples = { message: ["bob", "hi"], "trace export": ["out.json"] } as Record<
+    string,
+    string[]
+  >;
   for (const spec of COMMANDS) {
     if (spec.build === undefined) continue;
     const built = spec.build({ flags: new Map(), positionals: samples[spec.key] ?? [] });

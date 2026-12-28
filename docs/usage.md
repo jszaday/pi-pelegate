@@ -148,9 +148,29 @@ The peer commands work from any shell inside an `hc` terminal:
 - `pelegate message <peer> <text...>` sends a message to a peer (session id or unique name).
 - `pelegate watch` waits for one message to this terminal, prints it and exits.
 
+The [trace commands](#recording-a-trace) work from any shell, also outside `hc`.
+
 Output is JSON; `--text` prints it for people. `pelegate help <command>` documents each command, its environment variables and its exit codes; the generated reference is [`docs/cli.md`](cli.md). The data root defaults to `<agent dir>/pelegate`, the place pi sessions use, so CLI and pi sessions see each other; `PELEGATE_DATA_DIR` overrides it.
 
 The package ships compiled JavaScript, so it runs from an installed copy; from a checkout it runs the TypeScript directly (`node packages/pelegate/src/cli/main.ts --help`). Run it from a terminal inside `hc`.
+
+## Recording a trace
+
+When a launch or a call is slow and you want to know why, record what each agent process does and how long it takes. Recording is off by default.
+
+1. Set `trace.enabled` to `true` under the `pelegate` key of your global `settings.json` (a project cannot set it), and start a new session or run `/reload`. The agents that this session launches record too.
+2. When something was slow, run `pelegate trace keep` soon. Each process holds only its latest history, by default four files of 256 KiB, and drops the oldest. A kept window stays until you clear it, and at most `trace.keptMax` are kept.
+3. Run `pelegate trace export slow.json --from <window>` with the name that `keep` printed, or leave out `--from` to export what is recorded now. An existing file is never overwritten. An export that is killed outright can leave a file named `.pelegate-trace-export-<id>.tmp` beside it, which you can delete.
+4. Open the file in [ui.perfetto.dev](https://ui.perfetto.dev). Each process has a track, the launch of a pi or Claude Code child is linked to its start, which Perfetto should draw as an arrow, and a call to `hc` that waited for a slower one shows `behind` with the name of that call. A call that has no answer yet is marked `(open)` and is drawn to the end of the recording, also when its process was killed before that.
+
+`pelegate trace status --text` shows whether recording is on, what is recorded and which windows are kept. `pelegate trace clear` deletes all of it, but not your exports. To stop recording, set `trace.enabled` to `false` and start a new session: agents that already run go on until they end, and the live files are deleted once they are older than `trace.maxAgeMs` (a day by default) while a session runs.
+
+What the files hold:
+
+- The files are in `<data root>/trace`, only you can read them, and nothing is sent anywhere. They hold names of operations with their times, outcomes and error codes, start times and ids of processes, run and terminal ids, how deep an agent is nested, and hashes of the host's id and, on Linux, of its boot id. They hold no prompts, answers, labels, paths or error messages.
+- An exported file is made to be shared: those ids are replaced by counted numbers, and times count from the first event. It still shows how many agents ran and when they worked, relative to each other. A kept window is not made to be shared.
+
+Limits: the single steps inside a launch and the Claude Code hooks are not recorded, so they show only as time without a call. A killed process loses about the last `trace.flushMs`. A child with another data root, or on another machine, has no arrow. Times between machines are only as exact as their clocks agree. The export lists what is missing. `pelegate trace keep` needs a file system with hard links; without them, export directly. All settings are in [`docs/settings.md`](settings.md), and the reasons in [`docs/design-trace.md`](design-trace.md).
 
 ## Claude Code (experimental)
 

@@ -20,6 +20,9 @@
 //   order: widget, services, `coalescer.stop()`, `PiNotifier.dispose()`, then the hc client.
 // - Retention GC runs only in a top-level owner: the store's collect is data-root wide, and one
 //   sweeper per tree is enough.
+// - With `trace.enabled` each session has a recorder of its own (docs/design-trace.md), opened before
+//   the hc client, which reports to it, and closed after it. An exit without `session_shutdown` is
+//   covered by the recorder's own exit handler.
 // - The default logger drops debug/info/warn and shows errors as a pi alert (re-entry guarded,
 //   since the notifier logs when it has no context). TODO(#49): P3. No persistent log;
 //   warnings are not visible anywhere. Current behavior: only errors reach the user.
@@ -52,6 +55,12 @@ import type {
   SelfIdentity,
 } from "@jszaday/pelegate/ports/runtime";
 import type { TraceSink } from "@jszaday/pelegate/ports/trace";
+import type { TraceRecorder } from "@jszaday/pelegate/store/trace-recorder";
+import {
+  openTrace,
+  type OpenTraceOptions,
+  type TraceClock,
+} from "@jszaday/pelegate/store/trace-root";
 import type { AgentView } from "@jszaday/pelegate/ports/services";
 import type {
   CommandContext,
@@ -138,7 +147,8 @@ export interface RootDeps {
   ids: IdGen;
   /** Defaults to the alerting logger described in the header. */
   logger?: Logger;
-  trace?: TraceSink;
+  /** Overrides the clocks of the trace recorder (default: the system's). */
+  traceClock?: TraceClock;
   /** The running package's version (R12). */
   pelegateVersion: string;
   /** Absolute path of this extension's `src/index.ts`, passed to children as `--extension`. */
@@ -154,8 +164,16 @@ export interface RootDeps {
   /** pi's agent directory. */
   agentDir(): string;
   endpointFs: HcEndpointFs;
-  /** Builds the hc client for a resolved endpoint. Closed by the root on shutdown. */
-  hcClient(input: { endpoint: HcEndpoint; settings: Settings; logger: Logger }): HcBackend;
+  /**
+   * Builds the hc client for a resolved endpoint. Closed by the root on shutdown. `trace` is there
+   * only when this session records.
+   */
+  hcClient(input: {
+    endpoint: HcEndpoint;
+    settings: Settings;
+    logger: Logger;
+    trace?: TraceSink;
+  }): HcBackend;
   /**
    * Absolute pi path and directory checks for Delegation. `realpath`, when present, lets the owner
    * verify the directory a child echoes at startup; without it that check is skipped.
@@ -246,11 +264,23 @@ export function unavailableHc(cause: HcError): HcBackend {
 export interface Endpoint {
   endpoint?: HcEndpoint;
   hc: HcBackend;
+  /** The session's recorder, when it records; the root closes it after `hc`. */
+  trace?: TraceRecorder;
   /** Cause and action when resolution failed. */
   problem?: string;
 }
 
-export function connectEndpoint(deps: RootDeps, settings: Settings, logger: Logger): Endpoint {
+export function connectEndpoint(
+  deps: RootDeps,
+  settings: Settings,
+  logger: Logger,
+  record: (terminalId: string | undefined) => TraceRecorder | undefined,
+): Endpoint {
+  let trace: { trace?: TraceRecorder } | undefined;
+  const open = (terminalId?: string) => {
+    const recorder = record(terminalId);
+    return (trace = recorder ? { trace: recorder } : {});
+  };
   try {
     const endpoint = resolveHcEndpoint(
       {
@@ -261,7 +291,8 @@ export function connectEndpoint(deps: RootDeps, settings: Settings, logger: Logg
       },
       deps.endpointFs,
     );
-    return { endpoint, hc: deps.hcClient({ endpoint, settings, logger }) };
+    const sink = open(endpoint.callerTerminalId);
+    return { endpoint, hc: deps.hcClient({ endpoint, settings, logger, ...sink }), ...sink };
   } catch (error) {
     const cause =
       (error as HcError).kind !== undefined
@@ -269,6 +300,7 @@ export function connectEndpoint(deps: RootDeps, settings: Settings, logger: Logg
         : hcError("io", `hc endpoint resolution failed: ${errorText(error)}`);
     return {
       hc: unavailableHc(cause),
+      ...(trace ?? open()),
       problem: `pelegate cannot reach herdr-core: ${cause.message}. Agents cannot be started until this is fixed; run /reload afterwards.`,
     };
   }
@@ -360,12 +392,31 @@ export interface AttachedNotifier {
   detach: () => void;
 }
 
+/** What a session knows about itself before it resolves hc. */
+export interface SessionStart {
+  agentDir: string;
+  dataRoot: string;
+  settings: Settings;
+  /** The endpoint resolver's trusted terminal; absent outside hc. */
+  terminalId?: string;
+}
+
+/** Whose settings decide about recording, and what the head of the files says about the process. */
+export type RecordAs = Pick<OpenTraceOptions, "role" | "run" | "depth" | "terminal"> & {
+  settings: Settings;
+};
+
 /** Loads settings, resolves hc and takes the notifier; reports settings issues. */
 export function openSession(
   slot: NotifierSlot,
   deps: RootDeps,
   ctx: ExtensionContext,
   key: object,
+  /** Undefined: this session does not record, whatever the settings say. */
+  recordAs: (start: SessionStart) => RecordAs | undefined = ({ settings }) => ({
+    role: "owner",
+    settings,
+  }),
 ): SessionBase {
   const agentDir = deps.agentDir();
   const dataRoot = resolveDataRoot(deps.env, agentDir, { home: homedir(), cwd: ctx.cwd });
@@ -376,6 +427,7 @@ export function openSession(
   });
   slot.settings = resolved.settings;
   const { notifier, logger, detach } = slot.take();
+  let link: Endpoint | undefined;
   try {
     if (resolved.issues.length > 0)
       notifier.alert(
@@ -384,7 +436,29 @@ export function openSession(
           .join("\n")}`,
         "warning",
       );
-    const link = connectEndpoint(deps, resolved.settings, logger);
+    const { traceClock } = deps;
+    link = connectEndpoint(deps, resolved.settings, logger, (terminalId) => {
+      const as = recordAs({
+        agentDir,
+        dataRoot,
+        settings: resolved.settings,
+        ...(terminalId === undefined ? {} : { terminalId }),
+      });
+      if (as === undefined) return undefined;
+      const { settings, ...head } = as;
+      return openTrace({
+        ...head,
+        dataRoot,
+        settings: () => settings,
+        clock: deps.clock,
+        logger,
+        hostId: () => {
+          const host = resolveHostIdentity(deps.env, hostname(), homedir());
+          return host.ok ? host.hostId : undefined;
+        },
+        ...(traceClock ? { traceClock } : {}),
+      });
+    });
     if (link.problem !== undefined) notifier.alert(link.problem, "warning");
     return {
       key,
@@ -392,14 +466,15 @@ export function openSession(
       dataRoot,
       resolved,
       logger,
-      trace: deps.trace ?? NO_TRACE,
+      trace: link.trace ?? NO_TRACE,
       notifier,
       detachNotifier: detach,
       link,
     };
   } catch (error) {
-    // The caller never sees the base, so nothing else could detach this notifier.
+    // The caller never sees the base, so nothing else could detach this notifier or end the recording.
     detach();
+    link?.trace?.close();
     throw error;
   }
 }
@@ -509,7 +584,7 @@ export function openProcessJournal(
   });
 }
 
-/** The wiring order: background start, widget, services, coalescer, notifier, hc, claim. */
+/** The wiring order: background start, widget, services, coalescer, notifier, hc, journal, trace, claim. */
 async function closeOwner(parts: OwnerParts, key: object, logger: Logger, clock: Clock) {
   const { base, side, widget, abort, started, journal } = parts;
   try {
@@ -527,6 +602,7 @@ async function closeOwner(parts: OwnerParts, key: object, logger: Logger, clock:
       ["detach the pi notifier", () => base?.detachNotifier()],
       ["close the hc client", () => base?.link.hc.close()],
       ["close the change journal", () => journal?.close()],
+      ["close the trace recorder", () => base?.link.trace?.close()],
     ]);
   } finally {
     releaseRuntime(key);

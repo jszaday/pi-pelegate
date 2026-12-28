@@ -21,6 +21,9 @@
 // - The adapter built in the factory gets the launch marker when pi's argv carries it (#367), so
 //   the child's first request becomes pi's initial message and its turn is reported. An adapter
 //   rebuilt later (after a /reload) gets none: pi sends no initial message then.
+// - Whether this process records a trace is its owner's decision (docs/design-trace.md, section 5):
+//   the bootstrap record is read before the recorder and the hc client are built, and local settings
+//   that say otherwise do not count.
 // - A child whose contract does not parse stays a plain pi session and says why.
 // - Commands are registered for a child too; /pelegate shows its own children when it may delegate,
 //   else its own identity view.
@@ -49,6 +52,7 @@ import { TOOLS } from "@jszaday/pelegate/tools/registry";
 import { createChildStatusWidget, type StatusWidgetController } from "../ui/index.ts";
 import { approvalToolsFromEnv, parseChildIdentity } from "@jszaday/pelegate/adapters/env-reader";
 import type { ProcessJournal } from "@jszaday/pelegate/store/journal-notifier";
+import { ownerTraceSettings } from "@jszaday/pelegate/store/trace-root";
 import { installLeftoverNotice, type NoticeHost } from "../adapters/pi-bg-leftovers.ts";
 import { PiBgTasks } from "../adapters/pi-bg-tasks.ts";
 import { PiChildSession, type PiChildSessionOptions } from "../adapters/pi-child-session.ts";
@@ -87,6 +91,7 @@ import {
   type PiRootHost,
   type RootDeps,
   type SessionBase,
+  type SessionStart,
 } from "./owner-root.ts";
 
 /** The child's pi session as the root needs it: the port plus teardown and pre-compaction events. */
@@ -175,6 +180,7 @@ async function closeChild(parts: ChildParts, key: object, logger: Logger, clock:
       ["dispose the child session", () => session?.dispose()],
       ["close the hc client", () => base?.link.hc.close()],
       ["close the change journal", () => journal?.close()],
+      ["close the trace recorder", () => base?.link.trace?.close()],
     ]);
   } finally {
     releaseRuntime(key);
@@ -220,14 +226,34 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
     const parts: ChildParts = {};
     let logger: Logger = deps.logger ?? alertingLogger(() => undefined);
     try {
-      const base = openSession(slot, deps, ctx, key);
+      const sessionFile = ctx.sessionManager.getSessionFile();
+      const identify = (at: Pick<SessionStart, "agentDir" | "dataRoot" | "terminalId">) =>
+        parseChildIdentity(deps.env, {
+          sessionId: ctx.sessionManager.getSessionId(),
+          ...(sessionFile !== undefined ? { sessionFile } : {}),
+          cwd: ctx.cwd,
+          agentDir: at.agentDir,
+          dataRoot: at.dataRoot,
+          ...(at.terminalId !== undefined ? { terminalId: at.terminalId } : {}),
+        });
+      const base = openSession(slot, deps, ctx, key, (start) => {
+        const own = identify(start);
+        if (!own.ok) return undefined; // reported below
+        const { depth, terminalId, child } = own.value;
+        const settings = ownerTraceSettings({
+          dataRoot: start.dataRoot,
+          mailbox: child.mailbox,
+          runId: child.runId,
+          settings: start.settings,
+          clock: deps.clock,
+        });
+        return (
+          settings && { role: "child", run: child.runId, depth, terminal: terminalId, settings }
+        );
+      });
       parts.base = base;
       logger = base.logger;
-      const sessionFile = ctx.sessionManager.getSessionFile();
-      const parsed = parseChildIdentity(deps.env, {
-        sessionId: ctx.sessionManager.getSessionId(),
-        ...(sessionFile !== undefined ? { sessionFile } : {}),
-        cwd: ctx.cwd,
+      const parsed = identify({
         agentDir: base.agentDir,
         dataRoot: base.dataRoot,
         ...(base.link.endpoint?.callerTerminalId !== undefined

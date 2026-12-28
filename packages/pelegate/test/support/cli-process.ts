@@ -22,7 +22,13 @@ interface Cleanup {
 export function pelegate(
   t: Cleanup,
   args: string[],
-  o: { dir?: string; env?: Record<string, string>; input?: string; fail?: string } = {},
+  o: {
+    dir?: string;
+    env?: Record<string, string>;
+    input?: string;
+    fail?: string;
+    timeoutMs?: number;
+  } = {},
 ) {
   const dir = o.dir ?? shortRoot(t);
   const record = join(dir, "modules");
@@ -30,7 +36,7 @@ export function pelegate(
   const r = spawnSync(process.execPath, ["--import", PROBE, MAIN, ...args], {
     encoding: "utf8",
     input: o.input ?? "",
-    timeout: RUN_TIMEOUT_MS,
+    timeout: o.timeoutMs ?? RUN_TIMEOUT_MS,
     killSignal: "SIGKILL",
     env: {
       PATH: process.env.PATH,

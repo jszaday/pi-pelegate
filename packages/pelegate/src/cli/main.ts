@@ -9,6 +9,7 @@
 // imported statically here may reach typebox. test/cli-modules.test.ts pins what each path loads.
 // - `hook rewake`, `hook prompt` and `hook stop` with the PELEGATE_* child contract in the environment (a delegated
 //   Claude Code child): child-main.ts, which needs only the child's file queues.
+// - `trace`: trace.ts over the trace modules of store/ and core/; it needs neither a session nor hc.
 // - Everything else: session-main.ts, with the settings, the hc client and the stores.
 // A failed `import()` rejects like any other error of the command: `rewakeExit` and `stopExit` turn it
 // into one stderr line and exit 0, so it is never taken for a wake (exit 2); other commands exit 1.
@@ -22,7 +23,7 @@ import { claudeMcpConfig } from "../core/claude-launch.ts";
 import { hasChildContract, readProcessEnv, resolveDataRoot } from "../adapters/env-reader.ts";
 import { createNodeClock } from "../adapters/node-clock.ts";
 import { isSessionId } from "../store/paths.ts";
-import { parseArgs } from "./args.ts";
+import { parseArgs, type OutputMode, type TraceCommand } from "./args.ts";
 import { flushStreams } from "./stdio.ts";
 import { resolveAgentDir, resolveHookSession } from "./config.ts";
 import {
@@ -122,6 +123,7 @@ async function run(
     return 0;
   }
   const env = readProcessEnv();
+  if (command.name === "trace") return runTraceCommand(command, output, env, err);
   const childMode = hasChildContract(env);
   // An owner's (or any other session's) turn hooks only mark the turn and confirm delivered texts.
   if (
@@ -192,6 +194,53 @@ async function run(
     err,
     deliver,
     ...(hookInput.source === undefined ? {} : { hookSource: hookInput.source }),
+  });
+}
+
+/**
+ * `trace status|keep|export|clear`. SIGINT and SIGTERM end a `keep` that waits, which then cleans up. An
+ * `export` does not wait, so it finishes its file first and never leaves a part of one.
+ */
+async function runTraceCommand(
+  command: TraceCommand,
+  output: OutputMode,
+  env: ReturnType<typeof readProcessEnv>,
+  err: (text: string) => void,
+): Promise<number> {
+  const [{ runTrace }, files, reading, keeping, kept, converter] = await load(
+    Promise.all([
+      import("./trace.ts"),
+      import("../store/trace-files.ts"),
+      import("../store/trace-read.ts"),
+      import("../store/trace-keep.ts"),
+      import("../store/trace-kept.ts"),
+      import("../core/trace-export.ts"),
+    ]),
+  );
+  const home = homedir();
+  const cwd = process.cwd();
+  const agentDir = resolveAgentDir(env, home);
+  const abort = new AbortController();
+  if (command.action === "keep" || command.action === "export")
+    for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => abort.abort());
+  return runTrace({
+    command,
+    output,
+    agentDir,
+    cwd,
+    dataRoot: resolveDataRoot(env, agentDir, { home, cwd }),
+    tools: {
+      traceDirectories: files.traceDirectories,
+      readTraceDirectory: reading.readTraceDirectory,
+      listKeptTraces: kept.listKeptTraces,
+      keepTrace: keeping.keepTrace,
+      clearTrace: kept.clearTrace,
+      exportTrace: converter.exportTrace,
+    },
+    now: () => createNodeClock().now(),
+    signal: abort.signal,
+    out: (text) => console.log(text),
+    err,
   });
 }
 

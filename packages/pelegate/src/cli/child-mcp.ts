@@ -24,6 +24,7 @@ import type { IdGen, Logger, TimerHandle } from "../ports/runtime.ts";
 import type { ChildStartup } from "../ports/services.ts";
 import type { HcBackend } from "../ports/hc.ts";
 import type { MailboxChangeSink } from "../ports/store.ts";
+import type { TraceSink } from "../ports/trace.ts";
 import { settingsFromSnapshot } from "../settings/resolve.ts";
 import type { Settings } from "../settings/schema.ts";
 import { ChildRuntime } from "../services/child-runtime.ts";
@@ -94,6 +95,8 @@ export interface ChildMcpDeps {
   /** The local settings; the runtime replaces all but `ui` with the owner's snapshot. */
   settings: Settings;
   hc: Pick<HcBackend, "get">;
+  /** The process's recorder, which the hc client has too. Absent: nothing is recorded. */
+  trace?: TraceSink;
   /** Builds the owner side (cli/owner-main.ts). Absent: this child cannot delegate. */
   owner?: OpenChildOwner;
   /** The queues and marks behind this child's wake path (default: `openChildWake`). */
@@ -267,7 +270,7 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
     clock: ctx.clock,
     ids: deps.ids,
     logger,
-    trace: NO_TRACE,
+    trace: deps.trace ?? NO_TRACE,
     settings: deps.settings,
     identity,
     pelegateVersion: deps.pelegateVersion,

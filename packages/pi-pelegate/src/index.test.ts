@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import test from "node:test";
 import { FakePiHost } from "../test/support/fake-pi.ts";
 import { rootWorld } from "../test/support/root-world.ts";
-import { CapturingLogger } from "@jszaday/pelegate/testing/service-harness";
+import { DEFAULTS } from "@jszaday/pelegate/settings/schema";
+import { CapturingLogger, CapturingTrace } from "@jszaday/pelegate/testing/service-harness";
 import { install, productionDeps } from "./index.ts";
 
 test("test-env removes herdr-core variables", () => {
@@ -62,6 +63,23 @@ test("production deps resolve the package version, extension path and bundled ag
   assert.ok(deps.extensionPath.endsWith("/src/index.ts") && existsSync(deps.extensionPath));
   assert.ok(existsSync(deps.bundledAgentsDir));
   assert.equal(deps.agentDir(), process.env.PI_CODING_AGENT_DIR);
+});
+
+test("the production hc client reports to the sink it is given, and works without one", async () => {
+  const deps = productionDeps();
+  const trace = new CapturingTrace();
+  const input = {
+    // Nothing listens here: the call fails, and is an operation all the same.
+    endpoint: { socketPath: process.env.HC_SOCKET!, source: "HC_SOCKET" as const },
+    settings: DEFAULTS,
+    logger: new CapturingLogger(),
+  };
+  for (const sink of [{ trace }, {}]) {
+    const hc = deps.hcClient({ ...input, ...sink });
+    await assert.rejects(hc.hello());
+    await hc.close();
+  }
+  assert.equal(trace.of("hc.hello").length, 1);
 });
 
 test("problems found while the session starts reach the user as alerts", async (t) => {

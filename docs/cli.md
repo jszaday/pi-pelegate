@@ -24,7 +24,7 @@ Exit codes: 0 success; 2 service failure; 3 watch timed out; 64 usage or configu
 - `PELEGATE_CLI_SESSION_ID`: Session id, which is the peer id others address. Else CLAUDE_CODE_SESSION_ID.
 - `CLAUDE_CODE_SESSION_ID`: Session id Claude Code sets; used when PELEGATE_CLI_SESSION_ID is unset.
 - `PELEGATE_CLI_NAME`: Display name (default: \<host>-\<terminal id>).
-- `PELEGATE_DATA_DIR`: Root of mailboxes, peer inboxes, evidence and locks (default: \<agent dir>/pelegate).
+- `PELEGATE_DATA_DIR`: Root of mailboxes, peer inboxes, evidence, locks and traces (default: \<agent dir>/pelegate).
 - `PI_CODING_AGENT_DIR`: Agent directory that holds settings.json and the default data root (default: ~/.pi/agent).
 - `PELEGATE_CLI_DEBUG`: Set to 1 to print debug logs to stderr.
 - `PELEGATE_CLI_PROJECT_TRUSTED`: Set to 1 to load project settings and definitions.
@@ -97,6 +97,73 @@ pelegate watch --timeout-ms 60000
 Exit codes: 0 a message was printed; 2 service failure; 3 timed out; 64 usage or configuration error.
 
 Environment: `PELEGATE_CLI_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, `PELEGATE_CLI_NAME`, `PELEGATE_DATA_DIR`, `PI_CODING_AGENT_DIR`, `PELEGATE_CLI_DEBUG`, `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET`.
+
+### Trace commands
+
+#### `pelegate trace status [--text]`
+
+Show whether `trace.enabled` is on in your settings, then what the files hold: their size, the time they cover, the processes, the operations that were lost, and the kept windows. A session reads the setting when it starts, so one that already runs goes on as it began, and a delegated agent does as its owner.
+
+Options:
+
+- `--text`: Human-readable output instead of JSON.
+
+```sh
+pelegate trace status --text
+```
+
+Exit codes: 0 printed; 2 the trace files cannot be listed.
+
+Environment: `PELEGATE_DATA_DIR`, `PI_CODING_AGENT_DIR`.
+
+#### `pelegate trace keep [--text]`
+
+Keep the trace files of all processes as they are now, and print the directory that holds them. It takes a little longer than `trace.flushMs`, so that what the processes still have in memory gets in. A kept window stays until `pelegate trace clear`; at most `trace.keptMax` are kept. It holds ids, process ids and times and is not made to be shared: export it for that.
+
+Options:
+
+- `--text`: Human-readable output instead of JSON.
+
+```sh
+pelegate trace keep --text
+```
+
+Exit codes: 0 kept; 2 refused: nothing recorded, too many windows, no hard links, or a file error.
+
+Environment: `PELEGATE_DATA_DIR`, `PI_CODING_AGENT_DIR`.
+
+#### `pelegate trace export [--from WINDOW] [--text] <file>`
+
+Write what is recorded now, or a kept window, to \<file> in the Chrome JSON format, which https://ui.perfetto.dev opens. An existing file is refused. The file is made to be shared: it holds no ids, process ids, paths, labels or clock times. It still shows how many agents ran and when they worked, relative to each other.
+
+Options:
+
+- `--from WINDOW`: Export this kept window (its name or directory) instead of the live files.
+- `--text`: Human-readable output instead of JSON.
+
+```sh
+pelegate trace export slow-launch.json --text
+```
+
+Exit codes: 0 written; 2 refused: nothing to export, no such window, the file exists, or a file error; 64 no file, or more than one.
+
+Environment: `PELEGATE_DATA_DIR`, `PI_CODING_AGENT_DIR`.
+
+#### `pelegate trace clear [--text]`
+
+Delete the live trace files, every kept window and what a killed `trace keep` left. Exported files stay. A process that still records starts a new file. A `trace keep` that is running fails with a message.
+
+Options:
+
+- `--text`: Human-readable output instead of JSON.
+
+```sh
+pelegate trace clear --text
+```
+
+Exit codes: 0 nothing is left; 2 something could not be deleted.
+
+Environment: `PELEGATE_DATA_DIR`, `PI_CODING_AGENT_DIR`.
 
 ### Claude Code integration (experimental)
 
@@ -218,7 +285,7 @@ Environment: `PELEGATE_CLI_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, `PELEGATE_CLI_
 
 - Session id (the peer id others address): `PELEGATE_CLI_SESSION_ID`, else `CLAUDE_CODE_SESSION_ID`, else an error. There is deliberately no process-id fallback: it would give each run a new id and leave an inbox behind.
 - Name: `PELEGATE_CLI_NAME`, else `claude-<terminalId>` when the id came from `CLAUDE_CODE_SESSION_ID`, else `cli-<terminalId>` (`-nohc` outside `hc`).
-- Data root (mailboxes, peer inboxes, evidence, locks): `PELEGATE_DATA_DIR` when set (a leading `~` expands, a relative path resolves against the working directory), else `<agent dir>/pelegate/`, where the agent dir is `PI_CODING_AGENT_DIR`, else `~/.pi/agent`, the same place pi sessions use, so the two see each other. Every process of one agent tree must use the same root: the owner forwards its resolved root to children as `PELEGATE_DATA_DIR`. A host-neutral default is deferred (#61). Settings and definitions are configuration, not state, and do not move with it.
+- Data root (mailboxes, peer inboxes, evidence, locks, traces): `PELEGATE_DATA_DIR` when set (a leading `~` expands, a relative path resolves against the working directory), else `<agent dir>/pelegate/`, where the agent dir is `PI_CODING_AGENT_DIR`, else `~/.pi/agent`, the same place pi sessions use, so the two see each other. Every process of one agent tree must use the same root: the owner forwards its resolved root to children as `PELEGATE_DATA_DIR`. A host-neutral default is deferred (#61). Settings and definitions are configuration, not state, and do not move with it.
 - Settings: the `pelegate` key of `<agent dir>/settings.json`, as for the extension. A project `.pi/settings.json` is not applied. `peers.enabled` must be true.
 - `PELEGATE_CLI_DEBUG=1` prints the runtime's debug and info logs to stderr.
 

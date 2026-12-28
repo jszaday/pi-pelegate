@@ -34,6 +34,7 @@ import { childOwner } from "../../src/cli/owner-main.ts";
 import { KINDS } from "../../src/kinds/registry.ts";
 import type { Env, Notifier } from "../../src/ports/runtime.ts";
 import type { HcRunParams } from "../../src/ports/hc.ts";
+import type { TraceSink } from "../../src/ports/trace.ts";
 import { serializeSettings } from "../../src/settings/resolve.ts";
 import { agentLabels } from "../../src/services/shared/hc-labels.ts";
 import { createProcessJournal } from "../../src/store/journal-notifier.ts";
@@ -97,6 +98,8 @@ export interface Options {
   wrapOwner?: (owner: ChildOwner) => ChildOwner;
   /** The settings snapshot in the bootstrap (default: the owner's settings). */
   snapshot?: unknown;
+  /** The recorder of the child's process, as cli/session-main.ts hands it to both sides. */
+  trace?: TraceSink;
 }
 
 /** The wake design under test: the real one, or the wrong one the switch asks for. */
@@ -137,6 +140,7 @@ export async function harness(t: TestContext, openWake: OpenChildWake, options: 
     logger: w.logger,
     notices: agents.notices,
   });
+  const traceSink = options.trace ? { trace: options.trace } : {};
   const runs: HcRunParams[] = [];
   const realRun = w.hc.run.bind(w.hc);
   w.hc.run = async (params, signal) => {
@@ -267,6 +271,7 @@ export async function harness(t: TestContext, openWake: OpenChildWake, options: 
       pelegateVersion,
       settings: w.settings,
       hc: w.hc,
+      ...traceSink,
       realCwd: () => "/work",
       owner: wrapping(
         childOwner({
@@ -282,6 +287,7 @@ export async function harness(t: TestContext, openWake: OpenChildWake, options: 
           cwd: "/work",
           projectTrusted: false,
           hc: w.hc,
+          ...traceSink,
           journal: () => own,
         }),
         wrapOwner,

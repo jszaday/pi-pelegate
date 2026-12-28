@@ -48,6 +48,7 @@ import { FileOwnerPresence } from "../store/owner-presence.ts";
 import { FilePeerInboxCollector } from "../store/peer-gc.ts";
 import { resolveResultRef } from "../store/result-refs.ts";
 import { FileSessionReader } from "../store/session-reader.ts";
+import { sweepTrace } from "../store/trace-sweep.ts";
 import { COMMON_TOOLS } from "../tools/common-registry.ts";
 import { listPeers } from "../tools/list-peers.ts";
 import { messagePeer } from "../tools/message-peer.ts";
@@ -424,6 +425,14 @@ export class OwnerSide {
           recovery: this.recovery,
           notifier,
           journal: stores.journal,
+          traceFiles: {
+            sweep: () =>
+              sweepTrace({
+                dataRoot: stores.dataRoot,
+                settings: () => common.settings,
+                now: () => common.clock.now(),
+              }),
+          },
         })
       : undefined;
     this.peers = input.peerService

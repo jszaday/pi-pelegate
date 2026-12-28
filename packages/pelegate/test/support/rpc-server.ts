@@ -17,6 +17,8 @@ export interface Peer {
 }
 
 export interface Seen {
+  /** The request's id, for a test that answers it later with `send`. */
+  id: number;
   method: string;
   params: unknown;
   peer: Peer;
@@ -121,7 +123,7 @@ export class WireServer {
   }
 
   #handle(peer: Peer, req: { id: number; method: string; params: unknown }): void {
-    const seen: Seen = { method: req.method, params: req.params, peer };
+    const seen: Seen = { id: req.id, method: req.method, params: req.params, peer };
     this.seen.push(seen);
     if (req.method === "events.subscribe") peer.subscribed = true;
     const handler = this.#handlers.get(req.method);

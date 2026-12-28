@@ -259,3 +259,29 @@ test("no command prints the problem and the way to the list, not the whole usage
   assert.match(r.message, /No command given\. Action: run `pelegate --help`/);
   assert.ok(r.message.split("\n").length === 1);
 });
+
+test("trace: each action parses; export takes one file and --from a window", () => {
+  for (const action of ["status", "keep", "clear"])
+    assert.deepEqual(ok(["trace", action]).command, { name: "trace", action });
+  const exported = { name: "trace", action: "export", file: "out.json" };
+  assert.deepEqual(ok(["trace", "export", "out.json"]).command, exported);
+  for (const argv of [
+    ["trace", "export", "out.json", "--from", "w1"],
+    ["trace", "export", "--from", "w1", "out.json", "--text"],
+  ])
+    assert.deepEqual(ok(argv).command, { ...exported, from: "w1" });
+});
+
+test("trace: a missing file, a second one and --from without a window are usage errors with the action", () => {
+  for (const [argv, cause] of [
+    [["trace", "export"], /needs one file to write, got none/],
+    [["trace", "export", "a", "b"], /needs one file to write, got "a b"/],
+    [["trace", "export", "a", "--from"], /`--from` needs the name of a kept window, got nothing/],
+    [["trace", "export", "a", "--from", "--text"], /`--from` needs the name of a kept window/],
+    [["trace", "keep", "a"], /takes no arguments/],
+  ] as const) {
+    const r = bad([...argv]);
+    assert.match(r.message, cause);
+    assert.match(r.message, /Action:/);
+  }
+});

@@ -38,8 +38,15 @@ export function productionDeps(): RootDeps {
     platform: process.platform,
     agentDir: piAgentDir,
     endpointFs: nodeEndpointFs,
-    hcClient: ({ endpoint, settings, logger }) =>
-      createHcClient({ endpoint, env, clock, settings: settings.hc, logger }),
+    hcClient: ({ endpoint, settings, logger, trace }) =>
+      createHcClient({
+        endpoint,
+        env,
+        clock,
+        settings: settings.hc,
+        logger,
+        ...(trace ? { trace } : {}),
+      }),
     host: createNodeLaunchHost(env),
     argv: [...process.argv],
   };

@@ -25,6 +25,10 @@ export type CommandKey =
   | "hook rewake"
   | "hook prompt"
   | "hook stop"
+  | "trace status"
+  | "trace keep"
+  | "trace export"
+  | "trace clear"
   | "version"
   | "help";
 
@@ -39,11 +43,13 @@ export function keyOf(command: Command): CommandKey {
       return command.name;
     case "hook":
       return `hook ${command.action}`;
+    case "trace":
+      return `trace ${command.action}`;
   }
 }
 
 /** Where a command is listed in `pelegate --help`. */
-export type Group = "peer" | "claude" | "other";
+export type Group = "peer" | "trace" | "claude" | "other";
 
 /** An environment variable the CLI reads, described once and referenced by name from the entries. */
 export const ENV_VARS = {
@@ -53,7 +59,7 @@ export const ENV_VARS = {
     "Session id Claude Code sets; used when PELEGATE_CLI_SESSION_ID is unset.",
   PELEGATE_CLI_NAME: "Display name (default: <host>-<terminal id>).",
   PELEGATE_DATA_DIR:
-    "Root of mailboxes, peer inboxes, evidence and locks (default: <agent dir>/pelegate).",
+    "Root of mailboxes, peer inboxes, evidence, locks and traces (default: <agent dir>/pelegate).",
   PI_CODING_AGENT_DIR:
     "Agent directory that holds settings.json and the default data root (default: ~/.pi/agent).",
   PELEGATE_CLI_DEBUG: "Set to 1 to print debug logs to stderr.",
@@ -74,8 +80,10 @@ export const EXIT_MEANINGS = {
 /** One `--name [VALUE]` option of a command. */
 export interface FlagSpec {
   long: string;
-  /** Placeholder for the value, e.g. `N`; the value must be a positive whole number. */
+  /** Placeholder for the value, e.g. `N`; the value must be a positive whole number unless `words` is set. */
   value?: string;
+  /** The value is text: what it is, for the usage error, such as `the name of a kept window`. */
+  words?: string;
   summary: string;
 }
 
@@ -130,6 +138,12 @@ const PEER_ENV = [
   "PELEGATE_CLI_DEBUG",
   "HC_TERMINAL_ID",
   "HC_TERMINAL_SOCKET",
+] as const satisfies readonly EnvName[];
+
+/** The trace commands work on files: they need no session and no hc. */
+const TRACE_ENV = [
+  "PELEGATE_DATA_DIR",
+  "PI_CODING_AGENT_DIR",
 ] as const satisfies readonly EnvName[];
 
 const timeoutMs = (input: ParsedInput, fallback: number): number => {
@@ -344,6 +358,91 @@ const SPECS = {
     env: PEER_ENV,
     build: () => ({ command: { name: "hook", action: "stop" } }),
   },
+  "trace status": {
+    key: "trace status",
+    path: ["trace", "status"],
+    args: "",
+    summary: "Show whether agents record a trace, and what is recorded",
+    description:
+      "Show whether `trace.enabled` is on in your settings, then what the files hold: their size, the time they cover, the processes, the operations that were lost, and the kept windows. A session reads the setting when it starts, so one that already runs goes on as it began, and a delegated agent does as its owner.",
+    group: "trace",
+    flags: [],
+    text: true,
+    examples: ["pelegate trace status --text"],
+    exitCodes: { [EXIT_OK]: "printed", [EXIT_SERVICE]: "the trace files cannot be listed" },
+    env: TRACE_ENV,
+    build: () => ({ command: { name: "trace", action: "status" } }),
+  },
+  "trace keep": {
+    key: "trace keep",
+    path: ["trace", "keep"],
+    args: "",
+    summary: "Keep what is recorded now from being deleted",
+    description:
+      "Keep the trace files of all processes as they are now, and print the directory that holds them. It takes a little longer than `trace.flushMs`, so that what the processes still have in memory gets in. A kept window stays until `pelegate trace clear`; at most `trace.keptMax` are kept. It holds ids, process ids and times and is not made to be shared: export it for that.",
+    group: "trace",
+    flags: [],
+    text: true,
+    examples: ["pelegate trace keep --text"],
+    exitCodes: {
+      [EXIT_OK]: "kept",
+      [EXIT_SERVICE]: "refused: nothing recorded, too many windows, no hard links, or a file error",
+    },
+    env: TRACE_ENV,
+    build: () => ({ command: { name: "trace", action: "keep" } }),
+  },
+  "trace export": {
+    key: "trace export",
+    path: ["trace", "export"],
+    args: "<file>",
+    summary: "Write one file that Perfetto opens (ui.perfetto.dev)",
+    description:
+      "Write what is recorded now, or a kept window, to <file> in the Chrome JSON format, which https://ui.perfetto.dev opens. An existing file is refused. The file is made to be shared: it holds no ids, process ids, paths, labels or clock times. It still shows how many agents ran and when they worked, relative to each other.",
+    group: "trace",
+    flags: [
+      {
+        long: "--from",
+        value: "WINDOW",
+        words: "the name of a kept window",
+        summary: "Export this kept window (its name or directory) instead of the live files.",
+      },
+    ],
+    text: true,
+    examples: ["pelegate trace export slow-launch.json --text"],
+    exitCodes: {
+      [EXIT_OK]: "written",
+      [EXIT_SERVICE]:
+        "refused: nothing to export, no such window, the file exists, or a file error",
+      [EXIT_USAGE]: "no file, or more than one",
+    },
+    env: TRACE_ENV,
+    build: ({ flags, positionals }) => {
+      const [file, ...more] = positionals;
+      if (file === undefined || file === "" || more.length > 0)
+        return {
+          error: `\`trace export\` needs one file to write, got ${positionals.length === 0 ? "none" : JSON.stringify(positionals.join(" "))}. Action: run \`pelegate trace export <file>\`; quote a name that has spaces.`,
+        };
+      const from = flags.get("--from");
+      return {
+        command: { name: "trace", action: "export", file, ...(from === undefined ? {} : { from }) },
+      };
+    },
+  },
+  "trace clear": {
+    key: "trace clear",
+    path: ["trace", "clear"],
+    args: "",
+    summary: "Delete all trace files and kept windows",
+    description:
+      "Delete the live trace files, every kept window and what a killed `trace keep` left. Exported files stay. A process that still records starts a new file. A `trace keep` that is running fails with a message.",
+    group: "trace",
+    flags: [],
+    text: true,
+    examples: ["pelegate trace clear --text"],
+    exitCodes: { [EXIT_OK]: "nothing is left", [EXIT_SERVICE]: "something could not be deleted" },
+    env: TRACE_ENV,
+    build: () => ({ command: { name: "trace", action: "clear" } }),
+  },
   version: {
     key: "version",
     path: ["version"],
@@ -375,12 +474,16 @@ const SPECS = {
   },
 } as const satisfies Record<CommandKey, CommandSpec>;
 
-/** The listing order: peer commands, then the Claude Code group, then the rest. */
+/** The listing order: peer commands, the trace, then the Claude Code group, then the rest. */
 const ORDER: readonly CommandKey[] = [
   "whoami",
   "peers",
   "message",
   "watch",
+  "trace status",
+  "trace keep",
+  "trace export",
+  "trace clear",
   "mcp",
   "hook settings",
   "hook mcp-config",
@@ -402,6 +505,11 @@ export function findCommand(path: readonly string[]): CommandSpec | undefined {
 
 /** Words that open a command group (`hook`), with the group's own page text. */
 export const PARENTS: Readonly<Record<string, { summary: string; description: string }>> = {
+  trace: {
+    summary: "What each agent process did and how long it took",
+    description:
+      "What each agent process did and how long it took. Recording is off until `trace.enabled` is on in your settings. These commands need no session and no hc.",
+  },
   hook: {
     summary: "Claude Code hook plumbing",
     description:

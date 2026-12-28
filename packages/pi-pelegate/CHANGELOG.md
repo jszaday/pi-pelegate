@@ -7,6 +7,7 @@ All notable changes to this project are documented in this file. The format foll
 ### Added
 
 - A delegated Claude Code child can delegate: a `harness: claude` definition may list `agents`, under the same depth and scope limits as a pi child. The child is told how, and its result is held until its agents have reported. It can start only bundled and global definitions, not a project's, and refuses a name that a project definition file defines, so that a project's restriction is not dropped. A definition whose tool fields take `delegate_agent` away gets no agents to start, and `list_agents` warns when `tools: []` or `noTools` does that to a definition that lists `agents`. If the child's Stop hook cannot record a turn, the request stays open until another turn ends and the owner is not told. A child starting an agent, messaging it and stopping the tree passed one live check; the refusal of project names has not been run live. (#76)
+- `pelegate trace` shows why a launch or a call was slow (#482). With `trace.enabled`, which is off by default, each agent process records its operations and their times in files under the data root that only you can read; they hold ids and times, but no prompts, labels, paths or messages. `pelegate trace keep` saves the recent history, `export` writes a file for [Perfetto](https://ui.perfetto.dev) without the ids, `status` and `clear` show and delete what is there. See "Recording a trace" in `docs/usage.md`.
 
 ### Changed
 

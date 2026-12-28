@@ -1,11 +1,13 @@
-// The periodic retention sweep (design section 4.6): runs `Recovery.collectGarbage`, then the
-// journal's dead-series removal when the root passes the process journal, every
-// `mailbox.gcIntervalMs`, once soon after start so a short-lived session still cleans up, and
-// reports issues to the owner. Single flight: a sweep still running skips the next tick.
+// The periodic retention sweep (design section 4.6): deletes old trace files when the root passes
+// their sweeper, runs `Recovery.collectGarbage`, then the journal's dead-series removal when the root
+// passes the process journal, every `mailbox.gcIntervalMs`, once soon after start so a short-lived
+// session still cleans up, and reports issues to the owner. Single flight: a sweep still running skips
+// the next tick.
 
 import type { JournalSweeper } from "../ports/journal-sweep.ts";
 import type { Notifier } from "../ports/runtime.ts";
 import type { Lifecycle, Recovery } from "../ports/services.ts";
+import type { TraceSweeper } from "../ports/trace-sweep.ts";
 import type { CommonDeps } from "./shared/deps.ts";
 import { isAbortError } from "./shared/abort.ts";
 import { LifecycleGuard } from "./shared/lifecycle-guard.ts";
@@ -21,6 +23,8 @@ export interface RetentionDeps extends CommonDeps {
    * its writer dead, so it is not behind the store-wide lease that one session of any host takes.
    */
   journal?: Pick<JournalSweeper, "sweep">;
+  /** The deletion of old trace files (docs/design-trace.md, section 3), also while recording is off. */
+  traceFiles?: TraceSweeper;
 }
 
 export class RetentionLifecycle implements Lifecycle {
@@ -70,11 +74,13 @@ export class RetentionLifecycle implements Lifecycle {
 
   async #run(guard: LifecycleGuard): Promise<void> {
     try {
+      // First, so that a failing collection does not keep trace files past their age.
+      const traceIssues = this.#sweepTraceFiles();
       const report = await traced(this.#d, "retention", "sweep", () =>
         this.#d.recovery.collectGarbage(guard.signal),
       );
       if (guard.disposed) return;
-      const current = new Set(report.issues);
+      const current = new Set([...report.issues, ...traceIssues]);
       for (const issue of await this.#sweepJournal(guard)) current.add(issue);
       if (guard.disposed) return;
       for (const issue of current)
@@ -88,6 +94,18 @@ export class RetentionLifecycle implements Lifecycle {
     } finally {
       this.#running = false;
     }
+  }
+
+  /** At most one issue, with the same text while the cause stays, so that it alerts once. */
+  #sweepTraceFiles(): string[] {
+    try {
+      if (!this.#d.traceFiles?.sweep().failed) return [];
+    } catch {
+      // Reported below: the rest of the pass does not depend on it.
+    }
+    return [
+      "Some old trace files could not be deleted; they stay until a later sweep. Check the permissions of the trace directory under the data root, or run `pelegate trace clear`.",
+    ];
   }
 
   /** The journal's issues, or one issue when the pass itself failed; an abort propagates. */

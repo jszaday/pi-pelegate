@@ -24,6 +24,7 @@ import {
   ownerWakeKey,
 } from "../adapters/claude-owner-notifier.ts";
 import { createNodeLaunchHost, nodeEndpointFs, nodeIds } from "../adapters/host.ts";
+import { parseChildIdentity } from "../adapters/env-reader.ts";
 import { resolveHostIdentity } from "../adapters/host-identity.ts";
 import { BUNDLED_AGENTS_DIR } from "../definitions/bundled.ts";
 import { KINDS } from "../kinds/registry.ts";
@@ -37,7 +38,8 @@ import { FileEvidenceStore } from "../store/evidence.ts";
 import { createProcessJournal } from "../store/journal-notifier.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
 import { FilePeerInboxCollector } from "../store/peer-gc.ts";
-import type { Command, OutputMode } from "./args.ts";
+import type { TraceRecorder } from "../store/trace-recorder.ts";
+import type { OutputMode, RuntimeCommand } from "./args.ts";
 import type { ChildContext } from "./child-main.ts";
 import type { ChildMcp } from "./child-mcp.ts";
 import { resolveName, type CliSession } from "./config.ts";
@@ -48,7 +50,7 @@ import type { RewakeIo } from "./hook.ts";
 
 /** What `main.ts` resolved before it imported this module. */
 export interface SessionInput {
-  command: Command;
+  command: RuntimeCommand;
   output: OutputMode;
   env: Env;
   /** The PELEGATE_* child contract is in the environment. */
@@ -117,6 +119,50 @@ function journalNotifier(o: {
   });
 }
 
+/**
+ * This process's recorder (docs/design-trace.md), or undefined when it does not record. Hooks and
+ * `whoami` never do. Under the child contract the owner's settings decide, whatever this user's say.
+ * The module is loaded only when it may be needed, so that a resident `hook rewake` does not pay for it.
+ */
+async function openSessionTrace(
+  input: SessionInput,
+  settings: Settings,
+  logger: Logger,
+  terminalId: string | undefined,
+): Promise<TraceRecorder | undefined> {
+  const { command, env, childMode, clock, cwd, agentDir, dataRoot } = input;
+  if (command.name === "hook" || command.name === "whoami") return undefined;
+  if (!childMode && !settings.trace.enabled) return undefined;
+  const { openTrace, ownerTraceSettings } = await import("../store/trace-root.ts");
+  let recordBy: Settings | undefined = settings;
+  let agent: { run: string; depth: number } | undefined;
+  if (childMode) {
+    const { sessionId } = input.session;
+    const parsed = parseChildIdentity(env, { sessionId, cwd, agentDir, dataRoot });
+    if (!parsed.ok) return undefined; // the command itself reports a broken contract
+    const { depth, child } = parsed.value;
+    agent = { run: child.runId, depth };
+    const { mailbox, runId } = child;
+    recordBy = ownerTraceSettings({ dataRoot, mailbox, runId, settings, clock });
+  }
+  if (recordBy === undefined) return undefined;
+  const from = recordBy;
+  const server = command.name === "mcp";
+  return openTrace({
+    dataRoot,
+    settings: () => from,
+    clock,
+    role: !server ? "command" : agent ? "child" : "owner",
+    ...(server && agent ? { ...agent, terminal: terminalId } : {}),
+    // An agent reads the error output of a command that it runs.
+    ...(server ? { logger } : {}),
+    hostId: () => {
+      const host = resolveHostIdentity(env, hostname(), homedir());
+      return host.ok ? host.hostId : undefined;
+    },
+  });
+}
+
 /** Runs one command over the concrete runtime and returns its exit code. */
 export async function runSession(input: SessionInput): Promise<number> {
   const { command, output, env, childMode, clock, cwd, agentDir, dataRoot } = input;
@@ -155,7 +201,18 @@ export async function runSession(input: SessionInput): Promise<number> {
     },
     nodeEndpointFs,
   );
-  const hc = createHcClient({ endpoint, env, clock, settings: settings.hc, logger });
+  // Before the client, so that its first call is recorded. A process that exits at once, as a child's
+  // server does on SIGTERM, closes it through the recorder's own exit handler.
+  const trace = await openSessionTrace(input, settings, logger, endpoint.callerTerminalId);
+  const traceSink = trace ? { trace } : {};
+  const hc = createHcClient({
+    endpoint,
+    env,
+    clock,
+    settings: settings.hc,
+    logger,
+    ...traceSink,
+  });
   const name = resolveName(env, input.session.host, endpoint.callerTerminalId);
   const { sessionId } = input.session;
   if (childMode && command.name === "mcp") {
@@ -174,12 +231,14 @@ export async function runSession(input: SessionInput): Promise<number> {
             : {}),
         },
         hc,
+        ...traceSink,
         logger,
         settings,
         version,
       });
     } finally {
       await hc.close();
+      trace?.close();
     }
   }
   const journal = journalNotifier({
@@ -228,7 +287,7 @@ export async function runSession(input: SessionInput): Promise<number> {
     clock,
     ids: nodeIds,
     logger,
-    trace: NO_TRACE,
+    trace: trace ?? NO_TRACE,
     settings,
     identity,
     pelegateVersion: version,
@@ -310,6 +369,7 @@ export async function runSession(input: SessionInput): Promise<number> {
               settings,
               identity,
               hc,
+              ...traceSink,
               hcEndpoint: endpoint.socketPath,
               peers,
               projectTrusted,
@@ -354,6 +414,7 @@ export async function runSession(input: SessionInput): Promise<number> {
   } finally {
     journal.close();
     await hc.close();
+    trace?.close();
   }
 }
 
@@ -362,11 +423,13 @@ async function serveChildMcp(deps: {
   ctx: ChildContext;
   mainPath: string;
   hc: HcBackend;
+  trace?: TraceRecorder;
   logger: Logger;
   settings: Settings;
   version: string;
 }): Promise<number> {
   const { ctx, logger, version } = deps;
+  const traceSink = deps.trace ? { trace: deps.trace } : {};
   const [{ openChildMcp, watchChildShutdown }, { createMcpServer, serveLines }] = await Promise.all(
     [import("./child-mcp.ts"), import("./mcp.ts")],
   );
@@ -395,6 +458,7 @@ async function serveChildMcp(deps: {
       pelegateVersion: version,
       settings: deps.settings,
       hc: deps.hc,
+      ...traceSink,
       realCwd: () => nodeEndpointFs.realpath(ctx.cwd),
       notices: (settings) => journalOver(settings).notices,
       ...(ownerMain
@@ -410,6 +474,7 @@ async function serveChildMcp(deps: {
               // TODO(#77): a child loads no project definitions.
               projectTrusted: false,
               hc: deps.hc,
+              ...traceSink,
               journal: () => journalOver(() => deps.settings),
             }),
           }
