@@ -255,6 +255,10 @@ export function childEnv(
   // Without PELEGATE_HOST_ID the identifier is a file under it, so it is as little a choice.
   const stateHome = input.ownerEnv.XDG_STATE_HOME;
   if (stateHome !== undefined) env.XDG_STATE_HOME = stateHome;
+  // Which Claude Code profile (account, permissions, hooks) the owner uses. A pi child runs no
+  // Claude Code itself; it only carries the choice on to the Claude children it starts.
+  const profile = input.ownerEnv.CLAUDE_CONFIG_DIR;
+  if (profile !== undefined) env.CLAUDE_CONFIG_DIR = profile;
   if (!claude) {
     env.PI_CODING_AGENT_DIR = input.agentDir;
     env.PI_PROGRAM_STATUS = "1";

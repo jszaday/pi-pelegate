@@ -42,6 +42,7 @@ One definition file can now serve both pi and Claude Code, and you choose the ha
 
 - A pi child no longer loads the settings, agent definitions, skills or extensions of a project that its owner does not trust. `AGENTS.md` and `CLAUDE.md` are still read.
 - A delegated Claude Code child keeps its own pelegate variables in its hooks and MCP server, whatever the settings of the project it works in.
+- `CLAUDE_CONFIG_DIR` now reaches every level of agents, so a Claude Code child that a pi child starts uses the same profile as the owner. No other variable is added with it.
 - Interrupts on pi are no longer lost or misreported: a second one no longer replaces the first, a run ending normally no longer drops the text, you are told when a restarted child could not deliver it, and applied ones are no longer listed as unacknowledged (#160, #432, #466, #468, #478).
 - A steer or reply to a pi child is no longer lost when the child is interrupted before its model saw it: it reaches the child ahead of the interrupt's text, and if the run is aborted with no interrupt, you are told that it was not delivered, or, where another extension may have rewritten it, that it may not have been. Nor is the second of two steers to an idle child with an open request lost any more.
 - A Claude Code child can now be interrupted and continued. In rare cases the text arrives twice, or is lost before Claude Code takes it in; if you are told it is unread and nothing happens, type a prompt in its terminal, or stop it and start a new agent (#71, #484).

@@ -172,6 +172,24 @@ test("a Claude child is told whether its owner trusts the project, and only by t
   }
 });
 
+test("CLAUDE_CONFIG_DIR reaches a pi child and the Claude children below it, alone", () => {
+  const launch = { envPassthrough: [] };
+  const ownerEnv = {
+    CLAUDE_CONFIG_DIR: "/home/o/.claude-work",
+    CLAUDE_CODE_OAUTH_TOKEN: "token",
+    ANTHROPIC_AUTH_TOKEN: "token",
+  };
+  const pi = buildLaunch(input({ ownerEnv }, launch)).params;
+  assert.equal(pi.env.CLAUDE_CONFIG_DIR, "/home/o/.claude-work");
+  assert.match(pi.argv[2]!, /CLAUDE_CONFIG_DIR=\$\{CLAUDE_CONFIG_DIR\}/);
+  assert.ok(!("CLAUDE_CODE_OAUTH_TOKEN" in pi.env) && !("ANTHROPIC_AUTH_TOKEN" in pi.env));
+  // The level below: what the pi child has is what its own Claude child is started with.
+  const below = childEnv(input({ harness: "claude", ownerEnv: pi.env }, launch)).env;
+  assert.equal(below.CLAUDE_CONFIG_DIR, "/home/o/.claude-work");
+  // Control: an owner on the default profile sets nothing.
+  assert.ok(!("CLAUDE_CONFIG_DIR" in buildLaunch(input({ ownerEnv: {} }, launch)).params.env));
+});
+
 test("the owner model is added only when the plan did not choose one (D1)", () => {
   const withPlan = buildLaunch(
     input(
