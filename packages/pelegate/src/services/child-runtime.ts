@@ -135,6 +135,9 @@ export interface RetirementHost {
 }
 
 const NOTICE_BACKOFF = 2; // pelegate-protocol: growth of the delay between failed notice writes
+/** How to send a lost interrupt again. Read at any later time, by the owner of either harness. */
+const RESEND =
+  "with interrupt_agent while the request is open, or as a new request with resume_agent (delegate_agent for a Claude Code agent, which cannot be resumed) once it has ended";
 const SELECTION_STATE_DIVISOR = 2; // pelegate-protocol: the handoff selection's share of state.json, the rest stays for the runtime
 
 /** The mailbox record version this build reads and writes (ports/records.ts `RecordVersion`). */
@@ -787,7 +790,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         existing.activeRequestId !== undefined && this.#resultLogged(existing.activeRequestId)
           ? existing.activeRequestId
           : undefined;
-      const notice = this.#droppedInterruptNotice(existing);
+      const notice = this.#droppedInterruptNotice(existing, existing.resultError !== undefined);
       this.#mutate((s) => {
         let next: AgentState = {
           ...s,
@@ -938,12 +941,15 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
    */
   #droppedInterruptNotice(
     state: AgentState,
+    closing: boolean,
     why = "This agent restarted while your interrupt was pending.",
   ): AgentState["interruptNotice"] {
     const marker = state.pendingInterrupt;
     if (!marker) return undefined;
     try {
-      const marked = (id: string) => this.#deps.store.isProcessed(this.#mailbox, "child", id);
+      // Nothing is delivered again for a request that is being closed, marked or not.
+      const marked = (id: string) =>
+        closing || this.#deps.store.isProcessed(this.#mailbox, "child", id);
       const redelivered = !marked(marker.recordId);
       const earlier = (marker.earlier ?? []).filter(marked);
       if (redelivered && earlier.length === 0) return undefined;
@@ -955,11 +961,9 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         ? `The latest one is delivered again if the request is still open, but the text of each earlier one ${fate}.`
         : `Its text ${fate}.${earlier.length > 0 ? " The same holds for the earlier interrupts sent with it." : ""}`;
       // Read at any later time: the request may have ended by then.
-      const how =
-        "with interrupt_agent while the request is open, or with resume_agent as a new request once it has ended";
       const action = unsent
-        ? `It is not replayed. If it still applies, send it again: ${how}.`
-        : `It is not sent again, but a copy already handed to the session may still arrive: check with inspect_agent before you send it again, ${how}.`;
+        ? `It is not replayed. If it still applies, send it again: ${RESEND}.`
+        : `It is not sent again, but a copy already handed to the session may still arrive: check with inspect_agent before you send it again, ${RESEND}.`;
       return {
         requestId: marker.requestId,
         text: `${why} ${lost} ${action}`,
@@ -2051,7 +2055,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     const notice = {
       requestId,
       text: boundText(
-        `Your interrupt was not applied: its text could not be sent to this agent, and the result of the request is from the run without it. If it still applies, send it again: with interrupt_agent while the request is open, or as a new request with resume_agent once it has ended. Cause: ${cause}`,
+        `Your interrupt was not applied: its text could not be sent to this agent, and the result of the request is from the run without it. If it still applies, send it again: ${RESEND}. Cause: ${cause}`,
         this.#settings.mailbox.payloadLimitBytes,
       ),
     };
@@ -2255,6 +2259,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         state &&
         this.#droppedInterruptNotice(
           state,
+          true,
           "The result of the request could not be saved while your interrupt was pending.",
         );
       this.#mutate((s) => ({

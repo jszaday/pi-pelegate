@@ -36,7 +36,11 @@ function scenarios(wake: OpenChildWake): void {
     assert.equal(h.store.readState(h.mailbox)!.activeRequestId, h.requestId, "still open");
     const notices = h.messages().map((m) => m.text);
     assert.equal(notices.length, 1);
-    assert.match(notices[0]!, /restarted.*delivered.*interrupt_agent/s);
+    // This child is a Claude Code one, which resume_agent refuses.
+    assert.match(
+      notices[0]!,
+      /restarted.*delivered.*interrupt_agent.*delegate_agent for a Claude Code/s,
+    );
     await h.stop("final");
     h.verdict("final");
   });

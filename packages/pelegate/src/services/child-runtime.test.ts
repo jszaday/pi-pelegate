@@ -924,48 +924,61 @@ test("interrupt #468: no notice for a request the start ends because its result 
   assert.deepEqual(fx.owner(), []);
 });
 
-test("interrupt #468: a restart during the result retries still says the text was not sent", async (t) => {
-  const session = new FlakySession("child-session");
-  const fx = await fixture(t, { session });
-  ready(fx.startup);
-  session.idle = false;
-  await fx.send.interrupt(fx.firstRequest, "go elsewhere");
-  await fx.rt.poll();
-  session.failSends = Number.MAX_SAFE_INTEGER;
-  fx.faults.appendResult = Number.MAX_SAFE_INTEGER;
-  await fx.settle({ aborted: true });
-  // Stop at the first failed result write: the retries are still running.
-  const { childRetryMs } = fx.rt.effectiveSettings().mailbox;
-  for (let i = 0; i < 20 && !fx.state().resultError; i++) {
-    await fx.w.clock.advanceAsync(childRetryMs);
-    await fx.rt.whenIdle();
-  }
-  assert.ok(fx.state().pendingInterrupt, "the marker is still there");
-  fx.faults.appendResult = 0;
-  await reload(t, fx);
-  assert.equal(fx.state().activeRequestId, undefined);
-  const notices = fx.owner() as OwnerMessageRecord[];
-  assert.equal(notices.length, 1);
-  assert.match(notices[0]!.text, /restarted.*may not have been delivered.*resume_agent/s);
-});
+for (const mark of ["saved", "still owed"] as const)
+  test(`interrupt #468: a restart during the result retries still says the text was not sent (mark ${mark})`, async (t) => {
+    const session = new FlakySession("child-session");
+    const fx = await fixture(t, { session });
+    ready(fx.startup);
+    session.idle = false;
+    if (mark === "still owed")
+      fx.w.store.markProcessed = async () => {
+        throw new Error("the sequence lock is busy");
+      };
+    await fx.send.interrupt(fx.firstRequest, "go elsewhere");
+    await fx.rt.poll();
+    session.failSends = Number.MAX_SAFE_INTEGER;
+    fx.faults.appendResult = Number.MAX_SAFE_INTEGER;
+    await fx.settle({ aborted: true });
+    // Stop at the first failed result write: the retries are still running.
+    const { childRetryMs } = fx.rt.effectiveSettings().mailbox;
+    for (let i = 0; i < 20 && !fx.state().resultError; i++) {
+      await fx.w.clock.advanceAsync(childRetryMs);
+      await fx.rt.whenIdle();
+    }
+    assert.ok(fx.state().pendingInterrupt, "the marker is still there");
+    fx.faults.appendResult = 0;
+    await reload(t, fx);
+    assert.equal(fx.state().activeRequestId, undefined);
+    const notices = fx.owner() as OwnerMessageRecord[];
+    assert.equal(notices.length, 1);
+    assert.match(notices[0]!.text, /restarted.*may not have been delivered.*resume_agent/s);
+  });
 
-test("interrupt #468: result retries that run out say that an unsent interrupt was not delivered", async (t) => {
-  const session = new FlakySession("child-session");
-  const fx = await fixture(t, { session });
-  ready(fx.startup);
-  session.idle = false;
-  await fx.send.interrupt(fx.firstRequest, "go elsewhere");
-  await fx.rt.poll();
-  session.failSends = Number.MAX_SAFE_INTEGER;
-  fx.faults.appendResult = Number.MAX_SAFE_INTEGER;
-  await fx.settle({ aborted: true });
-  await exhaustSends(fx);
-  await exhaustSends(fx);
-  assert.equal(fx.state().activeRequestId, undefined, "given up");
-  const notices = fx.owner() as OwnerMessageRecord[];
-  assert.equal(notices.length, 1);
-  assert.match(notices[0]!.text, /could not be saved.*may not have been delivered.*resume_agent/s);
-});
+for (const mark of ["saved", "still owed"] as const)
+  test(`interrupt #468: result retries that run out say that an unsent interrupt was not delivered (mark ${mark})`, async (t) => {
+    const session = new FlakySession("child-session");
+    const fx = await fixture(t, { session });
+    ready(fx.startup);
+    session.idle = false;
+    if (mark === "still owed")
+      fx.w.store.markProcessed = async () => {
+        throw new Error("the sequence lock is busy");
+      };
+    await fx.send.interrupt(fx.firstRequest, "go elsewhere");
+    await fx.rt.poll();
+    session.failSends = Number.MAX_SAFE_INTEGER;
+    fx.faults.appendResult = Number.MAX_SAFE_INTEGER;
+    await fx.settle({ aborted: true });
+    await exhaustSends(fx);
+    await exhaustSends(fx);
+    assert.equal(fx.state().activeRequestId, undefined, "given up");
+    const notices = fx.owner() as OwnerMessageRecord[];
+    assert.equal(notices.length, 1);
+    assert.match(
+      notices[0]!.text,
+      /could not be saved.*may not have been delivered.*resume_agent/s,
+    );
+  });
 
 test("interrupt #468: a redelivered interrupt does not hide the earlier text the restart drops", async (t) => {
   const fx = await fixture(t);
@@ -3457,6 +3470,21 @@ for (const held of ["whose own interrupt failed", "ending after a sent interrupt
     assert.equal(notices.length, fails ? 2 : 1, "each text that was lost is reported");
     for (const notice of notices) assert.match(notice.text, /was not applied/);
   });
+
+test("interrupt #478: an aborted run that is held is not kept as a report", async (t) => {
+  const session = new FlakySession("child-session");
+  let working = true;
+  const fx = await fixture(t, { session, deps: { shouldDeferSettle: () => working } });
+  ready(fx.startup);
+  session.idle = false;
+  await fx.settle({ aborted: true, finalText: "half an answer" });
+  assert.equal(fx.results().length, 0);
+  working = false;
+  await failInterrupt(fx, session);
+  const [result] = fx.results() as ResultRecord[];
+  assert.equal(result!.outcome, "interrupted");
+  assert.deepEqual(fx.owner(), [], "no report was kept, so none is said to be handed back");
+});
 
 test("interrupt #478: the run that a sent interrupt replaced is not reported for the next one", async (t) => {
   const session = new FlakySession("child-session");
