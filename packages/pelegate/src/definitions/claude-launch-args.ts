@@ -18,7 +18,7 @@ import {
 } from "./agent-definitions.ts";
 
 /** pi's built-in tool names, as Claude Code tools. */
-const PI_TOOLS: ReadonlyMap<string, string> = new Map([
+export const PI_TOOLS: ReadonlyMap<string, string> = new Map([
   ["read", "Read"],
   ["bash", "Bash"],
   ["edit", "Edit"],

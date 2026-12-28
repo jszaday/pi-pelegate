@@ -1249,7 +1249,12 @@ export class Delegation implements DelegationService {
       });
       const launched = launchModel(built.params.argv);
       if (launched !== undefined) r.launchedModel = launched;
-      warnings = [...target.task.warnings, ...(target.notes ?? []), ...built.warnings];
+      warnings = [
+        ...target.task.warnings,
+        ...(target.notes ?? []),
+        ...(r.plan.warnings ?? []),
+        ...built.warnings,
+      ];
       // The child claims the mailbox as its first act (child-runtime), so the owner's startup
       // claim must be gone before the terminal exists. The state and request are already written,
       // so another owner process sees the label as taken; #inFlight covers this process.

@@ -36,6 +36,7 @@ import {
 import { claudeDefinitionProblems, claudeInheritedModel } from "./claude-launch-args.ts";
 import { definitionLaunchArgs } from "./launch-args.ts";
 import { assertModelOverrideAllowed } from "./model-overrides.ts";
+import { piToolRemovals } from "./pi-tool-removals.ts";
 
 const BODY_FILE_REFERENCE =
   sep === "\\"
@@ -55,7 +56,7 @@ export interface DefinitionCatalogOptions {
   source: DefinitionSource;
   /** pi's own parser, passed in by the root (definitions/ may not import pi). */
   parseFrontmatter: FrontmatterParser;
-  getSettings(): Pick<Settings, "delegation">;
+  getSettings(): Pick<Settings, "delegation"> & Partial<Pick<Settings, "tools">>;
   /** Extra user-global roots below `source.roots().global` in precedence (e.g. herdsman's old location). */
   extraGlobalRoots?(cwd: string): readonly string[];
   /** Context files visible from a cwd; used when a definition inherits only part of them. */
@@ -209,6 +210,15 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
     }
   }
 
+  /** For judging removals; an owner that cannot list its tools only loses that check. */
+  function ownerToolNames(): readonly string[] | undefined {
+    try {
+      return options.ownerTools?.().held;
+    } catch {
+      return undefined;
+    }
+  }
+
   async function list(cwd: string, signal?: AbortSignal): Promise<DefinitionListing> {
     const maxFile = options.getSettings().delegation.definitionFileMaxBytes;
     const roots = source.roots(cwd);
@@ -244,6 +254,21 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
         warnings.push(
           `${definition.path}: ${problem} Launching it ${always.has(problem) ? "will fail" : "will fail, except at delegation.maxAgentDepth"}.`,
         );
+    }
+    const namePrefix = options.getSettings().tools?.namePrefix;
+    for (const definition of effective.filter(definitionEnabled)) {
+      const judge = (judged: AgentDefinition) =>
+        piToolRemovals(judged, options.requiredTools?.(judged) ?? [], {
+          ...(namePrefix === undefined ? {} : { namePrefix }),
+          ownerTools: ownerToolNames,
+        });
+      const { problems, warnings: unknown } = judge(definition);
+      const always = new Set(judge(asLeaf(definition)).problems);
+      for (const problem of problems)
+        warnings.push(
+          `${definition.path}: ${problem} Launching it ${always.has(problem) ? "will fail" : "will fail, except at delegation.maxAgentDepth"}.`,
+        );
+      warnings.push(...unknown.map((warning) => `${definition.path}: ${warning}`));
     }
     for (const definition of effective.filter(definitionEnabled)) {
       const { agents, noTools, tools, excludeTools } = definition.frontmatter;
@@ -308,7 +333,8 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
       ownerTools: () => options.ownerTools?.(),
       requiredTools,
     });
-    const { delegation } = options.getSettings();
+    const { delegation, tools: toolSettings } = options.getSettings();
+    const namePrefix = toolSettings?.namePrefix;
     if (request.model !== undefined) assertModelOverrideAllowed(request.model, delegation);
     if (request.thinking !== undefined && !isThinkingLevel(request.thinking))
       throw new Error(
@@ -360,9 +386,16 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
         ...(contextFiles === undefined ? {} : { contextFiles }),
         skillPaths: skillRefs.map((skill) => skill.path),
         requiredTools,
+        ...(namePrefix === undefined ? {} : { namePrefix }),
+        ownerTools: ownerToolNames,
+      });
+      const { warnings } = piToolRemovals(definition, requiredTools, {
+        ...(namePrefix === undefined ? {} : { namePrefix }),
+        ownerTools: ownerToolNames,
       });
       return {
         args,
+        ...(warnings.length ? { warnings } : {}),
         approvalTools: approvalToolNames(definition.frontmatter),
         ...(expansion === undefined ? {} : { approvalExpansion: expansion }),
         ...(claude ? { inheritedModel: claudeInheritedModel } : {}),

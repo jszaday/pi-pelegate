@@ -63,6 +63,52 @@ const KNOWN_FIELDS = new Set<string>(DEFINITION_FIELDS);
 /** The delegation tool a definition needs in its tool policy to delegate onward. */
 export const DELEGATION_TOOL = "delegate_agent";
 
+/** The tools a child needs to talk to its owner, without `tools.namePrefix`. */
+const PELEGATE_CHILD_TOOLS: readonly string[] = [
+  "whoami",
+  "await_owner",
+  "notify_owner",
+  "attach_handoff",
+];
+
+/** pelegate's tool names without `tools.namePrefix`; a parity test checks them against the registries. */
+export const PELEGATE_TOOLS: readonly string[] = [
+  DELEGATION_TOOL,
+  "resume_agent",
+  "steer_agent",
+  "interrupt_agent",
+  "reply_agent",
+  "answer_tool_call",
+  "stop_agent",
+  "inspect_agent",
+  "read_agent_transcript",
+  "read_evidence",
+  "list_agents",
+  "list_peers",
+  "message_peer",
+  ...PELEGATE_CHILD_TOOLS,
+];
+
+/**
+ * The names a removal of `name` covers. A definition may name pelegate's tools without
+ * `tools.namePrefix`, so such a name also removes the registered one.
+ */
+export function removedToolNames(name: string, namePrefix: string): string[] {
+  return namePrefix && PELEGATE_TOOLS.includes(name) ? [name, `${namePrefix}${name}`] : [name];
+}
+
+/** Why a definition cannot take `name`, one of the child's required tools, away. */
+export function requiredRemovalProblem(
+  definition: AgentDefinition,
+  name: string,
+  namePrefix: string,
+): string {
+  const advice = PELEGATE_CHILD_TOOLS.some((tool) => `${namePrefix}${tool}` === name)
+    ? ""
+    : `; to keep the child from starting agents, exclude ${DELEGATION_TOOL}`;
+  return `agent ${definition.name} excludeTools cannot remove required tool ${JSON.stringify(name)}: every child keeps the tools it talks to its owner with, and a child that may delegate keeps the tools that run its agents. Delete that entry from excludeTools${advice}.`;
+}
+
 /** Frontmatter keys no pelegate version reads; they are kept but reported once per file. */
 export function unknownFrontmatterFields(frontmatter: DefinitionFrontmatter): string[] {
   return Object.keys(frontmatter).filter((field) => !KNOWN_FIELDS.has(field));
@@ -515,6 +561,7 @@ export interface ConfiguredToolPolicy {
 export function configuredToolPolicy(
   definition: AgentDefinition,
   requiredTools: readonly string[],
+  namePrefix = "",
 ): ConfiguredToolPolicy {
   const configured = normalizedToolNames(definition.frontmatter.tools);
   const relative =
@@ -527,15 +574,21 @@ export function configuredToolPolicy(
   const terminal = new Map<string, boolean>();
   if (relative)
     for (const operation of configured) terminal.set(operation.slice(1), operation[0] === "-");
-  const removed = [...terminal].filter(([, isRemoved]) => isRemoved).map(([name]) => name);
+  const removed = [...terminal]
+    .filter(([, isRemoved]) => isRemoved)
+    .flatMap(([name]) => removedToolNames(name, namePrefix));
   const forbiddenRequired = removed.find((name) => required.has(name));
   if (forbiddenRequired)
     throw new Error(
       `agent ${definition.name} tools modifier cannot remove required tool ${JSON.stringify(forbiddenRequired)}. Delete that "-" entry from the definition's tools.`,
     );
-  const excluded = [...normalizedToolNames(definition.frontmatter.excludeTools), ...removed]
-    .filter((pattern) => !required.has(pattern))
-    .filter((pattern, index, all) => all.indexOf(pattern) === index);
+  const named = normalizedToolNames(definition.frontmatter.excludeTools).flatMap((name) =>
+    removedToolNames(name, namePrefix),
+  );
+  const excludedRequired = named.find((name) => required.has(name));
+  if (excludedRequired)
+    throw new Error(requiredRemovalProblem(definition, excludedRequired, namePrefix));
+  const excluded = [...new Set([...named, ...removed])];
   for (const pattern of excluded) {
     if (!pattern.includes("*")) continue;
     const matched = requiredTools.find((tool) => matchesToolPattern(pattern, tool));
@@ -564,12 +617,24 @@ export function toolPolicyAllowsName(
   );
 }
 
-/** Whether the definition may delegate onward: it lists agents and its tool policy keeps delegate_agent. */
+/** A `-delegate_agent` entry that is the last word on the tool, in `tools` or in an override's edit. */
+function delegationRemoved({ frontmatter, removals }: AgentDefinition): boolean {
+  const edit = normalizedToolNames(frontmatter.tools)
+    .filter((entry) => isArrayModifier(entry) && entry.slice(1).trim() === DELEGATION_TOOL)
+    .at(-1);
+  return (
+    edit?.startsWith("-") === true ||
+    (removals ?? []).some(({ field, name }) => field === "tools" && name === DELEGATION_TOOL)
+  );
+}
+
+/** Whether the definition may delegate onward: it lists agents and nothing takes delegate_agent away. */
 export function definitionDelegationEnabled(definition: AgentDefinition): boolean {
   const { agents, tools: configured, excludeTools, noTools } = definition.frontmatter;
   if ((agents?.length ?? 0) === 0) return false;
   const tools = normalizedToolNames(configured);
   if (normalizedToolNames(excludeTools).includes(DELEGATION_TOOL)) return false;
+  if (delegationRemoved(definition)) return false;
   if (
     noTools === true &&
     !tools.includes(`+${DELEGATION_TOOL}`) &&

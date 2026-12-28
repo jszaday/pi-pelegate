@@ -241,6 +241,7 @@ test("claude delegation: a definition with agents that takes delegation away is 
     { tools: [] },
     { excludeTools: ["delegate_agent"] },
     { tools: ["-delegate_agent"] },
+    { tools: ["read", "-delegate_agent"] },
   ];
   for (const frontmatter of taken) {
     const launched = claudeLaunch(claudeDefinition({ ...frontmatter, agents: ["scout"] }));

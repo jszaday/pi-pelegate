@@ -88,6 +88,13 @@ test("delegate launches with labels at run time, the full contract, and a record
   assert.equal(world.catalog.disposed, 1);
 });
 
+test("the launch result carries the plan's warnings about the definition", async (t) => {
+  const world = await newWorld(t);
+  assert.deepEqual(expectOk(await delegate(world)).warnings, []);
+  world.catalog.planWarnings = ["check the spelling"];
+  assert.deepEqual(expectOk(await delegate(world)).warnings, ["check the spelling"]);
+});
+
 test("a derived label comes from the definition and skips taken labels", async (t) => {
   const world = await newWorld(t);
   const first = expectOk(await delegate(world));
@@ -271,6 +278,7 @@ test("a definition that takes delegate_agent away gets no agents to start, whate
   assert.deepEqual(await recorded({ tools: ["-delegate_agent"] }), []);
   assert.deepEqual(await recorded({ noTools: true, tools: ["resume_agent"] }), []);
   assert.deepEqual(await recorded({ excludeTools: ["resume_agent"] }), ["writer"]);
+  assert.deepEqual(await recorded({ tools: ["read", "-delegate_agent"] }), []);
   // A closed list keeps delegate_agent, which pelegate adds to a definition that lists agents.
   assert.deepEqual(await recorded({ tools: ["resume_agent"] }), ["writer"]);
 });

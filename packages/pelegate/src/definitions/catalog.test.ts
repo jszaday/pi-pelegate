@@ -7,6 +7,7 @@ import { parseNeutralFrontmatter as parseFrontmatter } from "../adapters/neutral
 import { fileURLToPath } from "node:url";
 import type { DefinitionSource, SkillRef } from "../ports/definitions.ts";
 import { DEFAULTS, type Settings } from "../settings/schema.ts";
+import { definitionDelegationEnabled } from "./agent-definitions.ts";
 import { createDefinitionCatalog, type DefinitionCatalogOptions } from "./catalog.ts";
 
 const BUNDLED = fileURLToPath(new URL("./agents", import.meta.url));
@@ -67,6 +68,180 @@ async function put(root: string, file: string, text: string): Promise<string> {
 }
 
 const md = (frontmatter: string, body = "") => `---\n${frontmatter}\n---\n${body}`;
+
+/** The required tools as the composition roots give them, reduced to what the removals need. */
+const requiredTools: DefinitionCatalogOptions["requiredTools"] = (definition) => [
+  "await_owner",
+  ...(definitionDelegationEnabled(definition) ? ["delegate_agent", "resume_agent"] : []),
+];
+
+const planFor = async (fx: Fixture, name: string) =>
+  fx.catalog.plan((await fx.catalog.get(name, fx.dir))!, { cwd: fx.dir });
+
+test("a removal in another spelling is refused at launch and listed, never skipped (#504)", async (t) => {
+  const fx = await fixture(t, { requiredTools });
+  for (const [name, field, meant] of [
+    ["cased", "excludeTools: [BASH]", "bash"],
+    ["claude", "excludeTools: [Glob]", "find"],
+    ["mcp", "excludeTools: [mcp__pelegate__resume_agent]", "resume_agent"],
+  ]) {
+    await put(fx.global, `${name}.md`, md(`name: ${name}\n${field}`));
+    const refusal = new RegExp(`agent ${name} takes away .*Write "${meant}" instead`);
+    await assert.rejects(planFor(fx, name!), refusal);
+    const { warnings } = await fx.catalog.list(fx.dir);
+    assert.ok(
+      warnings.some((warning) => refusal.test(warning) && warning.endsWith("will fail.")),
+      `${name}: ${warnings.join("\n")}`,
+    );
+  }
+  // An override stays in force, so the wider definition under it does not run instead.
+  await put(fx.global, "wide.md", md("name: wide\ntools: [read, bash]"));
+  await put(fx.project, "wide.md", md("name: wide\nexcludeTools: [Bash]"));
+  assert.equal((await fx.catalog.get("wide", fx.dir))!.origin, "project");
+  await assert.rejects(planFor(fx, "wide"), /Write "bash" instead/);
+});
+
+test("a -name entry of tools is judged like excludeTools (#504)", async (t) => {
+  const fx = await fixture(t, { requiredTools });
+  await put(fx.global, "rel.md", md('name: rel\ntools: ["-Bash"]'));
+  await put(fx.global, "over.md", md("name: over\ntools: [read, bash]"));
+  await put(fx.project, "over.md", md('name: over\ntools: ["-Bash"]'));
+  await put(fx.global, "typo.md", md("name: typo\ntools: [read, bash]"));
+  await put(fx.project, "typo.md", md('name: typo\ntools: ["-bsh"]'));
+  await assert.rejects(planFor(fx, "rel"), /takes away "Bash".*Write "bash"/);
+  await assert.rejects(planFor(fx, "over"), /takes away "Bash".*Write "bash"/);
+  assert.match((await planFor(fx, "typo")).warnings!.join(), /takes away "bsh"/);
+});
+
+test("a removal that leaves nothing behind is not refused, and one that matched is quiet (#504)", async (t) => {
+  const fx = await fixture(t, { requiredTools });
+  for (const [name, fields] of [
+    ["both", "excludeTools: [bash, Bash]"],
+    ["closed", "tools: [read]\nexcludeTools: [Bash]"],
+    ["bare", "noTools: true\nexcludeTools: [Glob]"],
+    ["mcp", "tools: [read]\nexcludeTools: [mcp__pelegate__resume_agent]"],
+    ["listed", "tools: [ext_tool]\nexcludeTools: [ext_tool]"],
+    [
+      "companion",
+      "excludeTools: [bg_adopt, bg_kill, bg_status, bg_wait, bg_output, bg_write, bg_monitor]",
+    ],
+  ]) {
+    await put(fx.global, `${name}.md`, md(`name: ${name}\n${fields}`));
+    assert.equal((await planFor(fx, name!)).warnings, undefined, name);
+  }
+  await put(fx.global, "edit.md", md("name: edit\ntools: [read, ext_tool]"));
+  await put(fx.project, "edit.md", md('name: edit\ntools: ["-ext_tool"]'));
+  assert.equal((await planFor(fx, "edit")).warnings, undefined);
+  assert.deepEqual((await fx.catalog.list(fx.dir)).warnings, []);
+});
+
+test("a removal that names a tool of the owner is valid, whatever it spells (#504)", async (t) => {
+  const fx = await fixture(t, {
+    requiredTools,
+    ownerTools: () => ({ held: ["Grep", "web_search"], gated: [] }),
+  });
+  await put(fx.global, "x.md", md("name: x\nexcludeTools: [Grep, web_search]"));
+  await put(fx.global, "y.md", md("name: y\nexcludeTools: [Glob]"));
+  assert.equal((await planFor(fx, "x")).warnings, undefined);
+  await assert.rejects(planFor(fx, "y"), /Write "find"/);
+});
+
+test("with tools.namePrefix, a removal of a pelegate tool reaches the registered name (#504)", async (t) => {
+  const prefixed: DefinitionCatalogOptions["requiredTools"] = (definition) =>
+    requiredTools(definition).map((name) => `pg_${name}`);
+  const fx = await fixture(t, {
+    requiredTools: prefixed,
+    getSettings: () => ({
+      delegation: DEFAULTS.delegation,
+      tools: { ...DEFAULTS.tools, namePrefix: "pg_" },
+    }),
+  });
+  await put(fx.global, "a.md", md("name: a\nagents: [a]\nexcludeTools: [delegate_agent]"));
+  await put(fx.global, "b.md", md('name: b\ntools: ["-steer_agent"]'));
+  await put(fx.global, "c.md", md("name: c\nagents: [a]\nexcludeTools: [resume_agent]"));
+  const excluded = async (name: string) => {
+    const { args } = await planFor(fx, name);
+    return args[args.indexOf("--exclude-tools") + 1]!.split(",");
+  };
+  assert.deepEqual(await excluded("a"), ["delegate_agent", "pg_delegate_agent"]);
+  assert.deepEqual(await excluded("b"), ["steer_agent", "pg_steer_agent"]);
+  await assert.rejects(planFor(fx, "c"), /cannot remove required tool "pg_resume_agent"/);
+});
+
+test("a refusal never advises a name that would be refused (#504)", async (t) => {
+  const fx = await fixture(t, { requiredTools });
+  await put(
+    fx.global,
+    "a.md",
+    md("name: a\nagents: [a]\nexcludeTools: [mcp__pelegate__resume_agent]"),
+  );
+  await put(fx.global, "b.md", md("name: b\nexcludeTools: [await_owner]"));
+  await assert.rejects(planFor(fx, "a"), (error: Error) => {
+    assert.match(error.message, /cannot remove required tool "resume_agent"/);
+    assert.doesNotMatch(error.message, /Write /);
+    return true;
+  });
+  await assert.rejects(planFor(fx, "b"), (error: Error) => {
+    assert.doesNotMatch(error.message, /delegate_agent/);
+    return true;
+  });
+});
+
+test("approvalTools gates a delegation tool the child no longer has like any absent tool (#504)", async (t) => {
+  const fx = await fixture(t, { requiredTools });
+  await put(
+    fx.global,
+    "a.md",
+    md("name: a\nagents: [a]\ntools: [read]\napprovalTools: [steer_agent]"),
+  );
+  await put(fx.project, "a.md", md('name: a\ntools: ["-delegate_agent"]'));
+  assert.deepEqual((await planFor(fx, "a")).approvalTools, ["steer_agent"]);
+});
+
+test("an unknown removal warns in the listing and the plan; known names and patterns do not (#504)", async (t) => {
+  const fx = await fixture(t, { requiredTools });
+  await put(fx.global, "typo.md", md("name: typo\nexcludeTools: [bsh]"));
+  await put(
+    fx.global,
+    "fine.md",
+    md(
+      'name: fine\nexcludeTools: [bash, powershell, ls, resume_agent, list_peers, read_mcp_resource, "web_*", mcp__db__query, "mcp__db__*", mcp__]',
+    ),
+  );
+  const { warnings } = await fx.catalog.list(fx.dir);
+  assert.equal(warnings.length, 1, warnings.join("\n"));
+  assert.match(warnings[0]!, /typo\.md: agent typo takes away "bsh".*check the spelling/);
+  const plan = await planFor(fx, "typo");
+  assert.match(plan.warnings!.join(), /"bsh"/);
+  assert.ok(plan.args.includes("bsh"));
+  assert.equal((await planFor(fx, "fine")).warnings, undefined);
+});
+
+test("excludeTools cannot take a required tool from a child (#504)", async (t) => {
+  const fx = await fixture(t, { requiredTools });
+  await put(fx.global, "lead.md", md("name: lead\nagents: [lead]\nexcludeTools: [resume_agent]"));
+  await put(fx.global, "mute.md", md("name: mute\nexcludeTools: [await_owner]"));
+  await assert.rejects(planFor(fx, "lead"), /cannot remove required tool "resume_agent"/);
+  await assert.rejects(planFor(fx, "mute"), /cannot remove required tool "await_owner"/);
+  const { warnings } = await fx.catalog.list(fx.dir);
+  assert.ok(warnings.some((w) => /lead\.md: .*except at delegation\.maxAgentDepth/.test(w)));
+  assert.ok(warnings.some((w) => /mute\.md: .*Launching it will fail\.$/.test(w)));
+});
+
+test("an explicit -delegate_agent takes delegation away, also from a list with other tools (#504)", async (t) => {
+  const fx = await fixture(t, { requiredTools });
+  await put(fx.global, "one.md", md('name: one\nagents: [one]\ntools: [read, "-delegate_agent"]'));
+  await put(fx.global, "two.md", md("name: two\nagents: [two]\ntools: [read]"));
+  await put(fx.project, "two.md", md('name: two\ntools: ["-delegate_agent"]'));
+  for (const name of ["one", "two"]) {
+    const definition = (await fx.catalog.get(name, fx.dir))!;
+    assert.equal(definitionDelegationEnabled(definition), false, name);
+    assert.ok(!(await planFor(fx, name)).args.join().includes("delegate_agent,"), name);
+  }
+  // A later "+delegate_agent" is the last word, so delegation is back.
+  await put(fx.project, "one.md", md('name: one\ntools: ["+delegate_agent"]'));
+  assert.equal(definitionDelegationEnabled((await fx.catalog.get("one", fx.dir))!), true);
+});
 
 test("list warns when tools: [] or noTools takes a listed agents delegation away", async (t) => {
   const fx = await fixture(t);
@@ -541,8 +716,10 @@ test("a tool removal holds when the harness is set in another layer", async (t) 
   await assert.rejects(launch('tools: ["-Bash"]', "harness: claude", list), /grants Bash/);
   const removed = await launch("harness: claude", 'tools: ["-bash"]', list);
   assert.equal(removed.args[removed.args.indexOf("--tools") + 1], "Read");
-  const pi = await launch("harness: pi", 'tools: ["-Bash"]', `harness: claude\n${list}`);
-  assert.match(pi.args[pi.args.indexOf("--tools") + 1]!, /^read,bash(,|$)/);
+  await assert.rejects(
+    launch("harness: pi", 'tools: ["-Bash"]', `harness: claude\n${list}`),
+    /takes away "Bash".*Write "bash" instead/,
+  );
 });
 
 // -- approvalTools: ["*"] (#377) -------------------------------------------------------------------
