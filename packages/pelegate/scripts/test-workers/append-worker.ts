@@ -2,6 +2,7 @@
 // its own FileMailboxStore and prints the assigned sequence numbers as JSON. Arguments:
 // <mailboxRoot> <peersRoot> <locksDir> <label> <tag> <count>.
 
+// pelegate-real-time: a separate writer process needs a working clock; its only real wait is the sequence lock, bounded by lock.assignmentWaitMs (30 s), longer than the test timeout
 import { createNodeClock } from "../../src/adapters/node-clock.ts";
 import { KINDS } from "../../src/kinds/registry.ts";
 import { DEFAULTS } from "../../src/settings/schema.ts";

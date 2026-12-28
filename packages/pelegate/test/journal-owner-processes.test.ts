@@ -122,6 +122,7 @@ async function agreementRun(
     await s.tick(s.settings.journal.reconcileMs); // at least one reconcile scan per round
   }
   await s.tick(judged(s.settings));
+  // pelegate-real-time: the owner's fake clock starts OWNER_HEAD_START_MS behind; a stall only widens the gap
   assert.ok(s.w.clock.now() < Date.now(), "the owner is still behind the real time");
   const stats = s.side.journalAlerts!.stats();
   assert.deepEqual(

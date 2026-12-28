@@ -11,6 +11,7 @@ import test from "node:test";
 import type { Component } from "@earendil-works/pi-tui";
 import { agentLabels } from "@jszaday/pelegate/services/shared/hc-labels";
 import { StatusTrackerService } from "@jszaday/pelegate/services/status-tracker";
+import { nodeWatchDir, type WatchDir } from "@jszaday/pelegate/store/journal-follower";
 import {
   createProcessJournal,
   type ProcessJournal,
@@ -27,6 +28,7 @@ import {
 } from "@jszaday/pelegate/testing/status-world";
 import { appendWakesEarly } from "@jszaday/pelegate/testing/journal-series-fixtures";
 import { agentState, settingsWith } from "@jszaday/pelegate/testing/store-fixtures";
+import { waitFor } from "@jszaday/pelegate/testing/wait";
 
 const plainTheme: UiTheme = { fg: (_color, text) => text, bold: (text) => text };
 type Factory = (tui: { requestRender(): void }, theme: UiTheme) => Component;
@@ -49,12 +51,8 @@ class RenderingHost implements WidgetHost {
 
 /** Fake ms per step while waiting for a render; small enough to resolve the latencies measured. */
 const STEP_MS = 10;
-/** Real ms granted to the journal's fs.watch per step, so its events land before the fake clock moves on. */
-const FS_GRACE_MS = 5;
 /** Give up after this much fake time: the widget never showed the change. */
 const GIVE_UP_MS = 40_000;
-
-const realPause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /**
  * `clock`, counting the timers its user holds: scheduled, not yet fired, not cancelled. The
@@ -96,6 +94,17 @@ async function world(t: test.TestContext, patch: Parameters<typeof settingsWith>
   });
   t.after(w.cleanup);
   const journalClock = countingTimers(w.clock);
+  // Counts the follower's directory-watch events, so a test can wait for one instead of for time.
+  let watchEvents = 0;
+  const watchDir: WatchDir = (dir, onEvent, onError) =>
+    nodeWatchDir(
+      dir,
+      () => {
+        watchEvents++;
+        onEvent();
+      },
+      onError,
+    );
   journal = createProcessJournal({
     dataRoot: w.dir,
     settings: () => w.settings,
@@ -104,6 +113,7 @@ async function world(t: test.TestContext, patch: Parameters<typeof settingsWith>
     runId: () => randomUUID(),
     pid: process.pid,
     version: "test",
+    watchDir,
   });
   t.after(() => journal?.close());
   // A write in another scope opens this process's series first, as the owner's first write of a
@@ -118,9 +128,8 @@ async function world(t: test.TestContext, patch: Parameters<typeof settingsWith>
   const poll = w.clock.setInterval(() => follower.poll(), w.settings.mailbox.watchFallbackPollMs);
   t.after(() => poll.cancel());
   t.after(follower.wakeOnChange());
-  // The primer's own early poll, if its watch event came late, runs before anything is measured
-  // (for the latencies; the idle timer count leaves the journal's timers out).
-  await realPause(FS_GRACE_MS);
+  // The early poll the new watches ask for runs before anything is measured. A late event of the
+  // primer's writes (macOS) can only poll sooner, and the idle count leaves the journal's timers out.
   await w.clock.advanceAsync(w.settings.journal.wakeMinIntervalMs);
   const tracker = new StatusTrackerService({
     ...w.deps,
@@ -142,13 +151,28 @@ async function world(t: test.TestContext, patch: Parameters<typeof settingsWith>
   });
   t.after(() => widget.dispose());
   widget.start();
-  return { w, tracker, host, widget, journalTimers: journalClock.held };
+  /**
+   * Runs `write`, which appends notices to the journal, and returns once the follower's watch has
+   * reported it: fake time stands still until then, however long that takes. Where an append raises
+   * no event (macOS) there is nothing to wait for, and the change is read at the timer poll.
+   * A late event of an earlier write can end the wait early, which cannot matter: this write's own
+   * event is queued by the time it returns, and `latency` runs the event loop before fake time moves.
+   */
+  const announced = async <T>(write: () => Promise<T>): Promise<T> => {
+    const before = watchEvents;
+    const written = await write();
+    if (appendWakesEarly)
+      await waitFor(() => watchEvents > before, {
+        what: "the watch event for the appended notice",
+      });
+    return written;
+  };
+  return { w, tracker, host, widget, journalTimers: journalClock.held, announced };
 }
 
 /** Fake ms from now until the rendered lines satisfy `shown`. */
 async function latency(w: ServiceWorld, host: RenderingHost, shown: (lines: string[]) => boolean) {
   const start = w.clock.now();
-  await realPause(FS_GRACE_MS);
   await settle();
   while (!shown(host.lines)) {
     assert.ok(
@@ -156,7 +180,6 @@ async function latency(w: ServiceWorld, host: RenderingHost, shown: (lines: stri
       `the widget never showed the change; last lines:\n${host.lines.join("\n")}`,
     );
     await w.clock.advanceAsync(STEP_MS);
-    await realPause(FS_GRACE_MS);
     await settle();
   }
   return w.clock.now() - start;
@@ -226,12 +249,12 @@ async function launchLikeDelegation(w: ServiceWorld): Promise<Launched> {
 }
 
 test("latency: each event renders within its window, spinners animate, idle leaves no timer", async (t) => {
-  const { w, host, journalTimers } = await world(t);
+  const { w, host, journalTimers, announced } = await world(t);
   const ui = w.settings.ui;
   // An hc event is applied at once. A mailbox change is read at the follower's next early poll, at
   // most journal.wakeMinIntervalMs after the last, where an append wakes the follower early; else
-  // at the next timer poll (macOS, TODO(#329)). Then comes the reload window, and the journal's
-  // fs.watch gets one step of real time to report it.
+  // at the next timer poll (macOS, TODO(#329)). Then comes the reload window, and one step for the
+  // resolution of the measurement. The watch event itself is waited for with fake time stopped.
   const hcBound = ui.redrawCoalesceMs;
   const mailboxBound =
     (appendWakesEarly
@@ -245,7 +268,7 @@ test("latency: each event renders within its window, spinners animate, idle leav
   const idleTimers = ownTimers();
   const took: Record<string, number> = {};
 
-  const a = await launchLikeDelegation(w);
+  const a = await announced(() => launchLikeDelegation(w));
   took.launched = await latency(w, host, (l) => row(l, "worker") !== undefined);
 
   await w.clock.advanceAsync(STEP_MS);
@@ -257,11 +280,11 @@ test("latency: each event renders within its window, spinners animate, idle leav
   took.blocked = await latency(w, host, (l) => /blocked/u.test(row(l, "worker") ?? ""));
 
   await w.clock.advanceAsync(STEP_MS);
-  const resultId = await childSettles(w, a);
+  const resultId = await announced(() => childSettles(w, a));
   took.settled = await latency(w, host, (l) => /◌/u.test(row(l, "worker") ?? ""));
 
   await w.clock.advanceAsync(STEP_MS);
-  await w.store.markProcessed(a.mailbox, "owner", resultId);
+  await announced(() => w.store.markProcessed(a.mailbox, "owner", resultId));
   took.hidden = await latency(w, host, (l) => row(l, "worker") === undefined);
   // The blocked spell scheduled one attention scan; it is the tracker's, not the footer's.
   await w.clock.advanceAsync(w.settings.health.blockedAttentionMs);

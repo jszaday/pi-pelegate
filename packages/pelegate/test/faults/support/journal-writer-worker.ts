@@ -8,6 +8,7 @@
 
 import { writeSync } from "node:fs";
 import { join } from "node:path";
+// pelegate-real-time: a real writer process that the parent kills; no result depends on what its clock reads
 import { createNodeClock } from "../../../src/adapters/node-clock.ts";
 import { nodeJournalFs, type JournalFs } from "../../../src/journal/fs.ts";
 import { KINDS } from "../../../src/kinds/registry.ts";
@@ -39,6 +40,7 @@ let appended = 0;
 
 function block(label: string): never {
   writeSync(STDOUT_FD, `reached ${label} appended=${appended}\n`);
+  // pelegate-real-time: blocks until the parent kills it; the 60 s failsafe is longer than the test timeout, so it cannot fire in a passing test
   Atomics.wait(sleeper, 0, 0, FAILSAFE_MS);
   process.exit(3);
 }

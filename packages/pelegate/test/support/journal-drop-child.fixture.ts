@@ -35,14 +35,17 @@ const settings = settingsWith({ journal: { queueMaxNotices: QUEUE_MAX } });
 const clock = {
   now: () => Date.now(),
   setTimeout: (fn: () => void, ms: number) => {
+    // pelegate-real-time: the child process's real Clock; the parent waits for the child's output and then moves its own clock on by the real time that took (journal-owner-drops.ts), so a stall delays it without changing it
     const h = setTimeout(fn, ms);
     return { cancel: () => clearTimeout(h) };
   },
   setInterval: (fn: () => void, ms: number) => {
+    // pelegate-real-time: the child process's real Clock; the parent waits for the child's output and then moves its own clock on by the real time that took (journal-owner-drops.ts), so a stall delays it without changing it
     const h = setInterval(fn, ms);
     h.unref();
     return { cancel: () => clearInterval(h) };
   },
+  // pelegate-real-time: the child process's real Clock; the parent waits for the child's output and then moves its own clock on by the real time that took (journal-owner-drops.ts), so a stall delays it without changing it
   sleep: (ms: number) => new Promise<void>((r) => setTimeout(r, ms)),
 };
 const fs = faultyFs();

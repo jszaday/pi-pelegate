@@ -288,6 +288,7 @@ test("peer GC (#170): an inbox written to during a yield is kept, and the others
 
 /** Ages everything the sweep reads the mtime of. */
 function age(inbox: string, ms: number): void {
+  // pelegate-real-time: backdates the inbox's mtime by hours against cutoffs an hour or more away; a stall only makes it older, on the same side of each cutoff
   const at = (Date.now() - ms) / 1000;
   for (const path of [join(inbox, "inbox"), inbox]) utimesSync(path, at, at);
 }

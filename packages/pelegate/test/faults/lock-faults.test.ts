@@ -17,6 +17,7 @@ import {
 } from "../../src/store/lock.ts";
 import { MailboxError } from "../../src/store/mailbox.ts";
 import { request, settingsWith, storeWorkspace } from "../support/store-fixtures.ts";
+import { waitFor } from "../support/wait.ts";
 import { race } from "./support/store-race.ts";
 import {
   birthOf,
@@ -210,11 +211,11 @@ test("clock skew: the store clock jumping far forward never lets append break a 
   assert.equal((await ws.store.append(box, "request", request(2))).seq, 2);
 });
 
-test("a contended append lets the event loop run: a timer fires, releases the lock, then the append lands", async (t) => {
-  // Source: #190. A synchronous wait blocked the loop, so this timer could not run and the append
-  // failed with SEQ_LOCK_BUSY once lock.assignmentWaitMs passed.
+test("a contended append lets the event loop run: a loop turn runs, releases the lock, then the append lands", async (t) => {
+  // Source: #190. A synchronous wait blocked the loop, so the release could not run and the append
+  // failed with SEQ_LOCK_BUSY once lock.assignmentWaitMs passed. Here that is past the test timeout.
   const ws = storeWorkspace(
-    settingsWith({ lock: { assignmentWaitMs: 5000, assignmentPollMs: 2 } }),
+    settingsWith({ lock: { assignmentWaitMs: 60_000, assignmentPollMs: 2 } }),
   );
   t.after(ws.cleanup);
   const box = ws.store.locate("scope-session", "worker");
@@ -224,19 +225,19 @@ test("a contended append lets the event loop run: a timer fires, releases the lo
     `mailbox-seq-${createHash("sha256").update(join(box, "to-child")).digest("hex")}`,
   );
   const release = claimProcessLock(seqLock);
-  let timerFired = false;
-  setTimeout(() => {
-    timerFired = true;
+  let ticketsAtRelease: number | undefined;
+  setImmediate(() => {
+    ticketsAtRelease = existsSync(`${seqLock}.queue`) ? readdirSync(`${seqLock}.queue`).length : 0;
     release();
-  }, 20);
+  });
   const stored = await ws.store.append(box, "request", request(2));
-  assert.equal(timerFired, true, "the append resolved before the loop ran the releasing timer");
+  assert.equal(ticketsAtRelease, 1, "the loop ran the release while the append was queued");
   assert.equal(stored.seq, 2);
 });
 
 test("contended appends from one process all land with distinct, gap-free sequence numbers", async (t) => {
   const ws = storeWorkspace(
-    settingsWith({ lock: { assignmentWaitMs: 5000, assignmentPollMs: 2 } }),
+    settingsWith({ lock: { assignmentWaitMs: 60_000, assignmentPollMs: 2 } }),
   );
   t.after(ws.cleanup);
   const box = ws.store.locate("scope-session", "worker");
@@ -246,9 +247,14 @@ test("contended appends from one process all land with distinct, gap-free sequen
   );
   const release = claimProcessLock(seqLock);
   const pending = [1, 2, 3, 4].map((n) => ws.store.append(box, "request", request(n)));
-  setTimeout(release, 20);
+  let ticketsAtRelease: number | undefined;
+  setImmediate(() => {
+    ticketsAtRelease = existsSync(`${seqLock}.queue`) ? readdirSync(`${seqLock}.queue`).length : 0;
+    release();
+  });
   const seqs = (await Promise.all(pending)).map((stored) => stored.seq).sort();
   assert.deepEqual(seqs, [1, 2, 3, 4]);
+  assert.equal(ticketsAtRelease, 1, "the writers were queued on the busy lock at the release");
   assert.equal(ws.store.list(box, ["request"]).length, 4);
 });
 
@@ -295,8 +301,7 @@ test("with another process holding the lock only the head of the in-process line
   const release = claimProcessLock(seqLock);
   const pending = [1, 2, 3, 4].map((n) => ws.store.append(box, "request", request(n)));
   const tickets = () => (existsSync(`${seqLock}.queue`) ? readdirSync(`${seqLock}.queue`) : []);
-  const deadline = Date.now() + 5000;
-  while (tickets().length === 0 && Date.now() < deadline) await new Promise((r) => setImmediate(r));
+  await waitFor(() => tickets().length > 0, { what: "a writer of this process to take a ticket" });
   for (let turn = 0; turn < 20; turn++) await new Promise((r) => setImmediate(r));
   assert.equal(tickets().length, 1, "one ticket for four writers: the head of the line");
   release();

@@ -48,6 +48,7 @@ after(() => {
 function populate(mailboxes: number): string {
   const dir = mkdtempSync(join(tmpdir(), "pelegate-reconcile-cost-"));
   dirs.push(dir);
+  // pelegate-real-time: this store only names mailbox paths here; nothing reads or waits on its clock
   const writer = makeStore(m, dir, m.clock.createNodeClock(), false);
   const old = new Date(Date.now() - HOUR);
   for (let n = 0; n < mailboxes; n++) {

@@ -14,6 +14,7 @@ import { createInterface } from "node:readline";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { resolveHostIdentity } from "../src/adapters/host-identity.ts";
+// pelegate-real-time: real pelegate processes run on real time and the records written beside them need the same clock; this test compares none of its readings
 import { createNodeClock } from "../src/adapters/node-clock.ts";
 import { KINDS } from "../src/kinds/registry.ts";
 import type { HcRunParams } from "../src/ports/hc.ts";
@@ -24,6 +25,7 @@ import { readJournal } from "./support/journal-notices.ts";
 import { HELLO_RESULT, WireServer } from "./support/rpc-server.ts";
 import { shortRoot } from "./support/short-root.ts";
 import { settingsWith } from "./support/store-fixtures.ts";
+import { waitFor } from "./support/wait.ts";
 
 const MAIN = fileURLToPath(new URL("../src/cli/main.ts", import.meta.url));
 const SESSION = "claude-session";
@@ -234,17 +236,22 @@ async function ownerSession(t: TestContext, extraEnv: Record<string, string>) {
 test("a Claude owner that vouches for the project loads its settings and definitions, and a result wakes it", async (t) => {
   const x = await ownerSession(t, { PELEGATE_CLI_PROJECT_TRUSTED: "1" });
   // Claude Code arms the hook in the same terminal; after /clear it has another session id.
-  const hook = x.run(["hook", "rewake", "--timeout-ms", "5000"]);
+  // Its own limit is past the test timeout: only the result ends the wait, however slow the start is.
+  const hook = x.run(["hook", "rewake", "--timeout-ms", "60000"]);
   hook.stdin!.end(JSON.stringify({ session_id: "after-clear", hook_event_name: "Stop" }));
   let delivered = "";
   hook.stderr!.on("data", (chunk: Buffer) => (delivered += chunk.toString()));
-  const code = new Promise((resolve) => hook.on("close", resolve));
+  let code: number | null | undefined;
+  hook.on("close", (exitCode) => (code = exitCode));
 
   assert.ok(!(await x.tools()).includes("list_peers"), "the project's peers.enabled applies");
   const out = await x.delegate("planted");
   assert.equal(out.isError, false, out.text);
   await x.answer("found it in src/a.ts");
-  assert.equal(await code, 2, `the hook wakes Claude: ${delivered}`);
+  await waitFor(() => code !== undefined, {
+    what: "the rewake hook to exit, woken by the child's result",
+  });
+  assert.equal(code, 2, `the hook wakes Claude: ${delivered}`);
   assert.match(delivered, /found it in src\/a\.ts/);
   assert.match(
     x.stderr(),

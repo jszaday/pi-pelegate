@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+// pelegate-real-time: a store that reads back what real writer processes wrote; nothing here waits on or compares its time
 import { createNodeClock } from "../adapters/node-clock.ts";
 import { KINDS } from "../kinds/registry.ts";
 import { DEFAULTS } from "../settings/schema.ts";

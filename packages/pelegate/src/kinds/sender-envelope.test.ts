@@ -203,12 +203,22 @@ test("envelope: ordinary markup in a body is left readable", () => {
   assert.ok(envelope({ from: { role: "owner" }, kind: "k", body }).includes(`\n${body}\n`));
 });
 
+/** CPU time this process spends in `run`, in ms: other load on the machine does not add to it. */
+function cpuMs(run: () => void): number {
+  const started = process.cpuUsage();
+  run();
+  const { user, system } = process.cpuUsage(started);
+  return (user + system) / 1000;
+}
+
 test("envelope: a `<` before a very long run of spaces is scanned in linear time", () => {
   // The quadratic scan this replaced takes several seconds here; the linear one well under 1 ms.
   const body = `<${" ".repeat(50_000)}x`;
-  const started = performance.now();
-  const text = envelope({ from: { role: "child", label: "w" }, kind: "screen", body });
-  assert.ok(performance.now() - started < 500, "not quadratic");
+  let text = "";
+  const spent = cpuMs(() => {
+    text = envelope({ from: { role: "child", label: "w" }, kind: "screen", body });
+  });
+  assert.ok(spent < 500, `not quadratic: ${spent} ms of CPU`);
   assert.ok(text.includes(body));
 });
 

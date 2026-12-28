@@ -12,6 +12,7 @@ import type {
 } from "../../src/ports/store.ts";
 import { agentLabels } from "../../src/services/shared/hc-labels.ts";
 import type { ServiceWorld } from "./service-harness.ts";
+import { waitFor } from "./wait.ts";
 
 /** SessionReader over maps the test fills. */
 export class FakeSessions implements SessionReader {
@@ -167,13 +168,12 @@ export async function goneTerminal(w: ServiceWorld): Promise<string> {
 }
 
 /**
- * Waits, in real time and at most `timeoutMs`, for a condition that depends on a store write that
- * had to queue behind another writer's: a contended mailbox lock is retried on a real timer.
+ * Waits, in real time, for a condition that depends on a store write that had to queue behind
+ * another writer's: a contended mailbox lock is retried on a real timer. Throws, naming the
+ * condition, if it still does not hold after the hang guard.
  */
-export async function settleUntil(done: () => boolean, timeoutMs = 2000): Promise<void> {
-  const until = Date.now() + timeoutMs;
-  while (!done() && Date.now() < until)
-    await new Promise<void>((resolve) => setTimeout(resolve, 1));
+export async function settleUntil(done: () => boolean, hangGuardMs?: number): Promise<void> {
+  await waitFor(done, { what: String(done), hangGuardMs, intervalMs: 1 });
 }
 
 /**

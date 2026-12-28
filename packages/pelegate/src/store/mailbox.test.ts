@@ -28,6 +28,7 @@ import { afterEach, beforeEach, test } from "node:test";
 import { Type } from "typebox";
 import type { AnyKindDef } from "../kinds/contract.ts";
 import { KINDS } from "../kinds/registry.ts";
+// pelegate-real-time: for the one fs.watch test below, whose subject is a real fs event; its 60 s fallback poll is longer than the test timeout, so only the event can pass it
 import { createNodeClock } from "../adapters/node-clock.ts";
 import {
   agentState,
@@ -47,6 +48,7 @@ import { claimProcessLock, lockQueuePath } from "./lock.ts";
 import { FileMailboxStore, MailboxError, mailboxSequenceLockPath } from "./mailbox.ts";
 import { CapturingLogger } from "../../test/support/service-harness.ts";
 import { MAILBOX_DIR_LENGTH } from "./paths.ts";
+import { waitFor } from "../../test/support/wait.ts";
 
 let ws: StoreWorkspace;
 beforeEach(() => {
@@ -1186,20 +1188,39 @@ test("mailboxSequenceLockPath and lockQueuePath name the lock and queue the stor
   }
 });
 
-test("remove with stillDead vetoes on a busy sequence lock without waiting, calling stillDead or touching anything (#190)", async () => {
+test("remove with stillDead vetoes on a busy sequence lock without waiting, calling stillDead or touching anything (#190)", async (t) => {
   await ws.store.append(box(), "request", request(1));
+  // A synchronous wait shows as a blocking Atomics.wait or, since each claim of a sequence lock
+  // publishes it by one rename to the lock's path, as a second rename, whatever the machine's speed.
+  const blocked = t.mock.method(Atomics, "wait", () => "timed-out" as const);
+  const rename = fs.renameSync;
+  const claimed: string[] = [];
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    claimed.push(String(to));
+    rename(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
   // The mailbox lock is free and the first one taken; the busy one is a kind directory's, so the
   // veto must also release what was already taken.
   for (const held of [seqLockOf(join(box(), "to-child")), seqLockOf(box())]) {
     const release = claimProcessLock(held);
     try {
       let called = false;
-      const started = performance.now();
+      claimed.length = 0;
       assert.equal(
         ws.store.remove(box(), () => ((called = true), true)),
         false,
       );
-      assert.ok(performance.now() - started < 1000, "a busy lock is not waited for");
+      assert.equal(
+        claimed.filter((to) => to === held).length,
+        1,
+        "a busy lock is tried once, not waited for",
+      );
+      assert.equal(blocked.mock.callCount(), 0, "never blocked");
       assert.equal(called, false, "stillDead is not asked while a writer is active");
       assert.equal(existsSync(box()), true, "nothing was removed");
       assert.equal(ws.store.list(box(), ["request"]).length, 1);
@@ -1622,9 +1643,8 @@ test("watch falls back to polling every mailbox.watchFallbackPollMs and reports 
 });
 
 /**
- * Repeats `action` (if any) every few real ms until `done()` holds, and fails after five real
- * seconds. FSEvents (macOS) starts a watch on a thread of its own, so a change made within a few
- * ms of `fs.watch` returning can go unreported (the store's fallback poll covers that gap, within
+ * Repeats `action` (if any) every few real ms until `done()` holds, with waitFor's hang guard.
+ * FSEvents (macOS) starts a watch on a thread of its own, so a change made within a few ms of `fs.watch` returning can go unreported (the store's fallback poll covers that gap, within
  * one poll interval, which backs off to mailbox.watchFallbackPollMaxMs while idle; these tests keep
  * the poll off). Each repeat is a fresh change, so the first one the live watch sees
  * ends the wait. Never use it where a repeat could satisfy `done` without an event.
@@ -1634,14 +1654,14 @@ async function eventually(
   done: () => boolean,
   action?: () => unknown,
 ): Promise<void> {
-  const deadline = Date.now() + 5000;
-  for (;;) {
-    await action?.();
-    await new Promise<void>((resolve) => setTimeout(resolve, 10));
-    if (done()) return;
-    if (Date.now() > deadline)
-      throw new Error(`no fs event reached the watcher within 5 s: ${what}`);
-  }
+  await waitFor(
+    async () => {
+      if (done()) return true;
+      await action?.();
+      return false;
+    },
+    { what: `an fs event to reach the watcher: ${what}`, intervalMs: 10 },
+  );
 }
 
 test("watch sees a change through fs.watch before any poll (real clock, poll set to its maximum)", async () => {

@@ -15,6 +15,7 @@ import {
 import { inactivity } from "@jszaday/pelegate/core/health";
 import type { ApprovalVerdict, ToolApprovalGate } from "@jszaday/pelegate/ports/approval";
 import { DEFAULTS } from "@jszaday/pelegate/settings/schema";
+import { settle } from "@jszaday/pelegate/testing/status-world";
 import { installToolApprovalGate, type PiApprovalHost } from "./pi-tool-approval.ts";
 
 type Handler = (
@@ -69,6 +70,23 @@ test("an ungated tool is never held, and approve returns nothing so pi runs the 
   assert.equal(held, 0);
   assert.equal(await handlers[0]!({ toolName: "bash", input: { command: "ls" } }, {}), undefined);
   assert.equal(held, 1);
+});
+
+test("the handler stays pending until the hold answers", async () => {
+  const { pi, handlers } = fakePi();
+  let answer: ((verdict: ApprovalVerdict) => void) | undefined;
+  installToolApprovalGate(pi, ["bash"], () => ({
+    hold: () => new Promise<ApprovalVerdict>((resolve) => (answer = resolve)),
+  }));
+  let returned = false;
+  const call = Promise.resolve(handlers[0]!({ toolName: "bash", input: {} }, {})).then((result) => {
+    returned = true;
+    return result;
+  });
+  await settle();
+  assert.equal(returned, false, "pi is not told to run the tool before the owner answers");
+  answer!({ allow: true });
+  assert.equal(await call, undefined);
 });
 
 test("deny blocks with the owner's reason as the tool error", async () => {
@@ -207,12 +225,16 @@ test("pi loop: a held call waits, then an approval runs the real tool", async ()
     });
   };
   // The hold ends after a few turns of the event loop's timers, in which pi could go on if it did not
-  // wait. The turn cannot finish before the approval, and the real tool ran (its output is in the
-  // result), so it ran only after it. A time limit on holds longer than these turns would go unnoticed.
+  // wait. They are a probe, not a margin: a correct run passes however slow the machine is, and a
+  // slow one only gives a pi that does not wait less chance to show it (that the adapter itself
+  // waits is asserted without real time, above). The turn cannot finish before the approval, and the
+  // real tool ran (its output is in the result), so it ran only after it. A time limit on holds longer
+  // than these turns would go unnoticed.
   const hold = async (): Promise<ApprovalVerdict> => {
     pendingId = "approval-1";
     order.push("held");
     for (let i = 0; i < PROBES; i++) {
+      // pelegate-real-time: lets pi run while the call is held; no result depends on the duration
       await delay(10);
       probe();
     }

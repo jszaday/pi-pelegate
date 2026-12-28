@@ -144,7 +144,10 @@ test("sanitizeErrorText: redacts suffixed env names, space-separated flags and u
   ]) {
     assert.equal(sanitizeErrorText(plain), plain, "negative control: ordinary text is kept");
   }
-  const t = Date.now();
+  const started = process.cpuUsage();
   sanitizeErrorText("token".repeat(100_000));
-  assert.ok(Date.now() - t < 5000, "a long run of keywords is scanned in linear time");
+  // CPU time, not wall time: other load on the machine does not add to it.
+  const { user, system } = process.cpuUsage(started);
+  const spent = (user + system) / 1000;
+  assert.ok(spent < 5000, `a long run of keywords is scanned in linear time: ${spent} ms of CPU`);
 });
