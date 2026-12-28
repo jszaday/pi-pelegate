@@ -71,7 +71,7 @@ test("retention: sweeps once soon after start, then every gcIntervalMs", async (
   assert.equal(calls.length, 2);
   await w.clock.advanceAsync(w.settings.mailbox.gcIntervalMs);
   assert.equal(calls.length, 3);
-  assert.ok(w.trace.events.some((e) => e.source === "retention" && e.phase === "end"));
+  assert.ok(w.trace.of("retention.sweep").some((s) => s.outcome !== undefined));
 });
 
 test("retention: start is idempotent (one timer set, not two)", async (t) => {

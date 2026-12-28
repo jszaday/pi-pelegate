@@ -527,9 +527,7 @@ test("resume is traced and returns a DelegateResult shape", async (t) => {
   const out: DelegateResult = expectOk(await resume(world, "result:worker#1"));
   assert.equal(out.attachCommand, `hc attach ${out.terminalId}`);
   assert.equal(world.runs[1]!.argv[3], PI_PATH);
-  assert.ok(
-    world.w.trace.events.some((e) => e.op === "resume" && e.phase === "end" && e.outcome === "ok"),
-  );
+  assert.ok(world.w.trace.of("delegation.resume").some((s) => s.outcome === "ok"));
 });
 
 test("resume during closeOnResultDelayMs closes the settled terminal first; the pending close then does nothing (review P2)", async (t) => {

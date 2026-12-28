@@ -50,8 +50,8 @@ import type {
   Logger,
   Notifier,
   SelfIdentity,
-  TraceSink,
 } from "@jszaday/pelegate/ports/runtime";
+import type { TraceSink } from "@jszaday/pelegate/ports/trace";
 import type { AgentView } from "@jszaday/pelegate/ports/services";
 import type {
   CommandContext,
@@ -64,6 +64,7 @@ import type { Resolved } from "@jszaday/pelegate/settings/resolve";
 import { DEFAULTS, type Settings } from "@jszaday/pelegate/settings/schema";
 import type { LaunchHost } from "@jszaday/pelegate/services/launch";
 import type { CommonDeps } from "@jszaday/pelegate/services/shared/deps";
+import { NO_TRACE } from "@jszaday/pelegate/services/shared/trace";
 import { COMMON_TOOLS } from "@jszaday/pelegate/tools/common-registry";
 import { TOOLS } from "@jszaday/pelegate/tools/registry";
 import { createOwnerStatusWidget, type StatusWidgetController } from "../ui/index.ts";
@@ -219,8 +220,6 @@ export function alertingLogger(notifier: () => Notifier | undefined): Logger {
   };
   return { debug: () => undefined, info: () => undefined, warn: () => undefined, error };
 }
-
-const NO_TRACE: TraceSink = { emit: () => undefined };
 
 // ---------------------------------------------------------------------------------------------
 // hc

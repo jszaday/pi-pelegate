@@ -1,75 +1,104 @@
 // Operation tracing without per-call-site instrumentation: wrap the operation once in `traced`.
 
-import type { LogFields } from "../../ports/runtime.ts";
+import type { TraceServiceOp, TraceSink, TraceSpan } from "../../ports/trace.ts";
 import { isAbortError } from "./abort.ts";
 import type { CommonDeps } from "./deps.ts";
 
+const NO_SPAN: TraceSpan = Object.freeze({
+  add() {},
+  sent() {},
+  answered() {},
+  end() {},
+});
+
+/** Records nothing. Every operation gets the same span, so tracing that is off allocates nothing. */
+export const NO_TRACE: TraceSink = Object.freeze({ start: () => NO_SPAN });
+
 export interface TracedOptions {
-  /** Agent label the operation concerns. */
+  /** Agent label the operation concerns. It never reaches the sink: a trace holds ids and codes only. */
   label?: string;
-  fields?: LogFields;
 }
 
-type TraceOutcome = "ok" | "error" | "aborted";
+type SourceOf<Op> = Op extends `${infer Source}.${string}` ? Source : never;
+type NameOf<Op, Source extends string> = Op extends `${Source}.${infer Name}` ? Name : never;
 
-function failedOutcome(value: unknown): { code?: string } | undefined {
-  if (typeof value !== "object" || value === null) return undefined;
-  const v = value as { ok?: unknown; error?: { code?: unknown } };
-  if (v.ok !== false) return undefined;
-  return { code: typeof v.error?.code === "string" ? v.error.code : undefined };
+/** `from[key]`, or undefined when reading it throws. */
+function read(from: unknown, key: string): unknown {
+  try {
+    return (from as Record<string, unknown> | null | undefined)?.[key];
+  } catch {
+    return undefined;
+  }
 }
 
-/**
- * Runs `fn` between a `start` and an `end` TraceEvent. The end event's outcome is `ok`, `error`
- * (a throw, or a returned `{ ok: false }` Outcome whose code is added to the fields) or `aborted`
- * (an AbortError or an hc error of kind `aborted`). Throws are re-thrown unchanged. A throwing
- * sink never breaks the operation.
- */
-export async function traced<T>(
-  deps: Pick<CommonDeps, "clock" | "trace">,
-  source: string,
-  op: string,
-  fn: () => T | Promise<T>,
-  options: TracedOptions = {},
-): Promise<T> {
-  const base = { source, op, ...(options.label === undefined ? {} : { label: options.label }) };
-  const emit = (event: Parameters<CommonDeps["trace"]["emit"]>[0]) => {
+const asCode = (value: unknown): string | undefined =>
+  typeof value === "string" ? value : undefined;
+
+/** An HcError's kind, else a string `code`. Never the message, which can quote a path or a file. */
+function codeOf(error: unknown): string | undefined {
+  const kind = read(error, "name") === "HcError" ? asCode(read(error, "kind")) : undefined;
+  return kind ?? asCode(read(error, "code"));
+}
+
+function wasAborted(error: unknown): boolean {
+  try {
+    return isAbortError(error);
+  } catch {
+    return false;
+  }
+}
+
+/** `span`, except that a method that throws, against the port's contract, does nothing. */
+function guarded(span: TraceSpan): TraceSpan {
+  if (span === NO_SPAN) return span;
+  const quietly = (report: () => void) => {
     try {
-      deps.trace.emit(event);
+      report();
     } catch {
       // Tracing is best-effort; the operation's own result matters more.
     }
   };
-  const startedAt = deps.clock.now();
-  emit({
-    at: startedAt,
-    ...base,
-    phase: "start",
-    ...(options.fields === undefined ? {} : { fields: options.fields }),
-  });
-  const end = (outcome: TraceOutcome, extra?: LogFields) => {
-    const at = deps.clock.now();
-    const fields = { ...options.fields, ...extra };
-    emit({
-      at,
-      ...base,
-      phase: "end",
-      outcome,
-      durationMs: at - startedAt,
-      ...(Object.keys(fields).length === 0 ? {} : { fields }),
-    });
+  return {
+    add: (facts) => quietly(() => span.add(facts)),
+    sent: (connection) => quietly(() => span.sent(connection)),
+    answered: () => quietly(() => span.answered()),
+    end: (outcome, code) => quietly(() => span.end(outcome, code)),
   };
+}
+
+function startSpan(trace: TraceSink, op: TraceServiceOp): TraceSpan {
+  try {
+    return guarded(trace.start(op));
+  } catch {
+    return NO_SPAN;
+  }
+}
+
+/**
+ * Runs `fn` inside a span named `<source>.<op>`; a pair that `TraceServiceOp` does not list fails the
+ * typecheck. `fn` gets the span, to add ids that it learns. The span ends as `ok`, `error` (a throw,
+ * or a returned `{ ok: false }` Outcome) or `aborted` (an AbortError, or an hc error or Outcome of
+ * that kind), with the error's code and nothing else of it. Throws are re-thrown unchanged. A throwing
+ * sink never breaks the operation.
+ */
+export async function traced<Source extends SourceOf<TraceServiceOp>, T>(
+  deps: Pick<CommonDeps, "trace">,
+  source: Source,
+  op: NameOf<TraceServiceOp, Source>,
+  fn: (span: TraceSpan) => T | Promise<T>,
+  _options: TracedOptions = {},
+): Promise<T> {
+  const span = startSpan(deps.trace, `${source}.${op}` as TraceServiceOp);
   let value: T;
   try {
-    value = await fn();
+    value = await fn(span);
   } catch (error) {
-    end(isAbortError(error) ? "aborted" : "error", {
-      error: error instanceof Error ? error.message : String(error),
-    });
+    span.end(wasAborted(error) ? "aborted" : "error", codeOf(error));
     throw error;
   }
-  const failed = failedOutcome(value);
-  if (failed) end(failed.code === "aborted" ? "aborted" : "error", { code: failed.code });
-  else end("ok");
+  if (read(value, "ok") === false) {
+    const code = asCode(read(read(value, "error"), "code"));
+    span.end(code === "aborted" ? "aborted" : "error", code);
+  } else span.end("ok");
   return value;
 }

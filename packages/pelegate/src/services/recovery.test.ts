@@ -346,8 +346,9 @@ test("recover: traced, and a rejecting Notifier does not fail it", async (t) => 
   w.notifier.failDeliveryWith = new Error("pi rejected");
   const report = await recovery.recover();
   assert.deepEqual(report.exited, ["worker"]);
-  assert.ok(
-    w.trace.events.some((e) => e.op === "recover" && e.phase === "end" && e.outcome === "ok"),
+  assert.deepEqual(
+    w.trace.of("recovery.recover").map((s) => s.outcome),
+    ["ok"],
   );
 });
 

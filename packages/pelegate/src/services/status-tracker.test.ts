@@ -1286,10 +1286,8 @@ test("status (FM-69): refresh and scans are traced; a refresh failure is an unav
   await launchAgent(w);
   await started(tracker);
   await tracker.refresh();
-  assert.ok(
-    w.trace.events.some((e) => e.op === "refresh" && e.phase === "end" && e.outcome === "ok"),
-  );
-  assert.ok(w.trace.events.some((e) => e.op === "scan" && e.phase === "start"));
+  assert.ok(w.trace.of("status.refresh").some((s) => s.outcome === "ok"));
+  assert.ok(w.trace.of("status.scan").length > 0);
   w.hc.failAlways("terminal.list", { kind: "timeout", message: "hc did not answer in time" });
   await tracker.refresh();
   assert.equal(tracker.snapshot().unavailable, true);

@@ -11,6 +11,9 @@ export const SRC = "packages/pelegate/src";
 export const SUPPORT = "packages/pelegate/test/support";
 export const OWNER = "bench-owner";
 const VERSION = "bench";
+const NO_SPAN = { add() {}, sent() {}, answered() {}, end() {} };
+/** Records nothing. `emit` is what a tree from before the trace spans calls instead of `start`. */
+const NO_TRACE = { start: () => NO_SPAN, emit() {} };
 const HOST = { ok: true as const, hostId: "bench-host", hostname: "bench" };
 
 /** The modules every owner bench needs, by the name of this map's key; a world adds its own. */
@@ -111,7 +114,7 @@ export function ownerParts(m: any, o: { tmpDir: string; settings: any; clock: an
     clock,
     ids,
     logger,
-    trace: { emit() {} },
+    trace: NO_TRACE,
     settings,
     identity: {
       role: "owner",

@@ -44,6 +44,7 @@ import {
   type OwnerSideDeps,
 } from "../runtime/owner-side.ts";
 import { listOwnedAgents } from "../services/shared/owned-agents.ts";
+import { NO_TRACE } from "../services/shared/trace.ts";
 import type { McpTool } from "./mcp.ts";
 import { mcpTools, type OpenChildOwner } from "./mcp-tools.ts";
 
@@ -178,7 +179,7 @@ export function childOwner(deps: ChildOwnerDeps): OpenChildOwner {
         clock,
         ids: input.ids,
         logger,
-        trace: { emit() {} },
+        trace: NO_TRACE,
         settings,
         identity,
         pelegateVersion: input.pelegateVersion,
@@ -275,7 +276,7 @@ export function openOwnerMcp(deps: OwnerMcpDeps): OwnerMcp {
       clock: deps.clock,
       ids: deps.ids,
       logger,
-      trace: { emit() {} },
+      trace: NO_TRACE,
       settings,
       identity,
       pelegateVersion: deps.pelegateVersion,

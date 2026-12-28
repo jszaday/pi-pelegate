@@ -27,6 +27,7 @@ import type { MailboxChangeSink } from "../ports/store.ts";
 import { settingsFromSnapshot } from "../settings/resolve.ts";
 import type { Settings } from "../settings/schema.ts";
 import { ChildRuntime } from "../services/child-runtime.ts";
+import { NO_TRACE } from "../services/shared/trace.ts";
 import { FileEvidenceStore } from "../store/evidence.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
 import { resolveResultRef } from "../store/result-refs.ts";
@@ -266,7 +267,7 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
     clock: ctx.clock,
     ids: deps.ids,
     logger,
-    trace: { emit() {} },
+    trace: NO_TRACE,
     settings: deps.settings,
     identity,
     pelegateVersion: deps.pelegateVersion,

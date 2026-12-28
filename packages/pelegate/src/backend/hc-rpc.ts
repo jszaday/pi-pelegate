@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { HcError, HcErrorKind, HcMethodMap, HcMethodName } from "../ports/hc.ts";
 import type { Clock, Env } from "../ports/runtime.ts";
+import type { TraceSpan } from "../ports/trace.ts";
 import type { Settings } from "../settings/schema.ts";
 
 export type HcSettings = Settings["hc"];
@@ -154,6 +155,31 @@ export interface HcCallOptions {
   signal?: AbortSignal;
   /** Overrides `hc.callTimeoutMs` for this call. */
   timeoutMs?: number;
+  /** Runs on a result before the call resolves with it; the `HcError` it throws rejects the call. */
+  check?: (result: unknown) => void;
+  trace?: HcCallTrace;
+}
+
+/**
+ * Where a call reports what its connection sees: the request was written, the answer came. The span is
+ * told of answers while their lines are read, so that its times keep the order of the lines also when
+ * several arrive in one chunk; a promise would settle only after the last of them. A result ends the span
+ * with `ok`; for every failure the caller, who started the span, ends it.
+ */
+export interface HcCallTrace {
+  span: TraceSpan;
+  /** The caller's number for the connection. */
+  connection: number;
+}
+
+/** Reports to `span`, if there is one; a sink that throws never breaks the call. */
+export function report(span: TraceSpan | undefined, tell: (span: TraceSpan) => void): void {
+  if (!span) return;
+  try {
+    tell(span);
+  } catch {
+    // Tracing is best-effort; the call's own result matters more.
+  }
 }
 
 export interface HcConnection {
@@ -229,6 +255,8 @@ function openSocket(
 
 interface Pending {
   method: HcMethodName;
+  span: TraceSpan | undefined;
+  check: ((result: unknown) => void) | undefined;
   resolve(value: unknown): void;
   reject(err: HcError): void;
   cleanup(): void;
@@ -239,6 +267,8 @@ class Connection implements HcConnection {
   readonly #deps: HcRpcDeps;
   readonly #socketPath: string;
   readonly #pending = new Map<number, Pending>();
+  /** Traced calls that timed out or were aborted, until hc answers them or the connection ends. */
+  readonly #givenUp = new Map<number, TraceSpan>();
   readonly #notify: Array<(method: string, params: unknown) => void> = [];
   readonly #closeListeners: Array<(reason: HcError) => void> = [];
   readonly #gone: Promise<void>;
@@ -299,7 +329,7 @@ class Connection implements HcConnection {
     params: HcMethodMap[K]["params"],
     options: HcCallOptions = {},
   ): Promise<HcMethodMap[K]["result"]> {
-    const { signal } = options;
+    const { signal, trace } = options;
     const timeoutMs = options.timeoutMs ?? this.#deps.settings.callTimeoutMs;
     return new Promise((resolveCall, reject) => {
       if (signal?.aborted) {
@@ -316,12 +346,16 @@ class Connection implements HcConnection {
         signal?.removeEventListener("abort", onAbort);
         this.#pending.delete(id);
       };
-      const onAbort = () => {
+      const giveUp = () => {
         settle();
+        if (trace) this.#givenUp.set(id, trace.span);
+      };
+      const onAbort = () => {
+        giveUp();
         reject(hcError("aborted", `hc ${method} was aborted by the caller`, { method }));
       };
       const timer = this.#deps.clock.setTimeout(() => {
-        settle();
+        giveUp();
         reject(
           hcError(
             "timeout",
@@ -333,6 +367,8 @@ class Connection implements HcConnection {
       signal?.addEventListener("abort", onAbort, { once: true });
       this.#pending.set(id, {
         method,
+        span: trace?.span,
+        check: options.check,
         resolve: (v) => resolveCall(v as HcMethodMap[K]["result"]),
         reject,
         cleanup: settle,
@@ -346,6 +382,7 @@ class Connection implements HcConnection {
             }),
           );
       });
+      if (trace) report(trace.span, (s) => s.sent(trace.connection));
     });
   }
 
@@ -362,6 +399,7 @@ class Connection implements HcConnection {
       p.cleanup();
       p.reject(hcError(reason.kind, reason.message, { method: p.method }));
     }
+    this.#givenUp.clear();
     for (const l of this.#closeListeners.splice(0)) l(reason);
   }
 
@@ -427,8 +465,14 @@ class Connection implements HcConnection {
     };
     if (typeof m.id === "number") {
       const p = this.#pending.get(m.id);
-      if (!p) return; // A reply to a call that already timed out or was aborted.
+      if (!p) {
+        // A reply to a call that already timed out or was aborted: only its trace wants to know.
+        report(this.#givenUp.get(m.id), (s) => s.answered());
+        this.#givenUp.delete(m.id);
+        return;
+      }
       if (m.error === undefined && !Object.hasOwn(m, "result")) {
+        report(p.span, (s) => s.answered());
         // Neither a result nor an error: not an empty success. The reply stream cannot be trusted.
         this.#end(
           hcError(
@@ -440,8 +484,20 @@ class Connection implements HcConnection {
         return;
       }
       p.cleanup();
-      if (m.error !== undefined) p.reject(rpcErrorToHcError(p.method, m.error));
-      else p.resolve(m.result);
+      if (m.error !== undefined) {
+        report(p.span, (s) => s.answered());
+        p.reject(rpcErrorToHcError(p.method, m.error));
+        return;
+      }
+      try {
+        p.check?.(m.result);
+      } catch (err) {
+        report(p.span, (s) => s.answered());
+        p.reject(err as HcError);
+        return;
+      }
+      report(p.span, (s) => s.end("ok"));
+      p.resolve(m.result);
       return;
     }
     if (typeof m.method === "string") {

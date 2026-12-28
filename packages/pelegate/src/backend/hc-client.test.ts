@@ -2,6 +2,7 @@ import { deepEqual, equal, ok, rejects } from "node:assert/strict";
 import { test } from "node:test";
 import { DEFAULTS } from "../settings/schema.ts";
 import { FakeClock } from "../../test/support/fake-clock.ts";
+import { CapturingTrace } from "../../test/support/service-harness.ts";
 import {
   Fault,
   HELLO_RESULT,
@@ -11,7 +12,8 @@ import {
   WireServer,
 } from "../../test/support/rpc-server.ts";
 import type { HcBackend, HcError, HcRunParams, HcStreamItem, HcTerminal } from "../ports/hc.ts";
-import type { Logger, TraceEvent } from "../ports/runtime.ts";
+import type { Logger } from "../ports/runtime.ts";
+import type { TraceSink } from "../ports/trace.ts";
 import { createHcClient, type HcClientDeps } from "./hc-client.ts";
 import { HC_METHODS } from "./hc-methods.ts";
 import { isHcError } from "./hc-rpc.ts";
@@ -21,7 +23,7 @@ interface Rig {
   server: WireServer;
   clock: FakeClock;
   client: HcBackend;
-  trace: TraceEvent[];
+  trace: CapturingTrace;
   warnings: string[];
   done(): Promise<void>;
 }
@@ -29,10 +31,11 @@ interface Rig {
 async function rig(
   settings: Partial<HcClientDeps["settings"]> = {},
   callerTerminalId?: string,
+  sink?: TraceSink,
 ): Promise<Rig> {
   const server = await WireServer.start();
   const clock = new FakeClock();
-  const trace: TraceEvent[] = [];
+  const trace = new CapturingTrace(() => clock.now());
   const warnings: string[] = [];
   const logger: Logger = {
     debug() {},
@@ -50,7 +53,7 @@ async function rig(
     clock,
     settings: { ...DEFAULTS.hc, ...settings },
     logger,
-    trace: { emit: (e) => void trace.push(e) },
+    trace: sink ?? trace,
   });
   return {
     server,
@@ -403,26 +406,306 @@ test("after close every call rejects with kind closed", async () => {
   await r.server.stop();
 });
 
-test("requests emit start and end trace events with the outcome", async () => {
+// ---------------------------------------------------------------- trace
+
+/** Answers request `id` of the newest connection; `hello` is 1, the calls after it count up. */
+function answer(r: Rig, id: number, body: Record<string, unknown>): void {
+  r.server.send([...r.server.peers].at(-1)!, { jsonrpc: "2.0", id, ...body });
+}
+
+/** The id of the one request with `method` on the first connection. */
+const idOf = (r: Rig, method: string) => r.server.seen.findIndex((s) => s.method === method) + 1;
+
+const silent = (r: Rig, ...methods: string[]) => {
+  for (const m of methods) r.server.on(m, () => NO_REPLY);
+};
+
+test("trace: a call has the terminal, the connection and its outcome; an error of hc is an answer", async () => {
   const r = await rig();
   try {
     r.server.on("server.status", () => ({ pid: 1 }));
+    r.server.on("terminal.run", () => term("t8"));
     r.server.on("terminal.get", () => {
-      throw new Fault("not_found");
+      throw new Fault("not_found", "no record in /secret/path");
     });
     await r.client.serverStatus();
-    await r.client.get("t1");
-    const ops = r.trace.filter((e) => e.op === "server.status").map((e) => [e.phase, e.outcome]);
-    deepEqual(ops, [
-      ["start", undefined],
-      ["end", "ok"],
-    ]);
-    const get = r.trace.filter((e) => e.op === "terminal.get" && e.phase === "end");
-    equal(get[0]!.outcome, "error");
-    deepEqual(get[0]!.fields, { kind: "not_found" });
-    ok(r.trace.every((e) => e.source === "hc"));
+    await r.client.run({ ...RUN, parent: "t7" });
+    equal(await r.client.get("t1"), undefined);
+    deepEqual(
+      r.trace.spans.map((s) => [s.op, s.facts.terminal, s.connection, s.outcome, s.code, s.calls]),
+      [
+        ["hc.server.status", undefined, 1, "ok", undefined, ["sent", "end"]],
+        ["hc.hello", undefined, 1, "ok", undefined, ["sent", "end"]],
+        ["hc.terminal.run", "t8", 1, "ok", undefined, ["sent", "add", "end"]],
+        ["hc.terminal.get", "t1", 1, "error", "not_found", ["sent", "answered", "end"]],
+      ],
+    );
+    equal(JSON.stringify(r.trace.spans).includes("secret"), false, "the message stays out");
   } finally {
     await r.done();
+  }
+});
+
+test("trace: two overlapping calls of one kind keep their spans apart, also answered in reverse", async () => {
+  const r = await rig();
+  try {
+    await r.client.hello();
+    silent(r, "terminal.get");
+    const first = r.client.get("t1");
+    const second = r.client.get("t2");
+    await until(() => r.server.count("terminal.get") === 2, "both requests");
+    r.clock.advance(10);
+    answer(r, 3, { result: term("t2") });
+    await second;
+    r.clock.advance(10);
+    answer(r, 2, { error: { message: "gone", data: { kind: "not_found" } } });
+    await first;
+    deepEqual(
+      r.trace.of("hc.terminal.get").map((s) => [s.facts.terminal, s.endedAt, s.outcome]),
+      [
+        ["t1", 20, "error"],
+        ["t2", 10, "ok"],
+      ],
+    );
+  } finally {
+    await r.done();
+  }
+});
+
+test("trace: a call behind a slow one shows the same connection, a later send and a later answer", async () => {
+  const r = await rig({ callTimeoutMs: 60_000 });
+  try {
+    await r.client.hello();
+    silent(r, "terminal.read", "terminal.get");
+    const slow = r.client.read("t1", {});
+    await until(() => r.server.count("terminal.read") === 1, "the read");
+    r.clock.advance(900);
+    const behind = r.client.get("t1");
+    await until(() => r.server.count("terminal.get") === 1, "the get");
+    r.clock.advance(24_100);
+    answer(r, 2, { result: { text: "", complete: true, how: "screen" } });
+    await slow;
+    r.clock.advance(1);
+    answer(r, 3, { result: term("t1") });
+    await behind;
+    deepEqual(
+      r.trace.spans.slice(1).map((s) => [s.op, s.connection, s.sentAt, s.endedAt]),
+      [
+        ["hc.terminal.read", 1, 0, 25_000],
+        ["hc.terminal.get", 1, 900, 25_001],
+      ],
+    );
+  } finally {
+    await r.done();
+  }
+});
+
+test("trace: a call given up by timeout or abort is told of its late answer, once", async () => {
+  const r = await rig({ callTimeoutMs: 2000 });
+  try {
+    await r.client.hello();
+    silent(r, "terminal.get", "terminal.read", "terminal.kill");
+    r.server.on("server.status", () => ({ pid: 1 }));
+    const ac = new AbortController();
+    const timedOut = rejects(r.client.get("t1"), (e: unknown) => kind(e) === "timeout");
+    const aborted = rejects(r.client.read("t2", {}, ac.signal), (e) => kind(e) === "aborted");
+    const unanswered = rejects(r.client.kill("t3"), (e: unknown) => kind(e) === "timeout");
+    await until(() => r.server.count("terminal.kill") === 1, "all requests");
+    ac.abort();
+    await aborted;
+    r.clock.advance(2000);
+    await Promise.all([timedOut, unanswered]);
+    r.clock.advance(500);
+    // An error and a result count alike, and so does an answer that has neither.
+    answer(r, idOf(r, "terminal.get"), {
+      error: { message: "gone", data: { kind: "not_found" } },
+    });
+    answer(r, idOf(r, "terminal.read"), {});
+    answer(r, idOf(r, "terminal.read"), {});
+    equal((await r.client.serverStatus()).pid, 1, "the connection is still in use");
+    const givenUp = r.trace.spans.slice(1, 4);
+    deepEqual(
+      givenUp.map((s) => [s.op, s.outcome, s.code, s.endedAt, s.answeredAt, s.calls]),
+      [
+        ["hc.terminal.get", "error", "timeout", 2000, 2500, ["sent", "end", "answered"]],
+        ["hc.terminal.read", "aborted", "aborted", 0, 2500, ["sent", "end", "answered"]],
+        ["hc.terminal.kill", "error", "timeout", 2000, undefined, ["sent", "end"]],
+      ],
+    );
+    equal(r.server.count("hello"), 1);
+  } finally {
+    await r.done();
+  }
+});
+
+test("trace: answers that arrive in one chunk are recorded in their order, whatever they are", async () => {
+  let ticks = 0;
+  const trace = new CapturingTrace(() => ++ticks);
+  const r = await rig({}, undefined, trace);
+  try {
+    await r.client.hello();
+    silent(r, "terminal.read", "terminal.get", "terminal.kill", "terminal.rm");
+    const ac = new AbortController();
+    const slow = r.client.read("t1", {});
+    const failing = r.client.get("t1");
+    const givenUp = rejects(r.client.kill("t1", ac.signal), (e) => kind(e) === "aborted");
+    const last = r.client.rm("t1");
+    await until(() => r.server.seen.length === 5, "four requests after hello");
+    ac.abort();
+    await givenUp;
+    const line = (method: string, body: object) =>
+      `${JSON.stringify({ jsonrpc: "2.0", id: idOf(r, method), ...body })}\n`;
+    r.server.raw(
+      [...r.server.peers].at(-1)!,
+      line("terminal.read", { result: { text: "", complete: true, how: "screen" } }) +
+        line("terminal.get", { error: { message: "gone", data: { kind: "not_found" } } }) +
+        line("terminal.kill", { result: term("t1") }) +
+        line("terminal.rm", { result: { removed: "t1" } }),
+    );
+    await Promise.all([slow, failing, last]);
+    const [read, get, kill, rm] = trace.spans.slice(1);
+    const answers = [read!.endedAt!, get!.answeredAt!, kill!.answeredAt!, rm!.endedAt!];
+    deepEqual(
+      answers,
+      [...answers].sort((a, b) => a - b),
+    );
+  } finally {
+    await r.done();
+  }
+});
+
+test("trace: `protocol` with an answer is told apart from `protocol` by a broken connection", async () => {
+  const r = await rig();
+  try {
+    // An answer that lacks its field: the connection stays.
+    r.server.on("terminal.get", () => ({ nope: true }));
+    await rejects(r.client.get("t1"), (e: unknown) => kind(e) === "protocol");
+    // An answer with neither result nor error ends the connection, and with it the other call.
+    silent(r, "terminal.kill", "terminal.rm");
+    const bad = rejects(r.client.kill("t2"), (e: unknown) => kind(e) === "protocol");
+    const bystander = rejects(r.client.rm("t3"), (e: unknown) => kind(e) === "protocol");
+    await until(() => r.server.count("terminal.rm") === 1, "both requests");
+    answer(r, 3, {});
+    await Promise.all([bad, bystander]);
+    // A line that belongs to no call.
+    r.server.on("terminal.read", (_p, seen) => {
+      r.server.raw(seen.peer, "not json\n");
+      return NO_REPLY;
+    });
+    await rejects(r.client.read("t4", {}), (e: unknown) => kind(e) === "protocol");
+    r.server.on("terminal.label", (_p, seen) => {
+      seen.peer.socket.destroy();
+      return NO_REPLY;
+    });
+    await rejects(r.client.label("t5", {}), (e: unknown) => kind(e) === "closed");
+    deepEqual(
+      r.trace.spans
+        .filter((s) => s.op !== "hc.hello")
+        .map((s) => [s.facts.terminal, s.connection, s.code, s.calls]),
+      [
+        ["t1", 1, "protocol", ["sent", "answered", "end"]],
+        ["t2", 1, "protocol", ["sent", "answered", "end"]],
+        ["t3", 1, "protocol", ["sent", "end"]],
+        ["t4", 2, "protocol", ["sent", "end"]],
+        ["t5", 3, "closed", ["sent", "end"]],
+      ],
+    );
+  } finally {
+    await r.done();
+  }
+});
+
+test("trace: waiting for the connection is time before the send, and hello has a span of its own", async () => {
+  const r = await rig();
+  try {
+    silent(r, "hello");
+    r.server.on("server.status", () => ({ pid: 1 }));
+    const call = r.client.serverStatus();
+    await until(() => r.server.count("hello") === 1, "hello");
+    r.clock.advance(300);
+    answer(r, 1, { result: HELLO_RESULT });
+    await call;
+    deepEqual(
+      r.trace.spans.map((s) => [s.op, s.startedAt, s.sentAt, s.endedAt]),
+      [
+        ["hc.server.status", 0, 300, 300],
+        ["hc.hello", 0, 0, 300],
+      ],
+    );
+  } finally {
+    await r.done();
+  }
+});
+
+test("trace: one hello span for each hello sent, whoever caused it; none for a cached one or for events", async () => {
+  const r = await rig();
+  try {
+    r.server.on("events.subscribe", () => ({ seq: 1, terminals: [] }));
+    const items: HcStreamItem[] = [];
+    r.client.subscribe({}, (i) => items.push(i));
+    await until(() => items.length === 1, "the snapshot");
+    await Promise.all([r.client.hello(), r.client.hello()]);
+    deepEqual(
+      r.trace.spans.map((s) => s.op),
+      ["hc.hello"],
+    );
+    r.server.dropAll();
+    await until(() => r.server.peers.size === 0, "peers gone");
+    await settled(Promise.resolve(), 20); // let the client see the FIN
+    r.server.on("hello", () => ({ ...HELLO_RESULT, generation: 2 }));
+    await rejects(r.client.hello(), (e: unknown) => kind(e) === "incompatible");
+    deepEqual(
+      r.trace.spans.map((s) => [s.op, s.connection, s.code, s.calls]),
+      [
+        ["hc.hello", 1, undefined, ["sent", "end"]],
+        ["hc.hello", 2, "incompatible", ["sent", "answered", "end"]],
+      ],
+    );
+    equal(r.server.count("hello"), 2);
+  } finally {
+    await r.done();
+  }
+});
+
+test("trace: a connection that fails to open sends nothing", async () => {
+  const r = await rig();
+  await r.server.stop();
+  await rejects(r.client.serverStatus(), (e: unknown) => kind(e) === "connect");
+  deepEqual(
+    r.trace.spans.map((s) => [s.op, s.code, s.calls]),
+    [
+      ["hc.server.status", "connect", ["end"]],
+      ["hc.hello", "connect", ["end"]],
+    ],
+  );
+  await r.client.close();
+});
+
+test("trace: a sink that throws changes no result", async () => {
+  const boom = (): never => {
+    throw new Error("sink down");
+  };
+  const span = { add: boom, sent: boom, answered: boom, end: boom };
+  for (const sink of [{ start: boom }, { start: () => span }]) {
+    const r = await rig({ callTimeoutMs: 2000 }, undefined, sink);
+    try {
+      r.server.on("terminal.run", () => term("t8"));
+      equal((await r.client.run(RUN)).address, "t8");
+      r.server.on("terminal.get", () => {
+        throw new Fault("unavailable");
+      });
+      await rejects(r.client.get("t1"), (e: unknown) => kind(e) === "unavailable");
+      silent(r, "terminal.kill");
+      const late = rejects(r.client.kill("t1"), (e: unknown) => kind(e) === "timeout");
+      await until(() => r.server.count("terminal.kill") === 1, "the kill");
+      r.clock.advance(2000);
+      await late;
+      answer(r, 4, { result: term("t1") });
+      equal((await r.client.run(RUN)).address, "t8", "the connection survives the late answer");
+      equal(r.server.count("hello"), 1);
+    } finally {
+      await r.done();
+    }
   }
 });
 

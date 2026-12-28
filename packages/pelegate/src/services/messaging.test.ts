@@ -426,12 +426,13 @@ test("every operation is traced, and failures end as errors", async (t) => {
   await addAgent(w, "worker");
   await service.steer(say("worker"));
   await service.steer(say("nobody"));
-  const ends = w.trace.events.filter((e) => e.phase === "end" && e.op === "steer");
   assert.deepEqual(
-    ends.map((e) => e.outcome),
-    ["ok", "error"],
+    w.trace.of("messaging.steer").map((s) => [s.outcome, s.code]),
+    [
+      ["ok", undefined],
+      ["error", "not_found"],
+    ],
   );
-  assert.equal(ends[1]!.fields?.code, "not_found");
 });
 
 test("start and stop drive the owner watcher: a result is delivered, and stop ends it", async (t) => {

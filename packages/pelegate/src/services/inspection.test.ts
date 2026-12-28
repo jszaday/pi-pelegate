@@ -534,8 +534,13 @@ test("inspection: every operation is traced (FM-69)", async (t) => {
   await inspection.inspect("worker");
   await inspection.transcript("worker");
   await inspection.readEvidence({ ref: "x" });
-  const ops = new Set(w.trace.events.filter((e) => e.source === "inspection").map((e) => e.op));
-  assert.deepEqual([...ops].sort(), ["inspect", "listAgents", "readEvidence", "transcript"].sort());
+  const ops = w.trace.spans.map((s) => s.op).filter((op) => op.startsWith("inspection."));
+  assert.deepEqual(ops, [
+    "inspection.listAgents",
+    "inspection.inspect",
+    "inspection.transcript",
+    "inspection.readEvidence",
+  ]);
 });
 
 test("readEvidence: evidence no mailbox of this owner names is not readable, even if it exists", async (t) => {

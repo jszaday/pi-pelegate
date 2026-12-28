@@ -1,7 +1,8 @@
 // The dependencies every service takes. Services extend this with their own ports (hc, stores,
 // notifier, ...) in their own deps interface.
 
-import type { Clock, IdGen, Logger, SelfIdentity, TraceSink } from "../../ports/runtime.ts";
+import type { Clock, IdGen, Logger, SelfIdentity } from "../../ports/runtime.ts";
+import type { TraceSink } from "../../ports/trace.ts";
 import type { Settings } from "../../settings/schema.ts";
 
 export interface CommonDeps {

@@ -42,7 +42,7 @@ export interface IdGen {
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
 
-/** Structured fields attached to a log line or trace event. Values must be JSON-serializable. */
+/** Structured fields attached to a log line. Values must be JSON-serializable. */
 export type LogFields = Readonly<Record<string, unknown>>;
 
 export interface Logger {
@@ -50,30 +50,6 @@ export interface Logger {
   info(message: string, fields?: LogFields): void;
   warn(message: string, fields?: LogFields): void;
   error(message: string, fields?: LogFields): void;
-}
-
-/**
- * One traced operation. Emitted by services and the hc client at the start and end of each
- * operation, so a run is traceable without instrumenting every call site.
- */
-export interface TraceEvent {
-  /** `Clock.now()` when the event was emitted. */
-  at: number;
-  /** Emitting component, such as `hc`, `delegation` or `child-runtime`. */
-  source: string;
-  /** Operation name, such as `terminal.run` or `delegate`. */
-  op: string;
-  phase: "start" | "end";
-  /** Present on `end`. */
-  outcome?: "ok" | "error" | "aborted";
-  durationMs?: number;
-  /** Agent label the operation concerns, when there is one. */
-  label?: string;
-  fields?: LogFields;
-}
-
-export interface TraceSink {
-  emit(event: TraceEvent): void;
 }
 
 /**

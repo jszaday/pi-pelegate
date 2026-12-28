@@ -31,10 +31,15 @@ import type {
   OwnerNotice,
   SelfIdentity,
   SettledInfo,
-  TraceEvent,
-  TraceSink,
   Unsubscribe,
 } from "../../src/ports/runtime.ts";
+import type {
+  TraceFacts,
+  TraceOp,
+  TraceOutcome,
+  TraceSink,
+  TraceSpan,
+} from "../../src/ports/trace.ts";
 import type { Settings } from "../../src/settings/schema.ts";
 import type { ReconcileScheduler } from "../../src/ports/journal-reconcile.ts";
 import type { MailboxChangeSink } from "../../src/ports/store.ts";
@@ -75,11 +80,63 @@ export class CapturingLogger implements Logger {
   }
 }
 
-/** TraceSink that keeps every event. */
+/** A span as CapturingTrace saw it. The `...At` times are readings of the trace's clock. */
+export class CapturedSpan implements TraceSpan {
+  readonly op: TraceOp;
+  readonly facts: TraceFacts;
+  readonly startedAt: number;
+  /** The methods called, in order. */
+  readonly calls: ("add" | "sent" | "answered" | "end")[] = [];
+  connection?: number;
+  sentAt?: number;
+  answeredAt?: number;
+  endedAt?: number;
+  outcome?: TraceOutcome;
+  code?: string;
+  readonly #now: () => number;
+
+  constructor(op: TraceOp, facts: TraceFacts, now: () => number) {
+    this.op = op;
+    this.facts = { ...facts };
+    this.#now = now;
+    this.startedAt = now();
+  }
+  add(facts: TraceFacts): void {
+    this.calls.push("add");
+    Object.assign(this.facts, facts);
+  }
+  sent(connection: number): void {
+    this.calls.push("sent");
+    this.connection = connection;
+    this.sentAt = this.#now();
+  }
+  answered(): void {
+    this.calls.push("answered");
+    this.answeredAt = this.#now();
+  }
+  end(outcome: TraceOutcome, code?: string): void {
+    this.calls.push("end");
+    this.endedAt = this.#now();
+    this.outcome = outcome;
+    if (code !== undefined) this.code = code;
+  }
+}
+
+/** TraceSink that keeps every span, in the order of their starts. */
 export class CapturingTrace implements TraceSink {
-  readonly events: TraceEvent[] = [];
-  emit(event: TraceEvent): void {
-    this.events.push(event);
+  readonly spans: CapturedSpan[] = [];
+  readonly #now: () => number;
+
+  constructor(now: () => number = () => 0) {
+    this.#now = now;
+  }
+  start(op: TraceOp, facts: TraceFacts = {}): CapturedSpan {
+    const span = new CapturedSpan(op, facts, this.#now);
+    this.spans.push(span);
+    return span;
+  }
+  of(op: TraceOp): CapturedSpan[] {
+    return this.spans.filter((s) => s.op === op);
   }
 }
 
@@ -320,7 +377,7 @@ export function serviceWorld(options: ServiceWorldOptions = {}): ServiceWorld {
   const clock = new FakeClock(options.startTime ?? 1700000000000);
   const ids = new FakeIds();
   const logger = new CapturingLogger();
-  const trace = new CapturingTrace();
+  const trace = new CapturingTrace(() => clock.now());
   const settings = options.settings ?? settingsWith();
   const identity = options.identity ?? ownerIdentity({ agentDir: dir });
   const hc = new FakeHc({ now: () => clock.now(), coreId: options.coreId });

@@ -32,6 +32,7 @@ import type { Clock, Env, LogFields, Logger } from "../ports/runtime.ts";
 import { fileReaders, loadSettings, piSettingsPaths } from "../settings/sources.ts";
 import type { Settings } from "../settings/schema.ts";
 import { PeerServiceImpl } from "../services/peers.ts";
+import { NO_TRACE } from "../services/shared/trace.ts";
 import { FileEvidenceStore } from "../store/evidence.ts";
 import { createProcessJournal } from "../store/journal-notifier.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
@@ -227,7 +228,7 @@ export async function runSession(input: SessionInput): Promise<number> {
     clock,
     ids: nodeIds,
     logger,
-    trace: { emit() {} },
+    trace: NO_TRACE,
     settings,
     identity,
     pelegateVersion: version,

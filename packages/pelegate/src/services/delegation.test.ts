@@ -820,10 +820,12 @@ test("every outcome is traced", async (t) => {
   const world = await newWorld(t);
   expectOk(await delegate(world, { label: "traced" }));
   expectFailure(await delegate(world, { definition: "nope" }), "not_found");
-  const ends = world.w.trace.events.filter((e) => e.op === "delegate" && e.phase === "end");
   assert.deepEqual(
-    ends.map((e) => e.outcome),
-    ["ok", "error"],
+    world.w.trace.of("delegation.delegate").map((s) => [s.outcome, s.code]),
+    [
+      ["ok", undefined],
+      ["error", "not_found"],
+    ],
   );
 });
 

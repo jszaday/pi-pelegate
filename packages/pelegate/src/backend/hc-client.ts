@@ -33,9 +33,18 @@ import type {
   HcTerminal,
   TerminalId,
 } from "../ports/hc.ts";
-import type { Clock, Env, Logger, TimerHandle, TraceSink } from "../ports/runtime.ts";
+import type { Clock, Env, Logger, TimerHandle } from "../ports/runtime.ts";
+import type { TraceSink, TraceSpan } from "../ports/trace.ts";
 import { HC_METHODS } from "./hc-methods.ts";
-import { connectHc, hcError, isHcError, type HcConnection, type HcSettings } from "./hc-rpc.ts";
+import {
+  connectHc,
+  hcError,
+  isHcError,
+  report,
+  type HcCallOptions,
+  type HcConnection,
+  type HcSettings,
+} from "./hc-rpc.ts";
 
 const PROTOCOL_GENERATION = 1; // pelegate-protocol: the only hc protocol generation pelegate speaks
 const MS_PER_SECOND = 1000; // pelegate-protocol: terminal.interrupt `timeout` is in seconds
@@ -52,6 +61,8 @@ export interface HcClientDeps {
 
 interface Session {
   conn: HcConnection;
+  /** Which of this client's request connections it is, counted from 1; the trace names it. */
+  number: number;
   hello: HcHelloResult;
 }
 
@@ -121,6 +132,9 @@ function assertResultShape(method: HcMethodName, result: unknown): void {
   );
 }
 
+const traceOptions = (span: TraceSpan | undefined, connection: number): HcCallOptions =>
+  span ? { trace: { span, connection } } : {};
+
 function validateHello(result: unknown, socketPath: string): HcHelloResult {
   const r = result as Partial<HcHelloResult> | null;
   if (
@@ -175,14 +189,17 @@ class HcClient implements HcBackend {
   readonly #streams = new Set<EventStream>();
   #session: Promise<Session> | undefined;
   #sessionConn: HcConnection | undefined;
+  #connections = 0;
   #closed = false;
 
   constructor(deps: HcClientDeps) {
     this.#deps = deps;
   }
 
-  hello(signal?: AbortSignal): Promise<HcHelloResult> {
-    return this.#traced("hello", async () => (await this.#ensure(signal)).hello);
+  // Not traced here: `#open` records the one `hello` that each connection sends, whoever caused it,
+  // and an answer from the cache sends nothing.
+  async hello(signal?: AbortSignal): Promise<HcHelloResult> {
+    return (await this.#ensure(signal)).hello;
   }
 
   serverStatus(signal?: AbortSignal): Promise<HcServerStatus> {
@@ -332,24 +349,34 @@ class HcClient implements HcBackend {
     return abortable(this.#session, signal, "connecting to hc");
   }
 
-  async #open(): Promise<Session> {
+  #open(): Promise<Session> {
     const { socketPath } = this.#deps.endpoint;
-    const conn = await connectHc(socketPath, this.#rpcDeps());
-    this.#sessionConn = conn;
-    conn.onClose(() => {
-      // Forget this connection so the next call reconnects.
-      if (this.#sessionConn === conn) {
-        this.#sessionConn = undefined;
-        this.#session = undefined;
+    return this.#traced("hello", undefined, async (span) => {
+      const conn = await connectHc(socketPath, this.#rpcDeps());
+      const number = ++this.#connections;
+      this.#sessionConn = conn;
+      conn.onClose(() => {
+        // Forget this connection so the next call reconnects.
+        if (this.#sessionConn === conn) {
+          this.#sessionConn = undefined;
+          this.#session = undefined;
+        }
+      });
+      try {
+        const hello = await conn.call(
+          "hello",
+          {},
+          {
+            check: (result) => void validateHello(result, socketPath),
+            ...traceOptions(span, number),
+          },
+        );
+        return { conn, number, hello };
+      } catch (err) {
+        void conn.close();
+        throw err;
       }
     });
-    try {
-      const hello = validateHello(await conn.call("hello", {}), socketPath);
-      return { conn, hello };
-    } catch (err) {
-      void conn.close();
-      throw err;
-    }
   }
 
   #request<K extends HcMethodName>(
@@ -358,44 +385,49 @@ class HcClient implements HcBackend {
     signal?: AbortSignal,
     timeoutMs?: number,
   ): Promise<HcMethodMap[K]["result"]> {
-    return this.#traced(method, async () => {
-      const { conn } = await this.#ensure(signal);
-      const result = await conn.call(method, params, {
+    const { terminal } = params as { terminal?: TerminalId };
+    return this.#traced(method, terminal, async (span) => {
+      const { conn, number } = await this.#ensure(signal);
+      return conn.call(method, params, {
+        check: (result) => {
+          assertResultShape(method, result);
+          if (method === "terminal.run")
+            report(span, (s) => s.add({ terminal: (result as HcTerminal).address }));
+        },
         ...(signal ? { signal } : {}),
         ...(timeoutMs === undefined ? {} : { timeoutMs }),
+        ...traceOptions(span, number),
       });
-      assertResultShape(method, result);
-      return result;
     });
   }
 
-  async #traced<T>(op: string, fn: () => Promise<T>): Promise<T> {
-    const { clock, trace } = this.#deps;
-    const started = clock.now();
-    trace?.emit({ at: started, source: "hc", op, phase: "start" });
+  /**
+   * Runs `fn` inside a span that starts before any wait for the connection. The connection ends the
+   * span of a call that succeeds (`HcCallTrace`); every failure ends it here.
+   */
+  async #traced<T>(
+    method: HcMethodName,
+    terminal: TerminalId | undefined,
+    fn: (span: TraceSpan | undefined) => Promise<T>,
+  ): Promise<T> {
+    const span = this.#startSpan(method, terminal);
     try {
-      const value = await fn();
-      trace?.emit({
-        at: clock.now(),
-        source: "hc",
-        op,
-        phase: "end",
-        outcome: "ok",
-        durationMs: clock.now() - started,
-      });
-      return value;
+      return await fn(span);
     } catch (err) {
-      const aborted = isHcError(err) && err.kind === "aborted";
-      trace?.emit({
-        at: clock.now(),
-        source: "hc",
-        op,
-        phase: "end",
-        outcome: aborted ? "aborted" : "error",
-        durationMs: clock.now() - started,
-        fields: isHcError(err) ? { kind: err.kind } : undefined,
-      });
+      const kind = isHcError(err) ? err.kind : undefined;
+      report(span, (s) => s.end(kind === "aborted" ? "aborted" : "error", kind));
       throw err;
+    }
+  }
+
+  #startSpan(method: HcMethodName, terminal: TerminalId | undefined): TraceSpan | undefined {
+    try {
+      return this.#deps.trace?.start(
+        `hc.${method}`,
+        terminal === undefined ? undefined : { terminal },
+      );
+    } catch {
+      return undefined; // Tracing is best-effort, like `report`.
     }
   }
 }
