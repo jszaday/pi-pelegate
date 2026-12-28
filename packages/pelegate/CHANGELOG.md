@@ -19,6 +19,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 
+- A delegated Claude Code child no longer gets the text of an interrupt twice when the interrupt key is late or has no effect and a hook starts waiting again, as on a compaction, more than 30 s after the text was printed (#484). The end that the interrupt records is marked as assumed, and until a prompt or a `Stop` hook is seen no printed text is queued again for being old. The limit: if Claude Code really stops and drops the text, a watch armed later by a compaction or `/clear` no longer repeats it; the owner is told that it is unread, and it goes out again after a prompt typed in the child's terminal, that turn's `Stop` and 30 s, so an unattended request stays open until then or until the agent is restarted.
 - A run that ends normally while an interrupt is pending no longer completes the request without the interrupt's text: the text is sent as the next turn, and the result comes after it (#478). If the text cannot be sent, the run keeps its result and the owner is told that the interrupt was not applied.
 - The `attach_handoff` selection now survives a `/reload` (#35). State files gain the optional `handoffSelection`; a selection that would take more than half of `mailbox.stateLimitBytes` is refused.
 - An interrupt the child applied but could not mark as processed is no longer listed as unacknowledged again after a later refusal or approval answer (#466). State files gain the optional `lastSequencedId`.

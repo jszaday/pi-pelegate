@@ -18,7 +18,8 @@
 //
 // Marker files stand beside the queues: `claude-watch` names the newest rewake watch, the only one
 // that reads; `claude-turn-started` and `claude-turn-ended` hold when the
-// last turn began and was recorded as ended, `claude-stop-printed` holds which Stop block
+// last turn began and was recorded as ended, `claude-interrupted` holds the end an interrupt
+// recorded (nothing has shown that turn to stop), `claude-stop-printed` holds which Stop block
 // was last printed, `claude-backlog` exists while a delivery's size left texts behind, and
 // `claude-waiting` exists while the child is idle with its result held for its children.
 //
@@ -558,6 +559,10 @@ export interface ChildMarks {
   turnEndedAt(): number | undefined;
   /** The last recorded start is later than the last recorded end. */
   turnRunning(): boolean;
+  /** `at` of an end that an interrupt records; said before that end is. */
+  noteInterrupted(at: number): void;
+  /** The last recorded end is an interrupt's: Claude Code may still be running that turn (#484). */
+  endUnseen(): boolean;
   /** `at` of the last Stop block whose print returned. */
   noteBlockPrinted(at: number): void;
   blockPrintedAt(): number | undefined;
@@ -582,6 +587,7 @@ function childMarks(mailbox: string): ChildMarks {
   const waiting = join(mailbox, claudeFile("waiting"));
   const watch = join(mailbox, claudeFile("watch"));
   const printed = join(mailbox, claudeFile("stop-printed"));
+  const interrupted = join(mailbox, claudeFile("interrupted"));
   const backlog = join(mailbox, claudeFile("backlog"));
   const read = (path: string): string | undefined => {
     try {
@@ -603,6 +609,11 @@ function childMarks(mailbox: string): ChildMarks {
     turnRunning() {
       const start = time(started);
       return start !== undefined && start > (time(ended) ?? Number.NEGATIVE_INFINITY);
+    },
+    noteInterrupted: (at) => writeFileAtomically(interrupted, String(at)),
+    endUnseen() {
+      const at = time(interrupted);
+      return at !== undefined && at === time(ended);
     },
     noteBlockPrinted: (at) => writeFileAtomically(printed, String(at)),
     blockPrintedAt: () => time(printed),

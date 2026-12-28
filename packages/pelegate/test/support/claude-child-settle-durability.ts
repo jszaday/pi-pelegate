@@ -298,6 +298,7 @@ export async function fixture(t: TestContext, settings?: Settings) {
   return {
     w,
     mailbox,
+    ctx,
     queues,
     own,
     requestId,

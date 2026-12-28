@@ -135,10 +135,11 @@ const backlogOf = ({ marks, injections, reports }: ClaudeQueues) => ({
 /**
  * Puts back the claims of dead hooks and, with no turn running, the texts Claude Code never took in.
  * The wait counts from the last turn end too: a text printed while the final message is written
- * enters only after that turn's Stop.
+ * enters only after that turn's Stop. An end that only an interrupt recorded does not count: the
+ * turn may go on and take the text in late, so it stays in flight until a prompt or a Stop.
  */
 function recover(queues: ClaudeQueues, now: number): void {
-  const idle = !queues.marks.turnRunning();
+  const idle = !queues.marks.turnRunning() && !queues.marks.endUnseen();
   const endedAt = queues.marks.turnEndedAt() ?? 0;
   for (const queue of [queues.injections, queues.reports]) {
     queue.recoverClaims();
@@ -294,6 +295,8 @@ export function endInterruptedTurn(
       );
     }
   }
+  // Before the end: a server killed in between must not leave an end that reads as seen.
+  queues.marks.noteInterrupted(at);
   queues.marks.noteTurnEnded(at);
 }
 
