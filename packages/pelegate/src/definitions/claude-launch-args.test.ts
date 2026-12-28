@@ -129,11 +129,16 @@ const OUTCOMES = {
   ],
   noExtensions: [
     [false, []],
-    [true, /field noExtensions: not supported.*plugins would still load/],
+    [true, /field noExtensions: not supported.*plugins are off unless plugins names them/],
   ],
   agents: [
     [[], []],
     [["scout"], []],
+  ],
+  // No argument here: the launch turns the list into the child's settings.
+  plugins: [
+    [[], []],
+    [["tool-a@market"], []],
   ],
   inheritGlobalContext: [
     [true, []],

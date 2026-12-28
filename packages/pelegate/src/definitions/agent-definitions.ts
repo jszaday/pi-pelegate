@@ -43,7 +43,10 @@ const ARRAY_FIELDS = [
   "skills",
   "extensions",
   "agents",
+  "plugins",
 ] as const;
+/** An exact Claude Code plugin id, `name@marketplace`. */
+const PLUGIN_ID = /^[^\s@,*]+@[^\s@,*]+$/u;
 /**
  * Lists of tools for one harness (#472). Not among ARRAY_FIELDS: a bad value must refuse the
  * launch and never invalidate the file, which would let a wider definition beneath it run.
@@ -194,6 +197,15 @@ function validateArrayFields(frontmatter: DefinitionFrontmatter, invalid: Invali
             ? "modifiers require exact tool names without wildcards"
             : "modifiers require a non-empty name",
         );
+    if (field === "plugins")
+      for (const entry of entries) {
+        const id = (isArrayModifier(entry) ? entry.slice(1) : entry).trim();
+        if (!PLUGIN_ID.test(id))
+          invalid(
+            field,
+            `${JSON.stringify(entry)} is not a plugin id. Write name@marketplace, one per entry, as \`claude plugin list --json\` prints it`,
+          );
+      }
     // A gate keys on the call's exact name: a pattern or a comma list would silently gate nothing.
     // The one exception, "*" alone, is replaced by exact names at launch (expandApprovalTools).
     if (field === "approvalTools")

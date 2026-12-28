@@ -7,6 +7,7 @@ const base = {
   name: "worker",
   paths: { nodePath: "/n", mainPath: "/m.ts" },
   extraArgs: [] as string[],
+  enabledPlugins: {},
   allowedDefinitions: [] as string[],
 };
 const flagValues = (argv: string[]) =>

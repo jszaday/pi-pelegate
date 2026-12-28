@@ -379,9 +379,14 @@ const FIELD_RULES = {
     (frontmatter.extensions?.length ?? 0) > 0 ? unsupported("extensions") : undefined,
   noExtensions: ({ frontmatter }) =>
     frontmatter.noExtensions === true
-      ? unsupported("noExtensions", ": your Claude Code plugins would still load")
+      ? unsupported(
+          "noExtensions",
+          ": it is about pi's extensions, and Claude Code plugins are off unless plugins names them",
+        )
       : undefined,
   agents: neutral,
+  /** Turned into the child's `enabledPlugins` by the launch (services/claude-plugins.ts). */
+  plugins: neutral,
   inheritGlobalContext: contextRule("inheritGlobalContext"),
   inheritAncestorContext: contextRule("inheritAncestorContext"),
   inheritProjectContext: contextRule("inheritProjectContext"),

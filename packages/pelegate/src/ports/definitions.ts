@@ -35,6 +35,8 @@ export interface DefinitionFrontmatter {
   noExtensions?: boolean;
   /** Definitions this agent may delegate to. */
   agents?: string[];
+  /** Claude Code plugins the child runs with, as exact `name@marketplace` ids; none when absent. */
+  plugins?: string[];
   inheritGlobalContext?: boolean;
   inheritProjectContext?: boolean;
   [key: string]: unknown;

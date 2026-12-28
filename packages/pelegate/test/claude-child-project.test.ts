@@ -85,6 +85,8 @@ async function child(t: TestContext, allowed: string[] = ["generalist"]) {
     host: {
       resolveCommand: async (command) => `/usr/bin/${command}`,
       pathKind: async () => "directory",
+      runCommand: async () => ({ ok: true, stdout: "[]" }),
+      readClaudeSettings: async () => ({ ok: true, files: [] }),
     },
     agentDir,
     cwd,

@@ -36,6 +36,15 @@ export interface DefinitionLaunchInput {
   ownerTools?(): readonly string[] | undefined;
 }
 
+/** Why a definition cannot run on pi as written, for the fields only Claude Code reads. */
+export function piDefinitionProblems({ name, frontmatter }: AgentDefinition): string[] {
+  return frontmatter.harness !== "claude" && (frontmatter.plugins?.length ?? 0) > 0
+    ? [
+        `agent ${name} field plugins: not supported with harness pi, which has no Claude Code plugins. Remove plugins from the definition or set harness: claude.`,
+      ]
+    : [];
+}
+
 /** The CLI arguments one definition contributes to its harness: model, thinking, prompts, tools, skills, extensions. */
 export function definitionLaunchArgs(
   definition: AgentDefinition,
@@ -47,6 +56,8 @@ export function definitionLaunchArgs(
     throw new Error(
       `agent ${definition.name}: harness any reached the launch arguments untranslated. Report this as a bug; set harness: pi in the definition meanwhile.`,
     );
+  const unsupported = piDefinitionProblems(definition);
+  if (unsupported.length) throw new Error(unsupported.join("\n"));
   const args: string[] = [];
   const model = input.model ?? configuredModel(frontmatter);
   if (model !== undefined) args.push("--model", model);

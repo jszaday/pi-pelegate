@@ -1,8 +1,19 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { waitFor } from "../../test/support/wait.ts";
 import { createNodeLaunchHost, nodeEndpointFs, nodeIds } from "./host.ts";
 
 function tree(t: { after(fn: () => void): void }) {
@@ -46,6 +57,107 @@ test("pathKind tells directories, files and missing paths apart", async (t) => {
   assert.equal(await host.pathKind(dir), "directory");
   assert.equal(await host.pathKind(pi), "file");
   assert.equal(await host.pathKind(join(dir, "missing")), "missing");
+});
+
+test("runCommand returns the output of a command run in that folder with exactly that env", async (t) => {
+  const { dir } = tree(t);
+  const host = createNodeLaunchHost({});
+  const run = (script: string, timeoutMs = 60_000, signal?: AbortSignal) =>
+    host.runCommand(
+      { file: "/bin/sh", args: ["-c", script], cwd: dir, env: { ONLY: "this" }, timeoutMs },
+      signal,
+    );
+  assert.deepEqual(await run('printf "%s %s %s" "$ONLY" "${HOME-unset}" "$PWD"'), {
+    ok: true,
+    stdout: `this unset ${await host.realpath(dir)}`,
+  });
+  assert.deepEqual(await run("echo partial; exit 3"), {
+    ok: false,
+    reason: "it exited with code 3",
+  });
+  // The command never ends by itself, so a slow machine cannot change which answer this is.
+  assert.deepEqual(await run("exec sleep 3600", 100), {
+    ok: false,
+    reason: "it did not finish within 100 ms",
+  });
+  const missing = await host.runCommand({
+    file: join(dir, "nope"),
+    args: [],
+    cwd: dir,
+    env: {},
+    timeoutMs: 60_000,
+  });
+  assert.ok(!missing.ok && missing.reason.includes("ENOENT"));
+  await assert.rejects(async () => run("true", 60_000, AbortSignal.abort()));
+});
+
+test("runCommand names the signal that ended a command, and refuses too much output", async (t) => {
+  // Registered before the folder's removal, which would take the pid with it.
+  let pidFile = "";
+  t.after(() => {
+    try {
+      process.kill(Number(readFileSync(pidFile, "utf8")), "SIGKILL");
+    } catch {
+      // Gone, as it should be.
+    }
+  });
+  const { dir } = tree(t);
+  const host = createNodeLaunchHost({});
+  const run = (script: string, timeoutMs = 60_000) =>
+    host.runCommand({
+      file: "/bin/sh",
+      args: ["-c", script],
+      cwd: dir,
+      env: { PATH: "/usr/bin:/bin" },
+      timeoutMs,
+    });
+  assert.deepEqual(await run("echo not-for-the-message >&2; kill -TERM $$"), {
+    ok: false,
+    reason: "it was killed by SIGTERM",
+  });
+  assert.deepEqual(await run("head -c 9000000 /dev/zero"), {
+    ok: false,
+    reason: "it printed more than 8388608 bytes",
+  });
+  // Ignoring SIGTERM does not keep it running past its time. Should it, the test still ends it.
+  pidFile = join(dir, "stubborn");
+  assert.deepEqual(await run(`echo $$ > "${pidFile}"; trap '' TERM; exec sleep 3600`, 1000), {
+    ok: false,
+    reason: "it did not finish within 1000 ms",
+  });
+});
+
+const running = (pid: number) => {
+  try {
+    return process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+};
+
+test("aborting runCommand ends the command and everything it started", async (t) => {
+  const { dir } = tree(t);
+  const fifo = join(dir, "pid");
+  execFileSync("mkfifo", [fifo]);
+  const host = createNodeLaunchHost({});
+  const abort = new AbortController();
+  const command = host.runCommand(
+    {
+      file: "/bin/sh",
+      args: ["-c", 'sleep 3600 & echo $! > "$0"; wait', fifo],
+      cwd: dir,
+      env: { PATH: "/usr/bin:/bin" },
+      timeoutMs: 600_000,
+    },
+    abort.signal,
+  );
+  // Returns once the command has said which process it started.
+  const grandchild = Number(await readFile(fifo, "utf8"));
+  t.after(() => void (running(grandchild) && process.kill(grandchild, "SIGKILL")));
+  assert.ok(running(grandchild));
+  abort.abort();
+  await assert.rejects(command, { name: "AbortError" });
+  await waitFor(() => !running(grandchild), { what: "the grandchild to be gone" });
 });
 
 test("the endpoint fs reader reports missing paths as undefined, not errors", (t) => {

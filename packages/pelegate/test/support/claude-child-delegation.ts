@@ -282,6 +282,8 @@ export async function harness(t: TestContext, openWake: OpenChildWake, options: 
           host: {
             resolveCommand: async (command) => (command === "pi" ? PI : undefined),
             pathKind: async (path) => (path === "/work" ? "directory" : "missing"),
+            runCommand: async () => ({ ok: true, stdout: "[]" }),
+            readClaudeSettings: async () => ({ ok: true, files: [] }),
           },
           agentDir,
           cwd: "/work",

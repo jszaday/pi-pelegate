@@ -284,7 +284,12 @@ export async function measureDelivery(
       plan: async () => ({ args: [], dispose: async () => undefined }),
     },
     deps: {
-      host: { resolveCommand: async () => PI_PATH, pathKind: async () => "directory" },
+      host: {
+        resolveCommand: async () => PI_PATH,
+        pathKind: async () => "directory",
+        runCommand: async () => ({ ok: true, stdout: "[]" }),
+        readClaudeSettings: async () => ({ ok: true, files: [] }),
+      },
       env: { PATH: "/usr/bin" },
       extensionPath: "/opt/pelegate/src/index.ts",
       claudeMainPath: "/nonexistent",

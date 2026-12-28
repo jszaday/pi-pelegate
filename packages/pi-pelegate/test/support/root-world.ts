@@ -230,6 +230,8 @@ export class RootWorld {
       host: {
         resolveCommand: async (command) => (command === "pi" ? PI_PATH : undefined),
         pathKind: async (path) => (existsSync(path) ? "directory" : "missing"),
+        runCommand: async () => ({ ok: true, stdout: "[]" }),
+        readClaudeSettings: async () => ({ ok: true, files: [] }),
       },
       argv,
     };
