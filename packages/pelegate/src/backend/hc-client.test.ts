@@ -7,6 +7,7 @@ import {
   Fault,
   HELLO_RESULT,
   NO_REPLY,
+  type Seen,
   settled,
   until,
   WireServer,
@@ -1065,6 +1066,287 @@ test("the shape check rejects a server.status reply missing the fixture-required
   try {
     r.server.on("server.status", () => ({}));
     await rejects(r.client.serverStatus(), /server\.status without a valid "pid"/);
+  } finally {
+    await r.done();
+  }
+});
+
+// ---------------------------------------------------------------- calls hc can hold for long (#486)
+
+const SCREEN = { text: "s", complete: true, how: "screen" };
+
+/**
+ * hc answers one connection in order, so a held request keeps every later one of its connection. It
+ * holds a read with history, and an interrupt of a terminal whose history is being read.
+ */
+function holdingHc(r: Rig): { reads: Seen[]; interrupts: Seen[] } {
+  const reads: Seen[] = [];
+  const interrupts: Seen[] = [];
+  const behind = (s: Seen) => [...reads, ...interrupts].some((h) => h.peer === s.peer);
+  const at = (s: Seen) => (s.params as { terminal: string }).terminal;
+  const hold = (held: Seen[], seen: Seen) => {
+    held.push(seen);
+    return NO_REPLY;
+  };
+  r.server.on("terminal.read", (p, seen) => {
+    if (behind(seen)) return NO_REPLY;
+    return p.lines ? hold(reads, seen) : SCREEN;
+  });
+  r.server.on("terminal.interrupt", (_p, seen) => {
+    if (behind(seen)) return NO_REPLY;
+    return reads.some((h) => at(h) === at(seen)) ? hold(interrupts, seen) : { key: "esc" };
+  });
+  r.server.on("terminal.get", (p, seen) => (behind(seen) ? NO_REPLY : term(p.terminal)));
+  r.server.on("server.status", (_p, seen) => (behind(seen) ? NO_REPLY : { pid: 1 }));
+  return { reads, interrupts };
+}
+
+const release = (r: Rig, seen: Seen, text = "history") =>
+  r.server.send(seen.peer, {
+    jsonrpc: "2.0",
+    id: seen.id,
+    result: { text, complete: true, how: "history" },
+  });
+
+const onlyRequestConnection = (r: Rig) =>
+  until(() => r.server.peers.size === 1, "the read connection closed");
+
+test("#486: while a read with history is held, other calls are answered at once; a screen read shares their connection", async () => {
+  const r = await rig();
+  try {
+    const { reads } = holdingHc(r);
+    await r.client.hello();
+    const history = r.client.read("t1", { lines: 80 });
+    await until(() => reads.length === 1, "the held read");
+    const interrupt = r.client.interrupt("t2", {});
+    const get = r.client.get("t2");
+    const screen = r.client.read("t1", { lines: 0 });
+    ok(await settled(interrupt), "the interrupt of another terminal is answered");
+    ok(await settled(screen), "a screen read is answered");
+    ok(await settled(get), "a get is answered");
+    equal(await settled(history), false);
+    const peerOf = (method: string) =>
+      [...r.server.seen].reverse().find((s) => s.method === method)!.peer;
+    ok(peerOf("terminal.get") !== reads[0]!.peer);
+    equal(peerOf("terminal.read"), peerOf("terminal.get"), "the screen read");
+    ok(peerOf("terminal.interrupt") !== peerOf("terminal.get"), "an interrupt has its own");
+    release(r, reads[0]!);
+    equal((await history).text, "history");
+    await onlyRequestConnection(r);
+    equal(r.server.count("hello"), 3, "one for each connection, each checked");
+  } finally {
+    await r.done();
+  }
+});
+
+test("#486: two reads with history run at once, each on its own connection", async () => {
+  const r = await rig();
+  try {
+    const { reads } = holdingHc(r);
+    const first = r.client.read("t1", { lines: 5 });
+    await until(() => reads.length === 1, "the first read");
+    const second = r.client.read("t2", { lines: 5 });
+    await until(() => reads.length === 2, "the second read");
+    ok(reads[0]!.peer !== reads[1]!.peer);
+    release(r, reads[1]!, "two");
+    equal((await second).text, "two");
+    equal(await settled(first), false);
+    release(r, reads[0]!, "one");
+    equal((await first).text, "one");
+    await until(() => r.server.peers.size === 0, "no read opened the request connection");
+  } finally {
+    await r.done();
+  }
+});
+
+test("#486: an aborted or timed-out read with history closes its connection and leaves the other in use", async () => {
+  const r = await rig({ callTimeoutMs: 2000 });
+  try {
+    const { reads } = holdingHc(r);
+    await r.client.hello();
+    const ac = new AbortController();
+    const aborted = rejects(
+      r.client.read("t1", { lines: 5 }, ac.signal),
+      (e) => kind(e) === "aborted",
+    );
+    await until(() => reads.length === 1, "the read");
+    ac.abort();
+    await aborted;
+    await onlyRequestConnection(r);
+
+    const timedOut = rejects(r.client.read("t2", { lines: 5 }), (e) => kind(e) === "timeout");
+    await until(() => reads.length === 2, "the next read");
+    r.clock.advance(2000);
+    await timedOut;
+    await onlyRequestConnection(r);
+
+    equal((await r.client.serverStatus()).pid, 1);
+    equal(r.server.count("hello"), 3, "the request connection was opened once");
+    equal(r.clock.pending, 0, "no timer left behind");
+  } finally {
+    await r.done();
+  }
+});
+
+test("#486: a read with history aborted before hello is answered leaves no connection", async () => {
+  const r = await rig();
+  try {
+    r.server.on("hello", () => NO_REPLY);
+    const ac = new AbortController();
+    const aborted = rejects(
+      r.client.read("t1", { lines: 5 }, ac.signal),
+      (e) => kind(e) === "aborted",
+    );
+    await until(() => r.server.count("hello") === 1, "hello");
+    ac.abort();
+    await aborted;
+    await until(() => r.server.peers.size === 0, "closed");
+    equal(r.server.count("terminal.read"), 0);
+    equal(r.clock.pending, 0);
+  } finally {
+    await r.done();
+  }
+});
+
+test("#486: a failed read connection leaves the request connection, and the reverse", async () => {
+  const r = await rig();
+  try {
+    const { reads } = holdingHc(r);
+    await r.client.hello();
+
+    const dropped = rejects(r.client.read("t1", { lines: 5 }), (e) => kind(e) === "closed");
+    await until(() => reads.length === 1, "the read");
+    reads[0]!.peer.socket.destroy();
+    await dropped;
+    equal((await r.client.serverStatus()).pid, 1);
+    equal(r.server.count("hello"), 2, "no reconnect of the request connection");
+
+    // A read connection that fails its version check fails that read only.
+    r.server.on("hello", () => ({ ...HELLO_RESULT, generation: 2 }));
+    await rejects(r.client.read("t1", { lines: 5 }), (e) => kind(e) === "incompatible");
+    equal((await r.client.serverStatus()).pid, 1);
+    await onlyRequestConnection(r);
+    r.server.on("hello", () => HELLO_RESULT);
+
+    const kept = r.client.read("t2", { lines: 5 });
+    await until(() => reads.length === 2, "the next read");
+    const main = [...r.server.peers].find((p) => p !== reads[1]!.peer)!;
+    main.socket.destroy();
+    await until(() => r.server.peers.size === 1, "request connection gone");
+    equal(await settled(kept), false);
+    equal((await r.client.serverStatus()).pid, 1, "reconnected");
+    release(r, reads[1]!);
+    equal((await kept).text, "history");
+  } finally {
+    await r.done();
+  }
+});
+
+test("#486: close ends a held read, a held interrupt and a read still connecting, leaving no socket or timer", async () => {
+  const r = await rig();
+  try {
+    const { reads, interrupts } = holdingHc(r);
+    await r.client.hello();
+    const held = rejects(r.client.read("t1", { lines: 5 }), (e) => kind(e) === "closed");
+    await until(() => reads.length === 1, "the read");
+    const interrupt = rejects(r.client.interrupt("t1", {}), (e) => kind(e) === "closed");
+    await until(() => interrupts.length === 1, "the held interrupt");
+    const connecting = rejects(r.client.read("t2", { lines: 5 }), (e) => kind(e) === "closed");
+    await r.client.close();
+    await Promise.all([held, interrupt, connecting]);
+    await until(() => r.server.peers.size === 0, "all connections closed");
+    equal(r.clock.pending, 0);
+    equal(reads.length, 1, "the second read was never sent");
+    await rejects(r.client.read("t3", { lines: 5 }), (e) => kind(e) === "closed");
+  } finally {
+    await r.done();
+  }
+});
+
+test("#486 trace: a read with history has a connection of its own, so no call is behind it", async () => {
+  const r = await rig({ callTimeoutMs: 60_000 });
+  try {
+    const { reads } = holdingHc(r);
+    await r.client.hello();
+    const history = r.client.read("t1", { lines: 5 });
+    await until(() => reads.length === 1, "the read");
+    r.clock.advance(900);
+    await r.client.get("t2");
+    r.clock.advance(24_100);
+    release(r, reads[0]!);
+    await history;
+    deepEqual(
+      r.trace.spans.map((s) => [s.op, s.connection, s.sentAt, s.endedAt]),
+      [
+        ["hc.hello", 1, 0, 0],
+        ["hc.terminal.read", 2, 0, 25_000],
+        ["hc.hello", 2, 0, 0],
+        ["hc.terminal.get", 1, 900, 900],
+      ],
+    );
+  } finally {
+    await r.done();
+  }
+});
+
+test("#486: the interrupt of the terminal being read holds no call for another terminal", async () => {
+  const r = await rig();
+  try {
+    const { reads, interrupts } = holdingHc(r);
+    await r.client.hello();
+    const history = r.client.read("t1", { lines: 80 });
+    await until(() => reads.length === 1, "the held read");
+    const stop = r.client.interrupt("t1", {});
+    await until(() => interrupts.length === 1, "the held interrupt");
+    const others = [r.client.get("t2"), r.client.serverStatus(), r.client.interrupt("t2", {})];
+    for (const other of others) ok(await settled(other), "a later call is answered");
+    equal(await settled(stop), false);
+    release(r, reads[0]!);
+    r.server.send(interrupts[0]!.peer, {
+      jsonrpc: "2.0",
+      id: interrupts[0]!.id,
+      result: { key: "esc" },
+    });
+    await history;
+    equal((await stop).key, "esc");
+    await onlyRequestConnection(r);
+  } finally {
+    await r.done();
+  }
+});
+
+test("#486: an interrupt on its own connection reports hc's errors, its timeout and an abort", async () => {
+  const r = await rig({ callTimeoutMs: 2000 });
+  try {
+    await r.client.hello();
+    for (const fault of ["not_found", "finished"]) {
+      r.server.on("terminal.interrupt", () => {
+        throw new Fault(fault);
+      });
+      await rejects(r.client.interrupt("t1", {}), (e: unknown) => {
+        return kind(e) === fault && (e as HcError).method === "terminal.interrupt";
+      });
+      await onlyRequestConnection(r);
+    }
+
+    r.server.on("terminal.interrupt", () => NO_REPLY);
+    // hc watches for `timeout` seconds before it replies, on top of hc.callTimeoutMs.
+    const timedOut = r.client.interrupt("t1", { timeout: 3 });
+    const failed = rejects(timedOut, (e) => kind(e) === "timeout");
+    await until(() => r.server.count("terminal.interrupt") === 3, "the interrupt");
+    r.clock.advance(4999);
+    equal(await settled(timedOut), false);
+    r.clock.advance(1);
+    await failed;
+    await onlyRequestConnection(r);
+
+    const ac = new AbortController();
+    const aborted = rejects(r.client.interrupt("t1", {}, ac.signal), (e) => kind(e) === "aborted");
+    await until(() => r.server.count("terminal.interrupt") === 4, "the interrupt");
+    ac.abort();
+    await aborted;
+    await onlyRequestConnection(r);
+    equal(r.clock.pending, 0, "no timer left behind");
   } finally {
     await r.done();
   }

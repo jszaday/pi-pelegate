@@ -319,7 +319,8 @@ export type HcMethodName = keyof HcMethodMap;
 
 /**
  * The hc client. One instance per pi process; it holds a request connection and, while any
- * subscription is open, an event connection (a subscribed connection serves no requests).
+ * subscription is open, an event connection (a subscribed connection serves no requests). A call that
+ * hc can hold for long (a read with history, `interrupt`) has a connection of its own while it runs.
  * Every request method rejects with an `HcError`; an aborted `signal` rejects with kind `aborted`.
  */
 export interface HcBackend {
@@ -347,7 +348,7 @@ export interface HcBackend {
    * `onItem` must not throw; the client logs and drops a throwing listener's error.
    */
   subscribe(filter: HcSubscribeFilter, onItem: (item: HcStreamItem) => void): HcSubscription;
-  /** Close both connections and every subscription. Idempotent. */
+  /** Close every connection and subscription. Idempotent. */
   close(): Promise<void>;
 }
 

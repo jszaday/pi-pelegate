@@ -1,9 +1,17 @@
 // The real herdr-core client behind the `HcBackend` port (design section 4).
 //
-// Connections: one request connection, opened lazily and re-opened after it drops, and one event
-// connection per subscription (S3: a subscribed connection serves no requests, and each
-// subscription has its own filter, so they cannot share a connection). Each event connection is
-// drained continuously; `missed`, a reconnect and a lapsed heartbeat each yield a fresh snapshot.
+// Connections: one request connection, opened lazily and re-opened after it drops, one connection
+// for each call that hc can hold for long, and one event connection per subscription (S3: a
+// subscribed connection serves no requests, and each subscription has its own filter, so they cannot
+// share a connection). Each event connection is drained continuously; `missed`, a reconnect and a
+// lapsed heartbeat each yield a fresh snapshot.
+//
+// Decision (#486): hc answers one connection in order, so a call that it can hold for long does not
+// use the request connection: it gets one of its own, opened for it and closed after its answer.
+// Those calls are a read with history (`lines` above 0), which hc gets from an idle full-screen
+// program by scrolling it (29 s on hc 0.1.23), and `terminal.interrupt`, which hc holds back until
+// such a read of its terminal ends. A connection per call leaves nothing to reconnect or time out
+// while idle, lets two of them run at once, and fails alone. Every other call takes milliseconds.
 //
 // Decision: one event connection per subscription rather than a shared one, because
 // `events.subscribe` takes the filter per connection. The port's "close when no subscription is
@@ -61,7 +69,7 @@ export interface HcClientDeps {
 
 interface Session {
   conn: HcConnection;
-  /** Which of this client's request connections it is, counted from 1; the trace names it. */
+  /** Which of this client's connections for calls it is, counted from 1; the trace names it. */
   number: number;
   hello: HcHelloResult;
 }
@@ -132,6 +140,11 @@ function assertResultShape(method: HcMethodName, result: unknown): void {
   );
 }
 
+/** Whether hc can hold this call for long, so that it needs a connection of its own (#486). */
+const heldLong = (method: HcMethodName, params: object): boolean =>
+  method === "terminal.interrupt" ||
+  (method === "terminal.read" && !!(params as HcReadParams).lines);
+
 const traceOptions = (span: TraceSpan | undefined, connection: number): HcCallOptions =>
   span ? { trace: { span, connection } } : {};
 
@@ -189,6 +202,9 @@ class HcClient implements HcBackend {
   readonly #streams = new Set<EventStream>();
   #session: Promise<Session> | undefined;
   #sessionConn: HcConnection | undefined;
+  /** The calls under way on a connection of their own, and those connections, for `close`. */
+  readonly #ownCalls = new Set<Promise<unknown>>();
+  readonly #ownConns = new Set<HcConnection>();
   #connections = 0;
   #closed = false;
 
@@ -307,6 +323,9 @@ class HcClient implements HcBackend {
           () => {},
         ),
       );
+    for (const conn of this.#ownConns) closing.push(conn.close());
+    // A call that is still connecting closes its socket as soon as it has one; wait for that.
+    closing.push(Promise.allSettled(this.#ownCalls).then(() => {}));
     await Promise.all(closing);
   }
 
@@ -350,10 +369,7 @@ class HcClient implements HcBackend {
   }
 
   #open(): Promise<Session> {
-    const { socketPath } = this.#deps.endpoint;
-    return this.#traced("hello", undefined, async (span) => {
-      const conn = await connectHc(socketPath, this.#rpcDeps());
-      const number = ++this.#connections;
+    return this.#dial((conn) => {
       this.#sessionConn = conn;
       conn.onClose(() => {
         // Forget this connection so the next call reconnects.
@@ -362,12 +378,23 @@ class HcClient implements HcBackend {
           this.#session = undefined;
         }
       });
+    });
+  }
+
+  /** Connects and sends `hello`; `own` takes the connection before the `hello`. */
+  #dial(own: (conn: HcConnection) => void, signal?: AbortSignal): Promise<Session> {
+    const { socketPath } = this.#deps.endpoint;
+    return this.#traced("hello", undefined, async (span) => {
+      const conn = await connectHc(socketPath, this.#rpcDeps(), signal);
+      const number = ++this.#connections;
+      own(conn);
       try {
         const hello = await conn.call(
           "hello",
           {},
           {
             check: (result) => void validateHello(result, socketPath),
+            ...(signal ? { signal } : {}),
             ...traceOptions(span, number),
           },
         );
@@ -386,18 +413,59 @@ class HcClient implements HcBackend {
     timeoutMs?: number,
   ): Promise<HcMethodMap[K]["result"]> {
     const { terminal } = params as { terminal?: TerminalId };
-    return this.#traced(method, terminal, async (span) => {
-      const { conn, number } = await this.#ensure(signal);
-      return conn.call(method, params, {
-        check: (result) => {
-          assertResultShape(method, result);
-          if (method === "terminal.run")
-            report(span, (s) => s.add({ terminal: (result as HcTerminal).address }));
-        },
-        ...(signal ? { signal } : {}),
-        ...(timeoutMs === undefined ? {} : { timeoutMs }),
-        ...traceOptions(span, number),
-      });
+    const apart = heldLong(method, params);
+    const call = this.#traced(method, terminal, async (span) => {
+      const send = (session: Session) =>
+        this.#send(session, span, method, params, signal, timeoutMs);
+      return apart ? this.#apart(send, signal) : send(await this.#ensure(signal));
+    });
+    if (apart) {
+      this.#ownCalls.add(call);
+      const done = () => void this.#ownCalls.delete(call);
+      call.then(done, done);
+    }
+    return call;
+  }
+
+  /** Runs `send` on a connection opened for it and closed after it. */
+  async #apart<T>(
+    send: (session: Session) => Promise<T>,
+    signal: AbortSignal | undefined,
+  ): Promise<T> {
+    if (this.#closed) throw hcError("closed", "the hc client is closed; create a new client");
+    let conn: HcConnection | undefined;
+    try {
+      const session = await this.#dial((opened) => {
+        conn = opened;
+        this.#ownConns.add(opened);
+        if (this.#closed) void opened.close();
+      }, signal);
+      return await send(session);
+    } finally {
+      if (conn) {
+        await conn.close();
+        this.#ownConns.delete(conn);
+      }
+    }
+  }
+
+  #send<K extends HcMethodName>(
+    { conn, number }: Session,
+    span: TraceSpan | undefined,
+    method: K,
+    params: HcMethodMap[K]["params"],
+    signal?: AbortSignal,
+    timeoutMs?: number,
+  ): Promise<HcMethodMap[K]["result"]> {
+    return conn.call(method, params, {
+      check: (result) => {
+        assertResultShape(method, result);
+        if (method === "terminal.run")
+          report(span, (s) => s.add({ terminal: (result as HcTerminal).address }));
+      },
+      ...(signal ? { signal } : {}),
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      ...traceOptions(span, number),
     });
   }
 
