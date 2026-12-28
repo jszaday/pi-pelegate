@@ -27,6 +27,8 @@
 //   label picks a free one.
 // - Resume reuses the mailbox of the agent that ran the session, so result numbers continue; on a
 //   failed resume the previous state and bootstrap are restored and the new request deleted.
+// - Resume starts an agent, so a child may resume only an agent whose definition it may start now:
+//   its owner may have started it again with a shorter list since it launched that agent.
 // - The resumed agent's definition comes from its mailbox state; a session without a retained
 //   mailbox cannot be resumed (`not_found`), because pelegate cannot tell which definition ran it.
 // - Preflight of the pi path and the cwd (FM-13, FM-56) uses the `LaunchHost` port: services have
@@ -687,6 +689,15 @@ export class Delegation implements DelegationService {
         { sessionId: info.sessionId },
       );
     const entry = mine[0]!;
+    const { label, definition: name } = entry.state;
+    const allowed = identity.child?.allowedDefinitions;
+    if (allowed && !allowed.includes(name))
+      return fail(
+        "not_allowed",
+        `This agent may only start: ${allowed.join(", ") || "(nothing)"}; agent ${JSON.stringify(label)} runs ${JSON.stringify(name)}, which is not in that list, so it was not resumed.`,
+        `Do the work directly${allowed.length ? ", or give it with the earlier result in `files` to a definition you may start" : ""}. To allow it, the user must add ${JSON.stringify(name)} to the agents list of ${JSON.stringify(identity.child!.definition)}, and your owner must then resume you with resume_agent.`,
+        { label, definition: name, allowed: [...allowed] },
+      );
     const badCwd = await this.#checkDirectory(
       info.cwd,
       "working directory recorded in the session",

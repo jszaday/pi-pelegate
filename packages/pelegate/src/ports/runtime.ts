@@ -78,7 +78,10 @@ export interface ChildContract {
   ownerSessionId: string;
   label: string;
   definition: string;
-  /** Definitions this child may delegate to (PELEGATE_ALLOWED_DEFINITIONS, comma-separated). */
+  /**
+   * Definitions this child may start, as the environment says (PELEGATE_ALLOWED_DEFINITIONS,
+   * comma-separated). The owner side checks the bootstrap's list instead (`withOwnerLimits`).
+   */
   allowedDefinitions: readonly string[];
 }
 

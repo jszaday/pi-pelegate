@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import type { DefinitionCatalog } from "../ports/definitions.ts";
 import { test } from "node:test";
-import { ownerIdentity } from "../../test/support/service-harness.ts";
+import { childIdentity, ownerIdentity } from "../../test/support/service-harness.ts";
 import {
   definition,
   expectFailure,
@@ -392,6 +392,43 @@ test("R19(c): resume runs the same depth and capacity checks as delegate", async
   world.w.settings.delegation.maxScopeAgents = 24;
   const deep = await newWorld(t, { identity: ownerIdentity({ depth: 4 }) });
   expectFailure(await resume(deep, first.out.sessionId), "depth_exceeded");
+});
+
+test("a child may resume its agent only while it may start that agent's definition", async (t) => {
+  const identity = childIdentity(
+    { sessionId: OWNER_SESSION_ID },
+    { definition: "lead", allowedDefinitions: ["scout"] },
+  );
+  const world = await newWorld(t, { identity, ownerTerminal: false });
+  const first = await settledAgent(world, "worker", { open: true });
+  const before = world.w.store.readState(first.mailbox);
+  for (const allowed of [["writer"], []]) {
+    identity.child!.allowedDefinitions = allowed;
+    for (const ref of ["result:worker#1", first.out.sessionId, first.info.path]) {
+      let outcome: Awaited<ReturnType<typeof resume>> | undefined;
+      void resume(world, ref).then((o) => (outcome = o));
+      for (let i = 0; i < 200 && !outcome; i++) await world.w.clock.advanceAsync(10);
+      const err = expectFailure(outcome!, "not_allowed");
+      assert.ok(err.message.includes(`may only start: ${allowed[0] ?? "(nothing)"};`), err.message);
+      assert.match(err.message, /"worker" runs "scout"/);
+      const instead = allowed.length
+        ? "Do the work directly, or give it with the earlier result in `files` to a definition you may start."
+        : "Do the work directly.";
+      assert.equal(
+        err.action,
+        `${instead} To allow it, the user must add "scout" to the agents list of "lead", and your owner must then resume you with resume_agent.`,
+      );
+      assert.deepEqual(err.detail, { label: "worker", definition: "scout", allowed });
+    }
+  }
+  assert.equal(world.runs.length, 1, "nothing was launched");
+  assert.deepEqual(world.w.store.readState(first.mailbox), before);
+  assert.equal((await world.w.hc.get(first.out.terminalId))?.state, "live", "nor closed");
+
+  world.w.hc.exit(first.out.terminalId);
+  identity.child!.allowedDefinitions = ["writer", "scout"];
+  expectOk(await resume(world, "result:worker#1"));
+  assert.equal(world.runs.length, 2);
 });
 
 test("a session started by another owner session cannot be resumed (R13)", async (t) => {

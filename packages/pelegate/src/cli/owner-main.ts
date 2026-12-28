@@ -42,6 +42,7 @@ import {
   requiredToolsFor,
   runningDelegations,
   runSteps,
+  withOwnerLimits,
   type OwnerSideDeps,
 } from "../runtime/owner-side.ts";
 import { listOwnedAgents } from "../services/shared/owned-agents.ts";
@@ -161,14 +162,8 @@ export function childOwner(deps: ChildOwnerDeps): OpenChildOwner {
     const { settings, logger, clock } = input;
     const gate = ownerToolsAllowed(input.bootstrap, settings);
     if (!gate.allowed) return gate.problem === undefined ? {} : { problem: gate.problem };
-    // The bootstrap's depth and allowed definitions, not PELEGATE_DEPTH and
-    // PELEGATE_ALLOWED_DEFINITIONS: delegation and list_agents check against these.
-    const { depth, allowedDefinitions } = input.bootstrap!;
-    const identity = {
-      ...input.identity,
-      depth,
-      ...(input.identity.child ? { child: { ...input.identity.child, allowedDefinitions } } : {}),
-    };
+    const { allowedDefinitions } = input.bootstrap!;
+    const identity = withOwnerLimits(input.identity, input.bootstrap!);
     const stores = buildStores({
       dataRoot: identity.dataRoot,
       agentDir: deps.agentDir,

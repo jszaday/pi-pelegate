@@ -9,7 +9,8 @@
 // - Tools are registered in the runtime's `onSettings` callback: it runs once the snapshot is
 //   applied and before the owner's request is injected, so the first turn already sees them. The
 //   owner tools depend on the depth recorded in the owner's bootstrap, never on PELEGATE_DEPTH or
-//   local settings (R19); the runtime refuses a PELEGATE_DEPTH that disagrees with it.
+//   local settings (R19); the runtime refuses a PELEGATE_DEPTH that disagrees with it. What they may
+//   start is the bootstrap's list too, never PELEGATE_ALLOWED_DEFINITIONS (`withOwnerLimits`).
 // - The ChildSession adapter is built in the factory (it only registers pi handlers), before this
 //   root's own `session_start` handler, so it has pi's context when the request is injected. pi
 //   snapshots handlers per event, so one built inside `session_start` would miss that event.
@@ -34,7 +35,13 @@
 
 import { CHILD_TOOLS } from "@jszaday/pelegate/child-tools/registry";
 import { hasLaunchMarker, launchModel, PI_LAUNCH_MARKER } from "@jszaday/pelegate/core/launch-args";
-import type { BackgroundTasks, ChildSession, Clock, Logger } from "@jszaday/pelegate/ports/runtime";
+import type {
+  BackgroundTasks,
+  ChildSession,
+  Clock,
+  Logger,
+  SelfIdentity,
+} from "@jszaday/pelegate/ports/runtime";
 import type { AgentView } from "@jszaday/pelegate/ports/services";
 import type {
   ChildToolContext,
@@ -87,6 +94,7 @@ import {
   ownerToolsFor,
   requiredToolsFor,
   scopeOf,
+  withOwnerLimits,
   type CatalogInput,
   type PiRootHost,
   type RootDeps,
@@ -283,13 +291,13 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
         logger: base.logger,
         journal,
       });
-      const common = (settings: Settings): CommonDeps => ({
+      const common = (settings: Settings, self: SelfIdentity = identity): CommonDeps => ({
         clock: deps.clock,
         ids: deps.ids,
         logger: base.logger,
         trace: base.trace,
         settings,
-        identity,
+        identity: self,
         pelegateVersion: deps.pelegateVersion,
       });
       const scope: ToolScope = scopeOf(identity);
@@ -320,10 +328,10 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
       const onSnapshot = (settings: Settings): void => {
         if (current.settings || state !== current) return;
         current.settings = settings;
-        const gateResult = ownerToolsAllowed(
-          stores.store.readBootstrap(identity.child!.mailbox),
-          settings,
-        );
+        const bootstrap = stores.store.readBootstrap(identity.child!.mailbox);
+        const gateResult = ownerToolsAllowed(bootstrap, settings);
+        const limited = bootstrap ? withOwnerLimits(identity, bootstrap) : identity;
+        const limitedScope = scopeOf(limited);
         if (gateResult.problem !== undefined) base.notifier.alert(gateResult.problem, "error");
         const delegates = gateResult.allowed;
         if (delegates) {
@@ -336,7 +344,7 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
             ownerTools: () => ownerToolsFor(settings, pi.getActiveTools(), gatedTools),
           };
           parts.side = new OwnerSide({
-            common: common(settings),
+            common: common(settings, limited),
             hc: base.link.hc,
             stores,
             notifier: base.notifier,
@@ -372,7 +380,7 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
               )
             : []),
         ];
-        const gate = (): GateInput => ({ settings, scope });
+        const gate = (): GateInput => ({ settings, scope: limitedScope });
         current.tools = registerToolSet<ChildToolContext>(
           pi,
           defs,
@@ -381,8 +389,8 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
             return {
               settings,
               services,
-              scope,
-              identity,
+              scope: limitedScope,
+              identity: limited,
               clock: deps.clock,
               toolCallId: info.toolCallId,
               child: rt,
