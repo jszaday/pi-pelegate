@@ -383,8 +383,8 @@ export class Delegation implements DelegationService {
 
   /**
    * The visible screen, or undefined when it cannot be read. No history: hc reads it from a
-   * full-screen program by scrolling, which can take tens of seconds, and every other call on the
-   * request connection waits behind it (#483).
+   * full-screen program by scrolling, which can take tens of seconds, and the launch would wait for
+   * it (#483).
    */
   async #screenText(terminal: TerminalId): Promise<string | undefined> {
     try {

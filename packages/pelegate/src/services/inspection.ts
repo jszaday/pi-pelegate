@@ -184,10 +184,6 @@ export class AgentInspectionService implements InspectionService {
           `Use read_agent_transcript "${label}", or stop_agent "${label}" to clear the stale record.`,
           { label, terminalId },
         );
-      // TODO(#486): P3. This read asks for history, which hc gets from an idle full-screen program
-      // by scrolling it (10 to 29 s on hc 0.1.23 while it repaints), and every other hc call of this
-      // owner waits behind it. status-tracker.ts's blocked notice reads the same way; hc returns the
-      // screen at once while the agent is `blocked`, so only one that stops being so meanwhile waits.
       const read = await hc.read(terminalId, { lines: settings.inspect.lines }, signal);
       const cut = tailBytes(read.text, settings.inspect.maxBytes);
       const approval = this.#heldApproval(found.value.mailbox, state);
