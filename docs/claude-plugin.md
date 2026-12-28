@@ -12,6 +12,8 @@ claude --plugin-dir /path/to/pi-pelegate/packages/pelegate/claude-plugin --allow
 
 The plugin is also in the `@jszaday/pelegate` npm package (`claude-plugin/`), so `--plugin-dir "$(npm root -g)/@jszaday/pelegate/claude-plugin"` works for a global install. The whole Claude Code integration, this plugin included, is experimental: it may change in any release. The name `pelegate` is the plugin name, so the tools are `mcp__plugin_pelegate_pelegate__<tool>` (the doc's `mcp__plugin_<plugin>_<server>__<tool>` form) and `/mcp` shows the server as `plugin:pelegate:pelegate`. The `--allowedTools` pattern is optional; without it Claude Code asks before each tool. Do not run `claude plugin install` for a checkout: `${CLAUDE_PLUGIN_ROOT}` would then be a copy outside the checkout (see the assumption below). Hooks and MCP servers are fixed when the session starts; `/reload-plugins` reconnects a changed server but a new session is the reliable way to pick up the hooks.
 
+A status line is not part of the plugin: Claude Code documents `statusLine` as a settings key and lists no plugin component for it. To see this session's agents there, add `pelegate status-line` to your settings ("Claude Code (experimental)" in `docs/usage.md`).
+
 ## How the paths resolve
 
 Plugin hooks and MCP servers refer to their own files through `${CLAUDE_PLUGIN_ROOT}`, which Claude Code substitutes in hook `command` and `args` and in MCP `command`, `args` and `env` (plugins reference, "Environment variables"). Both the hooks and the MCP server therefore run `${CLAUDE_PLUGIN_ROOT}/scripts/pelegate-run` with `args` (exec form: no shell, so no quoting). That script (`claude-plugin/scripts/pelegate-run`, POSIX sh) is the one place that finds the two things the plugin cannot name:

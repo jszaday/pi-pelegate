@@ -184,6 +184,29 @@ pelegate also ships an experimental Claude Code integration: an MCP server and w
 claude --plugin-dir "$(npm root -g)/@jszaday/pelegate/claude-plugin"
 ```
 
+**See your agents in the status line.** `pelegate status-line` prints the agents this Claude Code session started on one line, for example `api lost 3m 2s · db blocked 40s · docs working 5m 1s`. To turn it on, add this to `~/.claude/settings.json` (a plugin has no documented way to set it for you):
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "pelegate status-line",
+    "refreshInterval": 5
+  }
+}
+```
+
+- Each agent has its label, its state and its age. **The age is the time since the agent's first task was sent, not the time in that state:** `db blocked 1m 40s` started 1m 40s ago and is blocked now. `list_agents` and the status widget count it the same way. Those that may need you come first: `exited` (its terminal ended before it finished, or you stopped it), `lost` (its terminal is gone and a message to it was never read), `blocked` (it waits for an answer, which `list_agents` calls `awaiting-owner`, for an approval or for its own agents) and `unknown` (`hc` does not say what it is doing, or cannot be reached). Then come `settling` (its result, or a message to it, is still on the way), `starting`, `working` and `done`.
+- **A failure is visible only until its result is delivered.** `exited` shows an agent whose terminal ended. An agent that reports a failure and keeps its terminal shows `settling`, like one that succeeded: the outcome is in the result. By default an agent then leaves the line, as it leaves `list_agents`; `ui.showFinishedAgents` or `ui.finishedRowLingerMs` keeps it longer.
+- What does not fit the width, or is over `ui.statusLineMaxAgents`, is counted: `+8: 7 working, 1 done`. pelegate cannot see `statusLine.padding`, so with it set Claude Code may cut the end of the line.
+- `refreshInterval` (seconds) keeps the line current while the session is idle. Each refresh starts one short process that reads one small file, however many agents there are.
+- With no agents the line is empty. If it stays empty although `list_agents` shows some, check that `pelegate` is on the `PATH` of Claude Code (otherwise use its full path) and that `PELEGATE_DATA_DIR` and `PI_CODING_AGENT_DIR`, if you set them, reach both Claude Code and its MCP server. `PELEGATE_CLI_DEBUG=1 pelegate status-line < /dev/null`, run with Claude Code's `!` prefix, says which file it looked for.
+- Run Claude Code inside `hc` to keep the line after `/clear`, `/resume` or `/branch`. These change the session id that Claude Code passes to the status line, while the MCP server keeps the id it was started with; inside `hc` both are found by the terminal instead. Outside `hc` the line then stays empty until you start Claude Code again. When you do, `claude --resume <session-id>` gives the server the right id, while `--continue`, or `--resume` without an id, may not.
+- Claude Code sessions in one `hc` terminal, for example in two panes of a `tmux` inside it, share one line: it shows the agents of the first session that has any. Another session can take the line over when the first one's MCP server misses three renewals of its file (`ui.statusLineRefreshMs`), because the machine slept or the server stalled. Give each session its own `hc` terminal.
+- Known limit: if a write of the file never returns because a file system hangs, the MCP server may not exit until it is killed.
+- After you update pelegate, restart Claude Code: the running MCP server is still the old version, and the line can stay empty until then.
+- Claude Code has one status line. To keep yours, call `pelegate status-line` from your script and pass it the same stdin.
+
 Everything in this group is labelled experimental in `pelegate --help`. See [`docs/claude-plugin.md`](claude-plugin.md) and [`docs/cli.md`](cli.md) for what works and what is deferred.
 
 ## Runtime API (unstable)

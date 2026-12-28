@@ -60,6 +60,8 @@ export const LAYER_PATHS: Record<string, string[]> = {
     "pelegate/adapters/claude-child-session.test.ts",
     "pelegate/adapters/claude-owner-notifier.ts",
     "pelegate/adapters/claude-owner-notifier.test.ts",
+    "pelegate/adapters/claude-owner-view.ts",
+    "pelegate/adapters/claude-owner-view.test.ts",
   ],
   adapters: ["pelegate/adapters/"],
   // The CLI's entry and the only CLI file that reads process.env; listed before `cli` because the
@@ -78,6 +80,8 @@ export const LAYER_PATHS: Record<string, string[]> = {
   "cli-owner-root": ["pelegate/cli/owner-main.ts", "pelegate/cli/owner-main.test.ts"],
   // A person's session's `hook prompt` and `hook stop`: the owner's files and nothing else.
   "cli-owner-hook-root": ["pelegate/cli/owner-hook.ts", "pelegate/cli/owner-hook.test.ts"],
+  // Claude Code's status line command: one file and its text, loaded every few seconds.
+  "cli-status-line-root": ["pelegate/cli/status-line.ts"],
   // The MCP adapter over the tool definitions; listed before `cli` for the same reason.
   "cli-mcp-tools": ["pelegate/cli/mcp-tools.ts"],
   cli: ["pelegate/cli/"],
@@ -256,6 +260,7 @@ export const LAYER_RULES: Record<string, LayerRule> = {
       "cli",
       "cli-child-root",
       "cli-owner-hook-root",
+      "cli-status-line-root",
       "cli-session-root",
     ],
     node: true,
@@ -291,6 +296,15 @@ export const LAYER_RULES: Record<string, LayerRule> = {
   "cli-owner-hook-root": {
     imports: ["claude-adapters"],
     node: true,
+    pi: "none",
+    typebox: "none",
+    env: false,
+    otherPackages: false,
+  },
+  // The status line command: a fresh process every few seconds, so nothing heavier than these.
+  "cli-status-line-root": {
+    imports: ["claude-adapters", "presentation"],
+    node: false,
     pi: "none",
     typebox: "none",
     env: false,

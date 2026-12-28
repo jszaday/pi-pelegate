@@ -8,11 +8,13 @@
 //   prints, because an MCP server cannot start a turn;
 // - definitions come from the neutral source (bundled, global and, only when the caller says the
 //   project is trusted, the project's `.pi/pelegate/agents`); skills are not resolved;
-// - no model is inherited by children, no status widget, no double-load guard;
+// - no model is inherited by children, no double-load guard; in place of the status widget, the
+//   children's states go to a file that `pelegate status-line` reads (adapters/claude-owner-view.ts);
 // - the peer inbox is watched by `hook rewake`, not here, so the peer service's start and stop are
 //   no-ops in this process (list_peers and message_peer still work).
 // The MCP server lives as long as the Claude session: the caller closes it on stdin end or SIGTERM.
 
+import { hostname } from "node:os";
 import {
   ClaudeOwnerNotifier,
   holdsWholeText,
@@ -20,6 +22,7 @@ import {
   ownerWakeKey,
   type OwnerWakeRecord,
 } from "../adapters/claude-owner-notifier.ts";
+import { ownerViewPath, publishOwnerView } from "../adapters/claude-owner-view.ts";
 import type { FileQueue } from "../adapters/claude-queue.ts";
 import { createProcessSignaler } from "../adapters/process-signal.ts";
 import { createNeutralDefinitionSource } from "../adapters/neutral-definition-source.ts";
@@ -288,8 +291,8 @@ export function openOwnerMcp(deps: OwnerMcpDeps): OwnerMcp {
     deps,
     signalProcess: createProcessSignaler(),
     // A Claude owner passes no model: a child takes the definition's, or a permitted override.
-    // TODO(#79): no status widget, owner model or owner usage exists in Claude
-    // Code. Current behavior: agent status is read with list_agents and inspect_agent only.
+    // TODO(#79): no owner model or owner usage exists in Claude Code, and no panel with a row per
+    // agent. Current behavior: `pelegate status-line` shows label, state and age on one line.
     ownerModel: () => undefined,
     retention: true,
     holdsWholeText: (id) => holdsWholeText(wake.directory, id),
@@ -307,6 +310,19 @@ export function openOwnerMcp(deps: OwnerMcpDeps): OwnerMcp {
     insideHc: identity.terminalId !== undefined,
     log: (m) => logger.warn(m),
     owner: side.services,
+  });
+  // Before the start, whose first read of the mailboxes is the first thing to show.
+  const view = publishOwnerView({
+    path: ownerViewPath({
+      dataRoot: stores.dataRoot,
+      host: hostname(),
+      env: deps.env,
+      sessionId: identity.sessionId,
+    }),
+    status: side.status,
+    settings,
+    clock: deps.clock,
+    logger,
   });
   const abort = new AbortController();
   const started = side.start(abort.signal).catch((error: unknown) => {
@@ -330,6 +346,7 @@ export function openOwnerMcp(deps: OwnerMcpDeps): OwnerMcp {
             "wait for the background start",
             () => boundedWait(started, deps.clock, settings, logger),
           ],
+          ["remove the status line's file", () => view.close()],
           ["stop the services", () => side.stopServices()],
           ["stop the notice coalescer", () => side.coalescer.stop()],
         ]);

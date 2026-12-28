@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -30,6 +30,7 @@ import {
 } from "../adapters/claude-owner-notifier.ts";
 import { FileEvidenceStore } from "../store/evidence.ts";
 import { openOwnerMcp } from "./owner-main.ts";
+import { statusLine } from "./status-line.ts";
 
 const PI = "/opt/pi/bin/pi";
 const CLAUDE = "/opt/claude/bin/claude";
@@ -276,6 +277,38 @@ test("a result written by a child reaches the owner wake queue through the watch
   const [entry] = x.owner.wake.list();
   assert.match(entry!.value.text, /found it in src\/a\.ts/);
   assert.equal(entry!.value.wake, true);
+});
+
+test("the status line shows the agents list_agents lists, until the owner closes", async (t) => {
+  const x = fixture(t);
+  await x.owner.started;
+  const dataRoot = join(x.agentDir, "pelegate");
+  // The server's environment here has no hc terminal, so the session id names the file.
+  const place = { dataRoot, host: hostname(), env: {}, sessionId: SESSION };
+  let line = await statusLine(place, x.clock.now());
+  assert.equal(line, "");
+  const untilLine = (done: () => boolean) =>
+    x.until(() => {
+      void statusLine(place, x.clock.now()).then((now) => (line = now));
+      return done();
+    }, FILE_TURNS);
+  for (const label of ["kid", "sib"]) {
+    const reply = await x.call("delegate_agent", { definition: "generalist", task: "go", label });
+    assert.notEqual(reply.isError, true, text(reply));
+  }
+  await untilLine(() => line.includes("sib"));
+  const listed = text(await x.call("list_agents", {}));
+  for (const label of ["kid", "sib"]) assert.match(listed, new RegExp(`^- ${label}: `, "m"));
+  // The terminal of one goes away: both say so.
+  const run = x.runs.find((r) => r.env.PELEGATE_LABEL === "kid")!;
+  const { terminals } = await x.hc.list({ all: true });
+  const gone = terminals.find((term) => term.labels["pelegate.run"] === run.env.PELEGATE_RUN_ID)!;
+  await x.hc.kill(gone.address);
+  await untilLine(() => line.startsWith("kid exited"));
+  assert.match(line, / · sib (starting|working|unknown|settling)/);
+  assert.match(text(await x.call("list_agents", {})), /^- kid: .*lifecycle exited/m);
+  await x.owner.close();
+  assert.equal(await statusLine(place, x.clock.now()), "");
 });
 
 /** A child's result for the owner, written to its mailbox as the child's `result` injection would be. */
