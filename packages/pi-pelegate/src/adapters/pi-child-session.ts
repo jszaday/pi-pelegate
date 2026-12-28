@@ -13,7 +13,17 @@
 //   terminal shows why it took another turn) with `continue: true`, which pi answers with one
 //   more turn. The boundary is skipped for an aborted run, and a listener that throws is ignored, so a bug in a nudge never blocks a settle.
 // - While the session is streaming, a message needs `deliverAs`: `steer` for a steer, `followUp`
-//   for a prompt. An idle session takes it as a new turn.
+//   for a prompt. It is always passed: an idle session ignores it and takes the text as a new turn,
+//   and a text sent before that turn started joins its queue instead of being refused.
+// - A sent message is not delivered yet. pi 1.12.0's Escape handler and, in its interactive mode,
+//   `ctx.abort()` take every queued message out of the queue (`restoreQueuedMessagesToEditor`) and
+//   put the texts in the terminal's editor, unsent. So `sendUserMessage` reports a text as
+//   taken only at the `message_end` of a user message that holds it, and as dropped when an aborted
+//   run settles without one. A text queued after its run's signal aborted came after the removal and
+//   is still queued, unless pi says nothing is. Another extension may rewrite a text, so after a user message that
+//   holds none of them, an abort reports the rest as unknown, not dropped. A run that ends normally has emptied its queue, so a
+//   text not seen by then counts as taken (another extension rewrote it, or a person took it into the
+//   editor).
 // - A child is bound to the session the owner started: its runtime state, mailbox identity and run
 //   id all name that session. `session_before_switch` (`reason` new or resume) and
 //   `session_before_fork` are cancelled with a notice at the child's terminal, so the runtime's session id
@@ -35,8 +45,7 @@
 //   a run whose `before_agent_start` prompt carries the runtime's text is the launch turn's, and its
 //   `agent_start` is reported (`started`). A run another extension starts in between is not: pi
 //   then either refuses the initial message (still streaming when it gets there) or runs it after,
-//   and no event tells which, so the runtime's bound resends the record if it never starts. Until
-//   then injections pass `deliverAs`, which pi applies only if a run is streaming by then. A
+//   and no event tells which, so the runtime's bound resends the record if it never starts. A
 //   disposed adapter keeps
 //   answering the marker (`handled`, or the text the runtime already gave, which stays unmarked and
 //   may come again), unless it yields to another live copy (`dispose({ yieldLaunch: true })`).
@@ -157,6 +166,16 @@ export function sessionUsageTotals(entries: readonly unknown[]): UsageTotals {
   return totals;
 }
 
+/** A user message pi holds in its queue, waiting to be seen at `message_end`. */
+interface QueuedText {
+  text: string;
+  receipt: (taken: boolean | undefined) => void;
+  /** Queued after the run was aborted, so the abort did not remove it. */
+  afterAbort: boolean;
+  /** A user message entered the session since, that may be this text rewritten by an extension. */
+  unsure: boolean;
+}
+
 /** customType of the entry that carries a before-settle nudge into the session. */
 const NUDGE_TYPE = "pelegate-background-tasks";
 
@@ -213,6 +232,7 @@ export class PiChildSession implements ChildSession {
   readonly #run = new PiRunState();
   #ctx: ExtensionContext | undefined;
   #observation: Observation = {};
+  #queued: QueuedText[] = [];
   #usageCache: { key: string; usage: UsageTotals } | undefined;
   #disposed = false;
 
@@ -242,13 +262,14 @@ export class PiChildSession implements ChildSession {
     // Kept after dispose (see the header), so not in #off.
     if (this.#launch) this.#offInput = pi.on("input", (event, ctx) => this.#onInput(event, ctx));
     this.#off.push(...this.#run.attach(pi));
+    this.#off.push(
+      pi.on(
+        "message_end",
+        capture((event: { message?: unknown }) => this.#seen(event.message)),
+      ),
+    );
     // Events that only refresh the context.
-    for (const name of [
-      "turn_start",
-      "message_end",
-      "model_select",
-      "thinking_level_select",
-    ] as const)
+    for (const name of ["turn_start", "model_select", "thinking_level_select"] as const)
       this.#off.push((pi.on as (n: string, h: unknown) => Unsubscribe)(name, capture()));
     if (this.#launch)
       this.#off.push(
@@ -375,6 +396,8 @@ export class PiChildSession implements ChildSession {
       pi.on(
         "agent_settled",
         capture((event: { aborted: boolean }, ctx) => {
+          // Before the listeners: they decide what becomes of a dropped text.
+          this.#endQueued(event.aborted, ctx);
           const seen = this.#observation;
           this.#observation = {};
           const usage = mapUsage(ctx.getContextUsage());
@@ -390,6 +413,30 @@ export class PiChildSession implements ChildSession {
         }),
       ),
     );
+  }
+
+  /** A user message entered the session: the queued text it holds is taken. */
+  #seen(message: unknown): void {
+    if (this.#queued.length === 0) return;
+    const { role, content } = (message ?? {}) as { role?: unknown; content?: unknown };
+    if (role !== "user") return;
+    const text = contentText(content);
+    // Exact first: one queued text can be part of another.
+    let at = this.#queued.findIndex((q) => q.text === text);
+    if (at === -1) at = this.#queued.findIndex((q) => text.includes(q.text));
+    if (at !== -1) this.#queued.splice(at, 1)[0]!.receipt(true);
+    // Another extension's input handler may have rewritten any of them: nothing says which.
+    else for (const entry of this.#queued) entry.unsure = true;
+  }
+
+  /** A run settled: each text still queued was removed by its abort, or is accounted for. */
+  #endQueued(aborted: boolean, ctx: ExtensionContext): void {
+    const waiting = this.#queued.splice(0);
+    const stillQueued = aborted && ctx.hasPendingMessages?.() !== false;
+    for (const entry of waiting) {
+      if (stillQueued && entry.afterAbort) this.#queued.push({ ...entry, afterAbort: false });
+      else entry.receipt(!aborted || (entry.unsure ? undefined : false));
+    }
   }
 
   /** pi's `input` event while a launch marker may come (#367). Never throws. */
@@ -607,19 +654,39 @@ export class PiChildSession implements ChildSession {
     return this.#ctx;
   }
 
-  sendUserMessage(text: string, mode: InjectMode): void {
-    const streaming =
-      !this.#require("inject a message").isIdle() || this.#launch?.pending !== undefined;
-    this.#pi.sendUserMessage(
-      text,
-      streaming ? { deliverAs: mode === "steer" ? "steer" : "followUp" } : undefined,
-    );
+  sendUserMessage(
+    text: string,
+    mode: InjectMode,
+    _id?: string,
+    receipt?: (taken: boolean | undefined) => void,
+  ): "queued" | void {
+    const ctx = this.#require("inject a message");
+    // Held before the send, which may emit `message_end` before it returns. An idle send too: the
+    // text is in the session only once its run started.
+    const entry = receipt
+      ? { text, receipt, afterAbort: ctx.signal?.aborted === true, unsure: false }
+      : undefined;
+    if (entry) this.#queued.push(entry);
+    try {
+      // Always with `deliverAs`, which pi applies only while a run streams: pi starts a run some time
+      // after this returns, and a second text sent meanwhile would be refused without it.
+      this.#pi.sendUserMessage(text, { deliverAs: mode === "steer" ? "steer" : "followUp" });
+    } catch (error) {
+      this.#queued = this.#queued.filter((q) => q !== entry);
+      throw error;
+    }
     wakePiBg(this.#pi.events, `inject:${mode}`);
+    return entry ? "queued" : undefined;
   }
 
   /** See `ChildSession.canTakeMessage`: pi refuses a user message while it compacts (#385). */
   canTakeMessage(): boolean {
     return !this.#run.busyWithoutRun(this.#ctx);
+  }
+
+  /** See `ChildSession.aborting`: pi's loop still adds queued messages to an aborted turn. */
+  aborting(): boolean {
+    return !this.isIdle() && this.#ctx?.signal?.aborted === true;
   }
 
   abort(): void {

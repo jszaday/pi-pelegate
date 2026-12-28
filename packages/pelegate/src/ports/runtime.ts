@@ -215,14 +215,30 @@ export interface ChildSession {
   /**
    * Inject `text` as a user message using `mode`. `id` names the record the text comes from, for a
    * host that has to tell a record injected again from another record with the same text.
+   *
+   * A host that can lose the text after it takes it returns "queued", for every send with a
+   * `receipt`, and later calls that: true once the text is in the model's context, false when it was
+   * removed unseen, undefined when the host cannot tell. It calls false or undefined before it hands
+   * out the settle of the aborted run. Any other return means the host has the text for good, and
+   * `receipt` is not called.
    */
-  sendUserMessage(text: string, mode: InjectMode, id?: string): void;
+  sendUserMessage(
+    text: string,
+    mode: InjectMode,
+    id?: string,
+    receipt?: (taken: boolean | undefined) => void,
+  ): "queued" | void;
   /**
    * False while the host is busy with something that is not a run (pi compacting on request) and
    * would refuse `sendUserMessage` without telling the caller (#385): keep the record and ask again
    * later. Optional; a host without it takes a message at any time.
    */
   canTakeMessage?(): boolean;
+  /**
+   * True while an aborted run has not ended: a text sent now would be read by that run, ahead of an
+   * interrupt's text that waits for its end. Optional; absent for a host where it cannot.
+   */
+  aborting?(): boolean;
   /** Abort the current agent operation; no-op when idle. */
   abort(): void;
   isIdle(): boolean;

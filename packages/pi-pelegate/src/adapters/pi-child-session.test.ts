@@ -65,6 +65,83 @@ const setup = () => {
   return { pi, state, ctx, session };
 };
 
+test("child session: a text queued after the abort is still queued when that run settles", () => {
+  const { pi, state, session } = setup();
+  const signal = { aborted: false };
+  const ctx = fakeCtx(state, { signal, hasPendingMessages: () => true });
+  pi.emit("session_start", { reason: "startup" }, ctx);
+  state.idle = false;
+  const seen: string[] = [];
+  const send = (text: string) =>
+    session.sendUserMessage(text, "steer", undefined, (taken) => seen.push(`${text} ${taken}`));
+  assert.equal(send("before"), "queued");
+  signal.aborted = true;
+  send("after");
+  pi.emit("agent_settled", { aborted: true }, ctx);
+  assert.deepEqual(seen, ["before false"]);
+  pi.emit("message_end", { message: { role: "user", content: "after" } }, ctx);
+  assert.deepEqual(seen, ["before false", "after true"]);
+});
+
+/** A busy session, and what the receipts of texts sent to it said. */
+const busy = (extra: Record<string, unknown> = {}) => {
+  const { pi, state, session } = setup();
+  const signal = { aborted: false };
+  const ctx = fakeCtx(state, { signal, hasPendingMessages: () => true, ...extra });
+  pi.emit("session_start", { reason: "startup" }, ctx);
+  state.idle = false;
+  const seen: string[] = [];
+  const send = (text: string) =>
+    session.sendUserMessage(text, "steer", undefined, (taken) => seen.push(`${text} ${taken}`));
+  const entered = (content: string) =>
+    pi.emit("message_end", { message: { role: "user", content } }, ctx);
+  const settle = (aborted: boolean) => pi.emit("agent_settled", { aborted }, ctx);
+  return { pi, state, session, signal, seen, send, entered, settle };
+};
+
+test("child session: a text sent to an idle session is taken only once it enters it", () => {
+  const b = busy();
+  b.state.idle = true;
+  assert.equal(b.send("alpha"), "queued");
+  assert.deepEqual(b.seen, []);
+  b.entered("alpha");
+  assert.deepEqual(b.seen, ["alpha true"]);
+});
+
+test("child session: a message is matched to the queued text that is exactly it first", () => {
+  const b = busy();
+  b.send("go");
+  b.send("go on");
+  b.entered("go on");
+  assert.deepEqual(b.seen, ["go on true"]);
+});
+
+test("child session: after an unrecognised user message an abort cannot say what was removed", () => {
+  const b = busy();
+  b.send("alpha");
+  b.entered("another handler rewrote this");
+  b.settle(true);
+  assert.deepEqual(b.seen, ["alpha undefined"]);
+});
+
+test("child session: a text queued after an abort is removed by the next if pi holds nothing", () => {
+  const b = busy({ hasPendingMessages: () => false });
+  b.signal.aborted = true;
+  b.send("late");
+  b.settle(true);
+  assert.deepEqual(b.seen, ["late false"]);
+});
+
+test("child session: a text pi refused at once is forgotten", () => {
+  const b = busy();
+  b.pi.sendUserMessage = () => {
+    throw new Error("refused");
+  };
+  assert.throws(() => b.send("alpha"), /refused/);
+  b.settle(true);
+  assert.deepEqual(b.seen, []);
+});
+
 const assistantTurn = (outcome: string, content: unknown, extra: Record<string, unknown> = {}) => ({
   type: "turn_end",
   outcome,
@@ -97,7 +174,7 @@ test("child session: the context from any event is used afterwards", () => {
   assert.equal(session.sessionFile(), undefined);
 });
 
-test("child session: injection uses deliverAs only while streaming", () => {
+test("child session: every injection names deliverAs, which pi applies only while a run streams", () => {
   const { pi, ctx, session, state } = setup();
   pi.emit("session_start", {}, ctx);
   session.sendUserMessage("idle prompt", "prompt");
@@ -107,10 +184,10 @@ test("child session: injection uses deliverAs only while streaming", () => {
   state.idle = true;
   session.sendUserMessage("idle steer", "steer");
   assert.deepEqual(pi.sent, [
-    { text: "idle prompt", options: undefined },
+    { text: "idle prompt", options: { deliverAs: "followUp" } },
     { text: "busy prompt", options: { deliverAs: "followUp" } },
     { text: "busy steer", options: { deliverAs: "steer" } },
-    { text: "idle steer", options: undefined },
+    { text: "idle steer", options: { deliverAs: "steer" } },
   ]);
 });
 
@@ -879,6 +956,6 @@ test("child session #367: until the launch turn starts, injections queue behind 
   assert.deepEqual(pi.sent, [
     { text: "early steer", options: { deliverAs: "steer" } },
     { text: "early prompt", options: { deliverAs: "followUp" } },
-    { text: "idle prompt", options: undefined },
+    { text: "idle prompt", options: { deliverAs: "followUp" } },
   ]);
 });
