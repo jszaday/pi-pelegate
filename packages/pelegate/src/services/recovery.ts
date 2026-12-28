@@ -31,6 +31,7 @@
 //   service was built count: a newer one belongs to a stop or close this process is running now,
 //   and reaping it twice would race that stop.
 
+import { keptForResume } from "../kinds/resume-advice.ts";
 import { KINDS } from "../kinds/registry.ts";
 import type { HcBackend, HcTerminal } from "../ports/hc.ts";
 import type { AgentState } from "../ports/records.ts";
@@ -49,6 +50,7 @@ import type {
 import type { GcReport, Recovery, RecoveryReport, StatusTracker } from "../ports/services.ts";
 import { isAbortError } from "./shared/abort.ts";
 import type { CommonDeps } from "./shared/deps.ts";
+import { claudeLabels, ranOnClaude } from "./shared/claude-child.ts";
 import { isHcError } from "./shared/hc-errors.ts";
 import { LABEL_LABEL, LABEL_OWNER, LABEL_RUN } from "./shared/hc-labels.ts";
 import { listOwnedAgents } from "./shared/owned-agents.ts";
@@ -210,6 +212,7 @@ export class RecoveryService implements Recovery {
             label: state.label,
             definition: state.definition,
             ...(state.piSessionFile !== undefined ? { sessionFile: state.piSessionFile } : {}),
+            ...(ranOnClaude(store, mailbox, state) ? { claude: true } : {}),
           });
         }
       } catch (error) {
@@ -693,6 +696,7 @@ export class RecoveryService implements Recovery {
             ...(state.coreId !== undefined ? { expectedCoreId: state.coreId } : {}),
             interrupt: true,
             drainMs: settings.delegation.stopTasksGraceMs,
+            ...(ranOnClaude(store, mailbox, state) ? { claude: true } : {}),
             ...(signal !== undefined ? { signal } : {}),
           },
         );
@@ -733,7 +737,7 @@ export class RecoveryService implements Recovery {
     const out = await reapSubtree(deps, world, roots, { keepSettled: true, signal: sig });
     for (const warning of out.warnings) logger.warn(warning);
     if (out.stopped.length > 0) {
-      const text = `pelegate finished stopping ${out.stopped.length} agent${out.stopped.length === 1 ? "" : "s"} whose stop a restart cut short: ${out.stopped.join(", ")}. Their sessions are kept for resume_agent.`;
+      const text = `pelegate finished stopping ${out.stopped.length} agent${out.stopped.length === 1 ? "" : "s"} whose stop a restart cut short: ${out.stopped.join(", ")}. ${keptForResume(out.stopped, claudeLabels(this.#d.store, world))}`;
       try {
         notifier.alert(text, "warning");
       } catch (error) {
@@ -807,7 +811,7 @@ export class RecoveryService implements Recovery {
     const out = await reapSubtree(deps, world, roots, { keepSettled: true, signal: sig });
     for (const warning of out.warnings) logger.warn(warning);
     if (out.stopped.length > 0) {
-      const text = `pelegate closed ${out.stopped.length} orphaned agent${out.stopped.length === 1 ? "" : "s"}: ${out.stopped.join(", ")}. Their owner had exited or was being stopped, so nothing could stop them; their sessions are kept for resume_agent.`;
+      const text = `pelegate closed ${out.stopped.length} orphaned agent${out.stopped.length === 1 ? "" : "s"}: ${out.stopped.join(", ")}. Their owner had exited or was being stopped, so nothing could stop them. ${keptForResume(out.stopped, claudeLabels(this.#d.store, world))}`;
       try {
         notifier.alert(text, "warning");
       } catch (error) {

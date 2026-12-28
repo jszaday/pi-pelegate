@@ -27,7 +27,7 @@ const HANDOFF_GUIDANCE =
 const UNRESOLVED_GUIDANCE =
   "Use list_agents only when fresh agent state is needed for a control or recovery decision; do not poll with it. " +
   "steer_agent queues a correction the agent receives at its next steering boundary; it does not preempt the current operation. interrupt_agent requests cancellation and replacement; acknowledgement is not proof of settlement or continuation. " +
-  "reply_agent answers only that agent's exact pending await_owner question. stop_agent abandons an eligible agent and its unfinished assignment. inspect_agent gives bounded live terminal evidence; read_agent_transcript gives bounded persisted conversation and tool evidence. " +
+  "reply_agent answers only that agent's exact pending await_owner question. stop_agent abandons an eligible agent and its unfinished assignment. inspect_agent gives bounded live terminal evidence; read_agent_transcript gives pi agents' saved conversation and tool evidence. " +
   "When progress depends only on unresolved agent work, handle required control and any work you still own, then end the turn without concluding: pelegate delivers results and questions automatically, so do not poll or wait for them. " +
   "A lost agent remains unresolved; its terminal disappearing is not completion. Do not control, close, replace, or infer completion of an agent whose state is unknown, and do not take over an unresolved assignment.";
 
@@ -47,7 +47,7 @@ export const listAgents: ToolDef<typeof listParameters> = {
   name: "list_agents",
   label: "list agents",
   description:
-    "List the agents you own with their current state, and the agent definitions you may delegate to. Finished agents (their result already delivered to you) are hidden unless include_finished is true; their terminals close automatically, and resume_agent continues one. When agent model overrides are enabled, the listing also shows the models you may pass.",
+    "List the agents you own with their current state, and the agent definitions you may delegate to. Finished agents (their result already delivered to you) are hidden unless include_finished is true; their terminals close automatically, and resume_agent continues a pi one. When agent model overrides are enabled, the listing also shows the models you may pass.",
   promptSnippet: "Delegate and coordinate work with owned asynchronous agents",
   promptGuidelines: [
     DELEGATION_GUIDANCE,

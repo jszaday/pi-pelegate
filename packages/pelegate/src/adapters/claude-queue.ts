@@ -700,7 +700,7 @@ export function openClaudeQueues(
   const root = realpathAllowingMissing(mailboxRoot);
   if (realpathAllowingMissing(dirname(path)) !== root)
     throw new Error(
-      `The mailbox ${path} is not a directory directly under ${root}, so the delegated child's queues are not opened there. Action: do not run pelegate children by hand or with an edited PELEGATE_MAILBOX; start them with delegate_agent or resume_agent.`,
+      `The mailbox ${path} is not a directory directly under ${root}, so the delegated child's queues are not opened there. Action: do not run pelegate children by hand or with an edited PELEGATE_MAILBOX; start them with delegate_agent.`,
     );
   let isDirectory = false;
   try {
@@ -711,7 +711,7 @@ export function openClaudeQueues(
   }
   if (!isDirectory)
     throw new Error(
-      `The mailbox ${path} does not exist or is not a plain directory; the owner may have stopped this agent. Action: ask the owner to start the agent again with delegate_agent or resume_agent.`,
+      `The mailbox ${path} does not exist or is not a plain directory; the owner may have stopped this agent. Action: ask the owner to start a new agent with delegate_agent.`,
     );
   const real = join(realpathAllowingMissing(dirname(path)), basename(path));
   return {

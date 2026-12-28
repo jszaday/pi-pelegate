@@ -113,7 +113,7 @@ export const delegationSection = section({
   closeOnResult: bool({
     default: true,
     description:
-      "Close a child's terminal, and any descendant still live, once the owner has consumed its result and closeOnResultDelayMs has passed (interrupt, stopGraceMs, kill, remove). Its mailbox, evidence and session file stay, so resume_agent continues it in a fresh terminal and read_evidence keeps working. False keeps settled children running until stop_agent.",
+      "Close a child's terminal, and any descendant still live, once the owner has consumed its result and closeOnResultDelayMs has passed (interrupt, stopGraceMs, kill, remove). Its mailbox, evidence and session file stay, so resume_agent continues a pi agent in a fresh terminal and read_evidence keeps working. False keeps settled children running until stop_agent.",
     po: true,
   }),
   closeOnResultDelayMs: ms({

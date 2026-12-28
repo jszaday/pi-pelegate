@@ -168,7 +168,7 @@ export function parseChildIdentity(env: Env, input: ChildIdentityInput): ChildId
       error: {
         message: `The pelegate child contract in the environment is unusable: ${problems.join("; ")}.`,
         action:
-          "Start this agent with delegate_agent or resume_agent from its owner; do not set PELEGATE_* variables by hand or inherit them from another agent's shell.",
+          "Start this agent with delegate_agent or resume_agent (pi agents only) from its owner; do not set PELEGATE_* variables by hand or inherit them from another agent's shell.",
       },
     };
 

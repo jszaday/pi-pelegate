@@ -155,6 +155,8 @@ export function matchesEnvPattern(pattern: string, name: string): boolean {
 /** The variable that tells a child which tools are approval-gated; adapters/env-reader.ts reads it. */
 // Pinned to adapters/env-reader.ts by the parity test in launch.test.ts ("approval tools: the contract env ...").
 export const APPROVAL_TOOLS_ENV = "PELEGATE_APPROVAL_TOOLS";
+/** adapters/host-identity.ts reads it; launch.test.ts keeps the two names in step. */
+const HOST_ID_ENV = "PELEGATE_HOST_ID";
 
 /** The variable that names a pi child's extra tools; adapters/env-reader.ts reads it. */
 // Pinned to adapters/env-reader.ts by the parity test in launch.test.ts ("extra tools: ...").
@@ -239,6 +241,10 @@ export function childEnv(
     env[name] = value;
   }
   env.PELEGATE_DATA_DIR = input.dataRoot;
+  // The one other PELEGATE_ variable a child takes from its owner: it runs on this host (terminal.run
+  // goes to the connected core, over its local socket), so it must have the owner's identifier.
+  const hostId = input.ownerEnv[HOST_ID_ENV];
+  if (hostId !== undefined) env[HOST_ID_ENV] = hostId;
   if (!claude) {
     env.PI_CODING_AGENT_DIR = input.agentDir;
     env.PI_PROGRAM_STATUS = "1";

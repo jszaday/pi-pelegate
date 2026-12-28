@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
 import {
@@ -8,6 +11,7 @@ import {
   EXTRA_TOOLS_ENV as EXTRA_READER_ENV,
   extraToolsFromEnv,
 } from "../adapters/env-reader.ts";
+import { HOST_ID_ENV, resolveHostIdentity } from "../adapters/host-identity.ts";
 import { CLAUDE_CHILD_DELEGATION, CLAUDE_CHILD_PREAMBLE } from "../core/claude-launch.ts";
 import { hasLaunchMarker, launchModel, PI_LAUNCH_MARKER } from "../core/launch-args.ts";
 import {
@@ -621,4 +625,44 @@ test("#470: a claude child is named by its label, so its terminal title shows it
   ).params.argv;
   assert.equal(argv.filter((a) => a === "--name").length, 1);
   assert.equal(argv[argv.indexOf("--name") + 1], "titled");
+});
+
+test("a child gets the owner's XDG_STATE_HOME, so both resolve one host identifier", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pelegate-state-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ownerEnv = { XDG_STATE_HOME: join(dir, "state") };
+  const owner = resolveHostIdentity(ownerEnv, "box", dir);
+  for (const harness of ["pi", "claude"] as const) {
+    const { env } = childEnv(input({ harness, ownerEnv }));
+    assert.deepEqual(resolveHostIdentity(env, "box", dir), { ...owner, source: "file" }, harness);
+  }
+  // Negative control: a list without it gives the child an identifier of its own.
+  const narrowed = childEnv(input({ ownerEnv }, { envPassthrough: ["PATH"] })).env;
+  const other = resolveHostIdentity(narrowed, "box", dir);
+  assert.equal(other.ok && owner.ok && other.hostId !== owner.hostId, true);
+});
+
+test("a child and a grandchild on either harness get the owner's PELEGATE_HOST_ID, and no other PELEGATE_ variable", () => {
+  const ownerEnv = {
+    PELEGATE_HOST_ID: "pinned-host",
+    PELEGATE_OTHER: "x",
+    PELEGATE_LABEL: "stale",
+    PELEGATE_CHILD_TURN_HOOKS: "1",
+  };
+  for (const harness of ["pi", "claude"] as const)
+    for (const next of ["pi", "claude"] as const) {
+      // Forwarded whatever launch.envPassthrough says.
+      const narrow = { envPassthrough: ["PELEGATE_*"] };
+      const child = childEnv(input({ harness, ownerEnv }, narrow)).env;
+      // Only what the launch itself sets, and the identifier: nothing else of the owner's.
+      const own = childEnv(input({ harness }, narrow)).env;
+      assert.deepEqual(child, { ...own, [HOST_ID_ENV]: "pinned-host" });
+      const grandchild = childEnv(input({ harness: next, ownerEnv: child }, narrow)).env;
+      assert.deepEqual(resolveHostIdentity(grandchild, "box", "/nowhere"), {
+        ok: true,
+        hostId: "pinned-host",
+        source: "env",
+      });
+    }
+  assert.equal(HOST_ID_ENV in childEnv(input()).env, false);
 });

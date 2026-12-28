@@ -52,6 +52,8 @@ export interface HealthNoticeInput {
   recovery?: InterruptRecovery;
   /** Kind of the unacknowledged record, for `handoff`. */
   recordKind?: string;
+  /** The agent runs on Claude Code (absent: pi). */
+  claude?: boolean;
 }
 
 export function healthNotice(input: HealthNoticeInput): OwnerNotice {
@@ -103,7 +105,7 @@ export function healthNotice(input: HealthNoticeInput): OwnerNotice {
           ...request,
           NEXT(input.nextMs),
           "",
-          "This is advisory inactivity, not proof of a hang. Use inspect_agent or read_agent_transcript if a diagnosis would change your decision, and do not repeat a read only because this reminder recurs.",
+          `This is advisory inactivity, not proof of a hang. Use ${input.claude ? "inspect_agent" : "inspect_agent or read_agent_transcript"} if a diagnosis would change your decision, and do not repeat a read only because this reminder recurs.`,
           "steer_agent queues a cooperative correction; interrupt_agent abandons the current operation; stop_agent abandons the assignment.",
         ],
         details,
@@ -186,6 +188,8 @@ export interface ResumableAgent {
   definition: string;
   /** The session file, when it exists on disk. */
   sessionFile?: string;
+  /** It ran on Claude Code (absent: pi), so it cannot be resumed. */
+  claude?: boolean;
 }
 
 /** `resume_agent` call text for an exited agent whose session file exists. */
@@ -199,7 +203,7 @@ function listAgents(agents: readonly ResumableAgent[], maxListed: number): strin
   const shown = agents.slice(0, maxListed).map((a) => {
     const call = resumeCall(a);
     return call === undefined
-      ? `- ${a.label} (${a.definition}): no session file was found, so it cannot be resumed`
+      ? `- ${a.label} (${a.definition}): ${a.claude ? "ran on Claude Code" : "no session file was found"}, so it cannot be resumed`
       : `- ${a.label} (${a.definition}): ${call}`;
   });
   if (agents.length > maxListed) shown.push(`- ... and ${agents.length - maxListed} more`);
@@ -219,7 +223,9 @@ export function holderLossNotice(
       `${agents.length} agent${agents.length === 1 ? "" : "s"} ended together because hc lost its terminal holder (${reasons.join(", ")}). Their assignments did not finish.`,
       ...listAgents(agents, maxListed),
       "",
-      "Nothing was resumed automatically. Resume only the ones whose work is still needed, to avoid a restart storm.",
+      agents.every((a) => a.claude)
+        ? "Nothing was restarted automatically. Start new agents only for the work still needed, to avoid a restart storm."
+        : "Nothing was resumed automatically. Resume only the ones whose work is still needed, to avoid a restart storm.",
     ],
     { labels: agents.map((a) => a.label) },
   );

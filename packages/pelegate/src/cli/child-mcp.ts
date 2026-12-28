@@ -485,7 +485,7 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
     if (wake.turnRunning() && !interrupted) return;
     const quietFrom = Math.max(since, queues.marks.turnEndedAt() ?? since);
     if (ctx.clock.now() - quietFrom <= effective().health.blockedAttentionMs) return;
-    const text = `This agent has ${wake.pendingCount()} message(s) it has not read, and it is not waking to read them. Nothing was stopped or dropped. Check it with inspect_agent; typing any prompt in its terminal lets it continue, or stop it and start it again.`;
+    const text = `This agent has ${wake.pendingCount()} message(s) it has not read, and it is not waking to read them. Nothing was stopped or dropped. Check it with inspect_agent; typing any prompt in its terminal lets it continue, or stop it and start a new one.`;
     if (!(await tellOwner(text))) return;
     toldSince = since;
   }
@@ -503,7 +503,7 @@ export function openChildMcp(deps: ChildMcpDeps): ChildMcp {
         .then(tellFailure)
         .catch((error: unknown) =>
           logger.warn(
-            `pelegate could not check for undelivered text: ${JSON.stringify(error instanceof Error ? error.message : String(error))} Action: check that the mailbox directory is readable; if the agent stays idle, stop it and resume it.`,
+            `pelegate could not check for undelivered text: ${JSON.stringify(error instanceof Error ? error.message : String(error))} Action: check that the mailbox directory is readable; if the agent stays idle, stop it and start a new one.`,
           ),
         )
         .finally(() => (scanning = false));

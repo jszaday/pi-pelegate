@@ -42,6 +42,8 @@ export interface TerminateRequest {
    * this many ms for the terminal to finish before `terminal.kill`. 0 or absent: no draining.
    */
   drainMs?: number;
+  /** A Claude Code child, which cannot be resumed and has no pi background tasks. */
+  claude?: boolean;
   signal?: AbortSignal;
 }
 
@@ -184,7 +186,10 @@ export async function terminate(
       }
       if (why !== undefined) {
         warn(
-          `Terminal ${terminal} cannot be shut down gracefully (${why}); it will be killed, so background tasks it holds may be killed without their grace. Resume the agent and have it stop them (bg_kill) first if that matters.`,
+          `Terminal ${terminal} cannot be shut down gracefully (${why}); it will be killed, so ` +
+            (request.claude
+              ? "work it is still running may be cut off. Check what it was changing before you rely on it."
+              : "background tasks it holds may be killed without their grace. Resume the agent and have it stop them (bg_kill) first if that matters."),
         );
       } else {
         try {
@@ -206,7 +211,7 @@ export async function terminate(
         }
         if (!drained)
           warn(
-            `Terminal ${terminal} was still live ${request.drainMs} ms after SIGTERM, so it is being killed and its background tasks may be killed without their grace. Raise delegation.stopTasksGraceMs if they need longer to exit.`,
+            `Terminal ${terminal} was still live ${request.drainMs} ms after SIGTERM, so it is being killed and ${request.claude ? "work it is still running may be cut off" : "its background tasks may be killed without their grace"}. Raise delegation.stopTasksGraceMs if it needs longer to exit.`,
           );
       }
     }

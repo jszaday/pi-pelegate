@@ -874,3 +874,14 @@ test("#444: a denial passed back to the approver says whose decision it is, ahea
   assert.match(other, /approval, and your owner did not answer in time\./);
   assert.doesNotMatch(other, notice);
 });
+
+test("a Claude Code agent that is not live is never offered resume_agent", async (t) => {
+  const { w, service } = build(t);
+  for (const lifecycle of ["settled", "exited"] as const) {
+    const agent = await addAgent(w, lifecycle, { lifecycle, state: { childHarness: "claude" } });
+    const out = await service.steer(say(agent.label));
+    assert.ok(!out.ok);
+    assert.match(out.error.action, /cannot be resumed.*delegate_agent/, lifecycle);
+    assert.doesNotMatch(out.error.action, /resume_agent/);
+  }
+});

@@ -166,7 +166,7 @@ test("the owner is told once about a text no hook takes in", async (t) => {
   await f.overdue();
   await f.overdue();
   assert.deepEqual(f.told(), [
-    "This agent has 1 message(s) it has not read, and it is not waking to read them. Nothing was stopped or dropped. Check it with inspect_agent; typing any prompt in its terminal lets it continue, or stop it and start it again.",
+    "This agent has 1 message(s) it has not read, and it is not waking to read them. Nothing was stopped or dropped. Check it with inspect_agent; typing any prompt in its terminal lets it continue, or stop it and start a new one.",
   ]);
 });
 

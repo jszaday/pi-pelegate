@@ -54,3 +54,18 @@ test("a notice about several agents comes from pelegate, never from an owner", (
       notice.content,
     );
 });
+
+test("notices about a Claude Code agent offer neither its transcript nor resuming it", () => {
+  const base = { label: "w", runId: "run", condition: "stale" as const, pendingMs: 1, nextMs: 1 };
+  assert.match(healthNotice(base).content, /read_agent_transcript/);
+  const stale = healthNotice({ ...base, claude: true }).content;
+  assert.match(stale, /inspect_agent/);
+  assert.doesNotMatch(stale, /read_agent_transcript/);
+  const lost = holderLossNotice(
+    [{ label: "a", definition: "scout", claude: true }],
+    ["holder_lost"],
+    5,
+  ).content;
+  assert.match(lost, /ran on Claude Code, so it cannot be resumed/);
+  assert.doesNotMatch(lost, /Resume only|no session file/);
+});

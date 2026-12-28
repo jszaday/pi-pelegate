@@ -18,6 +18,28 @@ pi install git:github.com/jszaday/pi-pelegate
 
 This clones the repository and adds it to `packages` in pi's global `settings.json`, so every pi session loads it. Pin a tag or commit with `@<ref>` (`git:github.com/jszaday/pi-pelegate@v0.3.0`); a pinned ref is not moved by updates. Pin 0.3.0 or later: `v0.1.0` is the older single-package layout. Add `-l` to install for one project (`.pi/settings.json`, read only after the project is trusted). `pi update --extensions` refreshes an unpinned install; `pi remove git:github.com/jszaday/pi-pelegate` removes it.
 
+## Upgrade
+
+Upgrade every install that shares a data directory together.
+
+For the pi extension installed from npm or from git without a pinned version or ref:
+
+```sh
+pi update --extensions
+```
+
+A pinned install does not move: install the new version or ref with `pi install`, for example `pi install npm:@jszaday/pi-pelegate@<version>`. Then run `/reload` or restart the sessions that are running.
+
+For Claude Code owners and the `pelegate` command:
+
+```sh
+npm install --global @jszaday/pelegate@latest
+```
+
+Then start a new session. If you registered the hooks with `pelegate hook settings` instead of the plugin, run it again and replace your `hooks`.
+
+By default a running child survives a restart of its owner (`delegation.childrenOutliveOwner`), and keeps part of the old version's behaviour, the code it loaded at start, until it is replaced. Let such children finish, or stop them and start new ones.
+
 ## Install from a local checkout (development)
 
 ```sh

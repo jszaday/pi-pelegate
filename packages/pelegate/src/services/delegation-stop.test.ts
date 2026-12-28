@@ -317,10 +317,16 @@ test("stop after a launch frees its slot and the label stays reserved for resume
   expectOk(await drive(world, world.svc.stop("one")));
   expectOk(await world.svc.delegate({ definition: "scout", task: "job", label: "two" }));
   world.w.settings.delegation.maxConcurrentChildren = 8;
-  expectFailure(
-    await world.svc.delegate({ definition: "scout", task: "job", label: "one" }),
-    "label_taken",
-  );
+  const relaunch = () => world.svc.delegate({ definition: "scout", task: "job", label: "one" });
+  assert.match(expectFailure(await relaunch(), "label_taken").action, /resume_agent/);
+  const mailbox = world.w.store.locate(world.w.identity.scopeId, "one");
+  world.w.store.writeState(mailbox, {
+    ...world.w.store.readState(mailbox)!,
+    childHarness: "claude",
+  });
+  const claude = expectFailure(await relaunch(), "label_taken");
+  assert.match(claude.action, /cannot be resumed/);
+  assert.doesNotMatch(claude.action, /resume_agent/);
   assert.ok(out.sessionId);
 });
 
@@ -490,4 +496,52 @@ test("stop: agents at one level drain in parallel, so a level costs one drain, n
     ["exited", "exited", "exited", "exited"],
   );
   assert.equal(killCalls(world), 0);
+});
+
+test("stop: a Claude Code agent is reported as one, and its kill warning offers no resume or bg_kill", async (t) => {
+  for (const claude of [true, false]) {
+    const world = await newWorld(t, {
+      settings: settingsWith({
+        delegation: { stopGraceMs: 0, stopVerifyTimeoutMs: 1000, stopTasksGraceMs: 2000 },
+      }),
+    });
+    const a = await world.seed({ label: "worker" });
+    if (claude)
+      world.w.store.writeState(a.mailbox, {
+        ...world.w.store.readState(a.mailbox)!,
+        childHarness: "claude",
+      });
+    world.w.hc.setProgram(a.terminal!.address, "stuck");
+    world.signalProcess = () => ({ sent: false, reason: "pids are only verified on Linux" });
+    world.rebuild();
+    const out = expectOk(await drive(world, world.svc.stop("worker")));
+    const warnings = out.warnings.join("\n");
+    assert.match(warnings, /cannot be shut down gracefully/);
+    assert.equal(out.claude, claude ? true : undefined);
+    assert.equal(/bg_kill|Resume/.test(warnings), !claude, warnings);
+    assert.equal(warnings.includes("Check what it was changing"), claude, warnings);
+  }
+});
+
+test("stop: the warning about a child that outlives SIGTERM names background tasks only for pi", async (t) => {
+  for (const claude of [true, false]) {
+    const world = await newWorld(t, {
+      settings: settingsWith({
+        delegation: { stopGraceMs: 0, stopVerifyTimeoutMs: 1000, stopTasksGraceMs: 2000 },
+      }),
+    });
+    const a = await world.seed({ label: "worker" });
+    if (claude)
+      world.w.store.writeState(a.mailbox, {
+        ...world.w.store.readState(a.mailbox)!,
+        childHarness: "claude",
+      });
+    world.w.hc.setProgram(a.terminal!.address, "stuck");
+    world.signalProcess = () => ({ sent: true });
+    world.rebuild();
+    const warnings = expectOk(await drive(world, world.svc.stop("worker"))).warnings.join("\n");
+    assert.match(warnings, /was still live/);
+    assert.equal(warnings.includes("background tasks"), !claude, warnings);
+    assert.equal(warnings.includes("work it is still running"), claude, warnings);
+  }
 });

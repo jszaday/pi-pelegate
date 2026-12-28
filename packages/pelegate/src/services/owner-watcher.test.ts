@@ -241,6 +241,20 @@ test("FM-41: a long result is capped with a pointer to the stored result; a shor
   assert.ok(!shortNotice.content.includes("Truncated"));
 });
 
+test("the watcher tells the notice that an exited agent ran on Claude Code", async (t) => {
+  const w = world(t);
+  const exited = await addAgent(w, "gone");
+  await writeResult(w, exited, { outcome: "exited", text: undefined, error: undefined });
+  w.store.writeState(exited.mailbox, {
+    ...w.store.readState(exited.mailbox)!,
+    childHarness: "claude",
+  });
+  await started(t, w);
+  const notice = w.notifier.delivered.find((n) => n.from === "gone")!;
+  assert.match(notice.content, /cannot be resumed/);
+  assert.doesNotMatch(notice.content, /resume_agent/);
+});
+
 test("a synthetic exited result and a failed result are delivered like any other", async (t) => {
   const w = world(t);
   const exited = await addAgent(w, "gone");
@@ -1521,4 +1535,22 @@ test("#444: negative control: an alert that quotes no record does not carry that
   await started(t, w);
   assert.match(w.notifier.alerts[0]!.text, /pi said no/);
   assert.doesNotMatch(w.notifier.alerts[0]!.text, QUOTED);
+});
+
+test("a quarantined record of a Claude Code agent does not offer resuming it", async (t) => {
+  const w = world(t);
+  const bad = await addAgent(w, "bad");
+  w.store.writeState(bad.mailbox, {
+    ...w.store.readState(bad.mailbox)!,
+    childHarness: "claude",
+  });
+  await writeResult(w, bad);
+  const dir = join(bad.mailbox, "to-owner");
+  const { readdirSync } = await import("node:fs");
+  const name = readdirSync(dir).find((n) => n.includes("-result-"))!;
+  writeFileSync(join(dir, name), "{broken");
+  await started(t, w);
+  const alert = w.notifier.alerts[0]!.text;
+  assert.match(alert, /send it again, or stop the agent and start a new one;/);
+  assert.doesNotMatch(alert, /resume/);
 });

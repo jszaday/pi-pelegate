@@ -36,6 +36,8 @@
 //   `health.inactivityMs / health.activityRefreshDivisor`; every settle,
 //   request and reply writes it with its own state change.
 
+import { ranOnClaude } from "./shared/claude-child.ts";
+import { resumeAdvice } from "../kinds/resume-advice.ts";
 import { kindIndex, planDelivery, type DeliveryState, type KindIndex } from "../core/delivery.ts";
 import { checkDepthConsistency } from "../core/depth.ts";
 import { utf8Bytes } from "../core/bytes.ts";
@@ -740,13 +742,13 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     if (identity.role !== "child" || !contract)
       return this.#refuse(
         "This process was started without the pelegate child contract, so it cannot run an assignment.",
-        "Start agents with delegate_agent or resume_agent from their owner.",
+        "Start agents with delegate_agent or resume_agent (pi agents only) from their owner.",
       );
     const terminalId = identity.terminalId;
     if (!terminalId)
       return this.#refuse(
         "This agent is not running in a verified hc terminal (HC_TERMINAL_ID is missing or its socket is not the one in use), so its identity cannot be proven.",
-        "Start agents with delegate_agent or resume_agent from their owner while hc is running, and do not override HC_SOCKET for children.",
+        "Start agents with delegate_agent or resume_agent (pi agents only) from their owner while hc is running, and do not override HC_SOCKET for children.",
       );
     try {
       const terminal = await this.#deps.hc.get(terminalId, signal);
@@ -759,7 +761,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
       if (run !== contract.runId)
         return this.#refuse(
           `Terminal ${terminalId} carries ${LABEL_RUN}=${run ?? "(none)"} but this process was told run ${contract.runId}; the environment is stale or was inherited from another agent.`,
-          "Do not run pelegate children by hand; start them with delegate_agent or resume_agent. This session continues as a plain pi session.",
+          "Do not run pelegate children by hand; start them with delegate_agent or resume_agent (pi agents only). This session continues as a plain pi session.",
         );
     } catch (error) {
       return this.#refuse(
@@ -864,7 +866,11 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         throw new StartupFailure(
           "mailbox_state",
           `The mailbox state records pi session ${existing.piSessionId} but this process runs session ${this.#deps.session.sessionId()}; the agent was started in another session.`,
-          "Ask the owner to stop this agent and resume it from its session file; the existing records were left untouched.",
+          resumeAdvice(
+            existing.childHarness === "claude",
+            "Ask the owner to stop this agent and resume it from its session file; the existing records were left untouched.",
+            "Ask the owner to stop this agent and start a new one; the existing records were left untouched.",
+          ),
           false,
         );
       // TODO(#31): P3. The model is asserted only on the first start; herdsman
@@ -1852,7 +1858,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
       stored.record.kind === "approvalAnswer"
         ? this.#staleAnswerText(stored.record, state)
         : idle
-          ? `The ${stored.record.kind} record arrived when ${this.#deps.identity.child!.label} had no active request, so it was not delivered. Start a new request with delegate_agent or resume_agent.`
+          ? `The ${stored.record.kind} record arrived when ${this.#deps.identity.child!.label} had no active request, so it was not delivered. ${resumeAdvice(ranOnClaude(this.#deps.store, this.#mailbox, state), "Start a new request with delegate_agent or resume_agent.")}`
           : `The ${stored.record.kind} record refers to a request or question that is no longer current, so it was not delivered.`;
     this.#mutate((s) => ({
       ...s,

@@ -1,6 +1,8 @@
 // Choosing the harness of a `harness: any` definition (#472): definition, then call, then
 // delegation.defaultHarness; the stored harness on resume; and limits that do not depend on it.
 import assert from "node:assert/strict";
+import { rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { Value } from "typebox/value";
 import {
@@ -209,4 +211,23 @@ test("a Claude Code child is refused by every ref, with no pi session to find", 
   assert.equal(world.runs.length, launched);
   // Negative control: another session id is still looked up.
   expectFailure(await world.svc.resume({ session: SESSION, task: "more" }), "not_found");
+});
+
+test("a Claude Code child started by 0.5.0, which stored no harness, is refused as one", async (t) => {
+  const { world, delegate, state } = await harnessWorld(t);
+  expectOk(await delegate("any", "claude", "cc"));
+  const mailbox = world.w.store.locate(SCOPE_ID, "cc");
+  const { childHarness: _harness, ...legacy } = state("cc");
+  rmSync(join(mailbox, "state.json"));
+  world.w.store.writeState(mailbox, legacy);
+  assert.equal(state("cc").childHarness, undefined);
+  // Negative control: with none of Claude Code's files the ref is looked up as a pi session.
+  expectFailure(await world.svc.resume({ session: "result:cc#1", task: "more" }), "not_found");
+  writeFileSync(join(mailbox, "claude-tools-listed"), "");
+  const failure = expectFailure(
+    await world.svc.resume({ session: "result:cc#1", task: "more" }),
+    "launch_failed",
+  );
+  assert.match(failure.message, /"cc" ran on Claude Code.*not supported yet/);
+  assert.match(failure.action, /Start a fresh agent/);
 });

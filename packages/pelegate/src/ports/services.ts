@@ -155,6 +155,8 @@ export interface StopResult {
   tasks: StoppedTasks[];
   /** Kept so resume_agent can continue it. */
   sessionFile?: string;
+  /** The stopped agent ran on Claude Code, which cannot be resumed. */
+  claude?: boolean;
   warnings: string[];
 }
 
