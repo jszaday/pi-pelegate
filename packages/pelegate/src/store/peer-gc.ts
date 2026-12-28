@@ -10,13 +10,16 @@
 // - A session missing from the list is only known to be gone if it ran under the listed core: a
 //   data root can be shared with another core (a shared home directory, a second core on this
 //   machine) whose sessions this one cannot see (#379, the rule R17 states for terminals). So each
-//   session's service writes the id of its core to `core.json` in its inbox before every sweep
-//   (`markCore`, which creates the inbox), the first one soon after start; this also keeps a live
-//   session's inbox recent for the other cores. `start` itself removes the id an earlier run left
-//   (`unmarkCore`): the session may have moved to another core, and the first sweep can fail or
-//   never run. An inbox with another id, or none that can be read (an older build, one a sender just
-//   created, a session not swept yet), is kept for the longer `mailbox.retentionMs`, so storage stays
-//   bounded when a core is gone for good. The write takes no lock: the session is live on the core it names,
+//   session's service writes the id of its core to `core.json` in its inbox (`markCore`, which
+//   creates the inbox). It is added before a sweep, the first one soon after start, and renewed
+//   before every later one and after every label retry that succeeds; the service's own sweeps
+//   skip it while the last label failed. This also keeps a live session's inbox recent for the
+//   other cores. It is removed (`unmarkCore`) at `start`, because the session may have moved to
+//   another core since an earlier run, when a label fails, when the core's id cannot be read after
+//   a label retry, and when writing it fails; `stop` leaves it. An inbox with another id, or none
+//   that can be read (an older build, one a sender just created, a session not swept yet or not
+//   labelled), is kept for the longer `mailbox.retentionMs`, so storage stays bounded when a core
+//   is gone for good. The write takes no lock: the session is live on the core it names,
 //   and the sweep reads the id again under the inbox's locks.
 // - Confinement: the peers root must resolve (realpath) inside the data root's realpath and must
 //   not itself be a symlink; otherwise nothing is touched and the sweep reports why. Every entry is
@@ -90,6 +93,9 @@ export interface FilePeerInboxCollectorOptions {
 const describe = (error: unknown): string =>
   (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").trim();
 
+/** The random part of `writeFileAtomically`'s temporary file names. */
+const TEMPORARY_ID = /\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?=\.tmp)/g;
+
 const inside = (root: string, path: string): boolean => {
   const rel = relative(root, path);
   return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
@@ -119,7 +125,9 @@ export class FilePeerInboxCollector {
       writeFileAtomically(join(path, PEER_CORE_FILE), JSON.stringify({ version: 1, coreId }));
       return undefined;
     } catch (error) {
-      return `Marking peer inbox ${path} with its hc core failed (${describe(error)}), so another hc core on this data directory may remove it early; fix its permissions or free disk space.`;
+      // The temporary file's name is random; without it a lasting problem reads the same each time.
+      const cause = describe(error).replace(TEMPORARY_ID, "");
+      return `Marking peer inbox ${path} with its hc core failed (${cause}), so pelegate removes any older mark and a cleanup that does not list this session keeps the inbox for mailbox.retentionMs after its last write. If ${PEER_CORE_FILE} is still there, removing it failed too and the inbox may go after peers.deadInboxGraceMs: delete that file by hand. Fix its permissions or free disk space.`;
     }
   }
 
