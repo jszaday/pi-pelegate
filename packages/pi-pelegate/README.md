@@ -9,7 +9,7 @@ The [pi](https://github.com/earendil-works/pi) extension for pelegate. It lets o
 ## Requirements
 
 - Node.js 22.19 or newer.
-- pi. The tests and smoke runs use pi 1.10.0; versions before it are not tested.
+- pi. The tests and smoke runs use pi 1.12.0; versions before it are not tested.
 - herdr-core `hc` 0.1.23 with its server running (`hc server start`). pelegate does not start it.
 - No pi-herdsman: remove or disable it first, because both register delegation tools.
 
