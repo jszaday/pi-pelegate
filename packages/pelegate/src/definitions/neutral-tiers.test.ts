@@ -9,6 +9,7 @@ import { parseNeutralFrontmatter } from "../adapters/neutral-frontmatter.ts";
 import type { AgentDefinition, Harness, TierChoice } from "../ports/definitions.ts";
 import { resolveSettings, serializeSettings, settingsFromSnapshot } from "../settings/resolve.ts";
 import { DEFAULTS } from "../settings/schema.ts";
+import { composeFrontmatter } from "./agent-definitions.ts";
 import { createDefinitionCatalog } from "./catalog.ts";
 import { definitionLaunchArgs, piDefinitionProblems } from "./launch-args.ts";
 import { MODEL_TIERS, translateNeutral } from "./neutral-definitions.ts";
@@ -183,5 +184,21 @@ test("a tier, the extra tools of both harnesses and plugins live in one definiti
     const args = definitionLaunchArgs(result.definition, {});
     assert.equal(args[args.indexOf("--model") + 1], model);
     assert.deepEqual(piDefinitionProblems(result.definition), []);
+  }
+  // An override that replaces tools keeps the tier and drops what added more: extras and plugins.
+  const override = { name: "n", tools: ["read"] };
+  const retooled = {
+    ...definition,
+    frontmatter: composeFrontmatter(definition.frontmatter, override, "n"),
+  };
+  for (const [harness, model, tools] of [
+    ["pi", "prov/sonnet-model", ["read"]],
+    ["claude", "sonnet", ["Read"]],
+  ] as const) {
+    const result = translateNeutral(retooled, harness, "", { tiers: TIERS });
+    assert.ok("definition" in result, JSON.stringify(result));
+    assert.equal(result.definition.frontmatter.model, model);
+    assert.deepEqual(result.definition.frontmatter.tools, tools);
+    assert.equal(result.definition.frontmatter.plugins, undefined);
   }
 });

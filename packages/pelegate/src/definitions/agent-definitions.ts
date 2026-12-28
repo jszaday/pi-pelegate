@@ -43,15 +43,19 @@ const ARRAY_FIELDS = [
   "skills",
   "extensions",
   "agents",
-  "plugins",
 ] as const;
 /** An exact Claude Code plugin id, `name@marketplace`. */
 const PLUGIN_ID = /^[^\s@,*]+@[^\s@,*]+$/u;
+/** Whether a `plugins` entry, a "+" or "-" edit included, names one plugin. */
+export const isPluginEntry = (entry: string): boolean =>
+  PLUGIN_ID.test((isArrayModifier(entry) ? entry.slice(1) : entry).trim());
 /**
  * Lists of tools for one harness (#472). Not among ARRAY_FIELDS: a bad value must refuse the
  * launch and never invalidate the file, which would let a wider definition beneath it run.
  */
 export const EXTRA_TOOL_FIELDS = ["piTools", "claudeTools"] as const;
+/** The list fields a bad value leaves in place, for the launch to refuse (neutral-definitions.ts). */
+const UNCHECKED_LIST_FIELDS = [...EXTRA_TOOL_FIELDS, "plugins"] as const;
 /** Every frontmatter field pelegate reads. A harness decides each one (claude-launch-args.ts). */
 export const DEFINITION_FIELDS = [
   "name",
@@ -64,7 +68,7 @@ export const DEFINITION_FIELDS = [
   "permission",
   ...BOOLEAN_FIELDS,
   ...ARRAY_FIELDS,
-  ...EXTRA_TOOL_FIELDS,
+  ...UNCHECKED_LIST_FIELDS,
 ] as const;
 export type DefinitionField = (typeof DEFINITION_FIELDS)[number];
 const KNOWN_FIELDS = new Set<string>(DEFINITION_FIELDS);
@@ -197,15 +201,6 @@ function validateArrayFields(frontmatter: DefinitionFrontmatter, invalid: Invali
             ? "modifiers require exact tool names without wildcards"
             : "modifiers require a non-empty name",
         );
-    if (field === "plugins")
-      for (const entry of entries) {
-        const id = (isArrayModifier(entry) ? entry.slice(1) : entry).trim();
-        if (!PLUGIN_ID.test(id))
-          invalid(
-            field,
-            `${JSON.stringify(entry)} is not a plugin id. Write name@marketplace, one per entry, as \`claude plugin list --json\` prints it`,
-          );
-      }
     // A gate keys on the call's exact name: a pattern or a comma list would silently gate nothing.
     // The one exception, "*" alone, is replaced by exact names at launch (expandApprovalTools).
     if (field === "approvalTools")
@@ -336,8 +331,12 @@ function nameList(value: unknown): string[] | undefined {
   return entries.every((entry) => entry !== "") ? entries : undefined;
 }
 
-/** Whether `tools` in `override` replaces the list beneath it: plain names, or [] (not only edits). */
+/**
+ * Whether `override` replaces the tools beneath it: with noTools, or a `tools` list of plain names or
+ * [] (not only edits).
+ */
 function replacesTools(override: DefinitionFrontmatter): boolean {
+  if (override.noTools === true) return true;
   if (!Array.isArray(override.tools)) return false;
   const entries = normalizedToolNames(override.tools);
   return entries.length === 0 || entries.some((entry) => !isArrayModifier(entry));
@@ -353,6 +352,9 @@ export function composeFrontmatter(
     throw new Error(`agent ${definitionName} field ${field}: ${reason}`);
   });
   const effective: DefinitionFrontmatter = { ...base, ...override };
+  // Who writes a new tool list expects only those tools, so what adds more from beneath goes too:
+  // the plugins here, the extra tools below.
+  const replaced = replacesTools(override);
   for (const field of ARRAY_FIELDS) {
     const rawEntries = override[field];
     if (!Array.isArray(rawEntries)) continue;
@@ -385,12 +387,12 @@ export function composeFrontmatter(
     const inherited = field === "tools" ? normalizedToolNames(baseEntries) : (baseEntries ?? []);
     effective[field] = applyArrayModifiers(inherited, entries);
   }
-  // Who writes a new tool list expects only those tools, so extra tools from beneath go too.
-  const replaced = replacesTools(override);
-  for (const field of EXTRA_TOOL_FIELDS) {
+  for (const field of UNCHECKED_LIST_FIELDS) {
     if (replaced && override[field] === undefined) delete effective[field];
     const entries = nameList(override[field]);
     if (!entries?.some(isArrayModifier)) continue;
+    // An edit that names no plugin stays in the list, so that applying it does not hide it.
+    if (field === "plugins" && !entries.every(isPluginEntry)) continue;
     const inherited = replaced || base?.[field] === undefined ? [] : nameList(base[field]);
     // A malformed list beneath stays as it is, so that editing it does not hide the mistake.
     effective[field] = inherited ? applyArrayModifiers(inherited, entries) : base![field];
@@ -408,17 +410,22 @@ export function composeRemovals(
   override: DefinitionFrontmatter,
 ): ListRemoval[] {
   let removals = [...(base?.removals ?? [])];
-  // A new tool list drops the extra tools beneath it; a later "-name" of one is no mistake.
+  // A new tool list drops the extra tools and plugins beneath it; a later "-name" of one is no mistake.
   if (replacesTools(override))
-    for (const field of EXTRA_TOOL_FIELDS)
+    for (const field of UNCHECKED_LIST_FIELDS)
       for (const name of nameList(base?.frontmatter[field]) ?? []) {
         removals = removals.filter((removal) => removal.field !== field || removal.name !== name);
         removals.push({ field, name, matched: true });
       }
-  for (const field of ["tools", "excludeTools", "approvalTools", ...EXTRA_TOOL_FIELDS] as const) {
+  for (const field of [
+    "tools",
+    "excludeTools",
+    "approvalTools",
+    ...UNCHECKED_LIST_FIELDS,
+  ] as const) {
     if (override[field] === undefined) continue;
-    const extra = field === "piTools" || field === "claudeTools";
-    // Extra tools are one name per entry, so a comma is refused rather than split.
+    const extra = (UNCHECKED_LIST_FIELDS as readonly string[]).includes(field);
+    // Extra tools and plugins are one name per entry, so a comma is refused rather than split.
     const own = extra
       ? nameList(override[field])
       : normalizedToolNames(override[field] as string[]);
@@ -429,7 +436,7 @@ export function composeRemovals(
       : normalizedToolNames(base?.frontmatter[field] as string[] | undefined);
     const plain = entries.filter((entry) => !isArrayModifier(entry));
     const replaces = plain.length > 0 || entries.length === 0;
-    // Extra tools an earlier layer already removed: removing one again is no mistake. The other
+    // Extra tools or plugins an earlier layer already removed: removing one again is no mistake. The other
     // lists keep only what the layer itself matched, which their launch checks rely on.
     const gone = new Set(
       removals

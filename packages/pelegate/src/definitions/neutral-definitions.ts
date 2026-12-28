@@ -15,6 +15,7 @@ import {
   DELEGATION_TOOL,
   definitionDelegationEnabled,
   EXTRA_TOOL_FIELDS,
+  isPluginEntry,
   isArrayModifier,
   normalizedToolNames,
   PELEGATE_TOOLS,
@@ -142,18 +143,40 @@ function extraNameProblem(field: ExtraField, name: string, namePrefix: string): 
   return undefined;
 }
 
-/** Every rule `piTools` and `claudeTools` break, on either harness. */
-function extraProblems(definition: AgentDefinition, namePrefix: string): [ExtraField, string][] {
-  const problems: [ExtraField, string][] = [];
+/** A `plugins` value that is not a list of ids, on either harness. */
+function pluginProblems({ frontmatter }: AgentDefinition): ["plugins", string][] {
+  const value: unknown = frontmatter.plugins;
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || (value as unknown[]).some((v) => typeof v !== "string"))
+    return [
+      ["plugins", "it must be a list of plugin ids, such as [name@marketplace]. Fix or remove it."],
+    ];
+  return (value as string[])
+    .filter((entry) => !isPluginEntry(entry))
+    .map((entry) => [
+      "plugins",
+      `${JSON.stringify(entry)} is not a plugin id. Write name@marketplace, one per entry, as \`claude plugin list --json\` prints it.`,
+    ]);
+}
+
+/** Every rule `piTools`, `claudeTools` and `plugins` break, on either harness. */
+function extraProblems(
+  definition: AgentDefinition,
+  namePrefix: string,
+): [ExtraField | "plugins", string][] {
+  const problems: [ExtraField | "plugins", string][] = [...pluginProblems(definition)];
   const pinned = definition.frontmatter.harness !== "any";
+  for (const { field, name, matched } of definition.removals ?? []) {
+    if (matched || (field !== "piTools" && field !== "claudeTools" && field !== "plugins"))
+      continue;
+    const kept = field === "plugins" ? "plugin on" : "tool granted";
+    problems.push([
+      field,
+      `${JSON.stringify(`-${name}`)} removes nothing, so a misspelled name would leave the ${kept}. Spell it as the definition it edits does, or remove the entry.`,
+    ]);
+  }
   for (const field of EXTRA_TOOL_FIELDS) {
     const value: unknown = definition.frontmatter[field];
-    for (const edit of definition.removals ?? [])
-      if (edit.field === field && !edit.matched)
-        problems.push([
-          field,
-          `${JSON.stringify(`-${edit.name}`)} removes nothing, so a misspelled name would leave the tool granted. Spell it as the definition it edits does, or remove the entry.`,
-        ]);
     if (value === undefined) continue;
     if (
       !Array.isArray(value) ||

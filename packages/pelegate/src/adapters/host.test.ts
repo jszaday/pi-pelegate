@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import {
   chmodSync,
   mkdirSync,
@@ -158,6 +159,142 @@ test("aborting runCommand ends the command and everything it started", async (t)
   abort.abort();
   await assert.rejects(command, { name: "AbortError" });
   await waitFor(() => !running(grandchild), { what: "the grandchild to be gone" });
+});
+
+// An owner that runs a command which never ends, as its own process so that it can be stopped.
+const OWNER = `
+const { createRequire } = await import("node:module");
+const require = createRequire(process.cwd() + "/");
+const [host, fifo, cwd, mode] = process.argv.slice(1);
+if (mode === "during-spawn") {
+  // The signal arrives inside runCommand, as soon as the command has started its own process.
+  const childProcess = require("node:child_process");
+  const fs = require("node:fs");
+  const spawn = childProcess.spawn;
+  childProcess.spawn = (...args) => {
+    const child = spawn(...args);
+    fs.writeFileSync(1, fs.readFileSync(fifo, "utf8"));
+    process.kill(process.pid, "SIGINT");
+    return child;
+  };
+  require("node:module").syncBuiltinESMExports();
+}
+const { createNodeLaunchHost } = await import(host);
+if (mode === "handled") {
+  process.once("SIGINT", () => {});
+  // An owner that handles the signal must not get it a second time.
+  const kill = process.kill.bind(process);
+  process.kill = (pid, signal) => {
+    if (pid === process.pid) process.stdout.write("raised again; ");
+    return kill(pid, signal);
+  };
+}
+const run = (fifo) =>
+  createNodeLaunchHost({}).runCommand({
+    file: "/bin/sh",
+    args: ["-c", 'sleep 3600 & echo $! > "$0"; wait', fifo],
+    cwd,
+    env: { PATH: "/usr/bin:/bin" },
+    timeoutMs: 600000,
+  });
+const command = run(fifo);
+const second = process.argv[5];
+if (second) run(second);
+if (mode === "exit") process.stdin.once("data", () => process.exit(0));
+const result = await command;
+process.stdout.write(result.reason);
+process.exit(0);
+`;
+
+for (const [mode, stop, ended] of [
+  ["default", "SIGINT", { code: null, signal: "SIGINT", output: "" }],
+  ["default", "SIGTERM", { code: null, signal: "SIGTERM", output: "" }],
+  ["default", "SIGHUP", { code: null, signal: "SIGHUP", output: "" }],
+  ["handled", "SIGINT", { code: 0, signal: null, output: "it was killed by SIGKILL" }],
+  ["exit", undefined, { code: 0, signal: null, output: "" }],
+] as const)
+  test(`a command ends with its owner (${mode}, ${stop ?? "process.exit"})`, async (t) => {
+    const { dir } = tree(t);
+    const fifo = join(dir, "pid");
+    execFileSync("mkfifo", [fifo]);
+    const host = new URL("./host.ts", import.meta.url).href;
+    const owner = spawn(
+      process.execPath,
+      ["--input-type=module", "-e", OWNER, host, fifo, dir, mode],
+      { stdio: ["pipe", "pipe", "inherit"] },
+    );
+    t.after(() => void owner.kill("SIGKILL"));
+    let output = "";
+    owner.stdout.on("data", (chunk) => (output += chunk));
+    const closed = once(owner, "close");
+    const grandchild = Number(await readFile(fifo, "utf8"));
+    t.after(() => void (running(grandchild) && process.kill(grandchild, "SIGKILL")));
+    if (stop) owner.kill(stop);
+    else owner.stdin.write("exit");
+    const [code, signal] = await closed;
+    assert.deepEqual({ code, signal, output }, ended);
+    await waitFor(() => !running(grandchild), { what: "the grandchild to be gone" });
+  });
+
+test("a signal that arrives while the command is being started still ends it", async (t) => {
+  const { dir } = tree(t);
+  const fifo = join(dir, "pid");
+  execFileSync("mkfifo", [fifo]);
+  const host = new URL("./host.ts", import.meta.url).href;
+  const owner = spawn(
+    process.execPath,
+    ["--input-type=module", "-e", OWNER, host, fifo, dir, "during-spawn"],
+    { stdio: ["ignore", "pipe", "inherit"] },
+  );
+  t.after(() => void owner.kill("SIGKILL"));
+  let output = "";
+  owner.stdout.on("data", (chunk) => (output += chunk));
+  const [, signal] = await once(owner, "close");
+  const grandchild = Number(output);
+  t.after(() => void (running(grandchild) && process.kill(grandchild, "SIGKILL")));
+  assert.ok(grandchild > 0);
+  assert.equal(signal, "SIGINT");
+  await waitFor(() => !running(grandchild), { what: "the grandchild to be gone" });
+});
+
+test("a signal to the owner ends every command that is running", async (t) => {
+  const { dir } = tree(t);
+  const fifos = [join(dir, "one"), join(dir, "two")];
+  execFileSync("mkfifo", fifos);
+  const host = new URL("./host.ts", import.meta.url).href;
+  const owner = spawn(
+    process.execPath,
+    ["--input-type=module", "-e", OWNER, host, fifos[0]!, dir, "default", fifos[1]!],
+    { stdio: ["ignore", "pipe", "inherit"] },
+  );
+  t.after(() => void owner.kill("SIGKILL"));
+  const closed = once(owner, "close");
+  const grandchildren = await Promise.all(
+    fifos.map(async (fifo) => Number(await readFile(fifo, "utf8"))),
+  );
+  t.after(() => {
+    for (const pid of grandchildren) if (running(pid)) process.kill(pid, "SIGKILL");
+  });
+  owner.kill("SIGINT");
+  await closed;
+  await waitFor(() => !grandchildren.some(running), { what: "both grandchildren to be gone" });
+});
+
+test("commands running at once share one set of owner listeners, removed with the last", async (t) => {
+  const { dir } = tree(t);
+  const host = createNodeLaunchHost({});
+  const counts = () =>
+    ["exit", "SIGINT", "SIGTERM", "SIGHUP"].map((event) => process.listenerCount(event));
+  const before = counts();
+  const commands = Array.from({ length: 12 }, () =>
+    host.runCommand({ file: "/bin/sh", args: ["-c", ":"], cwd: dir, env: {}, timeoutMs: 600_000 }),
+  );
+  assert.deepEqual(
+    counts(),
+    before.map((count) => count + 1),
+  );
+  await Promise.all(commands);
+  assert.deepEqual(counts(), before);
 });
 
 test("the endpoint fs reader reports missing paths as undefined, not errors", (t) => {
