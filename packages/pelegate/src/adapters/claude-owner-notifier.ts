@@ -27,6 +27,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import { UUID_PATTERN } from "../kinds/patterns.ts";
 import type { Clock, Logger, Notifier, OwnerNotice } from "../ports/runtime.ts";
 import {
   readBoundedRegularFile,
@@ -118,8 +119,9 @@ export interface ClaudeOwnerNotifierOptions {
 
 // TODO(#78): nothing here is collected. Current behavior: every session keeps its directory (marks,
 // `wake-dir`, `done-` records, and the `peer/` entries that a `/clear` left behind) and every wake
-// queue its `session-start-` file, until removed by hand; so do the `full/` copies and the
-// `claude-backlog` record in a queue directory. No hook lists the sessions.
+// queue its `session-start-` file, until removed by hand; so does the
+// `claude-backlog` record in a queue directory, and the `granted/` markers of cut texts, which are
+// pruned only when a later long text is stored in the same queue. No hook lists the sessions.
 const SESSIONS_ROOT = "owner-sessions";
 const SESSION_START = "session-start-";
 /** Hex digits of a session's tag, which names its directory and starts its delivery ids. */
@@ -135,18 +137,83 @@ const REQUEUED = "requeued";
 const HIGH_SURROGATE_FIRST = 0xd800; // pelegate-protocol: UTF-16 high surrogate range
 const HIGH_SURROGATE_LAST = 0xdbff; // pelegate-protocol: UTF-16 high surrogate range
 
-/** Saves `text` under `directory`, once, and says in a sentence where, or why it could not. */
-function keepWhole(directory: string, text: string): string {
-  const digest = createHash("sha256").update(text).digest("hex").slice(0, TAG_DIGITS);
-  const path = join(directory, `${digest}.txt`);
-  try {
-    mkdirSync(directory, { recursive: true, mode: 0o700 }); // pelegate-protocol: owner-only directory mode
-    if (!existsSync(path)) writeFileAtomically(path, text);
-    return `The whole text is in ${path}; read that file.`;
-  } catch (error) {
-    const cause = (error instanceof Error ? error.message : String(error)).replaceAll("\n", " ");
-    return `No full copy could be saved: ${cause} Action: check that ${directory} is writable and has space; for the rest, inspect the agent or ask the sender to send it again.`;
+// The whole of a text that one delivery has to cut (#487) is an evidence snapshot, which the owner
+// reads in pages with `read_evidence`. No mailbox record names it, so a marker in the wake queue's
+// directory, named by the evidence id and holding the text's hash, is what lets that queue's MCP
+// server read it. The queue is what the hook and the server share: the session id changes with
+// `/clear`. Retention removes the snapshot as any that no record names.
+//
+// The snapshot is bounded by what bounds a queued text (`QUEUE_MAX_BYTES`), not by
+// `evidence.snapshotMaxBytes`, so that nothing a queue held is lost to the cut. A marker also holds
+// when its snapshot was stored: one is reused only while young, so an id just printed is not about
+// to be collected, and it outlives its snapshot for a while, so `read_evidence` can say that cleanup
+// removed it.
+const GRANTS = "granted";
+const REUSE_SHARE = 0.5; // pelegate-protocol: a reused id keeps at least the other half of the retention time
+const MARKER_LIFETIMES = 2; // pelegate-protocol: a marker is pruned after this many retention times
+const NUL_SHOWN = "␀";
+const EVIDENCE_ID = new RegExp(UUID_PATTERN);
+
+/** What keeping a cut text needs of the evidence store. */
+export interface WholeTextStore {
+  storeText(name: string, content: string, maxBytes: number): { id: string };
+  has(id: string): boolean;
+}
+
+export interface WholeTextAge {
+  now(): number;
+  /** `mailbox.retentionMs`: how long a snapshot that no record names is kept. */
+  retentionMs: number;
+}
+
+/** Whether the owner reading `wakeDirectory` was told to read evidence `id` for a text it got cut. */
+export function holdsWholeText(wakeDirectory: string, id: string): boolean {
+  return EVIDENCE_ID.test(id) && existsSync(join(wakeDirectory, GRANTS, id));
+}
+
+/** Stores `text` once for the owner reading `wakeDirectory`, and says how to read it, or why not. */
+export function keepWholeText(
+  store: WholeTextStore,
+  wakeDirectory: string,
+  age: WholeTextAge,
+): (text: string) => string {
+  return (text) => {
+    try {
+      const id = grantedSnapshot(store, join(wakeDirectory, GRANTS), text, age);
+      // Evidence is text, so it holds no NUL byte.
+      const nuls = text.split("\0").length - 1;
+      const shown =
+        nuls > 0 ? ` Its NUL characters (${nuls}) are shown there as ${NUL_SHOWN}.` : "";
+      return `The whole text is stored as evidence ${id}: read it in pages with the pelegate tool read_evidence, ref "${id}".${shown} In a session without the pelegate tools, ask the sender to send it again in shorter parts.`;
+    } catch (error) {
+      const cause = (error instanceof Error ? error.message : String(error)).replaceAll("\n", " ");
+      return `The rest could not be stored to be read later: ${cause.replace(/\.?$/, ".")} Action: inspect the agent or ask the sender to send it again in shorter parts; if this repeats, check that pelegate's data directory is writable and has space.`;
+    }
+  };
+}
+
+/** The id of the snapshot of `text` that `directory` marks, storing and marking one if none is young. */
+function grantedSnapshot(
+  store: WholeTextStore,
+  directory: string,
+  text: string,
+  { now, retentionMs }: WholeTextAge,
+): string {
+  const digest = createHash("sha256").update(text).digest("hex");
+  const spent: string[] = [];
+  for (const id of filesIn(directory).filter((name) => EVIDENCE_ID.test(name))) {
+    const [marked, storedAt] = (readText(join(directory, id)) ?? "").split(" ");
+    const old = now() - Number(storedAt);
+    if (!store.has(id)) {
+      // Also a marker whose time cannot be read.
+      if (!(old < retentionMs * MARKER_LIFETIMES)) spent.push(id);
+    } else if (marked === digest && old < retentionMs * REUSE_SHARE) return id;
   }
+  const { id } = store.storeText("notice.txt", text.replaceAll("\0", NUL_SHOWN), QUEUE_MAX_BYTES);
+  mkdirSync(directory, { recursive: true, mode: 0o700 }); // pelegate-protocol: owner-only directory mode
+  writeFileAtomically(join(directory, id), `${digest} ${now()}`);
+  for (const gone of spent) rmSync(join(directory, gone), { force: true });
+  return id;
 }
 
 /** The start of a text that is over `max`, and where the rest is; `max` characters at most. */
@@ -282,11 +349,16 @@ export class OwnerSession {
 
   /**
    * `queue` as one delivery of at most `max` characters reads it (#480): a longer text is cut to
-   * its start and says where the whole text is, or that it could not be saved. Never a reason to
-   * hold back the delivery: what waits behind it would wait with it.
+   * its start and says what `keep` answers, which is how to read the whole text or why it could
+   * not be kept (`keepWholeText`). Never a reason to hold back the delivery: what waits behind it
+   * would wait with it.
    */
-  bounded<T extends { text: string }>(queue: FileQueue<T>, max: number) {
-    // By entry name, so that a waiting entry is hashed and saved once, not at every poll.
+  bounded<T extends { text: string }>(
+    queue: FileQueue<T>,
+    max: number,
+    keep: (text: string) => string,
+  ) {
+    // By entry name, so that a waiting entry is hashed and stored once, not at every poll.
     const cuts = new Map<string, string>();
     return {
       list: () =>
@@ -294,8 +366,7 @@ export class OwnerSession {
           if (value.text.length <= max) return { name, value };
           let text = cuts.get(name);
           if (text === undefined) {
-            const whole = keepWhole(join(queue.directory, "full"), value.text);
-            cuts.set(name, (text = shortened(value.text, max, whole)));
+            cuts.set(name, (text = shortened(value.text, max, keep(value.text))));
           }
           return { name, value: { ...value, text } };
         }),

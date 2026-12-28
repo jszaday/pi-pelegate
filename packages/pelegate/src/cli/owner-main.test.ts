@@ -23,7 +23,12 @@ import { createProcessJournal } from "../store/journal-notifier.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
 import { readJournal } from "../../test/support/journal-notices.ts";
 import { createMcpServer } from "./mcp.ts";
-import { openOwnerWakeQueue, ownerWakeKey } from "../adapters/claude-owner-notifier.ts";
+import {
+  keepWholeText,
+  openOwnerWakeQueue,
+  ownerWakeKey,
+} from "../adapters/claude-owner-notifier.ts";
+import { FileEvidenceStore } from "../store/evidence.ts";
 import { openOwnerMcp } from "./owner-main.ts";
 
 const PI = "/opt/pi/bin/pi";
@@ -477,4 +482,48 @@ test("the owner's stores announce their writes through the journal dep", async (
   assert.equal(series.length, 1, "one series for the owner process");
   assert.ok(series[0]!.notices.length > 0);
   await x.owner.close();
+});
+
+test("read_evidence pages the whole of a text the owner was sent cut, and of no one else's", async (t) => {
+  const x = fixture(t);
+  const dataRoot = join(x.agentDir, "pelegate");
+  const store = new FileEvidenceStore({
+    root: join(dataRoot, "evidence"),
+    settings: () => x.settings,
+    clock: x.clock,
+    ids: new FakeIds(),
+  });
+  const keep = (sessionId: string, text: string) => {
+    const queue = openOwnerWakeQueue(dataRoot, ownerWakeKey({ sessionId }));
+    return /ref "([0-9a-f-]{36})"/.exec(
+      keepWholeText(store, queue.directory, {
+        now: () => x.clock.now(),
+        retentionMs: x.settings.mailbox.retentionMs,
+      })(text),
+    )![1]!;
+  };
+  // One line over several pages, then more lines.
+  const whole = `${"y".repeat(50_000)}\n${"z\n".repeat(300)}THE END`;
+  const ref = keep(SESSION, whole);
+  let read = "";
+  let next: { offset?: number; byteOffset?: number } = {};
+  for (;;) {
+    const reply = text(await x.call("read_evidence", { ref, ...next }));
+    assert.ok(reply.length < 40_000, "a page fits a tool result");
+    read += /<pelegate [^>]*>\n[^\n]*\n([\s\S]*)\n<\/pelegate>/.exec(reply)![1]!;
+    const more = /offset (\d+), byteOffset (\d+) to continue/.exec(reply);
+    if (!more) break;
+    next = { offset: Number(more[1]), byteOffset: Number(more[2]) };
+  }
+  assert.equal(read, whole);
+
+  const theirs = keep("another-session", "not yours");
+  const refused = await x.call("read_evidence", { ref: theirs });
+  assert.equal(refused.isError, true);
+  assert.doesNotMatch(text(refused), /not yours/);
+
+  rmSync(join(dataRoot, "evidence", ref), { recursive: true });
+  const gone = await x.call("read_evidence", { ref });
+  assert.equal(gone.isError, true);
+  assert.match(text(gone), /sent cut.*cleanup removed it.*mailbox\.retentionMs/s);
 });

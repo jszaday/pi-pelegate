@@ -49,6 +49,8 @@ export interface InspectionDeps extends CommonDeps {
   sessions: SessionReader;
   catalog: DefinitionCatalog;
   status: Pick<StatusTracker, "all" | "status" | "refresh" | "snapshot">;
+  /** A Claude Code owner's: ids of the texts cut from its notices, which no record names (#487). */
+  holdsWholeText?(id: string): boolean;
 }
 
 export class AgentInspectionService implements InspectionService {
@@ -318,12 +320,17 @@ export class AgentInspectionService implements InspectionService {
         "Pass `result:<label>#<n>` or the evidence id of an attachment.",
       );
     try {
-      // Only evidence this owner's mailboxes name, or one of its own results: an id guessed or
-      // taken from elsewhere is not readable here.
-      if (!parseResultRef(ref) && !this.#referenced().has(ref))
+      // Only evidence this owner's mailboxes name, one of its own results, or the whole of a text it
+      // was sent cut: an id guessed or taken from elsewhere is not readable here.
+      const cut = this.#d.holdsWholeText?.(ref) === true;
+      if (!cut && !parseResultRef(ref) && !this.#referenced().has(ref))
         return fail(
           "not_found",
-          `No evidence matches ${JSON.stringify(ref)} among the attachments of this session's agents.`,
+          `No evidence matches ${JSON.stringify(ref)} among the attachments of this session's agents.${
+            this.#d.holdsWholeText
+              ? " Nor is it a text you were sent cut that is still on record; cleanup removes those once they are older than mailbox.retentionMs."
+              : ""
+          }`,
           "Use the evidence id from an attachment you received, or `result:<label>#<n>`.",
           { ref },
         );
@@ -331,6 +338,13 @@ export class AgentInspectionService implements InspectionService {
         // A snapshot an owned record names but the store no longer holds was collected: by the
         // retention sweep, or trimmed to fit the evidence.totalMaxBytes cap. Say so rather than
         // "never existed". (A `result:` ref is not a snapshot.)
+        if (cut)
+          return fail(
+            "not_found",
+            `Evidence ${JSON.stringify(ref)} held the whole of a text you were sent cut, but its snapshot is gone: cleanup removed it, which it does once a snapshot no record names is older than mailbox.retentionMs.`,
+            "Inspect the agent or ask the sender to send it again; to keep such texts longer, raise mailbox.retentionMs.",
+            { ref },
+          );
         if (!parseResultRef(ref))
           return fail(
             "not_found",

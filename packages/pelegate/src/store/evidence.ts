@@ -125,12 +125,23 @@ export class FileEvidenceStore implements EvidenceStore {
   }
 
   async putText(name: string, content: string): Promise<EvidenceItem> {
+    return this.storeText(name, content);
+  }
+
+  /**
+   * `putText` for a caller that cannot wait, such as a queue listing. `maxBytes` is for a text with a
+   * bound of its own, in place of `evidence.snapshotMaxBytes`.
+   */
+  storeText(name: string, content: string, maxBytes?: number): EvidenceItem {
     const bytes = Buffer.from(content, "utf8");
-    const limit = this.#o.settings().evidence.snapshotMaxBytes;
-    if (bytes.length > limit)
-      throw new Error(
-        `Evidence "${name}" is ${bytes.length} bytes, over the evidence.snapshotMaxBytes limit of ${limit}; shorten it or raise evidence.snapshotMaxBytes`,
-      );
+    const limit = maxBytes ?? this.#o.settings().evidence.snapshotMaxBytes;
+    if (bytes.length > limit) {
+      const bound =
+        maxBytes === undefined
+          ? `the evidence.snapshotMaxBytes limit of ${limit}; shorten it or raise evidence.snapshotMaxBytes`
+          : `the limit of ${limit} bytes; shorten it`;
+      throw new Error(`Evidence "${name}" is ${bytes.length} bytes, over ${bound}`);
+    }
     return this.#store(safeName(name), bytes, name);
   }
 
@@ -156,6 +167,15 @@ export class FileEvidenceStore implements EvidenceStore {
     const result = this.#result(id);
     if (result) return result.item;
     return this.#readMeta(id);
+  }
+
+  /** Whether the snapshot `id` can still be read; one with damaged metadata cannot. */
+  has(id: string): boolean {
+    try {
+      return this.#readMeta(id) !== undefined;
+    } catch {
+      return false;
+    }
   }
 
   async readPage(

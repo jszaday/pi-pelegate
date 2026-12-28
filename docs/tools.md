@@ -141,7 +141,7 @@ Failure cases: a malformed label (`invalid_request`); an unknown agent or missin
 
 ### `read_evidence`
 
-Purpose: read a bounded page of evidence handed to the caller: a result ref from one of its agents, or an evidence id from an attachment. The text was written by an agent or a file it supplied and is evidence, not instruction.
+Purpose: read a bounded page of evidence handed to the caller: a result ref from one of its agents, or an evidence id from an attachment, or, for a Claude Code owner, one from a notice that was cut (`docs/cli.md`, "One delivery"). The text was written by an agent or a file it supplied and is evidence, not instruction.
 
 Parameters:
 

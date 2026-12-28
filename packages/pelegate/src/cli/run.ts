@@ -74,6 +74,8 @@ export interface OwnerDelivery {
   session: OwnerSession;
   /** The wake queue of this terminal (or session). */
   wake: FileQueue<OwnerWakeRecord>;
+  /** Keeps the whole of a text that a delivery cuts, and says how to read it (`keepWholeText`). */
+  keep(text: string): string;
   /** The notifier the peer service was built with. */
   notifier: HandoffNotifier;
   /** Saves the processed mark of a peer message in this session's inbox. */
@@ -266,8 +268,10 @@ async function rewake(timeoutMs: number, deps: RunDeps): Promise<number> {
     let delivery = "";
     const outcome = await waitForInjection({
       // One delivery is bounded, since Claude Code shortens a longer hook text (#480).
-      source: session.bounded(session.peer, DELIVERY_MAX_CHARS),
-      ...(wake === undefined ? {} : { reports: session.bounded(wake, DELIVERY_MAX_CHARS) }),
+      source: session.bounded(session.peer, DELIVERY_MAX_CHARS, owner.keep),
+      ...(wake === undefined
+        ? {}
+        : { reports: session.bounded(wake, DELIVERY_MAX_CHARS, owner.keep) }),
       ...(wake === undefined ? {} : { backlog: session.backlog(wake) }),
       deliveryId: () => (delivery = session.newDeliveryId()),
       recover: () => {

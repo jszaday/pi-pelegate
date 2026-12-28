@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -13,9 +15,13 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import type { Clock, Logger, OwnerNotice } from "../ports/runtime.ts";
+import type { Clock, IdGen, Logger, OwnerNotice } from "../ports/runtime.ts";
+import type { Settings } from "../settings/schema.ts";
+import { FileEvidenceStore } from "../store/evidence.ts";
 import {
   ClaudeOwnerNotifier,
+  holdsWholeText,
+  keepWholeText,
   openChildWake,
   openOwnerWakeQueue,
   OwnerSession,
@@ -530,29 +536,112 @@ test("a shortened text keeps within the limit and does not split a character", (
   }
 });
 
+/** An evidence store on `root` with the default settings. */
+function evidenceStore(root: string, patch: Record<string, unknown> = {}) {
+  const settings = {
+    evidence: { snapshotMaxBytes: 1_048_576, ...patch },
+  } as unknown as Settings;
+  return new FileEvidenceStore({
+    root: join(root, "evidence"),
+    settings: () => settings,
+    clock: { now: () => 1 } as Clock,
+    ids: { uuid: randomUUID } as IdGen,
+  });
+}
+
+const EVIDENCE_REF = /read_evidence, ref "([0-9a-f-]{36})"/;
+const RETENTION = 1000;
+const AT_ONE = { now: () => 1, retentionMs: RETENTION };
+const idIn = (sentence: string) => EVIDENCE_REF.exec(sentence)![1]!;
+
 test("a long entry whose whole text cannot be kept goes out cut and says so, ahead of the rest", (t) => {
   const root = dataRoot(t);
   const session = new OwnerSession(root, "s-1");
   const queue = openOwnerWakeQueue(root, "terminal:x");
   queue.append({ text: "x".repeat(2000), wake: true, kind: "result", at: 1 });
   queue.append({ text: "short question", wake: true, kind: "result", at: 2 });
-  // A file where the directory of whole texts belongs.
-  writeFileSync(join(queue.directory, "full"), "");
-  const source = session.bounded(queue, 1000);
+  // A file where the evidence directory belongs.
+  writeFileSync(join(root, "evidence"), "");
+  const keep = keepWholeText(evidenceStore(root), queue.directory, AT_ONE);
+  const source = session.bounded(queue, 1000, keep);
   const [long, short] = source.list();
-  assert.match(long!.value.text, /^x+\n\n\[pelegate: .*No full copy could be saved: .*Action: /);
+  assert.match(long!.value.text, /^x+\n\n\[pelegate: .*could not be stored.*Action: /);
+  assert.doesNotMatch(long!.value.text, EVIDENCE_REF);
   assert.ok(long!.value.text.length <= 1000);
   assert.equal(short!.value.text, "short question");
   source.launch(source.claim(long!.name)!, "abc", 1);
 });
 
-test("a long entry that waits is saved once, not at every poll", (t) => {
+test("a cut text over evidence.snapshotMaxBytes, NUL bytes and all, is stored whole", (t) => {
+  const root = dataRoot(t);
+  const queue = openOwnerWakeQueue(root, "terminal:x");
+  const store = evidenceStore(root, { snapshotMaxBytes: 4096 });
+  const whole = `${"x\n".repeat(5000)}a\0b\0THE END`;
+  const keep = keepWholeText(store, queue.directory, AT_ONE);
+  const sentence = keep(whole);
+  assert.match(sentence, /NUL characters \(2\) are shown there as ␀\./);
+  const content = readFileSync(join(root, "evidence", idIn(sentence), "content"), "utf8");
+  assert.equal(content, whole.replaceAll("\0", "␀"));
+  assert.doesNotMatch(keep("plain"), /NUL/);
+});
+
+test("a long entry is hashed and stored once by a watch, not at every poll", (t) => {
   const root = dataRoot(t);
   const queue = openOwnerWakeQueue(root, "terminal:x");
   queue.append({ text: "x".repeat(2000), wake: false, kind: "result", at: 1 });
-  const source = new OwnerSession(root, "s-1").bounded(queue, 1000);
+  const keep = keepWholeText(evidenceStore(root), queue.directory, AT_ONE);
+  let kept = 0;
+  const source = new OwnerSession(root, "s-1").bounded(queue, 1000, (text) => {
+    kept++;
+    return keep(text);
+  });
   const first = source.list()[0]!.value.text;
-  rmSync(join(queue.directory, "full"), { recursive: true });
   assert.equal(source.list()[0]!.value.text, first);
-  assert.equal(existsSync(join(queue.directory, "full")), false, "not saved a second time");
+  assert.equal(kept, 1);
+});
+
+test("a later watch reuses a young snapshot and stores an old one anew; a marker outlives it", (t) => {
+  const root = dataRoot(t);
+  const queue = openOwnerWakeQueue(root, "terminal:x");
+  const store = evidenceStore(root);
+  let now = 0;
+  let stored = 0;
+  const counting = {
+    storeText: (name: string, content: string, maxBytes: number) => {
+      stored++;
+      return store.storeText(name, content, maxBytes);
+    },
+    has: (id: string) => store.has(id),
+  };
+  const age = { now: () => now, retentionMs: RETENTION };
+  const keep = (text: string) => idIn(keepWholeText(counting, queue.directory, age)(text));
+  const first = keep("whole");
+  now = RETENTION / 2 - 1;
+  assert.equal(keep("whole"), first);
+  assert.equal(stored, 1);
+  now = RETENTION / 2;
+  const second = keep("whole");
+  assert.notEqual(second, first);
+  assert.equal(stored, 2);
+  // Cleanup removes a snapshot; storing another text keeps its marker, until it is long expired.
+  rmSync(join(root, "evidence", first), { recursive: true });
+  now = RETENTION * 2 - 1;
+  keep("another");
+  assert.equal(holdsWholeText(queue.directory, first), true);
+  now = RETENTION * 2;
+  keep("a third");
+  assert.equal(holdsWholeText(queue.directory, first), false);
+  assert.equal(holdsWholeText(queue.directory, second), true, "its snapshot is still there");
+});
+
+test("only the queue a text was cut for holds it, and only under an evidence id", (t) => {
+  const root = dataRoot(t);
+  const queue = openOwnerWakeQueue(root, "terminal:x");
+  const other = openOwnerWakeQueue(root, "terminal:y");
+  const id = idIn(keepWholeText(evidenceStore(root), queue.directory, AT_ONE)("whole"));
+  assert.equal(holdsWholeText(queue.directory, id), true);
+  assert.equal(holdsWholeText(other.directory, id), false);
+  // Each would be a file that exists if the id were joined to a path unchecked.
+  for (const ref of ["", ".", "..", `../granted/${id}`, `${id}/..`])
+    assert.equal(holdsWholeText(queue.directory, ref), false, JSON.stringify(ref));
 });

@@ -18,6 +18,7 @@ import { join } from "node:path";
 import { createHcClient } from "../backend/hc-client.ts";
 import { resolveHcEndpoint } from "../backend/hc-endpoint.ts";
 import {
+  keepWholeText,
   openOwnerWakeQueue,
   OwnerSession,
   ownerWakeKey,
@@ -31,6 +32,7 @@ import type { Clock, Env, LogFields, Logger } from "../ports/runtime.ts";
 import { fileReaders, loadSettings, piSettingsPaths } from "../settings/sources.ts";
 import type { Settings } from "../settings/schema.ts";
 import { PeerServiceImpl } from "../services/peers.ts";
+import { FileEvidenceStore } from "../store/evidence.ts";
 import { createProcessJournal } from "../store/journal-notifier.ts";
 import { FileMailboxStore } from "../store/mailbox.ts";
 import { FilePeerInboxCollector } from "../store/peer-gc.ts";
@@ -242,15 +244,29 @@ export async function runSession(input: SessionInput): Promise<number> {
   });
   // A failure to open the queues (a link under the data root) is reported by rewakeExit as one
   // stderr line.
-  const ownerDelivery = (notifier: HandoffNotifier): NonNullable<RunDeps["owner"]> => ({
-    session: new OwnerSession(dataRoot, sessionId, (m) => logger.warn(m)),
-    wake: openOwnerWakeQueue(dataRoot, wakeKey, (m) => logger.warn(m)),
-    notifier,
-    markPeer: (id) => store.markProcessed(store.peerInbox(sessionId), "peer", id),
-    inTerminal: endpoint.callerTerminalId !== undefined,
-    ...(env[TURN_HOOKS_ENV] === "1" ? { turnHooks: true } : {}),
-    ...(input.hookSource === undefined ? {} : { source: input.hookSource }),
-  });
+  const ownerDelivery = (notifier: HandoffNotifier): NonNullable<RunDeps["owner"]> => {
+    const wake = openOwnerWakeQueue(dataRoot, wakeKey, (m) => logger.warn(m));
+    const evidence = new FileEvidenceStore({
+      root: join(dataRoot, "evidence"),
+      settings: () => settings,
+      clock,
+      ids: nodeIds,
+      logger,
+    });
+    return {
+      session: new OwnerSession(dataRoot, sessionId, (m) => logger.warn(m)),
+      wake,
+      keep: keepWholeText(evidence, wake.directory, {
+        now: () => clock.now(),
+        retentionMs: settings.mailbox.retentionMs,
+      }),
+      notifier,
+      markPeer: (id) => store.markProcessed(store.peerInbox(sessionId), "peer", id),
+      inTerminal: endpoint.callerTerminalId !== undefined,
+      ...(env[TURN_HOOKS_ENV] === "1" ? { turnHooks: true } : {}),
+      ...(input.hookSource === undefined ? {} : { source: input.hookSource }),
+    };
+  };
   try {
     return await runCommand(command, output, {
       peers,

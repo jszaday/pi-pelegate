@@ -15,6 +15,7 @@
 
 import {
   ClaudeOwnerNotifier,
+  holdsWholeText,
   openOwnerWakeQueue,
   ownerWakeKey,
   type OwnerWakeRecord,
@@ -290,6 +291,7 @@ export function openOwnerMcp(deps: OwnerMcpDeps): OwnerMcp {
     // Code. Current behavior: agent status is read with list_agents and inspect_agent only.
     ownerModel: () => undefined,
     retention: true,
+    holdsWholeText: (id) => holdsWholeText(wake.directory, id),
     peerService: {
       start: async () => undefined,
       stop: async () => undefined,

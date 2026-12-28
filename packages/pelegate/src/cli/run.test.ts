@@ -32,7 +32,13 @@ import {
   ProcessLockUnverifiableError,
 } from "../store/lock.ts";
 import type { WhoamiInfo } from "./format.ts";
-import { openOwnerWakeQueue, OwnerSession } from "../adapters/claude-owner-notifier.ts";
+import {
+  holdsWholeText,
+  keepWholeText,
+  openOwnerWakeQueue,
+  OwnerSession,
+} from "../adapters/claude-owner-notifier.ts";
+import { FileEvidenceStore } from "../store/evidence.ts";
 
 type T = { after(fn: () => unknown): void };
 
@@ -133,11 +139,21 @@ async function world(t: T, o: { hook?: boolean } = {}) {
     claimRewakeGuard: () => () => {},
   };
   const session = new OwnerSession(w.dir, CLI_ID);
+  const evidence = new FileEvidenceStore({
+    root: join(w.dir, "evidence"),
+    settings: () => settings,
+    clock: w.clock,
+    ids: w.ids,
+  });
   const inbox = store.peerInbox(CLI_ID);
   /** `hook rewake`'s owner side; each hook process builds its own notifier. */
   const owner = (held: HandoffNotifier = handoff): NonNullable<RunDeps["owner"]> => ({
     session,
     wake: openOwnerWakeQueue(w.dir, "owner-1"),
+    keep: keepWholeText(evidence, openOwnerWakeQueue(w.dir, "owner-1").directory, {
+      now: () => w.clock.now(),
+      retentionMs: settings.mailbox.retentionMs,
+    }),
     notifier: held,
     markPeer: (id) => store.markProcessed(inbox, "peer", id),
     inTerminal: true,
@@ -850,7 +866,7 @@ test("owner hook rewake bounds one delivery, and the rest follows without a waki
   assert.deepEqual(x.err, []);
 });
 
-test("owner hook rewake cuts a single text over the limit and says where the whole text is", async (t) => {
+test("owner hook rewake cuts a single text over the limit and says how to read the whole text", async (t) => {
   const x = await world(t, { hook: true });
   const { wake } = x.deps.owner!;
   const exact = "c".repeat(40_000);
@@ -866,7 +882,9 @@ test("owner hook rewake cuts a single text over the limit and says where the who
   assert.ok(text.startsWith(long.slice(0, 30_000)));
   assert.doesNotMatch(text, /THE END/);
   assert.match(text, /\n<\/pelegate>\n\n\[pelegate: this text is \d+ characters, over the 40000/);
-  const path = /The whole text is in (.+); read that file\.\]$/.exec(text)![1]!;
-  assert.equal(readFileSync(path, "utf8"), long);
+  const [, id = ""] = /read_evidence, ref "([0-9a-f-]{36})"/.exec(text)!;
+  assert.ok(!text.includes(x.w.dir), "no path, which Claude Code would ask to read");
+  assert.equal(readFileSync(join(x.w.dir, "evidence", id, "content"), "utf8"), long);
+  assert.equal(holdsWholeText(x.deps.owner!.wake.directory, id), true);
   assert.deepEqual(wake.list(), []);
 });

@@ -269,6 +269,8 @@ export interface OwnerSideInput {
    * owns the inbox watch, so its MCP server passes a service whose start and stop do nothing).
    */
   peerService?: PeerService;
+  /** Evidence this owner may read although no mailbox of its agents names it (`holdsWholeText`). */
+  holdsWholeText?(id: string): boolean;
   /** Proves a pid is a run's process before signalling it (adapters/process-signal.ts); without it a stop falls back to hc. */
   signalProcess?: SignalProcess;
   /** pi's own idleness, for the widget header when this terminal reports no OSC 7501 status. */
@@ -414,6 +416,7 @@ export class OwnerSide {
       sessions,
       catalog: input.catalog,
       status: this.status,
+      ...(input.holdsWholeText ? { holdsWholeText: input.holdsWholeText } : {}),
     });
     this.retention = input.retention
       ? new RetentionLifecycle({

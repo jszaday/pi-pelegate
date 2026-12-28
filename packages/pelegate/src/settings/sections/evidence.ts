@@ -23,7 +23,8 @@ export const evidenceSection = section({
     default: 1048576,
     minimum: 4096,
     maximum: 16777216,
-    description: "Largest evidence snapshot stored.",
+    description:
+      "Largest evidence snapshot stored. The whole of a notice that a Claude Code owner is sent cut is stored up to the 16 MiB a queued notice can have, whatever this is.",
   }),
   totalMaxBytes: bytes({
     default: 268435456,
