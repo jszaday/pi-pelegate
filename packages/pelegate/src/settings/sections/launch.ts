@@ -56,7 +56,7 @@ export const launchSection = section({
     minimum: 100,
     maximum: 60000,
     description:
-      "Time after which a child that has not reported startup yet gets one diagnostic screen read, logged for the operator (the wait itself continues).",
+      "Time after which a child that has not reported startup yet gets one diagnostic screen read, logged for the operator (the wait itself continues). Also how often a Claude Code child that has not reported startup is checked for the folder-trust prompt.",
   }),
   statusPollMs: ms({
     default: 75,

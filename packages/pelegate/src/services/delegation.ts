@@ -80,7 +80,11 @@ import type {
 } from "../ports/store.ts";
 import { serializeSettings } from "../settings/resolve.ts";
 // TODO(#82): P3. Imports Claude Code launch code into the neutral services (see services/launch.ts).
-import { looksLikeClaudeTrustPrompt, type ClaudeRuntimePaths } from "../core/claude-launch.ts";
+import {
+  isClaudeTrustStatus,
+  looksLikeClaudeTrustPrompt,
+  type ClaudeRuntimePaths,
+} from "../core/claude-launch.ts";
 import { refusedClaudeFlag } from "../kinds/claude-plugins.ts";
 import { claudePlugins, type ClaudePlugins } from "./claude-plugins.ts";
 import { buildLaunch, childEnv, type LaunchHost } from "./launch.ts";
@@ -426,11 +430,13 @@ export class Delegation implements DelegationService {
   async #trustPromptFailure(r: Reserved, terminal: TerminalId): Promise<Outcome<true> | undefined> {
     if (r.target.definition.frontmatter.harness !== "claude") return undefined;
     const text = await this.#screenText(terminal);
-    if (text === undefined || !looksLikeClaudeTrustPrompt(text)) return undefined;
+    const shown = text !== undefined && looksLikeClaudeTrustPrompt(text);
+    const status = async () => (await this.#d.hc.get(terminal).catch(() => undefined))?.status;
+    if (!shown && !isClaudeTrustStatus(await status())) return undefined;
     return fail(
       "launch_failed",
-      `The Claude Code child ${JSON.stringify(r.label)} (terminal ${terminal}) is waiting on its folder-trust prompt for ${r.target.cwd}.${await this.#screenExcerpt(terminal)}`,
-      `Run \`claude\` once in ${r.target.cwd} and accept the trust prompt, then retry.`,
+      `The Claude Code child ${JSON.stringify(r.label)} (terminal ${terminal}) is waiting for a person at its folder-trust prompt for ${r.target.cwd}. pelegate never answers it, so the launch was ended.${await this.#screenExcerpt(terminal)}`,
+      `Run \`claude\` once in ${r.target.cwd} and accept the trust prompt, then start the agent again.`,
       { label: r.label, terminalId: terminal, cwd: r.target.cwd },
     );
   }
@@ -1724,6 +1730,7 @@ export class Delegation implements DelegationService {
   ): Promise<Outcome<true>> {
     const { hc, clock, settings } = this.#d;
     const startedAt = clock.now();
+    const claude = r.target.definition.frontmatter.harness === "claude";
     let gone: string | undefined;
     let eventsDown = false;
     let diagnosed = false;
@@ -1771,7 +1778,7 @@ export class Delegation implements DelegationService {
           return fail(
             "launch_failed",
             `The child ${JSON.stringify(r.label)} (terminal ${terminal}) ${gone} before it reported startup.${excerpt}`,
-            "Read the screen output above for the cause, fix it (a missing program, a bad flag or a crash in pi's startup), then retry.",
+            `Read the screen output above for the cause, fix it (a missing program, a bad flag or a crash ${claude ? "while Claude Code started" : "in pi's startup"}), then retry.`,
             { label: r.label, terminalId: terminal },
           );
         }
@@ -1803,7 +1810,9 @@ export class Delegation implements DelegationService {
           return fail(
             "startup_timeout",
             `The child ${JSON.stringify(r.label)} (terminal ${terminal}) did not report startup within ${settings.launch.startupTimeoutMs} ms.${excerpt}`,
-            "Check the screen output above (a trust prompt or a login can block pi), or raise launch.startupTimeoutMs, then retry.",
+            claude
+              ? `Run \`claude\` once in ${r.target.cwd} and answer whatever it asks there (folder trust, a login), or raise launch.startupTimeoutMs, then start the agent again.`
+              : "Check the screen output above (a trust prompt or a login can block pi), or raise launch.startupTimeoutMs, then retry.",
             {
               label: r.label,
               terminalId: terminal,

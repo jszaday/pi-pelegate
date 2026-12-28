@@ -1,6 +1,8 @@
 // Pure pieces of launching a Claude Code child (design section 4.3, "Claude variant"): the inline
 // settings and MCP-config JSON, the argv tail and the trust-prompt matcher. No I/O.
 
+import type { HcStatus } from "../ports/hc.ts";
+
 /** Absolute paths the child's hooks and MCP server run: the owner's node and `src/cli/main.ts`. */
 export interface ClaudeRuntimePaths {
   nodePath: string;
@@ -181,18 +183,31 @@ export const CLAUDE_ENV_CREDENTIALS = [
   "CLAUDE_CONFIG_DIR",
 ];
 
-// TODO(#70): no flag or setting pre-trusts a folder; the owner detects the dialog by these phrases.
+// TODO(#70): no flag or setting pre-trusts a folder; the owner detects the dialog.
+// The folder-trust dialog is recognized here and nowhere else, and only while a child's startup is
+// awaited. Its title differs by directory and by version ("Trust this folder?" in a repository's
+// root, "Trust this repository?" in a subfolder or a worktree, on Claude Code 2.1.358), while the
+// status Claude Code gave hc was the same in each, so either sign is enough.
+
+/** The message of the `blocked` status hc shows for the dialog. */
+const TRUST_STATUS_MESSAGE = "trust this folder";
+
 /**
- * Phrases of Claude Code's folder-trust dialog. Confirmed live against Claude Code 2.1.340: a Claude child
- * launched in an untrusted directory stopped at the dialog and pelegate failed the launch as `launch_failed`
- * (no flag pre-answers the dialog); a screen matching any of them is reported as a trust prompt.
+ * The dialog's own lines, for a status that is absent or worded differently: the choice that trusts,
+ * the title, and the questions of earlier versions. The first two must start a line, after at most a
+ * box border, and the title must end it, so that output which only mentions them does not match.
  */
 export const CLAUDE_TRUST_PROMPT_PATTERNS: readonly RegExp[] = [
+  /^[\s─-╿❯>]*(?:\d+\.\s*)?yes, (?:i )?trust (?:this (?:folder|repository)|every listed worktree)/im,
+  /^[\s─-╿]*trust this (?:folder|repository)(?: and your home folder)?\?[\s─-╿]*$/im,
   /do you trust the files in this folder/i,
-  /is this a project you (created or )?trust/i,
-  /trust this folder/i,
+  /is this a project you (?:created or (?:one you )?)?trust/i,
 ];
 
 export function looksLikeClaudeTrustPrompt(screen: string): boolean {
   return CLAUDE_TRUST_PROMPT_PATTERNS.some((pattern) => pattern.test(screen));
+}
+
+export function isClaudeTrustStatus(status: HcStatus | null | undefined): boolean {
+  return status?.state === "blocked" && status.msg === TRUST_STATUS_MESSAGE;
 }
