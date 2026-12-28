@@ -818,6 +818,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         else if (next.resultError && next.activeRequestId)
           next = {
             ...without(next, "activeRequestId", "pendingAskId", "pendingInterrupt"),
+            ...(notice ? { interruptNotice: owedNotice(next, notice) } : {}),
             lifecycle: "settled",
           };
         else if (next.pendingInterrupt)
@@ -935,7 +936,10 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
    * so the owner is told (#468): this is the message, kept in the state until it is written. Not for
    * a record still unmarked, which is delivered again, unless marked ones had their texts with it.
    */
-  #droppedInterruptNotice(state: AgentState): AgentState["interruptNotice"] {
+  #droppedInterruptNotice(
+    state: AgentState,
+    why = "This agent restarted while your interrupt was pending.",
+  ): AgentState["interruptNotice"] {
     const marker = state.pendingInterrupt;
     if (!marker) return undefined;
     try {
@@ -948,14 +952,17 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
       const unsent = marker.settledAt === undefined;
       const fate = unsent ? "was not delivered" : "may not have been delivered";
       const lost = redelivered
-        ? `The latest one is delivered again, but the text of each earlier one ${fate}.`
+        ? `The latest one is delivered again if the request is still open, but the text of each earlier one ${fate}.`
         : `Its text ${fate}.${earlier.length > 0 ? " The same holds for the earlier interrupts sent with it." : ""}`;
+      // Read at any later time: the request may have ended by then.
+      const how =
+        "with interrupt_agent while the request is open, or with resume_agent as a new request once it has ended";
       const action = unsent
-        ? "It is not replayed. If it still applies, send it again with interrupt_agent."
-        : "It is not sent again, but a copy already handed to the session may still arrive: check with inspect_agent before you send it again with interrupt_agent.";
+        ? `It is not replayed. If it still applies, send it again: ${how}.`
+        : `It is not sent again, but a copy already handed to the session may still arrive: check with inspect_agent before you send it again, ${how}.`;
       return {
         requestId: marker.requestId,
-        text: `This agent restarted while your interrupt was pending. ${lost} ${action}`,
+        text: `${why} ${lost} ${action}`,
       };
     } catch (error) {
       this.#deps.logger.warn(
@@ -990,6 +997,8 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         added = s.interruptNotice !== undefined && s.interruptNotice.text !== notice.text;
         return added ? s : without(s, "interruptNotice");
       });
+      // Only a clear that failed needs it: the same text may be owed again later.
+      this.#noticeWritten = undefined;
       this.#noticeRetry?.timer.cancel();
       this.#noticeRetry = undefined;
       if (added) this.#scheduleRetry();
@@ -1900,9 +1909,10 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
           this.#deps.logger.error("child-runtime: interrupt continuation failed", {
             error: errorText(error),
           });
-          const ended = this.#endedRun;
-          this.#endedRun = undefined;
-          if (ended) this.#settleWithoutInterrupt(ended, live.requestId, errorText(error));
+          // Kept: a report that stays held is still the one to hand back should a later
+          // interrupt fail too.
+          if (this.#endedRun)
+            this.#settleWithoutInterrupt(this.#endedRun, live.requestId, errorText(error));
           else this.#queueFinish({ aborted: true });
           return;
         }
@@ -2003,7 +2013,11 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         return;
       }
     }
-    if (this.#deps.shouldDeferSettle?.()) return;
+    if (this.#deps.shouldDeferSettle?.()) {
+      // #478: finished work that is held stays the report if a later interrupt cannot be sent.
+      this.#endedRun = info.aborted ? undefined : info;
+      return;
+    }
     this.#interrupt = undefined;
     await this.#finish(info, state);
   }
@@ -2037,7 +2051,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     const notice = {
       requestId,
       text: boundText(
-        `Your interrupt was not applied: its text could not be sent to this agent, and the result of the request is from the run without it. If it still applies, send it as a new request with resume_agent. Cause: ${cause}`,
+        `Your interrupt was not applied: its text could not be sent to this agent, and the result of the request is from the run without it. If it still applies, send it again: with interrupt_agent while the request is open, or as a new request with resume_agent once it has ended. Cause: ${cause}`,
         this.#settings.mailbox.payloadLimitBytes,
       ),
     };
@@ -2236,11 +2250,19 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
       failedAt: this.#deps.clock.now(),
     };
     try {
+      const state = exhausted ? this.#readState() : undefined;
+      const notice =
+        state &&
+        this.#droppedInterruptNotice(
+          state,
+          "The result of the request could not be saved while your interrupt was pending.",
+        );
       this.#mutate((s) => ({
         ...(exhausted
           ? without(s, "activeRequestId", "pendingInterrupt", "pendingAskId", "lastActivityAt")
           : s),
         ...(exhausted ? { lifecycle: "settled" as const } : {}),
+        ...(notice ? { interruptNotice: owedNotice(s, notice) } : {}),
         resultError: record,
       }));
     } catch (stateError) {

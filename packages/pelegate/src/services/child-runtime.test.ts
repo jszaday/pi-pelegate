@@ -841,6 +841,13 @@ test("interrupt #468: a restart that drops an unsent interrupt tells the owner i
   assert.equal(notices[0]!.requestId, fx.firstRequest);
   assert.match(notices[0]!.text, /restarted .*was not delivered.*send it again/is);
   assert.doesNotMatch(notices[0]!.text, /may still arrive/, "nothing was handed to the session");
+  // The turn's own end can still close the request after the notice was written.
+  await fx.settle({ aborted: false, finalText: "the report" });
+  assert.equal(fx.results().length, 1);
+  assert.match(
+    notices[0]!.text,
+    /interrupt_agent while the request is open.*resume_agent.*once it has ended/s,
+  );
 });
 
 test("interrupt #468: after a failed send the notice does not claim to know the outcome", async (t) => {
@@ -886,49 +893,79 @@ test("interrupt #468: no notice for an interrupt that was sent, or that the rest
   assert.deepEqual(unmarked.owner(), []);
 });
 
-for (const end of ["its result is logged", "its result could not be written"] as const)
-  test(`interrupt #468: no notice for a request the start ends because ${end}`, async (t) => {
-    const fx = await fixture(t);
-    ready(fx.startup);
-    fx.session.idle = false;
-    await fx.send.interrupt(fx.firstRequest, "go elsewhere");
-    await fx.rt.poll();
-    await fx.rt.stop();
-    if (end === "its result is logged")
-      await fx.w.store.append(fx.mailbox, "result", {
-        version: 1,
-        id: fx.w.ids.uuid(),
-        runId: RUN,
-        ownerSessionId: OWNER_SESSION_ID,
-        scopeId: SCOPE_ID,
-        label: LABEL,
-        createdAt: fx.w.clock.now(),
-        kind: "result",
-        requestId: fx.firstRequest,
-        piSessionId: "child-session",
-        outcome: "completed",
-        text: "done",
-        completedAt: fx.w.clock.now(),
-      });
-    else
-      fx.w.store.writeState(fx.mailbox, {
-        ...fx.state(),
-        resultError: {
-          code: "write_failure",
-          message: "disk full",
-          requestId: fx.firstRequest,
-          attempts: 1,
-          failedAt: fx.w.clock.now(),
-        },
-      });
-    const next = new ChildRuntime({ ...fx.deps });
-    t.after(() => next.stop());
-    await next.start();
-    await next.poll();
-    assert.equal(fx.state().pendingInterrupt, undefined);
-    assert.equal(fx.state().interruptNotice, undefined);
-    assert.deepEqual(fx.owner(), []);
+test("interrupt #468: no notice for a request the start ends because its result is logged", async (t) => {
+  const fx = await fixture(t);
+  ready(fx.startup);
+  fx.session.idle = false;
+  await fx.send.interrupt(fx.firstRequest, "go elsewhere");
+  await fx.rt.poll();
+  await fx.rt.stop();
+  await fx.w.store.append(fx.mailbox, "result", {
+    version: 1,
+    id: fx.w.ids.uuid(),
+    runId: RUN,
+    ownerSessionId: OWNER_SESSION_ID,
+    scopeId: SCOPE_ID,
+    label: LABEL,
+    createdAt: fx.w.clock.now(),
+    kind: "result",
+    requestId: fx.firstRequest,
+    piSessionId: "child-session",
+    outcome: "completed",
+    text: "done",
+    completedAt: fx.w.clock.now(),
   });
+  const next = new ChildRuntime({ ...fx.deps });
+  t.after(() => next.stop());
+  await next.start();
+  await next.poll();
+  assert.equal(fx.state().pendingInterrupt, undefined);
+  assert.equal(fx.state().interruptNotice, undefined);
+  assert.deepEqual(fx.owner(), []);
+});
+
+test("interrupt #468: a restart during the result retries still says the text was not sent", async (t) => {
+  const session = new FlakySession("child-session");
+  const fx = await fixture(t, { session });
+  ready(fx.startup);
+  session.idle = false;
+  await fx.send.interrupt(fx.firstRequest, "go elsewhere");
+  await fx.rt.poll();
+  session.failSends = Number.MAX_SAFE_INTEGER;
+  fx.faults.appendResult = Number.MAX_SAFE_INTEGER;
+  await fx.settle({ aborted: true });
+  // Stop at the first failed result write: the retries are still running.
+  const { childRetryMs } = fx.rt.effectiveSettings().mailbox;
+  for (let i = 0; i < 20 && !fx.state().resultError; i++) {
+    await fx.w.clock.advanceAsync(childRetryMs);
+    await fx.rt.whenIdle();
+  }
+  assert.ok(fx.state().pendingInterrupt, "the marker is still there");
+  fx.faults.appendResult = 0;
+  await reload(t, fx);
+  assert.equal(fx.state().activeRequestId, undefined);
+  const notices = fx.owner() as OwnerMessageRecord[];
+  assert.equal(notices.length, 1);
+  assert.match(notices[0]!.text, /restarted.*may not have been delivered.*resume_agent/s);
+});
+
+test("interrupt #468: result retries that run out say that an unsent interrupt was not delivered", async (t) => {
+  const session = new FlakySession("child-session");
+  const fx = await fixture(t, { session });
+  ready(fx.startup);
+  session.idle = false;
+  await fx.send.interrupt(fx.firstRequest, "go elsewhere");
+  await fx.rt.poll();
+  session.failSends = Number.MAX_SAFE_INTEGER;
+  fx.faults.appendResult = Number.MAX_SAFE_INTEGER;
+  await fx.settle({ aborted: true });
+  await exhaustSends(fx);
+  await exhaustSends(fx);
+  assert.equal(fx.state().activeRequestId, undefined, "given up");
+  const notices = fx.owner() as OwnerMessageRecord[];
+  assert.equal(notices.length, 1);
+  assert.match(notices[0]!.text, /could not be saved.*may not have been delivered.*resume_agent/s);
+});
 
 test("interrupt #468: a redelivered interrupt does not hide the earlier text the restart drops", async (t) => {
   const fx = await fixture(t);
@@ -3396,29 +3433,44 @@ test("interrupt #478: a report kept for a failed send is not given to a later re
   assert.equal(results[1]!.text, undefined);
 });
 
-for (const [first, fails] of [
-  ["given up", true],
-  ["sent", false],
-] as const)
-  test(`interrupt #478: the run before an interrupt that was ${first} is not reported for the next one`, async (t) => {
+for (const held of ["whose own interrupt failed", "ending after a sent interrupt"] as const)
+  test(`interrupt #478: a held report ${held} survives a later interrupt that cannot be sent`, async (t) => {
     const session = new FlakySession("child-session");
     let working = true;
     const fx = await fixture(t, { session, deps: { shouldDeferSettle: () => working } });
     ready(fx.startup);
+    const fails = held === "whose own interrupt failed";
     session.idle = false;
     await fx.send.interrupt(fx.firstRequest, "do this instead");
     await fx.rt.poll();
     if (fails) session.failSends = Number.MAX_SAFE_INTEGER;
-    await fx.settle({ aborted: false, finalText: "an old report" });
+    await fx.settle({ aborted: false, finalText: "the held report" });
     await exhaustSends(fx);
-    // The request is still open, its result held for delegated work.
-    if (!fails) await fx.settle({ aborted: false, finalText: "a held report" });
+    if (!fails) await fx.settle({ aborted: false, finalText: "the held report" });
     assert.equal(fx.results().length, 0);
+    working = false;
     await failInterrupt(fx, session);
     const [result] = fx.results() as ResultRecord[];
-    assert.equal(result!.outcome, "interrupted");
-    assert.equal(result!.text, undefined);
+    assert.equal(result!.outcome, "completed");
+    assert.equal(result!.text, "the held report");
+    const notices = fx.owner() as OwnerMessageRecord[];
+    assert.equal(notices.length, fails ? 2 : 1, "each text that was lost is reported");
+    for (const notice of notices) assert.match(notice.text, /was not applied/);
   });
+
+test("interrupt #478: the run that a sent interrupt replaced is not reported for the next one", async (t) => {
+  const session = new FlakySession("child-session");
+  const fx = await fixture(t, { session });
+  ready(fx.startup);
+  session.idle = false;
+  await fx.send.interrupt(fx.firstRequest, "do this instead");
+  await fx.rt.poll();
+  await fx.settle({ aborted: false, finalText: "an old report" });
+  await failInterrupt(fx, session);
+  const [result] = fx.results() as ResultRecord[];
+  assert.equal(result!.outcome, "interrupted");
+  assert.equal(result!.text, undefined);
+});
 
 /** Holds the first owner message until released; counts the attempts to write one. */
 function gateNotices(fx: Awaited<ReturnType<typeof fixture>>, fail = false) {

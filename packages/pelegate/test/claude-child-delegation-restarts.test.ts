@@ -7,10 +7,39 @@ import { join } from "node:path";
 import test from "node:test";
 import { type OpenChildWake } from "../src/adapters/claude-owner-notifier.ts";
 import { FileMailboxStore } from "../src/store/mailbox.ts";
-import { scenarioWake, harness, heldBy } from "./support/claude-child-delegation.ts";
+import { scenarioWake, harness, cannotQueue, heldBy } from "./support/claude-child-delegation.ts";
 
 function scenarios(wake: OpenChildWake): void {
   const held = heldBy(wake);
+
+  test("R11 a server that dies with an interrupt's text unsent, while a later turn runs: the owner hears", async (t) => {
+    cannotQueue(t, "do this instead");
+    const h = await harness(t, wake);
+    await h.begin();
+    h.esc();
+    await h.pass(100);
+    await h.store.append(h.mailbox, "interrupt", {
+      ...h.envelope(),
+      kind: "interrupt",
+      requestId: h.requestId,
+      text: "do this instead",
+    });
+    await h.server().child.runtime.poll();
+    await h.server().child.runtime.whenIdle();
+    const dying = h.server();
+    dying.dead = true;
+    await dying.child.close();
+    h.prompt("go on");
+    await h.start();
+    await h.pass(2000);
+    h.notYet();
+    assert.equal(h.store.readState(h.mailbox)!.activeRequestId, h.requestId, "still open");
+    const notices = h.messages().map((m) => m.text);
+    assert.equal(notices.length, 1);
+    assert.match(notices[0]!, /restarted.*delivered.*interrupt_agent/s);
+    await h.stop("final");
+    h.verdict("final");
+  });
 
   test("F4 a server restart before the report is queued", async (t) => {
     const { h, a } = await held(t);
