@@ -14,6 +14,8 @@
 // - The ChildSession adapter is built in the factory (it only registers pi handlers), before this
 //   root's own `session_start` handler, so it has pi's context when the request is injected. pi
 //   snapshots handlers per event, so one built inside `session_start` would miss that event.
+// - A refused start takes delegate_agent and resume_agent out of the active set, and the runtime
+//   refuses both if something activates them again.
 // - `shouldDeferSettle` holds this child's result while one of its own children still has an
 //   active request or an undelivered result (unprocessed, or processed but still in the notice
 //   coalescer), so a delegating child answers only after its model has seen what came back.
@@ -86,6 +88,7 @@ import {
   OwnerSide,
   PEER_TOOL_NAMES,
   peersForChildren,
+  prefixed,
   registerCommandSet,
   alertTakeovers,
   registerToolSet,
@@ -406,6 +409,19 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
         parts.widget?.refresh();
       };
 
+      // The tools were registered before the start was judged, and pi cannot unregister one. A
+      // /reload activates them again.
+      const withdrawStartingTools = (): void => {
+        const { settings, tools } = current;
+        if (!settings || !tools) return;
+        const starting = new Set(
+          ["delegate_agent", "resume_agent"]
+            .map((name) => prefixed(settings, name))
+            .filter((name) => tools.names.includes(name)),
+        );
+        pi.setActiveTools(pi.getActiveTools().filter((name) => !starting.has(name)));
+      };
+
       const view = (): AgentView => {
         if (state !== current) throw new Error(NOT_STARTED);
         return parts.side?.status ?? rt.view;
@@ -434,8 +450,10 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
       parts.started = (async () => {
         const startup = await rt.start(abort.signal);
         if (startup.status === "failed") {
-          if (!abort.signal.aborted)
+          if (!abort.signal.aborted) {
+            withdrawStartingTools();
             base.notifier.alert(`${startup.message} ${startup.action}`, "error");
+          }
           return;
         }
         if (parts.side && !abort.signal.aborted) await parts.side.start(abort.signal);

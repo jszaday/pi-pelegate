@@ -40,7 +40,7 @@ Parameters:
 
 Result: the same confirmation as `delegate_agent`, worded "Resumed", including the `approval ("*"):` line when it applies and the `model:` line (the source stored with the agent's run) and `model` and `modelSource` in the details.
 
-Failure cases: an empty `session` or `task` (`invalid_request`); a session that cannot be found or does not belong to this owner (`not_found`); a session whose context is retired while `delegation.contextRetirement` is on (`retired`); for a child, an agent whose definition the child's `agents` list no longer names (`not_allowed`); an agent in this scope that is still running that session (`label_taken`, with a pointer to `steer_agent` or `stop_agent`); depth and capacity limits, and a retired caller, as for `delegate_agent`; and the launch failures listed there.
+Failure cases: an empty `session` or `task` (`invalid_request`); a session that cannot be found or does not belong to this owner (`not_found`); a session whose context is retired while `delegation.contextRetirement` is on (`retired`); for a child, an agent whose definition the child's `agents` list no longer names, any agent when the child's definition takes `delegate_agent` away, or a child whose startup pelegate refused (`not_allowed`); an agent in this scope that is still running that session (`label_taken`, with a pointer to `steer_agent` or `stop_agent`); depth and capacity limits, and a retired caller, as for `delegate_agent`; and the launch failures listed there.
 
 ### `steer_agent`
 

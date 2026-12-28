@@ -259,6 +259,22 @@ test("at the depth limit the child runs as a leaf and its allowed list is empty 
   );
 });
 
+test("a definition that takes delegate_agent away gets no agents to start, whatever its harness", async (t) => {
+  const world = await newWorld(t);
+  const recorded = async (frontmatter: Parameters<typeof definition>[1]) => {
+    world.catalog.defs.set("scout", definition("scout", { agents: ["writer"], ...frontmatter }));
+    const out = expectOk(await delegate(world));
+    return world.w.store.readBootstrap(world.w.store.locate(SCOPE_ID, out.label))!
+      .allowedDefinitions;
+  };
+  assert.deepEqual(await recorded({ excludeTools: ["delegate_agent"] }), []);
+  assert.deepEqual(await recorded({ tools: ["-delegate_agent"] }), []);
+  assert.deepEqual(await recorded({ noTools: true, tools: ["resume_agent"] }), []);
+  assert.deepEqual(await recorded({ excludeTools: ["resume_agent"] }), ["writer"]);
+  // A closed list keeps delegate_agent, which pelegate adds to a definition that lists agents.
+  assert.deepEqual(await recorded({ tools: ["resume_agent"] }), ["writer"]);
+});
+
 test("a child owner may only delegate to its allowed definitions", async (t) => {
   const world = await newWorld(t, {
     identity: childIdentity({ depth: 1, agentDir: "/agent" }, { allowedDefinitions: ["writer"] }),

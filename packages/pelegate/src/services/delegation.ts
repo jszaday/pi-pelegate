@@ -73,11 +73,7 @@ import type {
 } from "../ports/store.ts";
 import { serializeSettings } from "../settings/resolve.ts";
 // TODO(#82): P3. Imports Claude Code launch code into the neutral services (see services/launch.ts).
-import {
-  looksLikeClaudeTrustPrompt,
-  mayDelegate,
-  type ClaudeRuntimePaths,
-} from "../core/claude-launch.ts";
+import { looksLikeClaudeTrustPrompt, type ClaudeRuntimePaths } from "../core/claude-launch.ts";
 import { buildLaunch, type LaunchHost } from "./launch.ts";
 import { isAbortError } from "./shared/abort.ts";
 import {
@@ -133,6 +129,8 @@ export interface DelegationDeps extends CommonDeps {
   claudeRuntime?: ClaudeRuntimePaths;
   /** definitions/ `asLeaf`: the definition as it must run at the depth limit (D2). */
   asLeaf(definition: AgentDefinition): AgentDefinition;
+  /** definitions/ `definitionDelegationEnabled`: it lists agents and keeps delegate_agent. */
+  delegationEnabled(definition: AgentDefinition): boolean;
   /** The owner's current model as `provider/id`, inherited by fresh children without a model (D1). */
   ownerModel?(): string | undefined;
   /**
@@ -695,7 +693,7 @@ export class Delegation implements DelegationService {
       return fail(
         "not_allowed",
         `This agent may only start: ${allowed.join(", ") || "(nothing)"}; agent ${JSON.stringify(label)} runs ${JSON.stringify(name)}, which is not in that list, so it was not resumed.`,
-        `Do the work directly${allowed.length ? ", or give it with the earlier result in `files` to a definition you may start" : ""}. To allow it, the user must add ${JSON.stringify(name)} to the agents list of ${JSON.stringify(identity.child!.definition)}, and your owner must then resume you with resume_agent.`,
+        `Do the work directly${allowed.length ? ", or give it with the earlier result in `files` to a definition you may start" : ""}. To allow it, the user must add ${JSON.stringify(name)} to the agents list of ${JSON.stringify(identity.child!.definition)}${allowed.length ? "" : " and leave it delegate_agent (excludeTools, noTools and tools: [] can take it away)"}, and your owner must then resume you with resume_agent.`,
         { label, definition: name, allowed: [...allowed] },
       );
     const badCwd = await this.#checkDirectory(
@@ -1051,7 +1049,7 @@ export class Delegation implements DelegationService {
         label,
         depth: target.depth,
         definition: definition.name,
-        allowedDefinitions: startable(definition, plan),
+        allowedDefinitions: this.#startable(definition),
         ...(target.mode === "fresh" ? { childSessionId: sessionId } : {}),
         settings: serializeSettings(settings),
       };
@@ -1195,6 +1193,14 @@ export class Delegation implements DelegationService {
     return { ...(model === undefined ? {} : { model }), modelSource: r.modelSource };
   }
 
+  /**
+   * What the child may start: the definition's `agents`, or nothing when the definition takes
+   * delegate_agent away, so that resume_agent cannot start what delegate_agent may not.
+   */
+  #startable(definition: AgentDefinition): string[] {
+    return this.#d.delegationEnabled(definition) ? [...definition.frontmatter.agents!] : [];
+  }
+
   async #runAndWait(
     r: Reserved,
     piPath: string,
@@ -1232,7 +1238,7 @@ export class Delegation implements DelegationService {
           label: r.label,
           depth: target.depth,
           definition: target.definition.name,
-          allowedDefinitions: startable(target.definition, r.plan),
+          allowedDefinitions: this.#startable(target.definition),
           ...(r.plan.approvalTools === undefined ? {} : { approvalTools: r.plan.approvalTools }),
         },
         agentDir: identity.agentDir,
@@ -1778,17 +1784,6 @@ export class Delegation implements DelegationService {
       );
     return undefined;
   }
-}
-
-/**
- * What the child may start: the definition's `agents`. A Claude child whose tool fields take
- * delegate_agent away gets none, and so no owner tools that would tell it to start one.
- */
-function startable(definition: AgentDefinition, plan: LaunchPlan): string[] {
-  const agents = [...(definition.frontmatter.agents ?? [])];
-  return definition.frontmatter.harness === "claude" && !mayDelegate(agents, plan.args)
-    ? []
-    : agents;
 }
 
 /** Start of the catalog's message for an unknown thinking level; definitions/catalog-thinking.test.ts pins it. */

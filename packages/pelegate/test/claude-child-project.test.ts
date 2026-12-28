@@ -270,7 +270,7 @@ for (const [fields, expected] of [
   ["harness: claude\nagents: [generalist]\ntools: []", []],
   ["harness: claude\nagents: [generalist]\nexcludeTools: [delegate_agent]", []],
   ["harness: claude\nagents: [generalist]\ntools: [read]", ["generalist"]],
-  ["agents: [generalist]\ntools: []", ["generalist"]],
+  ["agents: [generalist]\ntools: []", []], // one rule for both harnesses (#501)
 ] as const) {
   test(`the agents a child is launched to start: ${fields.replaceAll("\n", ", ")}`, async (t) => {
     const c = await child(t, ["lead"]);

@@ -382,6 +382,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
   readonly #mailbox: MailboxId;
   #settings: Settings;
   #startPromise: Promise<ChildStartup> | undefined;
+  #refusedStart: { message: string; action: string } | undefined;
   #release: (() => void) | undefined;
   #ready = false;
   #ticking = false;
@@ -570,7 +571,9 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
       "start",
       async () => {
         try {
-          return await this.#start(signal);
+          const startup = await this.#start(signal);
+          if (startup.status === "failed") this.#refusedStart = startup;
+          return startup;
         } finally {
           // Startup delivered nothing to the launch turn: a waiting host starts no turn.
           if (this.#launch?.state === "open") this.#closeLaunch();
@@ -1456,19 +1459,34 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
   }
 
   /**
-   * `delegation` with `delegate` and `resume` refused while this child's context is retired and its
-   * assignment is active (#51, herdsman's tool_call block), so a retired child hands off instead of
-   * starting new work. `stop` passes through: ending agents it already started is still allowed.
+   * `delegation` with `delegate` and `resume` refused after a refused start, and while this child's
+   * context is retired and its assignment is active (#51, herdsman's tool_call block), so a retired
+   * child hands off instead of starting new work. `stop` passes through: ending agents it already
+   * started is still allowed.
    */
   gateDelegation(delegation: DelegationService): DelegationService {
     return {
       delegate: async (request, signal) =>
+        this.#unstartedRefusal("delegate_agent") ??
         (await this.#retiredRefusal("delegate_agent", signal)) ??
         delegation.delegate(request, signal),
       resume: async (request, signal) =>
-        (await this.#retiredRefusal("resume_agent", signal)) ?? delegation.resume(request, signal),
+        this.#unstartedRefusal("resume_agent") ??
+        (await this.#retiredRefusal("resume_agent", signal)) ??
+        delegation.resume(request, signal),
       stop: (label, signal) => delegation.stop(label, signal),
     };
+  }
+
+  /** A refused start proved nothing about this process, so it may start no agents. */
+  #unstartedRefusal(tool: string): Outcome<never> | undefined {
+    const refused = this.#refusedStart;
+    if (!refused) return undefined;
+    return fail(
+      "not_allowed",
+      `pelegate refused this agent's startup, so it cannot use ${tool}. Cause: ${JSON.stringify(refused.message)}`,
+      refused.action,
+    );
   }
 
   async #retiredRefusal(tool: string, signal?: AbortSignal): Promise<Outcome<never> | undefined> {

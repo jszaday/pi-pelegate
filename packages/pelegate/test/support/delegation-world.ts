@@ -3,6 +3,7 @@
 // returns), and helpers to seed agents. delegation-world.test.ts checks that the fakes and the
 // cleanliness assertion can fail.
 
+import { definitionDelegationEnabled } from "../../src/definitions/agent-definitions.ts";
 import assert from "node:assert/strict";
 import {
   ownerIdentity,
@@ -296,6 +297,7 @@ export class DelegationWorld {
       host,
       ownerEnv: { PATH: "/usr/bin", CORE_ONLY_NOT_FORWARDED: "x" },
       extensionPath: EXTENSION_PATH,
+      delegationEnabled: definitionDelegationEnabled,
       asLeaf: (d) => {
         const { agents: _agents, ...rest } = d.frontmatter;
         return { ...d, frontmatter: rest };
