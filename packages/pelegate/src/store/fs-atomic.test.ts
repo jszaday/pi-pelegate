@@ -15,7 +15,7 @@ import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { afterEach, beforeEach, test } from "node:test";
+import { afterEach, beforeEach, test, type TestContext } from "node:test";
 import { createHash } from "node:crypto";
 import {
   fsyncDirectory,
@@ -276,4 +276,49 @@ test("makeDirectoryDurable heals an existing directory chain left unsynced by an
   } finally {
     restore(t);
   }
+});
+
+/** Replaces `path` by an atomic rename just before each of its first `times` opens. */
+function replaceBeforeOpen(t: TestContext, path: string, times: number): { opens: number } {
+  const seen = { opens: 0 };
+  const open = fs.openSync;
+  t.mock.method(fs, "openSync", (...args: Parameters<typeof fs.openSync>) => {
+    if (args[0] === path && ++seen.opens <= times) writeFileAtomically(path, `v${seen.opens}`);
+    return open(...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  return seen;
+}
+
+test("readBoundedRegularFile opens an undisturbed file once", (t) => {
+  const path = join(dir, "r");
+  writeFileSync(path, "v0");
+  const seen = replaceBeforeOpen(t, path, 0);
+  assert.equal(readBoundedRegularFile(path, 5).bytes.toString("utf8"), "v0");
+  assert.equal(seen.opens, 1);
+});
+
+test("readBoundedRegularFile reads the replacement of a file replaced during the read", (t) => {
+  const path = join(dir, "r");
+  writeFileSync(path, "v0");
+  const seen = replaceBeforeOpen(t, path, 1);
+  const read = readBoundedRegularFile(path, 5);
+  assert.equal(read.bytes.toString("utf8"), "v1");
+  assert.equal(read.sha256, createHash("sha256").update("v1").digest("hex"));
+  assert.equal(seen.opens, 2);
+});
+
+test("readBoundedRegularFile gives up on a file that is replaced at every attempt", (t) => {
+  const path = join(dir, "r");
+  writeFileSync(path, "v0");
+  const seen = replaceBeforeOpen(t, path, Infinity);
+  assert.throws(
+    () => readBoundedRegularFile(path, 5),
+    /changed while it was being read; retry the read/,
+  );
+  assert.equal(seen.opens, 3);
 });
