@@ -208,6 +208,9 @@ export interface MailboxStore {
    */
   remove(mailbox: MailboxId, stillDead?: () => boolean): boolean;
 
+  /** Whether the mailbox holds a file that only a Claude Code child writes; false when unreadable. */
+  hasClaudeFiles(mailbox: MailboxId): boolean;
+
   writeBootstrap(mailbox: MailboxId, record: BootstrapRecord): void;
   readBootstrap(mailbox: MailboxId): BootstrapRecord | undefined;
   writeStartup(mailbox: MailboxId, outcome: StartupOutcome): void;

@@ -75,6 +75,9 @@
 //   stop_agent is the exception: it marks a child exited before the synthetic result exists, so
 //   another child's result found in between goes out alone and the exited result follows it.
 
+import { type AgentState } from "../ports/records.ts";
+import { resumeAdvice } from "../kinds/resume-advice.ts";
+import { ranOnClaude } from "./shared/claude-child.ts";
 import { correlate } from "../core/correlation.ts";
 import { inSequence, kindIndex, planDelivery } from "../core/delivery.ts";
 import { KINDS } from "../kinds/registry.ts";
@@ -640,6 +643,11 @@ export class OwnerWatcher implements Lifecycle {
       const def = index.get(record.kind)!;
       const notice = formatOwnerRecord(stored, {
         label,
+        // Asked only for the one outcome whose text differs: this is a hot path.
+        claude:
+          record.kind === "result" &&
+          record.outcome === "exited" &&
+          ranOnClaude(this.#deps.store, mailbox, this.#stateIfReadable(mailbox)),
         resultMaxBytes: settings.mailbox.resultInjectMaxBytes,
         newBoundary: () => this.#deps.ids.uuid(),
         requestKnown: record.kind !== "result" || requestKnown(requests(), record.requestId),
@@ -961,7 +969,7 @@ export class OwnerWatcher implements Lifecycle {
   /** One alert and one attention notice per quarantined record; see the header. */
   #reportRejected(mailbox: MailboxId, label: string, rejected: readonly RejectedRecord[]): void {
     for (const r of rejected) {
-      const text = `Agent "${label}" wrote a ${r.kind} record (${r.file}) that pelegate could not read. The file was moved to ${r.quarantinedTo}, so that ${r.kind} (a result or message from the child) was lost. Inspect the file, then ask the agent to send it again, or resume or stop the agent; its other messages are delivered as normal. ${QUOTED_CAUSE} Cause: ${r.cause}`;
+      const text = `Agent "${label}" wrote a ${r.kind} record (${r.file}) that pelegate could not read. The file was moved to ${r.quarantinedTo}, so that ${r.kind} (a result or message from the child) was lost. Inspect the file, then ask the agent to send it again, or ${resumeAdvice(ranOnClaude(this.#deps.store, mailbox, this.#stateIfReadable(mailbox)), "resume or stop the agent", "stop the agent and start a new one")}; its other messages are delivered as normal. ${QUOTED_CAUSE} Cause: ${r.cause}`;
       this.#deps.logger.error("owner watcher: quarantined an unreadable mailbox record", {
         label,
         file: r.file,
@@ -1004,6 +1012,15 @@ export class OwnerWatcher implements Lifecycle {
   }
 
   /** One alert and one attention notice per distinct problem (FM-07). */
+  /** Undefined when it cannot be read: it only chooses a notice's wording. */
+  #stateIfReadable(mailbox: MailboxId): AgentState | undefined {
+    try {
+      return this.#deps.store.readState(mailbox);
+    } catch {
+      return undefined;
+    }
+  }
+
   #reportProblem(
     run: Run,
     mailbox: MailboxId,

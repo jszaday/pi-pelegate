@@ -59,6 +59,7 @@ One definition file can now serve both pi and Claude Code, and you choose the ha
 - A later `+delegate_agent` now restores delegation in a Claude Code definition; the launch was refused (#524).
 - A Claude Code child that is still running from 0.5.0 when you upgrade is not given the same text again after every turn.
 - A waiting Claude Code hook no longer reads all of its state four times a second, which matters most for a data directory on a network. It checks three folders and reads when one changes; a text that is due to be sent again, one held by a hook that died, or a change that shows no new folder time can now wait up to `mailbox.watchFallbackPollMaxMs` (10 s by default).
+- Claude Code agents are no longer said to be resumable, and their owners are no longer told to use `bg_kill` or wait for a transcript. `resume_agent` on one that 0.5.0 started says that it cannot be resumed, not that a pi session is missing.
 
 ## [0.5.0] - 2026-12-22
 

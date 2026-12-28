@@ -25,13 +25,14 @@ import type { AgentState } from "../../ports/records.ts";
 import type { Clock, Logger } from "../../ports/runtime.ts";
 import type { MailboxEntry, MailboxId, MailboxStore } from "../../ports/store.ts";
 import type { Settings } from "../../settings/schema.ts";
+import { ranOnClaude } from "./claude-child.ts";
 import { LABEL_LABEL, LABEL_OWNER, LABEL_RUN, LABEL_SCOPE } from "./hc-labels.ts";
 import { terminate, type TerminateDeps } from "./terminate.ts";
 import type { StoppedTasks } from "../../ports/services.ts";
 
 export interface ReapDeps {
   hc: Pick<HcBackend, "hello" | "list" | "get" | "interrupt" | "kill" | "rm">;
-  store: Pick<MailboxStore, "scan" | "readState" | "writeState">;
+  store: Pick<MailboxStore, "scan" | "readState" | "writeState" | "hasClaudeFiles">;
   clock: Clock;
   logger: Logger;
   settings: Pick<Settings, "delegation" | "launch">;
@@ -226,7 +227,7 @@ export function unfence(deps: ReapDeps, targets: readonly ReapTarget[]): void {
       deps.store.writeState(target.mailbox, next);
     } catch (error) {
       deps.logger.warn(
-        `Could not lift the stop fence of ${target.label} after the stop was cancelled: ${errorText(error)}. It cannot delegate until it is stopped or resumed.`,
+        `Could not lift the stop fence of ${target.label} after the stop was cancelled: ${errorText(error)}. It cannot delegate until it is stopped or, for a pi agent, resumed.`,
         { label: target.label },
       );
     }
@@ -324,6 +325,11 @@ async function reapLevels(
             ...(target.state?.coreId === undefined ? {} : { expectedCoreId: target.state.coreId }),
             interrupt: true,
             ...(drainMs > 0 ? { drainMs } : {}),
+            ...(target.mailbox &&
+            target.state &&
+            ranOnClaude(deps.store, target.mailbox, target.state)
+              ? { claude: true }
+              : {}),
             signal,
           },
         );

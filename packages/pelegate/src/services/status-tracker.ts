@@ -73,6 +73,7 @@
 //   the last event applied for its terminal, is already reflected and is dropped: replayed after a
 //   reconnect, a stale `finished` would otherwise settle a live agent.
 
+import { ranOnClaude } from "./shared/claude-child.ts";
 import type { HcFacts } from "../core/agent-state.ts";
 import { closableOnSettle, hidesFinished, mergeStatus, toViewRow } from "../core/agent-state.ts";
 import { indexUsage, type UsageIndex } from "../core/usage.ts";
@@ -1562,7 +1563,7 @@ export class StatusTrackerService implements StatusTracker {
         this.#guard?.signal,
       );
       if (outcome.marked && dead.reason != null && HOLDER_LOSS_REASONS.includes(dead.reason))
-        this.#addToLossBatch(state, dead.reason);
+        this.#addToLossBatch(view.mailbox, state, dead.reason);
       if (outcome.held === undefined) this.#settleHeld.delete(state.runId);
       else this.#noteHeldSettle(state, outcome.held);
       // A view that was not finished for good but whose fresh read was is stale (its state write
@@ -1615,12 +1616,13 @@ export class StatusTrackerService implements StatusTracker {
 
   // -- holder loss (FM-22) --------------------------------------------------------------------
 
-  #addToLossBatch(state: AgentState, reason: string): void {
+  #addToLossBatch(mailbox: MailboxId, state: AgentState, reason: string): void {
     this.#lossBatch.set(state.runId, {
       agent: {
         label: state.label,
         definition: state.definition,
         ...(state.piSessionFile !== undefined ? { sessionFile: state.piSessionFile } : {}),
+        ...(ranOnClaude(this.#d.store, mailbox, state) ? { claude: true } : {}),
       },
       reason,
     });
@@ -1748,6 +1750,10 @@ export class StatusTrackerService implements StatusTracker {
         runId: state.runId,
         ...(status.activeRequestId !== undefined ? { requestId: status.activeRequestId } : {}),
         condition: assessment.condition,
+        // Asked only for the one notice whose text differs: this is a hot path.
+        ...(assessment.condition === "stale" && ranOnClaude(this.#d.store, view.mailbox, state)
+          ? { claude: true }
+          : {}),
         pendingMs: assessment.pendingMs,
         nextMs: assessment.intervalMs,
         ...(row.interruptRecovery !== undefined ? { recovery: row.interruptRecovery } : {}),

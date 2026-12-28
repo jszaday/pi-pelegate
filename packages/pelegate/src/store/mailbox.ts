@@ -611,6 +611,14 @@ export class FileMailboxStore implements MailboxStore {
       this.#o.settings().mailbox.startupLimitBytes,
     ) as StartupOutcome | undefined;
   }
+  hasClaudeFiles(mailbox: MailboxId): boolean {
+    try {
+      return listNames(this.#assertManaged(mailbox)).some((n) => n.startsWith(CLAUDE_FILE_PREFIX));
+    } catch {
+      return false; // It only chooses a message's wording, which must not fail the call.
+    }
+  }
+
   writeState(mailbox: MailboxId, state: AgentState): void {
     // Strict on what this build writes, but a newer build's fields already on disk are carried
     // over, so an older build's read-modify-write does not silently drop them (#101).

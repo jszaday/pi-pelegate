@@ -1,5 +1,6 @@
 // Derived from pi-herdsman (c) 2026 Jeffrey Boadi, Apache-2.0. Modified by pelegate contributors: stop_agent description ported; saved session is named as the resume_agent continuation point; result lists stopped labels, removed terminals and warnings.
 
+import { CLAUDE_CANNOT_RESUME } from "../kinds/resume-advice.ts";
 import { Type } from "typebox";
 import { formatTaskIds } from "../presentation/background-tasks.ts";
 import { LABEL_PATTERN } from "../kinds/patterns.ts";
@@ -54,9 +55,11 @@ function formatStopped(r: StopResult) {
       (t) =>
         `${t.label} held ${t.count} background task${t.count === 1 ? "" : "s"} (${formatTaskIds(t)}): ${TASK_OUTCOME[t.outcome]}.`,
     ),
-    r.sessionFile !== undefined
-      ? `Saved session kept at ${r.sessionFile}; resume_agent can continue it.`
-      : "No saved session file was kept, so resume_agent cannot continue this agent.",
+    r.claude
+      ? CLAUDE_CANNOT_RESUME
+      : r.sessionFile !== undefined
+        ? `Saved session kept at ${r.sessionFile}; resume_agent can continue it.`
+        : "No saved session file was kept, so resume_agent cannot continue this agent.",
     ...r.warnings.map(warningLine),
   ];
   return {

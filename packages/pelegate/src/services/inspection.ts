@@ -13,6 +13,7 @@
 //   delegate to; mailbox problems and an unreachable hc are warnings, not failures.
 // - Evidence refs are resolved by the evidence store, which also serves `result:<label>#<n>`.
 
+import { CLAUDE_CANNOT_RESUME, resumeAdvice } from "../kinds/resume-advice.ts";
 import { parseResultRef } from "../kinds/result-ref.ts";
 import type { HcBackend } from "../ports/hc.ts";
 import type { AgentState } from "../ports/records.ts";
@@ -30,6 +31,7 @@ import type {
 } from "../ports/services.ts";
 import { hidesFinished } from "../core/agent-state.ts";
 import { isAbortError } from "./shared/abort.ts";
+import { ranOnClaude } from "./shared/claude-child.ts";
 import type { CommonDeps } from "./shared/deps.ts";
 import { isHcError } from "./shared/hc-errors.ts";
 import { LABEL_RUN } from "./shared/hc-labels.ts";
@@ -44,7 +46,7 @@ import { tailBytes } from "./screen-excerpt.ts";
  */
 export interface InspectionDeps extends CommonDeps {
   hc: HcBackend;
-  store: Pick<MailboxStore, "scan" | "list">;
+  store: Pick<MailboxStore, "scan" | "list" | "hasClaudeFiles">;
   evidence: EvidenceStore;
   sessions: SessionReader;
   catalog: DefinitionCatalog;
@@ -154,13 +156,17 @@ export class AgentInspectionService implements InspectionService {
     const found = findOwnedAgent(store, identity, label);
     if (!found.ok) return found;
     const { state } = found.value;
+    // Only a pi agent has a transcript read_agent_transcript can read.
+    const claude = ranOnClaude(store, found.value.mailbox, state);
     const merged = status.status(label);
     const terminalId = merged?.terminalId ?? state.terminalId;
     if (terminalId === undefined)
       return fail(
         "not_live",
         `Agent "${label}" has no terminal recorded; it may still be starting or it never started.`,
-        `Call list_agents to see its state, or read_agent_transcript "${label}" for what it did.`,
+        claude
+          ? "Call list_agents to see its state, or read_evidence with its result ref if it reported one."
+          : `Call list_agents to see its state, or read_agent_transcript "${label}" for what it did.`,
         { label },
       );
     try {
@@ -170,7 +176,7 @@ export class AgentInspectionService implements InspectionService {
           return fail(
             "hc_unavailable",
             `Agent "${label}" was launched under hc core ${state.coreId} but hc is now core ${core}, so terminal ${terminalId} is not its terminal and was not read.`,
-            "Reconnect to the original core (check HC_SOCKET and HC_SESSION), or use read_agent_transcript.",
+            `Reconnect to the original core (check HC_SOCKET and HC_SESSION), or ${claude ? "read what it reported with read_evidence and its result ref" : "use read_agent_transcript"}.`,
             { label, terminalId },
           );
       }
@@ -179,7 +185,11 @@ export class AgentInspectionService implements InspectionService {
         return fail(
           "not_live",
           `Terminal ${terminalId} of agent "${label}" no longer exists in hc.`,
-          `Use read_agent_transcript "${label}" for what it did, or resume_agent to continue its session.`,
+          resumeAdvice(
+            claude,
+            `Use read_agent_transcript "${label}" for what it did, or resume_agent to continue its session.`,
+            `Read what it reported with read_evidence and its result ref. ${CLAUDE_CANNOT_RESUME}`,
+          ),
           { label, terminalId },
         );
       const run = terminal.labels[LABEL_RUN];
@@ -187,7 +197,7 @@ export class AgentInspectionService implements InspectionService {
         return fail(
           "not_live",
           `Terminal ${terminalId} now carries ${LABEL_RUN}=${run ?? "(none)"}, not this agent's run ${state.runId}, so it was not read.`,
-          `Use read_agent_transcript "${label}", or stop_agent "${label}" to clear the stale record.`,
+          `${claude ? "Use read_evidence with its result ref for what it reported" : `Use read_agent_transcript "${label}"`}, or stop_agent "${label}" to clear the stale record.`,
           { label, terminalId },
         );
       const read = await hc.read(terminalId, { lines: settings.inspect.lines }, signal);
@@ -200,7 +210,7 @@ export class AgentInspectionService implements InspectionService {
           ? { approvalGrants: state.approvalGrants! }
           : {}),
         terminalId,
-        harness: state.childHarness ?? "pi",
+        harness: claude ? "claude" : "pi",
         liveness: merged?.liveness ?? (terminal.state === "live" ? "live" : "finished"),
         activity: merged?.activity ?? terminal.status?.state ?? "unknown",
         screen: cut.text,
@@ -225,7 +235,9 @@ export class AgentInspectionService implements InspectionService {
           return fail(
             "not_live",
             `Terminal ${terminalId} of agent "${label}" is gone (${error.message}).`,
-            `Use read_agent_transcript "${label}" for what it did.`,
+            claude
+              ? "Read what it reported with read_evidence and its result ref."
+              : `Use read_agent_transcript "${label}" for what it did.`,
             { label, terminalId },
           );
         return hcFailure(error, "inspect_agent");
@@ -263,6 +275,13 @@ export class AgentInspectionService implements InspectionService {
           : { sessionId: state.piSessionId },
         signal,
       );
+      if (info === undefined && ranOnClaude(store, found.value.mailbox, state))
+        return fail(
+          "not_found",
+          `Agent "${label}" runs on Claude Code, and pelegate does not read Claude Code transcripts.`,
+          "Read what it reported with read_evidence and the result ref from its result notice, or use inspect_agent while it is running.",
+          { label },
+        );
       if (info === undefined)
         return fail(
           "not_found",

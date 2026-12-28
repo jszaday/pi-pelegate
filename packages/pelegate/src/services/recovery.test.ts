@@ -934,7 +934,7 @@ test("owner start finishes a stop a restart cut short: fenced live agents are re
   const kid = await launchAgent(w, {
     label: "kid",
     ownerSessionId: "child-worker",
-    state: { stoppingAt: before },
+    state: { stoppingAt: before, childHarness: "claude" },
   });
   // A fence this process set (a stop it is running now) is left to that stop.
   const current = await launchAgent(w, {
@@ -951,6 +951,10 @@ test("owner start finishes a stop a restart cut short: fenced live agents are re
   const alerts = w.notifier.alerts.filter((a) => /finished stopping/.test(a.text));
   assert.equal(alerts.length, 1);
   assert.match(alerts[0]!.text, /2 agents .*: worker, kid/);
+  assert.match(
+    alerts[0]!.text,
+    /other sessions are kept for resume_agent\. kid ran on Claude Code/,
+  );
   await drive(w, () => recovery.recover());
   assert.equal(w.notifier.alerts.filter((a) => /finished stopping/.test(a.text)).length, 1);
 });

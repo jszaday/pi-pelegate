@@ -114,7 +114,7 @@ Parameters:
 
 - `agent` (string, required): label of an agent the caller owns.
 
-Result: the labels stopped, the terminals removed, the path of the kept session file (or a note that none was kept, so `resume_agent` cannot continue it), and any warnings: a kill whose exit could not be confirmed, or agents still pending when `delegation.stopMaxRounds` was reached.
+Result: the labels stopped, the terminals removed, the path of the kept session file (or a note that none was kept, so `resume_agent` cannot continue it; for a Claude Code agent, a note that it cannot be resumed), and any warnings: a kill whose exit could not be confirmed, or agents still pending when `delegation.stopMaxRounds` was reached.
 
 Failure cases: a malformed label (`invalid_request`); an unknown agent (`not_found`); an agent whose launch has not returned yet (`not_live`: retry after the launching call returns); `hc` unavailable (`hc_unavailable`); and a refusal when no terminal can be found under the connected core, which could mean the agent belongs to another core (the error says so and names the action).
 
@@ -140,7 +140,7 @@ Parameters:
 
 - `agent` (string, required): label of an agent the caller owns.
 
-Result: the entry count and the entries as `[role tool] text` lines inside an envelope. The structured details carry the session file path. A note says when the transcript was cut at `transcript.maxBytes` or `transcript.toolResultMaxBytes` and that the user can raise them in `/pelegate-settings`; a session file larger than `transcript.sessionFileMaxBytes` is read from its header and tail, and the result says so.
+Result: the entry count and the entries as `[role tool] text` lines inside an envelope. The structured details carry the session file path. A note says when the transcript was cut at `transcript.maxBytes` or `transcript.toolResultMaxBytes` and that the user can raise them in `/pelegate-settings`; a session file larger than `transcript.sessionFileMaxBytes` is read from its header and tail, and the result says so. For a Claude Code agent, whose transcript pelegate does not read, the call fails with `not_found` and points to `read_evidence` and `inspect_agent`.
 
 Failure cases: a malformed label (`invalid_request`); an unknown agent or missing session file (`not_found`); an unreadable file (`io`).
 

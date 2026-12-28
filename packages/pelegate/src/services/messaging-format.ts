@@ -4,6 +4,7 @@
 // owner's context gets the head of the text and a pointer to the stored result, which
 // `read_evidence` reads in pages.
 
+import { resumeAdvice } from "../kinds/resume-advice.ts";
 import { renderMessageFile, summarizeAttachment } from "../core/message-prep.ts";
 import { formatResultRef } from "../core/correlation.ts";
 import type {
@@ -31,6 +32,8 @@ export interface FormatContext {
   wake: boolean;
   /** `delegation.closeOnResultHoldMs` when close on result is on, else 0 (absent: 0). */
   closeHoldMs?: number;
+  /** The agent ran on Claude Code (absent: pi). */
+  claude?: boolean;
 }
 
 const UTF8_CONTINUATION_MASK = 0xc0; // pelegate-protocol: the top two bits of a UTF-8 byte
@@ -119,7 +122,10 @@ function formatResult(stored: StoredRecord<"result">, ctx: FormatContext): Owner
   if (record.error) parts.push(`Error (${record.error.code}): ${record.error.message}`);
   if (record.outcome === "exited") {
     parts.push(
-      `Check it with inspect_agent, or continue its session with resume_agent using ${ref}.`,
+      resumeAdvice(
+        ctx.claude === true,
+        `Check it with inspect_agent, or continue its session with resume_agent using ${ref}.`,
+      ),
     );
   }
   const references: Attachment[] = [];

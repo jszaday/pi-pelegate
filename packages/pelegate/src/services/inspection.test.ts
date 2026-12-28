@@ -334,7 +334,14 @@ test("inspect: unknown label, no terminal, and a removed terminal each say cause
   assert.match(noTerminal.message, /no terminal recorded/);
   const removed = failure(await inspection.inspect("gone"));
   assert.equal(removed.code, "not_live");
-  assert.match(removed.action, /read_agent_transcript/);
+  assert.match(removed.action, /read_agent_transcript.*resume_agent/);
+  w.store.writeState(gone.mailbox, {
+    ...w.store.readState(gone.mailbox)!,
+    childHarness: "claude",
+  });
+  const claude = failure(await inspection.inspect("gone"));
+  assert.match(claude.action, /read_evidence.*cannot be resumed/);
+  assert.doesNotMatch(claude.action, /resume_agent|read_agent_transcript/);
   assert.equal(w.hc.callsTo("terminal.read").length, readsBefore, "inspect read nothing");
 });
 
@@ -432,6 +439,22 @@ test("transcript: falls back to the session id, and reports a missing or unreada
   assert.equal(broken.code, "io");
   assert.match(broken.message, /EACCES/);
   assert.match(broken.action, /intact and readable/);
+});
+
+test("transcript: a Claude Code agent is said to be one, not told to wait", async (t) => {
+  const { w, inspection } = setup(t);
+  await launchAgent(w, { label: "cc", state: { childHarness: "claude" } });
+  const old = await launchAgent(w, { label: "old" }); // 0.5.0 stored no harness
+  // Negative control: with none of Claude Code's files it is a pi agent not yet started.
+  assert.match(failure(await inspection.transcript("old")).action, /Wait until/);
+  writeFileSync(join(old.mailbox, "claude-tools-listed"), "");
+  for (const label of ["cc", "old"]) {
+    const refused = failure(await inspection.transcript(label));
+    assert.equal(refused.code, "not_found");
+    assert.match(refused.message, /runs on Claude Code.*does not read/, label);
+    assert.match(refused.action, /read_evidence/);
+    assert.doesNotMatch(refused.action, /Wait/);
+  }
 });
 
 // -- read_evidence -----------------------------------------------------------------------------
@@ -651,4 +674,24 @@ test("listAgents: a neutral definition carries the default harness and those it 
       runsOn: ["pi"],
     },
   ]);
+});
+
+test("inspect: a Claude Code agent, one that 0.5.0 started too, is called claude and sent to read_evidence", async (t) => {
+  const { w, tracker, inspection } = setup(t);
+  await launchAgent(w, {
+    label: "noterm",
+    withTerminal: false,
+    lifecycle: "starting",
+    state: { childHarness: "claude" },
+  });
+  const old = await launchAgent(w, { label: "old" });
+  // 0.5.0 recorded no childHarness: its Claude children are known by their mailbox files.
+  writeFileSync(join(old.mailbox, "claude-turn.json"), "{}");
+  await started(tracker);
+  const noTerminal = failure(await inspection.inspect("noterm"));
+  assert.match(noTerminal.action, /read_evidence/);
+  assert.doesNotMatch(noTerminal.action, /read_agent_transcript/);
+  const live = await inspection.inspect("old");
+  assert.ok(live.ok);
+  assert.equal(live.value.harness, "claude");
 });

@@ -36,6 +36,7 @@
 // - Rollback runs without the caller's signal (an aborted signal would skip it); its waits are
 //   bounded by `delegation.stopVerifyTimeoutMs` and hc's own call timeout.
 
+import { resumeAdvice } from "../kinds/resume-advice.ts";
 import { checkCapacity, checkScopeCapacity, occupiesSlot } from "../core/capacity.ts";
 import { deriveLabel, isValidLabel, parseResultRef } from "../core/correlation.ts";
 import { finishedAt } from "../core/agent-state.ts";
@@ -89,6 +90,7 @@ import { refusedClaudeFlag } from "../kinds/claude-plugins.ts";
 import { claudePlugins, type ClaudePlugins } from "./claude-plugins.ts";
 import { buildLaunch, childEnv, type LaunchHost } from "./launch.ts";
 import { isAbortError } from "./shared/abort.ts";
+import { ranOnClaude } from "./shared/claude-child.ts";
 import {
   isSizeLimitError,
   prepareAttachments,
@@ -773,7 +775,7 @@ export class Delegation implements DelegationService {
       return fail(
         "not_allowed",
         `This agent may only start: ${allowed.join(", ") || "(nothing)"}; agent ${JSON.stringify(label)} runs ${JSON.stringify(name)}, which is not in that list, so it was not resumed.`,
-        `Do the work directly${allowed.length ? ", or give it with the earlier result in `files` to a definition you may start" : ""}. To allow it, the user must add ${JSON.stringify(name)} to the agents list of ${JSON.stringify(identity.child!.definition)}${allowed.length ? "" : " and leave it delegate_agent (excludeTools, noTools and tools: [] can take it away)"}, and your owner must then resume you with resume_agent.`,
+        `Do the work directly${allowed.length ? ", or give it with the earlier result in `files` to a definition you may start" : ""}. To allow it, the user must add ${JSON.stringify(name)} to the agents list of ${JSON.stringify(identity.child!.definition)}${allowed.length ? "" : " and leave it delegate_agent (excludeTools, noTools and tools: [] can take it away)"}, and your owner must then ${resumeAdvice(store.hasClaudeFiles(identity.child!.mailbox as MailboxId), "resume you with resume_agent", "start a new agent in your place, since a Claude Code agent cannot be resumed")}.`,
         { label, definition: name, allowed: [...allowed] },
       );
     const badCwd = await this.#checkDirectory(
@@ -837,15 +839,14 @@ export class Delegation implements DelegationService {
     const result = parseResultRef(input);
     return store
       .scan(identity.scopeId)
-      .entries.map((entry) => entry.state)
-      .find(
-        (state) =>
+      .entries.find(
+        ({ mailbox, state }) =>
           state.ownerSessionId === identity.sessionId &&
-          state.childHarness === "claude" &&
           (result
             ? state.label === result.label
-            : input === state.piSessionId || input.endsWith(`/${state.piSessionId}.jsonl`)),
-      );
+            : input === state.piSessionId || input.endsWith(`/${state.piSessionId}.jsonl`)) &&
+          ranOnClaude(store, mailbox, state),
+      )?.state;
   }
 
   /** `result:<label>#<n>` of this owner's agents, an exact session file path, or a UUID. */
@@ -1110,7 +1111,11 @@ export class Delegation implements DelegationService {
         return fail(
           "label_taken",
           `Label ${JSON.stringify(label)} belongs to an existing agent (${holder.lifecycle}, definition ${holder.definition}).`,
-          "Omit `label` to get a free one, pick another label, or use resume_agent to continue that agent.",
+          resumeAdvice(
+            ranOnClaude(this.#d.store, held!.mailbox, holder),
+            "Omit `label` to get a free one, pick another label, or use resume_agent to continue that agent.",
+            "Omit `label` to get a free one, or pick another label. That agent ran on Claude Code, which cannot be resumed.",
+          ),
           { label },
         );
     } else {
@@ -1573,6 +1578,7 @@ export class Delegation implements DelegationService {
           runId: r.runId,
           expectedCoreId: r.target.coreId,
           interrupt: false,
+          ...(harnessOf(r.target.definition) === "claude" ? { claude: true } : {}),
         },
       );
       if (isTerminated(done)) continue;
@@ -1893,6 +1899,7 @@ export class Delegation implements DelegationService {
       removed,
       tasks,
       ...(sessionFile ? { sessionFile } : {}),
+      ...(ranOnClaude(store, root.value.mailbox, root.value.state) ? { claude: true } : {}),
       warnings,
     });
   }
@@ -1935,7 +1942,7 @@ export class Delegation implements DelegationService {
     return fail(
       "owner_stopping",
       "Your owner is stopping you and every agent you started, so no new agent can be started.",
-      "Do not retry. Finish your turn with what you have; your owner can resume your session later.",
+      `Do not retry. Finish your turn with what you have; ${resumeAdvice(store.hasClaudeFiles(identity.child!.mailbox as MailboxId), "your owner can resume your session later", "your owner can start a new agent from it later")}.`,
       { label: identity.child!.label },
     );
   }

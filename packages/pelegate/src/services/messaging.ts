@@ -13,6 +13,8 @@
 //   failed, when the terminal is gone; it is refused when the terminal is provably not this
 //   agent's (another run label or another hc core), because Esc must never reach a stranger.
 
+import { ranOnClaude } from "./shared/claude-child.ts";
+import { resumeAdvice } from "../kinds/resume-advice.ts";
 import type { OwnAuthority } from "../ports/approval.ts";
 import type { HcBackend, HcInterruptResult } from "../ports/hc.ts";
 import type {
@@ -206,7 +208,10 @@ export class MessagingServiceImpl implements MessagingService {
         "not_live",
         `Agent "${label}" is ${state.lifecycle} with no active request, so it holds no tool call for approval and keeps no grants.`,
         state.lifecycle === "exited"
-          ? "Continue its work with resume_agent, or start a new agent with delegate_agent."
+          ? resumeAdvice(
+              ranOnClaude(store, entry.mailbox, state),
+              "Continue its work with resume_agent, or start a new agent with delegate_agent.",
+            )
           : "It finished its request; nothing is waiting for an answer.",
         { label, lifecycle: state.lifecycle },
       );
@@ -504,9 +509,12 @@ export class MessagingServiceImpl implements MessagingService {
       return fail(
         "not_live",
         `Agent "${state.label}" is ${state.lifecycle}, so it cannot ${verb} a message: it has no active request.`,
-        state.lifecycle === "exited"
-          ? `Continue its work with resume_agent (use its last result ref or session), or start a new agent with delegate_agent.`
-          : `It finished its request. Continue it with resume_agent (use its last result ref), or start a new agent with delegate_agent.`,
+        resumeAdvice(
+          ranOnClaude(store, entry.mailbox, state),
+          state.lifecycle === "exited"
+            ? "Continue its work with resume_agent (use its last result ref or session), or start a new agent with delegate_agent."
+            : "It finished its request. Continue it with resume_agent (use its last result ref), or start a new agent with delegate_agent.",
+        ),
         { label: state.label, lifecycle: state.lifecycle },
       );
     }

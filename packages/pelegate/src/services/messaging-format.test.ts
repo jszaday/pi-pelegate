@@ -179,3 +179,11 @@ test("a long running-tasks warning leaves room for the result text", () => {
   assert.match(notice.content, /not final/);
   assert.match(notice.content, /the answer/);
 });
+
+test("the notice of an exited Claude Code agent does not offer resume_agent", () => {
+  const exited = result({ outcome: "exited", text: "" });
+  assert.match(formatOwnerRecord(exited, ctx)!.content, /resume_agent/);
+  const claude = formatOwnerRecord(exited, { ...ctx, claude: true })!.content;
+  assert.match(claude, /cannot be resumed/);
+  assert.doesNotMatch(claude, /resume_agent/);
+});
