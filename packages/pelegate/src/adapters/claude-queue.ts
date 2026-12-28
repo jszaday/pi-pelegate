@@ -23,10 +23,18 @@
 // `claude-waiting` exists while the child is idle with its result held for its children.
 //
 // Decisions:
-// - Files are `<seq>-<uuid>.json`, written with the store's atomic write (temp file, fsync, rename,
-//   directory fsync) at mode 0600 in 0700 directories. The sequence is one past the highest name in
-//   the directory (and past this writer's last), so a consumer reads in write order; the uuid keeps
-//   two concurrent writers (two Stop hooks) from overwriting each other.
+// - Files are `<seq>-<uuid>.json` at mode 0600 in 0700 directories. The uuid is random, so a name is
+//   never reused and consumers may use it as identity. The sequence orders entries; it is unique
+//   among the entries present and each writer's are increasing (#126). Several processes can write a
+//   queue (the MCP server and the hooks of a child; two owner MCP servers across a restart or with two
+//   sessions in one terminal), so a writer publishes without a lock: it stages the whole entry in a
+//   temp file (fsync); takes the number N, one past the highest in the directory (entries in any
+//   state and reservations) and past its own last, by creating `.reserve-<N>` exclusively, which fails while
+//   another writer holds N; then lists again, gives N up if an entry numbered N or higher is there,
+//   and otherwise renames the staged file to its name. A reader never sees a partly written entry. A
+//   crash while holding a reservation leaves it and the temp file: that costs a number, not a stall.
+//   Consumers must not keep the number as a watermark: with overlapping writers, N+1 can appear
+//   before N.
 // - The queues live inside the mailbox, so `stop_agent` removing the mailbox removes them. The
 //   mailbox path comes from the environment, so it is checked before use: a direct child of the
 //   mailbox root by real path, an existing directory, and not a symlink.
@@ -35,14 +43,24 @@
 //   (EACCES, EIO) is kept, reported and counted as pending. A top-level owner's queue sets it aside.
 
 import { randomUUID } from "node:crypto";
-import { lstatSync, readdirSync, renameSync, rmSync, unlinkSync } from "node:fs";
+import {
+  closeSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  unlinkSync,
+} from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import type { InjectMode } from "../ports/runtime.ts";
 import { claudeFile } from "../store/paths.ts";
 import {
+  fsyncDirectory,
   makeDirectoryDurable,
   readBoundedRegularFile,
   realpathAllowingMissing,
+  stageFileDurably,
   writeFileAtomically,
 } from "../store/fs-atomic.ts";
 
@@ -87,6 +105,16 @@ export const QUEUE_MAX_BYTES = 16 * 1024 * 1024; // pelegate-protocol: queue fil
 const SEQUENCE_DIGITS = 10; // pelegate-protocol: queue file name format
 
 const NAME = new RegExp(`^[0-9]{${SEQUENCE_DIGITS}}-[0-9a-f-]{36}\\.json$`);
+/**
+ * How many sequence numbers one append tries before it gives up. Each failed attempt is another
+ * writer holding that number or having published under it since this writer's scan, and the writer
+ * scans again after each, so reaching the bound takes that many entries from other writers landing
+ * inside one append's scan-to-publish windows (a handful of processes write a queue).
+ */
+const PUBLISH_ATTEMPTS = 64; // pelegate-protocol: loop guard; each failed attempt is another writer's entry
+const RESERVATION_MODE = 0o600; // pelegate-protocol: owner-only file mode
+/** A writer's hold on a number while it publishes (#126). */
+const RESERVED = new RegExp(`^\\.reserve-([0-9]{${SEQUENCE_DIGITS}})$`);
 const REJECTED = ".rejected";
 const CLAIMED = ".claimed-";
 const IN_FLIGHT = ".flight-";
@@ -173,6 +201,8 @@ export interface FileQueueOptions<T> {
   anchor: string;
   /** Keep an entry that cannot be read and count it as pending; a child's queues set this. */
   keepUnreadable?: boolean;
+  /** Called before a writer reserves `sequence`; a test lets another writer in there. */
+  reserving?(sequence: number): void;
 }
 
 export class FileQueue<T> {
@@ -197,11 +227,77 @@ export class FileQueue<T> {
         `A record for ${this.#o.directory} is larger than ${QUEUE_MAX_BYTES} bytes and cannot be queued. Action: send a shorter text, or attach the material as a file.`,
       );
     makeDirectoryDurable(this.#o.directory, this.#o.anchor);
-    const sequence = Math.max(this.#last, this.#highest()) + 1;
-    this.#last = sequence;
-    const name = `${String(sequence).padStart(SEQUENCE_DIGITS, "0")}-${randomUUID()}.json`;
-    writeFileAtomically(join(this.#o.directory, name), content);
-    return name;
+    const staged = stageFileDurably(this.#o.directory, "entry", content);
+    let name: string | undefined;
+    try {
+      name = this.#publish(staged);
+      return name;
+    } finally {
+      this.#removeStaged(staged, name);
+    }
+  }
+
+  /**
+   * Removes the temp file of an append. Once the entry is published a failure here is only
+   * reported: failing the append would make the caller queue the same entry again.
+   */
+  #removeStaged(staged: string, published: string | undefined): void {
+    try {
+      unlinkSync(staged);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      this.#o.warn?.(
+        `pelegate: could not remove the temp file ${staged}${published === undefined ? "" : ` (its entry ${published} is queued)`}: ${error instanceof Error ? error.message : String(error)}. Action: delete that file by hand; it is never read.`,
+      );
+    }
+  }
+
+  /**
+   * Moves the fully written file `source` into the queue under the next free sequence number, makes
+   * that durable and returns the name. The number is held by an exclusively created file, and the
+   * move is a rename to a name that is never reused, so no file system needs hard links.
+   */
+  #publish(source: string): string {
+    const directory = this.#o.directory;
+    let sequence = this.#last;
+    for (let attempt = 0; attempt < PUBLISH_ATTEMPTS; attempt++) {
+      sequence = Math.max(sequence, this.#highest().all) + 1;
+      const number = String(sequence).padStart(SEQUENCE_DIGITS, "0");
+      const reservation = join(directory, `.reserve-${number}`);
+      this.#o.reserving?.(sequence);
+      try {
+        closeSync(openSync(reservation, "wx", RESERVATION_MODE));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
+        throw error;
+      }
+      try {
+        // A writer that held this number before us has published under it (or higher) already.
+        if (this.#highest().entries >= sequence) continue;
+        const name = `${number}-${randomUUID()}.json`;
+        renameSync(source, join(directory, name));
+        this.#last = sequence;
+        fsyncDirectory(directory);
+        return name;
+      } finally {
+        this.#dropReservation(reservation);
+      }
+    }
+    throw new Error(
+      `Every sequence number tried for an entry in ${directory} was taken (${PUBLISH_ATTEMPTS} attempts), so it was not queued. Action: check that the directory holds only pelegate queue files, then send it again.`,
+    );
+  }
+
+  /** A reservation that cannot be removed only skips its number (it counts toward the highest). */
+  #dropReservation(path: string): void {
+    try {
+      unlinkSync(path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+        this.#o.warn?.(
+          `pelegate: could not remove the queue reservation ${path}: ${error instanceof Error ? error.message : String(error)}. Action: none needed; it only skips one sequence number, and it may be deleted by hand.`,
+        );
+    }
   }
 
   /** The queued entries in write order; a missing directory is an empty queue. */
@@ -412,13 +508,20 @@ export class FileQueue<T> {
     }
   }
 
-  /** Counts held entries too, so a new one still sorts after an entry that comes back. */
-  #highest(): number {
-    const last = this.#entryFiles()
-      .map((e) => e.name)
-      .sort()
-      .at(-1);
-    return last === undefined ? 0 : Number(last.slice(0, SEQUENCE_DIGITS));
+  /**
+   * The highest number in the directory: `entries` counts entries in every state, since a claimed
+   * one and one in flight may come back, and `all` reservations as well.
+   */
+  #highest(): { entries: number; all: number } {
+    const entries = this.#entryFiles().reduce(
+      (most, { name }) => Math.max(most, Number(name.slice(0, SEQUENCE_DIGITS))),
+      0,
+    );
+    const all = this.#files().reduce(
+      (most, file) => Math.max(most, Number(RESERVED.exec(file)?.[1] ?? 0)),
+      entries,
+    );
+    return { entries, all };
   }
 
   #reject(name: string, path: string, cause: string): void {

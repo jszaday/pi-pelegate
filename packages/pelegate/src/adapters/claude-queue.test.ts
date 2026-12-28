@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   mkdirSync,
@@ -11,7 +11,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test, { type TestContext } from "node:test";
 import { FileQueue, openClaudeQueues, parseInjection, parseSettled } from "./claude-queue.ts";
 
@@ -273,4 +274,156 @@ test("a queue that does not keep unreadable entries sets them aside", { skip: AS
   chmodSync(join(queue.directory, name), 0);
   assert.deepEqual(queue.list(), []);
   assert.deepEqual(readdirSync(queue.directory), [`${name}.rejected`]);
+});
+
+const WORKER = fileURLToPath(
+  new URL("../../scripts/test-workers/queue-append-worker.ts", import.meta.url),
+);
+const PER_WORKER = 100;
+
+function runWorker(args: string[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [WORKER, ...args], {
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    let err = "";
+    child.stderr.on("data", (chunk) => (err += chunk));
+    child.on("error", reject);
+    child.on("close", (code) =>
+      code === 0 ? resolve() : reject(new Error(`worker exited ${code}: ${err}`)),
+    );
+  });
+}
+
+/** Throws unless every entry has its own sequence number and each writer's entries are in order. */
+function assertUniqueAndOrdered(names: string[], texts: string[], tags: string[]): void {
+  const sequences = names.map((name) => name.slice(0, 10));
+  const duplicates = sequences.filter((s, i) => sequences.indexOf(s) !== i);
+  assert.deepEqual(duplicates, [], "two entries share a sequence number");
+  for (const tag of tags) {
+    const mine = texts
+      .filter((t) => t.startsWith(`${tag}:`))
+      .map((t) => Number(t.slice(tag.length + 1)));
+    assert.deepEqual(mine, [...mine.keys()], `the entries of ${tag} are listed in write order`);
+  }
+}
+
+test("the uniqueness and order check fails on a shared sequence or a reordering (negative control)", () => {
+  const a = "-00000000-0000-4000-8000-000000000000.json";
+  assert.throws(
+    () => assertUniqueAndOrdered([`0000000001${a}`, `0000000001${a}`], ["a:0", "b:0"], ["a", "b"]),
+    /share a sequence/,
+  );
+  assert.throws(
+    () => assertUniqueAndOrdered([`0000000001${a}`, `0000000002${a}`], ["a:1", "a:0"], ["a"]),
+    /write order/,
+  );
+  assertUniqueAndOrdered([`0000000001${a}`, `0000000002${a}`], ["a:0", "b:0"], ["a", "b"]);
+});
+
+test("two processes appending at once get unique sequence numbers and keep their own order", async (t) => {
+  const d = dirs(t);
+  const { injections } = openClaudeQueues(d.mailboxRoot, d.mailbox);
+  const args = [injections.directory, dirname(injections.directory)];
+  await Promise.all([
+    runWorker([...args, "a", String(PER_WORKER)]),
+    runWorker([...args, "b", String(PER_WORKER)]),
+  ]);
+  const entries = injections.list();
+  assert.equal(entries.length, 2 * PER_WORKER, "no entry overwrote another");
+  assertUniqueAndOrdered(
+    entries.map((e) => e.name),
+    entries.map((e) => e.value.text),
+    ["a", "b"],
+  );
+});
+
+test("an append takes no number of a claimed entry or one in flight, so it comes back in place", (t) => {
+  const d = dirs(t);
+  const { injections } = openClaudeQueues(d.mailboxRoot, d.mailbox);
+  injections.append({ text: "first", mode: "prompt", at: 1 });
+  const claim = injections.claim(injections.list()[0]!.name)!;
+  // A new writer (no memory of the first) must skip the claimed number.
+  const other = new FileQueue({
+    directory: injections.directory,
+    anchor: dirname(injections.directory),
+    parse: parseInjection,
+  });
+  const second = other.append({ text: "second", mode: "prompt", at: 2 });
+  assert.match(second, /^0000000002-/, "the claimed entry still holds number 1");
+  injections.launch(claim, "abc", 1);
+  const third = new FileQueue({
+    directory: injections.directory,
+    anchor: dirname(injections.directory),
+    parse: parseInjection,
+  }).append({ text: "third", mode: "prompt", at: 3 });
+  assert.match(third, /^0000000003-/);
+  injections.requeue(() => true);
+  assert.deepEqual(
+    injections.list().map((e) => e.value.text),
+    ["first", "second", "third"],
+  );
+});
+
+test("reservations left by crashed writers cost numbers, never an append", (t) => {
+  const d = dirs(t);
+  const { injections } = openClaudeQueues(d.mailboxRoot, d.mailbox);
+  mkdirSync(injections.directory, { recursive: true });
+  // More than one append's retry bound: they must be skipped, not tried one by one.
+  for (let n = 1; n <= 70; n++)
+    writeFileSync(join(injections.directory, `.reserve-${String(n).padStart(10, "0")}`), "");
+  const name = injections.append({ text: "x", mode: "prompt", at: 1 });
+  assert.match(name, /^0000000071-/);
+  assert.deepEqual(
+    injections.list().map((e) => e.value.text),
+    ["x"],
+  );
+});
+
+test("a writer that reserves a number another has published under meanwhile takes the next one", (t) => {
+  const d = dirs(t);
+  const { injections } = openClaudeQueues(d.mailboxRoot, d.mailbox);
+  const options = {
+    directory: injections.directory,
+    anchor: dirname(injections.directory),
+    parse: parseInjection,
+  };
+  const reserved: number[] = [];
+  const late = new FileQueue({
+    ...options,
+    reserving(sequence) {
+      // Between this writer's scan and its reservation, another does all of its append.
+      if (reserved.push(sequence) === 1)
+        injections.append({ text: "first", mode: "prompt", at: 1 });
+    },
+  });
+  const name = late.append({ text: "late", mode: "prompt", at: 2 });
+  assert.deepEqual(reserved, [1, 2]);
+  assert.match(name, /^0000000002-/);
+  assert.deepEqual(
+    injections.list().map((e) => e.value.text),
+    ["first", "late"],
+  );
+});
+
+test("a writer that finds its number reserved takes the next one", (t) => {
+  const d = dirs(t);
+  const { injections } = openClaudeQueues(d.mailboxRoot, d.mailbox);
+  const reserved: number[] = [];
+  const queue = new FileQueue({
+    directory: injections.directory,
+    anchor: dirname(injections.directory),
+    parse: parseInjection,
+    reserving(sequence) {
+      // Another writer holds the number this one is about to reserve.
+      if (reserved.push(sequence) === 1)
+        writeFileSync(
+          join(injections.directory, `.reserve-${String(sequence).padStart(10, "0")}`),
+          "",
+        );
+    },
+  });
+  const name = queue.append({ text: "late", mode: "prompt", at: 1 });
+  assert.deepEqual(reserved, [1, 2]);
+  assert.match(name, /^0000000002-/);
 });
