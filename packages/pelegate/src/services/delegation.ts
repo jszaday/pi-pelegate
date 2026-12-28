@@ -918,7 +918,11 @@ export class Delegation implements DelegationService {
       return fail(
         "launch_failed",
         `Agent ${target.definition.name} was not started: launch.extraArgs has ${flag}, which pelegate does not pass to a Claude Code child, because it would change the settings and plugins the child gets.`,
-        `Remove ${flag} from launch.extraArgs in your global pelegate settings.`,
+        `Remove ${flag} from launch.extraArgs in your global pelegate settings.${
+          flag === "--add-dir"
+            ? " To give the child another folder, list it under permissions.additionalDirectories in your Claude Code user settings."
+            : ""
+        }`,
         { definition: target.definition.name },
       );
     // Listed beside the planning, and awaited after it, so that a bad definition is named first.

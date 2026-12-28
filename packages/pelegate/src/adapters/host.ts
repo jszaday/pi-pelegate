@@ -2,11 +2,12 @@
 // (absolute pi path for R2's `env -i` wrapper, directory checks), the endpoint resolver's file
 // reader, and the id source.
 
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcessByStdio } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { accessSync, constants, readFileSync, realpathSync, statSync } from "node:fs";
 import { access, realpath, stat } from "node:fs/promises";
 import { delimiter, isAbsolute, join } from "node:path";
+import type { Readable } from "node:stream";
 import type { Env, IdGen } from "../ports/runtime.ts";
 import { readClaudeSettings, type SettingsFiles } from "./claude-settings.ts";
 
@@ -32,6 +33,43 @@ export interface NodeLaunchHost {
   ): Promise<SettingsFiles>;
   /** The canonical real path, or undefined when it cannot be resolved (missing, unreadable). */
   realpath(path: string, signal?: AbortSignal): Promise<string | undefined>;
+}
+
+const OWNER_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+
+/** The kills of the commands that are running now, each in a process group of its own. */
+const running = new Set<() => void>();
+const killRunning = () => {
+  for (const kill of running) kill();
+};
+const onOwnerSignal = (signal: NodeJS.Signals) => {
+  unwatchOwner();
+  killRunning();
+  running.clear();
+  if (process.listenerCount(signal) === 0) process.kill(process.pid, signal);
+};
+const unwatchOwner = () => {
+  process.off("exit", killRunning);
+  for (const signal of OWNER_SIGNALS) process.off(signal, onOwnerSignal);
+};
+
+/**
+ * Runs `kill` when this process ends while its command runs: a group of its own gets neither the
+ * terminal's Ctrl-C nor the end of its parent. Returns the call that stops watching. A signal nobody
+ * else listens for is raised again, so it still ends the process. Nothing can do this for a SIGKILL
+ * of the owner.
+ */
+function killWithOwner(kill: () => void): () => void {
+  if (running.size === 0) {
+    process.on("exit", killRunning);
+    // First in line, while a later `once` listener is still counted.
+    for (const signal of OWNER_SIGNALS) process.prependListener(signal, onOwnerSignal);
+  }
+  running.add(kill);
+  return () => {
+    running.delete(kill);
+    if (running.size === 0) unwatchOwner();
+  };
 }
 
 async function executableFile(path: string): Promise<string | undefined> {
@@ -79,13 +117,22 @@ export function createNodeLaunchHost(env: Env): NodeLaunchHost {
     runCommand({ file, args, cwd, env: childEnv, timeoutMs }, signal) {
       signal?.throwIfAborted();
       return new Promise((done, abort) => {
+        // Watched from before the spawn: a signal that arrives during it is then handled after this
+        // block, when there is a child to kill, instead of ending the owner and leaving the command.
+        const unwatch = killWithOwner(() => kill());
         // Its own process group, so that a kill also ends whatever it started.
-        const child = spawn(file, args, {
-          cwd,
-          env: childEnv,
-          detached: true,
-          stdio: ["ignore", "pipe", "ignore"],
-        });
+        let child: ChildProcessByStdio<null, Readable, null>;
+        try {
+          child = spawn(file, args, {
+            cwd,
+            env: childEnv,
+            detached: true,
+            stdio: ["ignore", "pipe", "ignore"],
+          });
+        } catch (error) {
+          unwatch();
+          throw error;
+        }
         const chunks: Buffer[] = [];
         let size = 0;
         let failure: string | undefined;
@@ -102,6 +149,7 @@ export function createNodeLaunchHost(env: Env): NodeLaunchHost {
         const timer = setTimeout(() => kill(`it did not finish within ${timeoutMs} ms`), timeoutMs);
         signal?.addEventListener("abort", onAbort, { once: true });
         const settle = () => {
+          unwatch();
           clearTimeout(timer);
           signal?.removeEventListener("abort", onAbort);
         };

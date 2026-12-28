@@ -46,7 +46,7 @@ export type DefinitionOrigin = "builtin" | "global" | "project";
 
 /** One `-name` edit that an overlay made to a tool list. */
 export interface ListRemoval {
-  field: "tools" | "excludeTools" | "approvalTools" | "piTools" | "claudeTools";
+  field: "tools" | "excludeTools" | "approvalTools" | "piTools" | "claudeTools" | "plugins";
   name: string;
   /** Whether the list had that exact name. */
   matched: boolean;

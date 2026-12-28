@@ -236,6 +236,13 @@ test("a claude launch with a flag in extraArgs that changes plugins is refused",
   assert.match(failure.action, /Remove --settings from launch\.extraArgs/);
   assert.equal(world.commandRuns.length, 0);
   assert.equal(world.runs.length, 0);
+  assert.doesNotMatch(failure.action, /additionalDirectories/);
+
+  const added = await claudeWorld(t, {}, { extraArgs: ["--add-dir", "/elsewhere"] });
+  assert.match(
+    expectFailure(await added.delegate(), "launch_failed").action,
+    /Remove --add-dir .* permissions\.additionalDirectories in your Claude Code user settings/,
+  );
 });
 
 test("without launch.cleanEnv the listing also gets the owner's environment", async (t) => {
