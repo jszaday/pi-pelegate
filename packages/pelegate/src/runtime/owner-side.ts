@@ -223,6 +223,23 @@ export function ownerToolsAllowed(
   return { allowed: bootstrap.depth < settings.delegation.maxAgentDepth };
 }
 
+/**
+ * A child's identity with the limits its owner recorded in the bootstrap: the depth and the
+ * definitions it may start. Its owner side is built on this, for both harnesses, because the same
+ * values in PELEGATE_DEPTH and PELEGATE_ALLOWED_DEFINITIONS are only what the process was told.
+ */
+export function withOwnerLimits(
+  identity: SelfIdentity,
+  bootstrap: { depth: number; allowedDefinitions: readonly string[] },
+): SelfIdentity {
+  const { depth, allowedDefinitions } = bootstrap;
+  return {
+    ...identity,
+    depth,
+    ...(identity.child ? { child: { ...identity.child, allowedDefinitions } } : {}),
+  };
+}
+
 // TODO(#44): P3. A crashed holder's `delivery-<sha>` lock directory stays when its mailbox is collected before the next claim (bounded by crashes). Act when locks/ growth is observed, or when a locks sweep is added for assignment locks too.
 export function deliveryLockPath(locksDir: string, mailbox: string): string {
   return join(locksDir, `delivery-${createHash("sha256").update(mailbox).digest("hex")}`);

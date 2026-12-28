@@ -114,6 +114,7 @@ export {
   ownerToolsFor,
   requiredToolsFor,
   runSteps,
+  withOwnerLimits,
   type OwnerSideInput,
   type Stores,
 } from "@jszaday/pelegate/runtime/owner-side";

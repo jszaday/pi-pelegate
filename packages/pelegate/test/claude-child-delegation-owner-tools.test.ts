@@ -155,6 +155,34 @@ test("offer: a child that lost its definitions keeps the tools for its agents an
   h.verdict("final");
 });
 
+test("resume_agent refuses an agent whose definition the bootstrap does not allow, whatever the environment says", async (t) => {
+  for (const allowed of [["generalist"], []]) {
+    const h = await harness(t, openChildWake);
+    await h.begin();
+    const a = await h.delegate("kid-a");
+    await h.stop("waiting on kid-a");
+    await h.taken(a, await h.report(a, "REPORT-A"));
+    const id = h.store.readState(a.mailbox)!.piSessionId;
+    const sessions = join(h.ctx.agentDir, "sessions", "work");
+    mkdirSync(sessions, { recursive: true });
+    const header = { type: "session", version: 3, id, cwd: "/work" };
+    writeFileSync(join(sessions, `1_${id}.jsonl`), `${JSON.stringify(header)}\n`);
+    await h.server().child.close();
+    const release = h.store.claim(h.mailbox);
+    h.store.writeBootstrap(h.mailbox, {
+      ...h.store.readBootstrap(h.mailbox)!,
+      allowedDefinitions: allowed,
+    });
+    release();
+    await h.start();
+    const reply = await answer(h, "resume_agent", { session: "result:kid-a#1", task: "more" });
+    const may = allowed.length > 0;
+    assert.equal(reply.isError, !may, reply.text);
+    if (!may) assert.match(reply.text, /may only start: \(nothing\).*"kid-a" runs "generalist"/s);
+    assert.equal(h.runs.length, may ? 2 : 1);
+  }
+});
+
 test("offer: a child whose startup was refused cannot use the tools, and the cause is quoted", async (t) => {
   const h = await harness(t, openChildWake);
   const release = h.store.claim(h.mailbox);
