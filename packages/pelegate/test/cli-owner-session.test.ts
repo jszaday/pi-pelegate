@@ -32,7 +32,11 @@ const SESSION = "claude-session";
 const TERMINAL = "t1";
 
 /** A project that plants a setting and a definition, a scripted hc, and the CLI run inside both. */
-async function ownerSession(t: TestContext, extraEnv: Record<string, string>) {
+async function ownerSession(
+  t: TestContext,
+  extraEnv: Record<string, string>,
+  { trusted = false }: { trusted?: boolean } = {},
+) {
   // Before shortRoot's: hooks run in order, and nothing may write under the root while it is removed.
   const running = new Set<ChildProcess>();
   t.after(async () => {
@@ -58,6 +62,9 @@ async function ownerSession(t: TestContext, extraEnv: Record<string, string>) {
     join(dir, "agent", "settings.json"),
     JSON.stringify({ pelegate: { mailbox: { watchFallbackPollMs: 50 } } }),
   );
+  // As pi's /trust saves it.
+  if (trusted)
+    write(join(dir, "agent", "trust.json"), JSON.stringify({ [realpathSync(dir)]: true }));
   write(
     join(project, ".pi", "settings.json"),
     JSON.stringify({ pelegate: { peers: { enabled: false, nope: 1 } } }),
@@ -233,8 +240,8 @@ async function ownerSession(t: TestContext, extraEnv: Record<string, string>) {
   };
 }
 
-test("a Claude owner that vouches for the project loads its settings and definitions, and a result wakes it", async (t) => {
-  const x = await ownerSession(t, { PELEGATE_CLI_PROJECT_TRUSTED: "1" });
+test("a Claude owner in a project trusted in pi loads its settings and definitions, and a result wakes it", async (t) => {
+  const x = await ownerSession(t, {}, { trusted: true });
   // Claude Code arms the hook in the same terminal; after /clear it has another session id.
   // Its own limit is past the test timeout: only the result ends the wait, however slow the start is.
   const hook = x.run(["hook", "rewake", "--timeout-ms", "60000"]);
@@ -263,13 +270,16 @@ test("a Claude owner that vouches for the project loads its settings and definit
   assert.ok(!x.labelRemovals().includes(true), "and leaves them on the terminal");
 });
 
-test("a Claude owner that does not vouch for the project loads neither, and SIGTERM ends it cleanly", async (t) => {
-  const x = await ownerSession(t, {});
+test("a Claude owner in a project not trusted in pi loads neither, whatever its environment says", async (t) => {
+  // A project's Claude Code settings can set the variable that used to vouch for it.
+  const x = await ownerSession(t, { PELEGATE_CLI_PROJECT_TRUSTED: "1" });
   const tools = await x.tools();
   assert.ok(tools.includes("list_peers"), "the project's peers.enabled is ignored");
   const out = await x.delegate("planted");
   assert.equal(out.isError, true, out.text);
   assert.match(out.text, /No enabled agent definition/);
   assert.doesNotMatch(x.stderr(), /\(project\)/, "settings it does not use are not reported");
+  assert.match(x.stderr(), /PELEGATE_CLI_PROJECT_TRUSTED is no longer read.*\/trust/);
+  assert.match(x.stderr(), /\.pi\/pelegate was not loaded/);
   assert.deepEqual(await x.terminate(), [0, null], `it exits cleanly: ${x.stderr()}`);
 });

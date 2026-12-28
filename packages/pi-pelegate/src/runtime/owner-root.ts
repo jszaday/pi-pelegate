@@ -34,7 +34,11 @@ import {
   createProcessJournal,
   type ProcessJournal,
 } from "@jszaday/pelegate/store/journal-notifier";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+  hasTrustRequiringProjectResources,
+  type ExtensionAPI,
+  type ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 import { resolveHcEndpoint, type HcEndpointFs } from "@jszaday/pelegate/backend/hc-endpoint";
 import { hcError } from "@jszaday/pelegate/backend/hc-rpc";
 import { COMMANDS } from "../commands/registry.ts";
@@ -80,6 +84,11 @@ import { createOwnerStatusWidget, type StatusWidgetController } from "../ui/inde
 import { resolveDataRoot } from "@jszaday/pelegate/adapters/env-reader";
 import { registerAll as registerCommands } from "../adapters/pi-commands.ts";
 import { createProcessSignaler } from "@jszaday/pelegate/adapters/process-signal";
+import {
+  ownTrust,
+  projectTrust,
+  untrustedProjectNotice,
+} from "@jszaday/pelegate/adapters/project-trust";
 import { createPiDefinitionSource } from "../adapters/pi-definition-source.ts";
 import { PiNotifier } from "../adapters/pi-notifier.ts";
 import { loadPiSettings } from "../adapters/pi-settings.ts";
@@ -192,6 +201,8 @@ export interface CatalogInput {
   agentDir: string;
   cwd: string;
   isProjectTrusted(): boolean;
+  /** Whether the project in `cwd` is trusted, this session's own or another. */
+  trustsProject(cwd: string): boolean;
   settings(): Settings;
   requiredTools(definition: AgentDefinition): readonly string[];
   ownerTools(): OwnerTools;
@@ -314,8 +325,9 @@ export function defaultCatalog(deps: RootDeps, input: CatalogInput): DefinitionC
   const source = createPiDefinitionSource({
     bundledRoot: deps.bundledAgentsDir,
     agentDir: input.agentDir,
-    // Trust is pi's answer for this session's project; another cwd is not vouched for.
+    // Another cwd's definitions are never loaded.
     isProjectTrusted: (cwd) => cwd === input.cwd && input.isProjectTrusted(),
+    trustsSkills: (cwd) => input.trustsProject(cwd),
     getSettings: input.settings,
   });
   return createDefinitionCatalog({
@@ -326,6 +338,11 @@ export function defaultCatalog(deps: RootDeps, input: CatalogInput): DefinitionC
     loadContextFiles: (cwd) => source.loadContextFiles(cwd),
     requiredTools: input.requiredTools,
     ownerTools: input.ownerTools,
+    notices: (cwd) => {
+      const notice =
+        cwd === input.cwd ? untrustedProjectNotice(cwd, input.isProjectTrusted()) : undefined;
+      return notice === undefined ? [] : [notice];
+    },
   });
 }
 
@@ -341,6 +358,10 @@ export interface SessionBase {
   logger: Logger;
   trace: TraceSink;
   notifier: PiNotifier;
+  /** Whether this session trusts its own project (adapters/project-trust.ts). */
+  projectTrusted(): boolean;
+  /** Whether it trusts the folder a child is to run in. */
+  trustsProject(cwd: string): boolean;
   detachNotifier: () => void;
   link: Endpoint;
 }
@@ -421,11 +442,21 @@ export function openSession(
 ): SessionBase {
   const agentDir = deps.agentDir();
   const dataRoot = resolveDataRoot(deps.env, agentDir, { home: homedir(), cwd: ctx.cwd });
-  const resolved = loadPiSettings({
+  const projectTrusted = ownTrust({
     agentDir,
     cwd: ctx.cwd,
-    isProjectTrusted: () => ctx.isProjectTrusted(),
+    argv: deps.argv,
+    // Asked now: files that appear later were not there when pi decided.
+    asks: hasTrustRequiringProjectResources(ctx.cwd),
+    says: () => ctx.isProjectTrusted(),
   });
+  const trustsProject = projectTrust({
+    agentDir,
+    cwd: ctx.cwd,
+    own: projectTrusted,
+    refuses: () => !ctx.isProjectTrusted(),
+  });
+  const resolved = loadPiSettings({ agentDir, cwd: ctx.cwd, isProjectTrusted: projectTrusted });
   slot.settings = resolved.settings;
   const { notifier, logger, detach } = slot.take();
   let link: Endpoint | undefined;
@@ -466,6 +497,8 @@ export function openSession(
       agentDir,
       dataRoot,
       resolved,
+      projectTrusted,
+      trustsProject,
       logger,
       trace: link.trace ?? NO_TRACE,
       notifier,
@@ -705,10 +738,13 @@ export function installOwnerRoot(pi: PiRootHost, deps: RootDeps): void {
         logger: base.logger,
         journal,
       });
+      const notice = untrustedProjectNotice(ctx.cwd, base.projectTrusted());
+      if (notice !== undefined) base.notifier.alert(notice, "warning");
       const catalogInput: CatalogInput = {
         agentDir: base.agentDir,
         cwd: ctx.cwd,
-        isProjectTrusted: () => ctx.isProjectTrusted(),
+        isProjectTrusted: base.projectTrusted,
+        trustsProject: base.trustsProject,
         settings: () => settings,
         requiredTools: (d) => requiredToolsFor(settings, d),
         // A top-level session has no owner, so none of its tools is behind approval.
@@ -723,6 +759,7 @@ export function installOwnerRoot(pi: PiRootHost, deps: RootDeps): void {
         catalog,
         deps,
         signalProcess: createProcessSignaler(),
+        trustsProject: base.trustsProject,
         ownerModel: () => modelToken(latestCtx ?? ctx),
         retention: true,
         peers: { sessionName: () => ctx.sessionManager.getSessionName() },

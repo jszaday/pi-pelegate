@@ -163,6 +163,7 @@ export function ownerParts(m: any, o: { tmpDir: string; settings: any; clock: an
         catalog: {},
         deps: { host: {}, env: {}, claudeMainPath: "/nonexistent" },
         ownerModel: () => undefined,
+        trustsProject: () => true,
         retention: false,
         ...host,
       }),

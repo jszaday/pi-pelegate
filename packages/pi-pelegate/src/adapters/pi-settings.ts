@@ -1,6 +1,6 @@
 // pi's half of settings loading (amendment F2): pi's `getSettings()` is pre-merged, so the
 // settings layer reads pi's own files itself. This adapter supplies what only pi knows: the
-// agent directory and whether the project is trusted (`ctx.isProjectTrusted`, read on every load).
+// agent directory and whether the project is trusted (adapters/project-trust.ts, read on every load).
 
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import {
@@ -20,7 +20,7 @@ export interface PiSettingsInput {
   agentDir: string;
   /** The session's working directory; its `.pi/settings.json` is the project layer. */
   cwd: string;
-  /** pi's `ctx.isProjectTrusted`; an untrusted project's file is reported, never applied. */
+  /** The trust rule's answer; an untrusted project's file is reported, never applied. */
   isProjectTrusted(): boolean;
 }
 

@@ -333,6 +333,7 @@ test("the project refusals of a Claude Code child keep the unapplied ones", asyn
     parseFrontmatter: parseNeutralFrontmatter,
     maxFileBytes: () => DEFAULTS.delegation.definitionFileMaxBytes,
     allowed: ["t"],
+    applies: () => true,
   });
   assert.ok((await wrapped.list(fx.dir)).refused?.has("t"));
 });

@@ -17,7 +17,7 @@ export const launchSection = section({
   approveProject: bool({
     default: true,
     description:
-      "Pass --approve to children so a child in an untrusted cwd does not block on the project trust prompt. Never project-overridable.",
+      "Pass --approve to the pi children of an owner that trusts the project, so that they do not ask. A child of an owner that does not trust it is always started with --no-approve. Never project-overridable.",
   }),
   cleanEnv: bool({
     default: true,
@@ -40,7 +40,7 @@ export const launchSection = section({
       "XDG_CONFIG_HOME",
       "XDG_DATA_HOME",
       "XDG_CACHE_HOME",
-      // The host identifier lives under it: without it a child counts as another machine.
+      // The host identifier lives under it; a child gets it whatever this list says (services/launch.ts).
       "XDG_STATE_HOME",
     ],
     description:

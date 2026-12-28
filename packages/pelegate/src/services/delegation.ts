@@ -138,6 +138,8 @@ export interface DelegationDeps extends CommonDeps {
   host: LaunchHost;
   /** The owner's environment (the Env adapter); filtered by `launch.envPassthrough`. */
   ownerEnv: Env;
+  /** Whether this owner trusts the project in `cwd`, which its child there then does too. */
+  trustsProject(cwd: string): boolean;
   /** Absolute path of the pi extension entry, passed to pi children as `--extension` (see `LaunchInput`). */
   extensionPath?: string;
   /** The node and `src/cli/main.ts` paths a Claude child's hooks and MCP server run; required to launch `harness: claude`. */
@@ -1412,6 +1414,7 @@ export class Delegation implements DelegationService {
         definitionArgs: r.plan.args,
         ...(ownerModel === undefined ? {} : { ownerModel }),
         cwd: target.cwd,
+        projectTrusted: this.#d.trustsProject(target.cwd),
         contract: {
           mailbox: r.mailbox,
           runId: r.runId,
@@ -1470,6 +1473,9 @@ export class Delegation implements DelegationService {
         requestId: r.requestId,
         terminalId: address,
         definition: target.definition.name,
+        ...(target.definition.origin === "project"
+          ? { projectDefinition: target.definition.path }
+          : {}),
         harness: harnessOf(target.definition),
         cwd: target.cwd,
         sessionId: r.sessionId,

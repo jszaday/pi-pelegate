@@ -24,6 +24,8 @@ export interface PiDefinitionSourceOptions {
   agentDir: string;
   /** Whether the project at `cwd` is trusted; untrusted projects contribute no definitions. */
   isProjectTrusted(cwd: string): boolean;
+  /** Whether the skills of `<cwd>/.pi` may resolve; defaults to `isProjectTrusted`. */
+  trustsSkills?(cwd: string): boolean;
   getSettings(): Pick<Settings, "delegation">;
   /** Test seams; default to pi's own loaders and `git`. */
   deps?: {
@@ -103,7 +105,15 @@ export function createPiDefinitionSource(options: PiDefinitionSourceOptions): Pi
 
     async resolveSkills(names, cwd): Promise<SkillRef[]> {
       if (!names.length) return [];
-      const { skills } = loadSkills({ cwd, agentDir, skillPaths: [], includeDefaults: true });
+      // pi's loader reads the project's skills whatever the trust, so it is asked for the agent
+      // dir's alone where the project is not trusted.
+      const trusted = (options.trustsSkills ?? options.isProjectTrusted)(cwd);
+      const { skills } = loadSkills({
+        cwd,
+        agentDir,
+        skillPaths: trusted ? [] : [join(agentDir, "skills")],
+        includeDefaults: trusted,
+      });
       const byName = new Map(skills.map((skill) => [skill.name, skill]));
       const out: SkillRef[] = [];
       for (const name of names) {

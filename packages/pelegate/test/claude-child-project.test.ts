@@ -29,7 +29,11 @@ import {
 
 const AS_ROOT = process.getuid?.() === 0 ? "root ignores file modes" : false;
 
-async function child(t: TestContext, allowed: string[] = ["generalist"]) {
+async function child(
+  t: TestContext,
+  allowed: string[] = ["generalist"],
+  env: Record<string, string> = {},
+) {
   const w = serviceWorld();
   const root = realpathSync(mkdtempSync(join(tmpdir(), "pelegate-project-")));
   t.after(() => {
@@ -52,9 +56,11 @@ async function child(t: TestContext, allowed: string[] = ["generalist"]) {
   });
   const realRun = w.hc.run.bind(w.hc);
   const launched: string[] = [];
+  const argvs: (readonly string[])[] = [];
   w.hc.run = async (params, signal) => {
     const terminal = await realRun(params, signal);
     launched.push(params.env.PELEGATE_MAILBOX!);
+    argvs.push(params.argv);
     store.writeStartup(params.env.PELEGATE_MAILBOX!, {
       version: 1,
       status: "ready",
@@ -78,7 +84,7 @@ async function child(t: TestContext, allowed: string[] = ["generalist"]) {
   });
   const bootstrap = { depth: 1, allowedDefinitions: allowed };
   const { owner } = childOwner({
-    env: { PATH: "/usr/bin" },
+    env: { PATH: "/usr/bin", ...env },
     extensionPath: "/opt/pelegate/src/index.ts",
     claudeMainPath: "/opt/pelegate/src/cli/main.ts",
     bundledAgentsDir: join(import.meta.dirname, "..", "src", "definitions", "agents"),
@@ -129,6 +135,7 @@ async function child(t: TestContext, allowed: string[] = ["generalist"]) {
     w,
     store,
     launched,
+    argvs,
     projectDir,
     project(file: string, content: string) {
       mkdirSync(projectDir, { recursive: true });
@@ -161,6 +168,24 @@ async function child(t: TestContext, allowed: string[] = ["generalist"]) {
       return out.value;
     },
   };
+}
+
+for (const [said, refused] of [
+  ["1", true],
+  ["0", false],
+  [undefined, true],
+] as const) {
+  test(`a project's restriction, a Claude child told ${said ?? "nothing"}: ${refused ? "refused" : "not refused"}`, async (t) => {
+    const c = await child(
+      t,
+      ["generalist"],
+      said === undefined ? {} : { PELEGATE_PROJECT_TRUSTED: said },
+    );
+    c.project("mine.md", "---\nname: generalist\ntools: [read]\n---\n");
+    c.project("broken.md", "---\n{name: other}\n---\n");
+    assert.equal((await c.delegate("generalist")).ok, !refused);
+    assert.equal((await c.listing()).definitions.length, refused ? 0 : 1);
+  });
 }
 
 for (const [how, fields] of [
@@ -280,6 +305,23 @@ for (const [fields, expected] of [
     const out = await c.delegate("lead");
     assert.ok(out.ok, out.ok ? "" : out.error.message);
     assert.deepEqual(c.store.readBootstrap(c.launched[0] as never)!.allowedDefinitions, expected);
+  });
+}
+
+for (const [said, flag] of [
+  ["1", "--approve"],
+  ["0", "--no-approve"],
+  [undefined, "--no-approve"],
+] as const) {
+  test(`a Claude child whose owner said ${said ?? "nothing"} about the project starts pi with ${flag}`, async (t) => {
+    const c = await child(
+      t,
+      ["generalist"],
+      said === undefined ? {} : { PELEGATE_PROJECT_TRUSTED: said },
+    );
+    assert.ok((await c.delegate("generalist")).ok);
+    const flags = c.argvs[0]!.filter((a) => a === "--approve" || a === "--no-approve");
+    assert.deepEqual(flags, [flag]);
   });
 }
 

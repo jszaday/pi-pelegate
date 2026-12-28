@@ -318,6 +318,7 @@ export class DelegationWorld {
         return { ...d, frontmatter: rest };
       },
       ownerModel: () => "owner/model",
+      trustsProject: () => true,
       realpath: async (path) => this.realpaths.get(path) ?? path,
       ...(this.signalProcess ? { signalProcess: this.signalProcess } : {}),
     };

@@ -48,6 +48,7 @@ function input(
     session: { mode: "fresh", sessionId: "child-session" },
     definitionArgs: [],
     cwd: "/work/project",
+    projectTrusted: true,
     contract,
     agentDir: "/agent",
     dataRoot: "/agent/pelegate",
@@ -128,6 +129,65 @@ test("resume launches with --session <file> and never --session-id (F6)", () => 
 test("--approve follows launch.approveProject", () => {
   const off = buildLaunch(input({}, { cleanEnv: false, approveProject: false })).params.argv;
   assert.ok(!off.includes("--approve"));
+});
+
+test("a pi child of an owner that does not trust the project starts without it, and never asks", () => {
+  for (const approveProject of [true, false]) {
+    const { argv } = buildLaunch(
+      input({ projectTrusted: false }, { cleanEnv: false, approveProject }),
+    ).params;
+    assert.ok(argv.includes("--no-approve"), `approveProject ${approveProject}`);
+    assert.ok(!argv.includes("--approve"));
+  }
+  // Control: a trusted project with approveProject off leaves the question to pi, as before.
+  const asks = buildLaunch(input({}, { cleanEnv: false, approveProject: false })).params.argv;
+  assert.ok(!asks.includes("--no-approve") && !asks.includes("--approve"));
+});
+
+test("a Claude child is told whether its owner trusts the project, and only by that owner", () => {
+  for (const [projectTrusted, value] of [
+    [true, "1"],
+    [false, "0"],
+  ] as const) {
+    const { params } = buildLaunch(
+      input({
+        harness: "claude",
+        projectTrusted,
+        claudeRuntime: { nodePath: "/opt/node", mainPath: "/opt/main.ts" },
+        claudePlugins: {},
+        // Whatever the owner's own environment says, and even with everything passed through.
+        ownerEnv: { PELEGATE_PROJECT_TRUSTED: "1" },
+      }),
+    );
+    assert.equal(params.env.PELEGATE_PROJECT_TRUSTED, value);
+    const config = JSON.parse(params.argv[params.argv.indexOf("--mcp-config") + 1]!);
+    const { args } = config.mcpServers.pelegate;
+    assert.ok(args.includes(`PELEGATE_PROJECT_TRUSTED=${value}`));
+    // What the hooks decide delivery by is pinned too.
+    assert.ok(args.includes("PELEGATE_CHILD_TURN_HOOKS=1"), args.join(" "));
+    const backstop = settingsWith().mailbox.watchFallbackPollMaxMs;
+    assert.ok(args.includes(`PELEGATE_WATCH_BACKSTOP_MS=${backstop}`), args.join(" "));
+    assert.match(params.argv[2]!, /PELEGATE_PROJECT_TRUSTED=\$\{PELEGATE_PROJECT_TRUSTED\}/);
+    assert.ok(!params.argv.includes("--approve") && !params.argv.includes("--no-approve"));
+  }
+});
+
+test("CLAUDE_CONFIG_DIR reaches a pi child and the Claude children below it, alone", () => {
+  const launch = { envPassthrough: [] };
+  const ownerEnv = {
+    CLAUDE_CONFIG_DIR: "/home/o/.claude-work",
+    CLAUDE_CODE_OAUTH_TOKEN: "token",
+    ANTHROPIC_AUTH_TOKEN: "token",
+  };
+  const pi = buildLaunch(input({ ownerEnv }, launch)).params;
+  assert.equal(pi.env.CLAUDE_CONFIG_DIR, "/home/o/.claude-work");
+  assert.match(pi.argv[2]!, /CLAUDE_CONFIG_DIR=\$\{CLAUDE_CONFIG_DIR\}/);
+  assert.ok(!("CLAUDE_CODE_OAUTH_TOKEN" in pi.env) && !("ANTHROPIC_AUTH_TOKEN" in pi.env));
+  // The level below: what the pi child has is what its own Claude child is started with.
+  const below = childEnv(input({ harness: "claude", ownerEnv: pi.env }, launch)).env;
+  assert.equal(below.CLAUDE_CONFIG_DIR, "/home/o/.claude-work");
+  // Control: an owner on the default profile sets nothing.
+  assert.ok(!("CLAUDE_CONFIG_DIR" in buildLaunch(input({ ownerEnv: {} }, launch)).params.env));
 });
 
 test("the owner model is added only when the plan did not choose one (D1)", () => {
@@ -419,7 +479,16 @@ test("a claude launch builds the frozen argv, with inline JSON that parses back 
   assert.deepEqual(a.slice(1, 5), ["--session-id", "child-session", "--name", "worker"]);
   assert.equal(a[5], "--settings");
   const node = `'${claudePaths.nodePath}'`;
-  const main = `'${claudePaths.mainPath}'`;
+  // The child's variables again, where a project's Claude Code settings cannot change them.
+  const pins = Object.entries({
+    ...contractEnv(contract),
+    PELEGATE_DATA_DIR: "/agent/pelegate",
+    PI_CODING_AGENT_DIR: "/agent",
+    PELEGATE_PROJECT_TRUSTED: "1",
+    PELEGATE_CHILD_TURN_HOOKS: "1",
+    PELEGATE_WATCH_BACKSTOP_MS: String(settingsWith().mailbox.watchFallbackPollMaxMs),
+  }).flatMap(([name, value]) => ["--pin", `${name}=${value}`]);
+  const main = [claudePaths.mainPath, ...pins].map((part) => `'${part}'`).join(" ");
   const rewake = {
     type: "command",
     command: `${node} ${main} hook rewake`,
@@ -462,7 +531,7 @@ test("a claude launch builds the frozen argv, with inline JSON that parses back 
     mcpServers: {
       pelegate: {
         command: claudePaths.nodePath,
-        args: [claudePaths.mainPath, "mcp"],
+        args: [claudePaths.mainPath, ...pins, "mcp"],
         alwaysLoad: true,
       },
     },
@@ -506,10 +575,9 @@ test("a claude launch adds the owner model when the plan chose none, and quotes 
   const settings = JSON.parse(params.argv[params.argv.indexOf("--settings") + 1]!) as {
     hooks: { SessionStart: { hooks: { command: string }[] }[] };
   };
-  assert.equal(
-    settings.hooks.SessionStart[0]!.hooks[0]!.command,
-    `'/o'\\''dd dir/node' '/a b/main.ts' hook rewake`,
-  );
+  const command = settings.hooks.SessionStart[0]!.hooks[0]!.command;
+  assert.ok(command.startsWith(`'/o'\\''dd dir/node' '/a b/main.ts' '--pin' 'PELEGATE_CHILD=1' `));
+  assert.ok(command.endsWith(" hook rewake"));
 });
 
 test("a claude launch keeps PATH, HOME and Anthropic credentials but not the pi variables", () => {
@@ -535,7 +603,7 @@ test("a claude launch keeps PATH, HOME and Anthropic credentials but not the pi 
     "launch sets no PI_* variable for a Claude child",
   );
   assert.equal(claude.PELEGATE_CHILD, "1");
-  // For whichever registration runs its hooks, so it is in the environment and not on a command.
+  // In the environment, for whichever registration runs its hooks.
   assert.equal(claude.PELEGATE_CHILD_TURN_HOOKS, "1");
   assert.equal(
     claude.PELEGATE_WATCH_BACKSTOP_MS,
@@ -636,9 +704,11 @@ test("a child gets the owner's XDG_STATE_HOME, so both resolve one host identifi
     const { env } = childEnv(input({ harness, ownerEnv }));
     assert.deepEqual(resolveHostIdentity(env, "box", dir), { ...owner, source: "file" }, harness);
   }
-  // Negative control: a list without it gives the child an identifier of its own.
+  // Whatever launch.envPassthrough says.
   const narrowed = childEnv(input({ ownerEnv }, { envPassthrough: ["PATH"] })).env;
-  const other = resolveHostIdentity(narrowed, "box", dir);
+  assert.equal(narrowed.XDG_STATE_HOME, ownerEnv.XDG_STATE_HOME);
+  // Negative control: without it the identifier is another one.
+  const other = resolveHostIdentity({}, "box", dir);
   assert.equal(other.ok && owner.ok && other.hostId !== owner.hostId, true);
 });
 
@@ -665,4 +735,36 @@ test("a child and a grandchild on either harness get the owner's PELEGATE_HOST_I
       });
     }
   assert.equal(HOST_ID_ENV in childEnv(input()).env, false);
+});
+
+test("a Claude child has its owner's host identity on its command lines too", () => {
+  const ownerEnv = { PELEGATE_HOST_ID: "pinned-host", XDG_STATE_HOME: "/state" };
+  const { params } = buildLaunch(
+    input({
+      harness: "claude",
+      claudeRuntime: { nodePath: "/opt/node", mainPath: "/opt/main.ts" },
+      claudePlugins: {},
+      ownerEnv,
+    }),
+  );
+  const config = JSON.parse(params.argv[params.argv.indexOf("--mcp-config") + 1]!);
+  for (const [name, value] of Object.entries(ownerEnv))
+    assert.ok(config.mcpServers.pelegate.args.includes(`${name}=${value}`), name);
+});
+
+test("a Claude child's command lines name the owner's state home, whatever is passed through", () => {
+  const { params } = buildLaunch(
+    input(
+      {
+        harness: "claude",
+        claudeRuntime: { nodePath: "/opt/node", mainPath: "/opt/main.ts" },
+        claudePlugins: {},
+        ownerEnv: { XDG_STATE_HOME: "/state" },
+      },
+      { envPassthrough: ["PATH"] },
+    ),
+  );
+  const config = JSON.parse(params.argv[params.argv.indexOf("--mcp-config") + 1]!);
+  assert.ok(config.mcpServers.pelegate.args.includes("XDG_STATE_HOME=/state"));
+  assert.equal(params.env.XDG_STATE_HOME, "/state");
 });

@@ -50,6 +50,7 @@ test("owner side: the retention pass runs its store-wide cleanup under the data 
     return real(interval, sweep);
   };
   const side = new OwnerSide({
+    trustsProject: () => true,
     common: w.deps,
     hc: w.hc,
     stores: {
@@ -119,6 +120,7 @@ test("owner side: the retention lifecycle runs the process journal's sweep", asy
     },
   };
   const side = new OwnerSide({
+    trustsProject: () => true,
     common: w.deps,
     hc: w.hc,
     stores: {
@@ -148,6 +150,7 @@ test("owner side: it claims its session on recovery and releases it when the ser
   const w = serviceWorld();
   t.after(w.cleanup);
   const side = new OwnerSide({
+    trustsProject: () => true,
     common: w.deps,
     hc: w.hc,
     stores: {

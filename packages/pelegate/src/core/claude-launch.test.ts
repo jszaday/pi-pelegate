@@ -7,6 +7,7 @@ import {
   claudeArgs,
   isClaudeTrustStatus,
   looksLikeClaudeTrustPrompt,
+  applyPins,
 } from "./claude-launch.ts";
 
 const base = {
@@ -131,4 +132,48 @@ test("hc's trust status is one blocked message, not any blocked prompt (#515)", 
   assert.ok(!isClaudeTrustStatus({ ...status, state: "idle" }));
   assert.ok(!isClaudeTrustStatus({ ...status, msg: "Bash" }));
   assert.ok(!isClaudeTrustStatus(null));
+});
+
+test("a child's pins win over its environment, and only pelegate's own variables can be pinned", () => {
+  const out = applyPins(
+    ["--pin", "PELEGATE_PROJECT_TRUSTED=0", "--pin", "PI_CODING_AGENT_DIR=/a=b", "hook", "stop"],
+    { PELEGATE_PROJECT_TRUSTED: "1", PATH: "/usr/bin" },
+  );
+  assert.deepEqual(out.argv, ["hook", "stop"]);
+  assert.deepEqual(out.env, {
+    PELEGATE_PROJECT_TRUSTED: "0",
+    PI_CODING_AGENT_DIR: "/a=b",
+    PATH: "/usr/bin",
+  });
+  const other = applyPins(["--pin", "PATH=/evil", "mcp"], { PATH: "/usr/bin" });
+  assert.deepEqual(other.argv, ["--pin", "PATH=/evil", "mcp"], "left for the parser to refuse");
+  assert.equal(other.env.PATH, "/usr/bin");
+});
+
+test("an owner's answer about the folder is taken from a pin only", () => {
+  const env = { PELEGATE_PROJECT_TRUSTED: "1", PATH: "/usr/bin" };
+  assert.deepEqual(applyPins(["mcp"], env).env, { PATH: "/usr/bin" });
+});
+
+test("no pin on the MCP command line holds a variable reference, and each arrives as written", () => {
+  const pins = {
+    PELEGATE_LABEL: "a${HOME}",
+    PELEGATE_ALLOWED_DEFINITIONS: "${X:-y},100%24,$",
+  };
+  const argv = claudeArgs({ ...base, definitionArgs: [], pins });
+  const config = JSON.parse(argv[argv.indexOf("--mcp-config") + 1]!) as {
+    mcpServers: { pelegate: { args: string[] } };
+  };
+  const args = config.mcpServers.pelegate.args;
+  assert.ok(!args.some((arg) => arg.includes("$")), args.join(" "));
+  assert.deepEqual(applyPins(args.slice(1), {}), { argv: ["mcp"], env: pins });
+});
+
+test("what names the machine is taken from a child's pins once it has any", () => {
+  const env = { PELEGATE_HOST_ID: "other", XDG_STATE_HOME: "/elsewhere", PATH: "/usr/bin" };
+  assert.deepEqual(applyPins(["--pin", "PELEGATE_HOST_ID=mine", "mcp"], env).env, {
+    PELEGATE_HOST_ID: "mine",
+    PATH: "/usr/bin",
+  });
+  assert.deepEqual(applyPins(["mcp"], env).env, env, "without pins the environment stands");
 });
