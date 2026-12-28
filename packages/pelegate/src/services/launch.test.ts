@@ -533,6 +533,10 @@ test("a claude launch keeps PATH, HOME and Anthropic credentials but not the pi 
   assert.equal(claude.PELEGATE_CHILD, "1");
   // For whichever registration runs its hooks, so it is in the environment and not on a command.
   assert.equal(claude.PELEGATE_CHILD_TURN_HOOKS, "1");
+  assert.equal(
+    claude.PELEGATE_WATCH_BACKSTOP_MS,
+    String(settingsWith().mailbox.watchFallbackPollMaxMs),
+  );
   // Both harnesses learn the state root, so owner and child agree on it.
   assert.equal(claude.PELEGATE_DATA_DIR, "/agent/pelegate");
   // Negative control: a pi child with the same narrow allowlist does not get them.
@@ -543,6 +547,7 @@ test("a claude launch keeps PATH, HOME and Anthropic credentials but not the pi 
   assert.equal(pi.PI_PROGRAM_STATUS, "1");
   assert.equal(pi.PI_CODING_AGENT_DIR, "/agent");
   assert.equal(pi.PELEGATE_CHILD_TURN_HOOKS, undefined);
+  assert.equal(pi.PELEGATE_WATCH_BACKSTOP_MS, undefined);
   assert.equal(pi.PELEGATE_DATA_DIR, "/agent/pelegate");
 });
 

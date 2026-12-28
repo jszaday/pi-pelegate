@@ -117,6 +117,7 @@ async function fixture(t: TestContext) {
   const env: Env = {
     PELEGATE_CHILD: "1",
     PELEGATE_CHILD_TURN_HOOKS: "1",
+    PELEGATE_WATCH_BACKSTOP_MS: "10000",
     PELEGATE_MAILBOX: mailbox,
     PELEGATE_RUN_ID: RUN,
     PELEGATE_OWNER_SESSION_ID: OWNER_SESSION_ID,

@@ -51,10 +51,11 @@ import {
   readdirSync,
   renameSync,
   rmSync,
+  statSync,
   unlinkSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import type { InjectMode } from "../ports/runtime.ts";
+import type { Clock, InjectMode } from "../ports/runtime.ts";
 import { claudeFile } from "../store/paths.ts";
 import {
   fsyncDirectory,
@@ -542,6 +543,53 @@ export class FileQueue<T> {
         );
     }
   }
+}
+
+/** What shows that entries or marks came, went or were replaced in a directory. */
+function directoryStamp(directory: string): string | undefined {
+  try {
+    const info = statSync(directory, { throwIfNoEntry: false });
+    return info === undefined ? "none" : `${info.mtimeMs}:${info.ctimeMs}:${info.size}`;
+  } catch {
+    return undefined; // unknown: the read that follows reports what is wrong
+  }
+}
+
+/**
+ * The coarsest step a file system in use keeps its times in (FAT 2 s, HFS+ and NFSv3 1 s): within
+ * it a second change can leave a directory's times as the first set them.
+ */
+const DIRECTORY_TIME_TICK_MS = 2000; // pelegate-protocol: a property of file systems, not a tunable
+
+/**
+ * Tells a waiting watch whether to read its queues and marks, so that an idle poll costs one `stat`
+ * for each directory. True after a directory changed and for `DIRECTORY_TIME_TICK_MS` after that
+ * (by this process's clock, so that a file server's skew does not count), and `backstopMs` after
+ * the last read, for what no directory time shows: a text that became overdue, the claim of a dead
+ * reader, a file rewritten in place, a change a network mount shows late. Without `backstopMs`
+ * every poll reads.
+ */
+export function watchGate(
+  directories: readonly string[],
+  clock: Pick<Clock, "now">,
+  backstopMs: number | undefined,
+): () => boolean {
+  if (backstopMs === undefined) return () => true;
+  let seen: string | undefined;
+  let changedAt = Number.NEGATIVE_INFINITY;
+  let readAt = Number.NEGATIVE_INFINITY;
+  return () => {
+    // Taken before the read it allows, so that a change during that read is seen by the next poll.
+    const stamps = directories.map(directoryStamp);
+    const stamp = stamps.includes(undefined) ? undefined : stamps.join(" ");
+    const now = clock.now();
+    // A clock set back counts as a change: the times kept here would else lie ahead of it.
+    if (stamp === undefined || stamp !== seen || now < readAt) changedAt = now;
+    seen = stamp;
+    if (now - changedAt > DIRECTORY_TIME_TICK_MS && now - readAt < backstopMs) return false;
+    readAt = now;
+    return true;
+  };
 }
 
 export interface ClaudeQueues {

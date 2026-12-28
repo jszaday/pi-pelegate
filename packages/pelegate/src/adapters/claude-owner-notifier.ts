@@ -43,6 +43,7 @@ import {
   type InjectionRecord,
   type OwnerWakeRecord,
   type ClaimedEntry,
+  watchGate,
 } from "./claude-queue.ts";
 
 export { parseOwnerWake, type OwnerWakeRecord };
@@ -307,6 +308,11 @@ export class OwnerSession {
   noteTurn(edge: "started" | "ended", at: number): void {
     if (this.wakeQueueName() === undefined) return;
     this.#write(join(this.directory, `turn-${edge}`), String(at));
+  }
+
+  /** `watchGate` over what a watch of this session reads: its records and the two queues. */
+  watchGate(wake: OwnerQueue, clock: Pick<Clock, "now">, backstopMs: number | undefined) {
+    return watchGate([this.directory, this.peer.directory, wake.directory], clock, backstopMs);
   }
 
   /** Whether both confirming hooks have run since this session started, or are registered. */

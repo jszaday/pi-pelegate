@@ -57,6 +57,9 @@ export const TURN_HOOKS_ENV = "PELEGATE_TURN_HOOKS";
 /** A delegated child's counterpart, which only its launch sets (`CHILD_HOOK_ENV`). */
 export const CHILD_TURN_HOOKS_ENV = "PELEGATE_CHILD_TURN_HOOKS";
 
+/** Set on a child's `hook rewake`: see `watchGate`. */
+export const WATCH_BACKSTOP_ENV = "PELEGATE_WATCH_BACKSTOP_MS";
+
 /** The shell expansion of the variable that marks a delegated child's processes. */
 const PELEGATE_CHILD_REF = "${PELEGATE_CHILD:-}";
 

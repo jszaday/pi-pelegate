@@ -159,6 +159,11 @@ export interface WaitForInjection {
   deliveryId(): string;
   /** Whether a newer watch has taken over; checked before each read of the queues. */
   superseded?(): boolean;
+  /**
+   * Whether this poll has to read the queues and marks (`watchGate`); every poll does when absent.
+   * The poll at the deadline reads whatever this says.
+   */
+  due?(): boolean;
   /** Run before each read of the queues, to put back what is owed to them. */
   recover?(): void;
   clock: Clock;
@@ -181,7 +186,7 @@ export async function waitForInjection(
   o: WaitForInjection,
 ): Promise<"delivered" | "superseded" | "timeout"> {
   const deadline = o.clock.now() + o.timeoutMs;
-  for (;;) {
+  const read = (): "delivered" | "superseded" | undefined => {
     if (o.superseded?.()) return "superseded";
     o.recover?.();
     const id = o.deliveryId();
@@ -195,7 +200,11 @@ export async function waitForInjection(
       delivery: () => ({ id, since: o.clock.now() }),
       format: (text) => `${wakeNotice(id)}\n${text}`,
     });
-    if (delivered) return "delivered";
+    return delivered ? "delivered" : undefined;
+  };
+  for (;;) {
+    const outcome = o.clock.now() >= deadline || (o.due?.() ?? true) ? read() : undefined;
+    if (outcome !== undefined) return outcome;
     const left = deadline - o.clock.now();
     if (left <= 0) return "timeout";
     await o.clock.sleep(Math.min(o.pollMs, left));

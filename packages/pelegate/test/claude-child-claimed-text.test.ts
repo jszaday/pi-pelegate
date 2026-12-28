@@ -81,6 +81,7 @@ process.stderr.write = (chunk, ...rest) => {
         PELEGATE_CLI_SESSION_ID: SESSION,
         PELEGATE_CHILD: "1",
         PELEGATE_CHILD_TURN_HOOKS: "1",
+        PELEGATE_WATCH_BACKSTOP_MS: "10000",
         PELEGATE_MAILBOX: f.mailbox,
         PELEGATE_RUN_ID: f.own.runId,
         PELEGATE_OWNER_SESSION_ID: f.own.ownerSessionId,

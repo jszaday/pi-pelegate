@@ -14,7 +14,12 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { parseChildIdentity } from "../adapters/env-reader.ts";
-import { openClaudeQueues, QUEUE_MAX_BYTES, type ClaudeQueues } from "../adapters/claude-queue.ts";
+import {
+  openClaudeQueues,
+  QUEUE_MAX_BYTES,
+  watchGate,
+  type ClaudeQueues,
+} from "../adapters/claude-queue.ts";
 import { readBoundedRegularFile } from "../store/fs-atomic.ts";
 import { claudeFile } from "../store/paths.ts";
 import type { Clock, Env, SelfIdentity } from "../ports/runtime.ts";
@@ -26,7 +31,7 @@ import {
   waitForTools,
   recordSettle,
 } from "./child-hook.ts";
-import { CHILD_TURN_HOOKS_ENV, type HookInput } from "./hook.ts";
+import { CHILD_TURN_HOOKS_ENV, WATCH_BACKSTOP_ENV, type HookInput } from "./hook.ts";
 import { EXIT_OK, EXIT_REWAKE } from "./run.ts";
 
 /** How often `hook rewake` reads the injection queue. */
@@ -127,6 +132,12 @@ function queuesOf(
  */
 const confirms = (ctx: ChildContext) => ctx.env[CHILD_TURN_HOOKS_ENV] === "1";
 
+/** The launch's `WATCH_BACKSTOP_ENV`; a registration without it reads at every poll. */
+function backstopOf({ env }: ChildContext): number | undefined {
+  const ms = Number(env[WATCH_BACKSTOP_ENV]);
+  return ms > 0 ? ms : undefined;
+}
+
 /** Deletes what was printed under `id`. */
 function acknowledge({ injections, reports }: ClaudeQueues, id: string): void {
   for (const queue of [injections, reports]) queue.acknowledge((other) => other === id);
@@ -212,6 +223,11 @@ export async function childRewake(o: ChildRewake): Promise<number> {
     backlog: backlogOf(queues),
     deliveryId: () => (delivery = newDeliveryId()),
     superseded: () => (stale = otherRun(o.ctx)) !== undefined || queues.marks.watch() !== id,
+    due: watchGate(
+      [childIdentityOf(o.ctx).child.mailbox, queues.injections.directory, queues.reports.directory],
+      o.ctx.clock,
+      backstopOf(o.ctx),
+    ),
     recover: () => recover(queues, o.ctx.clock.now()),
     clock: o.ctx.clock,
     timeoutMs: Math.max(0, o.timeoutMs - (o.ctx.clock.now() - started)),
