@@ -15,11 +15,21 @@ import type {
   ResultRecord,
   SteerRecord,
 } from "../../src/ports/records.ts";
-import type { InjectMode, SelfIdentity, SettledInfo } from "../../src/ports/runtime.ts";
+import type {
+  InjectMode,
+  SelfIdentity,
+  SettledInfo,
+  Unsubscribe,
+} from "../../src/ports/runtime.ts";
 import type { ChildStartup } from "../../src/ports/services.ts";
 import { serializeSettings } from "../../src/settings/resolve.ts";
 import type { Settings } from "../../src/settings/schema.ts";
-import { ChildRuntime, type ChildRuntimeDeps } from "../../src/services/child-runtime.ts";
+import {
+  ChildRuntime,
+  type ChildRuntimeDeps,
+  type HiddenMessage,
+  type RetirementHost,
+} from "../../src/services/child-runtime.ts";
 import { agentLabels } from "../../src/services/shared/hc-labels.ts";
 import { OWNER_ENVELOPE_NOTICE } from "../../src/services/shared/envelope.ts";
 
@@ -271,6 +281,79 @@ export const ready = (s: ChildStartup): string => {
   assert.equal(s.status, "ready", JSON.stringify(s));
   return (s as { requestId: string }).requestId;
 };
+
+/** Stops the runtime and starts a new one over the same mailbox, as a /reload does. */
+export async function reload(t: TestContext, fx: Awaited<ReturnType<typeof fixture>>) {
+  await fx.rt.stop();
+  const next = new ChildRuntime({ ...fx.deps });
+  t.after(() => next.stop());
+  ready(await next.start());
+  return next;
+}
+
+/** Lets every retry of a continuation that cannot be sent run out. */
+export async function exhaustSends(fx: Awaited<ReturnType<typeof fixture>>): Promise<void> {
+  const { childRetryMs, resultWriteMaxAttempts } = fx.rt.effectiveSettings().mailbox;
+  for (let i = 0; i <= resultWriteMaxAttempts; i++) {
+    await fx.w.clock.advanceAsync(childRetryMs);
+    await fx.rt.whenIdle();
+  }
+}
+
+/** A stored result of another agent, for the handoff tests to select. */
+export async function scoutResult(fx: Awaited<ReturnType<typeof fixture>>): Promise<string> {
+  const other = fx.w.store.locate(SCOPE_ID, "scout");
+  fx.w.store.claim(other)();
+  const stored = await fx.w.store.append(other, "result", {
+    version: 1,
+    id: fx.w.ids.uuid(),
+    runId: "66666666-6666-4666-8666-666666666666",
+    ownerSessionId: OWNER_SESSION_ID,
+    scopeId: SCOPE_ID,
+    label: "scout",
+    createdAt: 1,
+    kind: "result",
+    // Its own request each time: a request has one result (#479).
+    requestId: fx.w.ids.uuid(),
+    piSessionId: "x",
+    outcome: "completed",
+    text: "findings",
+    completedAt: 1,
+  });
+  return `result:scout#${stored.seq}`;
+}
+
+/** The pi side of the retirement policy: scripted events in, recorded calls out. */
+export class FakeRetirementHost implements RetirementHost {
+  before:
+    | ((reason: "threshold" | "overflow", willRetry: boolean) => { cancel: true } | void)
+    | undefined;
+  failed: ((reason: "threshold" | "overflow") => void) | undefined;
+  provider: (() => HiddenMessage | undefined) | undefined;
+  readonly sent: HiddenMessage[] = [];
+  visible = false;
+  onBeforeCompact(listener: NonNullable<FakeRetirementHost["before"]>): Unsubscribe {
+    this.before = listener;
+    return () => (this.before = undefined);
+  }
+  onCompactFailed(listener: (reason: "threshold" | "overflow") => void): Unsubscribe {
+    this.failed = listener;
+    return () => (this.failed = undefined);
+  }
+  onContext(provider: () => HiddenMessage | undefined): Unsubscribe {
+    this.provider = provider;
+    return () => (this.provider = undefined);
+  }
+  sendHidden(message: HiddenMessage): void {
+    this.sent.push(message);
+  }
+  guidanceVisible(): boolean {
+    return this.visible;
+  }
+  compact(reason: "threshold" | "overflow", willRetry = false) {
+    return this.before?.(reason, willRetry);
+  }
+}
 
 export function assertEnvelope(text: string, kind: string): void {
   assert.ok(
