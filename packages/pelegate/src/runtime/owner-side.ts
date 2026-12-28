@@ -347,6 +347,7 @@ export class OwnerSide {
       ...(deps.extensionPath === undefined ? {} : { extensionPath: deps.extensionPath }),
       claudeRuntime: { nodePath: process.execPath, mainPath: deps.claudeMainPath },
       asLeaf,
+      delegationEnabled: definitionDelegationEnabled,
       ownerModel: input.ownerModel,
     });
     const delegation = this.delegation;

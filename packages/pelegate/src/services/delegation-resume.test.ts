@@ -416,7 +416,7 @@ test("a child may resume its agent only while it may start that agent's definiti
         : "Do the work directly.";
       assert.equal(
         err.action,
-        `${instead} To allow it, the user must add "scout" to the agents list of "lead", and your owner must then resume you with resume_agent.`,
+        `${instead} To allow it, the user must add "scout" to the agents list of "lead"${allowed.length ? "" : " and leave it delegate_agent (excludeTools, noTools and tools: [] can take it away)"}, and your owner must then resume you with resume_agent.`,
       );
       assert.deepEqual(err.detail, { label: "worker", definition: "scout", allowed });
     }

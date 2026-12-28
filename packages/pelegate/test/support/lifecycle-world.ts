@@ -16,6 +16,7 @@
 // The child process is simulated in the same OS process: a child that "dies" (hc finished) has its
 // runtime stopped, which releases its claim, as a real exit would.
 
+import { definitionDelegationEnabled } from "../../src/definitions/agent-definitions.ts";
 import fs, { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import type { TestContext } from "node:test";
@@ -425,6 +426,7 @@ export class LifecycleWorld {
       ownerEnv: { PATH: "/usr/bin" },
       extensionPath: EXTENSION_PATH,
       claudeRuntime: { nodePath: "/usr/bin/node", mainPath: "/opt/pelegate/src/cli/main.ts" },
+      delegationEnabled: definitionDelegationEnabled,
       asLeaf: (d) => {
         const { agents: _agents, ...rest } = d.frontmatter;
         return { ...d, frontmatter: rest };

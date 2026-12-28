@@ -85,9 +85,12 @@ test("a pi child whose environment claims a lower depth starts nothing above its
   const task = { definition: "relay", task: "go", label: "low" };
   await world.drive(first.pi.callTool("delegate_agent", task));
   const low = world.child("low");
-  assert.ok(low.pi.tools.has("delegate_agent"), "control: depth 2 of 3 has the tool");
-  await world.drive(low.pi.callTool("delegate_agent", { ...task, label: "next" }));
-  assert.deepEqual(depths, ["2", "3"]);
+  assert.ok(low.pi.tools.has("delegate_agent"), "control: depth 2 of 3 registers the tool");
+  // The disagreement refused this child's start, so it starts nothing, at the claimed depth or any.
+  const out = await world.drive(low.pi.callTool("delegate_agent", { ...task, label: "next" }));
+  assert.equal(out.isError, true, out.text);
+  assert.match(out.text, /PELEGATE_DEPTH says 0 but the owner's bootstrap says 2/);
+  assert.deepEqual(depths, ["2"]);
 });
 
 /** Launches every child with these variables in place of what its owner set. */
@@ -203,4 +206,91 @@ test("a child that pi started on another model takes no request and says so on b
   const shown = world.child("relay").pi.notifications.filter((n) => n.level === "error");
   assert.equal(shown.length, 1, "the child's own terminal shows why it is idle");
   assert.match(shown[0]!.text, /test\/model.*test\/cheaper/);
+});
+
+for (const [cause, spoil] of [
+  [
+    /PELEGATE_DEPTH says 0/,
+    (world: ReturnType<typeof rootWorld>) => {
+      const run = world.hc.run;
+      world.hc.run = (params, signal) =>
+        run({ ...params, env: { ...params.env, PELEGATE_DEPTH: "0" } }, signal);
+    },
+  ],
+  [
+    /test\/cheaper/,
+    (world: ReturnType<typeof rootWorld>) => {
+      world.beforeStart = (process) => {
+        if (process.session) process.session.modelInfo = { id: "test/cheaper" };
+      };
+    },
+  ],
+] as const)
+  test(`a pi child refused at startup (${cause.source}) has no tool that starts agents`, async (t) => {
+    const world = rootWorld(t);
+    world.writeDefinition("relay", { agents: ["poet"] });
+    world.writeDefinition("poet", {});
+    const owner = await world.startOwner();
+    spoil(world);
+    const out = await world.drive(
+      owner.pi.callTool("delegate_agent", { definition: "relay", task: "go" }),
+    );
+    assert.equal(out.isError, true, out.text);
+    const { pi } = world.child("relay");
+    const active = pi.getActiveTools();
+    assert.ok(active.includes("notify_owner"), "control: its child tools stay");
+    assert.ok(active.includes("stop_agent"), "control: the tools that start nothing stay");
+    assert.ok(!active.includes("delegate_agent"), active.join());
+    assert.ok(!active.includes("resume_agent"), active.join());
+
+    // Something else may activate them again.
+    for (const [name, params] of [
+      ["delegate_agent", { definition: "poet", task: "go" }],
+      ["resume_agent", { session: "result:poet#1", task: "go" }],
+    ] as const) {
+      const refused = await world.drive(pi.callTool(name, params));
+      assert.equal(refused.isError, true, refused.text);
+      assert.match(refused.text, /refused this agent's startup/);
+      assert.match(refused.text, cause);
+    }
+    assert.ok(!world.processes.some((p) => p.label?.startsWith("poet")));
+  });
+
+test("a /reload that starts well gives a refused pi child its starting tools back", async (t) => {
+  const world = rootWorld(t);
+  world.writeDefinition("relay", { agents: ["poet"] });
+  world.writeDefinition("poet", {});
+  const owner = await world.startOwner();
+  await world.drive(owner.pi.callTool("delegate_agent", { definition: "relay", task: "go" }));
+  const relay = world.child("relay");
+  assert.ok(relay.pi.getActiveTools().includes("delegate_agent"), "control: started well");
+  const record = join(relay.env.PELEGATE_MAILBOX!, "bootstrap.json");
+  const good = readFileSync(record, "utf8");
+  writeFileSync(record, JSON.stringify({ ...JSON.parse(good), depth: 2 }));
+  const refused = await world.reload(relay);
+  assert.ok(!refused.pi.getActiveTools().includes("delegate_agent"));
+  assert.ok(!refused.pi.getActiveTools().includes("resume_agent"));
+
+  writeFileSync(record, good);
+  const again = await world.reload(refused);
+  assert.ok(again.pi.getActiveTools().includes("delegate_agent"));
+  assert.ok(again.pi.getActiveTools().includes("resume_agent"));
+  const task = { definition: "poet", task: "go", label: "kid" };
+  const out = await world.drive(again.pi.callTool("delegate_agent", task));
+  assert.equal(out.isError, false, out.text);
+});
+
+test("a pi child whose definition excludes delegate_agent gets no agents to start", async (t) => {
+  const world = rootWorld(t);
+  world.writeDefinition("relay", { agents: ["poet"], excludeTools: ["delegate_agent"] });
+  world.writeDefinition("poet", {});
+  const owner = await world.startOwner();
+  const out = await world.drive(
+    owner.pi.callTool("delegate_agent", { definition: "relay", task: "go" }),
+  );
+  assert.equal(out.isError, false, out.text);
+  const relay = world.child("relay");
+  assert.equal(relay.env.PELEGATE_ALLOWED_DEFINITIONS, "");
+  const record = join(relay.env.PELEGATE_MAILBOX!, "bootstrap.json");
+  assert.deepEqual(JSON.parse(readFileSync(record, "utf8")).allowedDefinitions, []);
 });
