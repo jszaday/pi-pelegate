@@ -10,7 +10,8 @@
 // - An identity or claim failure writes nothing. The mailbox may belong to another live run
 //   (inherited environment, a second pi in the same terminal), so a failed outcome there would
 //   corrupt that run. Failures after the claim are written as a failed startup outcome.
-// - A record is marked processed only after its injection returned (R4). Injection comes first,
+// - A record is marked processed only after its injection returned (R4), and one the host queued
+//   only once the host says the session has it (`ChildSession.sendUserMessage`). Injection comes first,
 //   then the state write, then the mark, so a crash re-delivers (at-least-once) and never loses a
 //   record. `injected` stops a retry inside this process from injecting twice.
 // - Outcomes: `completed` (assistant text), `failed` (error, or no text), `interrupted` (the run
@@ -278,6 +279,20 @@ function owedNotice(
   return { ...notice, text: owed.includes(notice.text) ? owed : `${owed}\n\n${notice.text}` };
 }
 
+/** The text of one owner record, as it was handed to the session. */
+interface SentText {
+  /** The record it comes from: marked processed once the session has the text. */
+  id: string;
+  requestId: string;
+  kind: OwnerToChildRecord["kind"];
+  /** What the owner wrote, to name it in a message that it was lost. */
+  said: string;
+  /** What was sent, envelope included. */
+  text: string;
+  /** Removed, but the host cannot tell whether its model saw it: reported, never sent again. */
+  unsure?: boolean;
+}
+
 interface PendingResult {
   draft: ResultDraft;
   record: ResultRecord;
@@ -304,6 +319,8 @@ interface LiveInterrupt {
   earlier: string[];
   /** Every interrupt text not yet sent, oldest first, joined (#160). */
   text: string;
+  /** The same as the owner wrote them, to name them should the text be lost. */
+  said: string;
   attempts: number;
   /** The continuation text reached the session; it must never be sent again. */
   sent: boolean;
@@ -411,6 +428,19 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
   /** Set while an interrupt's text is unsent, or its run's result is held (#478). */
   #endedRun: EndedRun | undefined;
   readonly #injected = new Set<string>();
+  /** Records whose text the host holds in a queue an abort can empty: neither marked nor read again. */
+  readonly #queued = new Set<string>();
+  /** Queued records the session has now, to be marked by the next pass. */
+  #taken: string[] = [];
+  /**
+   * Texts an abort removed from the queue, oldest first: they go along with a pending interrupt's
+   * text, or the owner is told. Unmarked, so a restart delivers them again.
+   */
+  #dropped: SentText[] = [];
+  /** Steers that arrived while the run of a pending interrupt was ending: they follow its text. */
+  #behind: SentText[] = [];
+  /** Telling the owner of `#dropped` failed; the next pass tries again. */
+  #untold = false;
   readonly #processed = new Set<string>();
   /**
    * Done in this process, but the processed mark is not saved yet (#425); all go to one file, so
@@ -1295,6 +1325,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
       // A delivery pass in progress saves its processed mark first, so the next instance does not
       // inject that record again.
       await this.#tickDone;
+      if (this.#taken.length > 0 && this.#readState()) await this.#markTaken();
       // The pulse no longer refreshes lastActivityAt every tick, so a working child hands the
       // newest value to the next instance. Best effort: a missing or foreign state is the
       // owner's to report, and a failed write only leaves the older, still bounded, value.
@@ -1660,13 +1691,16 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     if (!state) return;
     if (state.interruptNotice) await this.#sendInterruptNotice(state.interruptNotice);
     if (state.owedOutcome) await this.#sendOwedOutcome(state.owedOutcome);
+    await this.#markTaken();
+    if (this.#untold) await this.#tellDropped(state);
     // Names only (#175): a directory listing per kind, no record file opened. A record already
     // marked processed (by this process or on disk) is never read again, so a pass costs the listing
     // plus the reads of what is new, not of every retained steer. There is no cursor, so a record
     // whose file appears with a lower sequence number than one already processed is still found.
     const records: StoredRecord[] = [];
     for (const name of store.recordNames(this.#mailbox, OWNER_TO_CHILD)) {
-      if (this.#isProcessed(name.id)) continue;
+      if (this.#isProcessed(name.id) || this.#queued.has(name.id)) continue;
+      if (this.#dropped.some((d) => d.id === name.id)) continue;
       const stored = name.read();
       if (stored) records.push(stored);
     }
@@ -1890,9 +1924,104 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     // TODO(#435): the first record goes to the launch turn while pi's startup order needs it.
     const slot = this.#launch;
     if (slot?.state === "open") return this.#holdForLaunch(slot, record, text);
-    this.#deps.session.sendUserMessage(text, mode, record.id);
+    const requestId = record.kind === "request" ? record.id : record.requestId;
+    const item = { id: record.id, requestId, kind: record.kind };
+    this.#send([{ ...item, said: record.text, text }], mode);
     this.#injected.add(record.id);
     return true;
+  }
+
+  /** Sends `items` as one message. A queued one leaves them unmarked until the host says more. */
+  #send(items: readonly SentText[], mode: "prompt" | "steer"): void {
+    const ids = items.map((item) => item.id);
+    // Before the send, which may call `receipt` before it returns.
+    for (const id of ids) this.#queued.add(id);
+    const release = () => {
+      for (const id of ids) this.#queued.delete(id);
+    };
+    let outcome: "queued" | void;
+    try {
+      outcome = this.#deps.session.sendUserMessage(
+        items.map((item) => item.text).join("\n\n"),
+        mode,
+        ids.at(-1),
+        (taken) => {
+          if (this.#guard.disposed) return;
+          release();
+          if (taken) this.#taken.push(...ids);
+          else if (taken === false) this.#dropped.push(...items);
+          else this.#dropped.push(...items.map((item) => ({ ...item, unsure: true })));
+          void this.#tick();
+        },
+      );
+    } catch (error) {
+      release();
+      throw error;
+    }
+    if (outcome !== "queued") release();
+  }
+
+  /** Marks the queued records the session has now. */
+  async #markTaken(): Promise<void> {
+    for (const id of this.#taken.splice(0)) await this.#mark(id);
+  }
+
+  /**
+   * `#giveUpDropped`, never rejecting: a failed write must not cost the settle that waits for it. The
+   * texts are kept and a later pass tries again.
+   */
+  async #tellDropped(state: AgentState): Promise<void> {
+    try {
+      await this.#giveUpDropped(state);
+      this.#untold = false;
+    } catch (error) {
+      this.#untold = true;
+      this.#deps.logger.warn(
+        "child-runtime: could not tell the owner of a removed message, check the mailbox directory; retrying",
+        { error: errorText(error) },
+      );
+      this.#scheduleRetry();
+    }
+  }
+
+  /**
+   * Texts an abort removed from the queue that no pending interrupt will take along are lost: the
+   * owner is told, as for a dropped interrupt (#468), and their records are done.
+   */
+  async #giveUpDropped(state: AgentState): Promise<void> {
+    if (this.#dropped.length === 0) return;
+    const live = this.#interrupt;
+    const active = state.activeRequestId;
+    const carrier =
+      live && !live.sent
+        ? live.requestId
+        : active !== undefined && this.#unseenInterrupt(active, false)
+          ? active
+          : undefined;
+    const lost = this.#dropped.filter((d) => d.unsure || d.requestId !== carrier);
+    if (lost.length === 0) return;
+    const named = (items: readonly SentText[]) =>
+      boundText(
+        items.map((d) => `${d.kind} "${d.said}"`).join("; "),
+        this.#settings.mailbox.errorTextMaxBytes,
+      );
+    const removed = lost.filter((d) => !d.unsure);
+    const unsure = lost.filter((d) => d.unsure);
+    const parts: string[] = [];
+    if (removed.length > 0)
+      parts.push(
+        `An aborted turn removed what you had sent from this agent's queue before its model saw it, so it was not delivered. If it still applies, send it again: ${RESEND}. Not delivered: ${named(removed)}`,
+      );
+    if (unsure.length > 0)
+      parts.push(
+        `A turn was aborted after another extension may have rewritten what you had sent, so it may not have been delivered; it was not sent again. If the agent has not acted on it, send it again: ${RESEND}. May not have been delivered: ${named(unsure)}`,
+      );
+    const notice = { requestId: lost.at(-1)!.requestId, text: parts.join("\n\n") };
+    this.#mutate((s) => ({ ...s, interruptNotice: owedNotice(s, notice) }));
+    this.#dropped = this.#dropped.filter((d) => !lost.includes(d));
+    for (const { id } of lost) await this.#mark(id);
+    const owed = this.#readState()?.interruptNotice;
+    if (owed) await this.#sendInterruptNotice(owed);
   }
 
   async #deliver(record: OwnerToChildRecord | ApprovalAnswerRecord): Promise<void> {
@@ -1941,7 +2070,15 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         break;
       }
       case "steer": {
-        if (!this.#inject(record, "steer")) return;
+        const live = this.#interrupt;
+        // The aborted run would read it ahead of the interrupt's text: it goes after that text,
+        // in the same message.
+        if (live && !live.sent && this.#deps.session.aborting?.()) {
+          const { id, requestId, text: said } = record;
+          const text = injectedText(record, this.#deps.identity.depth);
+          this.#behind.push({ id, requestId, kind: "steer", said, text });
+          this.#queued.add(id);
+        } else if (!this.#inject(record, "steer")) return;
         this.#mutate((s) => ({ ...s, lastActivityAt: now, ...this.#sequenced(record.id) }));
         break;
       }
@@ -1980,6 +2117,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
           requestId: record.requestId,
           earlier,
           text: (carried ? `${carried.text}\n\n` : "") + injectedText(record),
+          said: (carried ? `${carried.said} / ` : "") + record.text,
           attempts: 0,
           sent: false,
           clearAttempts: 0,
@@ -1992,7 +2130,8 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         return;
       }
     }
-    await this.#mark(record.id);
+    // Queued in the host: marked once the session has it (#send).
+    if (!this.#queued.has(record.id)) await this.#mark(record.id);
     this.#changed();
   }
 
@@ -2039,7 +2178,16 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         );
         // #367: the slot is open only during start, which closes it once its first pass ends, so
         // this send never overtakes a launch turn.
-        this.#deps.session.sendUserMessage(live.text, "prompt");
+        // What the abort removed from the queue goes first, in the order it was sent.
+        const carried = this.#dropped.filter((d) => !d.unsure && d.requestId === live.requestId);
+        const { recordId: id, requestId, said, text } = live;
+        const after = this.#behind.filter((d) => d.requestId === live.requestId);
+        this.#send(
+          [...carried, { id, requestId, kind: "interrupt", said, text }, ...after],
+          "prompt",
+        );
+        this.#dropped = this.#dropped.filter((d) => !carried.includes(d));
+        this.#behind = this.#behind.filter((d) => !after.includes(d));
         live.sent = true;
         this.#replaceEndedRun(undefined);
       } catch (error) {
@@ -2050,6 +2198,12 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
           this.#deps.logger.error("child-runtime: interrupt continuation failed", {
             error: errorText(error),
           });
+          for (const item of this.#behind.splice(0)) {
+            this.#queued.delete(item.id);
+            this.#dropped.push(item);
+          }
+          const state = this.#readState();
+          if (state) void this.#tellDropped(state);
           // Kept: a report that stays held is still the one to hand back should a later
           // interrupt fail too.
           if (this.#endedRun)
@@ -2156,6 +2310,8 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
     }
     // Handed out again after a restart: its record is written, so it must not answer anything else.
     if (id !== undefined && this.#settleLogged(id)) return HANDLED;
+    // Before anything this settle sends the owner, so that message comes first.
+    if (this.#dropped.length > 0) await this.#tellDropped(state);
     try {
       this.#pulse();
     } catch (error) {
