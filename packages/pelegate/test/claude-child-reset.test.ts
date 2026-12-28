@@ -65,6 +65,7 @@ test("a reset mailbox keeps nothing of the earlier run's Claude child", async (t
   const ctx: ChildContext = {
     env: {
       PELEGATE_CHILD: "1",
+      PELEGATE_CHILD_TURN_HOOKS: "1",
       PELEGATE_MAILBOX: mailbox,
       PELEGATE_RUN_ID: RUN,
       PELEGATE_OWNER_SESSION_ID: "owner",

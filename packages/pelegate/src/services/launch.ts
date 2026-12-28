@@ -22,6 +22,7 @@ import type { Settings } from "../settings/schema.ts";
 // `harness`. Current behavior: both harnesses are built here; a launch strategy per harness would
 // let the experimental one move out.
 import {
+  CHILD_HOOK_ENV,
   CLAUDE_ENV_ALWAYS,
   CLAUDE_ENV_CREDENTIALS,
   claudeArgs,
@@ -244,6 +245,7 @@ export function childEnv(
     env.PI_SUBAGENT_CHILD = "1";
   }
   if (input.contract) Object.assign(env, contractEnv(input.contract));
+  if (claude && input.contract) env[CHILD_HOOK_ENV.turnHooks] = "1";
   // The user's own value wins, whatever launch.envPassthrough says; a Claude child, which runs no
   // pi-bg, only carries it on to the children it delegates.
   const leftovers = input.ownerEnv[PI_BG_LEFTOVERS_ENV] || (claude ? undefined : "stop");

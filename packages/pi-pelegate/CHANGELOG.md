@@ -57,6 +57,7 @@ One definition file can now serve both pi and Claude Code, and you choose the ha
 - A very long run of spaces after `<` in a relayed message no longer stalls the process (#104).
 - An `approvalTools` override over a tool granted beneath it now puts the tool behind approval; the override was skipped and the tool ran without asking (#524).
 - A later `+delegate_agent` now restores delegation in a Claude Code definition; the launch was refused (#524).
+- A Claude Code child that is still running from 0.5.0 when you upgrade is not given the same text again after every turn.
 
 ## [0.5.0] - 2026-12-22
 

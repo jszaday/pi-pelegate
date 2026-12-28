@@ -19,6 +19,15 @@ export function shellQuote(word: string): string {
   return `'${word.replaceAll("'", `'\\''`)}'`;
 }
 
+/**
+ * What a launch puts in a Claude child's environment for its hooks, whichever registration runs
+ * them; cli/hook.ts names it too, which the layer rules keep from importing this, and
+ * test/claude-hook-env.test.ts keeps the copies in step. `turnHooks`: the launch registers
+ * `hook prompt`, so that what is printed can be confirmed. A child that an earlier version
+ * started lacks it, and no registration it loads later can set it.
+ */
+export const CHILD_HOOK_ENV = { turnHooks: "PELEGATE_CHILD_TURN_HOOKS" } as const;
+
 // TODO(#66): src/cli/hook.ts `hookSettings` builds the rewake entry
 // too (layer rules forbid importing src/cli here); keep the two copies in step.
 /**
