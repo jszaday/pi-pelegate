@@ -10,13 +10,14 @@
 // - `hook rewake`, `hook prompt` and `hook stop` with the PELEGATE_* child contract in the environment (a delegated
 //   Claude Code child): child-main.ts, which needs only the child's file queues.
 // - `trace`: trace.ts over the trace modules of store/ and core/; it needs neither a session nor hc.
+// - `status-line`: status-line.ts, which reads one file.
 // - Everything else: session-main.ts, with the settings, the hc client and the stores.
 // A failed `import()` rejects like any other error of the command: `rewakeExit` and `stopExit` turn it
 // into one stderr line and exit 0, so it is never taken for a wake (exit 2); other commands exit 1.
 
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { claudeMcpConfig } from "../core/claude-launch.ts";
@@ -25,7 +26,7 @@ import { createNodeClock } from "../adapters/node-clock.ts";
 import { isSessionId } from "../store/paths.ts";
 import { parseArgs, type OutputMode, type TraceCommand } from "./args.ts";
 import { flushStreams } from "./stdio.ts";
-import { resolveAgentDir, resolveHookSession } from "./config.ts";
+import { resolveAgentDir, resolveHookSession, resolveSession } from "./config.ts";
 import {
   collectText,
   hookSettings,
@@ -124,6 +125,7 @@ async function run(
   }
   const env = readProcessEnv();
   if (command.name === "trace") return runTraceCommand(command, output, env, err);
+  if (command.name === "status-line") return runStatusLine(env);
   const childMode = hasChildContract(env);
   // An owner's (or any other session's) turn hooks only mark the turn and confirm delivered texts.
   if (
@@ -242,6 +244,40 @@ async function runTraceCommand(
     out: (text) => console.log(text),
     err,
   });
+}
+
+/**
+ * `status-line` exits 0 and prints the line or nothing: whatever it says otherwise would stand
+ * under the user's prompt. PELEGATE_CLI_DEBUG says on stderr why there is no line.
+ */
+async function runStatusLine(env: ReturnType<typeof readProcessEnv>): Promise<number> {
+  try {
+    const input = parseHookInput(await readHookStdin());
+    const { ownerViewPath, statusLine } = await load(import("./status-line.ts"));
+    // An explicit id wins over stdin, as in the MCP server, which never sees stdin's.
+    const session = env.PELEGATE_CLI_SESSION_ID
+      ? resolveSession(env)
+      : resolveHookSession(env, input.sessionId);
+    const home = homedir();
+    const place = {
+      dataRoot: resolveDataRoot(env, resolveAgentDir(env, home), { home, cwd: process.cwd() }),
+      host: hostname(),
+      env,
+      sessionId: session.ok ? session.value.sessionId : "",
+    };
+    const text = await statusLine(place, createNodeClock().now());
+    if (text !== "") console.log(text);
+    else if (env.PELEGATE_CLI_DEBUG)
+      console.error(
+        `pelegate status-line: nothing to show: no agents in ${ownerViewPath(place)}, or no running pelegate MCP server keeps that file.`,
+      );
+  } catch (error) {
+    if (env.PELEGATE_CLI_DEBUG)
+      console.error(
+        `pelegate status-line: ${error instanceof Error ? error.message : String(error)}`,
+      );
+  }
+  return 0;
 }
 
 /**

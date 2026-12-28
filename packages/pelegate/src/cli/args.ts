@@ -24,6 +24,7 @@ export type Command =
   | { name: "message"; peer: string; text: string }
   | { name: "watch"; timeoutMs: number }
   | { name: "mcp" }
+  | { name: "status-line" }
   | { name: "hook"; action: "settings" }
   | { name: "hook"; action: "mcp-config" }
   | { name: "hook"; action: "stop" }
@@ -37,8 +38,8 @@ export type Command =
 /** A trace command: it works on files and needs no runtime (trace.ts). */
 export type TraceCommand = Extract<Command, { name: "trace" }>;
 
-/** Every other command. */
-export type RuntimeCommand = Exclude<Command, TraceCommand>;
+/** Every other command but `status-line`, which reads one file (status-line.ts). */
+export type RuntimeCommand = Exclude<Command, TraceCommand | { name: "status-line" }>;
 
 export interface ParsedArgs {
   command: Command;

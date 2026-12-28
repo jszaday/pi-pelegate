@@ -76,6 +76,27 @@ export const uiSection = section({
     description:
       'Usage shown per status widget row (the agent and its descendants) and for the whole tree in the header, formatted like pi\'s footer: "cost" ($0.157), "tokens" (↑8 ↓769 R51k W26k: input, output, cache read, cache write), "both", or "off". Agents that publish no usage show nothing.',
   }),
+  statusLineMaxAgents: count({
+    default: 6,
+    minimum: 0,
+    maximum: 64,
+    description:
+      "Most agents `pelegate status-line` names in Claude Code's status line; fewer when the terminal is narrow. The others are counted by state. 0 shows the counts alone.",
+  }),
+  statusLineWriteMs: ms({
+    default: 1000,
+    minimum: 100,
+    maximum: 60000,
+    description:
+      "Least time between two writes of the file `pelegate status-line` reads. A Claude Code owner writes it when an agent's state changes; the first change after a quiet time is written at once.",
+  }),
+  statusLineRefreshMs: ms({
+    default: 30000,
+    minimum: 1000,
+    maximum: 600000,
+    description:
+      "Interval at which a Claude Code owner with agents renews the time of the file `pelegate status-line` reads, or statusLineWriteMs if that is longer. A file three intervals old is taken for one a killed server left, and is not shown.",
+  }),
   taskMaxChars: count({
     default: 80,
     minimum: 8,

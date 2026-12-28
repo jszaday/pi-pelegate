@@ -20,6 +20,7 @@ export type CommandKey =
   | "message"
   | "watch"
   | "mcp"
+  | "status-line"
   | "hook settings"
   | "hook mcp-config"
   | "hook rewake"
@@ -40,6 +41,7 @@ export function keyOf(command: Command): CommandKey {
     case "message":
     case "watch":
     case "mcp":
+    case "status-line":
       return command.name;
     case "hook":
       return `hook ${command.action}`;
@@ -55,6 +57,7 @@ export type Group = "peer" | "trace" | "claude" | "other";
 export const ENV_VARS = {
   PELEGATE_CLI_SESSION_ID:
     "Session id, which is the peer id others address. Else CLAUDE_CODE_SESSION_ID.",
+  COLUMNS: "Set by Claude Code: the width of the terminal.",
   CLAUDE_CODE_SESSION_ID:
     "Session id Claude Code sets; used when PELEGATE_CLI_SESSION_ID is unset.",
   PELEGATE_CLI_NAME: "Display name (default: <host>-<terminal id>).",
@@ -261,6 +264,35 @@ const SPECS = {
     },
     env: [...PEER_ENV, "PELEGATE_CLI_PROJECT_TRUSTED"],
     build: () => ({ command: { name: "mcp" } }),
+  },
+  "status-line": {
+    key: "status-line",
+    path: ["status-line"],
+    args: "",
+    summary: "Print this session's agents on one line, for Claude Code's statusLine",
+    description:
+      "Run by Claude Code's statusLine setting, with its JSON on stdin: print one line with the agents this session started, each with its label, state and age, those that need you first. The states are those pelegate's MCP server in this session last published, which list_agents is made from too. It reads one file, contacts nothing and changes nothing. With no agents, no pelegate in the session or a file it cannot read it prints nothing and exits 0.",
+    group: "claude",
+    experimental: true,
+    flags: [],
+    text: false,
+    noTextReason: "the output is always one line of text",
+    examples: ["pelegate status-line < /dev/null"],
+    exitCodes: {
+      [EXIT_OK]: "printed, or nothing to show or read",
+      [EXIT_USAGE]: "an unknown flag or argument",
+    },
+    env: [
+      "PELEGATE_CLI_SESSION_ID",
+      "CLAUDE_CODE_SESSION_ID",
+      "COLUMNS",
+      "PELEGATE_DATA_DIR",
+      "PI_CODING_AGENT_DIR",
+      "PELEGATE_CLI_DEBUG",
+      "HC_TERMINAL_ID",
+      "HC_TERMINAL_SOCKET",
+    ],
+    build: () => ({ command: { name: "status-line" } }),
   },
   "hook settings": {
     key: "hook settings",
@@ -485,6 +517,7 @@ const ORDER: readonly CommandKey[] = [
   "trace export",
   "trace clear",
   "mcp",
+  "status-line",
   "hook settings",
   "hook mcp-config",
   "hook rewake",
