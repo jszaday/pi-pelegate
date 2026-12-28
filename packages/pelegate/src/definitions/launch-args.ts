@@ -13,6 +13,7 @@ import {
   type ThinkingLevel,
 } from "./agent-definitions.ts";
 import { claudeLaunchArgs } from "./claude-launch-args.ts";
+import { piToolRemovals } from "./pi-tool-removals.ts";
 
 export interface DefinitionLaunchInput {
   /** Assignment model, already checked against the override settings. */
@@ -29,6 +30,10 @@ export interface DefinitionLaunchInput {
   skillPaths?: readonly string[];
   /** Tools the policy may never remove (the child's own pelegate tools). */
   requiredTools?: readonly string[];
+  /** `tools.namePrefix`, so a removal is judged against pelegate's registered names. */
+  namePrefix?: string;
+  /** The launching owner's tools; a removal that names one of them is valid. */
+  ownerTools?(): readonly string[] | undefined;
 }
 
 /** The CLI arguments one definition contributes to its harness: model, thinking, prompts, tools, skills, extensions. */
@@ -70,7 +75,9 @@ export function definitionLaunchArgs(
     throw new Error(
       `agent ${definition.name} field approvalTools: "*" was not expanded before the launch arguments were built. Report this as a bug; name the gated tools instead of "*" meanwhile.`,
     );
-  const policy = configuredToolPolicy(definition, requiredTools);
+  const { problems } = piToolRemovals(definition, requiredTools, input);
+  if (problems.length) throw new Error(problems.join("\n"));
+  const policy = configuredToolPolicy(definition, requiredTools, input.namePrefix);
   const noTools =
     frontmatter.noTools === true ||
     (policy.explicit && normalizedToolNames(frontmatter.tools).length === 0);

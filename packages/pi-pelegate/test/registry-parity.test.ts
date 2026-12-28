@@ -11,6 +11,8 @@ import assert from "node:assert/strict";
 import { readdirSync } from "node:fs";
 import test from "node:test";
 import { CHILD_TOOLS } from "@jszaday/pelegate/child-tools/registry";
+import { allToolNames } from "../../../node_modules/@earendil-works/pi-coding-agent/dist/core/tools/index.js";
+import { PELEGATE_TOOLS, PI_PROVIDED_TOOLS } from "@jszaday/pelegate/definitions/pi-tool-removals";
 import { COMMANDS } from "../src/commands/registry.ts";
 import { KINDS } from "@jszaday/pelegate/kinds/registry";
 import type { KindName } from "@jszaday/pelegate/ports/records";
@@ -85,6 +87,15 @@ test("registries list every tool, child tool and command module", async () => {
     await discover("pi-pelegate", "commands", "run"),
     "commands/registry.ts",
   );
+});
+
+test("the tool names that removals are judged against match pi and the registries", () => {
+  assert.deepEqual(
+    [...PELEGATE_TOOLS].sort(),
+    [...TOOLS, ...COMMON_TOOLS, ...CHILD_TOOLS].map((tool) => tool.name).sort(),
+  );
+  const missing = [...allToolNames].filter((name) => !PI_PROVIDED_TOOLS.includes(name));
+  assert.deepEqual(missing, [], "pi built-ins missing from definitions/pi-tool-removals.ts");
 });
 
 test("every kind has a contract with a delivery policy", () => {

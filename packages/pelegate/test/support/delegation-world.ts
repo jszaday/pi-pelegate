@@ -61,6 +61,8 @@ export class FakeCatalog implements DefinitionCatalog {
   planError?: Error;
   /** Args every plan contributes. */
   planArgs: string[] = [];
+  /** Warnings every plan reports. */
+  planWarnings?: string[];
   /** Set as the real catalog does for a harness that spells models its own way. */
   inheritedModel?: (ownerModel: string) => string | undefined;
   /** Reject other models the way DefinitionCatalog.plan does (D1). */
@@ -96,6 +98,7 @@ export class FakeCatalog implements DefinitionCatalog {
     return {
       args: [...this.planArgs, ...(options.model === undefined ? [] : ["--model", options.model])],
       ...(this.inheritedModel === undefined ? {} : { inheritedModel: this.inheritedModel }),
+      ...(this.planWarnings === undefined ? {} : { warnings: this.planWarnings }),
       dispose: async () => {
         this.disposed += 1;
       },
