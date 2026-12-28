@@ -9,8 +9,9 @@
 //   `peers_unavailable` naming which condition failed, and `start` does nothing.
 // - `start` labels this session's own terminal `pelegate.peer=<sessionId>`, `pelegate.peer.name`
 //   and `pelegate.peer.cwd`, watches `<dataRoot>/peers/<sessionId>`, and schedules the peer GC
-//   every `mailbox.gcIntervalMs` (once soon after start). A failed label is reported once and
-//   retried at each GC tick, so a core that comes up later still lists this session. `stop`
+//   every `mailbox.gcIntervalMs` (once soon after start). Labels are retried more often than the
+//   dead-inbox grace, independently of GC, so a briefly unlabelled live session can be listed
+//   again before its inbox is eligible for removal. `stop`
 //   removes the labels (best effort, never throws) and is idempotent; a `stop` that races a
 //   `start` still removes labels the start set after it (amendment R1).
 // - `list` reads `terminal.list` (live terminals only) and keeps those carrying a non-empty
@@ -64,6 +65,7 @@ import type {
 } from "../ports/services.ts";
 import type { MailboxId, MailboxStore } from "../ports/store.ts";
 import { peerMessage } from "../kinds/peer-message.ts";
+import { peerLabelRetryIntervalMs } from "../settings/sections/peers.ts";
 import type { CommonDeps } from "./shared/deps.ts";
 import { envelope, inlineText } from "./shared/envelope.ts";
 import { isHcError, isHcUnreachableKind } from "./shared/hc-errors.ts";
@@ -130,7 +132,12 @@ const errorText = (error: unknown): string =>
 class Run {
   readonly guard: LifecycleGuard;
   labelled = false;
+  labelHealthy = false;
+  labelAttempted = false;
+  labeling?: Promise<void>;
   labelProblem?: string;
+  coreMarkProblem?: string;
+  cleanupProblems = new Set<string>();
   gcRunning = false;
   attempts = new Map<string, number>();
   /** Records delivered whose processed mark is being saved or could not be saved yet. */
@@ -186,8 +193,13 @@ export class PeerServiceImpl implements PeerService {
     );
     run.guard.own(() => run.unwatch?.());
     run.guard.setInterval(() => this.#sweep(run), settings.mailbox.gcIntervalMs);
-    run.guard.setTimeout(() => this.#sweep(run), 0);
+    run.guard.setInterval(
+      () => void this.#label(run),
+      peerLabelRetryIntervalMs(settings.mailbox.gcIntervalMs, settings.peers.deadInboxGraceMs),
+    );
     await this.#label(run);
+    if (run.guard.disposed) return;
+    run.guard.setTimeout(() => this.#sweep(run), 0);
     this.#drain(run);
   }
 
@@ -317,6 +329,13 @@ export class PeerServiceImpl implements PeerService {
    * (#379). Unavailable outside hc.
    */
   async collectGarbage(signal?: AbortSignal): Promise<Outcome<PeerGcReport>> {
+    return this.#collectGarbage(signal, true);
+  }
+
+  async #collectGarbage(
+    signal: AbortSignal | undefined,
+    includeSelf: boolean | (() => boolean),
+  ): Promise<Outcome<PeerGcReport>> {
     return traced(this.#d, "peers", "gc", async () => {
       const unavailable = this.#unavailable();
       if (unavailable) return unavailable;
@@ -329,7 +348,10 @@ export class PeerServiceImpl implements PeerService {
       } catch (error) {
         return hcFailure("server.status", error);
       }
-      const unmarked = collector.markCore(identity.sessionId, coreId);
+      // The label can fail while serverStatus is in flight. Check its current state at the
+      // write, not the snapshot from when this sweep started (#460).
+      const shouldMarkSelf = typeof includeSelf === "function" ? includeSelf() : includeSelf;
+      const unmarked = shouldMarkSelf ? collector.markCore(identity.sessionId, coreId) : undefined;
       const live = new Set(peers.value.all.map((p) => p.sessionId));
       live.add(identity.sessionId);
       const now = clock.now();
@@ -355,11 +377,7 @@ export class PeerServiceImpl implements PeerService {
     if (run.guard.disposed || run.gcRunning) return;
     run.gcRunning = true;
     try {
-      // Every sweep, not only while unlabelled: labels cleared behind our back (a user `hc label`,
-      // a core restart) must be put back or other sessions stop listing us.
-      await this.#label(run);
-      if (run.guard.disposed) return;
-      const outcome = await this.collectGarbage(run.guard.signal);
+      const outcome = await this.#collectGarbage(run.guard.signal, () => run.labelHealthy);
       if (run.guard.disposed) return;
       if (!outcome.ok) {
         this.#d.logger.warn("peer cleanup skipped; it is retried at the next interval", {
@@ -368,8 +386,10 @@ export class PeerServiceImpl implements PeerService {
         });
         return;
       }
-      for (const issue of outcome.value.issues)
-        this.#d.notifier.alert(inlineText(issue), "warning");
+      const currentProblems = new Set(outcome.value.issues);
+      for (const issue of currentProblems)
+        if (!run.cleanupProblems.has(issue)) this.#d.notifier.alert(inlineText(issue), "warning");
+      run.cleanupProblems = currentProblems;
     } finally {
       run.gcRunning = false;
     }
@@ -378,7 +398,20 @@ export class PeerServiceImpl implements PeerService {
   // -- labels --------------------------------------------------------------------------------
 
   async #label(run: Run): Promise<void> {
+    if (run.labeling) return run.labeling;
+    const labeling = this.#labelOnce(run);
+    run.labeling = labeling;
+    try {
+      await labeling;
+    } finally {
+      if (run.labeling === labeling) run.labeling = undefined;
+    }
+  }
+
+  async #labelOnce(run: Run): Promise<void> {
     const { hc, identity, notifier, logger } = this.#d;
+    const previousAttempt = run.labelAttempted;
+    run.labelAttempted = true;
     const terminal = identity.terminalId!;
     const labels: HcLabels = {
       [LABEL_PEER]: identity.sessionId,
@@ -389,12 +422,15 @@ export class PeerServiceImpl implements PeerService {
       await hc.label(terminal, labels, run.guard.signal);
     } catch (error) {
       if (run.guard.disposed) return;
+      run.labelHealthy = false;
+      const unmarked = this.#d.collector.unmarkCore(identity.sessionId);
+      this.#reportCoreMarkProblem(run, unmarked);
       const message = errorText(error);
       logger.warn("peers: could not label this terminal", { terminal, error: message });
       if (run.labelProblem !== message) {
         run.labelProblem = message;
         notifier.alert(
-          `pelegate could not label terminal ${terminal} as a peer (${message}), so other sessions cannot list this one. Start or reconnect herdr-core (hc server start); pelegate retries every mailbox.gcIntervalMs.`,
+          `pelegate could not label terminal ${terminal} as a peer (${message}), so other sessions cannot list this one. Start or reconnect herdr-core (hc server start); pelegate keeps retrying.`,
           "warning",
         );
       }
@@ -407,6 +443,37 @@ export class PeerServiceImpl implements PeerService {
       return;
     }
     run.labelled = true;
+    run.labelHealthy = true;
+    // The first successful label is followed by the startup sweep, which creates the mark.
+    // Renew on retries so a frequent successful relabel cannot leave that mark stale.
+    if (previousAttempt) await this.#refreshCoreMark(run);
+  }
+
+  async #refreshCoreMark(run: Run): Promise<void> {
+    const { hc, identity, collector, logger } = this.#d;
+    try {
+      const { core } = await hc.serverStatus(run.guard.signal);
+      if (run.guard.disposed || !run.labelHealthy) return;
+      this.#reportCoreMarkProblem(run, collector.markCore(identity.sessionId, core.id));
+    } catch (error) {
+      if (run.guard.disposed || !run.labelHealthy) return;
+      // A stale mark is more dangerous than no mark: unknown-core inboxes get the longer
+      // retention. The next healthy sweep can mark this session again.
+      this.#reportCoreMarkProblem(run, collector.unmarkCore(identity.sessionId));
+      logger.warn("peers: could not refresh this terminal's core mark", {
+        error: errorText(error),
+      });
+    }
+  }
+
+  #reportCoreMarkProblem(run: Run, problem: string | undefined): void {
+    if (problem === undefined) {
+      run.coreMarkProblem = undefined;
+      return;
+    }
+    if (run.coreMarkProblem === problem) return;
+    run.coreMarkProblem = problem;
+    this.#d.notifier.alert(inlineText(problem), "warning");
   }
 
   async #unlabel(): Promise<void> {

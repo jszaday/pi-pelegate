@@ -1,5 +1,9 @@
 import { bool, bytes, ms, section } from "../fields.ts";
 
+export function peerLabelRetryIntervalMs(gcIntervalMs: number, deadInboxGraceMs: number): number {
+  return Math.min(gcIntervalMs, Math.max(1, deadInboxGraceMs / 2));
+}
+
 export const peersSection = section({
   enabled: bool({
     default: true,
