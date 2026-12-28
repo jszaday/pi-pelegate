@@ -103,7 +103,7 @@ function formatListing(r: AgentListing, now: number): ToolResult {
     else lines.push("No agent definitions are enabled.");
     for (const d of enabled)
       lines.push(
-        `- ${d.name} (${d.origin !== "global" ? `${d.origin}, ` : ""}harness ${d.harness}${d.model !== undefined ? `, model ${d.model}` : ""})`,
+        `- ${d.name} (${d.origin !== "global" ? `${d.origin}, ` : ""}harness ${d.harness === "any" ? "any (runs on pi)" : d.harness}${d.model !== undefined ? `, model ${d.model}` : ""})`,
       );
     if (disabled.length > 0) lines.push(`Disabled: ${disabled.map((d) => d.name).join(", ")}.`);
   }

@@ -7,8 +7,11 @@ export interface DefinitionFrontmatter {
   description?: string;
   enabled?: boolean;
   model?: string;
-  /** Which program runs the child: pi (default) or Claude Code. */
-  harness?: "pi" | "claude";
+  /**
+   * Which program runs the child: pi (default) or Claude Code. `any` is translated to one of them
+   * before launch (definitions/neutral-definitions.ts).
+   */
+  harness?: "pi" | "claude" | "any";
   thinking?: string | false;
   tools?: string[];
   excludeTools?: string[];
@@ -35,7 +38,7 @@ export type DefinitionOrigin = "builtin" | "global" | "project";
 
 /** One `-name` edit that an overlay made to a tool list. */
 export interface ListRemoval {
-  field: "tools" | "excludeTools";
+  field: "tools" | "excludeTools" | "approvalTools";
   name: string;
   /** Whether the list had that exact name. */
   matched: boolean;
@@ -52,14 +55,17 @@ export interface AgentDefinition {
   removals?: readonly ListRemoval[];
 }
 
+/** A definition translated to the harness that runs it, or every rule that stops that. */
+export type Translation = { definition: AgentDefinition } | { problems: string[] };
+
 /** A compact row for `list_agents` and the roster in tool guidance. */
 export interface DefinitionSummary {
   name: string;
   description?: string;
   origin: DefinitionOrigin;
   enabled: boolean;
-  /** The program that runs the child; pi when the definition does not say. */
-  harness: "pi" | "claude";
+  /** The program that runs the child; pi when the definition does not say. `any` runs on pi. */
+  harness: "pi" | "claude" | "any";
   model?: string;
 }
 

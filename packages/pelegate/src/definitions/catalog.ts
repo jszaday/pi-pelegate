@@ -36,6 +36,7 @@ import {
 import { claudeDefinitionProblems, claudeInheritedModel } from "./claude-launch-args.ts";
 import { definitionLaunchArgs } from "./launch-args.ts";
 import { assertModelOverrideAllowed } from "./model-overrides.ts";
+import { translateNeutral } from "./neutral-definitions.ts";
 import { piToolRemovals } from "./pi-tool-removals.ts";
 
 const BODY_FILE_REFERENCE =
@@ -256,7 +257,17 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
         );
     }
     const namePrefix = options.getSettings().tools?.namePrefix;
-    for (const definition of effective.filter(definitionEnabled)) {
+    // What the harness would run: a neutral definition that breaks a rule gets those warnings only.
+    const refused = new Set<AgentDefinition>();
+    const runnable = effective.filter(definitionEnabled).flatMap((definition) => {
+      const translation = translateNeutral(definition);
+      if ("definition" in translation) return [translation.definition];
+      refused.add(definition);
+      for (const problem of translation.problems)
+        warnings.push(`${definition.path}: ${problem} Launching it will fail.`);
+      return [];
+    });
+    for (const definition of runnable) {
       const judge = (judged: AgentDefinition) =>
         piToolRemovals(judged, options.requiredTools?.(judged) ?? [], {
           ...(namePrefix === undefined ? {} : { namePrefix }),
@@ -274,7 +285,12 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
       const { agents, noTools, tools, excludeTools } = definition.frontmatter;
       const by = noTools === true ? "noTools" : tools?.length === 0 ? "tools: []" : undefined;
       // Excluding the tool by name is a choice; these two take it away along the way.
-      if (by && agents?.length && !excludeTools?.includes("delegate_agent"))
+      if (
+        by &&
+        agents?.length &&
+        !excludeTools?.includes("delegate_agent") &&
+        !refused.has(definition)
+      )
         if (!definitionDelegationEnabled(definition))
           warnings.push(
             `${definition.path}: agent ${definition.name} lists agents, but ${by} takes delegation away, so it cannot start them. Add delegate_agent to tools, or remove agents.`,

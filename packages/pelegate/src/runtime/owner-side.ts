@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { CHILD_TOOLS } from "../child-tools/registry.ts";
 import { asLeaf, definitionDelegationEnabled } from "../definitions/agent-definitions.ts";
+import { translateNeutral } from "../definitions/neutral-definitions.ts";
 import { KINDS } from "../kinds/registry.ts";
 import type { AgentDefinition, DefinitionCatalog, OwnerTools } from "../ports/definitions.ts";
 import type { OwnAuthority } from "../ports/approval.ts";
@@ -346,6 +347,7 @@ export class OwnerSide {
       ownerEnv: deps.env,
       ...(deps.extensionPath === undefined ? {} : { extensionPath: deps.extensionPath }),
       claudeRuntime: { nodePath: process.execPath, mainPath: deps.claudeMainPath },
+      translate: translateNeutral,
       asLeaf,
       delegationEnabled: definitionDelegationEnabled,
       ownerModel: input.ownerModel,

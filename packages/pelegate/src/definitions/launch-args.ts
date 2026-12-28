@@ -43,6 +43,10 @@ export function definitionLaunchArgs(
 ): string[] {
   const { frontmatter } = definition;
   if (frontmatter.harness === "claude") return claudeLaunchArgs(definition, input);
+  if (frontmatter.harness === "any")
+    throw new Error(
+      `agent ${definition.name}: harness any reached the launch arguments untranslated. Report this as a bug; set harness: pi in the definition meanwhile.`,
+    );
   const args: string[] = [];
   const model = input.model ?? configuredModel(frontmatter);
   if (model !== undefined) args.push("--model", model);

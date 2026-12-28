@@ -10,7 +10,7 @@ Owner tools are available to a top-level session and to any child whose depth is
 
 ### `delegate_agent`
 
-Purpose: start one fresh, bounded assignment in its own `hc` terminal, running a new session from an agent definition. A definition runs on the harness its frontmatter names: pi by default, or Claude Code with `harness: claude`; `list_agents` shows it. The agent runs asynchronously; its result and any questions arrive as messages, so the caller must not poll.
+Purpose: start one fresh, bounded assignment in its own `hc` terminal, running a new session from an agent definition. A definition runs on the harness its frontmatter names: pi by default, or Claude Code with `harness: claude`; `harness: any` runs on pi for now ([usage](usage.md#definitions-for-either-harness)). `list_agents` shows it. The agent runs asynchronously; its result and any questions arrive as messages, so the caller must not poll.
 
 Parameters:
 
@@ -26,7 +26,7 @@ Result: a confirmation naming the definition and label, one `model:` line with t
 
 Once the caller has received the agent's result, pelegate closes the agent's terminal by itself (`delegation.closeOnResult`, after `delegation.closeOnResultDelayMs`), together with any descendant still live. The mailbox, evidence and pi session file stay, so `read_evidence` keeps working and `resume_agent` continues the agent in a fresh terminal; that is how to follow up on a finished agent.
 
-Failure cases: an empty `task` or `definition`, or a malformed `label` or `thinking` value (`invalid_request`); `model`, `thinking` or `cwd` sent while their setting is off, a `model` that matches no `delegation.allowedAgentModels` entry, `cwd` from a child, or a definition that a child's own `agents` list does not name (`not_allowed`); a definition, `model` or `thinking` that Claude Code cannot honour, for a `harness: claude` definition (`launch_failed`, naming each field with its fix); an unknown definition (`not_found`); the depth limit (`depth_exceeded`); the per-owner or per-scope agent cap (`capacity`); a label already used by a live agent (`label_taken`); `hc` not running or incompatible (`hc_unavailable`); a child that failed to start or did not report in time (`launch_failed`, `startup_timeout`), after which the launch is rolled back; a call from a child whose own context is retired while `delegation.contextRetirement` is on and its assignment is active (`retired`); and an aborted call (`aborted`), also rolled back.
+Failure cases: an empty `task` or `definition`, or a malformed `label` or `thinking` value (`invalid_request`); `model`, `thinking` or `cwd` sent while their setting is off, a `model` that matches no `delegation.allowedAgentModels` entry, `cwd` from a child, or a definition that a child's own `agents` list does not name (`not_allowed`); a definition, `model` or `thinking` that Claude Code cannot honour, for a `harness: claude` definition (`launch_failed`, naming each field with its fix); a `harness: any` definition that breaks one of its rules (`launch_failed`, likewise); an unknown definition (`not_found`); the depth limit (`depth_exceeded`); the per-owner or per-scope agent cap (`capacity`); a label already used by a live agent (`label_taken`); `hc` not running or incompatible (`hc_unavailable`); a child that failed to start or did not report in time (`launch_failed`, `startup_timeout`), after which the launch is rolled back; a call from a child whose own context is retired while `delegation.contextRetirement` is on and its assignment is active (`retired`); and an aborted call (`aborted`), also rolled back.
 
 ### `resume_agent`
 
@@ -162,7 +162,7 @@ Parameters:
 
 - `include_finished` (boolean, optional): also list finished agents.
 
-Result: one line per agent (an agent waiting on a tool call shows `awaiting-approval: <tool> (approval <id>, <time> left)`; with its usage, and its usage with descendants when that differs, when published) and per enabled definition (name, origin only when it is not `global`, harness `pi` or `claude`, model when set; the structured result lists each definition as `{ name, harness }`), with the disabled definitions named on one line, a line such as `3 finished hidden; call list_agents with include_finished: true to see them` when some are hidden, the permitted models when applicable, and warnings such as unreadable mailboxes or definition files that were skipped.
+Result: one line per agent (an agent waiting on a tool call shows `awaiting-approval: <tool> (approval <id>, <time> left)`; with its usage, and its usage with descendants when that differs, when published) and per enabled definition (name, origin only when it is not `global`, harness `pi`, `claude` or `any (runs on pi)`, model when set; the structured result lists each definition as `{ name, harness }`), with the disabled definitions named on one line, a line such as `3 finished hidden; call list_agents with include_finished: true to see them` when some are hidden, the permitted models when applicable, and warnings such as unreadable mailboxes or definition files that were skipped.
 
 Failure cases: `hc` or the store unreadable (`hc_unavailable`, `io`); the listing still names what could be read where it can.
 
