@@ -575,6 +575,8 @@ export class Delegation implements DelegationService {
     signal.throwIfAborted();
     if (!found) {
       const listing = await catalog.list(cwd, signal);
+      const why = listing.refused?.get(name);
+      if (why) return fail("not_allowed", why.cause, why.action, { definition: name });
       const names = listing.definitions
         .filter((d) => d.frontmatter.enabled !== false)
         .map((d) => d.name);

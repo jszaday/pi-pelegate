@@ -1357,3 +1357,17 @@ test("a pi child whose screen shows that phrase is not treated as a trust failur
   world.svc.dispose();
   await pending;
 });
+
+test("a name whose override was not applied is refused with its cause and action", async (t) => {
+  const world = await newWorld(t);
+  const list = world.catalog.list.bind(world.catalog);
+  world.catalog.list = async () => ({
+    ...(await list()),
+    refused: new Map([["narrowed", { cause: "the override is broken", action: "fix the file" }]]),
+  });
+  const refused = expectFailure(await delegate(world, { definition: "narrowed" }), "not_allowed");
+  assert.equal(refused.message, "the override is broken");
+  assert.equal(refused.action, "fix the file");
+  assert.equal(world.runs.length, 0);
+  expectFailure(await delegate(world, { definition: "nobody" }), "not_found");
+});

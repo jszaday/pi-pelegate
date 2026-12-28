@@ -107,6 +107,11 @@ export interface DefinitionListing {
   definitions: ResolvedDefinition[];
   /** Cause-and-action messages for files that were skipped. */
   warnings: string[];
+  /**
+   * Names left out of `definitions` because a file over one of them could not be applied, and why;
+   * absent when there are none.
+   */
+  refused?: ReadonlyMap<string, DefinitionRefusal>;
 }
 
 export interface LaunchPlanOptions {
