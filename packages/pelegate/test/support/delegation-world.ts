@@ -171,6 +171,11 @@ export class DelegationWorld {
   readonly sessions = new FakeSessions();
   readonly dirs = new Set([WORK_DIR]);
   readonly commands = new Map([["pi", PI_PATH]]);
+  /** What `runCommand` answers, and every command it was asked to run. */
+  commandResult: Awaited<ReturnType<LaunchHost["runCommand"]>> = { ok: true, stdout: "[]" };
+  readonly commandRuns: Parameters<LaunchHost["runCommand"]>[0][] =
+    []; /** What `readClaudeSettings` answers. */
+  settingsResult: Awaited<ReturnType<LaunchHost["readClaudeSettings"]>> = { ok: true, files: [] };
   /** Every terminal.run request. */
   readonly runs: HcRunParams[] = [];
   child: ChildMode = "ready";
@@ -290,6 +295,11 @@ export class DelegationWorld {
     const host: LaunchHost = {
       resolveCommand: async (command) => this.commands.get(command),
       pathKind: async (path) => (this.dirs.has(path) ? "directory" : "missing"),
+      runCommand: async (request) => {
+        this.commandRuns.push(request);
+        return this.commandResult;
+      },
+      readClaudeSettings: async () => this.settingsResult,
     };
     this.deps = {
       ...w.deps,

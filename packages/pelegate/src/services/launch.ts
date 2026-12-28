@@ -49,6 +49,31 @@ export interface LaunchHost {
   resolveCommand(command: string, signal?: AbortSignal): Promise<string | undefined>;
   /** What exists at an absolute path, after resolving links. */
   pathKind(path: string, signal?: AbortSignal): Promise<"file" | "directory" | "missing" | "other">;
+  /**
+   * Runs an executable to its end, with exactly `env`, and returns what it printed, or why it did
+   * not succeed. Throws only when `signal` aborts.
+   */
+  runCommand(
+    request: {
+      file: string;
+      args: readonly string[];
+      cwd: string;
+      env: Env;
+      timeoutMs: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<{ ok: true; stdout: string } | { ok: false; reason: string }>;
+  /**
+   * The texts of the Claude Code settings files that apply in `cwd` with `env`, missing ones left
+   * out; or the file that exists and cannot be read. Throws only when `signal` aborts.
+   */
+  readClaudeSettings(
+    request: { cwd: string; env: Env },
+    signal?: AbortSignal,
+  ): Promise<
+    | { ok: true; files: { path: string; text: string }[] }
+    | { ok: false; path: string; reason: string }
+  >;
 }
 
 export type LaunchSession =
@@ -84,6 +109,8 @@ export interface LaunchInput {
   harness?: "pi" | "claude";
   /** Claude harness only: the node and `main.ts` paths its hooks and MCP server run. */
   claudeRuntime?: ClaudeRuntimePaths;
+  /** Claude harness only: the child's `enabledPlugins` (services/claude-plugins.ts). */
+  claudePlugins?: Readonly<Record<string, boolean>>;
   /**
    * Absolute path of the pi extension entry, passed to a pi child as `--extension`. Absent: the
    * flag is omitted and the child relies on pi's own configuration to load the extension.
@@ -182,7 +209,12 @@ function sessionArgs(session: LaunchSession): string[] {
  * The environment variables a child gets from the owner: the passthrough allowlist, then the pi
  * variables, then the contract (later entries win). Returns the record and notes.
  */
-export function childEnv(input: LaunchInput): { env: Record<string, string>; warnings: string[] } {
+export function childEnv(
+  input: Pick<LaunchInput, "settings" | "harness" | "ownerEnv" | "dataRoot" | "agentDir"> & {
+    /** Absent for a command run for a child before it exists: it gets no launch contract. */
+    contract?: LaunchContract;
+  },
+): { env: Record<string, string>; warnings: string[] } {
   const { launch } = input.settings;
   const warnings: string[] = [];
   const reserved = new Set(launch.keepTerminalEnv);
@@ -211,7 +243,7 @@ export function childEnv(input: LaunchInput): { env: Record<string, string>; war
     env.PI_PROGRAM_STATUS = "1";
     env.PI_SUBAGENT_CHILD = "1";
   }
-  Object.assign(env, contractEnv(input.contract));
+  if (input.contract) Object.assign(env, contractEnv(input.contract));
   // The user's own value wins, whatever launch.envPassthrough says; a Claude child, which runs no
   // pi-bg, only carries it on to the children it delegates.
   const leftovers = input.ownerEnv[PI_BG_LEFTOVERS_ENV] || (claude ? undefined : "stop");
@@ -225,14 +257,15 @@ export function buildLaunch(input: LaunchInput): LaunchBuild {
   const modelFromPlan = input.definitionArgs.includes("--model");
   let piArgs: string[];
   if (input.harness === "claude") {
-    if (input.session.mode !== "fresh" || !input.claudeRuntime)
+    if (input.session.mode !== "fresh" || !input.claudeRuntime || !input.claudePlugins)
       throw new Error(
-        "A Claude child launches fresh with the node and main.ts paths; resume of Claude children is not supported (TODO(#67)). This is an internal error: report it.",
+        "A Claude child launches fresh with the node and main.ts paths and its plugin choice; resume of Claude children is not supported (TODO(#67)). This is an internal error: report it.",
       );
     piArgs = claudeArgs({
       sessionId: input.session.sessionId,
       name: input.contract.label,
       paths: input.claudeRuntime,
+      enabledPlugins: input.claudePlugins,
       ...(input.ownerModel === undefined ? {} : { ownerModel: input.ownerModel }),
       definitionArgs: input.definitionArgs,
       allowedDefinitions: input.contract.allowedDefinitions,

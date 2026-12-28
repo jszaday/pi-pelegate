@@ -80,7 +80,9 @@ import type {
 import { serializeSettings } from "../settings/resolve.ts";
 // TODO(#82): P3. Imports Claude Code launch code into the neutral services (see services/launch.ts).
 import { looksLikeClaudeTrustPrompt, type ClaudeRuntimePaths } from "../core/claude-launch.ts";
-import { buildLaunch, type LaunchHost } from "./launch.ts";
+import { refusedClaudeFlag } from "../kinds/claude-plugins.ts";
+import { claudePlugins, type ClaudePlugins } from "./claude-plugins.ts";
+import { buildLaunch, childEnv, type LaunchHost } from "./launch.ts";
 import { isAbortError } from "./shared/abort.ts";
 import {
   isSizeLimitError,
@@ -222,6 +224,8 @@ interface Reserved {
   requestId: string;
   sessionId: string;
   plan: LaunchPlan;
+  /** A Claude child's plugin choice. */
+  enabledPlugins?: Record<string, boolean>;
   /** The owner's model, injected as `--model` into a fresh launch whose plan names none. */
   ownerModel?: string;
   /** Where the model came from; persisted in the run record. */
@@ -883,6 +887,20 @@ export class Delegation implements DelegationService {
           : "Install pi, or set launch.piCommand in your global pelegate settings to its absolute path.",
         { command },
       );
+    const flag = claude ? refusedClaudeFlag(settings.launch.extraArgs) : undefined;
+    if (flag !== undefined)
+      return fail(
+        "launch_failed",
+        `Agent ${target.definition.name} was not started: launch.extraArgs has ${flag}, which pelegate does not pass to a Claude Code child, because it would change the settings and plugins the child gets.`,
+        `Remove ${flag} from launch.extraArgs in your global pelegate settings.`,
+        { definition: target.definition.name },
+      );
+    // Listed beside the planning, and awaited after it, so that a bad definition is named first.
+    const unplanned = new AbortController();
+    const listing = claude
+      ? this.#listPlugins(target, piPath, AbortSignal.any([signal, unplanned.signal]))
+      : undefined;
+    listing?.catch(() => {});
     let plan: LaunchPlan;
     try {
       const planWith = (thinking: string | undefined) =>
@@ -908,6 +926,7 @@ export class Delegation implements DelegationService {
         plan = await planWith(undefined);
       }
     } catch (error) {
+      unplanned.abort();
       if (isAbortError(error) || signal.aborted) throw error;
       const message = errorText(error);
       return message.startsWith("Model override")
@@ -929,6 +948,23 @@ export class Delegation implements DelegationService {
     // pi restores a session's model when it reopens the file, so a definition edit takes effect.
     if (target.keepModel !== undefined)
       plan = { ...plan, args: [...plan.args, "--model", target.keepModel] };
+    let enabledPlugins: Record<string, boolean> | undefined;
+    if (listing) {
+      let plugins: ClaudePlugins;
+      try {
+        plugins = await listing;
+      } catch (error) {
+        await this.#disposePlan(plan);
+        throw error;
+      }
+      if (!plugins.ok) {
+        await this.#disposePlan(plan);
+        return fail("launch_failed", plugins.message, plugins.action, {
+          definition: target.definition.name,
+        });
+      }
+      enabledPlugins = plugins.enabledPlugins;
+    }
     let reservation: Outcome<Reserved>;
     try {
       signal.throwIfAborted();
@@ -941,7 +977,34 @@ export class Delegation implements DelegationService {
       await this.#disposePlan(plan);
       return reservation;
     }
+    if (enabledPlugins) reservation.value.enabledPlugins = enabledPlugins;
     return this.#runAndWait(reservation.value, piPath, signal);
+  }
+
+  /** The Claude Code plugins of a child about to start, asked with its executable, folder and env. */
+  #listPlugins(target: LaunchTarget, command: string, signal: AbortSignal): Promise<ClaudePlugins> {
+    const { settings, ownerEnv, identity, host } = this.#d;
+    const { env } = childEnv({
+      settings,
+      harness: "claude",
+      ownerEnv,
+      dataRoot: identity.dataRoot,
+      agentDir: identity.agentDir,
+    });
+    const { plugins } = target.definition.frontmatter;
+    return claudePlugins(
+      host,
+      {
+        definition: target.definition.name,
+        ...(plugins === undefined ? {} : { wanted: plugins }),
+        command,
+        cwd: target.cwd,
+        // Without launch.cleanEnv the child also has what the owner and the hc core have.
+        env: settings.launch.cleanEnv ? env : { ...ownerEnv, ...env },
+        timeoutMs: settings.launch.pluginListTimeoutMs,
+      },
+      signal,
+    );
   }
 
   async #disposePlan(plan: LaunchPlan): Promise<void> {
@@ -1294,7 +1357,11 @@ export class Delegation implements DelegationService {
         settings,
         piPath,
         ...(target.definition.frontmatter.harness === "claude"
-          ? { harness: "claude" as const, claudeRuntime: this.#d.claudeRuntime! }
+          ? {
+              harness: "claude" as const,
+              claudeRuntime: this.#d.claudeRuntime!,
+              ...(r.enabledPlugins ? { claudePlugins: r.enabledPlugins } : {}),
+            }
           : {}),
         ...(extensionPath === undefined ? {} : { extensionPath }),
         session:

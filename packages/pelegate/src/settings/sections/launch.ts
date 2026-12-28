@@ -65,6 +65,13 @@ export const launchSection = section({
     description:
       "Polling interval for terminal status while the event connection is down, and for the wait between interrupt and kill when stopping an agent (delegation.stopGraceMs).",
   }),
+  pluginListTimeoutMs: ms({
+    default: 30000,
+    minimum: 100,
+    maximum: 600000,
+    description:
+      "Time `claude plugin list --json` may take before a Claude Code child is started. A listing that takes longer refuses the launch, because pelegate could not turn the plugins off.",
+  }),
   diagnosticBytes: bytes({
     default: 8192,
     minimum: 256,

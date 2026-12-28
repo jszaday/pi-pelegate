@@ -391,6 +391,7 @@ const claudeInput = (patch: Partial<LaunchInput> = {}, launch: Record<string, un
       piPath: "/opt/claude/bin/claude",
       harness: "claude",
       claudeRuntime: claudePaths,
+      claudePlugins: {},
       ...patch,
     },
     launch,
@@ -422,6 +423,8 @@ test("a claude launch builds the frozen argv, with inline JSON that parses back 
     timeout: 3600,
   };
   assert.deepEqual(JSON.parse(a[6]!), {
+    enabledPlugins: {},
+    syncClaudeAiPlugins: false,
     hooks: {
       SessionStart: [{ hooks: [rewake] }],
       UserPromptSubmit: [
@@ -595,6 +598,13 @@ test("#470: a pi child is named by its label, fresh and resumed, so its terminal
     assert.equal(argv[argv.indexOf("--name") + 1], "titled");
     assert.ok(argv.indexOf("--name") < argv.indexOf("--"));
   }
+});
+
+test("a claude launch without its plugin choice is refused rather than started with plugins on", () => {
+  assert.throws(
+    () => buildLaunch({ ...claudeInput(), claudePlugins: undefined }),
+    /plugin choice.*report it/,
+  );
 });
 
 test("#470: a claude child is named by its label, so its terminal title shows it", () => {

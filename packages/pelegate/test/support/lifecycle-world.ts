@@ -413,6 +413,8 @@ export class LifecycleWorld {
             : undefined,
       pathKind: async (path) =>
         path === WORK_DIR || path === this.sessionDir ? "directory" : "missing",
+      runCommand: async () => ({ ok: true, stdout: "[]" }),
+      readClaudeSettings: async () => ({ ok: true, files: [] }),
     };
     return {
       ...this.w.deps,

@@ -35,7 +35,7 @@ import {
   withDefaults,
 } from "./agent-definitions.ts";
 import { claudeDefinitionProblems, claudeInheritedModel } from "./claude-launch-args.ts";
-import { definitionLaunchArgs } from "./launch-args.ts";
+import { definitionLaunchArgs, piDefinitionProblems } from "./launch-args.ts";
 import { assertModelOverrideAllowed } from "./model-overrides.ts";
 import { translateNeutral } from "./neutral-definitions.ts";
 import { piToolRemovals } from "./pi-tool-removals.ts";
@@ -298,6 +298,10 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
       const { problems, warnings: unknown } = judge(entry.definition);
       report(entry, problems, new Set(judge(asLeaf(entry.definition)).problems));
       warnings.push(...unknown.map((warning) => `${entry.source.path}: ${warning}`));
+    }
+    for (const entry of runnable) {
+      const problems = piDefinitionProblems(entry.definition);
+      report(entry, problems, new Set(problems));
     }
     for (const definition of effective.filter(definitionEnabled)) {
       const { agents, noTools, tools, excludeTools } = definition.frontmatter;

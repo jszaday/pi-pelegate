@@ -22,8 +22,13 @@ export function shellQuote(word: string): string {
 /**
  * The `--settings` JSON: SessionStart arms `hook rewake`; Stop runs `hook stop`, then `hook rewake`;
  * UserPromptSubmit runs `hook prompt` and, beside it, `hook rewake`, so a typed prompt arms a wait.
+ * `enabledPlugins` outranks the user's and the project's settings id by id, and
+ * `syncClaudeAiPlugins: false` keeps plugins synced from claude.ai out (#68).
  */
-export function claudeSettings(paths: ClaudeRuntimePaths): object {
+export function claudeSettings(
+  paths: ClaudeRuntimePaths,
+  enabledPlugins: Readonly<Record<string, boolean>>,
+): object {
   const base = `${shellQuote(paths.nodePath)} ${shellQuote(paths.mainPath)}`;
   const rewake = {
     type: "command",
@@ -32,6 +37,8 @@ export function claudeSettings(paths: ClaudeRuntimePaths): object {
     timeout: HOOK_TIMEOUT_SECONDS,
   };
   return {
+    enabledPlugins,
+    syncClaudeAiPlugins: false,
     hooks: {
       SessionStart: [{ hooks: [rewake] }],
       UserPromptSubmit: [
@@ -133,6 +140,8 @@ export function claudeArgs(input: {
   /** The display name, which Claude Code also puts in the terminal title (#470): the agent label. */
   name: string;
   paths: ClaudeRuntimePaths;
+  /** The plugins turned on (the definition's) and off (the other installed ones). */
+  enabledPlugins: Readonly<Record<string, boolean>>;
   /** Added as `--model` unless the definition args already carry one; in Claude Code's spelling. */
   ownerModel?: string;
   definitionArgs: readonly string[];
@@ -152,7 +161,7 @@ export function claudeArgs(input: {
     "--name",
     input.name,
     "--settings",
-    JSON.stringify(claudeSettings(input.paths)),
+    JSON.stringify(claudeSettings(input.paths, input.enabledPlugins)),
     "--mcp-config",
     JSON.stringify(childMcpConfig(input.paths)),
     "--strict-mcp-config",

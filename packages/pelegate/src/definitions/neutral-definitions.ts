@@ -264,10 +264,18 @@ export function translateNeutral(
   }
   const problems = neutralProblems(definition, namePrefix);
   if (problems.length > 0) return { problems };
-  const { agents, piTools: _pi, claudeTools: _claude, ...frontmatter } = definition.frontmatter;
+  // `plugins` is Claude Code's alone: on pi a neutral definition's list is ignored.
+  const {
+    agents,
+    plugins,
+    piTools: _pi,
+    claudeTools: _claude,
+    ...frontmatter
+  } = definition.frontmatter;
   const chosen: DefinitionFrontmatter = {
     ...frontmatter,
     harness,
+    ...(plugins !== undefined && harness === "claude" ? { plugins } : {}),
     ...(agents !== undefined && definitionDelegationEnabled(definition) ? { agents } : {}),
   };
   const shells = takesBashAway(definition) ? OTHER_SHELLS[harness] : [];

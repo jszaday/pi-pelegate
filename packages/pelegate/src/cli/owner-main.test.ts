@@ -128,6 +128,8 @@ function fixture(t: TestContext, options: { projectTrusted?: boolean; terminalId
       resolveCommand: async (command) =>
         command === "pi" ? PI : command === "claude" ? CLAUDE : undefined,
       pathKind: async (path) => (path === cwd ? "directory" : "missing"),
+      runCommand: async () => ({ ok: true, stdout: "[]" }),
+      readClaudeSettings: async () => ({ ok: true, files: [] }),
     },
     agentDir,
     cwd,
