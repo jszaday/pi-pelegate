@@ -40,6 +40,8 @@ export const launchSection = section({
       "XDG_CONFIG_HOME",
       "XDG_DATA_HOME",
       "XDG_CACHE_HOME",
+      // The host identifier lives under it: without it a child counts as another machine.
+      "XDG_STATE_HOME",
     ],
     description:
       "Environment variable names or simple * globs forwarded from the owner into each child terminal (hc gives children the core's environment, not the caller's). Never project-overridable: it can leak secrets to a child.",
