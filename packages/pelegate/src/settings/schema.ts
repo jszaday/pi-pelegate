@@ -12,6 +12,7 @@ import { mailboxSection } from "./sections/mailbox.ts";
 import { peersSection } from "./sections/peers.ts";
 import { runtimeSection } from "./sections/runtime.ts";
 import { toolsSection } from "./sections/tools.ts";
+import { traceSection } from "./sections/trace.ts";
 import { transcriptSection } from "./sections/transcript.ts";
 import { uiSection } from "./sections/ui.ts";
 
@@ -36,6 +37,7 @@ export const SettingsSchema = Type.Object(
     lock: lockSection,
     tools: toolsSection,
     runtime: runtimeSection,
+    trace: traceSection,
   },
   { additionalProperties: false },
 );
@@ -94,7 +96,7 @@ export const DEFAULTS: Settings = (() => {
 
 /**
  * `lesser <= greater`, or `lesser < greater` when `strict`; `lesser + reserve <= greater` with a
- * `reserve`; in full, `lesser * factor + reserve <= greater` (`constraintNeed`).
+ * `reserve`; in full, `lesser * factor * timesKey + reserve <= greater` (`constraintNeed`).
  */
 interface ConstraintBase {
   lesser: string;
@@ -110,6 +112,11 @@ interface ConstraintBase {
   lesserOnly?: true;
   /** The lesser value counts this many times: `lesser * factor + reserve <= greater`. Default 1. */
   factor?: number;
+  /**
+   * A third key whose value multiplies the lesser one, where the count is itself a setting. A broken
+   * rule resets it like the other two. Not supported with `adjust`.
+   */
+  timesKey?: string;
 }
 
 /**
@@ -134,9 +141,17 @@ export const APPROVAL_RECORD_RESERVE_BYTES = 2048;
  */
 export const JOURNAL_FRAME_PREFIX_RESERVE_BYTES = 20;
 
+/**
+ * Room a trace reader needs above `trace.fileMaxBytes`: a file may pass that size by one batch and
+ * starts with a head. 256 KiB holds the largest batch (512 records of up to 384 bytes, 192 KiB) and
+ * a 64 KiB head; both sizes are estimates.
+ */
+export const TRACE_READ_RESERVE_BYTES = 262144;
+
 /** The value `c.greater` must reach (or exceed, when strict), given a reader of the other values. */
 export function constraintNeed(c: Constraint, value: (key: string) => number): number {
-  return value(c.lesser) * (c.factor ?? 1) + (c.reserve ?? 0);
+  const times = (c.factor ?? 1) * (c.timesKey ? value(c.timesKey) : 1);
+  return value(c.lesser) * times + (c.reserve ?? 0);
 }
 
 export const CONSTRAINTS: readonly Constraint[] = [
@@ -198,4 +213,20 @@ export const CONSTRAINTS: readonly Constraint[] = [
     greater: "journal.foreignSeriesRetentionMs",
     adjust: "greater",
   },
+  // Trace rules (docs/design-trace.md sections 3, 4 and 8).
+  { lesser: "trace.batchMax", greater: "trace.bufferMax" },
+  // readMaxBytes must be at least fileMaxBytes + 256 KiB, the room for one batch and a head.
+  {
+    lesser: "trace.fileMaxBytes",
+    greater: "trace.readMaxBytes",
+    reserve: TRACE_READ_RESERVE_BYTES,
+  },
+  // One process's full window: fileMaxBytes x filesPerProcess. After the rule above, because a
+  // reset here only returns fileMaxBytes to its default, which every readMaxBytes admits.
+  {
+    lesser: "trace.fileMaxBytes",
+    greater: "trace.totalMaxBytes",
+    timesKey: "trace.filesPerProcess",
+  },
+  { lesser: "trace.sweepMs", greater: "trace.maxAgeMs", strict: true },
 ];
