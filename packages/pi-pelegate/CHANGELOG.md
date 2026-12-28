@@ -4,7 +4,11 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-28
+
 One definition file can now serve both pi and Claude Code, and you choose the harness when you start the agent. Claude Code children can start agents of their own, you can see a Claude Code session's agents in its status line, and `pelegate trace` shows why something was slow. Claude Code definitions are now applied strictly (listed tools run without asking), and children by default load no plugins on Claude Code and leave no background processes behind on pi. Many cases of lost, doubled or late messages are fixed.
+
+**Security:** before this version an agent could load and run the extensions, skills and agent definitions of a project that you do not trust. Upgrade before you start agents in a repository that you do not know; see project trust below (#530).
 
 ### Upgrading
 
