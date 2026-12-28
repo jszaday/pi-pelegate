@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { settingsWith } from "../../test/support/store-fixtures.ts";
-import { approvalToolsFromEnv, APPROVAL_TOOLS_ENV as READER_ENV } from "../adapters/env-reader.ts";
+import {
+  approvalToolsFromEnv,
+  APPROVAL_TOOLS_ENV as READER_ENV,
+  EXTRA_TOOLS_ENV as EXTRA_READER_ENV,
+  extraToolsFromEnv,
+} from "../adapters/env-reader.ts";
 import { CLAUDE_CHILD_DELEGATION, CLAUDE_CHILD_PREAMBLE } from "../core/claude-launch.ts";
 import { hasLaunchMarker, launchModel, PI_LAUNCH_MARKER } from "../core/launch-args.ts";
 import {
@@ -11,6 +16,7 @@ import {
   contractEnv,
   APPROVAL_TOOLS_ENV,
   ENV_PROGRAM,
+  EXTRA_TOOLS_ENV,
   matchesEnvPattern,
   type LaunchContract,
   type LaunchInput,
@@ -564,6 +570,17 @@ test("approval tools off: no variable is set, so a child's environment is what i
     "bash",
     "write",
   ]);
+});
+
+test("extra tools: the contract env carries the names, and the child reads exactly them", () => {
+  assert.equal(EXTRA_TOOLS_ENV, EXTRA_READER_ENV, "the writer and the reader name one variable");
+  const env = contractEnv({ ...contract, extraTools: ["ls", "mcp__srv__t"] });
+  assert.deepEqual(extraToolsFromEnv(env), ["ls", "mcp__srv__t"]);
+  for (const extraTools of [undefined, []]) {
+    const off = contractEnv({ ...contract, ...(extraTools ? { extraTools } : {}) });
+    assert.equal(EXTRA_TOOLS_ENV in off, false);
+    assert.deepEqual(extraToolsFromEnv(off), []);
+  }
 });
 
 test("#470: a pi child is named by its label, fresh and resumed, so its terminal title shows it", () => {

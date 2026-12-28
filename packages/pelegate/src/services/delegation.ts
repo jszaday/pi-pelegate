@@ -134,7 +134,7 @@ export interface DelegationDeps extends CommonDeps {
   /** The node and `src/cli/main.ts` paths a Claude child's hooks and MCP server run; required to launch `harness: claude`. */
   claudeRuntime?: ClaudeRuntimePaths;
   /** definitions/ `translateNeutral`: `harness: any` becomes `harness` before any limit or launch. */
-  translate(definition: AgentDefinition, harness: Harness): Translation;
+  translate(definition: AgentDefinition, harness: Harness, namePrefix?: string): Translation;
   /** definitions/ `asLeaf`: the definition as it must run at the depth limit (D2). */
   asLeaf(definition: AgentDefinition): AgentDefinition;
   /** definitions/ `definitionDelegationEnabled`: it lists agents and keeps delegate_agent. */
@@ -580,7 +580,7 @@ export class Delegation implements DelegationService {
       );
     const harness =
       declared === "any" ? (stored ?? requested ?? settings.delegation.defaultHarness) : declared;
-    const translation = this.#d.translate(found, harness);
+    const translation = this.#d.translate(found, harness, settings.tools.namePrefix);
     if ("problems" in translation)
       return fail(
         "launch_failed",
@@ -1314,6 +1314,7 @@ export class Delegation implements DelegationService {
           definition: target.definition.name,
           allowedDefinitions: this.#startable(target.definition),
           ...(r.plan.approvalTools === undefined ? {} : { approvalTools: r.plan.approvalTools }),
+          ...(r.plan.extraTools === undefined ? {} : { extraTools: r.plan.extraTools }),
         },
         agentDir: identity.agentDir,
         dataRoot: identity.dataRoot,

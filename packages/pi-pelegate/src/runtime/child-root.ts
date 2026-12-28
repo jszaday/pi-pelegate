@@ -59,7 +59,11 @@ import { fail } from "@jszaday/pelegate/services/shared/outcome";
 import { COMMON_TOOLS } from "@jszaday/pelegate/tools/common-registry";
 import { TOOLS } from "@jszaday/pelegate/tools/registry";
 import { createChildStatusWidget, type StatusWidgetController } from "../ui/index.ts";
-import { approvalToolsFromEnv, parseChildIdentity } from "@jszaday/pelegate/adapters/env-reader";
+import {
+  approvalToolsFromEnv,
+  extraToolsFromEnv,
+  parseChildIdentity,
+} from "@jszaday/pelegate/adapters/env-reader";
 import type { ProcessJournal } from "@jszaday/pelegate/store/journal-notifier";
 import { ownerTraceSettings } from "@jszaday/pelegate/store/trace-root";
 import { installLeftoverNotice, type NoticeHost } from "../adapters/pi-bg-leftovers.ts";
@@ -217,6 +221,24 @@ export function installChildRoot(pi: PiRootHost, deps: ChildRootDeps): void {
   // running, and is not registered at all when no tool is gated.
   const gatedTools = approvalToolsFromEnv(deps.env);
   installToolApprovalGate(pi, gatedTools, () => state?.parts.runtime);
+
+  // #472: at the first turn, not at start: pi awaits every session_start and before_agent_start
+  // handler first, so tools registered there are present. Later ones cannot be waited for.
+  const extraTools = extraToolsFromEnv(deps.env);
+  // What the first turn lacked. The runtime sends it once, at this turn or a later one.
+  let missing: string[] | undefined;
+  if (extraTools.length > 0)
+    pi.on("agent_start", () => {
+      if (!missing) {
+        const has = new Set(pi.getAllTools().map((tool) => tool.name));
+        missing = extraTools.filter((name) => !has.has(name));
+      }
+      void state?.parts.runtime?.reportMissingTools(missing).catch((error: unknown) => {
+        state?.logger.warn("child-root: missing piTools could not be reported", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    });
 
   // #155: another source may have taken one of pelegate's tool names since the tools were registered.
   pi.on("agent_start", () => {

@@ -408,3 +408,17 @@ test("#367: once the launch turn's run started, the slot no longer holds deliver
     "both in one pass",
   );
 });
+
+test("#472: missing piTools are reported once, when there is an assignment to carry them", async (t) => {
+  const fx = await fixture(t, { start: false });
+  const sent = () => fx.w.store.list(fx.mailbox, ["ownerMessage"]).length;
+  await fx.rt.reportMissingTools(["no_such"]);
+  assert.equal(sent(), 0, "not started: nothing sent");
+  ready(await fx.rt.start());
+  await settleUntil(() => fx.state().activeRequestId !== undefined);
+  await fx.rt.reportMissingTools([]);
+  assert.equal(sent(), 0);
+  await Promise.all([fx.rt.reportMissingTools(["no_such"]), fx.rt.reportMissingTools(["no_such"])]);
+  await fx.rt.reportMissingTools(["no_such"]);
+  assert.equal(sent(), 1);
+});

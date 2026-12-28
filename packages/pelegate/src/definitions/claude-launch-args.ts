@@ -34,7 +34,11 @@ const SAME_POWER: ReadonlyMap<string, readonly string[]> = new Map([
 const claudeTool = (name: string): string => PI_TOOLS.get(name) ?? name;
 
 /** Tools that wait for a person: Claude Code denies or holds them in an unattended session. */
-const INTERACTIVE_TOOLS: readonly string[] = ["AskUserQuestion", "EnterPlanMode", "ExitPlanMode"];
+export const INTERACTIVE_TOOLS: readonly string[] = [
+  "AskUserQuestion",
+  "EnterPlanMode",
+  "ExitPlanMode",
+];
 
 /**
  * Claude Code's built-in tools in a local session. A list, because Claude Code only warns on its own
@@ -358,6 +362,9 @@ const FIELD_RULES = {
   excludeTools: inToolSelection,
   noTools: inToolSelection,
   noBuiltinTools: inToolSelection,
+  // Refused or merged into `tools` by the translation (neutral-definitions.ts).
+  piTools: neutral,
+  claudeTools: neutral,
   // TODO(#236): P2. A Claude child has no PreToolUse hook mapped to the approval records yet, so
   // approvalTools is refused (running the tool ungated would be the silent alternative).
   approvalTools: ({ frontmatter }) =>

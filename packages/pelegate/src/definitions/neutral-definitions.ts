@@ -9,14 +9,19 @@ import type {
 } from "../ports/definitions.ts";
 import {
   APPROVAL_WILDCARD,
+  approvalToolNames,
   configuredModel,
   DELEGATION_TOOL,
   definitionDelegationEnabled,
+  EXTRA_TOOL_FIELDS,
   isArrayModifier,
+  normalizedToolNames,
+  PELEGATE_TOOLS,
+  removedToolNames,
   VALID_THINKING_LEVELS,
 } from "./agent-definitions.ts";
 // The shared names: pi's, each mapped to the Claude Code tool with the same kind of access.
-import { PI_TOOLS as SHARED_TOOLS } from "./claude-launch-args.ts";
+import { CLAUDE_TOOLS, INTERACTIVE_TOOLS, PI_TOOLS as SHARED_TOOLS } from "./claude-launch-args.ts";
 
 export { SHARED_TOOLS };
 
@@ -24,7 +29,11 @@ export { SHARED_TOOLS };
 export const NOT_SHARED_TOOLS: ReadonlyMap<string, { why: string; instead: string }> = new Map(
   (
     [
-      ["ls", "Claude Code has no such tool", "Write find, which lists files, or remove ls"],
+      [
+        "ls",
+        "Claude Code has no such tool",
+        "Write find, which lists files, add ls to piTools, or remove ls",
+      ],
       ["powershell", "bash is the only shared shell", "Write bash, or remove powershell"],
       ["codemode", "Claude Code's counterpart does not give the same access", "Remove it"],
       ["tool_search", "Claude Code's counterpart does not give the same access", "Remove it"],
@@ -86,7 +95,96 @@ function listedNames(definition: AgentDefinition, field: ListField): Map<string,
   return names;
 }
 
-function neutralProblems(definition: AgentDefinition): string[] {
+type ExtraField = (typeof EXTRA_TOOL_FIELDS)[number];
+
+/** What takes away with `bash`: each harness's other shells. */
+const OTHER_SHELLS: Record<Harness, readonly string[]> = {
+  pi: ["powershell"],
+  claude: ["PowerShell", "Monitor"],
+};
+const OWN_MCP_PREFIX = "mcp__pelegate__";
+const NOT_EXACT = /^[+-]|[*,\s]/u;
+
+/** The extra tools of one harness; a value that is not a list of names counts as none. */
+function extraNames(definition: AgentDefinition, field: ExtraField): string[] {
+  const value: unknown = definition.frontmatter[field];
+  if (!Array.isArray(value)) return [];
+  return [
+    ...new Set((value as unknown[]).filter((v) => typeof v === "string").map((v) => v.trim())),
+  ];
+}
+
+/** Why `name` may not be an extra tool in `field`, else undefined. */
+function extraNameProblem(field: ExtraField, name: string, namePrefix: string): string | undefined {
+  const quoted = JSON.stringify(name);
+  if (name.includes("*")) return `${quoted} is a wildcard. Name each tool exactly.`;
+  if (NOT_EXACT.test(name))
+    return `${quoted} is not one exact tool name. Write one name per entry, without commas or spaces.`;
+  const lower = name.toLowerCase();
+  const shared = [...SHARED_TOOLS].find((pair) =>
+    pair.some((each) => each.toLowerCase() === lower),
+  );
+  if (shared)
+    return `${quoted} is the shared tool ${shared[0]}, which both harnesses have. Write ${shared[0]} in tools instead.`;
+  const own = PELEGATE_TOOLS.flatMap((tool) => removedToolNames(tool, namePrefix));
+  if (lower.startsWith(OWN_MCP_PREFIX) || own.some((tool) => tool.toLowerCase() === lower))
+    return `${quoted} is pelegate's own tool, which pelegate grants by itself. Remove it.`;
+  if (field === "claudeTools" && INTERACTIVE_TOOLS.includes(name))
+    return `${quoted} waits for a person, and nobody answers in a delegated session. Remove it; the agent asks its owner with await_owner.`;
+  if (field === "claudeTools" && !CLAUDE_TOOLS.includes(name)) {
+    const near = CLAUDE_TOOLS.find((tool) => tool.toLowerCase() === lower);
+    return `${quoted} is not a Claude Code tool pelegate knows. ${near ? `Write ${near}, or remove it.` : "Use a Claude Code tool name such as WebFetch, spelled exactly, or remove it."}`;
+  }
+  return undefined;
+}
+
+/** Every rule `piTools` and `claudeTools` break, on either harness. */
+function extraProblems(definition: AgentDefinition, namePrefix: string): [ExtraField, string][] {
+  const problems: [ExtraField, string][] = [];
+  const pinned = definition.frontmatter.harness !== "any";
+  for (const field of EXTRA_TOOL_FIELDS) {
+    const value: unknown = definition.frontmatter[field];
+    for (const edit of definition.removals ?? [])
+      if (edit.field === field && !edit.matched)
+        problems.push([
+          field,
+          `${JSON.stringify(`-${edit.name}`)} removes nothing, so a misspelled name would leave the tool granted. Spell it as the definition it edits does, or remove the entry.`,
+        ]);
+    if (value === undefined) continue;
+    if (
+      !Array.isArray(value) ||
+      (value as unknown[]).some((v) => typeof v !== "string" || v.trim() === "")
+    )
+      problems.push([field, "it must be a list of tool names, such as [name]. Fix or remove it."]);
+    else if (pinned && value.length > 0)
+      problems.push([
+        field,
+        `it is read only with harness any. Remove it, write ${field}: [] to drop an inherited list, or set harness: any.`,
+      ]);
+    else
+      for (const name of extraNames(definition, field)) {
+        const problem = extraNameProblem(field, name, namePrefix);
+        if (problem !== undefined) problems.push([field, problem]);
+      }
+  }
+  if (
+    !pinned &&
+    extraNames(definition, "piTools").includes("powershell") &&
+    approvalToolNames(definition.frontmatter).includes("bash")
+  )
+    problems.push([
+      "piTools",
+      "powershell is a shell, and bash needs approval here, so it would run commands without one. Remove powershell from piTools, or remove bash from approvalTools.",
+    ]);
+  return problems;
+}
+
+/** Whether the definition takes `bash` away, rather than only leaving it out of its list. */
+const takesBashAway = ({ frontmatter, removals = [] }: AgentDefinition): boolean =>
+  normalizedToolNames(frontmatter.excludeTools).includes("bash") ||
+  removals.some(({ field, name }) => field === "tools" && name === "bash");
+
+function neutralProblems(definition: AgentDefinition, namePrefix: string): string[] {
   const { frontmatter } = definition;
   const problems: string[] = [];
   const refuse = (field: string, reason: string) =>
@@ -116,6 +214,7 @@ function neutralProblems(definition: AgentDefinition): string[] {
       "model",
       `${JSON.stringify(model)} is not of the form provider/id without a thinking ending. Write for example anthropic/<model id> and set thinking separately; tier words such as sonnet are not supported yet.`,
     );
+  for (const [field, reason] of extraProblems(definition, namePrefix)) refuse(field, reason);
   return problems;
 }
 
@@ -148,22 +247,48 @@ function forClaude(definition: AgentDefinition, frontmatter: DefinitionFrontmatt
 
 /**
  * The definition as `harness` runs it, or every rule it breaks. A definition of one harness is
- * returned as it is. The delegation decision is taken here, from the composed definition, so that
- * no tool added for one harness can change it: a child that may not delegate loses `agents`.
+ * returned as it is. The delegation decision is taken here, from the composed definition and before
+ * the harness's extra tools are added, so that none of them can change it: a child that may not
+ * delegate loses `agents`.
  */
-export function translateNeutral(definition: AgentDefinition, harness: Harness): Translation {
-  if (definition.frontmatter.harness !== "any") return { definition };
-  const problems = neutralProblems(definition);
+export function translateNeutral(
+  definition: AgentDefinition,
+  harness: Harness,
+  namePrefix = "",
+): Translation {
+  if (definition.frontmatter.harness !== "any") {
+    const problems = extraProblems(definition, namePrefix).map(
+      ([field, reason]) => `agent ${definition.name} field ${field}: ${reason}`,
+    );
+    return problems.length > 0 ? { problems } : { definition };
+  }
+  const problems = neutralProblems(definition, namePrefix);
   if (problems.length > 0) return { problems };
-  const { agents, ...frontmatter } = definition.frontmatter;
+  const { agents, piTools: _pi, claudeTools: _claude, ...frontmatter } = definition.frontmatter;
   const chosen: DefinitionFrontmatter = {
     ...frontmatter,
     harness,
     ...(agents !== undefined && definitionDelegationEnabled(definition) ? { agents } : {}),
   };
-  if (harness !== "claude") return { definition: { ...definition, frontmatter: chosen } };
+  const shells = takesBashAway(definition) ? OTHER_SHELLS[harness] : [];
+  const extras = extraNames(definition, harness === "claude" ? "claudeTools" : "piTools").filter(
+    (name) => !shells.includes(name),
+  );
+  const withExtras = (translated: DefinitionFrontmatter): DefinitionFrontmatter =>
+    extras.length > 0
+      ? { ...translated, tools: [...new Set([...(translated.tools ?? []), ...extras])] }
+      : translated;
+  if (harness !== "claude")
+    return {
+      definition: {
+        ...definition,
+        frontmatter: withExtras(chosen),
+        ...(extras.length > 0 ? { extraTools: extras } : {}),
+      },
+    };
   const claude = forClaude(definition, chosen);
+  const translated = { ...claude, frontmatter: withExtras(claude.frontmatter) };
   // Claude Code is told not to use delegate_agent too, which `agents` alone would ask for.
   const dropped = (agents?.length ?? 0) > 0 && chosen.agents === undefined;
-  return { definition: dropped ? { ...claude, delegationDenied: true } : claude };
+  return { definition: dropped ? { ...translated, delegationDenied: true } : translated };
 }

@@ -60,6 +60,17 @@ export function approvalToolsFromEnv(env: Env): string[] {
     .filter((name) => name !== "");
 }
 
+// Pinned to services/launch.ts by the parity test in services/launch.test.ts ("extra tools: ...").
+export const EXTRA_TOOLS_ENV = "PELEGATE_EXTRA_TOOLS";
+
+/** The `piTools` the owner asked this child to have (#472), comma-separated; none when unset. */
+export function extraToolsFromEnv(env: Env): string[] {
+  return (env[EXTRA_TOOLS_ENV] ?? "")
+    .split(",")
+    .map((name) => name.trim())
+    .filter((name) => name !== "");
+}
+
 /** The override for the root of pelegate's state (mailboxes, peers, evidence, locks). */
 export const DATA_DIR_ENV = "PELEGATE_DATA_DIR";
 
