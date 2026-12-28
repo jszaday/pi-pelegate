@@ -5,6 +5,7 @@ import type {
   AgentDefinition,
   DefinitionFrontmatter,
   Harness,
+  TierChoice,
   Translation,
 } from "../ports/definitions.ts";
 import {
@@ -20,6 +21,7 @@ import {
   removedToolNames,
   VALID_THINKING_LEVELS,
 } from "./agent-definitions.ts";
+import { MODEL_TIERS } from "../settings/sections/delegation.ts";
 // The shared names: pi's, each mapped to the Claude Code tool with the same kind of access.
 import { CLAUDE_TOOLS, INTERACTIVE_TOOLS, PI_TOOLS as SHARED_TOOLS } from "./claude-launch-args.ts";
 
@@ -47,6 +49,8 @@ export const NOT_SHARED_TOOLS: ReadonlyMap<string, { why: string; instead: strin
     ] as const
   ).map(([name, why, instead]) => [name, { why, instead }]),
 );
+
+export { MODEL_TIERS };
 
 const SHARED_NAMES = [...SHARED_TOOLS.keys()].join(", ");
 const PROVIDER_MODEL = /^[^/\s]+\/[^\s]+$/u;
@@ -209,13 +213,36 @@ function neutralProblems(definition: AgentDefinition, namePrefix: string): strin
       if (problem !== undefined) refuse(field, problem);
     }
   const model = configuredModel(frontmatter);
-  if (model !== undefined && (!PROVIDER_MODEL.test(model) || THINKING_SUFFIX.test(model)))
+  if (model !== undefined && !MODEL_TIERS.includes(model) && !isProviderModel(model))
     refuse(
       "model",
-      `${JSON.stringify(model)} is not of the form provider/id without a thinking ending. Write for example anthropic/<model id> and set thinking separately; tier words such as sonnet are not supported yet.`,
+      `${JSON.stringify(model)} is neither a tier word (${MODEL_TIERS.join(", ")}) nor of the form provider/id without a thinking ending. Write a tier word, or for example anthropic/<model id>, and set thinking separately.`,
     );
   for (const [field, reason] of extraProblems(definition, namePrefix)) refuse(field, reason);
   return problems;
+}
+
+const isProviderModel = (model: string): boolean =>
+  PROVIDER_MODEL.test(model) && !THINKING_SUFFIX.test(model);
+
+/** The pi model that the tier `word` stands for, or why there is none. */
+function piTierModel(
+  word: string,
+  { tiers = [], kept }: TierChoice,
+): { model: string } | { problem: string } {
+  if (kept?.tier === word) return { model: kept.model };
+  const entry = tiers.filter((each) => each.split("=")[0]!.trim() === word).at(-1);
+  const fix = "in your global (not project) pelegate settings";
+  if (entry === undefined)
+    return {
+      problem: `${JSON.stringify(word)} is a tier word, and delegation.piModelTiers has no entry for it, so pi has no model to run. Add "${word}=<provider>/<model id>" to delegation.piModelTiers ${fix}.`,
+    };
+  const model = entry.slice(entry.indexOf("=") + 1).trim();
+  if (!entry.includes("=") || !isProviderModel(model))
+    return {
+      problem: `the delegation.piModelTiers entry ${JSON.stringify(entry)} is not of the form ${word}=<provider>/<model id> without a thinking ending. Fix it ${fix}.`,
+    };
+  return { model };
 }
 
 /** A list entry with a shared name replaced by Claude Code's, its "+" or "-" kept. */
@@ -255,6 +282,7 @@ export function translateNeutral(
   definition: AgentDefinition,
   harness: Harness,
   namePrefix = "",
+  choice: TierChoice = {},
 ): Translation {
   if (definition.frontmatter.harness !== "any") {
     const problems = extraProblems(definition, namePrefix).map(
@@ -263,6 +291,13 @@ export function translateNeutral(
     return problems.length > 0 ? { problems } : { definition };
   }
   const problems = neutralProblems(definition, namePrefix);
+  const model = configuredModel(definition.frontmatter);
+  // Claude Code takes a tier word as it is, its own alias; pi never gets one.
+  const word =
+    harness === "pi" && model !== undefined && MODEL_TIERS.includes(model) ? model : undefined;
+  const tier = word === undefined ? undefined : piTierModel(word, choice);
+  if (tier && "problem" in tier && !choice.chosen)
+    problems.push(`agent ${definition.name} field model (harness any): ${tier.problem}`);
   if (problems.length > 0) return { problems };
   // `plugins` is Claude Code's alone: on pi a neutral definition's list is ignored.
   const {
@@ -278,6 +313,9 @@ export function translateNeutral(
     ...(plugins !== undefined && harness === "claude" ? { plugins } : {}),
     ...(agents !== undefined && definitionDelegationEnabled(definition) ? { agents } : {}),
   };
+  if (tier && "model" in tier) chosen.model = tier.model;
+  // Another model was chosen and this one has no entry: it must not reach pi.
+  else if (tier) delete chosen.model;
   const shells = takesBashAway(definition) ? OTHER_SHELLS[harness] : [];
   const extras = extraNames(definition, harness === "claude" ? "claudeTools" : "piTools").filter(
     (name) => !shells.includes(name),
@@ -292,6 +330,7 @@ export function translateNeutral(
         ...definition,
         frontmatter: withExtras(chosen),
         ...(extras.length > 0 ? { extraTools: extras } : {}),
+        ...(tier && "model" in tier ? { modelTier: word! } : {}),
       },
     };
   const claude = forClaude(definition, chosen);

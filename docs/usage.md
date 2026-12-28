@@ -101,14 +101,30 @@ The harness of the session that starts the agent plays no part. `resume_agent` u
 ---
 name: implementer
 harness: any
-model: anthropic/claude-sonnet-5-6
-tools: [read, bash, edit, write]
+model: sonnet
+thinking: high
+tools: [read, grep, find, bash, edit, write]
 piTools: [ls]
 claudeTools: [WebFetch]
 ---
 
 Make the change you are given.
 ```
+
+The settings that go with it, in your global settings (`<provider>/<model id>` is a model your pi can run):
+
+```json
+{
+  "pelegate": {
+    "delegation": {
+      "defaultHarness": "pi",
+      "piModelTiers": ["sonnet=<provider>/<model id>"]
+    }
+  }
+}
+```
+
+`delegate_agent({ definition: "implementer", task: "..." })` starts it on pi, with the model of the `sonnet` entry and the tools listed in `tools` and `piTools`. With `harness: "claude"` in the call it starts on Claude Code, with `--model sonnet` and the tools listed in `tools` and `claudeTools`.
 
 The shared names are `read`, `grep`, `find`, `edit`, `write` and `bash`. The rules below apply to the definition after its overrides:
 
@@ -120,12 +136,14 @@ The shared names are `read`, `grep`, `find`, `edit`, `write` and `bash`. The rul
 - A definition of one harness refuses either field unless it is empty. An override cannot delete an inherited field, so one that sets `harness: pi` or `claude` without replacing `tools` writes `piTools: []` or `claudeTools: []`.
 - Removing `bash` (`excludeTools` or a `-bash` edit) also removes that harness's other shells, whichever field listed them: `powershell` on pi, `PowerShell` and `Monitor` on Claude Code. `powershell` in `piTools` is refused when `approvalTools` holds `bash`.
 - pelegate cannot check a `piTools` name before the launch, because extensions register their tools inside the child. A child that starts its first turn without one sends its owner a notice and keeps running. It can be a false alarm for a tool its extension registers later, as an MCP server that is still connecting does.
-- `model`, when set, is `provider/id` without a thinking ending such as `:high`; use `thinking`. Words such as `sonnet` are refused.
+- `model`, when set, is a tier word (`haiku`, `sonnet` or `opus`) or `provider/id`, without a thinking ending such as `:high`; use `thinking`. Other bare words are refused. See "Model tiers" below.
 - Every other field follows the chosen harness's rules (see [Claude Code definitions](#claude-code-definitions)): `skills`, `extensions` and `approvalTools`, for example, are refused on Claude Code, and the same file still runs on pi. A definition that says nothing about skills gets none on either harness. A Claude Code child does load its `CLAUDE.md` files; its plugins are only those `plugins` names.
 
 On Claude Code the names become `Read`, `Grep`, `Glob` (for `find`), `Edit`, `Write` and `Bash`, and the only built-in tools of the child are the ones listed in `tools` and `claudeTools`; it also has pelegate's own. Leaving out or removing `bash` also leaves out `PowerShell` and `Monitor`. Plugins named in `plugins` can add tools of their own.
 
 A definition that breaks a rule is not skipped: `list_agents` shows a warning for each broken rule, naming the harness when the rule belongs to one, and `delegate_agent` and `resume_agent` refuse to start it. Its depth, the definitions it may start and whether it may delegate are the same on both harnesses.
+
+**Model tiers.** Claude Code gets the tier word itself, which is its own alias. pi never gets the bare word: it is looked up in `delegation.piModelTiers`, entries `tier=provider/id`, of which the last one of a tier wins. Only your global settings set it, not a project's, because it decides what is spent. A tier without an entry is refused on pi, and `list_agents` warns about it. A `model` given in the call comes first, as for any definition, is passed as written and needs no entry. A resumed agent keeps the model it ran, whatever the setting says now, unless the definition has since been edited to another word or model. If pi no longer offers the model an agent was started with, resuming it fails; start a fresh one. In a definition of one harness a word such as `sonnet` keeps the meaning that harness gives it.
 
 **Upgrade every install before you write `harness: any`**, both the pi extension and the Claude Code CLI or plugin. An older version skips such a file with a warning. If the file is an override that narrows another definition, the wider definition beneath it then runs.
 

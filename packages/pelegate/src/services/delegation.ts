@@ -47,6 +47,7 @@ import type {
   DefinitionCatalog,
   Harness,
   LaunchPlan,
+  TierChoice,
   Translation,
 } from "../ports/definitions.ts";
 import type { HcBackend, HcReadResult, HcTerminal, TerminalId } from "../ports/hc.ts";
@@ -136,7 +137,12 @@ export interface DelegationDeps extends CommonDeps {
   /** The node and `src/cli/main.ts` paths a Claude child's hooks and MCP server run; required to launch `harness: claude`. */
   claudeRuntime?: ClaudeRuntimePaths;
   /** definitions/ `translateNeutral`: `harness: any` becomes `harness` before any limit or launch. */
-  translate(definition: AgentDefinition, harness: Harness, namePrefix?: string): Translation;
+  translate(
+    definition: AgentDefinition,
+    harness: Harness,
+    namePrefix?: string,
+    choice?: TierChoice,
+  ): Translation;
   /** definitions/ `asLeaf`: the definition as it must run at the depth limit (D2). */
   asLeaf(definition: AgentDefinition): AgentDefinition;
   /** definitions/ `definitionDelegationEnabled`: it lists agents and keeps delegate_agent. */
@@ -552,6 +558,7 @@ export class Delegation implements DelegationService {
     depth: number,
     requested: Harness | undefined,
     signal: AbortSignal,
+    choice: TierChoice,
     stored?: Harness,
   ): Promise<Outcome<AgentDefinition>> {
     const { catalog, settings } = this.#d;
@@ -584,7 +591,10 @@ export class Delegation implements DelegationService {
       );
     const harness =
       declared === "any" ? (stored ?? requested ?? settings.delegation.defaultHarness) : declared;
-    const translation = this.#d.translate(found, harness, settings.tools.namePrefix);
+    const translation = this.#d.translate(found, harness, settings.tools.namePrefix, {
+      ...choice,
+      tiers: settings.delegation.piModelTiers,
+    });
     if ("problems" in translation)
       return fail(
         "launch_failed",
@@ -665,6 +675,7 @@ export class Delegation implements DelegationService {
       depth.value,
       request.harness,
       signal,
+      { chosen: request.model !== undefined },
     );
     if (!definition.ok) return definition;
     const files = await prepareAttachments(
@@ -766,7 +777,16 @@ export class Delegation implements DelegationService {
     if (badCwd) return badCwd;
     // The session is pi's, whatever the setting says now. That only chooses for a neutral
     // definition: one that has since been pinned to Claude Code is refused.
-    const found = await this.#definition(name, info.cwd, depth.value, undefined, signal, "pi");
+    const stored = resumeChoice(entry.state);
+    const found = await this.#definition(
+      name,
+      info.cwd,
+      depth.value,
+      undefined,
+      signal,
+      tierChoice(entry.state, stored),
+      "pi",
+    );
     if (!found.ok) return found;
     if (harnessOf(found.value) === "claude")
       return resumeRefusal(
@@ -793,7 +813,7 @@ export class Delegation implements DelegationService {
         coreId: hello.core.id,
         session: info,
         entry,
-        ...resumeChoice(entry.state),
+        ...stored,
       },
       signal,
     );
@@ -1204,6 +1224,10 @@ export class Delegation implements DelegationService {
         depth: target.depth,
         lifecycle: "starting",
         modelSource: reserved.modelSource,
+        // What a resume needs to keep the model of a tier word, also before the child reports it.
+        ...(definition.modelTier !== undefined && reserved.modelSource !== "override"
+          ? { modelTier: definition.modelTier, model: definition.frontmatter.model! }
+          : {}),
         activeRequestId: requestId,
         lastActivityAt: now,
         updatedAt: now,
@@ -1955,6 +1979,18 @@ function sourceOf(
   }
   if (plan.args.includes("--model")) return "definition";
   return ownerModel !== undefined ? "owner" : "host default";
+}
+
+/**
+ * What the tier word of a resumed definition stands for: the model the agent ran, so that a changed
+ * delegation.piModelTiers leaves it alone. A definition edited to another word follows the setting.
+ */
+function tierChoice(state: AgentState, stored: Partial<LaunchTarget>): TierChoice {
+  const model = state.model?.trim();
+  return {
+    chosen: stored.keepModel !== undefined,
+    ...(state.modelTier !== undefined && model ? { kept: { tier: state.modelTier, model } } : {}),
+  };
 }
 
 /**

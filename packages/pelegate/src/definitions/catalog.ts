@@ -248,30 +248,53 @@ export function createDefinitionCatalog(options: DefinitionCatalogOptions): Defi
     }
     const namePrefix = options.getSettings().tools?.namePrefix;
     // What the harness would run, for both harnesses of a neutral definition. One that breaks a
-    // rule of its own gets those warnings only: the rules are the same on both.
+    // rule of its own on every harness gets those warnings only.
     const refused = new Set<AgentDefinition>();
     const runsOn = new Map<AgentDefinition, Set<Harness>>();
     const runnable = effective.filter(definitionEnabled).flatMap((source) => {
       const declared = source.frontmatter.harness;
       const harnesses: readonly Harness[] = declared === "any" ? ["pi", "claude"] : [declared];
-      const out = [];
-      for (const harness of harnesses) {
-        const translation = translateNeutral(source, harness, namePrefix);
-        if (!("definition" in translation)) {
-          refused.add(source);
-          for (const problem of translation.problems)
-            warnings.push(`${source.path}: ${problem} Launching it will fail.`);
-          return [];
-        }
-        out.push({
-          source,
-          harness,
-          definition: translation.definition,
-          // Named in a warning only where the file alone does not say which harness is meant.
-          on: declared === "any" ? ` on ${harness}` : "",
-        });
+      const tiers = options.getSettings().delegation.piModelTiers;
+      const translated = harnesses.map((harness) => ({
+        harness,
+        translation: translateNeutral(source, harness, namePrefix, { tiers }),
+      }));
+      const failed = translated.flatMap(({ harness, translation }) =>
+        "problems" in translation ? [{ harness, problems: translation.problems }] : [],
+      );
+      if (failed.length === translated.length) {
+        refused.add(source);
+        for (const problem of new Set(failed.flatMap(({ problems }) => problems)))
+          warnings.push(`${source.path}: ${problem} Launching it will fail.`);
+        return [];
       }
-      if (declared === "any") runsOn.set(source, new Set(harnesses));
+      // A rule of one harness only, such as a tier without an entry on pi.
+      const overrides = options.getSettings().delegation.allowAgentModelOverrides;
+      for (const { harness, problems } of failed) {
+        // A call's model supersedes a tier without an entry; no other rule depends on it.
+        const chosen = overrides
+          ? translateNeutral(source, harness, namePrefix, { tiers, chosen: true })
+          : undefined;
+        const unless = chosen && "definition" in chosen ? ", unless the call names a model" : "";
+        for (const problem of problems)
+          warnings.push(
+            `${source.path}: ${problem} Launching it on ${harness} will fail${unless}.`,
+          );
+      }
+      const out = translated.flatMap(({ harness, translation }) =>
+        "definition" in translation
+          ? [
+              {
+                source,
+                harness,
+                definition: translation.definition,
+                // Named in a warning only where the file alone does not say which harness is meant.
+                on: declared === "any" ? ` on ${harness}` : "",
+              },
+            ]
+          : [],
+      );
+      if (declared === "any") runsOn.set(source, new Set(out.map((entry) => entry.harness)));
       return out;
     });
     type Runnable = (typeof runnable)[number];

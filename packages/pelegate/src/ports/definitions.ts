@@ -65,6 +65,18 @@ export interface AgentDefinition {
   delegationDenied?: boolean;
   /** Set by the translation to pi: the `piTools` names, which only the child can check. */
   extraTools?: readonly string[];
+  /** Set by the translation to pi: the tier word that `model` was resolved from. */
+  modelTier?: string;
+}
+
+/** What decides the model that a tier word of a neutral definition stands for on pi. */
+export interface TierChoice {
+  /** `delegation.piModelTiers`: entries `tier=provider/id`, the last one of a tier wins. */
+  tiers?: readonly string[];
+  /** Resume: the tier the agent was launched with and the model it ran, which stands for it. */
+  kept?: { tier: string; model: string };
+  /** The assignment or its record names the model, so the definition's needs no entry. */
+  chosen?: boolean;
 }
 
 /** A definition translated to the harness that runs it, or every rule that stops that. */

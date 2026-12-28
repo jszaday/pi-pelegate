@@ -1,6 +1,9 @@
 import { Type } from "typebox";
 import { bool, bytes, count, depth, ms, section, strList } from "../fields.ts";
 
+/** The words a neutral definition may give as `model`: Claude Code's own aliases. */
+export const MODEL_TIERS: readonly string[] = ["haiku", "sonnet", "opus"];
+
 export const delegationSection = section({
   maxAgentDepth: depth({
     default: 4,
@@ -55,6 +58,12 @@ export const delegationSection = section({
     default: "pi",
     description:
       "Harness of a definition with `harness: any` when delegate_agent names none. Never project-overridable.",
+  }),
+  piModelTiers: strList({
+    default: [],
+    entryNames: MODEL_TIERS,
+    description:
+      'The pi model each tier word (haiku, sonnet, opus) stands for in a definition with `harness: any`, as entries `tier=provider/id` such as "sonnet=<provider>/<model id>"; the last entry of a tier wins, and a tier without one is refused on pi. Claude Code takes the word itself. Never project-overridable.',
   }),
   contextRetirement: bool({
     default: true,
