@@ -26,6 +26,10 @@ import {
 const CHILD_TIMEOUT_MS = 120_000;
 /** Column width of counter and step names. */
 const NAME_WIDTH = 18;
+const USAGE =
+  "usage: npm run bench -- --base TREE_A --head TREE_B [--out FILE] [--scenario NAME] [--scenarios DIR] [--no-timing]\n   or: npm run bench -- --tree TREE\nEach TREE is a path to a checkout of any commit; fix the arguments and rerun.";
+const VALUE_FLAGS = new Set(["tree", "base", "head", "out", "scenario", "scenarios"]);
+const BOOL_FLAGS = new Set(["no-timing"]);
 
 type Outcome = ScenarioRun | { skipped: string };
 interface TimingRow {
@@ -39,14 +43,50 @@ interface TimingRow {
 
 const here = import.meta.dirname;
 const args = process.argv.slice(2);
-const flag = (name: string): string | undefined => {
-  const i = args.indexOf(`--${name}`);
-  return i < 0 ? undefined : args[i + 1];
-};
 const fail = (message: string): never => {
   console.error(message);
   process.exit(2);
 };
+const parseArgs = (argv: string[]): { values: Map<string, string>; bools: Set<string> } => {
+  const values = new Map<string, string>();
+  const bools = new Set<string>();
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    if (arg === "--discovery" || arg.startsWith("--discovery=")) {
+      fail(
+        `unknown option ${arg.split("=", 1)[0]}; scripts/bench/run.ts does not accept --discovery. Use scripts/bench/discovery-grid.ts or scripts/bench/child.ts for sized runs.\n${USAGE}`,
+      );
+    }
+    if (!arg.startsWith("--")) {
+      fail(`unexpected argument ${arg}.\n${USAGE}`);
+    }
+    const eq = arg.indexOf("=");
+    const name = eq < 0 ? arg.slice(2) : arg.slice(2, eq);
+    if (BOOL_FLAGS.has(name)) {
+      if (eq >= 0) fail(`option --${name} does not take a value.\n${USAGE}`);
+      bools.add(name);
+      continue;
+    }
+    if (!VALUE_FLAGS.has(name)) {
+      fail(`unknown option --${name}.\n${USAGE}`);
+    }
+    if (eq >= 0) {
+      const val = arg.slice(eq + 1);
+      if (val === "") fail(`option --${name} requires a value.\n${USAGE}`);
+      values.set(name, val);
+    } else {
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith("--")) {
+        fail(`option --${name} requires a value.\n${USAGE}`);
+      }
+      values.set(name, next);
+      i += 1;
+    }
+  }
+  return { values, bools };
+};
+const parsed = parseArgs(args);
+const flag = (name: string): string | undefined => parsed.values.get(name);
 // Temp directories of the running children; removed when a child ends and, as a backstop, on exit.
 const tempDirs = new Set<string>();
 const removeTempDirs = (): void => {
@@ -61,9 +101,7 @@ const treeArg = flag("tree");
 const baseArg = flag("base");
 const headArg = flag("head");
 if (treeArg === undefined && (baseArg === undefined || headArg === undefined)) {
-  fail(
-    "usage: npm run bench -- --base TREE_A --head TREE_B [--out FILE] [--scenario NAME] [--scenarios DIR] [--no-timing]\n   or: npm run bench -- --tree TREE\nEach TREE is a path to a checkout of any commit; fix the arguments and rerun.",
-  );
+  fail(USAGE);
 }
 const trees = [treeArg, baseArg, headArg]
   .filter((t): t is string => t !== undefined)
@@ -206,7 +244,7 @@ async function main(): Promise<void> {
 
   let timing: TimingRow[] | undefined;
   const timingFile = join(here, "timing.ts");
-  if (treeArg === undefined && !args.includes("--no-timing") && existsSync(timingFile)) {
+  if (treeArg === undefined && !parsed.bools.has("no-timing") && existsSync(timingFile)) {
     const mod = await import(pathToFileURL(timingFile).href);
     timing = (await mod.default({ baseTree: trees[0]!, headTree: trees[1]! })) as TimingRow[];
     note("\n== timing (confirmatory; base and head interleaved in this process tree)");
