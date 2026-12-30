@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Fixed
+
+- `npm run bench` exits 2 with the usage line on an unknown or repeated option, a stray argument or a missing or empty value, instead of ignoring it or running with it; `--discovery` also names the scripts that do sized runs (#305).
+
 ## [0.6.1] - 2026-12-29
 
 ### Security
