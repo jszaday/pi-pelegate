@@ -62,6 +62,9 @@ const parseArgs = (argv: string[]): { values: Map<string, string>; bools: Set<st
     }
     const eq = arg.indexOf("=");
     const name = eq < 0 ? arg.slice(2) : arg.slice(2, eq);
+    if (values.has(name) || bools.has(name)) {
+      fail(`option --${name} was given twice; pass it once.\n${USAGE}`);
+    }
     if (BOOL_FLAGS.has(name)) {
       if (eq >= 0) fail(`option --${name} does not take a value.\n${USAGE}`);
       bools.add(name);
@@ -76,7 +79,7 @@ const parseArgs = (argv: string[]): { values: Map<string, string>; bools: Set<st
       values.set(name, val);
     } else {
       const next = argv[i + 1];
-      if (next === undefined || next.startsWith("--")) {
+      if (next === undefined || next === "" || next.startsWith("--")) {
         fail(`option --${name} requires a value.\n${USAGE}`);
       }
       values.set(name, next);
