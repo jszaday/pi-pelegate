@@ -78,7 +78,7 @@ pi install npm:@jszaday/pi-pelegate
 
 ## Metrics
 
-Counts of file system work (calls and directory entries), not timings, so they do not depend on the machine. Each comes from a merged pull request, which describes the workload. The change journal is unreleased; the others shipped in 0.4.0. `npm run bench` reproduces the method; see [CONTRIBUTING.md](CONTRIBUTING.md#performance-regression-check).
+Counts of file system work (calls and directory entries), not timings, so they do not depend on the machine. Each comes from a merged pull request, which describes the workload. The change journal shipped in 0.5.0, the others in 0.4.0. `npm run bench` reproduces the method; see [CONTRIBUTING.md](CONTRIBUTING.md#performance-regression-check).
 
 | Change                                                                                          | Before to after                                                                         | Scope                                                                                                     |
 | ----------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
