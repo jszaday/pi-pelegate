@@ -4,9 +4,11 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-29
+
 ### Security
 
-- **A Claude Code child below a pi child could send your Anthropic login to a gateway (0.3.0 to 0.6.0).** With `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` set in your session, a pi child got the base URL without the token, and a Claude Code child it started sent your Anthropic login to that address. If you used such a set-up, treat the login as having reached that address: log out of Claude Code and in again (`/logout`, `/login`), and replace a `CLAUDE_CODE_OAUTH_TOKEN` you used with it. The `ANTHROPIC_*` variables and `CLAUDE_CODE_OAUTH_TOKEN` now reach Claude Code children at every depth as one set. So a pi child now holds these credentials, under their own or `PELEGATE_CARRY_*` names, where its tools can read them, whatever `launch.envPassthrough` says. A pi child that does not get one of your credentials under its own name gets no `ANTHROPIC_BASE_URL`, so a `claude` you run from its shell does not use the gateway, and a pi extension that reads `ANTHROPIC_BASE_URL` with an `ANTHROPIC_API_KEY` sends that key to Anthropic's own address. Restart running sessions after upgrading.
+- **A Claude Code child below a pi child could send your Anthropic login to a gateway (0.3.0 to 0.6.0).** With `ANTHROPIC_BASE_URL` set in your session together with `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_CUSTOM_HEADERS` or `CLAUDE_CODE_OAUTH_TOKEN`, a pi child by default got the base URL without the other variable, and a Claude Code child it started sent your Anthropic login to that address. If you used such a set-up, treat the login as having reached that address: log out of Claude Code and in again (`/logout`, `/login`), and replace a `CLAUDE_CODE_OAUTH_TOKEN` you used with it. The `ANTHROPIC_*` variables and `CLAUDE_CODE_OAUTH_TOKEN` now reach Claude Code children at every depth as one set. So a pi child now holds these credentials, under their own or `PELEGATE_CARRY_*` names, where its tools can read them, whatever `launch.envPassthrough` says. A pi child that does not get one of your credentials under its own name gets no `ANTHROPIC_BASE_URL`, so a `claude` you run from its shell does not use the gateway, and a pi extension that reads `ANTHROPIC_BASE_URL` with an `ANTHROPIC_API_KEY` sends that key to Anthropic's own address. Restart running sessions after upgrading.
 
 ## [0.6.0] - 2026-12-28
 
