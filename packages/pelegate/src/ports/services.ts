@@ -412,6 +412,8 @@ export interface DeferAttentionResult {
   label: string;
   /** The minutes requested, echoed back. */
   minutes: number;
+  /** Reminders whose next reminder this defer moved later; 0 means nothing was outstanding. */
+  deferred: number;
   /** Earliest ms at which a deferred reminder for this run may next fire. */
   nextReminderAt: number;
 }

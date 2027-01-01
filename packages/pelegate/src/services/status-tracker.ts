@@ -469,11 +469,16 @@ export class StatusTrackerService implements StatusTracker {
       );
     const now = this.#d.clock.now();
     const deferMs = minutes * MS_PER_MINUTE;
+    const target = now + deferMs;
+    let deferred = 0;
     for (const [key, reminder] of this.#reminders) {
       if (!key.startsWith(`${agent.status.runId}:`)) continue;
+      // A reminder already due later, or at Infinity (its last alert), is not moved earlier.
+      if (reminder.nextAt >= target) continue;
       this.#reminders.set(key, deferReminder(reminder, now, deferMs));
+      deferred++;
     }
-    return ok({ label, minutes, nextReminderAt: now + deferMs });
+    return ok({ label, minutes, deferred, nextReminderAt: target });
   }
 
   // -- hc input -------------------------------------------------------------------------------

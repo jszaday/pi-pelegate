@@ -93,19 +93,18 @@ export function healthNotice(input: HealthNoticeInput): OwnerNotice {
           `Agent ${label} has not acknowledged a ${input.recordKind ?? "message"} record sent ${formatDuration(input.pendingMs)} ago.`,
           ...request,
           ...(input.busy
-            ? [
-                "The agent is busy, not stuck: the record is queued and will be delivered when its current work ends.",
-              ]
+            ? ["The agent is busy, not stuck: it has not read the record yet."]
             : ["The agent has made no recent progress, so the record may not be read on its own."]),
           NEXT(input.nextMs),
           "",
           "Do not resend it: the record is still stored and will be delivered when the agent reads it. Use inspect_agent if you need to see why it is not responding.",
-          "To reach the agent sooner, use interrupt_agent: it cancels the current operation (a running tool call or a half-written reply is lost) and delivers your text at once.",
+          "To reach the agent sooner, use interrupt_agent: it cancels the current operation (a running tool call or a half-written reply is lost; it may leave partial side effects) and delivers your text at once.",
           ...(input.recordKind === "reply"
             ? [
-                "For a reply that answers a pending await_owner question, put the answer in the interrupt text: interrupt_agent does not itself answer the question.",
+                "interrupt_agent does not answer the question on its own: the reply already queued is sent along with the interrupt, or you are told to resend it.",
               ]
             : []),
+          "Defer these reminders for a chosen number of minutes with defer_agent.",
         ],
         details,
       );
@@ -119,7 +118,7 @@ export function healthNotice(input: HealthNoticeInput): OwnerNotice {
           NEXT(input.nextMs),
           "",
           `This is advisory inactivity, not proof of a hang. Use ${input.claude ? "inspect_agent" : "inspect_agent or read_agent_transcript"} if a diagnosis would change your decision, and do not repeat a read only because this reminder recurs.`,
-          "steer_agent queues a cooperative correction; interrupt_agent abandons the current operation; stop_agent abandons the assignment.",
+          "Defer these reminders for a chosen number of minutes with defer_agent; steer_agent queues a cooperative correction; interrupt_agent abandons the current operation; stop_agent abandons the assignment.",
         ],
         details,
       );

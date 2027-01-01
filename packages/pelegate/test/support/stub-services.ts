@@ -239,7 +239,7 @@ export const stubChildRuntime = (): Stub<ChildRuntimeService> & {
 
 export const stubAttentionDeferral = (): Stub<AttentionDeferral> =>
   scripted<AttentionDeferral>({
-    deferAttention: () => ok({ label: "w", minutes: 5, nextReminderAt: 5 * 60_000 }),
+    deferAttention: () => ok({ label: "w", minutes: 5, deferred: 1, nextReminderAt: 5 * 60_000 }),
   });
 
 export interface StubServices {

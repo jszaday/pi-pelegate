@@ -46,10 +46,14 @@ export const deferAgent: ToolDef<typeof deferParameters> = {
     return fromOutcome(
       await ctx.services.status.deferAttention(params.agent, params.minutes),
       (r: DeferAttentionResult) => ({
-        text: `Attention reminders for agent "${r.label}" are deferred for ${r.minutes} minute${r.minutes === 1 ? "" : "s"}.`,
+        text:
+          r.deferred > 0
+            ? `Attention reminders for agent "${r.label}" are deferred for ${r.minutes} minute${r.minutes === 1 ? "" : "s"}.`
+            : `Agent "${r.label}" has no attention reminder due within ${r.minutes} minutes, so nothing was deferred.`,
         details: {
           label: r.label,
           minutes: r.minutes,
+          deferred: r.deferred,
           nextReminderAt: r.nextReminderAt,
         },
       }),

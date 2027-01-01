@@ -7,12 +7,23 @@ test("defer_agent records a defer and names the minutes", async () => {
   const { ctx, stubs } = makeToolContext();
   stubs.status.setResult("deferAttention", {
     ok: true,
-    value: { label: "w", minutes: 7, nextReminderAt: 1_000_000 },
+    value: { label: "w", minutes: 7, deferred: 1, nextReminderAt: 1_000_000 },
   });
   const result = await deferAgent.execute({ agent: "w", minutes: 7 }, ctx, undefined);
   assert.match(result.text, /deferred for 7 minutes/);
   assert.deepEqual(stubs.status.callsOf("deferAttention"), [["w", 7]]);
   assert.equal((result.details as { minutes: number }).minutes, 7);
+});
+
+test("defer_agent says when nothing was outstanding to defer", async () => {
+  const { ctx, stubs } = makeToolContext();
+  stubs.status.setResult("deferAttention", {
+    ok: true,
+    value: { label: "w", minutes: 7, deferred: 0, nextReminderAt: 1_000_000 },
+  });
+  const result = await deferAgent.execute({ agent: "w", minutes: 7 }, ctx, undefined);
+  assert.match(result.text, /nothing was deferred/);
+  assert.doesNotMatch(result.text, /deferred for 7 minutes/);
 });
 
 test("defer_agent refuses a malformed label and a non-whole minute count", async () => {
