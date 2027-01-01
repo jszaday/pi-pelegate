@@ -7,7 +7,7 @@ import { TOOLS } from "@jszaday/pelegate/tools/registry";
 
 // The static tool surface (#103): everything the model reads on every request, whatever it does.
 // A new description or guideline that grows it must raise this ceiling deliberately.
-const SURFACE_BUDGET = 13_450; // raised from 13_300 for delegate_agent's harness (#472)
+const SURFACE_BUDGET = 14_050; // raised from 13_450 for defer_agent (#545)
 
 const gate = gateInput();
 const all: readonly ToolDef[] = [...TOOLS, ...COMMON_TOOLS];

@@ -4,6 +4,7 @@ import { DEFAULTS } from "../settings/schema.ts";
 import {
   assessHealth,
   attentionDue,
+  deferReminder,
   handoffOverdue,
   inactivity,
   nextAttentionInterval,
@@ -57,8 +58,8 @@ test("handoff overdue after the configured wait, never for a moot or future reco
 });
 
 test("repeat schedule: first repeat, then halving, floored at the minimum", () => {
-  // Unbounded, so the schedule itself is visible past health.attentionMaxAlerts.
-  const s = { ...DEFAULTS.health, attentionMaxAlerts: 0 };
+  // Divisor 2 is the opt-in escalating schedule; the default (1) keeps the interval constant.
+  const s = { ...DEFAULTS.health, attentionMaxAlerts: 0, attentionRepeatDivisor: 2 };
   const ep = "stale:req:1";
   assert.equal(nextAttentionInterval(undefined, ep, s), s.attentionFirstRepeatMs);
   let reminder = recordAttention(T0, ep, s.attentionFirstRepeatMs, undefined);
@@ -80,6 +81,38 @@ test("repeat schedule honours the divisor setting", () => {
   const flat = { ...s, attentionRepeatDivisor: 1 };
   const reminder = recordAttention(T0, "e", flat.attentionFirstRepeatMs, undefined);
   assert.equal(nextAttentionInterval(reminder, "e", flat), flat.attentionFirstRepeatMs);
+});
+
+test("repeat schedule at the defaults does not bunch: a constant first-repeat interval", () => {
+  // The default attentionRepeatDivisor is 1, so repeats never collapse toward attentionRepeatMinMs.
+  const settings = { ...DEFAULTS.health, attentionMaxAlerts: 0 };
+  const ep = "stale:req:1";
+  let reminder = recordAttention(T0, ep, settings.attentionFirstRepeatMs, undefined);
+  const intervals: number[] = [];
+  for (let i = 0; i < 5; i++) {
+    const next = nextAttentionInterval(reminder, ep, settings);
+    intervals.push(next);
+    reminder = recordAttention(reminder.nextAt, ep, next, reminder);
+  }
+  assert.deepEqual(intervals, Array(5).fill(settings.attentionFirstRepeatMs));
+});
+
+test("deferReminder: no reminder is due until the defer ends, then it is due again", () => {
+  const reminder = recordAttention(T0, "e", s.attentionFirstRepeatMs, undefined);
+  const now = T0 + s.attentionFirstRepeatMs + 1; // already due
+  const deferred = deferReminder(reminder, now, 5 * 60_000);
+  assert.equal(deferred.episode, "e");
+  assert.equal(deferred.nextAt, now + 5 * 60_000);
+  assert.equal(attentionDue(deferred, "e", deferred.nextAt - 1), false);
+  assert.equal(attentionDue(deferred, "e", deferred.nextAt), true);
+});
+
+test("deferReminder: keeps a later nextAt and leaves the episode count alone", () => {
+  const reminder = { episode: "e", intervalMs: 1000, nextAt: T0 + 10_000, count: 3 };
+  const deferred = deferReminder(reminder, T0, 1000);
+  assert.equal(deferred.nextAt, T0 + 10_000, "a later nextAt is not moved earlier");
+  assert.equal(deferred.count, 3);
+  assert.equal(deferred.intervalMs, 1000);
 });
 
 // herdsman #1285: one unresolved episode must not wake the owner without bound.

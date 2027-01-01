@@ -69,3 +69,46 @@ test("notices about a Claude Code agent offer neither its transcript nor resumin
   assert.match(lost, /ran on Claude Code, so it cannot be resumed/);
   assert.doesNotMatch(lost, /Resume only|no session file/);
 });
+
+test("a handoff notice says the child is busy and offers interrupt_agent with its cost", () => {
+  const content = healthNotice({
+    label: "w",
+    runId: "run",
+    condition: "handoff",
+    pendingMs: 1,
+    nextMs: 1,
+    recordKind: "reply",
+    busy: true,
+  }).content;
+  assert.match(content, /busy, not stuck/);
+  assert.match(content, /interrupt_agent/);
+  assert.match(content, /cancels the current operation/);
+});
+
+test("a reply handoff notice tells the owner to put the answer in the interrupt text", () => {
+  const content = healthNotice({
+    label: "w",
+    runId: "run",
+    condition: "handoff",
+    pendingMs: 1,
+    nextMs: 1,
+    recordKind: "reply",
+    busy: true,
+  }).content;
+  assert.match(content, /put the answer in the interrupt text/);
+});
+
+test("a handoff notice for a quiet child does not claim it is busy", () => {
+  const content = healthNotice({
+    label: "w",
+    runId: "run",
+    condition: "handoff",
+    pendingMs: 1,
+    nextMs: 1,
+    recordKind: "steer",
+  }).content;
+  assert.doesNotMatch(content, /busy, not stuck/);
+  assert.match(content, /no recent progress/);
+  // A steer, not a reply, gets no await_owner answer guidance.
+  assert.doesNotMatch(content, /put the answer in the interrupt text/);
+});

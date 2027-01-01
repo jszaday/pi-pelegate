@@ -81,6 +81,7 @@ import {
   type AttentionReminder,
   assessHealth,
   attentionDue,
+  deferReminder,
   type HealthInput,
   nextAttentionInterval,
   recordAttention,
@@ -101,6 +102,7 @@ import type {
   AgentStatus,
   AgentViewRow,
   AgentViewSnapshot,
+  DeferAttentionResult,
   LocalActivity,
   Outcome,
   StatusTracker,
@@ -108,6 +110,7 @@ import type {
 } from "../ports/services.ts";
 import type { Unsubscribe } from "../ports/runtime.ts";
 import { isAbortError } from "./shared/abort.ts";
+import { fail, ok } from "./shared/outcome.ts";
 import type { CommonDeps } from "./shared/deps.ts";
 import { isHcError } from "./shared/hc-errors.ts";
 import { LABEL_LABEL, LABEL_OWNER, LABEL_RUN, LABEL_SCOPE } from "./shared/hc-labels.ts";
@@ -145,6 +148,8 @@ const STARTING_LIFECYCLES: readonly string[] = ["starting", "accepted"];
 
 /** Lifecycles of an assignment still in progress (a grandchild's keeps its parent waiting). */
 const UNSETTLED: readonly AgentLifecycle[] = ["starting", "accepted", "running", "awaiting-owner"];
+
+const MS_PER_MINUTE = 60_000; // pelegate-protocol: unit conversion for defer_agent's minutes
 
 /**
  * What the root must pass: CommonDeps plus
@@ -452,6 +457,23 @@ export class StatusTrackerService implements StatusTracker {
     await traced(this.#d, "status", "refresh", async () => {
       await this.#relist(signal);
     });
+  }
+
+  deferAttention(label: string, minutes: number): Outcome<DeferAttentionResult> {
+    const agent = this.#agents.get(label);
+    if (agent === undefined)
+      return fail(
+        "not_found",
+        `No live agent "${label}" to defer.`,
+        "Use list_agents to see the agents you own, and defer only a live one.",
+      );
+    const now = this.#d.clock.now();
+    const deferMs = minutes * MS_PER_MINUTE;
+    for (const [key, reminder] of this.#reminders) {
+      if (!key.startsWith(`${agent.status.runId}:`)) continue;
+      this.#reminders.set(key, deferReminder(reminder, now, deferMs));
+    }
+    return ok({ label, minutes, nextReminderAt: now + deferMs });
   }
 
   // -- hc input -------------------------------------------------------------------------------
@@ -1746,6 +1768,13 @@ export class StatusTrackerService implements StatusTracker {
       return;
     }
     if (!assessment.due) return;
+    // A handoff notice names a record the child has not read; say whether the child is merely busy
+    // (recent activity) or has gone quiet, since that changes what the owner should do.
+    const busy =
+      assessment.condition === "handoff" &&
+      status.liveness === "live" &&
+      status.lastActivityAt !== undefined &&
+      now - status.lastActivityAt < this.#d.settings.health.inactivityMs;
     const sent = this.#deliver(
       healthNotice({
         label: state.label,
@@ -1758,6 +1787,7 @@ export class StatusTrackerService implements StatusTracker {
           : {}),
         pendingMs: assessment.pendingMs,
         nextMs: assessment.intervalMs,
+        ...(busy ? { busy } : {}),
         ...(row.interruptRecovery !== undefined ? { recovery: row.interruptRecovery } : {}),
         ...(facts.unacknowledged !== undefined ? { recordKind: facts.unacknowledged.kind } : {}),
       }),

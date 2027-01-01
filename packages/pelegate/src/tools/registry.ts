@@ -3,6 +3,7 @@
 
 import type { ToolDef } from "../ports/tool.ts";
 import { answerToolCall } from "./answer-tool-call.ts";
+import { deferAgent } from "./defer-agent.ts";
 import { delegateAgent } from "./delegate-agent.ts";
 import { inspectAgent } from "./inspect-agent.ts";
 import { interruptAgent } from "./interrupt-agent.ts";
@@ -23,6 +24,7 @@ export const TOOLS: readonly ToolDef[] = [
   interruptAgent,
   replyAgent,
   answerToolCall,
+  deferAgent,
   stopAgent,
   inspectAgent,
   readAgentTranscript,

@@ -397,11 +397,30 @@ export interface AgentView {
   onChange(listener: () => void): Unsubscribe;
 }
 
+/** The owner's attention state as `defer_agent` needs it: deferring reminders for one run. */
+export interface AttentionDeferral {
+  /**
+   * Defer this owner's attention reminders for `label` by `minutes`: no attention notice for the
+   * run fires until then. Only the owner's local reminder state moves; the child and its mailbox
+   * are untouched, so a /reload forgets the defer (like every reminder, see #41).
+   */
+  deferAttention(label: string, minutes: number): Outcome<DeferAttentionResult>;
+}
+
+/** What `defer_agent` reports after a defer was recorded. */
+export interface DeferAttentionResult {
+  label: string;
+  /** The minutes requested, echoed back. */
+  minutes: number;
+  /** Earliest ms at which a deferred reminder for this run may next fire. */
+  nextReminderAt: number;
+}
+
 /**
  * Merges hc events with mailbox states into AgentStatus and serves the AgentView. Its hc
  * subscription and mailbox watch run between `start` and `stop`.
  */
-export interface StatusTracker extends Lifecycle, AgentView {
+export interface StatusTracker extends Lifecycle, AgentView, AttentionDeferral {
   status(label: string): AgentStatus | undefined;
   all(): AgentStatus[];
   /** Re-read hc and the store now, then notify listeners. */

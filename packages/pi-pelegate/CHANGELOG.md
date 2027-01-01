@@ -7,10 +7,12 @@ All notable changes to this project are documented in this file. The format foll
 ### Added
 
 - A result notice reports the context size the agent's pi session held when it settled (tokens of the window, and the fill as a percentage), and `list_agents` shows each agent's context fill as a percentage, so an owner can see it before choosing `resume_agent` or `delegate_agent` (toward #538).
+- `defer_agent` holds off one live agent's attention reminders for a chosen number of minutes, without touching the agent or its work (#545).
 
 ### Fixed
 
 - `npm run bench` exits 2 with the usage line on an unknown or repeated option, a stray argument or a missing or empty value, instead of ignoring it or running with it; `--discovery` also names the scripts that do sized runs (#305).
+- Attention reminders no longer bunch up: the default `health.attentionRepeatDivisor` is now 1 (a constant interval between repeats) instead of 2 (halving down to one minute), and a handoff attention notice says whether the child is merely busy and offers `interrupt_agent` with its cost (#545).
 
 ## [0.6.1] - 2026-12-29
 

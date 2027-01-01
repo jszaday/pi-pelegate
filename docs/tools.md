@@ -106,6 +106,21 @@ Result: confirmation that the answer record is written (the agent applies it whe
 
 Failure cases: a malformed label (`invalid_request`); an unknown agent (`not_found`); an agent that is not live or has no active assignment (`not_live`); a request that is not pending, with the cause (already answered, expired, withdrawn, a different call is held, unknown id) or a revoke of a tool with no grant (`no_pending_approval`); an approval the caller's own owner denied or did not answer, or that could not be asked for (`not_allowed`), or whose wait was interrupted (`aborted`): nothing is written and the agent still waits; contradictory parameters (`invalid_request`). First settle wins: an answer that loses a race is refused with the cause.
 
+### `defer_agent`
+
+Purpose: hold off one live agent's attention reminders for a chosen number of minutes, without touching the agent, its mailbox or its work. It answers the reminder that just arrived, not the agent: the child is not reached, and the condition the reminder named stays unresolved until the agent itself resolves it or the defer ends.
+
+Parameters:
+
+- `agent` (string, required): label of a live agent the caller owns, as shown by `list_agents`.
+- `minutes` (integer, required): whole minutes to hold off the reminders. A reminder already scheduled later stays later.
+
+Result: confirmation naming the agent and the minutes, with the earliest time a deferred reminder may next fire in the structured details.
+
+The defer moves only this session's in-memory reminder state, so a `/reload` forgets it (as it does every reminder, see #41). It does not restart the episode's alert count, so the `health.attentionMaxAlerts` cap still bounds a stuck child.
+
+Failure cases: a malformed `agent` label or a `minutes` that is not a positive whole number (`invalid_request`); an unknown agent (`not_found`).
+
 ### `stop_agent`
 
 Purpose: stop an agent the caller owns and its owned descendants, abandoning unfinished assignments. It is only for abandoning unfinished work: a finished agent's terminal closes by itself once the caller has its result (see `delegate_agent`). First every member of the subtree is fenced, so none can start an agent (`owner_stopping`) or be woken by notices about its children. Then the agents are reaped top-down, the target first, each with `terminal.interrupt`, a wait of `delegation.stopGraceMs`, `terminal.kill`, then `terminal.rm` once the terminal has finished; after each level the subtree is read again, so an agent started meanwhile is reaped too, up to `delegation.stopMaxRounds` levels. The saved pi session is kept, so `resume_agent` can continue it later. It does not complete the work or restart it.

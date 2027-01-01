@@ -480,6 +480,7 @@ export class OwnerSide {
       messaging: this.messaging,
       inspection: this.inspection,
       peers: this.peers,
+      status: this.status,
     };
   }
 

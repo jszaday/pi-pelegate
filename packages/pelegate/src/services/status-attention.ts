@@ -54,6 +54,8 @@ export interface HealthNoticeInput {
   recordKind?: string;
   /** The agent runs on Claude Code (absent: pi). */
   claude?: boolean;
+  /** For `handoff`: the child has recent activity, so it is busy, not stuck. */
+  busy?: boolean;
 }
 
 export function healthNotice(input: HealthNoticeInput): OwnerNotice {
@@ -90,9 +92,20 @@ export function healthNotice(input: HealthNoticeInput): OwnerNotice {
         [
           `Agent ${label} has not acknowledged a ${input.recordKind ?? "message"} record sent ${formatDuration(input.pendingMs)} ago.`,
           ...request,
+          ...(input.busy
+            ? [
+                "The agent is busy, not stuck: the record is queued and will be delivered when its current work ends.",
+              ]
+            : ["The agent has made no recent progress, so the record may not be read on its own."]),
           NEXT(input.nextMs),
           "",
           "Do not resend it: the record is still stored and will be delivered when the agent reads it. Use inspect_agent if you need to see why it is not responding.",
+          "To reach the agent sooner, use interrupt_agent: it cancels the current operation (a running tool call or a half-written reply is lost) and delivers your text at once.",
+          ...(input.recordKind === "reply"
+            ? [
+                "For a reply that answers a pending await_owner question, put the answer in the interrupt text: interrupt_agent does not itself answer the question.",
+              ]
+            : []),
         ],
         details,
       );

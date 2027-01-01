@@ -21,8 +21,12 @@ export const ReplySchema = Type.Object(
 export type ReplySchemaMatchesPort = Assert<Equals<Static<typeof ReplySchema>, ReplyRecord>>;
 
 /**
- * Decision: a reply is injected as a new prompt, not a steer, because await_owner is the final
- * tool call of its turn, so the child is idle when the reply arrives.
+ * Decision (#545): a reply is injected as a new prompt, not a steer, because await_owner is the
+ * final tool call of its turn, so the child is idle when the reply arrives. When the child has
+ * moved on and is busy, the reply waits as a queued follow-up until its run ends; that is kept on
+ * purpose: a steer would only help between tool calls, not during a long wait, and it would blur
+ * the reply's meaning (it answers a question). The owner reaches a busy child sooner only with
+ * interrupt_agent, which the handoff attention notice now offers with its cost.
  */
 export const reply: KindDef<"reply"> = {
   name: "reply",

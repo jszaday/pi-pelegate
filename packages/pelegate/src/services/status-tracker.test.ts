@@ -923,6 +923,32 @@ test("attention: an unacknowledged record becomes a handoff notice after handoff
   assert.match(handoff[0]!.content, /steer record/);
 });
 
+test("attention: defer_agent holds off a repeat until the defer ends, then it fires again", async (t) => {
+  const { w, tracker } = setup(t);
+  const a = await launchAgent(w);
+  w.hc.setStatus(a.term!.address, { state: "working" });
+  await started(tracker);
+  const { staleScanMs, inactivityMs, attentionFirstRepeatMs } = w.settings.health;
+  await w.clock.advanceAsync(inactivityMs + staleScanMs * 2);
+  assert.equal(w.notifier.delivered.length, 1, "first stale notice");
+  const out = tracker.deferAttention("worker", 10);
+  assert.ok(out.ok);
+  if (out.ok) assert.equal(out.value.nextReminderAt, w.clock.now() + 10 * 60_000);
+  // The normal repeat at attentionFirstRepeatMs falls inside the defer, so it stays quiet.
+  await w.clock.advanceAsync(attentionFirstRepeatMs + staleScanMs * 2);
+  assert.equal(w.notifier.delivered.length, 1, "still deferred at the normal repeat mark");
+  // Past the defer, the still-unresolved condition is announced again.
+  await w.clock.advanceAsync(10 * 60_000 - attentionFirstRepeatMs + staleScanMs * 2);
+  assert.equal(w.notifier.delivered.length, 2, "fires after the defer ends");
+});
+
+test("attention: deferring an unknown agent is not_found", async (t) => {
+  const { tracker } = setup(t);
+  const out = tracker.deferAttention("nobody", 5);
+  assert.equal(out.ok, false);
+  if (!out.ok) assert.equal(out.error.code, "not_found");
+});
+
 test("attention (negative control): an acknowledged record raises no handoff notice", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
