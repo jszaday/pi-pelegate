@@ -81,6 +81,11 @@ function tasksClause(agent: { backgroundTasks?: BackgroundTaskSummary }): string
   return `, ${tasks.count} background task${tasks.count === 1 ? "" : "s"} running (${formatTaskIds(tasks)})`;
 }
 
+/** `, context 42%`: the active context fill the agent last reported; "" when unknown. */
+function contextClause(agent: { contextPercent?: number }): string {
+  return agent.contextPercent === undefined ? "" : `, context ${agent.contextPercent}%`;
+}
+
 // The outcome rule (completed, failed, interrupted, exited) applies only when a result surfaces an
 // outcome. AgentStatus has no outcome field, so nothing is rendered here.
 function formatListing(r: AgentListing, now: number): ToolResult {
@@ -98,7 +103,7 @@ function formatListing(r: AgentListing, now: number): ToolResult {
     lines.push(`Agents you own (${r.agents.length}):`);
     for (const a of r.agents)
       lines.push(
-        `- ${a.label}: definition ${a.definition}, lifecycle ${a.lifecycle}, liveness ${a.liveness}, activity ${a.activity}, terminal ${a.terminalId ?? "none"}${approvalClause(a, now)}${usageClause(a)}${tasksClause(a)}.`,
+        `- ${a.label}: definition ${a.definition}, lifecycle ${a.lifecycle}, liveness ${a.liveness}, activity ${a.activity}, terminal ${a.terminalId ?? "none"}${approvalClause(a, now)}${usageClause(a)}${contextClause(a)}${tasksClause(a)}.`,
       );
   }
   if (hidden > 0)
@@ -138,6 +143,7 @@ function formatListing(r: AgentListing, now: number): ToolResult {
         terminalId: a.terminalId,
         ...(a.usage !== undefined ? { usage: a.usage } : {}),
         ...(a.treeUsage !== undefined ? { treeUsage: a.treeUsage } : {}),
+        ...(a.contextPercent !== undefined ? { contextPercent: a.contextPercent } : {}),
         ...(a.backgroundTasks !== undefined ? { backgroundTasks: a.backgroundTasks } : {}),
         ...(a.pendingApproval !== undefined ? { pendingApproval: a.pendingApproval } : {}),
       })),

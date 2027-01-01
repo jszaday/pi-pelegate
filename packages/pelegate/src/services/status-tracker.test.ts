@@ -78,6 +78,7 @@ test("status: merges mailbox and hc into AgentStatus and a widget row with P5 fi
   assert.equal(status?.terminalId, a.term!.address);
   assert.equal(status?.activeRequestId, a.requestId);
   assert.equal(status?.task, "do the thing for worker");
+  assert.equal(status?.contextPercent, 42);
   const [row] = tracker.snapshot().agents;
   assert.equal(row?.state, "working");
   assert.equal(row?.model, "m-1");

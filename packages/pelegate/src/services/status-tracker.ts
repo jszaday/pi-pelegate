@@ -1224,6 +1224,7 @@ export class StatusTrackerService implements StatusTracker {
         ...(lastActivityAt > 0 ? { ...merged, lastActivityAt } : merged),
         ...this.#usageOf(state),
         ...tasksOf(state),
+        ...(state.contextPercent !== undefined ? { contextPercent: state.contextPercent } : {}),
       };
       const row = toViewRow(status, view.facts, now, rowSettings, {
         ...(status.treeUsage !== undefined ? { usage: status.treeUsage } : {}),
@@ -1262,6 +1263,7 @@ export class StatusTrackerService implements StatusTracker {
         ...mergeStatus(view.facts, this.#hcFacts(state, byRun)),
         ...this.#usageOf(state),
         ...tasksOf(state),
+        ...(state.contextPercent !== undefined ? { contextPercent: state.contextPercent } : {}),
       };
       const row = toViewRow(status, view.facts, now, rowSettings, {
         ...tasksOf(state),

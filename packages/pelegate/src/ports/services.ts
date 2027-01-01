@@ -301,6 +301,8 @@ export interface AgentStatus {
   treeUsage?: UsageTotals;
   /** Background tasks the agent last reported running in its process; absent means none. */
   backgroundTasks?: BackgroundTaskSummary;
+  /** The agent's active context fill, as pi last reported it; absent when unknown. */
+  contextPercent?: number;
 }
 
 /**

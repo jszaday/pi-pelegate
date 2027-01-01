@@ -104,6 +104,27 @@ test("a request that is no longer known and a non-result kind are handled", () =
   );
 });
 
+test("a result reports the context size pi recorded on settle; none, no line", () => {
+  const notice = formatOwnerRecord(
+    result({ contextUsage: { tokens: 125_000, contextWindow: 200_000, percent: 62.4 } }),
+    ctx,
+  )!;
+  assert.match(notice.content, /Context after the run: 125k of 200k tokens \(62% used\)\./);
+  assert.match(
+    formatOwnerRecord(
+      result({ contextUsage: { tokens: null, contextWindow: 200_000, percent: 62 } }),
+      ctx,
+    )!.content,
+    /Context after the run: 200k-token window \(62% used\)\./,
+    "a null token count falls back to the window size",
+  );
+  assert.doesNotMatch(
+    formatOwnerRecord(result({ text: "done" }), ctx)!.content,
+    /Context after the run/,
+    "negative control: no usage, no line",
+  );
+});
+
 test("a result that handed back with running tasks says so and lists them", () => {
   const notice = formatOwnerRecord(
     result({

@@ -5,6 +5,7 @@
 // `read_evidence` reads in pages.
 
 import { resumeAdvice } from "../kinds/resume-advice.ts";
+import { formatTokens } from "../kinds/tokens.ts";
 import { renderMessageFile, summarizeAttachment } from "../core/message-prep.ts";
 import { formatResultRef } from "../core/correlation.ts";
 import type {
@@ -15,7 +16,7 @@ import type {
   ResultRecord,
   StoredRecord,
 } from "../ports/records.ts";
-import type { OwnerNotice } from "../ports/runtime.ts";
+import type { OwnerNotice, ContextUsage } from "../ports/runtime.ts";
 import { runningAgentsNotice, runningTasksNotice } from "./child-background.ts";
 import { envelope } from "./shared/envelope.ts";
 
@@ -66,6 +67,17 @@ const OUTCOME_LINE: Record<ResultRecord["outcome"], string> = {
     "ended without writing a result (its terminal exited); the text below is what pelegate knows",
 };
 
+/** The active context size a pi result reported on settle: what a resume would pay to re-read. */
+function contextUsageLine(usage: ContextUsage): string {
+  const window = formatTokens(usage.contextWindow);
+  const tokens =
+    usage.tokens === null
+      ? `${window}-token window`
+      : `${formatTokens(usage.tokens)} of ${window} tokens`;
+  const percent = usage.percent === null ? "" : ` (${Math.round(usage.percent)}% used)`;
+  return `Context after the run: ${tokens}${percent}.`;
+}
+
 /**
  * The warning blocks of a result, sharing one budget. With both, the running-agents notice gets half
  * of it, or more when the whole tasks warning leaves more free; the tasks warning gets the rest.
@@ -100,6 +112,9 @@ function formatResult(stored: StoredRecord<"result">, ctx: FormatContext): Owner
       `Its request ${record.requestId} is not in the mailbox any more, so this result cannot be matched to a task.`,
     );
   }
+  // One line of session state, like the header: short and fixed, so it is not counted in the
+  // result-size budget below (the warnings and the result text are).
+  if (record.contextUsage !== undefined) parts.push(contextUsageLine(record.contextUsage));
   // The warnings come first so a long result cannot bury them; together they get at most half the
   // budget so they cannot bury the result either (their list lines are dropped to fit; a record
   // written outside the store is not bounded at write time), and their bytes count against it.

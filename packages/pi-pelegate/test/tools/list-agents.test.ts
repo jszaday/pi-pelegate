@@ -226,6 +226,22 @@ test("list_agents: usage is listed per agent; an agent without usage shows none"
   assert.equal("usage" in agents[1]!, false);
 });
 
+test("list_agents: context fill is listed per agent; an agent without it shows none", async () => {
+  const h = makeToolContext();
+  h.stubs.inspection.setResult("listAgents", {
+    ok: true,
+    value: listing({
+      agents: [status({ contextPercent: 42 }), status({ label: "old", terminalId: "t-2" })],
+    }),
+  });
+  const run = await registerOne(listAgents, { ctx: h.ctx }).run({});
+  assert.match(run.text, /^- reviewer: .*terminal t-1, context 42%\.$/m);
+  assert.match(run.text, /^- old: .*terminal t-2\.$/m, "no clause without a reported fill");
+  const agents = (run.details as { agents: Record<string, unknown>[] }).agents;
+  assert.equal(agents[0]!["contextPercent"], 42);
+  assert.equal("contextPercent" in agents[1]!, false);
+});
+
 test("list_agents: an agent's running background tasks show count and ids; none, no clause", async () => {
   const h = makeToolContext();
   h.stubs.inspection.setResult("listAgents", {
