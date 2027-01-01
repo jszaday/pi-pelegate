@@ -49,35 +49,33 @@ export function boundText(text: string, maxBytes: number): string {
  * executionFailureMessage.
  */
 export function sanitizeErrorText(raw: string): string {
-  return (
-    raw
-      // oxlint-disable-next-line no-control-regex -- stripping terminal escapes is the point
-      .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
-      .replace(/\p{Cc}/gu, " ")
-      .replace(/\b(Bearer|Basic)\s+[^\s,"';}]+/gi, "$1 [REDACTED]")
-      // Userinfo of any URL, up to the last "@" before the path: anchored on the literal "://", so
-      // the scan stays linear and a URL attached to an option (`-xhttp://u:p@host`) is still found.
-      .replace(/(:\/\/)[^\s/]*@/g, "$1[REDACTED]@")
-      // `curl -u user:pass` and `--password value` (the space-separated forms).
-      .replace(/(\s(?:-u|--user)\s+)[^\s:]+:\S+/g, "$1[REDACTED]")
-      .replace(
-        /(--[A-Za-z-]{0,30}(?:password|passwd|token|secret|api-?key)\s+)(?!\[REDACTED\])\S+/gi,
-        "$1[REDACTED]",
-      )
-      .replace(
-        /([?&](?:api[_-]?key|(?:access[_-]?|refresh[_-]?)?token|secret|authorization|password|cookie)=)[^&#\s]*/gi,
-        "$1[REDACTED]",
-      )
-      // A name holding a keyword, with a bounded suffix (`PGPASSWORD=`, `AWS_SECRET_ACCESS_KEY=`);
-      // the bound keeps a long run of keywords from scanning quadratically.
-      .replace(
-        /((?:api[_-]?key|token|secret|authorization|password|passwd|cookie)[A-Za-z0-9_]{0,40}["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}]+)/gi,
-        "$1[REDACTED]",
-      )
-      .replace(/\b(?:sk[-_]|pk[-_]|ghp_|github_pat_|xox[baprs]-)[A-Za-z0-9_-]+/g, "[REDACTED]")
-      .replace(/\s+/g, " ")
-      .trim()
-  );
+  return raw
+    // oxlint-disable-next-line no-control-regex -- stripping terminal escapes is the point
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .replace(/\p{Cc}/gu, " ")
+    .replace(/\b(Bearer|Basic)\s+[^\s,"';}]+/gi, "$1 [REDACTED]")
+    // Userinfo of any URL, up to the last "@" before the path: anchored on the literal "://", so
+    // the scan stays linear and a URL attached to an option (`-xhttp://u:p@host`) is still found.
+    .replace(/(:\/\/)[^\s/]*@/g, "$1[REDACTED]@")
+    // `curl -u user:pass` and `--password value` (the space-separated forms).
+    .replace(/(\s(?:-u|--user)\s+)[^\s:]+:\S+/g, "$1[REDACTED]")
+    .replace(
+      /(--[A-Za-z-]{0,30}(?:password|passwd|token|secret|api-?key)\s+)(?!\[REDACTED\])\S+/gi,
+      "$1[REDACTED]",
+    )
+    .replace(
+      /([?&](?:api[_-]?key|(?:access[_-]?|refresh[_-]?)?token|secret|authorization|password|cookie)=)[^&#\s]*/gi,
+      "$1[REDACTED]",
+    )
+    // A name holding a keyword, with a bounded suffix (`PGPASSWORD=`, `AWS_SECRET_ACCESS_KEY=`);
+    // the bound keeps a long run of keywords from scanning quadratically.
+    .replace(
+      /((?:api[_-]?key|token|secret|authorization|password|passwd|cookie)[A-Za-z0-9_]{0,40}["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}]+)/gi,
+      "$1[REDACTED]",
+    )
+    .replace(/\b(?:sk[-_]|pk[-_]|ghp_|github_pat_|xox[baprs]-)[A-Za-z0-9_-]+/g, "[REDACTED]")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 const HEADINGS: Record<OwnerToChildRecord["kind"], string> = {
