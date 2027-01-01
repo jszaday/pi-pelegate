@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Added
+
+- A result notice reports the context size the agent's pi session held when it settled (tokens of the window, and the fill as a percentage), and `list_agents` shows each agent's context fill as a percentage, so an owner can see it before choosing `resume_agent` or `delegate_agent` (toward #538).
+
 ### Fixed
 
 - `npm run bench` exits 2 with the usage line on an unknown or repeated option, a stray argument or a missing or empty value, instead of ignoring it or running with it; `--discovery` also names the scripts that do sized runs (#305).
