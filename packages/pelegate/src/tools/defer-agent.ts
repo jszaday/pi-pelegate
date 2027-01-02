@@ -49,7 +49,7 @@ export const deferAgent: ToolDef<typeof deferParameters> = {
         text:
           r.deferred > 0
             ? `Attention reminders for agent "${r.label}" are deferred for ${r.minutes} minute${r.minutes === 1 ? "" : "s"}.`
-            : `Agent "${r.label}" has no attention reminder due within ${r.minutes} minutes, so nothing was deferred.`,
+            : `Agent "${r.label}" has no outstanding reminder, so nothing was deferred; a new condition still alerts.`,
         details: {
           label: r.label,
           minutes: r.minutes,

@@ -1849,6 +1849,9 @@ export class StatusTrackerService implements StatusTracker {
       current.activeRequestId !== requestId
     )
       return;
+    // A defer_agent during the read pushed this reminder out: do not re-send over it.
+    const fresh = this.#reminders.get(key);
+    if (!attentionDue(fresh, episode, now)) return;
     const sent = this.#deliver(
       blockedNotice({
         label: state.label,
@@ -1860,7 +1863,7 @@ export class StatusTrackerService implements StatusTracker {
         ...(excerpt !== undefined ? { excerpt, excerptTruncated: truncated } : {}),
       }),
     );
-    if (sent) this.#reminders.set(key, recordAttention(now, episode, intervalMs, reminder));
+    if (sent) this.#reminders.set(key, recordAttention(now, episode, intervalMs, fresh));
   }
 
   async #attendSpend(view: MailboxView, { status }: Agent, now: number): Promise<void> {
@@ -1907,6 +1910,9 @@ export class StatusTrackerService implements StatusTracker {
         }
       }
       if (this.#guard?.disposed) return;
+      // A defer_agent during the interrupt pushed this reminder out: do not re-send over it.
+      const fresh = this.#reminders.get(key);
+      if (!attentionDue(fresh, episode, now)) continue;
       const sent = this.#deliver(
         spendNotice({
           label: state.label,
@@ -1920,7 +1926,7 @@ export class StatusTrackerService implements StatusTracker {
           nextMs: intervalMs,
         }),
       );
-      if (sent) this.#reminders.set(key, recordAttention(now, episode, intervalMs, reminder));
+      if (sent) this.#reminders.set(key, recordAttention(now, episode, intervalMs, fresh));
     }
   }
 

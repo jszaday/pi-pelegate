@@ -1043,6 +1043,38 @@ test("attention (R10): blocked longer than blockedAttentionMs sends a bounded sc
   assert.equal(w.notifier.delivered.filter((n) => n.details?.reason === "blocked").length, 2);
 });
 
+test("attention: a defer during the blocked screen read is kept, not overwritten by the notice", async (t) => {
+  const { w, tracker } = setup(t, { inspect: { maxBytes: 1024, lines: 10 } });
+  const a = await launchAgent(w);
+  w.hc.setReadText(a.term!.address, "Allow rm -rf? [y/N]");
+  w.hc.setStatus(a.term!.address, { state: "blocked", kind: "permission" });
+  await started(tracker);
+  const original = w.hc.read.bind(w.hc);
+  let reads = 0;
+  t.mock.method(w.hc, "read", async (...args: Parameters<typeof original>) => {
+    reads += 1;
+    // The owner defers during the repeat's read, when a reminder is already outstanding.
+    if (reads === 2) tracker.deferAttention("worker", 10);
+    return original(...args);
+  });
+  // First blocked notice.
+  await w.clock.advanceAsync(w.settings.health.blockedAttentionMs + 2000);
+  await settle();
+  assert.equal(w.notifier.delivered.filter((n) => n.details?.reason === "blocked").length, 1);
+  // The repeat read happens, the defer lands during it, and no second notice is sent.
+  await w.clock.advanceAsync(w.settings.health.attentionFirstRepeatMs + 2000);
+  await settle();
+  assert.equal(
+    w.notifier.delivered.filter((n) => n.details?.reason === "blocked").length,
+    1,
+    "the defer during the read held the repeat off",
+  );
+  // After the defer ends the still-blocked child is announced again.
+  await w.clock.advanceAsync(10 * 60_000 + 2000);
+  await settle();
+  assert.equal(w.notifier.delivered.filter((n) => n.details?.reason === "blocked").length, 2);
+});
+
 test("attention (R10 negative control): a blocked agent that asked via await_owner is not reported", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w, {
