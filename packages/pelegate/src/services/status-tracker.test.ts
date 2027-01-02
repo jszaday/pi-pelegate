@@ -1230,6 +1230,34 @@ test("spend (R9): wall-clock ceiling interrupts and alerts", async (t) => {
   assert.equal(w.hc.callsTo("terminal.kill").length, 0);
 });
 
+test("spend (R9): a defer during a retried interrupt is kept, not overwritten by the notice", async (t) => {
+  const { w, tracker } = setup(t, { delegation: { maxAssignmentWallClockMs: 120000 } });
+  const a = await launchAgent(w);
+  w.hc.setStatus(a.term!.address, { state: "working" });
+  await started(tracker);
+  const original = w.hc.interrupt.bind(w.hc);
+  let interrupts = 0;
+  t.mock.method(w.hc, "interrupt", async (...args: Parameters<typeof original>) => {
+    interrupts += 1;
+    // A failed first interrupt is retried at the repeat, when a reminder is already outstanding.
+    if (interrupts === 1) throw new Error("holder busy");
+    if (interrupts === 2) tracker.deferAttention("worker", 10);
+    return original(...args);
+  });
+  const notices = () =>
+    w.notifier.delivered.filter((n) => n.details?.reason === "spend-wallClock").length;
+  await w.clock.advanceAsync(150000);
+  await settle();
+  assert.equal(notices(), 1);
+  await w.clock.advanceAsync(w.settings.health.attentionFirstRepeatMs + 2000);
+  await settle();
+  assert.equal(interrupts, 2);
+  assert.equal(notices(), 1, "the defer during the interrupt held the repeat off");
+  await w.clock.advanceAsync(10 * 60_000 + 2000);
+  await settle();
+  assert.equal(notices(), 2);
+});
+
 test("spend (R9 negative control): 0 disables both ceilings", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
