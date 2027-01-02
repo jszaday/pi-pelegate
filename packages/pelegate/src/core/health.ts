@@ -71,6 +71,20 @@ export function recordAttention(
   return { episode, intervalMs, nextAt: sentAt + intervalMs, count };
 }
 
+/**
+ * The reminder after the owner defers this run's attention for `deferMs`: no reminder is due until
+ * `now + deferMs` at the earliest, and an already-later `nextAt` is kept. The episode and its alert
+ * count are unchanged, so the `attentionMaxAlerts` cap still bounds a stuck child; a defer only
+ * pushes the next reminder out, it does not restart the episode.
+ */
+export function deferReminder(
+  reminder: AttentionReminder,
+  now: number,
+  deferMs: number,
+): AttentionReminder {
+  return { ...reminder, nextAt: Math.max(reminder.nextAt, now + deferMs) };
+}
+
 export const staleEpisode = (requestId: string | undefined, lastActivityAt: number | undefined) =>
   `stale:${requestId}:${lastActivityAt}`;
 export const handoffEpisode = (requestId: string) => `handoff:${requestId}`;

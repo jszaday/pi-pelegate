@@ -923,6 +923,45 @@ test("attention: an unacknowledged record becomes a handoff notice after handoff
   assert.match(handoff[0]!.content, /steer record/);
 });
 
+test("attention: defer_agent holds off a repeat until the defer ends, then it fires again", async (t) => {
+  const { w, tracker } = setup(t);
+  const a = await launchAgent(w);
+  w.hc.setStatus(a.term!.address, { state: "working" });
+  await started(tracker);
+  const { staleScanMs, inactivityMs, attentionFirstRepeatMs } = w.settings.health;
+  await w.clock.advanceAsync(inactivityMs + staleScanMs * 2);
+  assert.equal(w.notifier.delivered.length, 1, "first stale notice");
+  const out = tracker.deferAttention("worker", 10);
+  assert.ok(out.ok);
+  if (out.ok) {
+    assert.equal(out.value.nextReminderAt, w.clock.now() + 10 * 60_000);
+    assert.equal(out.value.deferred, 1, "one health reminder was outstanding");
+  }
+  // The normal repeat at attentionFirstRepeatMs falls inside the defer, so it stays quiet.
+  await w.clock.advanceAsync(attentionFirstRepeatMs + staleScanMs * 2);
+  assert.equal(w.notifier.delivered.length, 1, "still deferred at the normal repeat mark");
+  // Past the defer, the still-unresolved condition is announced again.
+  await w.clock.advanceAsync(10 * 60_000 - attentionFirstRepeatMs + staleScanMs * 2);
+  assert.equal(w.notifier.delivered.length, 2, "fires after the defer ends");
+});
+
+test("attention: deferring an unknown agent is not_found", async (t) => {
+  const { tracker } = setup(t);
+  const out = tracker.deferAttention("nobody", 5);
+  assert.equal(out.ok, false);
+  if (!out.ok) assert.equal(out.error.code, "not_found");
+});
+
+test("attention: deferring an agent with no outstanding reminder defers nothing", async (t) => {
+  const { w, tracker } = setup(t);
+  const a = await launchAgent(w);
+  w.hc.setStatus(a.term!.address, { state: "working" });
+  await started(tracker);
+  const out = tracker.deferAttention("worker", 10);
+  assert.ok(out.ok);
+  if (out.ok) assert.equal(out.value.deferred, 0, "no reminder has fired yet");
+});
+
 test("attention (negative control): an acknowledged record raises no handoff notice", async (t) => {
   const { w, tracker } = setup(t);
   const a = await launchAgent(w);
@@ -1000,6 +1039,38 @@ test("attention (R10): blocked longer than blockedAttentionMs sends a bounded sc
   // A second prompt in the same assignment is a new one, not a repeat to be spaced out.
   w.hc.setStatus(a.term!.address, { state: "blocked", kind: "permission" });
   await w.clock.advanceAsync(w.settings.health.blockedAttentionMs + 1000);
+  await settle();
+  assert.equal(w.notifier.delivered.filter((n) => n.details?.reason === "blocked").length, 2);
+});
+
+test("attention: a defer during the blocked screen read is kept, not overwritten by the notice", async (t) => {
+  const { w, tracker } = setup(t, { inspect: { maxBytes: 1024, lines: 10 } });
+  const a = await launchAgent(w);
+  w.hc.setReadText(a.term!.address, "Allow rm -rf? [y/N]");
+  w.hc.setStatus(a.term!.address, { state: "blocked", kind: "permission" });
+  await started(tracker);
+  const original = w.hc.read.bind(w.hc);
+  let reads = 0;
+  t.mock.method(w.hc, "read", async (...args: Parameters<typeof original>) => {
+    reads += 1;
+    // The owner defers during the repeat's read, when a reminder is already outstanding.
+    if (reads === 2) tracker.deferAttention("worker", 10);
+    return original(...args);
+  });
+  // First blocked notice.
+  await w.clock.advanceAsync(w.settings.health.blockedAttentionMs + 2000);
+  await settle();
+  assert.equal(w.notifier.delivered.filter((n) => n.details?.reason === "blocked").length, 1);
+  // The repeat read happens, the defer lands during it, and no second notice is sent.
+  await w.clock.advanceAsync(w.settings.health.attentionFirstRepeatMs + 2000);
+  await settle();
+  assert.equal(
+    w.notifier.delivered.filter((n) => n.details?.reason === "blocked").length,
+    1,
+    "the defer during the read held the repeat off",
+  );
+  // After the defer ends the still-blocked child is announced again.
+  await w.clock.advanceAsync(10 * 60_000 + 2000);
   await settle();
   assert.equal(w.notifier.delivered.filter((n) => n.details?.reason === "blocked").length, 2);
 });

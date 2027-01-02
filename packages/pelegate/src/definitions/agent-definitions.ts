@@ -92,6 +92,7 @@ export const PELEGATE_TOOLS: readonly string[] = [
   "interrupt_agent",
   "reply_agent",
   "answer_tool_call",
+  "defer_agent",
   "stop_agent",
   "inspect_agent",
   "read_agent_transcript",

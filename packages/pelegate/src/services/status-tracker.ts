@@ -81,6 +81,7 @@ import {
   type AttentionReminder,
   assessHealth,
   attentionDue,
+  deferReminder,
   type HealthInput,
   nextAttentionInterval,
   recordAttention,
@@ -101,6 +102,7 @@ import type {
   AgentStatus,
   AgentViewRow,
   AgentViewSnapshot,
+  DeferAttentionResult,
   LocalActivity,
   Outcome,
   StatusTracker,
@@ -108,6 +110,7 @@ import type {
 } from "../ports/services.ts";
 import type { Unsubscribe } from "../ports/runtime.ts";
 import { isAbortError } from "./shared/abort.ts";
+import { fail, ok } from "./shared/outcome.ts";
 import type { CommonDeps } from "./shared/deps.ts";
 import { isHcError } from "./shared/hc-errors.ts";
 import { LABEL_LABEL, LABEL_OWNER, LABEL_RUN, LABEL_SCOPE } from "./shared/hc-labels.ts";
@@ -145,6 +148,8 @@ const STARTING_LIFECYCLES: readonly string[] = ["starting", "accepted"];
 
 /** Lifecycles of an assignment still in progress (a grandchild's keeps its parent waiting). */
 const UNSETTLED: readonly AgentLifecycle[] = ["starting", "accepted", "running", "awaiting-owner"];
+
+const MS_PER_MINUTE = 60_000; // pelegate-protocol: unit conversion for defer_agent's minutes
 
 /**
  * What the root must pass: CommonDeps plus
@@ -452,6 +457,28 @@ export class StatusTrackerService implements StatusTracker {
     await traced(this.#d, "status", "refresh", async () => {
       await this.#relist(signal);
     });
+  }
+
+  deferAttention(label: string, minutes: number): Outcome<DeferAttentionResult> {
+    const agent = this.#agents.get(label);
+    if (agent === undefined)
+      return fail(
+        "not_found",
+        `No live agent "${label}" to defer.`,
+        "Use list_agents to see the agents you own, and defer only a live one.",
+      );
+    const now = this.#d.clock.now();
+    const deferMs = minutes * MS_PER_MINUTE;
+    const target = now + deferMs;
+    let deferred = 0;
+    for (const [key, reminder] of this.#reminders) {
+      if (!key.startsWith(`${agent.status.runId}:`)) continue;
+      // A reminder already due later, or at Infinity (its last alert), is not moved earlier.
+      if (reminder.nextAt >= target) continue;
+      this.#reminders.set(key, deferReminder(reminder, now, deferMs));
+      deferred++;
+    }
+    return ok({ label, minutes, deferred, nextReminderAt: target });
   }
 
   // -- hc input -------------------------------------------------------------------------------
@@ -1746,6 +1773,13 @@ export class StatusTrackerService implements StatusTracker {
       return;
     }
     if (!assessment.due) return;
+    // A handoff notice names a record the child has not read; say whether the child is merely busy
+    // (recent activity) or has gone quiet, since that changes what the owner should do.
+    const busy =
+      assessment.condition === "handoff" &&
+      status.liveness === "live" &&
+      status.lastActivityAt !== undefined &&
+      now - status.lastActivityAt < this.#d.settings.health.inactivityMs;
     const sent = this.#deliver(
       healthNotice({
         label: state.label,
@@ -1758,6 +1792,7 @@ export class StatusTrackerService implements StatusTracker {
           : {}),
         pendingMs: assessment.pendingMs,
         nextMs: assessment.intervalMs,
+        ...(busy ? { busy } : {}),
         ...(row.interruptRecovery !== undefined ? { recovery: row.interruptRecovery } : {}),
         ...(facts.unacknowledged !== undefined ? { recordKind: facts.unacknowledged.kind } : {}),
       }),
@@ -1814,6 +1849,9 @@ export class StatusTrackerService implements StatusTracker {
       current.activeRequestId !== requestId
     )
       return;
+    // A defer_agent during the read pushed this reminder out: do not re-send over it.
+    const fresh = this.#reminders.get(key);
+    if (!attentionDue(fresh, episode, now)) return;
     const sent = this.#deliver(
       blockedNotice({
         label: state.label,
@@ -1825,7 +1863,7 @@ export class StatusTrackerService implements StatusTracker {
         ...(excerpt !== undefined ? { excerpt, excerptTruncated: truncated } : {}),
       }),
     );
-    if (sent) this.#reminders.set(key, recordAttention(now, episode, intervalMs, reminder));
+    if (sent) this.#reminders.set(key, recordAttention(now, episode, intervalMs, fresh));
   }
 
   async #attendSpend(view: MailboxView, { status }: Agent, now: number): Promise<void> {
@@ -1872,6 +1910,9 @@ export class StatusTrackerService implements StatusTracker {
         }
       }
       if (this.#guard?.disposed) return;
+      // A defer_agent during the interrupt pushed this reminder out: do not re-send over it.
+      const fresh = this.#reminders.get(key);
+      if (!attentionDue(fresh, episode, now)) continue;
       const sent = this.#deliver(
         spendNotice({
           label: state.label,
@@ -1885,7 +1926,7 @@ export class StatusTrackerService implements StatusTracker {
           nextMs: intervalMs,
         }),
       );
-      if (sent) this.#reminders.set(key, recordAttention(now, episode, intervalMs, reminder));
+      if (sent) this.#reminders.set(key, recordAttention(now, episode, intervalMs, fresh));
     }
   }
 

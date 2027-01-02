@@ -2083,7 +2083,10 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         break;
       }
       case "reply": {
-        if (!this.#inject(record, "prompt")) return;
+        // TODO(#547): clearing the ask id here, before the host confirms the reply, means a reload
+        // while the reply is queued refuses it as stale and drops it silently. Keep the ask id until
+        // the host has taken the reply, like a steer's #queued/#taken.
+        if (!this.#inject(record, "steer")) return;
         this.#mutate((s) => ({
           ...without(s, "pendingAskId"),
           lifecycle: "running",

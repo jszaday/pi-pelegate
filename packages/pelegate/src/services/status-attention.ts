@@ -54,6 +54,8 @@ export interface HealthNoticeInput {
   recordKind?: string;
   /** The agent runs on Claude Code (absent: pi). */
   claude?: boolean;
+  /** For `handoff`: the child has recent activity, so it is busy, not stuck. */
+  busy?: boolean;
 }
 
 export function healthNotice(input: HealthNoticeInput): OwnerNotice {
@@ -90,9 +92,19 @@ export function healthNotice(input: HealthNoticeInput): OwnerNotice {
         [
           `Agent ${label} has not acknowledged a ${input.recordKind ?? "message"} record sent ${formatDuration(input.pendingMs)} ago.`,
           ...request,
+          ...(input.busy
+            ? ["The agent is still in a run and has not read the record yet."]
+            : ["The agent has made no recent progress, so the record may not be read on its own."]),
           NEXT(input.nextMs),
           "",
           "Do not resend it: the record is still stored and will be delivered when the agent reads it. Use inspect_agent if you need to see why it is not responding.",
+          "The record is read at the agent's next steering boundary. To reach the agent at once, interrupt_agent cancels the current operation (a running tool call or a half-written reply is lost; it may leave partial side effects); steer_agent sends more direction and cancels nothing.",
+          ...(input.recordKind === "reply"
+            ? [
+                "interrupt_agent does not answer the question on its own: the reply already sent is still delivered, so do not re-answer it.",
+              ]
+            : []),
+          "Defer these reminders for a chosen number of minutes with defer_agent.",
         ],
         details,
       );
@@ -106,7 +118,7 @@ export function healthNotice(input: HealthNoticeInput): OwnerNotice {
           NEXT(input.nextMs),
           "",
           `This is advisory inactivity, not proof of a hang. Use ${input.claude ? "inspect_agent" : "inspect_agent or read_agent_transcript"} if a diagnosis would change your decision, and do not repeat a read only because this reminder recurs.`,
-          "steer_agent queues a cooperative correction; interrupt_agent abandons the current operation; stop_agent abandons the assignment.",
+          "Defer these reminders for a chosen number of minutes with defer_agent; steer_agent queues a cooperative correction; interrupt_agent abandons the current operation; stop_agent abandons the assignment.",
         ],
         details,
       );

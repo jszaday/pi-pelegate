@@ -83,6 +83,7 @@ The tool names below are the defaults; `tools.namePrefix` may prefix them. Param
 - `interrupt_agent` — cancel a live agent's current operation and give replacement direction.
 - `reply_agent` — answer an agent's pending `await_owner` question.
 - `answer_tool_call` — approve or deny a tool call an agent holds for approval, or revoke a run grant.
+- `defer_agent` — hold off a live agent's attention reminders for a chosen number of minutes, without reaching the agent.
 - `stop_agent` — stop an agent and its descendants, keeping a pi session resumable.
 - `inspect_agent` — read bounded live terminal output, liveness and activity.
 - `read_agent_transcript` — read bounded persisted conversation and tool evidence.

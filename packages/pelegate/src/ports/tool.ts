@@ -8,6 +8,7 @@ import type { HcEndpoint } from "./hc.ts";
 import type { Clock, SelfIdentity } from "./runtime.ts";
 import type {
   AgentView,
+  AttentionDeferral,
   ChildRuntimeService,
   DelegationService,
   InspectionService,
@@ -35,6 +36,8 @@ export interface OwnerServices {
   messaging: MessagingService;
   inspection: InspectionService;
   peers: PeerService;
+  /** Owner-local attention state: what `defer_agent` moves. */
+  status: AttentionDeferral;
 }
 
 /** What an owner tool receives. Built per call by the composition root. */

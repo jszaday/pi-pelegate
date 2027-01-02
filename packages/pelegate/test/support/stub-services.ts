@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import type {
   AgentView,
   AgentViewSnapshot,
+  AttentionDeferral,
   ChildRuntimeService,
   DelegateResult,
   DelegationService,
@@ -236,11 +237,17 @@ export const stubChildRuntime = (): Stub<ChildRuntimeService> & {
   };
 };
 
+export const stubAttentionDeferral = (): Stub<AttentionDeferral> =>
+  scripted<AttentionDeferral>({
+    deferAttention: () => ok({ label: "w", minutes: 5, deferred: 1, nextReminderAt: 5 * 60_000 }),
+  });
+
 export interface StubServices {
   delegation: Stub<DelegationService>;
   messaging: Stub<MessagingService>;
   inspection: Stub<InspectionService>;
   peers: Stub<PeerService>;
+  status: Stub<AttentionDeferral>;
 }
 
 export const makeStubServices = (): StubServices => ({
@@ -248,6 +255,7 @@ export const makeStubServices = (): StubServices => ({
   messaging: stubMessaging(),
   inspection: stubInspection(),
   peers: stubPeers(),
+  status: stubAttentionDeferral(),
 });
 
 // ---------------------------------------------------------------------------------------------

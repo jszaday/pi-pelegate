@@ -50,11 +50,11 @@ export const healthSection = section({
     description: "Delay before the first repeat of an attention alert.",
   }),
   attentionRepeatDivisor: count({
-    default: 2,
+    default: 1,
     minimum: 1,
     maximum: 16,
     description:
-      "Each repeat of an unresolved attention alert comes after the previous interval divided by this, but never sooner than attentionRepeatMinMs. 1 keeps the interval constant.",
+      "Each repeat of an unresolved attention alert comes after the previous interval divided by this, but never sooner than attentionRepeatMinMs. 1 (the default) keeps the interval constant, so repeats do not bunch together; the owner can defer a reminder with defer_agent, and interrupt_agent reaches a busy child sooner than a faster reminder would.",
   }),
   attentionMaxAlerts: count({
     default: 5,

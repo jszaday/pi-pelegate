@@ -152,6 +152,14 @@ function depthLimited(): OwnerServices {
     },
     inspection: { listAgents: out, inspect: out, transcript: out, readEvidence: out },
     peers: peersForChildren(),
+    status: {
+      deferAttention: () =>
+        fail(
+          "depth_exceeded",
+          "This agent is at the delegation depth limit, so it has no agents of its own.",
+          "Do the work yourself, or report back to your owner with notify_owner.",
+        ),
+    },
   };
 }
 

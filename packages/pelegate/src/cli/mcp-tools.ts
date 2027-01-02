@@ -99,7 +99,7 @@ export interface McpToolDeps {
   log(message: string): void;
 }
 
-// The owner-service bundle has four members; the CLI builds only the peer one. A tool outside the
+// The owner-service bundle has five members; the CLI builds only the peer one. A tool outside the
 // peer surface that reaches for another service fails loudly instead of misbehaving.
 function unavailable(name: string): never {
   throw new Error(
@@ -123,6 +123,7 @@ export function mcpTools(deps: McpToolDeps): McpTool[] {
       messaging: absent("messaging"),
       inspection: absent("inspection"),
       peers: deps.peers ?? absent("peers"),
+      status: absent("status"),
     } as OwnerServices);
   let calls = 0;
   const childDefs = [

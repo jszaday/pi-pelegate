@@ -90,6 +90,28 @@ test("queued: an interrupt's text that the abort removed is carried by the next 
   ]);
 });
 
+test("queued: a reply that an interrupt's abort removed is carried, not lost", async (t) => {
+  const session = new QueueingSession();
+  const fx = await fixture(t, { session });
+  ready(fx.startup);
+  const asked = await fx.rt.awaitOwner({ text: "which one?" });
+  assert.ok(asked.ok);
+  // The child is busy, so the reply is queued as a steer in the host.
+  session.idle = false;
+  await fx.send.reply(fx.firstRequest, asked.value.askId, "ANSWER");
+  await fx.rt.poll();
+  session.takesMessages = false;
+  await fx.send.interrupt(fx.firstRequest, "BRAVO");
+  session.idle = true;
+  session.answer(false);
+  await fx.settle({ aborted: true });
+  await fx.rt.whenIdle();
+  session.takesMessages = true;
+  await fx.rt.poll();
+  assert.deepEqual(session.injections.at(-1)!.text.match(/ANSWER|BRAVO/g), ["ANSWER", "BRAVO"]);
+  assert.deepEqual(fx.owner(), []);
+});
+
 test("queued: an interrupt that cannot be sent takes its waiting steers to the owner", async (t) => {
   const q = await queued(t);
   await q.fx.send.interrupt(q.fx.firstRequest, "BRAVO");
