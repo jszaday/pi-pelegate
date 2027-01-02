@@ -1009,33 +1009,6 @@ test("interrupt #478: an interrupt during a question's run is sent when the run 
   assert.match(fx.session.injections.at(-1)!.text, /do this instead/);
 });
 
-test("interrupt #545: a reply held while the child is busy is delivered once, and the interrupt still lands", async (t) => {
-  const fx = await fixture(t);
-  ready(fx.startup);
-  const ask = await fx.rt.awaitOwner({ text: "which one?" });
-  assert.ok(ask.ok);
-  // The child is busy, so a reply sent now is held, not injected.
-  fx.session.idle = false;
-  const replyId = await fx.send.reply(fx.firstRequest, ask.value.askId, "the answer");
-  await fx.rt.poll();
-  assert.equal(fx.session.injections.length, 1, "held while the session is busy");
-  assert.equal(fx.w.store.isProcessed(fx.mailbox, "child", replyId), false);
-  // An interrupt reaches the busy child and aborts it.
-  await fx.send.interrupt(fx.firstRequest, "do this instead");
-  await fx.rt.poll();
-  await fx.settle({ aborted: true });
-  // The reply's turn ran (delivered on the settle above) and ends; the interrupt then continues.
-  fx.session.idle = false;
-  await fx.settle({ aborted: false, finalText: "made with the correction" });
-  const replies = fx.session.injections.filter((i) => i.text.includes("the answer"));
-  assert.equal(replies.length, 1, "the reply is delivered exactly once, not lost or doubled");
-  assert.ok(
-    fx.session.injections.some((i) => i.text.includes("do this instead")),
-    "the interrupt text is delivered too",
-  );
-  assert.equal(fx.w.store.isProcessed(fx.mailbox, "child", replyId), true);
-});
-
 test("interrupt #478: a record not yet seen when the run ends is sent, not refused", async (t) => {
   const fx = await fixture(t);
   ready(fx.startup);

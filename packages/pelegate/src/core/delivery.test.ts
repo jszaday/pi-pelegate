@@ -101,12 +101,17 @@ test("a steer for another or a settled assignment is dropped as stale, not held"
   );
 });
 
-test("an interrupt is injected as an interrupt; a prompt waits for the turn to end", () => {
+test("an interrupt is injected as an interrupt; a reply goes in as a steer", () => {
   const plan = planDelivery([interrupt(1, uuid(13))], "child", kinds, running, new Set());
   assert.equal(plan.deliver[0]?.injection, "interrupt");
   const awaitingReply: DeliveryState = { ...running, pendingAskId: ASK };
   const streaming = planDelivery([reply(1, uuid(14))], "child", kinds, awaitingReply, new Set());
-  assert.deepEqual(ids(streaming.held), [uuid(14)], "a prompt-injected reply waits for idle");
+  assert.deepEqual(
+    ids(streaming.deliver),
+    [uuid(14)],
+    "a reply is accepted while the turn runs, as a steer (#545)",
+  );
+  assert.equal(streaming.deliver[0]?.injection, "steer");
   const quiet = planDelivery(
     [reply(1, uuid(14))],
     "child",

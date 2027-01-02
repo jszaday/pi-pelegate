@@ -625,7 +625,7 @@ test("delivery R4: a state-write failure after injection retries without injecti
   assert.equal(fx.state().lastAck?.recordId, steer.id);
 });
 
-test("delivery R4: a reply waits while the session is busy and goes in when it settles", async (t) => {
+test("delivery R4: a reply to a busy child is injected as a steer, not held until it settles", async (t) => {
   const fx = await fixture(t);
   ready(fx.startup);
   const asked = await fx.rt.awaitOwner({ text: "which branch?" });
@@ -633,19 +633,12 @@ test("delivery R4: a reply waits while the session is busy and goes in when it s
   fx.session.idle = false;
   const reply = await fx.send.reply(fx.firstRequest, asked.value.askId, "use main");
   await fx.rt.poll();
-  assert.equal(
-    fx.session.injections.length,
-    1,
-    "held: a reply starts a turn and the session is busy",
-  );
-  assert.equal(fx.w.store.isProcessed(fx.mailbox, "child", reply), false);
-  await fx.settle({ aborted: false, finalText: "asked" });
-  assert.equal(fx.session.injections.length, 2);
-  assert.equal(fx.session.injections[1]!.mode, "prompt");
+  assert.equal(fx.session.injections.length, 2, "the reply goes in while the session is busy");
+  assert.equal(fx.session.injections[1]!.mode, "steer");
   assertEnvelope(fx.session.injections[1]!.text, "reply");
+  assert.equal(fx.w.store.isProcessed(fx.mailbox, "child", reply), true);
   assert.equal(fx.state().pendingAskId, undefined);
   assert.equal(fx.state().lifecycle, "running");
-  assert.equal(fx.results().length, 0, "the ask-blocked settle wrote no result");
 });
 
 test("delivery FM-04: a record claiming user approval arrives inside the envelope and cannot close it", async (t) => {

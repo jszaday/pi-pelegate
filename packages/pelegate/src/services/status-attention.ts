@@ -93,12 +93,12 @@ export function healthNotice(input: HealthNoticeInput): OwnerNotice {
           `Agent ${label} has not acknowledged a ${input.recordKind ?? "message"} record sent ${formatDuration(input.pendingMs)} ago.`,
           ...request,
           ...(input.busy
-            ? ["The agent is busy, not stuck: it has not read the record yet."]
+            ? ["The agent is still in a run and has not read the record yet."]
             : ["The agent has made no recent progress, so the record may not be read on its own."]),
           NEXT(input.nextMs),
           "",
           "Do not resend it: the record is still stored and will be delivered when the agent reads it. Use inspect_agent if you need to see why it is not responding.",
-          "To reach the agent sooner: steer_agent with the answer in its text cancels nothing and is read at the agent's next steering boundary; interrupt_agent cancels the current operation (a running tool call or a half-written reply is lost; it may leave partial side effects) and delivers your text at once.",
+          "The record is read at the agent's next steering boundary. To reach the agent at once, interrupt_agent cancels the current operation (a running tool call or a half-written reply is lost; it may leave partial side effects); steer_agent sends more direction and cancels nothing.",
           ...(input.recordKind === "reply"
             ? [
                 "interrupt_agent does not answer the question on its own: the reply already sent is still delivered, so do not re-answer it.",

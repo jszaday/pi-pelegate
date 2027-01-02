@@ -400,9 +400,9 @@ export interface AgentView {
 /** The owner's attention state as `defer_agent` needs it: deferring reminders for one run. */
 export interface AttentionDeferral {
   /**
-   * Defer this owner's attention reminders for `label` by `minutes`: no attention notice for the
-   * run fires until then. Only the owner's local reminder state moves; the child and its mailbox
-   * are untouched, so a /reload forgets the defer (like every reminder, see #41).
+   * Defer this owner's attention reminders for `label` by `minutes`: no repeat of an outstanding
+   * reminder fires until then. Only the owner's local reminder state moves; the child and its
+   * mailbox are untouched, so a /reload forgets the defer (like every reminder, see #41).
    */
   deferAttention(label: string, minutes: number): Outcome<DeferAttentionResult>;
 }

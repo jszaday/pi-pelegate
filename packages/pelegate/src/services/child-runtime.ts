@@ -2083,7 +2083,7 @@ export class ChildRuntime implements ChildRuntimeService, ToolApprovalGate {
         break;
       }
       case "reply": {
-        if (!this.#inject(record, "prompt")) return;
+        if (!this.#inject(record, "steer")) return;
         this.#mutate((s) => ({
           ...without(s, "pendingAskId"),
           lifecycle: "running",
