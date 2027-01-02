@@ -70,7 +70,7 @@ test("notices about a Claude Code agent offer neither its transcript nor resumin
   assert.doesNotMatch(lost, /Resume only|no session file/);
 });
 
-test("a handoff notice says the child is busy and offers interrupt_agent with its cost", () => {
+test("a handoff notice says the child is busy and offers steer_agent and interrupt_agent", () => {
   const content = healthNotice({
     label: "w",
     runId: "run",
@@ -81,11 +81,12 @@ test("a handoff notice says the child is busy and offers interrupt_agent with it
     busy: true,
   }).content;
   assert.match(content, /busy, not stuck/);
+  assert.match(content, /steer_agent with the answer in its text cancels nothing/);
   assert.match(content, /interrupt_agent/);
   assert.match(content, /cancels the current operation/);
 });
 
-test("a reply handoff notice says the queued reply is carried by an interrupt, not re-answered", () => {
+test("a reply handoff notice says the reply is still delivered, not re-answered", () => {
   const content = healthNotice({
     label: "w",
     runId: "run",
@@ -95,7 +96,7 @@ test("a reply handoff notice says the queued reply is carried by an interrupt, n
     recordKind: "reply",
     busy: true,
   }).content;
-  assert.match(content, /reply already queued is sent along with the interrupt/);
+  assert.match(content, /the reply already sent is still delivered, so do not re-answer it/);
   assert.doesNotMatch(content, /put the answer in the interrupt text/);
 });
 
@@ -124,5 +125,5 @@ test("a handoff notice for a quiet child does not claim it is busy", () => {
   assert.doesNotMatch(content, /busy, not stuck/);
   assert.match(content, /no recent progress/);
   // A steer, not a reply, gets no await_owner answer guidance.
-  assert.doesNotMatch(content, /reply already queued/);
+  assert.doesNotMatch(content, /re-answer/);
 });
